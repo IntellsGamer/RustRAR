@@ -12,7 +12,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -33,7 +33,9 @@ fn usage() {
          rustrar e <archive> [dest]     Extract flat (no paths)\n  \
          rustrar a <archive> <files...> Create archive (zip/7z/tar.*)\n  \
          rustrar t <archive>            Test archive integrity\n  \
-         rustrar repair <broken.zip> [out.zip]  Rebuild ZIP from local headers\n  \
+         rustrar repair <broken.zip> [out.zip]  Rebuild ZIP (parity record if present)\n  \
+         rustrar protect <archive.zip> [percent] Add XOR parity recovery record\n  \
+         rustrar hash <archive>         SHA-256 of each entry's contents\n  \
          rustrar convert <in> <out>     Convert archive format\n  \
          rustrar comment <archive.zip> [text]   Get/set ZIP comment\n  \
          rustrar d <archive.zip> <names...>     Delete entries from ZIP\n  \
@@ -250,6 +252,15 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "split" => { exact(2)?; split(Path::new(req(args, 1)?), req(args, 2)?.parse().map_err(|_| bad("split size in bytes"))?) }
         "join" => { exact(1)?; join(Path::new(req(args, 1)?)) }
         "repair" => { exact(2)?; repair(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
+        "protect" => {
+            exact(2)?;
+            let pct: u32 = match args.get(2) {
+                Some(s) => s.trim_end_matches('%').parse().map_err(|_| bad("percent must be 1-50"))?,
+                None => 5,
+            };
+            protect(Path::new(req(args, 1)?), pct)
+        }
+        "hash" => { exact(1)?; hash_archive(Path::new(req(args, 1)?)) }
         "convert" => { exact(2)?; convert(Path::new(req(args, 1)?), Path::new(req(args, 2)?)) }
         "comment" => { exact(2)?; comment(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())) }
         "d" | "delete" => {
@@ -302,11 +313,109 @@ fn is_tar(f: Format) -> bool {
     matches!(f, Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst)
 }
 
+// ---- recovery record (XOR parity trailer appended after the ZIP EOCD) ----
+//
+// Trailer layout, appended after the untouched original ZIP bytes:
+//   parity blocks   num_parity * block_size bytes
+//   block CRC32s    num_blocks * 4 bytes (little-endian, CRC of each
+//                   original block, last block zero-padded to block_size)
+//   footer          64 bytes: magic "RUSTAR-RECOVERY!" (16), version u32,
+//                   percent u32, orig_len u64, block_size u32,
+//                   num_blocks u32, num_parity u32, trailer_crc u32
+//                   (CRC32 of parity+block-CRC region), reserved zeros.
+// Block i belongs to parity group (i % num_parity); parity[p] is the XOR
+// of every block in group p. One corrupted block per group can be
+// reconstructed exactly. ZIP readers in this program treat orig_len as
+// the end of the archive, so a protected ZIP still opens normally here;
+// other tools may warn about trailing data after the EOCD.
+
+const RECOVERY_MAGIC: &[u8; 16] = b"RUSTAR-RECOVERY!";
+const RECOVERY_FOOTER: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct RecoveryInfo {
+    percent: u32,
+    orig_len: u64,
+    block_size: u32,
+    num_blocks: u32,
+    num_parity: u32,
+    trailer_crc: u32,
+}
+
+impl RecoveryInfo {
+    fn trailer_len(&self) -> u64 {
+        self.num_parity as u64 * self.block_size as u64
+            + self.num_blocks as u64 * 4
+            + RECOVERY_FOOTER as u64
+    }
+}
+
+fn parse_recovery_footer(data: &[u8]) -> Option<RecoveryInfo> {
+    if data.len() < RECOVERY_FOOTER {
+        return None;
+    }
+    let f = &data[data.len() - RECOVERY_FOOTER..];
+    if &f[..16] != RECOVERY_MAGIC {
+        return None;
+    }
+    let info = RecoveryInfo {
+        percent: u32le(f, 20),
+        orig_len: u64::from_le_bytes(f[24..32].try_into().ok()?),
+        block_size: u32le(f, 32),
+        num_blocks: u32le(f, 36),
+        num_parity: u32le(f, 40),
+        trailer_crc: u32le(f, 44),
+    };
+    if u32le(f, 16) != 1
+        || info.block_size == 0
+        || info.num_blocks == 0
+        || info.num_parity == 0
+        || info.orig_len == 0
+        || info.orig_len + info.trailer_len() != data.len() as u64
+    {
+        return None;
+    }
+    Some(info)
+}
+
+/// Original ZIP length if the file carries a recovery trailer.
+fn recovery_orig_len(path: &Path) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < RECOVERY_FOOTER as u64 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(len - RECOVERY_FOOTER as u64)).ok()?;
+    let mut footer = [0u8; RECOVERY_FOOTER];
+    f.read_exact(&mut footer).ok()?;
+    // parse_recovery_footer checks orig+trailer == slice len; give it a
+    // synthetic check instead: validate fields against the real length.
+    if &footer[..16] != RECOVERY_MAGIC || u32le(&footer, 16) != 1 {
+        return None;
+    }
+    let info = RecoveryInfo {
+        percent: u32le(&footer, 20),
+        orig_len: u64::from_le_bytes(footer[24..32].try_into().ok()?),
+        block_size: u32le(&footer, 32),
+        num_blocks: u32le(&footer, 36),
+        num_parity: u32le(&footer, 40),
+        trailer_crc: u32le(&footer, 44),
+    };
+    if info.block_size == 0 || info.num_blocks == 0 || info.num_parity == 0 {
+        return None;
+    }
+    if info.orig_len + info.trailer_len() == len {
+        Some(info.orig_len)
+    } else {
+        None
+    }
+}
+
 /// Find ZIP end-of-central-directory; returns offset of the ZIP payload
 /// (nonzero for SFX / prepended archives).
 fn zip_offset(path: &Path) -> Option<u64> {
     let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
+    let len = recovery_orig_len(path).unwrap_or_else(|| f.metadata().map(|m| m.len()).unwrap_or(0));
     if len < 22 { return None; }
     let tail_len = len.min(22 + 65536);
     f.seek(SeekFrom::Start(len - tail_len)).ok()?;
@@ -365,7 +474,7 @@ impl Seek for OffsetFile {
 fn open_zip(path: &Path) -> io::Result<zip::ZipArchive<OffsetFile>> {
     let offset = zip_offset(path).unwrap_or(0);
     let file = File::open(path)?;
-    let total = file.metadata()?.len();
+    let total = recovery_orig_len(path).unwrap_or_else(|| file.metadata().map(|m| m.len()).unwrap_or(0));
     let reader = OffsetFile { file, offset, len: total.saturating_sub(offset) };
     zip::ZipArchive::new(reader).map_err(io::Error::other)
 }
@@ -420,7 +529,10 @@ fn detect(path: &Path) -> io::Result<Format> {
 /// Parse ZIP central directory directly: the zip crate indexes by name and
 /// hides duplicate entries, which must still list/count correctly.
 fn zip_cd_entries(path: &Path) -> io::Result<Vec<(u64, u64, String, bool)>> {
-    let data = fs::read(path)?;
+    let mut data = fs::read(path)?;
+    if let Some(orig) = recovery_orig_len(path) {
+        data.truncate(orig as usize);
+    }
     let offset = zip_offset(path).unwrap_or(0) as usize;
     // find EOCD
     if data.len() < 22 { return Err(bad("not a zip archive")); }
@@ -1692,8 +1804,292 @@ fn inflate_raw(data: &[u8]) -> io::Result<(Vec<u8>, usize)> {
     }
 }
 
+/// Append an XOR-parity recovery record to a ZIP archive, in place.
+/// Any existing record is stripped and replaced.
+pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
+    if !(1..=50).contains(&percent) {
+        return Err(bad("percent must be 1-50"));
+    }
+    if detect(path)? != Format::Zip {
+        return Err(bad("protect only supports ZIP archives"));
+    }
+    let raw = fs::read(path)?;
+    let orig_len = parse_recovery_footer(&raw).map(|i| i.orig_len as usize).unwrap_or(raw.len());
+    let data = &raw[..orig_len];
+    if zip_offset(path).is_none() && parse_recovery_footer(&raw).is_none() {
+        return Err(bad("not a readable ZIP archive (no end of central directory)"));
+    }
+    let n = data.len();
+    let block_size: usize = if n <= 64 * 1024 { 512 } else if n <= 16 * 1024 * 1024 { 4096 } else { 16384 };
+    let num_blocks = n.div_ceil(block_size);
+    let num_parity = ((num_blocks as u64 * percent as u64).div_ceil(100) as usize).max(1);
+    let mut parity = vec![0u8; num_parity * block_size];
+    let mut block_crcs = Vec::with_capacity(num_blocks * 4);
+    for i in 0..num_blocks {
+        let start = i * block_size;
+        let end = (start + block_size).min(n);
+        let block = &data[start..end];
+        let mut padded = vec![0u8; block_size];
+        padded[..block.len()].copy_from_slice(block);
+        block_crcs.extend_from_slice(&crc32(&padded).to_le_bytes());
+        let p = (i % num_parity) * block_size;
+        for (dst, src) in parity[p..p + block_size].iter_mut().zip(&padded) {
+            *dst ^= src;
+        }
+    }
+    let mut trailer = Vec::with_capacity(parity.len() + block_crcs.len() + RECOVERY_FOOTER);
+    trailer.extend_from_slice(&parity);
+    trailer.extend_from_slice(&block_crcs);
+    let trailer_crc = crc32(&trailer);
+    let mut footer = [0u8; RECOVERY_FOOTER];
+    footer[..16].copy_from_slice(RECOVERY_MAGIC);
+    footer[16..20].copy_from_slice(&1u32.to_le_bytes());
+    footer[20..24].copy_from_slice(&percent.to_le_bytes());
+    footer[24..32].copy_from_slice(&(n as u64).to_le_bytes());
+    footer[32..36].copy_from_slice(&(block_size as u32).to_le_bytes());
+    footer[36..40].copy_from_slice(&(num_blocks as u32).to_le_bytes());
+    footer[40..44].copy_from_slice(&(num_parity as u32).to_le_bytes());
+    footer[44..48].copy_from_slice(&trailer_crc.to_le_bytes());
+    trailer.extend_from_slice(&footer);
+    // Rewrite atomically: original bytes + fresh trailer.
+    let tmp = zip_tmp_path(path);
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.write_all(&trailer)?;
+    }
+    fs::rename(&tmp, path)?;
+    println!(
+        "recovery record added to {}: {percent}% parity, {num_parity} parity blocks of {block_size} bytes, {} bytes overhead",
+        path.display(),
+        trailer.len()
+    );
+    Ok(())
+}
+
+/// If the file carries a recovery record, verify block CRCs and rebuild
+/// corrupted blocks from parity. Returns the reconstructed original ZIP
+/// bytes when every bad block was recoverable (or none were bad).
+fn recovery_reconstruct(data: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let info = parse_recovery_footer(data)?;
+    let orig = info.orig_len as usize;
+    let b = info.block_size as usize;
+    let k = info.num_blocks as usize;
+    let p_count = info.num_parity as usize;
+    let parity = &data[orig..orig + p_count * b];
+    let crc_region = &data[orig + p_count * b..orig + p_count * b + k * 4];
+    if crc32(&data[orig..orig + p_count * b + k * 4]) != info.trailer_crc {
+        return None; // parity itself is damaged
+    }
+    let stored_crc = |i: usize| u32le(crc_region, i * 4);
+    let padded_block = |src: &[u8], i: usize| -> Vec<u8> {
+        let start = i * b;
+        let end = (start + b).min(orig);
+        let mut v = vec![0u8; b];
+        if start < orig {
+            v[..end - start].copy_from_slice(&src[start..end]);
+        }
+        v
+    };
+    let mut out = data[..orig].to_vec();
+    let mut bad: Vec<usize> = (0..k).filter(|&i| crc32(&padded_block(&out, i)) != stored_crc(i)).collect();
+    if bad.is_empty() {
+        return Some((out, 0));
+    }
+    // One bad block per parity group is recoverable; more is not.
+    let mut groups = std::collections::HashSet::new();
+    if bad.iter().any(|i| !groups.insert(i % p_count)) {
+        return None;
+    }
+    bad.sort_unstable();
+    for &i in &bad {
+        let mut block = parity[(i % p_count) * b..(i % p_count + 1) * b].to_vec();
+        for j in (0..k).filter(|&j| j % p_count == i % p_count && j != i) {
+            let other = padded_block(&out, j);
+            for (dst, src) in block.iter_mut().zip(&other) {
+                *dst ^= src;
+            }
+        }
+        if crc32(&block) != stored_crc(i) {
+            return None;
+        }
+        let start = i * b;
+        let end = (start + b).min(orig);
+        out[start..end].copy_from_slice(&block[..end - start]);
+        println!("recovery record: rebuilt corrupted block {i} (bytes {start}..{end})");
+    }
+    Some((out, bad.len()))
+}
+
+// ---- SHA-256 (hand-written, FIPS 180-4) ----
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (hi, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *hi = hi.wrapping_add(v);
+        }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+/// SHA-256 of every entry's uncompressed contents, plus a combined digest.
+pub fn hash_archive(path: &Path) -> io::Result<()> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut emit = |name: &str, bytes: &[u8]| {
+        let line = format!("{}  {}", sha256_hex(bytes), name);
+        println!("{line}");
+        lines.push(line);
+    };
+    match detect(path)? {
+        Format::Zip => {
+            let mut z = open_zip(path)?;
+            for i in 0..z.len() {
+                let (name, is_dir, bytes) = {
+                    let mut e = zip_entry(&mut z, i)?;
+                    let name = e.name().to_string();
+                    let is_dir = e.is_dir();
+                    let mut bytes = Vec::new();
+                    if !is_dir {
+                        e.read_to_end(&mut bytes)?;
+                    }
+                    (name, is_dir, bytes)
+                };
+                if !is_dir {
+                    emit(&name, &bytes);
+                }
+            }
+        }
+        f if is_tar(f) => {
+            let mut ar = tar::Archive::new(tar_reader(path, f)?);
+            for e in ar.entries()? {
+                let mut e = e?;
+                if e.header().entry_type().is_dir() {
+                    continue;
+                }
+                let name = e.path()?.display().to_string();
+                let mut bytes = Vec::new();
+                e.read_to_end(&mut bytes)?;
+                emit(&name, &bytes);
+            }
+        }
+        Format::Rar => {
+            let mut archive = rar_open(path)?;
+            loop {
+                let header = match archive.read_header().map_err(io::Error::other)? {
+                    Some(h) => h,
+                    None => break,
+                };
+                let name = header.entry().filename.to_string_lossy().replace('\\', "/");
+                let is_dir = header.entry().is_directory();
+                if is_dir {
+                    archive = header.skip().map_err(io::Error::other)?;
+                } else {
+                    let (bytes, next) = header.read().map_err(io::Error::other)?;
+                    emit(&name, &bytes);
+                    archive = next;
+                }
+            }
+        }
+        Format::SevenZ => {
+            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
+                .map_err(io::Error::other)?;
+            let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
+            reader
+                .for_each_entries(|entry, r| {
+                    let mut bytes = Vec::new();
+                    io::copy(r, &mut bytes)?;
+                    if !entry.is_directory() {
+                        collected.push((entry.name().to_string(), bytes));
+                    }
+                    Ok(true)
+                })
+                .map_err(io::Error::other)?;
+            for (name, bytes) in &collected {
+                emit(name, bytes);
+            }
+        }
+        _ => return Err(bad("hash supports zip, tar, rar and 7z archives")),
+    }
+    if lines.is_empty() {
+        return Err(bad("no entries to hash"));
+    }
+    println!("{}  (combined, {} entries)", sha256_hex(lines.join("\n").as_bytes()), lines.len());
+    Ok(())
+}
+
 pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
-    let data = fs::read(path)?;
+    let raw = fs::read(path)?;
+    // Parity recovery first: exact reconstruction beats header scanning.
+    if let Some((rebuilt, bad_blocks)) = recovery_reconstruct(&raw) {
+        let out_path: PathBuf = match out {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                path.with_file_name(format!("{stem}-repaired.zip"))
+            }
+        };
+        check_create_target(&out_path)?;
+        fs::write(&out_path, &rebuilt)?;
+        if bad_blocks == 0 {
+            println!("recovery record: all blocks intact, wrote clean copy {} -> {}",
+                path.display(), out_path.display());
+        } else {
+            println!("repaired {} -> {} ({bad_blocks} corrupted block(s) rebuilt from parity)",
+                path.display(), out_path.display());
+        }
+        return Ok(());
+    }
+    // No usable parity: scan local headers, ignoring any recovery trailer
+    // so parity bytes are never mistaken for entry data.
+    let data: Vec<u8> = match parse_recovery_footer(&raw) {
+        Some(info) => {
+            println!("recovery record present but damage exceeds parity; falling back to header scan");
+            raw[..info.orig_len as usize].to_vec()
+        }
+        None => raw,
+    };
     let out_path: PathBuf = match out {
         Some(p) => p.to_path_buf(),
         None => {

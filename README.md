@@ -5,9 +5,9 @@ WinRAR 7.30 evaluation copy analyzed with REA + Ghidra; all code original.
 
 ## Use
 - GUI: run `rustrar.exe`, or double-click an archive after installing.
-- CLI: `rustrar l|x|e|a|t <archive> ...`, plus `repair`, `convert`,
-  `comment`, `split`/`join`, `sfx`, `bench`, `info`, `d` delete,
-  `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`.
+- CLI: `rustrar l|x|e|a|t <archive> ...`, plus `repair`, `protect`,
+  `hash`, `convert`, `comment`, `split`/`join`, `sfx`, `bench`, `info`,
+  `d` delete, `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`.
   Options: `-p<password>` (ZIP AES-256, 7z AES-256; tar refuses),
   `-0`..`-9` compression level (0 = store), `-f`/`--force` overwrite.
 - GUI: archive manager with folder navigation (double-click, Up,
@@ -17,12 +17,41 @@ WinRAR 7.30 evaluation copy analyzed with REA + Ghidra; all code original.
   persist to `~/.config/rustrar/config.toml` (or `rustrar.toml`
   next to the exe for portable mode); the password itself is never
   saved, only whether one was set.
-- Context menu (installer): Open with RustRAR, Extract Here,
-  Extract to folder, Add to ZIP archive.
+- Context menu (installer): cascading **RustRAR** menu via
+  `RustRARExt.dll` (IExplorerCommand, the Windows 11 command model):
+  Open with RustRAR, Extract Here, Extract to folder, Test archive,
+  Add to ZIP archive. Registered as an ExplorerCommandHandler verb on
+  archive extensions, all files and folders, with classic
+  shellex ContextMenuHandlers keys as fallback; the flat verbs from
+  earlier versions are still registered too. Uninstall removes all
+  of it. Note: the first-level Windows 11 menu only shows packaged
+  (MSIX/sparse-package) commands, so unpackaged RustRAR appears in
+  the classic menu / "Show more options" as a cascade.
 
 Formats: ZIP (AES-256 password), 7z, RAR/RAR5 extraction via UnRAR 7.30,
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
 Create: ZIP, 7z, TAR.GZ/BZ2/XZ/ZST. Repair rebuilds broken ZIPs from
 local file headers even with a destroyed central directory.
 
-Version 0.5.0.
+## Recovery record
+
+`rustrar protect <archive.zip> [percent]` (default 5%) appends an
+XOR-parity recovery record after the ZIP end-of-central-directory,
+WinRAR-style. The original ZIP bytes are untouched; RustRAR treats the
+record as a trailer and still opens the archive normally (other tools
+may warn about trailing data).
+
+Trailer format: parity blocks, then per-block CRC32s, then a 64-byte
+footer (magic `RUSTAR-RECOVERY!`, version, percent, original length,
+block size, block count, parity count, trailer CRC). The archive is
+split into blocks (512 B / 4 KiB / 16 KiB by size); block *i* belongs
+to parity group *i mod num_parity*, and each parity block is the XOR
+of its group. `rustrar repair` verifies block CRCs and rebuilds up
+to one corrupted block per parity group exactly, so scattered damage
+up to roughly the parity percentage is recoverable. Damage beyond
+that falls back to local-header scanning.
+
+`rustrar hash <archive>` prints the SHA-256 of each entry's
+uncompressed contents plus a combined digest.
+
+Version 0.6.0.

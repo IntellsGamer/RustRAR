@@ -11,17 +11,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release
         run: cargo build --release
+      - name: Build shell extension DLL
+        run: cargo build --release -p rustrar-shell
       - name: Test CLI
         shell: pwsh
         run: |
           .\target\release\rustrar.exe a test.zip Cargo.toml
           .\target\release\rustrar.exe l test.zip
           .\target\release\rustrar.exe t test.zip
+          .\target\release\rustrar.exe protect test.zip 10
+          .\target\release\rustrar.exe hash test.zip
+          .\target\release\rustrar.exe l test.zip
+          if (-not (Test-Path target\release\RustRARExt.dll)) { throw "RustRARExt.dll missing" }
       - name: Portable package
         shell: pwsh
         run: |
           New-Item -ItemType Directory portable | Out-Null
           Copy-Item target\release\rustrar.exe portable\
+          Copy-Item target\release\RustRARExt.dll portable\
           Copy-Item README.md portable\
           Compress-Archive portable\* RustRAR-Portable.zip
       - name: Install NSIS

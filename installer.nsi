@@ -16,6 +16,7 @@ UninstPage instfiles
 Section "RustRAR" SecMain
   SetOutPath "$INSTDIR"
   File "target\release\rustrar.exe"
+  File "target\release\RustRARExt.dll"
   File "README.md"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "Software\RustRAR" "InstallDir" "$INSTDIR"
@@ -25,7 +26,7 @@ Section "RustRAR" SecMain
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "UninstallString" "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayIcon" "$INSTDIR\rustrar.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "Publisher" "RustRAR (personal build)"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayVersion" "0.5.0"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayVersion" "0.6.0"
 
   ; Start Menu
   CreateDirectory "$SMPROGRAMS\RustRAR"
@@ -57,6 +58,35 @@ Section "RustRAR" SecMain
   WriteRegStr HKCR "Directory\shell\RustRAR.AddToZip" "" "Add to ZIP archive"
   WriteRegStr HKCR "Directory\shell\RustRAR.AddToZip\command" "" '"$INSTDIR\rustrar.exe" add-to-zip "%1"'
 
+  ; Cascading Explorer menu (IExplorerCommand in RustRARExt.dll).
+  ; ExplorerCommandHandler verb = Win11-compatible cascade; the
+  ; shellex ContextMenuHandlers keys are the classic fallback.
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "" "RustRAR Explorer Command"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}\InprocServer32" "" "$INSTDIR\RustRARExt.dll"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}\InprocServer32" "ThreadingModel" "Apartment"
+  WriteRegStr HKCR "SystemFileAssociations\.zip\shell\RustRAR" "MUIVerb" "RustRAR"
+  WriteRegStr HKCR "SystemFileAssociations\.zip\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "SystemFileAssociations\.zip\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
+  WriteRegStr HKCR "SystemFileAssociations\.7z\shell\RustRAR" "MUIVerb" "RustRAR"
+  WriteRegStr HKCR "SystemFileAssociations\.7z\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "SystemFileAssociations\.7z\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
+  WriteRegStr HKCR "SystemFileAssociations\.rar\shell\RustRAR" "MUIVerb" "RustRAR"
+  WriteRegStr HKCR "SystemFileAssociations\.rar\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "SystemFileAssociations\.rar\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR" "MUIVerb" "RustRAR"
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
+  WriteRegStr HKCR "*\shell\RustRAR" "MUIVerb" "RustRAR"
+  WriteRegStr HKCR "*\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "*\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
+  WriteRegStr HKCR "Directory\shell\RustRAR" "MUIVerb" "RustRAR"
+  WriteRegStr HKCR "Directory\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "Directory\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
+  WriteRegStr HKCR "SystemFileAssociations\.zip\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "SystemFileAssociations\.7z\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "SystemFileAssociations\.rar\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "*\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+
   ; File associations (open with RustRAR)
   WriteRegStr HKCR "RustRAR.Archive" "" "Archive"
   WriteRegStr HKCR "RustRAR.Archive\shell\open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
@@ -68,7 +98,19 @@ Section "RustRAR" SecMain
 SectionEnd
 
 Section "Uninstall"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  DeleteRegKey HKCR "SystemFileAssociations\.zip\shell\RustRAR"
+  DeleteRegKey HKCR "SystemFileAssociations\.7z\shell\RustRAR"
+  DeleteRegKey HKCR "SystemFileAssociations\.rar\shell\RustRAR"
+  DeleteRegKey HKCR "SystemFileAssociations\.tar\shell\RustRAR"
+  DeleteRegKey HKCR "*\shell\RustRAR"
+  DeleteRegKey HKCR "Directory\shell\RustRAR"
+  DeleteRegKey HKCR "SystemFileAssociations\.zip\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCR "SystemFileAssociations\.7z\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCR "SystemFileAssociations\.rar\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCR "*\shellex\ContextMenuHandlers\RustRAR"
   Delete "$INSTDIR\rustrar.exe"
+  Delete "$INSTDIR\RustRARExt.dll"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
