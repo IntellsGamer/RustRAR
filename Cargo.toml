@@ -1,6 +1,6 @@
 [package]
 name = "rustrar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Personal clean-room archiver in Rust, behavior modeled on WinRAR evaluation copy"
 license = "MIT"
@@ -16,9 +16,13 @@ sevenz-rust = "0.6"
 walkdir = "2"
 eframe = "0.29"
 rfd = "0.15"
+unrar = "0.5"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+unrar_sys = { path = "vendor/unrar_sys" }

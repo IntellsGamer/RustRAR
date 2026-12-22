@@ -5,11 +5,12 @@ pub struct App {
     archive: Option<PathBuf>,
     entries: Vec<String>,
     status: String,
+    password: String,
 }
 
 impl Default for App {
     fn default() -> Self {
-        Self { archive: None, entries: Vec::new(), status: "Open an archive to begin".into() }
+        Self { archive: None, entries: Vec::new(), status: "Open an archive to begin".into(), password: String::new() }
     }
 }
 
@@ -35,6 +36,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                ui.label("Password:");
+                if ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(140.0)).changed() {
+                    std::env::set_var("RUSTAR_PASSWORD", &self.password);
+                }
                 if ui.button("Open archive").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("Archives", &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"])
@@ -68,12 +73,12 @@ impl eframe::App for App {
                         };
                     }
                 }
-                if ui.button("Create ZIP...").clicked() {
+                if ui.button("Create archive...").clicked() {
                     if let Some(files) = rfd::FileDialog::new().pick_files() {
-                        if let Some(out) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).save_file() {
+                        if let Some(out) = rfd::FileDialog::new().add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"]).save_file() {
                             let inputs: Vec<String> =
                                 files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
-                            self.status = match crate::create_zip(&out, &inputs) {
+                            self.status = match crate::create_archive(&out, &inputs) {
                                 Ok(()) => format!("Created {}", out.display()),
                                 Err(e) => format!("Create failed: {e}"),
                             };
