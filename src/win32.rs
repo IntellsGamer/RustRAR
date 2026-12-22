@@ -6096,9 +6096,6 @@ fn view_entry_worker(
                 }
             };
             stream_entry_to(&archive, entry.index, &dir, &out, false)?;
-            if open && !shell_open(owner, "open", &out) {
-                return Err(format!("cannot open {}", out.display()));
-            }
             Ok((dir, out))
         })();
         if let Ok(mut s) = slot_worker.lock() {
@@ -6114,6 +6111,9 @@ fn view_entry_worker(
                     (*app).view_temp_dirs.push(dir);
                 }
                 (*app).last_view_file = Some(out.clone());
+            }
+            if open && !shell_open(owner, "open", &out) {
+                return Some(Err(format!("cannot open {}", out.display())));
             }
             Some(Ok(out))
         }
