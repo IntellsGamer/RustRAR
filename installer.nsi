@@ -8,12 +8,11 @@ InstallDir "$PROGRAMFILES64\RustRAR"
 InstallDirRegKey HKLM "Software\RustRAR" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
-SetShellVarContext all
 Icon "assets\rustrar.ico"
 UninstallIcon "assets\rustrar.ico"
-VIProductVersion "1.1.0.0"
+VIProductVersion "1.1.1.0"
 VIAddVersionKey "ProductName" "WinRAR"
-VIAddVersionKey "FileVersion" "1.1.0.0"
+VIAddVersionKey "FileVersion" "1.1.1.0"
 VIAddVersionKey "CompanyName" "RustRAR"
 
 Page directory
@@ -21,6 +20,7 @@ Page instfiles
 UninstPage instfiles
 
 Section "RustRAR" SecMain
+  SetShellVarContext all
   SetOutPath "$INSTDIR"
   File "target\release\rustrar.exe"
   File "target\release\RustRARExt.dll"
@@ -33,7 +33,7 @@ Section "RustRAR" SecMain
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "UninstallString" "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayIcon" "$INSTDIR\rustrar.exe,0"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "Publisher" "RustRAR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayVersion" "1.1.0"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayVersion" "1.1.1"
 
   ; Start Menu
   CreateDirectory "$SMPROGRAMS\RustRAR"
@@ -127,6 +127,7 @@ Section "RustRAR" SecMain
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext all
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
   DeleteRegKey HKCR "SystemFileAssociations\.zip\shell\RustRAR"
   DeleteRegKey HKCR "SystemFileAssociations\.7z\shell\RustRAR"
