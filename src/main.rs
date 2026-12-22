@@ -12,7 +12,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -36,6 +36,13 @@ fn usage() {
          rustrar repair <broken.zip> [out.zip]  Rebuild ZIP from local headers\n  \
          rustrar convert <in> <out>     Convert archive format\n  \
          rustrar comment <archive.zip> [text]   Get/set ZIP comment\n  \
+         rustrar d <archive.zip> <names...>     Delete entries from ZIP\n  \
+         rustrar rn <archive.zip> <old> <new>   Rename ZIP entry\n  \
+         rustrar u <archive.zip> <files...>     Update: add new/newer files\n  \
+         rustrar f <archive.zip> <files...>     Freshen: newer existing only\n  \
+         rustrar find <archive> <pattern>       Search entry names (* wildcard)\n  \
+         rustrar cat <archive> <entry>          Print entry to stdout\n  \
+         rustrar config [set <key> <value>]     Show/set saved settings\n  \
          rustrar split <file> <bytes> | join <file.part001>\n  \
          rustrar sfx <out> <files...> | bench | info <archive>\n  \
          rustrar --version | help\n\n\
@@ -49,11 +56,121 @@ pub fn password() -> Option<String> {
 }
 
 pub fn compression_level() -> i64 {
-    env::var("RUSTAR_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(9).clamp(0, 9)
+    env::var("RUSTAR_LEVEL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| load_settings().level)
+        .clamp(0, 9)
 }
 
 pub fn force() -> bool {
     env::var("RUSTAR_FORCE").map(|v| v == "1").unwrap_or(false)
+}
+
+// ---- settings persistence (hand-written key = value, TOML-shaped) ----
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub level: i64,
+    pub overwrite: bool,
+    /// Only whether a password was set is persisted, never the password.
+    pub has_password: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { level: 9, overwrite: true, has_password: false }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    if let Ok(p) = env::var("RUSTAR_CONFIG") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    // Portable mode: a config next to the exe wins.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("rustrar.toml");
+            if portable.is_file() {
+                return portable;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = env::var("APPDATA") {
+            return PathBuf::from(appdata).join("RustRAR").join("config.toml");
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".config").join("rustrar").join("config.toml")
+}
+
+pub fn load_settings() -> Settings {
+    let mut s = Settings::default();
+    let Ok(text) = fs::read_to_string(config_path()) else { return s };
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "level" => {
+                if let Ok(v) = value.parse::<i64>() {
+                    s.level = v.clamp(0, 9);
+                }
+            }
+            "overwrite" => s.overwrite = value == "true" || value == "1",
+            "has_password" => s.has_password = value == "true" || value == "1",
+            _ => {}
+        }
+    }
+    s
+}
+
+pub fn save_settings(s: &Settings) -> io::Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let text = format!(
+        "# RustRAR settings\nlevel = {}\noverwrite = {}\nhas_password = {}\n",
+        s.level.clamp(0, 9),
+        s.overwrite,
+        s.has_password
+    );
+    fs::write(&path, text)
+}
+
+fn config_cmd(args: &[String]) -> io::Result<()> {
+    match args.get(1).map(|s| s.as_str()) {
+        None => {
+            let s = load_settings();
+            println!("config: {}", config_path().display());
+            println!("level = {}", s.level);
+            println!("overwrite = {}", s.overwrite);
+            println!("has_password = {}", s.has_password);
+            Ok(())
+        }
+        Some("set") => {
+            let key = req(args, 2)?;
+            let value = req(args, 3)?;
+            let mut s = load_settings();
+            match key {
+                "level" => {
+                    s.level = value.parse::<i64>().map_err(|_| bad("level must be 0-9"))?.clamp(0, 9)
+                }
+                "overwrite" => s.overwrite = matches!(value, "true" | "1" | "yes"),
+                "has_password" => s.has_password = matches!(value, "true" | "1" | "yes"),
+                other => return Err(bad(&format!("unknown setting {other}"))),
+            }
+            save_settings(&s)?;
+            println!("{key} = {value} (saved to {})", config_path().display());
+            Ok(())
+        }
+        Some(other) => Err(bad(&format!("unknown config action {other}"))),
+    }
 }
 
 fn run(raw_args: &[String]) -> io::Result<()> {
@@ -135,6 +252,22 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "repair" => { exact(2)?; repair(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
         "convert" => { exact(2)?; convert(Path::new(req(args, 1)?), Path::new(req(args, 2)?)) }
         "comment" => { exact(2)?; comment(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())) }
+        "d" | "delete" => {
+            if args.len() < 3 { return Err(bad("d needs an archive and at least one entry name")); }
+            delete_entries(Path::new(&args[1]), &args[2..])
+        }
+        "rn" | "rename" => { exact(3)?; rename_entry(Path::new(req(args, 1)?), req(args, 2)?, req(args, 3)?) }
+        "u" | "update" => {
+            if args.len() < 3 { return Err(bad("u needs an archive and at least one file")); }
+            update_zip(Path::new(&args[1]), &args[2..], false)
+        }
+        "f" | "freshen" => {
+            if args.len() < 3 { return Err(bad("f needs an archive and at least one file")); }
+            update_zip(Path::new(&args[1]), &args[2..], true)
+        }
+        "find" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
+        "cat" => { exact(2)?; cat_entry(Path::new(req(args, 1)?), req(args, 2)?) }
+        "config" => config_cmd(args),
         other => Err(bad(&format!("unknown command {other}"))),
     }
 }
@@ -1054,6 +1187,80 @@ pub fn test(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub struct EntryInfo {
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
+    let mut out = Vec::new();
+    match detect(path)? {
+        Format::Zip => {
+            for (size, _packed, name, is_dir) in zip_cd_entries(path)? {
+                out.push(EntryInfo { name, size, is_dir });
+            }
+        }
+        Format::SevenZ => {
+            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
+                .map_err(io::Error::other)?;
+            let mut sink = io::sink();
+            reader
+                .for_each_entries(|entry, r| {
+                    out.push(EntryInfo {
+                        name: entry.name().to_string(),
+                        size: entry.size(),
+                        is_dir: entry.is_directory(),
+                    });
+                    io::copy(r, &mut sink)?;
+                    Ok(true)
+                })
+                .map_err(io::Error::other)?;
+        }
+        f if is_tar(f) => {
+            let mut ar = tar::Archive::new(tar_reader(path, f)?);
+            for e in ar.entries()? {
+                let e = e?;
+                out.push(EntryInfo {
+                    name: e.path()?.display().to_string(),
+                    size: e.size(),
+                    is_dir: e.header().entry_type().is_dir(),
+                });
+            }
+        }
+        Format::Rar => {
+            rar_check_complete(path)?;
+            let pw = password();
+            let archive = match &pw {
+                Some(pw) => unrar::Archive::with_password(path, pw.as_bytes()).open_for_listing(),
+                None => unrar::Archive::new(path).open_for_listing(),
+            }
+            .map_err(io::Error::other)?;
+            for e in archive {
+                let e = e.map_err(io::Error::other)?;
+                out.push(EntryInfo {
+                    name: e.filename.to_string_lossy().replace('\\', "/"),
+                    size: e.unpacked_size,
+                    is_dir: e.is_directory(),
+                });
+            }
+            if out.is_empty() {
+                return Err(bad("no entries found (corrupt or empty RAR archive)"));
+            }
+        }
+        f => {
+            let size = validate_stream(path, f)?;
+            out.push(EntryInfo {
+                name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                size,
+                is_dir: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
 pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
     match detect(path)? {
@@ -1693,4 +1900,366 @@ pub fn comment(path: &Path, text: Option<&str>) -> io::Result<()> {
             Ok(())
         }
     }
+}
+
+// ---- v0.5: delete / rename / update / freshen / find / cat ----
+
+fn zip_tmp_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".rustrar-tmp");
+    PathBuf::from(s)
+}
+
+/// Rewrite a ZIP through `keep`, which decides per entry name whether to
+/// copy it (optionally under a new name). Returns (copied, changed).
+fn rewrite_zip(
+    path: &Path,
+    mut decide: impl FnMut(&str) -> Option<String>,
+) -> io::Result<(usize, usize)> {
+    if detect(path)? != Format::Zip {
+        return Err(bad("only ZIP archives can be modified in place"));
+    }
+    let mut src = open_zip(path)?;
+    let comment = src.comment().to_vec();
+    let tmp = zip_tmp_path(path);
+    let mut copied = 0usize;
+    let mut changed = 0usize;
+    let result = (|| -> io::Result<()> {
+        let mut zip = zip::ZipWriter::new(File::create(&tmp)?);
+        for i in 0..src.len() {
+            let name = src.by_index(i).map_err(io::Error::other)?.name().to_string();
+            match decide(&name) {
+                Some(new_name) => {
+                    let entry = zip_entry(&mut src, i)?;
+                    if new_name == name {
+                        zip.raw_copy_file(entry).map_err(io::Error::other)?;
+                    } else {
+                        zip.raw_copy_file_rename(entry, new_name).map_err(io::Error::other)?;
+                        changed += 1;
+                    }
+                    copied += 1;
+                }
+                None => changed += 1,
+            }
+        }
+        if !comment.is_empty() {
+            zip.set_comment(String::from_utf8_lossy(&comment).into_owned());
+        }
+        zip.finish().map_err(io::Error::other)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path)?;
+    Ok((copied, changed))
+}
+
+pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
+    let targets: Vec<String> = names.iter().map(|n| n.replace('\\', "/")).collect();
+    let mut matched: HashSet<String> = HashSet::new();
+    let (copied, removed) = {
+        let targets = &targets;
+        let matched = &mut matched;
+        rewrite_zip(path, |name| {
+            let hit = targets.iter().any(|t| {
+                name == t
+                    || name == format!("{t}/")
+                    || (t.ends_with('/') && name.starts_with(t.as_str()))
+                    || name.starts_with(&format!("{t}/"))
+            });
+            if hit {
+                matched.insert(name.to_string());
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })?
+    };
+    if removed == 0 {
+        return Err(bad(&format!("no matching entries in {}", path.display())));
+    }
+    println!("deleted {removed} entries from {} ({copied} remain)", path.display());
+    Ok(())
+}
+
+pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
+    let old = old.replace('\\', "/");
+    let new = new.replace('\\', "/");
+    if new.is_empty() || new.starts_with('/') || new.split('/').any(|c| c == "..") {
+        return Err(bad("unsafe new entry name"));
+    }
+    // refuse clobbering an existing different entry
+    let infos = list_entry_infos(path)?;
+    if infos.iter().any(|e| e.name == new) && old != new {
+        return Err(bad(&format!("entry {new} already exists")));
+    }
+    let mut found = false;
+    let (_copied, changed) = rewrite_zip(path, |name| {
+        if name == old {
+            found = true;
+            Some(new.clone())
+        } else if old.ends_with('/') && name.starts_with(&old) {
+            found = true;
+            Some(format!("{new}{}", &name[old.len()..]))
+        } else {
+            Some(name.to_string())
+        }
+    })?;
+    if !found || changed == 0 {
+        return Err(bad(&format!("entry {old} not found in {}", path.display())));
+    }
+    println!("renamed {old} -> {new} in {}", path.display());
+    Ok(())
+}
+
+fn zip_datetime_unix(dt: zip::DateTime) -> i64 {
+    // days-from-civil (Howard Hinnant), local time treated as UTC: good
+    // enough for newer/older comparisons within a couple of hours.
+    let (y, m, d) = (dt.year() as i64, dt.month() as i64, dt.day() as i64);
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + dt.hour() as i64 * 3600 + dt.minute() as i64 * 60 + dt.second() as i64
+}
+
+fn disk_mtime_unix(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `u` update: add files that are new or newer than the archived copy.
+/// `f` freshen: only replace entries already in the archive when newer.
+pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    if !name.ends_with(".zip") {
+        return Err(bad("update/freshen currently supports ZIP archives"));
+    }
+    if !path.is_file() {
+        if freshen_only {
+            return Err(bad(&format!("{} does not exist", path.display())));
+        }
+        return create_archive(path, inputs);
+    }
+    let entries = collect_entries(path, inputs)?;
+    // existing entry name -> archived mtime
+    let mut existing: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    {
+        let mut z = open_zip(path)?;
+        for i in 0..z.len() {
+            let e = z.by_index(i).map_err(io::Error::other)?;
+            let mtime = e.last_modified().map(zip_datetime_unix).unwrap_or(0);
+            existing.insert(e.name().to_string(), mtime);
+        }
+    }
+    let mut to_add: Vec<&CollectEntry> = Vec::new();
+    for entry in &entries {
+        match existing.get(&entry.name) {
+            None => {
+                if !freshen_only {
+                    to_add.push(entry);
+                }
+            }
+            Some(&archived) => {
+                if entry.is_dir || disk_mtime_unix(&entry.disk) > archived + 2 {
+                    to_add.push(entry);
+                }
+            }
+        }
+    }
+    if to_add.is_empty() {
+        println!("{} is already up to date", path.display());
+        return Ok(());
+    }
+    let replace: HashSet<String> = to_add.iter().map(|e| e.name.clone()).collect();
+    // rewrite: copy untouched entries, then append the new/newer ones
+    let mut src = open_zip(path)?;
+    let comment = src.comment().to_vec();
+    let tmp = zip_tmp_path(path);
+    let level = compression_level();
+    let base_options = if level == 0 {
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+    } else {
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(level))
+    };
+    let base_options = match password() {
+        Some(pw) => {
+            let pw: &'static str = Box::leak(pw.into_boxed_str());
+            base_options.with_aes_encryption(zip::AesMode::Aes256, pw)
+        }
+        None => base_options,
+    };
+    let result = (|| -> io::Result<()> {
+        let mut zip = zip::ZipWriter::new(File::create(&tmp)?);
+        for i in 0..src.len() {
+            let ename = src.by_index(i).map_err(io::Error::other)?.name().to_string();
+            if replace.contains(&ename) {
+                continue;
+            }
+            let entry = zip_entry(&mut src, i)?;
+            zip.raw_copy_file(entry).map_err(io::Error::other)?;
+        }
+        for entry in &to_add {
+            let options = base_options.unix_permissions(entry.mode);
+            if entry.is_dir {
+                // directory may already exist in the copied set under a
+                // trailing-slash name; ignore duplicates
+                let _ = zip.add_directory(&entry.name, options);
+            } else {
+                zip.start_file(&entry.name, options).map_err(io::Error::other)?;
+                let mut f = File::open(&entry.disk)?;
+                io::copy(&mut f, &mut zip)?;
+            }
+        }
+        if !comment.is_empty() {
+            zip.set_comment(String::from_utf8_lossy(&comment).into_owned());
+        }
+        zip.finish().map_err(io::Error::other)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path)?;
+    println!(
+        "{} {} entries in {}",
+        if freshen_only { "freshened" } else { "updated" },
+        to_add.iter().filter(|e| !e.is_dir).count(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// Case-insensitive glob: `*` matches anything, `?` one char.
+/// Without wildcards it is a substring search.
+fn name_matches(pattern: &str, name: &str) -> bool {
+    let pat = pattern.to_lowercase();
+    let name = name.to_lowercase();
+    if !pat.contains('*') && !pat.contains('?') {
+        return name.contains(&pat);
+    }
+    let p: Vec<char> = pat.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    fn go(p: &[char], n: &[char]) -> bool {
+        match p.first() {
+            None => n.is_empty(),
+            Some('*') => (0..=n.len()).any(|i| go(&p[1..], &n[i..])),
+            Some('?') => !n.is_empty() && go(&p[1..], &n[1..]),
+            Some(&c) => n.first() == Some(&c) && go(&p[1..], &n[1..]),
+        }
+    }
+    go(&p, &n)
+}
+
+pub fn find_entries(path: &Path, pattern: &str) -> io::Result<()> {
+    let infos = list_entry_infos(path)?;
+    let mut hits = 0;
+    for e in &infos {
+        if name_matches(pattern, &e.name) {
+            println!("{:>12}  {}", e.size, e.name);
+            hits += 1;
+        }
+    }
+    println!("{hits} matches");
+    if hits == 0 {
+        return Err(bad(&format!("no entries match {pattern}")));
+    }
+    Ok(())
+}
+
+pub fn cat_entry(path: &Path, entry_name: &str) -> io::Result<()> {
+    let wanted = entry_name.replace('\\', "/");
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    match detect(path)? {
+        Format::Zip => {
+            let mut z = open_zip(path)?;
+            let mut index = None;
+            for i in 0..z.len() {
+                let name = z.by_index(i).map_err(io::Error::other)?.name().to_string();
+                if name == wanted {
+                    index = Some(i);
+                    break;
+                }
+                if index.is_none() && name.ends_with(&format!("/{wanted}")) {
+                    index = Some(i);
+                }
+            }
+            let i = index.ok_or_else(|| bad(&format!("entry {wanted} not found")))?;
+            let mut e = zip_entry(&mut z, i)?;
+            io::copy(&mut e, &mut out)?;
+        }
+        f if is_tar(f) => {
+            let mut ar = tar::Archive::new(tar_reader(path, f)?);
+            let mut found = false;
+            for e in ar.entries()? {
+                let mut e = e?;
+                let name = e.path()?.display().to_string().replace('\\', "/");
+                if name == wanted || name.ends_with(&format!("/{wanted}")) {
+                    io::copy(&mut e, &mut out)?;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(bad(&format!("entry {wanted} not found")));
+            }
+        }
+        Format::Rar => {
+            let mut archive = rar_open(path)?;
+            let mut found = false;
+            loop {
+                let header = match archive.read_header().map_err(io::Error::other)? {
+                    Some(h) => h,
+                    None => break,
+                };
+                let name = header.entry().filename.to_string_lossy().replace('\\', "/");
+                if name == wanted || name.ends_with(&format!("/{wanted}")) {
+                    let (bytes, _next) = header.read().map_err(io::Error::other)?;
+                    out.write_all(&bytes)?;
+                    found = true;
+                    break;
+                }
+                archive = header.skip().map_err(io::Error::other)?;
+            }
+            if !found {
+                return Err(bad(&format!("entry {wanted} not found")));
+            }
+        }
+        Format::SevenZ => {
+            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
+                .map_err(io::Error::other)?;
+            let mut found = false;
+            reader
+                .for_each_entries(|entry, r| {
+                    let name = entry.name().replace('\\', "/");
+                    if !found && (name == wanted || name.ends_with(&format!("/{wanted}"))) {
+                        io::copy(r, &mut out)?;
+                        found = true;
+                        Ok(false)
+                    } else {
+                        io::copy(r, &mut io::sink())?;
+                        Ok(true)
+                    }
+                })
+                .map_err(io::Error::other)?;
+            if !found {
+                return Err(bad(&format!("entry {wanted} not found")));
+            }
+        }
+        _ => return Err(bad("cat supports zip, tar, rar and 7z archives")),
+    }
+    out.flush()
 }
