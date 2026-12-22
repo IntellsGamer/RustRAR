@@ -4,8 +4,11 @@
 //! Extract Here, Extract to folder, Test archive, Add to ZIP). This is
 //! the Windows 11-compatible command model; registration (done by the
 //! NSIS installer, or DllRegisterServer) puts an ExplorerCommandHandler
-//! verb on archive extensions, all files and folders, plus the classic
-//! shellex ContextMenuHandlers keys as a fallback.
+//! verb on archive extensions, all files and folders. There is no
+//! shellex ContextMenuHandlers registration: this DLL implements
+//! IExplorerCommand only, not IContextMenu, so a ContextMenuHandlers
+//! key pointing at it could never load. Unregistration still deletes
+//! the legacy ContextMenuHandlers keys older installers wrote.
 //!
 //! On non-Windows targets this crate is an empty stub so the workspace
 //! builds everywhere; the real implementation is cfg(windows).
@@ -120,7 +123,9 @@ mod imp {
 
     fn is_archive(path: &std::path::Path) -> bool {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-        [".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst"]
+        // Keep in sync with the installer's extension set (flat verbs,
+        // cascade verb, OpenWithProgids, Capabilities).
+        [".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst"]
             .iter()
             .any(|ext| name.ends_with(ext))
     }
@@ -335,21 +340,35 @@ mod imp {
         String::from_utf16_lossy(&buf[..len as usize])
     }
 
-    /// Verb keys that get the cascading menu: archive extensions, any
-    /// file, and folders (Add to ZIP).
-    const VERB_KEYS: [&str; 6] = [
+    /// Verb keys that get the cascading menu: every archive extension
+    /// the installer registers (same set as its flat verbs,
+    /// OpenWithProgids and Capabilities), any file, and folders
+    /// (Add to ZIP). Keep in sync with installer.nsi.
+    const VERB_KEYS: [&str; 11] = [
         r"SystemFileAssociations\.zip\shell\RustRAR",
         r"SystemFileAssociations\.7z\shell\RustRAR",
         r"SystemFileAssociations\.rar\shell\RustRAR",
         r"SystemFileAssociations\.tar\shell\RustRAR",
+        r"SystemFileAssociations\.tgz\shell\RustRAR",
+        r"SystemFileAssociations\.gz\shell\RustRAR",
+        r"SystemFileAssociations\.bz2\shell\RustRAR",
+        r"SystemFileAssociations\.xz\shell\RustRAR",
+        r"SystemFileAssociations\.zst\shell\RustRAR",
         r"*\shell\RustRAR",
         r"Directory\shell\RustRAR",
     ];
-    const HANDLER_KEYS: [&str; 4] = [
+    /// Legacy shellex ContextMenuHandlers keys written by installers
+    /// up to 1.1.1 (including the Directory one DllUnregisterServer
+    /// used to miss, leaving it dangling at a deleted DLL). This DLL
+    /// has no IContextMenu, so these are only ever deleted, never
+    /// written.
+    const LEGACY_HANDLER_KEYS: [&str; 6] = [
         r"SystemFileAssociations\.zip\shellex\ContextMenuHandlers\RustRAR",
         r"SystemFileAssociations\.7z\shellex\ContextMenuHandlers\RustRAR",
         r"SystemFileAssociations\.rar\shellex\ContextMenuHandlers\RustRAR",
+        r"SystemFileAssociations\.tar\shellex\ContextMenuHandlers\RustRAR",
         r"*\shellex\ContextMenuHandlers\RustRAR",
+        r"Directory\shellex\ContextMenuHandlers\RustRAR",
     ];
 
     pub fn register() -> Result<()> {
@@ -362,14 +381,16 @@ mod imp {
             set_reg_string(key, Some("ExplorerCommandHandler"), CLSID_STR)?;
             set_reg_string(key, Some("Icon"), &format!("{},0", exe_path().display()))?;
         }
-        for key in HANDLER_KEYS {
-            set_reg_string(key, None, CLSID_STR)?;
+        // Clean up legacy ContextMenuHandlers keys from older
+        // installers; never write new ones (no IContextMenu here).
+        for key in LEGACY_HANDLER_KEYS {
+            delete_reg_tree(key);
         }
         Ok(())
     }
 
     pub fn unregister() {
-        for key in VERB_KEYS.iter().chain(HANDLER_KEYS.iter()) {
+        for key in VERB_KEYS.iter().chain(LEGACY_HANDLER_KEYS.iter()) {
             delete_reg_tree(key);
         }
         delete_reg_tree(&format!(r"CLSID\{CLSID_STR}"));

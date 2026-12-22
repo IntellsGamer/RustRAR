@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Gdi::{
     HBITMAP, HBRUSH, HDC, HFONT, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
@@ -49,8 +49,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
-    OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW,
+    OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
 };
 use windows::Win32::UI::Controls::{
     CheckDlgButton, ImageList_Add, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
@@ -66,7 +67,9 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus,
+};
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, SHBrowseForFolderW, SHGetFileInfoW,
     SHGetPathFromIDListW, ShellExecuteW, BROWSEINFOW, DROPFILES, HDROP, SHFILEINFOW,
@@ -77,9 +80,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DeleteMenu, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
     DrawMenuBar, EnableMenuItem, GetAncestor, GetClientRect, GetCursorPos, GetDlgItem, GetMenu,
     GetMenuItemCount, GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow, LoadCursorW, MessageBoxW,
-    MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetMenu,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
+    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
+    LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetMenu, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TrackPopupMenu, UnregisterClassW,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWLP_USERDATA, HICON, HMENU, ICONINFO,
     IDC_ARROW, MESSAGEBOX_STYLE, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SET_WINDOW_POS_FLAGS,
@@ -129,6 +133,9 @@ const LB_RESETCONTENT: u32 = 0x0184;
 const LB_GETSELCOUNT: u32 = 0x0190;
 const LB_GETSELITEMS: u32 = 0x0191;
 const LB_GETTEXT: u32 = 0x0189;
+const LB_GETTEXTLEN: u32 = 0x018A;
+/// Posted by a worker thread to its progress dialog when it finishes.
+const WM_APP_WORKER_DONE: u32 = 0x8000 + 7; // WM_APP + 7
 const LBN_DBLCLK: u32 = 2;
 const EN_CHANGE: u32 = 0x0300;
 // ListView
@@ -331,9 +338,11 @@ mod cmd {
     pub const PROFILES: i32 = 1093;
     pub const UP: i32 = 1094;
     pub const EXTRACT_SELECTED: i32 = 1095;
-    pub const FAV_BASE: i32 = 3000; // + index
-    pub const DRIVE_BASE: i32 = 3200; // + index
-    pub const RECENT_BASE: i32 = 3400; // + index
+    // Dynamic menu ids live in bounded ranges so a long favorites list
+    // can never collide with drive/recent ids (or command ids above).
+    pub const FAV_BASE: i32 = 3000; // + index, max 100
+    pub const DRIVE_BASE: i32 = 3200; // + index, max 26
+    pub const RECENT_BASE: i32 = 3400; // + index, max 12
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +357,178 @@ fn pcw(v: &[u16]) -> PCWSTR {
 fn from_wide(v: &[u16]) -> String {
     let end = v.iter().position(|&c| c == 0).unwrap_or(v.len());
     String::from_utf16_lossy(&v[..end])
+}
+/// Lossless path <-> UTF-16. `to_string_lossy` would silently rewrite a
+/// filename containing unpaired surrogates to a different file.
+fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+fn path_wide(p: &Path) -> Vec<u16> {
+    wide_os(p.as_os_str())
+}
+fn path_from_wide(v: &[u16]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let end = v.iter().position(|&c| c == 0).unwrap_or(v.len());
+    PathBuf::from(std::ffi::OsString::from_wide(&v[..end]))
+}
+/// Persist a path in a text file without losing unpaired surrogates:
+/// plain UTF-8 when possible, otherwise hex-encoded UTF-16 units.
+fn path_to_storage(p: &Path) -> String {
+    if let Some(s) = p.to_str() {
+        if !s.starts_with("utf16:") {
+            return s.to_string();
+        }
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = String::from("utf16:");
+    for unit in p.as_os_str().encode_wide() {
+        out.push_str(&format!("{unit:04x}"));
+    }
+    out
+}
+fn path_from_storage(s: &str) -> PathBuf {
+    if let Some(hex) = s.strip_prefix("utf16:") {
+        let units: Vec<u16> = (0..hex.len().saturating_sub(3))
+            .step_by(4)
+            .filter_map(|i| u16::from_str_radix(hex.get(i..i + 4)?, 16).ok())
+            .collect();
+        return path_from_wide(&units);
+    }
+    PathBuf::from(s)
+}
+/// Same file, through `..`, case differences, and symlinks/junctions
+/// when both exist. Plain `==` misses all of those aliases.
+fn same_file(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(p)
+        };
+        let mut out = PathBuf::new();
+        for c in abs.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    let (a, b) = (norm(a), norm(b));
+    a == b
+        || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+fn path_is_within(path: &Path, ancestor: &Path) -> bool {
+    // Component-wise prefix (Path::starts_with), never string prefix.
+    let canon = |p: &Path| {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(p)
+            }
+        })
+    };
+    canon(path).starts_with(canon(ancestor))
+}
+/// Crate inputs are Strings: refuse non-UTF-8 paths instead of
+/// lossily archiving a different file.
+fn inputs_to_strings(files: &[PathBuf]) -> Result<Vec<String>, String> {
+    files
+        .iter()
+        .map(|f| {
+            f.to_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("path is not valid UTF-8: {}", f.display()))
+        })
+        .collect()
+}
+/// Directory prefix with a guaranteed trailing slash, so folder "a"
+/// never prefix-matches "abc/...".
+fn dir_prefix(name: &str) -> String {
+    if name.ends_with('/') {
+        name.to_string()
+    } else {
+        format!("{name}/")
+    }
+}
+fn entry_matches_row(entry: &crate::EntryInfo, row_name: &str, row_is_dir: bool) -> bool {
+    if row_is_dir {
+        entry.name.starts_with(&dir_prefix(row_name))
+    } else {
+        entry.name == row_name
+    }
+}
+/// True for symlinks and junctions (any reparse point).
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            md.file_type().is_symlink()
+                || md.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+        Err(_) => false,
+    }
+}
+/// Unique, unpredictable temp directory, created with create_dir
+/// (fails if it already exists) so a pre-planted symlink at a
+/// predictable path is never followed or recursively deleted.
+fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
+    let base = extra_get("temp_folder")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..100 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!(
+            "rustrar-{prefix}-{}-{n}-{:x}",
+            std::process::id(),
+            nanos ^ ((n as u128) << 64)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("cannot create a unique temp folder"))
+}
+/// Unique sibling temp file path (not created) for atomic replace:
+/// write here, then rename over the destination, so a failure or
+/// cancel never destroys the existing destination.
+fn unique_sibling_temp(target: &Path, tag: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let parent = target
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    parent.join(format!(
+        ".rustrar-{tag}-{}-{n}-{:x}.tmp",
+        std::process::id(),
+        nanos
+    ))
 }
 fn hinst() -> HINSTANCE {
     unsafe {
@@ -394,17 +575,41 @@ fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
 }
 fn window_text(hwnd: HWND) -> String {
     unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return String::new();
+        // The text can grow between the length query and the copy;
+        // retry with a bigger buffer instead of returning a truncation.
+        let mut cap = 256usize;
+        for _ in 0..8 {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            cap = cap.max(len as usize + 1).min(1_000_001);
+            let mut buf = vec![0u16; cap];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n <= 0 {
+                return String::new();
+            }
+            if (n as usize) < cap - 1 || cap >= 1_000_001 {
+                return from_wide(&buf[..n as usize]);
+            }
+            cap = (cap * 2).min(1_000_001);
         }
-        let mut buf = vec![0u16; len as usize + 1];
-        let n = GetWindowTextW(hwnd, &mut buf);
-        if n <= 0 {
-            String::new()
-        } else {
-            from_wide(&buf[..n as usize])
+        String::new()
+    }
+}
+/// Owner that is safe to pass to a modal API: the given window if it
+/// still exists, else the main window, else none. A stale HWND can be
+/// recycled by an unrelated window.
+fn valid_owner(owner: HWND) -> HWND {
+    unsafe {
+        if !owner.is_invalid() && IsWindow(owner).as_bool() {
+            return owner;
         }
+        let app = main_app();
+        if !app.is_null() && !(*app).hwnd.is_invalid() && IsWindow((*app).hwnd).as_bool() {
+            return (*app).hwnd;
+        }
+        HWND::default()
     }
 }
 fn set_text(hwnd: HWND, s: &str) {
@@ -416,7 +621,7 @@ fn set_text(hwnd: HWND, s: &str) {
 fn msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> i32 {
     let t = wide(text);
     let c = wide(caption);
-    unsafe { MessageBoxW(owner, pcw(&t), pcw(&c), MESSAGEBOX_STYLE(style)).0 }
+    unsafe { MessageBoxW(valid_owner(owner), pcw(&t), pcw(&c), MESSAGEBOX_STYLE(style)).0 }
 }
 fn err_box(owner: HWND, text: &str) {
     msg_box(owner, text, "WinRAR", MB_OK | MB_ICONERROR);
@@ -474,6 +679,10 @@ fn history_path() -> PathBuf {
     config_dir().join("history.txt")
 }
 fn log_path() -> PathBuf {
+    // Settings > Paths log file, persisted in win32-extra.
+    if let Some(p) = extra_get("log_file").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(p);
+    }
     config_dir().join("rustrar.log")
 }
 fn load_kv(path: &Path) -> HashMap<String, String> {
@@ -547,6 +756,40 @@ fn set_env(pairs: &[(&str, Option<&str>)]) {
         match v {
             Some(v) => std::env::set_var(k, v),
             None => std::env::remove_var(k),
+        }
+    }
+}
+
+/// RAII env snapshot: values set through the guard are restored to
+/// their previous state on drop (including early returns and panics),
+/// so a dialog password, FORCE flag, or TMP override for one operation
+/// never leaks into the next one or into child processes afterwards.
+struct EnvGuard {
+    saved: Vec<(String, Option<std::ffi::OsString>)>,
+}
+impl EnvGuard {
+    fn new() -> Self {
+        EnvGuard { saved: Vec::new() }
+    }
+    fn set(&mut self, pairs: &[(&str, Option<&str>)]) {
+        for (k, v) in pairs {
+            if !self.saved.iter().any(|(key, _)| key == k) {
+                self.saved.push((k.to_string(), std::env::var_os(k)));
+            }
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.saved.drain(..) {
+            match v {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
         }
     }
 }
@@ -650,8 +893,9 @@ fn png_to_hbitmap(png: &[u8]) -> Option<(HBITMAP, i32, i32)> {
     unsafe {
         let dc = GetDC(HWND::default());
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).ok()?;
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0);
         ReleaseDC(HWND::default(), dc);
+        let bmp = bmp.ok()?;
         if bits.is_null() {
             let _ = DeleteObject(bmp);
             return None;
@@ -693,6 +937,20 @@ fn logo_icon(size: i32) -> HICON {
         let scaled =
             CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)
                 .unwrap_or_default();
+        if scaled.is_invalid() || mem_src.is_invalid() || mem_dst.is_invalid() {
+            if !mem_src.is_invalid() {
+                let _ = DeleteDC(mem_src);
+            }
+            if !mem_dst.is_invalid() {
+                let _ = DeleteDC(mem_dst);
+            }
+            ReleaseDC(HWND::default(), dc);
+            let _ = DeleteObject(bmp);
+            if !scaled.is_invalid() {
+                let _ = DeleteObject(scaled);
+            }
+            return HICON::default();
+        }
         let old_src = SelectObject(mem_src, bmp);
         let old_dst = SelectObject(mem_dst, scaled);
         SetStretchBltMode(mem_dst, HALFTONE);
@@ -813,11 +1071,11 @@ fn open_files_dialog(
 ) -> Vec<PathBuf> {
     let filt = filter_wide(filter);
     let title_w = wide(title);
-    let dir_w = initial_dir.filter(|d| d.is_dir()).map(|d| wide(&d.to_string_lossy()));
+    let dir_w = initial_dir.filter(|d| d.is_dir()).map(path_wide);
     let mut buf = vec![0u16; 65536];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
+        hwndOwner: valid_owner(owner),
         lpstrFilter: pcw(&filt),
         nFilterIndex: 1,
         lpstrFile: PWSTR(buf.as_mut_ptr()),
@@ -838,12 +1096,28 @@ fn open_files_dialog(
     if let Some(d) = &dir_w {
         ofn.lpstrInitialDir = pcw(d);
     }
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
-    if !ok.as_bool() {
+    // Retry with a bigger buffer when the selection does not fit
+    // (FNERR_BUFFERTOOSMALL) instead of silently returning nothing.
+    let ok = loop {
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok.as_bool() {
+            break true;
+        }
+        let err = unsafe { CommDlgExtendedError() };
+        if err.0 == 0x3003 && buf.len() < 1_048_576 {
+            buf = vec![0u16; buf.len() * 4];
+            ofn.lpstrFile = PWSTR(buf.as_mut_ptr());
+            ofn.nMaxFile = buf.len() as u32;
+            continue;
+        }
+        break false;
+    };
+    if !ok {
         return Vec::new();
     }
     // Multi-select: "dir\0name1\0name2\0\0"; single: full path.
-    let mut parts: Vec<String> = Vec::new();
+    // Lossless: names may contain unpaired surrogates.
+    let mut parts: Vec<PathBuf> = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
     while i < buf.len() {
@@ -851,7 +1125,7 @@ fn open_files_dialog(
             if i == start {
                 break;
             }
-            parts.push(from_wide(&buf[start..i]));
+            parts.push(path_from_wide(&buf[start..i]));
             start = i + 1;
             if start < buf.len() && buf[start] == 0 {
                 break;
@@ -860,9 +1134,9 @@ fn open_files_dialog(
         i += 1;
     }
     if parts.len() <= 1 {
-        return parts.into_iter().map(PathBuf::from).collect();
+        return parts;
     }
-    let dir = PathBuf::from(&parts[0]);
+    let dir = parts[0].clone();
     parts[1..].iter().map(|n| dir.join(n)).collect()
 }
 fn open_file_dialog(
@@ -891,7 +1165,7 @@ fn save_file_dialog(
     buf[..n].copy_from_slice(&name_w[..n]);
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
+        hwndOwner: valid_owner(owner),
         lpstrFilter: pcw(&filt),
         nFilterIndex: 1,
         lpstrFile: PWSTR(buf.as_mut_ptr()),
@@ -903,7 +1177,7 @@ fn save_file_dialog(
     };
     let ok = unsafe { GetSaveFileNameW(&mut ofn) };
     if ok.as_bool() {
-        Some(PathBuf::from(from_wide(&buf)))
+        Some(path_from_wide(&buf))
     } else {
         None
     }
@@ -912,7 +1186,7 @@ fn browse_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
     let title_w = wide(title);
     let mut display = vec![0u16; 260];
     let bi = BROWSEINFOW {
-        hwndOwner: owner,
+        hwndOwner: valid_owner(owner),
         pidlRoot: std::ptr::null_mut(),
         pszDisplayName: PWSTR(display.as_mut_ptr()),
         lpszTitle: pcw(&title_w),
@@ -930,7 +1204,7 @@ fn browse_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
         let ok = SHGetPathFromIDListW(pidl, &mut path);
         CoTaskMemFree(Some(pidl as *const c_void));
         if ok.as_bool() {
-            Some(PathBuf::from(from_wide(&path)))
+            Some(path_from_wide(&path))
         } else {
             None
         }
@@ -938,10 +1212,10 @@ fn browse_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
 }
 fn shell_open(owner: HWND, verb: &str, file: &Path) -> bool {
     let v = wide(verb);
-    let f = wide(&file.to_string_lossy());
+    let f = path_wide(file);
     unsafe {
         let r = ShellExecuteW(
-            owner,
+            valid_owner(owner),
             pcw(&v),
             pcw(&f),
             PCWSTR::null(),
@@ -960,7 +1234,7 @@ fn shell_execute_params(owner: HWND, program: &str, params: &str) -> bool {
     let params_w = wide(params);
     unsafe {
         let r = ShellExecuteW(
-            owner,
+            valid_owner(owner),
             pcw(&verb),
             pcw(&file),
             pcw(&params_w),
@@ -976,75 +1250,112 @@ fn shell_execute_params(owner: HWND, program: &str, params: &str) -> bool {
 // ---------------------------------------------------------------------------
 fn clipboard_set_text(owner: HWND, text: &str) -> bool {
     unsafe {
-        if OpenClipboard(owner).is_err() {
+        // Allocate and fill first: emptying the clipboard before the
+        // allocation succeeds would destroy its previous contents on
+        // failure, and a failed SetClipboardData must free the block
+        // (on success the system owns it).
+        let w = wide(text);
+        let bytes = match w.len().checked_mul(2) {
+            Some(b) if b <= 64 * 1024 * 1024 => b,
+            _ => return false,
+        };
+        let h = match GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        let p = GlobalLock(h);
+        if p.is_null() {
+            let _ = GlobalFree(h);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(w.as_ptr(), p as *mut u16, w.len());
+        let _ = GlobalUnlock(h);
+        if OpenClipboard(valid_owner(owner)).is_err() {
+            let _ = GlobalFree(h);
             return false;
         }
         let _ = EmptyClipboard();
-        let w = wide(text);
-        let bytes = w.len() * 2;
-        let ok = match GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) {
-            Ok(h) => {
-                let p = GlobalLock(h);
-                if p.is_null() {
-                    let _ = GlobalFree(h);
-                    false
-                } else {
-                    std::ptr::copy_nonoverlapping(w.as_ptr(), p as *mut u16, w.len());
-                    let _ = GlobalUnlock(h);
-                    SetClipboardData(CF_UNICODETEXT, HANDLE(h.0)).is_ok()
-                }
-            }
-            Err(_) => false,
-        };
+        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(h.0)).is_ok();
+        if !ok {
+            let _ = GlobalFree(h);
+        }
         let _ = CloseClipboard();
         ok
     }
 }
 fn clipboard_set_files(owner: HWND, files: &[PathBuf]) -> bool {
     unsafe {
-        if OpenClipboard(owner).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
         let mut payload: Vec<u16> = Vec::new();
         for f in files {
-            payload.extend(f.to_string_lossy().encode_utf16());
+            // Lossless (no trailing NUL from path_wide; add our own).
+            let w = path_wide(f);
+            payload.extend_from_slice(&w[..w.len().saturating_sub(1)]);
             payload.push(0);
         }
         payload.push(0);
         let header = std::mem::size_of::<DROPFILES>();
-        let total = header + payload.len() * 2;
-        let ok = match GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total) {
-            Ok(h) => {
-                let p = GlobalLock(h) as *mut u8;
-                if p.is_null() {
-                    let _ = GlobalFree(h);
-                    false
-                } else {
-                    let df = DROPFILES {
-                        pFiles: header as u32,
-                        pt: POINT { x: 0, y: 0 },
-                        fNC: false.into(),
-                        fWide: true.into(),
-                    };
-                    std::ptr::copy_nonoverlapping(
-                        &df as *const DROPFILES as *const u8,
-                        p,
-                        header,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        payload.as_ptr(),
-                        p.add(header) as *mut u16,
-                        payload.len(),
-                    );
-                    let _ = GlobalUnlock(h);
-                    SetClipboardData(CF_HDROP, HANDLE(h.0)).is_ok()
-                }
-            }
-            Err(_) => false,
+        let total = match payload
+            .len()
+            .checked_mul(2)
+            .and_then(|b| b.checked_add(header))
+        {
+            Some(t) if t <= 64 * 1024 * 1024 => t,
+            _ => return false,
         };
+        let h = match GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total) {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            let _ = GlobalFree(h);
+            return false;
+        }
+        let df = DROPFILES {
+            pFiles: header as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: false.into(),
+            fWide: true.into(),
+        };
+        std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, p, header);
+        std::ptr::copy_nonoverlapping(
+            payload.as_ptr(),
+            p.add(header) as *mut u16,
+            payload.len(),
+        );
+        let _ = GlobalUnlock(h);
+        if OpenClipboard(valid_owner(owner)).is_err() {
+            let _ = GlobalFree(h);
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_HDROP, HANDLE(h.0)).is_ok();
+        if !ok {
+            let _ = GlobalFree(h);
+        }
         let _ = CloseClipboard();
         ok
+    }
+}
+
+/// Files from an HDROP, with count/length caps: the counts come from
+/// another process and must not drive unbounded allocations.
+fn drag_files(hdrop: HDROP) -> Vec<PathBuf> {
+    unsafe {
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None).min(4096);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, None);
+            if len == 0 || len > 32768 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let n = DragQueryFileW(hdrop, i, Some(&mut buf));
+            if n > 0 {
+                out.push(path_from_wide(&buf[..(n as usize).min(buf.len())]));
+            }
+        }
+        out
     }
 }
 fn clipboard_get_files(owner: HWND) -> Vec<PathBuf> {
@@ -1062,21 +1373,12 @@ fn clipboard_get_files(owner: HWND) -> Vec<PathBuf> {
             }
             return Vec::new();
         }
-        if OpenClipboard(owner).is_err() {
+        if OpenClipboard(valid_owner(owner)).is_err() {
             return Vec::new();
         }
         let mut out = Vec::new();
         if let Ok(handle) = GetClipboardData(CF_HDROP) {
-            let hdrop = HDROP(handle.0);
-            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-            for i in 0..count {
-                let len = DragQueryFileW(hdrop, i, None);
-                let mut buf = vec![0u16; len as usize + 1];
-                let n = DragQueryFileW(hdrop, i, Some(&mut buf));
-                if n > 0 {
-                    out.push(PathBuf::from(from_wide(&buf)));
-                }
-            }
+            out = drag_files(HDROP(handle.0));
         }
         let _ = CloseClipboard();
         out
@@ -1084,7 +1386,7 @@ fn clipboard_get_files(owner: HWND) -> Vec<PathBuf> {
 }
 fn clipboard_get_text(owner: HWND) -> Option<String> {
     unsafe {
-        if OpenClipboard(owner).is_err() {
+        if OpenClipboard(valid_owner(owner)).is_err() {
             return None;
         }
         let mut result = None;
@@ -1145,6 +1447,17 @@ struct App {
     icon_cache: HashMap<String, i32>,
     type_cache: HashMap<String, String>,
     last_dir: PathBuf,
+    /// Raw values behind the tree listbox labels (labels alone do not
+    /// round-trip: a folder named like the archive looked like root).
+    tree_items: Vec<String>,
+    /// Modal dialogs currently up; main window must not close under one.
+    modal_depth: usize,
+    /// Suppress LVN_ITEMCHANGED handling while we mutate the list
+    /// ourselves: SendMessage re-enters the wndproc synchronously and
+    /// would otherwise create a second &mut App aliasing the first.
+    notify_suppress: usize,
+    layout_depth: usize,
+    closing: bool,
 }
 
 impl App {
@@ -1165,11 +1478,25 @@ impl App {
             current_dir: String::new(),
             flat: extra_get("flat_view").as_deref() == Some("1"),
             details: extra_get("details_view").as_deref() != Some("0"),
-            sort_col: 0,
-            sort_asc: true,
+            sort_col: extra_get("sort_col")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(5),
+            sort_asc: extra_get("sort_asc").as_deref() != Some("0"),
             col_widths: [260, 90, 90, 130, 130, 90],
-            col_visible: [true; 6],
-            tree_mode: 0,
+            col_visible: {
+                let saved = extra_get("col_visible").unwrap_or_default();
+                let mut vis = [true; 6];
+                for (i, c) in saved.chars().take(6).enumerate() {
+                    vis[i] = c != '0';
+                }
+                vis[0] = true;
+                vis
+            },
+            tree_mode: extra_get("tree_mode")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+                .clamp(0, 2),
             favorites: load_lines(&favorites_path()),
             history: load_lines(&history_path()),
             drives: Vec::new(),
@@ -1182,6 +1509,11 @@ impl App {
             icon_cache: HashMap::new(),
             type_cache: HashMap::new(),
             last_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            tree_items: Vec::new(),
+            modal_depth: 0,
+            notify_suppress: 0,
+            layout_depth: 0,
+            closing: false,
         }
     }
     fn has_archive(&self) -> bool {
@@ -1190,7 +1522,8 @@ impl App {
     fn selected_indices(&self) -> Vec<usize> {
         let mut out = Vec::new();
         let mut i = send(self.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED);
-        while i >= 0 {
+        // Bounded by the row count: a stale list handle must not loop.
+        while i >= 0 && out.len() <= self.rows.len() {
             out.push(i as usize);
             i = send(self.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED);
         }
@@ -1233,9 +1566,11 @@ impl App {
         );
     }
     fn select_all(&mut self, select: bool) {
+        self.notify_suppress += 1;
         for i in 0..self.rows.len() {
             self.select_index(i, select, false);
         }
+        self.notify_suppress -= 1;
         self.update_status();
         self.update_enablement();
     }
@@ -1266,8 +1601,8 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
         };
         let _ = InitCommonControlsEx(&icc);
 
-        register_class(MAIN_CLASS, Some(main_wndproc));
-        register_class(DLG_CLASS, Some(dlg_wndproc));
+        let main_icons = register_class(MAIN_CLASS, Some(main_wndproc));
+        let dlg_icons = register_class(DLG_CLASS, Some(dlg_wndproc));
 
         let app = Box::new(App::new());
         let app_ptr = Box::into_raw(app);
@@ -1291,8 +1626,17 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
             HMENU::default(),
             hinst(),
             Some(app_ptr as *const c_void),
-        )
-        .map_err(|e| io::Error::other(format!("CreateWindowExW failed: {e}")))?;
+        );
+        let hwnd = match hwnd {
+            Ok(h) => h,
+            Err(e) => {
+                // Reclaim the App and clear the thread-local instead of
+                // leaking both and leaving a stale MAIN pointer.
+                MAIN.with(|m| m.set(std::ptr::null_mut()));
+                let _ = Box::from_raw(app_ptr);
+                return Err(io::Error::other(format!("CreateWindowExW failed: {e}")));
+            }
+        };
 
         (*app_ptr).hwnd = hwnd;
         DragAcceptFiles(hwnd, true);
@@ -1316,8 +1660,18 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
             DispatchMessageW(&msg);
         }
         // Reclaim the App box (window already destroyed).
-        let _ = Box::from_raw(app_ptr);
         MAIN.with(|m| m.set(std::ptr::null_mut()));
+        let _ = Box::from_raw(app_ptr);
+        for name in [MAIN_CLASS, DLG_CLASS] {
+            let name_w = wide(name);
+            let _ = UnregisterClassW(pcw(&name_w), hinst());
+        }
+        for icon in main_icons.into_iter().chain(dlg_icons) {
+            if !icon.is_invalid() {
+                let _ = DestroyIcon(icon);
+            }
+        }
+        CoUninitialize();
         Ok(())
     }
 }
@@ -1325,7 +1679,7 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
 fn register_class(
     name: &str,
     proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
-) {
+) -> [HICON; 2] {
     let name_w = wide(name);
     unsafe {
         let cursor = LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default();
@@ -1345,7 +1699,17 @@ fn register_class(
             lpszClassName: pcw(&name_w),
             hIconSm: icon_sm,
         };
-        let _ = RegisterClassExW(&wc);
+        if RegisterClassExW(&wc) == 0 {
+            // Already registered (or failed): icons are ours to free.
+            if !icon.is_invalid() {
+                let _ = DestroyIcon(icon);
+            }
+            if !icon_sm.is_invalid() {
+                let _ = DestroyIcon(icon_sm);
+            }
+            return [HICON::default(), HICON::default()];
+        }
+        [icon, icon_sm]
     }
 }
 
@@ -1418,12 +1782,16 @@ fn build_menu(items: &[MenuItem]) -> HMENU {
                 MenuItem::Sub(caption, sub) => {
                     let submenu = build_menu(sub);
                     let c = wide(caption);
-                    let _ = AppendMenuW(
+                    if AppendMenuW(
                         menu,
                         MF_STRING | MF_POPUP,
                         submenu.0 as usize,
                         pcw(&c),
-                    );
+                    )
+                    .is_err()
+                    {
+                        let _ = DestroyMenu(submenu);
+                    }
                 }
             }
         }
@@ -1559,7 +1927,9 @@ fn build_main_menu(app: &mut App) -> HMENU {
         ] {
             let sub = build_menu(&items);
             let c = wide(caption);
-            let _ = AppendMenuW(bar, MF_STRING | MF_POPUP, sub.0 as usize, pcw(&c));
+            if AppendMenuW(bar, MF_STRING | MF_POPUP, sub.0 as usize, pcw(&c)).is_err() {
+                let _ = DestroyMenu(sub);
+            }
         }
         // Remember dynamic submenus: File>Change drive (pos 4), File>Recent
         // (pos 5), Favorites (bar pos 3).
@@ -1586,8 +1956,10 @@ fn rebuild_favorites_menu(app: &mut App) {
         let _ = AppendMenuW(app.fav_menu, MF_STRING, cmd::FAV_ORGANIZE as usize, pcw(&c));
         if !app.favorites.is_empty() {
             let _ = AppendMenuW(app.fav_menu, MF_SEPARATOR, 0, PCWSTR::null());
-            for (i, fav) in app.favorites.clone().iter().enumerate() {
-                let c = wide(fav);
+            // Cap at the id range size (100) so ids cannot collide
+            // with the drive/recent ranges.
+            for (i, fav) in app.favorites.clone().iter().take(100).enumerate() {
+                let c = wide(&path_from_storage(fav).display().to_string());
                 let _ = AppendMenuW(
                     app.fav_menu,
                     MF_STRING,
@@ -1631,7 +2003,7 @@ fn rebuild_recent_menu(app: &mut App) {
             return;
         }
         for (i, h) in app.history.clone().iter().take(12).enumerate() {
-            let c = wide(h);
+            let c = wide(&path_from_storage(h).display().to_string());
             let _ = AppendMenuW(
                 app.recent_menu,
                 MF_STRING,
@@ -1664,12 +2036,8 @@ impl App {
                 let _ = DeleteObject(bmp);
             }
         }
-        if !self.toolbar_imagelist.is_invalid() {
-            unsafe {
-                let _ = ImageList_Destroy(self.toolbar_imagelist);
-            }
-            self.toolbar_imagelist = HIMAGELIST::default();
-        }
+        let old_imagelist = self.toolbar_imagelist;
+        self.toolbar_imagelist = HIMAGELIST::default();
         let override_set: u32 = extra_get("toolbar_size_set")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -1683,13 +2051,31 @@ impl App {
             let il = ImageList_Create(iw, ih, ILC_COLOR32 | ILC_MASK, 8, 0);
             self.toolbar_imagelist = il;
             for (png_id, _, _) in TOOLBAR_BUTTONS {
-                if let Some((bmp, _, _)) = png_to_hbitmap(toolbar_png(*png_id, size_set)) {
-                    let _ = ImageList_Add(il, bmp, HBITMAP::default());
-                    self.toolbar_bitmaps.push(bmp);
+                match png_to_hbitmap(toolbar_png(*png_id, size_set)) {
+                    Some((bmp, _, _)) => {
+                        let _ = ImageList_Add(il, bmp, HBITMAP::default());
+                        self.toolbar_bitmaps.push(bmp);
+                    }
+                    None => {
+                        // Pad with a blank so later button image indices
+                        // do not shift onto the wrong artwork.
+                        let blank = windows::Win32::Graphics::Gdi::CreateBitmap(
+                            iw, ih, 1, 32, None,
+                        );
+                        if !blank.is_invalid() {
+                            let _ = ImageList_Add(il, blank, HBITMAP::default());
+                            self.toolbar_bitmaps.push(blank);
+                        }
+                    }
                 }
             }
             send(self.toolbar, TB_BUTTONSTRUCTSIZE, std::mem::size_of::<TBBUTTON>(), 0);
             send(self.toolbar, TB_SETIMAGELIST, 0, il.0 as isize);
+            // Destroy the old imagelist only after the toolbar no
+            // longer references it.
+            if !old_imagelist.is_invalid() && old_imagelist != il {
+                let _ = ImageList_Destroy(old_imagelist);
+            }
             // Button: icon plus label underneath (no TBSTYLE_LIST).
             let bw = iw + scale(18, self.dpi);
             let bh = ih + scale(24, self.dpi);
@@ -1743,11 +2129,7 @@ impl App {
     }
 
     fn build_list_imagelist(&mut self) {
-        if !self.list_imagelist.is_invalid() {
-            unsafe {
-                let _ = ImageList_Destroy(self.list_imagelist);
-            }
-        }
+        let old = self.list_imagelist;
         self.icon_cache.clear();
         let size = scale(16, self.dpi).max(16);
         unsafe {
@@ -1758,6 +2140,9 @@ impl App {
                 1, // LVSIL_SMALL
                 self.list_imagelist.0 as isize,
             );
+            if !old.is_invalid() && old != self.list_imagelist {
+                let _ = ImageList_Destroy(old);
+            }
         }
     }
     fn icon_index(&mut self, name: &str, is_dir: bool) -> i32 {
@@ -1895,6 +2280,24 @@ impl App {
         self.build_toolbar();
         self.build_list_imagelist();
         self.insert_columns();
+        self.apply_column_visibility();
+        if !self.details {
+            // Persisted list view: apply the style now, not only when
+            // the menu item is clicked again.
+            let style = unsafe {
+                GetWindowLongPtrW(
+                    self.list,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                )
+            };
+            unsafe {
+                SetWindowLongPtrW(
+                    self.list,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                    (style & !(LVS_REPORT as isize)) | LVS_LIST as isize,
+                );
+            }
+        }
         self.layout();
         self.refresh_rows();
     }
@@ -1961,6 +2364,16 @@ impl App {
     }
 
     fn layout(&mut self) {
+        // MoveWindow can synchronously re-enter via WM_SIZE; a second
+        // &mut App would alias this one.
+        if self.layout_depth > 0 {
+            return;
+        }
+        self.layout_depth += 1;
+        self.layout_inner();
+        self.layout_depth -= 1;
+    }
+    fn layout_inner(&mut self) {
         unsafe {
             let mut rc = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -2091,6 +2504,13 @@ impl App {
                 }
             }
         }
+        // Collapse exact duplicate entries: selection/extract/delete
+        // are name-based, so showing the same name twice only creates
+        // rows that cannot be acted on independently.
+        {
+            let mut seen: HashSet<(String, bool)> = HashSet::new();
+            rows.retain(|r| seen.insert((r.info.name.clone(), r.info.is_dir)));
+        }
         let col = self.sort_col;
         let asc = self.sort_asc;
         let folders_first = extra_get("folders_first").as_deref() != Some("0");
@@ -2134,6 +2554,9 @@ impl App {
 
     fn refresh_rows(&mut self) {
         self.rows = self.visible_rows();
+        // List mutations synchronously notify; suppress handling so
+        // the wndproc does not alias this &mut App.
+        self.notify_suppress += 1;
         send(self.list, LVM_DELETEALLITEMS, 0, 0);
         // Precompute type names / icons (needs &mut self).
         let mut cells: Vec<[String; 6]> = Vec::with_capacity(self.rows.len());
@@ -2176,6 +2599,7 @@ impl App {
                 send(self.list, LVM_SETITEMW, 0, &sub_item as *const LVITEMW as isize);
             }
         }
+        self.notify_suppress -= 1;
         self.update_title();
         self.update_address();
         self.update_status();
@@ -2235,13 +2659,9 @@ impl App {
             if e.is_dir {
                 continue;
             }
-            let hit = selected.iter().any(|r| {
-                if r.info.is_dir {
-                    e.name.starts_with(r.info.name.as_str())
-                } else {
-                    e.name == r.info.name
-                }
-            });
+            let hit = selected
+                .iter()
+                .any(|r| entry_matches_row(e, &r.info.name, r.info.is_dir));
             if hit && counted.insert(e.name.as_str()) {
                 total += e.size;
             }
@@ -2391,6 +2811,7 @@ impl App {
             v
         } else {
             let mut dirs: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
             for e in &self.entries {
                 let mut acc = String::new();
                 for part in e.name.trim_end_matches('/').split('/') {
@@ -2399,7 +2820,7 @@ impl App {
                     }
                     acc.push_str(part);
                     let with_slash = format!("{acc}/");
-                    if e.name.starts_with(&with_slash) && !dirs.contains(&with_slash) {
+                    if e.name.starts_with(&with_slash) && seen.insert(with_slash.clone()) {
                         dirs.push(with_slash);
                     }
                 }
@@ -2427,8 +2848,10 @@ impl App {
             let w = wide(&label);
             send(self.tree, LB_ADDSTRING, 0, w.as_ptr() as isize);
         }
-        // Stash raw values in the App via a side file is overkill; the
-        // labels themselves round-trip (see tree activation).
+        // Keep the raw values: labels do not round-trip (a folder named
+        // like the archive file would be mistaken for the root, and
+        // LB_GETTEXT into a fixed buffer would overflow on long labels).
+        self.tree_items = items;
     }
 }
 
@@ -2436,6 +2859,21 @@ impl App {
 // Main window procedure
 // ---------------------------------------------------------------------------
 unsafe extern "system" fn main_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // A panic must never unwind across the Win32 callback boundary.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        main_wndproc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(r) => r,
+        Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn main_wndproc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -2582,38 +3020,67 @@ unsafe extern "system" fn main_wndproc(
         }
         WM_DROPFILES => {
             let app = app_from(hwnd);
-            if !app.is_null() {
-                let hdrop = HDROP(wparam.0 as *mut c_void);
-                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-                let mut files = Vec::new();
-                for i in 0..count {
-                    let len = DragQueryFileW(hdrop, i, None);
-                    let mut buf = vec![0u16; len as usize + 1];
-                    if DragQueryFileW(hdrop, i, Some(&mut buf)) > 0 {
-                        files.push(PathBuf::from(from_wide(&buf)));
-                    }
-                }
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            if !app.is_null() && (*app).modal_depth == 0 && !(*app).closing {
+                let files = drag_files(hdrop);
                 DragFinish(hdrop);
                 handle_dropped(app, files);
+            } else {
+                DragFinish(hdrop);
             }
             LRESULT(0)
         }
         WM_CLOSE => {
+            let app = app_from(hwnd);
+            // Never destroy the main window under a modal dialog or a
+            // running worker: their owners/HWNDs would go stale and
+            // the operation would continue against a dead window.
+            if !app.is_null() && (*app).modal_depth > 0 {
+                return LRESULT(0);
+            }
+            if !app.is_null() {
+                (*app).closing = true;
+            }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             let app = app_from(hwnd);
             if !app.is_null() {
+                (*app).closing = true;
                 for bmp in (*app).toolbar_bitmaps.drain(..) {
                     let _ = DeleteObject(bmp);
                 }
+                if !(*app).toolbar_imagelist.is_invalid() {
+                    let _ = ImageList_Destroy((*app).toolbar_imagelist);
+                    (*app).toolbar_imagelist = HIMAGELIST::default();
+                }
+                if !(*app).list_imagelist.is_invalid() {
+                    let _ = ImageList_Destroy((*app).list_imagelist);
+                    (*app).list_imagelist = HIMAGELIST::default();
+                }
                 if !(*app).font.is_invalid() {
                     let _ = DeleteObject((*app).font);
+                    (*app).font = HFONT::default();
                 }
             }
             PostQuitMessage(0);
             LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            // Last message for this HWND: detach the App pointer so no
+            // later (recycled-HWND) message can reach freed state.
+            let app = app_from(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if !app.is_null() {
+                (*app).hwnd = HWND::default();
+                MAIN.with(|m| {
+                    if m.get() == app {
+                        m.set(std::ptr::null_mut());
+                    }
+                });
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ERASEBKGND => unsafe {
             let hdc = HDC(wparam.0 as *mut c_void);
@@ -2717,15 +3184,21 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) {
                     if col == (*app).sort_col {
                         (*app).sort_asc = !(*app).sort_asc;
                     } else {
-                        (*app).sort_col = col;
+                        (*app).sort_col = col.min(5);
                         (*app).sort_asc = true;
                     }
+                    extra_set(&[
+                        ("sort_col", &(*app).sort_col.to_string()),
+                        ("sort_asc", if (*app).sort_asc { "1" } else { "0" }),
+                    ]);
                     (*app).update_sort_arrow();
                     (*app).refresh_rows();
                 }
                 LVN_ITEMCHANGED => {
-                    (*app).update_status();
-                    (*app).update_enablement();
+                    if (*app).notify_suppress == 0 {
+                        (*app).update_status();
+                        (*app).update_enablement();
+                    }
                 }
                 NM_DBLCLK | NM_RETURN => {
                     let nma = &*(lparam as *const NMITEMACTIVATE);
@@ -2789,8 +3262,21 @@ fn go_up(app: *mut App) {
 /// Keyboard shortcuts, checked in the message loop before dispatch
 /// (PreTranslateMessage equivalent). Returns true when consumed.
 fn pre_translate(app: *mut App, msg: &MSG) -> bool {
+    // Shortcut handling runs operations; contain panics here too.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pre_translate_inner(app, msg)
+    }))
+    .unwrap_or(false)
+}
+
+fn pre_translate_inner(app: *mut App, msg: &MSG) -> bool {
     if app.is_null() {
         return false;
+    }
+    unsafe {
+        if (*app).closing || (*app).modal_depth > 0 {
+            return false;
+        }
     }
     if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
         return false;
@@ -2966,7 +3452,12 @@ fn address_enter(app: *mut App) {
         // Inside the open archive: "<archive>\<folder>".
         if let Some(archive) = (*app).archive.clone() {
             let archive_str = archive.to_string_lossy().into_owned();
-            if let Some(rest) = text.strip_prefix(&archive_str) {
+            // Require a path boundary after the archive name so
+            // "a.zip2\..." is not treated as inside "a.zip".
+            let rest_opt = text.strip_prefix(&archive_str).filter(|rest| {
+                rest.is_empty() || rest.starts_with('\\') || rest.starts_with('/')
+            });
+            if let Some(rest) = rest_opt {
                 let rest = rest.trim_start_matches('\\').replace('\\', "/");
                 if rest.is_empty() {
                     (*app).current_dir.clear();
@@ -3129,6 +3620,9 @@ struct DlgSpec {
     ok_text: &'static str,
     cancel_text: Option<&'static str>,
     help_button: bool,
+    /// Checked when OK is pressed; returning false keeps the dialog
+    /// open (the validator shows its own message).
+    validate: Option<Box<dyn FnMut(&DlgCtx) -> bool>>,
 }
 impl DlgSpec {
     fn new(title: &str, w_du: i32, h_du: i32) -> Self {
@@ -3144,6 +3638,7 @@ impl DlgSpec {
             ok_text: "OK",
             cancel_text: Some("Cancel"),
             help_button: false,
+            validate: None,
         }
     }
 }
@@ -3224,9 +3719,19 @@ impl DlgCtx {
         };
         let count = send(*h, LB_GETSELCOUNT, 0, 0);
         if count > 0 {
-            let mut buf = vec![0i32; count as usize];
-            send(*h, LB_GETSELITEMS, count as usize, buf.as_mut_ptr() as isize);
-            buf.into_iter().map(|i| i as usize).collect()
+            let count = (count as usize).min(100_000);
+            let mut buf = vec![-1i32; count];
+            let got = send(*h, LB_GETSELITEMS, count, buf.as_mut_ptr() as isize);
+            let got = if got < 0 {
+                0
+            } else {
+                (got as usize).min(count)
+            };
+            buf.truncate(got);
+            buf.into_iter()
+                .filter(|i| *i >= 0)
+                .map(|i| i as usize)
+                .collect()
         } else {
             let cur = send(*h, LB_GETCURSEL, 0, 0);
             if cur >= 0 {
@@ -3234,6 +3739,22 @@ impl DlgCtx {
             } else {
                 Vec::new()
             }
+        }
+    }
+    /// Listbox item text sized by LB_GETTEXTLEN first: LB_GETTEXT has
+    /// no length parameter and would overflow a fixed buffer.
+    fn list_text(&self, id: i32, index: usize) -> Option<String> {
+        let h = self.controls.get(&id)?;
+        let len = send(*h, LB_GETTEXTLEN, index, 0);
+        if len < 0 || len > 65536 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = send(*h, LB_GETTEXT, index, buf.as_mut_ptr() as isize);
+        if n < 0 {
+            None
+        } else {
+            Some(from_wide(&buf[..(n as usize).min(buf.len())]))
         }
     }
     fn enable(&self, id: i32, enabled: bool) {
@@ -3265,6 +3786,14 @@ struct DlgState {
     result: Option<DlgResult>,
     done: bool,
     callback: Option<Box<dyn FnMut(&DlgCtx, i32) -> DlgAction>>,
+    /// True while a callback/validator runs (it may open a nested
+    /// modal); commands for this dialog are ignored meanwhile so the
+    /// parent cannot be confirmed concurrently with the nested dialog.
+    in_callback: bool,
+    worker_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    worker_result:
+        std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    worker_done: bool,
 }
 
 fn run_dialog(
@@ -3274,7 +3803,61 @@ fn run_dialog(
     initial_lists: HashMap<i32, Vec<String>>,
     callback: Option<Box<dyn FnMut(&DlgCtx, i32) -> DlgAction>>,
 ) -> Option<DlgResult> {
+    run_dialog_inner(owner, spec, initial, initial_lists, callback, None).0
+}
+
+/// Run a long operation on a worker thread behind a modal progress
+/// dialog, so the UI thread never blocks inside the operation and no
+/// second operation can start concurrently. Cancel sets the flag the
+/// work closure receives; work that cannot check it (crate calls)
+/// runs to completion with the dialog showing "Cancelling...", and
+/// its result is then discarded. Returns None when cancelled.
+fn run_worker(
+    owner: HWND,
+    label: &str,
+    work: impl FnOnce(&std::sync::atomic::AtomicBool) -> Result<String, String>
+        + Send
+        + 'static,
+) -> Option<Result<String, String>> {
+    let mut spec = DlgSpec::new(label, 300, 90);
+    spec.controls = vec![ctl(
+        9003,
+        ALWAYS,
+        CtlKind::Label,
+        8,
+        12,
+        284,
+        24,
+        &format!("{label}..."),
+    )];
+    spec.ok_text = "Working";
+    spec.disabled_ids = vec![IDOK];
+    let (_, result) = run_dialog_inner(
+        owner,
+        spec,
+        DlgResult::default(),
+        HashMap::new(),
+        None,
+        Some(Box::new(work)),
+    );
+    result
+}
+
+type WorkerFn =
+    Box<dyn FnOnce(&std::sync::atomic::AtomicBool) -> Result<String, String> + Send>;
+
+fn run_dialog_inner(
+    owner: HWND,
+    spec: DlgSpec,
+    initial: DlgResult,
+    initial_lists: HashMap<i32, Vec<String>>,
+    callback: Option<Box<dyn FnMut(&DlgCtx, i32) -> DlgAction>>,
+    worker: Option<WorkerFn>,
+) -> (Option<DlgResult>, Option<Result<String, String>>) {
     unsafe {
+        // Modal owner must be a live window; fall back to the main
+        // window rather than parenting to a stale/recycled HWND.
+        let owner = valid_owner(owner);
         let dpi = if owner.is_invalid() {
             96
         } else {
@@ -3300,6 +3883,12 @@ fn run_dialog(
             result: None,
             done: false,
             callback,
+            in_callback: false,
+            worker_cancel: worker.as_ref().map(|_| {
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+            }),
+            worker_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            worker_done: false,
         });
         let state_ptr = Box::into_raw(state);
         let class_w = wide(DLG_CLASS);
@@ -3332,13 +3921,26 @@ fn run_dialog(
         let hwnd = match hwnd {
             Ok(h) => h,
             Err(_) => {
-                let _ = Box::from_raw(state_ptr);
-                return None;
+                let state = Box::from_raw(state_ptr);
+                if !state.font.is_invalid() {
+                    let _ = DeleteObject(state.font);
+                }
+                return (None, worker.map(|_| Err("cannot create dialog".to_string())));
             }
         };
         (*state_ptr).hwnd = hwnd;
-        if !owner.is_invalid() {
+        // Disable the owner only if it was enabled, and remember to
+        // restore exactly that state: a nested dialog must not
+        // re-enable its parent (or the main window) while an outer
+        // modal is still up.
+        let owner_was_enabled =
+            !owner.is_invalid() && IsWindowEnabled(owner).as_bool();
+        if owner_was_enabled {
             let _ = EnableWindow(owner, false);
+        }
+        let app = main_app();
+        if !app.is_null() {
+            (*app).modal_depth += 1;
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
@@ -3362,6 +3964,48 @@ fn run_dialog(
                 set_focus(ok);
             }
         }
+        if let Some(work) = worker {
+            let cancel = (*state_ptr)
+                .worker_cancel
+                .clone()
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+                });
+            let result_slot = (*state_ptr).worker_result.clone();
+            let dialog_hwnd = hwnd.0 as usize;
+            let spawned = std::thread::Builder::new()
+                .name("rustrar-worker".into())
+                .spawn(move || {
+                    let _ = OleInitialize(None);
+                    let result = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| work(&cancel)),
+                    )
+                    .unwrap_or_else(|_| Err("operation panicked".to_string()));
+                    let cancelled =
+                        cancel.load(std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(mut slot) = result_slot.lock() {
+                        *slot = Some(if cancelled {
+                            Err("Cancelled.".to_string())
+                        } else {
+                            result
+                        });
+                    }
+                    CoUninitialize();
+                    let _ = PostMessageW(
+                        HWND(dialog_hwnd as *mut c_void),
+                        WM_APP_WORKER_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                });
+            if let Err(e) = spawned {
+                if let Ok(mut slot) = (*state_ptr).worker_result.lock() {
+                    *slot = Some(Err(format!("cannot start worker: {e}")));
+                }
+                (*state_ptr).worker_done = true;
+                (*state_ptr).done = true;
+            }
+        }
         let mut msg = MSG::default();
         while !(*state_ptr).done {
             let r = GetMessageW(&mut msg, HWND::default(), 0, 0);
@@ -3376,7 +4020,10 @@ fn run_dialog(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if !owner.is_invalid() && IsWindow(owner).as_bool() {
+        if !app.is_null() && (*app).modal_depth > 0 {
+            (*app).modal_depth -= 1;
+        }
+        if owner_was_enabled && IsWindow(owner).as_bool() {
             let _ = EnableWindow(owner, true);
             let _ = SetForegroundWindow(owner);
         }
@@ -3387,11 +4034,36 @@ fn run_dialog(
         if !state.font.is_invalid() {
             let _ = DeleteObject(state.font);
         }
-        state.result
+        let worker_result = state
+            .worker_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        // A cancelled worker reports as None so callers do not show an
+        // error box for a user-requested cancel.
+        let worker_result = match worker_result {
+            Some(Err(e)) if e == "Cancelled." => None,
+            other => other,
+        };
+        (state.result, worker_result)
     }
 }
 
 unsafe extern "system" fn dlg_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dlg_wndproc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(r) => r,
+        Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn dlg_wndproc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -3432,12 +4104,35 @@ unsafe extern "system" fn dlg_wndproc(
             }
             LRESULT(0)
         }
+        WM_APP_WORKER_DONE => {
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
+            if !state.is_null() {
+                (*state).worker_done = true;
+                (*state).done = true;
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
+            if !state.is_null() {
+                if (*state).worker_cancel.is_some() && !(*state).worker_done {
+                    // Worker still running: request cancel and wait for
+                    // it; never detach it against a closing dialog.
+                    dlg_request_cancel(state);
+                } else {
+                    (*state).result = None;
+                    (*state).done = true;
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
             if !state.is_null() {
                 (*state).result = None;
                 (*state).done = true;
             }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)
         }
         WM_ERASEBKGND => {
@@ -3745,25 +4440,72 @@ fn dlg_collect(state: *mut DlgState) -> DlgResult {
     }
 }
 
+/// Request cancellation of a dialog's worker and show that state.
+/// The dialog stays open until the worker actually finishes.
+unsafe fn dlg_request_cancel(state: *mut DlgState) {
+    if let Some(cancel) = &(*state).worker_cancel {
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let ctx = DlgCtx {
+        hwnd: (*state).hwnd,
+        controls: (*state).controls.clone(),
+    };
+    ctx.set(9003, "Cancelling... waiting for the operation to stop safely.");
+    ctx.enable(IDCANCEL, false);
+}
+
 fn dlg_command(state: *mut DlgState, id: i32, notify: u32) {
     unsafe {
+        // While a callback runs (possibly inside a nested modal), this
+        // dialog's commands must not execute concurrently: that would
+        // alias the callback's view of the state and could confirm the
+        // parent while the nested dialog is still open.
+        if (*state).in_callback {
+            return;
+        }
         match id {
             IDOK => {
+                if (*state).worker_cancel.is_some() {
+                    return;
+                }
+                if let Some(mut validate) = (*state).spec.validate.take() {
+                    let ctx = DlgCtx {
+                        hwnd: (*state).hwnd,
+                        controls: (*state).controls.clone(),
+                    };
+                    (*state).in_callback = true;
+                    let ok = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| validate(&ctx)),
+                    )
+                    .unwrap_or(false);
+                    (*state).in_callback = false;
+                    (*state).spec.validate = Some(validate);
+                    if !ok {
+                        return;
+                    }
+                }
                 (*state).result = Some(dlg_collect(state));
                 (*state).done = true;
             }
             IDCANCEL => {
-                (*state).result = None;
-                (*state).done = true;
+                if (*state).worker_cancel.is_some() && !(*state).worker_done {
+                    dlg_request_cancel(state);
+                } else {
+                    (*state).result = None;
+                    (*state).done = true;
+                }
             }
             9001 => {
-                help_dialog((*state).hwnd);
+                (*state).in_callback = true;
+                let _ = std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| help_dialog((*state).hwnd)),
+                );
+                (*state).in_callback = false;
             }
             _ => {
                 // Buttons and listbox double-clicks / selection changes go
                 // to the callback. Edit EN_CHANGE is forwarded too so
-                // dialogs can react live (e.g. estimate on name change is
-                // not needed; wizard validation uses it).
+                // dialogs can react live.
                 let is_button = (*state)
                     .spec
                     .controls
@@ -3775,7 +4517,12 @@ fn dlg_command(state: *mut DlgState, id: i32, notify: u32) {
                             hwnd: (*state).hwnd,
                             controls: (*state).controls.clone(),
                         };
-                        let action = cb(&ctx, id);
+                        (*state).in_callback = true;
+                        let action = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| cb(&ctx, id)),
+                        )
+                        .unwrap_or(DlgAction::Stay);
+                        (*state).in_callback = false;
                         (*state).callback = Some(cb);
                         match action {
                             DlgAction::Stay => {}
@@ -3807,24 +4554,24 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             tree_activate(app);
             return;
         }
-        if id >= cmd::FAV_BASE && id < cmd::DRIVE_BASE {
+        if id >= cmd::FAV_BASE && id < cmd::FAV_BASE + 100 {
             let idx = (id - cmd::FAV_BASE) as usize;
             if let Some(fav) = (&(*app).favorites).get(idx).cloned() {
-                open_archive(app, PathBuf::from(fav));
+                open_archive(app, path_from_storage(&fav));
             }
             return;
         }
-        if id >= cmd::DRIVE_BASE && id < cmd::RECENT_BASE {
+        if id >= cmd::DRIVE_BASE && id < cmd::DRIVE_BASE + 26 {
             let idx = (id - cmd::DRIVE_BASE) as usize;
             if let Some(drive) = (&(*app).drives).get(idx).cloned() {
                 change_drive(app, &drive);
             }
             return;
         }
-        if id >= cmd::RECENT_BASE && id < cmd::RECENT_BASE + 100 {
+        if id >= cmd::RECENT_BASE && id < cmd::RECENT_BASE + 12 {
             let idx = (id - cmd::RECENT_BASE) as usize;
             if let Some(recent) = (&(*app).history).get(idx).cloned() {
-                open_archive(app, PathBuf::from(recent));
+                open_archive(app, path_from_storage(&recent));
             }
             return;
         }
@@ -3970,6 +4717,7 @@ fn set_details_view(app: *mut App, details: bool) {
 fn set_tree_mode(app: *mut App, mode: i32) {
     unsafe {
         (*app).tree_mode = if (*app).tree_mode == mode { 0 } else { mode };
+        extra_set(&[("tree_mode", &(*app).tree_mode.to_string())]);
         (*app).layout();
         (*app).refresh_tree();
         (*app).update_enablement();
@@ -3990,33 +4738,17 @@ fn tree_activate(app: *mut App) {
         if sel < 0 {
             return;
         }
-        let mut buf = vec![0u16; 1024];
-        let n = send(
-            (*app).tree,
-            LB_GETTEXT,
-            sel as usize,
-            buf.as_mut_ptr() as isize,
-        );
-        if n <= 0 {
+        // Use the raw value stored beside the label. LB_GETTEXT into a
+        // fixed buffer overflows on long labels (it has no length
+        // parameter), and a folder named like the archive file would
+        // be mistaken for the root if labels were parsed back.
+        let Some(raw) = (&(*app).tree_items).get(sel as usize).cloned() else {
             return;
-        }
-        let label = from_wide(&buf);
+        };
         if (*app).tree_mode == 1 {
-            change_drive(app, &label);
+            change_drive(app, &raw);
         } else {
-            // Archive folder label is backslash form (or archive name = root).
-            let is_root = (*app)
-                .archive
-                .as_ref()
-                .map(|p| {
-                    p.file_name().unwrap_or_default().to_string_lossy() == label
-                })
-                .unwrap_or(false);
-            (*app).current_dir = if is_root {
-                String::new()
-            } else {
-                format!("{}/", label.replace('\\', "/").trim_end_matches('/'))
-            };
+            (*app).current_dir = raw;
             (*app).flat = false;
             (*app).refresh_rows();
         }
@@ -4025,8 +4757,28 @@ fn tree_activate(app: *mut App) {
 
 fn open_archive(app: *mut App, path: PathBuf) {
     unsafe {
-        match crate::list_entry_infos(&path) {
-            Ok(entries) => {
+        // Listing can block on a large/slow archive: worker thread,
+        // UI state applied afterwards on this thread.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(
+            None::<Result<Vec<crate::EntryInfo>, String>>,
+        ));
+        let slot_worker = slot.clone();
+        let path_worker = path.clone();
+        let owner = (*app).hwnd;
+        let outcome = run_worker(owner, "Opening archive", move |_cancel| {
+            let result = crate::list_entry_infos(&path_worker)
+                .map_err(|e| e.to_string());
+            if let Ok(mut s) = slot_worker.lock() {
+                *s = Some(result);
+            }
+            Ok(String::new())
+        });
+        if outcome.is_none() {
+            return; // cancelled: keep the previous archive untouched
+        }
+        let listed = slot.lock().ok().and_then(|mut s| s.take());
+        match listed {
+            Some(Ok(entries)) => {
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
                         (*app).last_dir = parent.to_path_buf();
@@ -4036,20 +4788,22 @@ fn open_archive(app: *mut App, path: PathBuf) {
                 (*app).archive = Some(path.clone());
                 (*app).current_dir.clear();
                 // History (most recent first, deduplicated, capped).
+                // Stored losslessly: a lossy key would reopen a
+                // different (replacement-char) path.
                 if extra_get("keep_history").as_deref() != Some("0") {
-                    let key = path.to_string_lossy().into_owned();
+                    let key = path_to_storage(&path);
                     (*app).history.retain(|h| h != &key);
                     (*app).history.insert(0, key);
                     let cap: usize = extra_get("history_size")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(24);
-                    (*app).history.truncate(cap.max(1));
+                    (*app).history.truncate(cap.clamp(1, 100));
                     let _ = save_lines(&history_path(), &(*app).history);
                 }
                 log_line(&format!("Opened {}", path.display()));
                 (*app).refresh_rows();
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 // Never keep the previous archive loaded on failure:
                 // Extract/Test would silently act on the old archive.
                 (*app).archive = None;
@@ -4061,6 +4815,7 @@ fn open_archive(app: *mut App, path: PathBuf) {
                     &format!("Cannot open {}:\n{e}", path.display()),
                 );
             }
+            None => {}
         }
     }
 }
@@ -4098,17 +4853,39 @@ fn save_copy(app: *mut App) {
             &name,
             "zip",
         ) {
-            if out == src {
+            if same_file(&out, &src) {
                 err_box((*app).hwnd, "The copy destination is the archive itself.");
                 return;
             }
-            // The save dialog already confirmed overwrite.
-            match std::fs::copy(&src, &out) {
-                Ok(_) => {
-                    log_line(&format!("Saved copy {} -> {}", src.display(), out.display()));
-                    info_box((*app).hwnd, &format!("Saved {}", out.display()));
+            // The save dialog already confirmed overwrite. Copy via a
+            // unique sibling temp + rename so a failure/cancel cannot
+            // leave a truncated destination behind.
+            let owner = (*app).hwnd;
+            let out_worker = out.clone();
+            let outcome = run_worker(owner, "Saving archive copy", move |cancel| {
+                let tmp = unique_sibling_temp(&out_worker, "copy");
+                let result = std::fs::copy(&src, &tmp)
+                    .map_err(|e| format!("Save failed: {e}"))
+                    .and_then(|_| {
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err("Cancelled.".to_string());
+                        }
+                        std::fs::rename(&tmp, &out_worker)
+                            .map_err(|e| format!("Save failed: {e}"))
+                    });
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
                 }
-                Err(e) => err_box((*app).hwnd, &format!("Save failed: {e}")),
+                result.map(|()| format!("Saved {}", out_worker.display()))
+            });
+            match outcome {
+                Some(Ok(message)) => {
+                    log_line(&message);
+                    info_box((*app).hwnd, &message);
+                }
+                Some(Err(e)) => err_box((*app).hwnd, &e),
+                None => {}
             }
         }
     }
@@ -4117,9 +4894,11 @@ fn save_copy(app: *mut App) {
 fn invert_selection(app: *mut App) {
     unsafe {
         let selected: HashSet<usize> = (*app).selected_indices().into_iter().collect();
+        (*app).notify_suppress += 1;
         for i in 0..(*app).rows.len() {
             (*app).select_index(i, !selected.contains(&i), false);
         }
+        (*app).notify_suppress -= 1;
         (*app).update_status();
         (*app).update_enablement();
     }
@@ -4168,6 +4947,7 @@ fn select_group_dialog(app: *mut App, select: bool) {
                 return;
             }
             let mut hits = 0usize;
+            (*app).notify_suppress += 1;
             for i in 0..(*app).rows.len() {
                 let row = (&(*app).rows)[i].clone();
                 if row.info.is_dir && !folders {
@@ -4180,6 +4960,7 @@ fn select_group_dialog(app: *mut App, select: bool) {
                     hits += 1;
                 }
             }
+            (*app).notify_suppress -= 1;
             (*app).update_status();
             (*app).update_enablement();
             log_line(&format!("{title} {pattern}: {hits} rows"));
@@ -4188,6 +4969,7 @@ fn select_group_dialog(app: *mut App, select: bool) {
 }
 
 // --- extraction -------------------------------------------------------------
+#[derive(Clone)]
 struct ExtractOpts {
     dest: PathBuf,
     update_mode: usize, // 0 replace, 1 update, 2 freshen
@@ -4196,29 +4978,148 @@ struct ExtractOpts {
     keep_broken: bool,
     display_explorer: bool,
     selected_only: bool,
+    /// Explicit entry names (file-mask extraction). When set, exactly
+    /// these entries are extracted; the view/selection is untouched.
+    selected_names: Option<Vec<String>>,
+    /// Password for this extraction only; restored afterwards.
+    password: Option<String>,
+}
+fn safe_component(part: &str) -> bool {
+    if part.is_empty() || part == "." || part == ".." {
+        return false;
+    }
+    // Windows strips trailing dots/spaces, so ".. ", "...", "foo." and
+    // "foo " would normalize into traversal or a different name.
+    if part.ends_with('.') || part.ends_with(' ') {
+        return false;
+    }
+    if part
+        .chars()
+        .any(|c| (c as u32) < 0x20 || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !(stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit()
+        && stem.as_bytes()[3] != b'0')
 }
 fn safe_target(dest: &Path, entry_name: &str, keep_paths: bool) -> Option<PathBuf> {
     let name = entry_name.replace('\\', "/");
     let rel: Vec<&str> = if keep_paths {
         name.split('/').collect()
     } else {
-        vec![name.rsplit('/').next().unwrap_or("")]
+        vec![name.trim_end_matches('/').rsplit('/').next().unwrap_or("")]
     };
     let mut out = dest.to_path_buf();
+    let mut pushed = 0usize;
     for part in rel {
         if part.is_empty() || part == "." {
             continue;
         }
-        if part == ".." || part.contains(':') {
+        if !safe_component(part) {
             return None;
         }
         out.push(part);
+        pushed += 1;
     }
-    if out == dest {
+    if pushed == 0 {
         None
     } else {
         Some(out)
     }
+}
+/// Create target's parent directories one component at a time under
+/// dest, refusing to pass through a symlink/junction at any level,
+/// and verify the canonical parent stays inside canonical dest.
+fn ensure_safe_parent(dest: &Path, target: &Path) -> io::Result<()> {
+    let dest_canon = std::fs::canonicalize(dest)?;
+    let parent = target.parent().unwrap_or(dest);
+    let rel = parent
+        .strip_prefix(dest)
+        .map_err(|_| io::Error::other("extraction target escapes destination"))?;
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if is_reparse_point(&cur) {
+                    return Err(io::Error::other(format!(
+                        "refusing to extract through link {}",
+                        cur.display()
+                    )));
+                }
+                if !md.is_dir() {
+                    return Err(io::Error::other(format!(
+                        "{} is not a folder",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(_) => {
+                std::fs::create_dir(&cur)?;
+                if is_reparse_point(&cur) {
+                    return Err(io::Error::other(format!(
+                        "refusing to extract through link {}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+    let parent_canon = std::fs::canonicalize(parent)?;
+    if !parent_canon.starts_with(&dest_canon) {
+        return Err(io::Error::other(
+            "extraction target escapes destination",
+        ));
+    }
+    Ok(())
+}
+/// Write bytes to target without ever writing through a final
+/// symlink/junction and without truncating an existing file until the
+/// new content is complete (unique sibling temp + rename).
+fn write_entry_file(dest: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    ensure_safe_parent(dest, target)?;
+    if let Ok(md) = std::fs::symlink_metadata(target) {
+        if is_reparse_point(target) {
+            return Err(io::Error::other(format!(
+                "refusing to write through link {}",
+                target.display()
+            )));
+        }
+        if md.is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is a folder",
+                target.display()
+            )));
+        }
+    }
+    let tmp = unique_sibling_temp(target, "extract");
+    let result = (|| -> io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if is_reparse_point(target) {
+            return Err(io::Error::other(format!(
+                "refusing to write through link {}",
+                target.display()
+            )));
+        }
+        std::fs::rename(&tmp, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 fn file_mtime_string(path: &Path) -> String {
     let secs = std::fs::metadata(path)
@@ -4230,7 +5131,9 @@ fn file_mtime_string(path: &Path) -> String {
     crate::fmt_unix_time(secs)
 }
 fn unique_target(target: &Path) -> PathBuf {
-    if !target.exists() {
+    // symlink_metadata, not exists(): a broken symlink still occupies
+    // the name and must not be written through.
+    if std::fs::symlink_metadata(target).is_err() {
         return target.to_path_buf();
     }
     let parent = target.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -4241,45 +5144,45 @@ fn unique_target(target: &Path) -> PathBuf {
         .unwrap_or_default();
     for n in 1..10000 {
         let candidate = parent.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
     target.to_path_buf()
 }
-fn do_extract(app: *mut App, opts: ExtractOpts) {
+fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
     unsafe {
-        let Some(archive) = require_archive(app) else { return };
-        // Which entries?
+        let Some(archive) = require_archive(app) else { return false };
+        // Which entries? Selected-only with an empty selection is an
+        // error, never a silent whole-archive extraction.
         let selected = (*app).selected_rows();
-        let use_selected = opts.selected_only && !selected.is_empty();
-        let entries: Vec<crate::EntryInfo> = if use_selected {
-            (*app)
-                .entries
-                .iter()
-                .filter(|e| {
-                    !e.is_dir
-                        && selected.iter().any(|r| {
-                            if r.info.is_dir {
-                                e.name.starts_with(r.info.name.as_str())
-                            } else {
-                                e.name == r.info.name
-                            }
-                        })
-                })
-                .cloned()
-                .collect()
-        } else {
-            (*app)
-                .entries
-                .iter()
-                .filter(|e| !e.is_dir)
-                .cloned()
-                .collect()
-        };
+        let use_selected = opts.selected_only || opts.selected_names.is_some();
+        if opts.selected_only && opts.selected_names.is_none() && selected.is_empty() {
+            err_box((*app).hwnd, "Select files to extract first.");
+            return false;
+        }
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let entries: Vec<crate::EntryInfo> = (*app)
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .filter(|e| {
+                if let Some(names) = &opts.selected_names {
+                    names.iter().any(|n| n == &e.name)
+                } else if use_selected {
+                    selected
+                        .iter()
+                        .any(|r| entry_matches_row(e, &r.info.name, r.info.is_dir))
+                } else {
+                    true
+                }
+            })
+            .filter(|e| seen_names.insert(e.name.clone()))
+            .cloned()
+            .collect();
         if entries.is_empty() {
             err_box((*app).hwnd, "There are no files to extract.");
-            return;
+            return false;
         }
         // Overwrite "ask": one confirmation naming the collision count.
         let mut overwrite = opts.overwrite.clone();
@@ -4288,7 +5191,7 @@ fn do_extract(app: *mut App, opts: ExtractOpts) {
                 .iter()
                 .filter(|e| {
                     safe_target(&opts.dest, &e.name, opts.keep_paths)
-                        .map(|t| t.exists())
+                        .map(|t| std::fs::symlink_metadata(&t).is_ok())
                         .unwrap_or(false)
                 })
                 .count();
@@ -4305,7 +5208,7 @@ fn do_extract(app: *mut App, opts: ExtractOpts) {
                 match answer {
                     IDYES => overwrite = "overwrite".into(),
                     IDNO => overwrite = "skip".into(),
-                    _ => return,
+                    _ => return false,
                 }
             } else {
                 overwrite = "overwrite".into();
@@ -4316,66 +5219,96 @@ fn do_extract(app: *mut App, opts: ExtractOpts) {
                 (*app).hwnd,
                 &format!("Cannot create {}: {e}", opts.dest.display()),
             );
-            return;
+            return false;
         }
-        // Fast path: whole archive, replace mode -> crate::extract with
-        // the overwrite mode in the environment.
-        let result: Result<String, String> =
+        let owner = (*app).hwnd;
+        let dest_display = opts.dest.clone();
+        let display_explorer = opts.display_explorer;
+        let outcome = run_worker(owner, "Extracting", move |cancel| {
+            // Env is process-global: guard restores overwrite/EP and
+            // any dialog password on every exit, and the modal worker
+            // prevents a concurrent operation from racing it.
+            let mut guard = EnvGuard::new();
+            guard.set(&[
+                ("RUSTAR_OVERWRITE", Some(overwrite.as_str())),
+                ("RUSTAR_EP", Some(if opts.keep_paths { "0" } else { "1" })),
+            ]);
+            if let Some(pw) = &opts.password {
+                guard.set(&[("RUSTAR_PASSWORD", Some(pw.as_str()))]);
+            }
             if !use_selected && opts.update_mode == 0 && !opts.keep_broken {
-                set_env(&[
-                    ("RUSTAR_OVERWRITE", Some(overwrite.as_str())),
-                    ("RUSTAR_EP", Some(if opts.keep_paths { "0" } else { "1" })),
-                ]);
-                let r = crate::extract(&archive, opts.dest.clone(), opts.keep_paths);
-                set_env(&[("RUSTAR_EP", None)]);
-                r.map(|()| format!("Extracted {} files to {}", entries.len(), opts.dest.display()))
+                crate::extract(&archive, opts.dest.clone(), opts.keep_paths)
+                    .map(|()| {
+                        format!(
+                            "Extracted {} files to {}",
+                            entries.len(),
+                            opts.dest.display()
+                        )
+                    })
                     .map_err(|e| format!("Extract failed: {e}"))
             } else {
-                extract_entries(app, &archive, &entries, &opts, &overwrite)
-            };
-        match result {
-            Ok(message) => {
+                extract_entries(&archive, &entries, &opts, &overwrite, cancel)
+            }
+        });
+        match outcome {
+            Some(Ok(message)) => {
                 log_line(&message);
                 info_box((*app).hwnd, &message);
-                if opts.display_explorer {
-                    let _ = shell_open((*app).hwnd, "explore", &opts.dest);
+                if display_explorer {
+                    let _ = shell_open((*app).hwnd, "explore", &dest_display);
                 }
+                true
             }
-            Err(message) => {
+            Some(Err(message)) => {
                 log_line(&message);
                 err_box((*app).hwnd, &message);
+                false
             }
+            None => false,
         }
     }
 }
 fn extract_entries(
-    app: *mut App,
     archive: &Path,
     entries: &[crate::EntryInfo],
     opts: &ExtractOpts,
     overwrite: &str,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<String, String> {
     let mut done = 0usize;
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for entry in entries {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Cancelled.".to_string());
+        }
+        if !seen.insert(entry.name.clone()) {
+            skipped += 1;
+            continue;
+        }
         let Some(mut target) = safe_target(&opts.dest, &entry.name, opts.keep_paths) else {
             errors.push(format!("{}: unsafe path", entry.name));
             continue;
         };
+        let target_exists = std::fs::symlink_metadata(&target).is_ok();
         // Update / freshen modes compare modification times.
-        if opts.update_mode == 2 && !target.exists() {
+        if opts.update_mode == 2 && !target_exists {
             skipped += 1;
             continue;
         }
-        if opts.update_mode != 0 && target.exists() {
+        if opts.update_mode != 0 && target_exists {
+            if is_reparse_point(&target) {
+                errors.push(format!("{}: refusing to write through link", entry.name));
+                continue;
+            }
             let existing = file_mtime_string(&target);
             if !entry.modified.is_empty() && entry.modified <= existing {
                 skipped += 1;
                 continue;
             }
         }
-        if target.exists() && opts.update_mode == 0 {
+        if target_exists && opts.update_mode == 0 {
             match overwrite {
                 "skip" => {
                     skipped += 1;
@@ -4386,34 +5319,33 @@ fn extract_entries(
             }
         }
         match crate::read_entry_bytes(archive, &entry.name) {
-            Ok(bytes) => {
-                let write = (|| -> io::Result<()> {
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&target, &bytes)
-                })();
-                match write {
-                    Ok(()) => done += 1,
-                    Err(e) => errors.push(format!("{}: {e}", entry.name)),
-                }
-            }
+            Ok(bytes) => match write_entry_file(&opts.dest, &target, &bytes) {
+                Ok(()) => done += 1,
+                Err(e) => errors.push(format!("{}: {e}", entry.name)),
+            },
             Err(e) => {
                 // Keep broken files: the crate cannot hand back partial
                 // bytes, so the file is created empty and reported, never
-                // silently dropped.
+                // silently dropped. Still never through a link.
                 if opts.keep_broken {
-                    if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                    let kept = if std::fs::symlink_metadata(&target).is_ok() {
+                        if is_reparse_point(&target) {
+                            Err(io::Error::other("refusing to write through link"))
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        write_entry_file(&opts.dest, &target, b"")
+                    };
+                    match kept {
+                        Ok(()) => {
+                            errors.push(format!("{}: {e} (broken file kept)", entry.name))
+                        }
+                        Err(ke) => errors.push(format!("{}: {e}; keep failed: {ke}", entry.name)),
                     }
-                    if !target.exists() {
-                        let _ = std::fs::write(&target, b"");
-                    }
-                    errors.push(format!("{}: {e} (broken file kept)", entry.name));
                 } else {
                     errors.push(format!("{}: {e}", entry.name));
                 }
-                let _ = app;
             }
         }
     }
@@ -4457,6 +5389,8 @@ fn extract_here(app: *mut App) {
                 keep_broken: false,
                 display_explorer: false,
                 selected_only: !(*app).selected_indices().is_empty(),
+                selected_names: None,
+                password: None,
             },
         );
     }
@@ -4465,16 +5399,51 @@ fn extract_here(app: *mut App) {
 fn do_test(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
-        match crate::test(&archive) {
-            Ok(()) => {
-                let (files, _, _) = (*app).totals();
-                let message = format!("{}: OK ({files} files)", archive.display());
+        let (files, _, _) = (*app).totals();
+        let owner = (*app).hwnd;
+        let archive_worker = archive.clone();
+        let outcome = run_worker(owner, "Testing archive", move |_cancel| {
+            crate::test(&archive_worker)
+                .map(|()| format!("{}: OK ({files} files)", archive_worker.display()))
+                .map_err(|e| format!("Test failed: {e}"))
+        });
+        match outcome {
+            Some(Ok(message)) => {
                 log_line(&message);
                 info_box((*app).hwnd, &message);
             }
-            Err(e) => err_box((*app).hwnd, &format!("Test failed: {e}")),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
+}
+/// view_entry on a worker with TMP/TEMP scoped by EnvGuard (restored
+/// afterwards instead of leaking into the process environment).
+fn view_entry_worker(
+    owner: HWND,
+    archive: PathBuf,
+    entry_name: String,
+    open: bool,
+) -> Option<Result<PathBuf, String>> {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(
+        None::<Result<PathBuf, String>>,
+    ));
+    let slot_worker = slot.clone();
+    let temp = extra_get("temp_folder").filter(|t| !t.trim().is_empty());
+    let outcome = run_worker(owner, "Opening file", move |_cancel| {
+        let mut guard = EnvGuard::new();
+        if let Some(temp) = &temp {
+            guard.set(&[("TMP", Some(temp.as_str())), ("TEMP", Some(temp.as_str()))]);
+        }
+        let result = crate::view_entry(&archive, &entry_name, open)
+            .map_err(|e| e.to_string());
+        if let Ok(mut s) = slot_worker.lock() {
+            *s = Some(result);
+        }
+        Ok(String::new())
+    });
+    let _ = outcome?;
+    slot.lock().ok().and_then(|mut s| s.take())
 }
 fn selected_file(app: *mut App) -> Option<Row> {
     unsafe {
@@ -4497,17 +5466,12 @@ fn do_view(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
         let Some(row) = selected_file(app) else { return };
-        if let Some(temp) = extra_get("temp_folder") {
-            if !temp.is_empty() {
-                std::env::set_var("TMP", &temp);
-                std::env::set_var("TEMP", &temp);
-            }
-        }
         let viewer = extra_get("viewer_program").unwrap_or_default();
         let internal = extra_get("internal_viewer").as_deref() != Some("0");
+        let owner = (*app).hwnd;
         if !internal && !viewer.is_empty() {
-            match crate::view_entry(&archive, &row.info.name, false) {
-                Ok(out) => {
+            match view_entry_worker(owner, archive, row.info.name.clone(), false) {
+                Some(Ok(out)) => {
                     if shell_execute_params(
                         (*app).hwnd,
                         &viewer,
@@ -4521,13 +5485,17 @@ fn do_view(app: *mut App) {
                         );
                     }
                 }
-                Err(e) => err_box((*app).hwnd, &format!("View failed: {e}")),
+                Some(Err(e)) => err_box((*app).hwnd, &format!("View failed: {e}")),
+                None => {}
             }
             return;
         }
-        match crate::view_entry(&archive, &row.info.name, true) {
-            Ok(out) => log_line(&format!("Viewed {} -> {}", row.info.name, out.display())),
-            Err(e) => err_box((*app).hwnd, &format!("View failed: {e}")),
+        match view_entry_worker(owner, archive, row.info.name.clone(), true) {
+            Some(Ok(out)) => {
+                log_line(&format!("Viewed {} -> {}", row.info.name, out.display()))
+            }
+            Some(Err(e)) => err_box((*app).hwnd, &format!("View failed: {e}")),
+            None => {}
         }
     }
 }
@@ -4539,7 +5507,12 @@ fn do_delete(app: *mut App) {
             err_box((*app).hwnd, "Select entries to delete.");
             return;
         }
-        let names: Vec<String> = rows.iter().map(|r| r.info.name.clone()).collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let names: Vec<String> = rows
+            .iter()
+            .map(|r| r.info.name.clone())
+            .filter(|n| seen.insert(n.clone()))
+            .collect();
         let listing = rows
             .iter()
             .take(12)
@@ -4562,12 +5535,27 @@ fn do_delete(app: *mut App) {
         ) {
             return;
         }
-        match crate::delete_entries(&archive, &names) {
-            Ok(()) => {
-                log_line(&format!("Deleted {} entries from {}", names.len(), archive.display()));
+        let owner = (*app).hwnd;
+        let archive_worker = archive.clone();
+        let names_worker = names.clone();
+        let outcome = run_worker(owner, "Deleting entries", move |_cancel| {
+            crate::delete_entries(&archive_worker, &names_worker)
+                .map(|()| {
+                    format!(
+                        "Deleted {} entries from {}",
+                        names_worker.len(),
+                        archive_worker.display()
+                    )
+                })
+                .map_err(|e| format!("Delete failed: {e}"))
+        });
+        match outcome {
+            Some(Ok(message)) => {
+                log_line(&message);
                 open_archive(app, archive);
             }
-            Err(e) => err_box((*app).hwnd, &format!("Delete failed: {e}")),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -4592,17 +5580,40 @@ fn do_rename(app: *mut App) {
         initial
             .text
             .insert(101, row.info.name.trim_end_matches('/').to_string());
+        spec.validate = Some(Box::new(|ctx: &DlgCtx| {
+            let name = ctx.get(101);
+            let name = name.trim();
+            let ok = !name.is_empty()
+                && name
+                    .replace('\\', "/")
+                    .split('/')
+                    .all(|p| p == "." || safe_component(p));
+            if !ok {
+                err_box(ctx.hwnd, "Enter a valid entry name (no .., trailing dot/space, or reserved names).");
+            }
+            ok
+        }));
         if let Some(result) = run_dialog((*app).hwnd, spec, initial, HashMap::new(), None) {
             let new_name = result.get(101).trim().to_string();
             if new_name.is_empty() || new_name == row.info.name.trim_end_matches('/') {
                 return;
             }
-            match crate::rename_entry(&archive, &row.info.name, &new_name) {
-                Ok(()) => {
-                    log_line(&format!("Renamed {} -> {new_name}", row.info.name));
+            let owner = (*app).hwnd;
+            let archive_worker = archive.clone();
+            let old_name = row.info.name.clone();
+            let new_worker = new_name.clone();
+            let outcome = run_worker(owner, "Renaming entry", move |_cancel| {
+                crate::rename_entry(&archive_worker, &old_name, &new_worker)
+                    .map(|()| format!("Renamed {old_name} -> {new_worker}"))
+                    .map_err(|e| format!("Rename failed: {e}"))
+            });
+            match outcome {
+                Some(Ok(message)) => {
+                    log_line(&message);
                     open_archive(app, archive);
                 }
-                Err(e) => err_box((*app).hwnd, &format!("Rename failed: {e}")),
+                Some(Err(e)) => err_box((*app).hwnd, &e),
+                None => {}
             }
         }
     }
@@ -4612,8 +5623,9 @@ fn do_print(app: *mut App) {
         let Some(archive) = require_archive(app) else { return };
         let Some(row) = selected_file(app) else { return };
         // Extract to a temp file, then ShellExecute "print".
-        match crate::view_entry(&archive, &row.info.name, false) {
-            Ok(out) => {
+        let owner = (*app).hwnd;
+        match view_entry_worker(owner, archive, row.info.name.clone(), false) {
+            Some(Ok(out)) => {
                 if shell_open((*app).hwnd, "print", &out) {
                     log_line(&format!("Printed {}", row.info.name));
                 } else {
@@ -4623,16 +5635,29 @@ fn do_print(app: *mut App) {
                     );
                 }
             }
-            Err(e) => err_box((*app).hwnd, &format!("Print failed: {e}")),
+            Some(Err(e)) => err_box((*app).hwnd, &format!("Print failed: {e}")),
+            None => {}
         }
     }
 }
 
 fn zip_comment_text(path: &Path) -> String {
-    // Read the EOCD comment directly (crate::comment only prints it).
-    let Ok(data) = std::fs::read(path) else {
+    // Read only the tail (EOCD + max comment), never the whole archive.
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    let tail = len.min(22 + 65536);
+    if file.seek(SeekFrom::Start(len - tail)).is_err() {
+        return String::new();
+    }
+    let mut data = Vec::with_capacity(tail as usize);
+    if file.take(tail).read_to_end(&mut data).is_err() {
+        return String::new();
+    }
     if data.len() < 22 {
         return String::new();
     }
@@ -4672,8 +5697,10 @@ fn comment_dialog(app: *mut App) {
         ];
         let mut initial = DlgResult::default();
         initial.text.insert(101, zip_comment_text(&archive));
-        let owner = (*app).hwnd;
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
+            // Nested dialogs/boxes are owned by this dialog, so it is
+            // disabled while they are up (not the main window).
+            let owner = ctx.hwnd;
             match id {
                 102 => {
                     if let Some(p) = open_file_dialog(owner, "Load comment", &[("Text files", "*.txt"), ("All files", "*.*")], None) {
@@ -4695,12 +5722,21 @@ fn comment_dialog(app: *mut App) {
             DlgAction::Stay
         });
         if let Some(result) = run_dialog((*app).hwnd, spec, initial, HashMap::new(), Some(callback)) {
-            match crate::comment(&archive, Some(result.get(101))) {
-                Ok(()) => {
-                    log_line(&format!("Comment set on {}", archive.display()));
+            let owner = (*app).hwnd;
+            let archive_worker = archive.clone();
+            let text = result.get(101).to_string();
+            let outcome = run_worker(owner, "Setting comment", move |_cancel| {
+                crate::comment(&archive_worker, Some(&text))
+                    .map(|()| format!("Comment set on {}", archive_worker.display()))
+                    .map_err(|e| format!("Comment failed: {e}"))
+            });
+            match outcome {
+                Some(Ok(message)) => {
+                    log_line(&message);
                     open_archive(app, archive);
                 }
-                Err(e) => err_box((*app).hwnd, &format!("Comment failed: {e}")),
+                Some(Err(e)) => err_box((*app).hwnd, &e),
+                None => {}
             }
         }
     }
@@ -4723,25 +5759,66 @@ fn sfx_dialog(app: *mut App) {
         ) else {
             return;
         };
-        if out == archive {
+        if same_file(&out, &archive) {
             err_box((*app).hwnd, "The SFX destination is the archive itself.");
             return;
         }
-        // Self-extracting archive: this executable + appended archive
-        // payload (the crate reads it back via EOCD scanning).
-        let result = (|| -> io::Result<()> {
-            let exe = std::env::current_exe()?;
-            let payload = std::fs::read(&archive)?;
-            let mut bytes = std::fs::read(&exe)?;
-            bytes.extend_from_slice(&payload);
-            std::fs::write(&out, bytes)
-        })();
-        match result {
-            Ok(()) => {
-                log_line(&format!("Created SFX {}", out.display()));
-                info_box((*app).hwnd, &format!("Created {}", out.display()));
+        if let Ok(exe) = std::env::current_exe() {
+            if same_file(&out, &exe) {
+                err_box(
+                    (*app).hwnd,
+                    "The SFX destination is the running program itself.",
+                );
+                return;
             }
-            Err(e) => err_box((*app).hwnd, &format!("SFX conversion failed: {e}")),
+        }
+        // Self-extracting archive: this executable + appended archive
+        // payload, built in a unique sibling temp and renamed over the
+        // destination only on success, so cancel/failure destroys
+        // neither the destination nor the archive.
+        let owner = (*app).hwnd;
+        let out_worker = out.clone();
+        let outcome = run_worker(owner, "Creating SFX archive", move |cancel| {
+            let tmp = unique_sibling_temp(&out_worker, "sfx");
+            let result = (|| -> io::Result<()> {
+                use std::io::Write;
+                let exe = std::env::current_exe()?;
+                let mut dst = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                let mut src = std::fs::File::open(&exe)?;
+                std::io::copy(&mut src, &mut dst)?;
+                let mut payload = std::fs::File::open(&archive)?;
+                std::io::copy(&mut payload, &mut dst)?;
+                dst.flush()?;
+                dst.sync_all()?;
+                drop(dst);
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(io::Error::other("Cancelled."));
+                }
+                std::fs::rename(&tmp, &out_worker)
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            result
+                .map(|()| format!("Created {}", out_worker.display()))
+                .map_err(|e| {
+                    if e.to_string() == "Cancelled." {
+                        "Cancelled.".to_string()
+                    } else {
+                        format!("SFX conversion failed: {e}")
+                    }
+                })
+        });
+        match outcome {
+            Some(Ok(message)) => {
+                log_line(&message);
+                info_box((*app).hwnd, &message);
+            }
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -4749,14 +5826,21 @@ fn sfx_dialog(app: *mut App) {
 fn favorites_add(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
-        let key = archive.to_string_lossy().into_owned();
+        let key = path_to_storage(&archive);
         if (*app).favorites.contains(&key) {
             info_box((*app).hwnd, "This archive is already in favorites.");
             return;
         }
-        (*app).favorites.push(key.clone());
+        if (*app).favorites.len() >= 100 {
+            err_box((*app).hwnd, "Favorites is full (100 entries).");
+            return;
+        }
+        (*app).favorites.push(key);
         match save_lines(&favorites_path(), &(*app).favorites) {
-            Ok(()) => info_box((*app).hwnd, &format!("Added to favorites:\n{key}")),
+            Ok(()) => info_box(
+                (*app).hwnd,
+                &format!("Added to favorites:\n{}", archive.display()),
+            ),
             Err(e) => err_box((*app).hwnd, &format!("Cannot save favorites: {e}")),
         }
     }
@@ -4776,16 +5860,22 @@ fn favorites_organize(app: *mut App) {
         let favorites = std::rc::Rc::new(std::cell::RefCell::new((*app).favorites.clone()));
         let fav_cb = favorites.clone();
         let app_ptr = app;
+        // Opening is deferred until after this dialog closes: opening
+        // (and its worker modal) under this modal would nest modals
+        // with the wrong owner and mutate the main window beneath it.
+        let to_open = std::rc::Rc::new(std::cell::RefCell::new(None::<PathBuf>));
+        let to_open_cb = to_open.clone();
+        let display = |favs: &[String]| -> Vec<String> {
+            favs.iter()
+                .map(|f| path_from_storage(f).display().to_string())
+                .collect()
+        };
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             match id {
                 101 | 102 => {
                     if let Some(&sel) = ctx.list_sel(101).first() {
                         if let Some(path) = fav_cb.borrow().get(sel).cloned() {
-                            // Close first, then open (handled by caller via
-                            // the returned selection is overkill; open now,
-                            // the dialog is modal over the main window and
-                            // refresh is harmless).
-                            open_archive(app_ptr, PathBuf::from(path));
+                            *to_open_cb.borrow_mut() = Some(path_from_storage(&path));
                             return DlgAction::CloseOk;
                         }
                     }
@@ -4796,18 +5886,18 @@ fn favorites_organize(app: *mut App) {
                         if sel < favs.len() {
                             favs.remove(sel);
                             let _ = save_lines(&favorites_path(), &favs);
-                            ctx.list_items(101, &favs.clone());
+                            ctx.list_items(101, &display(&favs.clone()));
                         }
                     }
                 }
                 104 => {
                     if let Some(archive) = (*app_ptr).archive.clone() {
-                        let key = archive.to_string_lossy().into_owned();
+                        let key = path_to_storage(&archive);
                         let mut favs = fav_cb.borrow_mut();
-                        if !favs.contains(&key) {
+                        if !favs.contains(&key) && favs.len() < 100 {
                             favs.push(key);
                             let _ = save_lines(&favorites_path(), &favs);
-                            ctx.list_items(101, &favs.clone());
+                            ctx.list_items(101, &display(&favs.clone()));
                         }
                     }
                 }
@@ -4816,9 +5906,13 @@ fn favorites_organize(app: *mut App) {
             DlgAction::Stay
         });
         let mut lists = HashMap::new();
-        lists.insert(101, (*app).favorites.clone());
+        lists.insert(101, display(&(*app).favorites.clone()));
         let _ = run_dialog((*app).hwnd, spec, DlgResult::default(), lists, Some(callback));
         (*app).favorites = favorites.borrow().clone();
+        let path = to_open.borrow_mut().take();
+        if let Some(path) = path {
+            open_archive(app, path);
+        }
     }
 }
 
@@ -4877,6 +5971,10 @@ fn export_settings(app: *mut App, ini: bool) {
     }
 }
 fn apply_settings_env(s: &crate::Settings) {
+    // Session defaults from persisted settings. Operation-specific
+    // values (dialog password, force, volume, ...) are layered with
+    // EnvGuard and restored to these afterwards.
+    let threads = extra_get("threads").filter(|t| !t.trim().is_empty());
     set_env(&[
         ("RUSTAR_LEVEL", Some(&s.level.to_string())),
         (
@@ -4885,6 +5983,7 @@ fn apply_settings_env(s: &crate::Settings) {
         ),
         ("RUSTAR_SOLID", Some(if s.solid { "1" } else { "0" })),
         ("RUSTAR_OVERWRITE", Some(&s.overwrite_mode)),
+        ("RUSTAR_THREADS", threads.as_deref()),
     ]);
 }
 fn clear_history(app: *mut App, owner: HWND) {
@@ -4943,13 +6042,12 @@ fn view_log(app: *mut App) {
         spec.cancel_text = None;
         let mut initial = DlgResult::default();
         initial.text.insert(101, text.replace('\n', "\r\n"));
-        let owner = (*app).hwnd;
         let path_cb = path.clone();
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             match id {
                 102 => {
-                    if !shell_open(owner, "open", &path_cb) {
-                        err_box(owner, "Cannot open the log file.");
+                    if !shell_open(ctx.hwnd, "open", &path_cb) {
+                        err_box(ctx.hwnd, "Cannot open the log file.");
                     }
                 }
                 103 => {
@@ -5054,29 +6152,47 @@ fn generate_report(app: *mut App) {
         ) else {
             return;
         };
-        let mut text = String::new();
-        text.push_str(&format!("WinRAR report\r\nArchive: {}\r\n\r\n", archive.display()));
-        if let Some(info) = archive_info_text(app) {
-            text.push_str(&info);
-            text.push_str("\r\n\r\n");
-        }
-        text.push_str(&format!(
-            "{:<60} {:>14} {:>14} {:<18} {}\r\n",
-            "Name", "Size", "Packed", "Modified", "CRC32"
-        ));
-        for e in &(*app).entries {
+        let info = archive_info_text(app);
+        let entries = (*app).entries.clone();
+        let owner = (*app).hwnd;
+        let out_worker = out.clone();
+        let outcome = run_worker(owner, "Generating report", move |cancel| {
+            let mut text = String::new();
+            text.push_str(&format!(
+                "WinRAR report\r\nArchive: {}\r\n\r\n",
+                archive.display()
+            ));
+            if let Some(info) = info {
+                text.push_str(&info);
+                text.push_str("\r\n\r\n");
+            }
             text.push_str(&format!(
                 "{:<60} {:>14} {:>14} {:<18} {}\r\n",
-                e.name,
-                thousands(e.size),
-                e.packed.map(thousands).unwrap_or_default(),
-                e.modified,
-                e.crc.map(|c| format!("{c:08X}")).unwrap_or_default()
+                "Name", "Size", "Packed", "Modified", "CRC32"
             ));
-        }
-        match std::fs::write(&out, text) {
-            Ok(()) => {
-                log_line(&format!("Report written to {}", out.display()));
+            for e in &entries {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Cancelled.".to_string());
+                }
+                text.push_str(&format!(
+                    "{:<60} {:>14} {:>14} {:<18} {}\r\n",
+                    e.name,
+                    thousands(e.size),
+                    e.packed.map(thousands).unwrap_or_default(),
+                    e.modified,
+                    e.crc.map(|c| format!("{c:08X}")).unwrap_or_default()
+                ));
+            }
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("Cancelled.".to_string());
+            }
+            std::fs::write(&out_worker, text)
+                .map(|()| format!("Report written to {}", out_worker.display()))
+                .map_err(|e| format!("Report failed: {e}"))
+        });
+        match outcome {
+            Some(Ok(message)) => {
+                log_line(&message);
                 if confirm(
                     (*app).hwnd,
                     &format!("Report written to {}.\n\nOpen it now?", out.display()),
@@ -5084,7 +6200,8 @@ fn generate_report(app: *mut App) {
                     let _ = shell_open((*app).hwnd, "open", &out);
                 }
             }
-            Err(e) => err_box((*app).hwnd, &format!("Report failed: {e}")),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -5116,43 +6233,64 @@ fn copy_files_to_clipboard(app: *mut App) {
             err_box((*app).hwnd, "Select entries first.");
             return;
         }
-        // Extract the selection to a temp folder and put CF_HDROP on the
-        // clipboard, like Explorer copy.
-        let dir = std::env::temp_dir().join(format!("rustrar-clip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            err_box((*app).hwnd, &format!("Cannot create temp folder: {e}"));
-            return;
-        }
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut errors: Vec<String> = Vec::new();
-        for e in (*app).entries.clone().iter().filter(|e| !e.is_dir) {
-            let hit = rows.iter().any(|r| {
-                if r.info.is_dir {
-                    e.name.starts_with(r.info.name.as_str())
-                } else {
-                    e.name == r.info.name
-                }
-            });
-            if !hit {
-                continue;
+        // Extract the selection to a unique temp folder (never a
+        // predictable path, never recursively deleted) and put
+        // CF_HDROP on the clipboard, like Explorer copy.
+        let dir = match unique_temp_dir("clip") {
+            Ok(d) => d,
+            Err(e) => {
+                err_box((*app).hwnd, &format!("Cannot create temp folder: {e}"));
+                return;
             }
-            let Some(target) = safe_target(&dir, &e.name, true) else {
-                continue;
-            };
-            match crate::read_entry_bytes(&archive, &e.name) {
-                Ok(bytes) => {
-                    if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    match std::fs::write(&target, &bytes) {
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let entries: Vec<crate::EntryInfo> = (*app)
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .filter(|e| {
+                rows.iter()
+                    .any(|r| entry_matches_row(e, &r.info.name, r.info.is_dir))
+            })
+            .filter(|e| seen.insert(e.name.clone()))
+            .cloned()
+            .collect();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(
+            None::<(Vec<PathBuf>, Vec<String>)>,
+        ));
+        let slot_worker = slot.clone();
+        let dir_worker = dir.clone();
+        let owner = (*app).hwnd;
+        let outcome = run_worker(owner, "Copying files", move |cancel| {
+            let mut files: Vec<PathBuf> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            for e in &entries {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Cancelled.".to_string());
+                }
+                let Some(target) = safe_target(&dir_worker, &e.name, true) else {
+                    errors.push(format!("{}: unsafe path", e.name));
+                    continue;
+                };
+                match crate::read_entry_bytes(&archive, &e.name) {
+                    Ok(bytes) => match write_entry_file(&dir_worker, &target, &bytes) {
                         Ok(()) => files.push(target),
                         Err(err) => errors.push(format!("{}: {err}", e.name)),
-                    }
+                    },
+                    Err(err) => errors.push(format!("{}: {err}", e.name)),
                 }
-                Err(err) => errors.push(format!("{}: {err}", e.name)),
             }
+            if let Ok(mut s) = slot_worker.lock() {
+                *s = Some((files, errors));
+            }
+            Ok(String::new())
+        });
+        if outcome.is_none() {
+            return;
         }
+        let Some((files, errors)) = slot.lock().ok().and_then(|mut s| s.take()) else {
+            return;
+        };
         if files.is_empty() {
             err_box(
                 (*app).hwnd,
@@ -5186,32 +6324,51 @@ fn paste_files(app: *mut App) {
 
 fn benchmark_dialog(app: *mut App) {
     unsafe {
-        // Benchmark the real compression path: estimate_size samples and
-        // deflates the input at the configured level.
-        let dir = std::env::temp_dir().join(format!("rustrar-bench-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join("benchmark.bin");
-        let data: Vec<u8> = (0..32 * 1024 * 1024u32)
-            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
-            .collect();
-        if let Err(e) = std::fs::write(&file, &data) {
-            err_box((*app).hwnd, &format!("Benchmark failed: {e}"));
-            return;
-        }
-        let inputs = vec![file.to_string_lossy().into_owned()];
-        let start = std::time::Instant::now();
-        let result = crate::estimate_size(&inputs);
-        let secs = start.elapsed().as_secs_f64().max(0.001);
-        let _ = std::fs::remove_dir_all(&dir);
-        match result {
-            Ok(est) => {
-                let message = format!(
+        // Benchmark the real compression path on a worker, in a unique
+        // temp dir (never a predictable path recursively deleted).
+        let owner = (*app).hwnd;
+        let outcome = run_worker(owner, "Benchmark", move |cancel| {
+            let dir = unique_temp_dir("bench")
+                .map_err(|e| format!("Benchmark failed: {e}"))?;
+            let file = dir.join("benchmark.bin");
+            let cleanup = |dir: &Path, file: &Path| {
+                // Only our own file/dir, and only if not swapped for a link.
+                if !is_reparse_point(file) {
+                    let _ = std::fs::remove_file(file);
+                }
+                if !is_reparse_point(dir) {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            };
+            let data: Vec<u8> = (0..32 * 1024 * 1024u32)
+                .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+                .collect();
+            if let Err(e) = std::fs::write(&file, &data) {
+                cleanup(&dir, &file);
+                return Err(format!("Benchmark failed: {e}"));
+            }
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                cleanup(&dir, &file);
+                return Err("Cancelled.".to_string());
+            }
+            let inputs = inputs_to_strings(std::slice::from_ref(&file))?;
+            let start = std::time::Instant::now();
+            let result = crate::estimate_size(&inputs);
+            let secs = start.elapsed().as_secs_f64().max(0.001);
+            cleanup(&dir, &file);
+            match result {
+                Ok(est) => Ok(format!(
                     "Benchmark\r\n\r\nData: {} bytes\r\nEstimated packed: {} bytes\r\nTime: {:.2} s\r\nSpeed: {:.1} MiB/s",
                     thousands(est.raw),
                     thousands(est.estimated),
                     secs,
                     est.raw as f64 / secs / 1048576.0
-                );
+                )),
+                Err(e) => Err(format!("Benchmark failed: {e}")),
+            }
+        });
+        match outcome {
+            Some(Ok(message)) => {
                 let mut spec = DlgSpec::new("Benchmark", 300, 170);
                 spec.controls = vec![ctl(
                     101,
@@ -5233,7 +6390,8 @@ fn benchmark_dialog(app: *mut App) {
                 initial.text.insert(101, message);
                 let _ = run_dialog((*app).hwnd, spec, initial, HashMap::new(), None);
             }
-            Err(e) => err_box((*app).hwnd, &format!("Benchmark failed: {e}")),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -5249,9 +6407,16 @@ fn do_scan(app: *mut App) {
             }
             return;
         }
-        match crate::scan_archive(&archive) {
-            Ok(()) => info_box((*app).hwnd, "Scan finished: no threats reported."),
-            Err(e) => err_box((*app).hwnd, &format!("Scan: {e}")),
+        let owner = (*app).hwnd;
+        let outcome = run_worker(owner, "Scanning archive", move |_cancel| {
+            crate::scan_archive(&archive)
+                .map(|()| "Scan finished: no threats reported.".to_string())
+                .map_err(|e| format!("Scan: {e}"))
+        });
+        match outcome {
+            Some(Ok(message)) => info_box((*app).hwnd, &message),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -5272,18 +6437,31 @@ fn convert_dialog(app: *mut App) {
         ) else {
             return;
         };
-        if out == src {
+        if same_file(&out, &src) {
             err_box((*app).hwnd, "The converted archive would overwrite the source.");
             return;
         }
-        // The save dialog confirmed overwrite; convert needs force for an
-        // existing target.
-        set_env(&[("RUSTAR_FORCE", Some("1"))]);
-        let result = crate::convert(&src, &out);
-        set_env(&[("RUSTAR_FORCE", None)]);
-        match result {
-            Ok(()) => {
-                log_line(&format!("Converted {} -> {}", src.display(), out.display()));
+        // The save dialog confirmed overwrite; convert needs force for
+        // an existing target. EnvGuard restores it afterwards.
+        let owner = (*app).hwnd;
+        let src_worker = src.clone();
+        let out_worker = out.clone();
+        let outcome = run_worker(owner, "Converting archive", move |_cancel| {
+            let mut guard = EnvGuard::new();
+            guard.set(&[("RUSTAR_FORCE", Some("1"))]);
+            crate::convert(&src_worker, &out_worker)
+                .map(|()| {
+                    format!(
+                        "Converted {} -> {}",
+                        src_worker.display(),
+                        out_worker.display()
+                    )
+                })
+                .map_err(|e| format!("Convert failed: {e}"))
+        });
+        match outcome {
+            Some(Ok(message)) => {
+                log_line(&message);
                 if confirm(
                     (*app).hwnd,
                     &format!("Converted to {}.\n\nOpen the converted archive?", out.display()),
@@ -5291,7 +6469,8 @@ fn convert_dialog(app: *mut App) {
                     open_archive(app, out);
                 }
             }
-            Err(e) => err_box((*app).hwnd, &format!("Convert failed: {e}")),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -5312,16 +6491,29 @@ fn repair_dialog(app: *mut App) {
         ) else {
             return;
         };
-        if out == src {
+        if same_file(&out, &src) {
             err_box((*app).hwnd, "The repaired archive would overwrite the source.");
             return;
         }
-        set_env(&[("RUSTAR_FORCE", Some("1"))]);
-        let result = crate::repair(&src, Some(&out));
-        set_env(&[("RUSTAR_FORCE", None)]);
-        match result {
-            Ok(()) => {
-                log_line(&format!("Repaired {} -> {}", src.display(), out.display()));
+        let owner = (*app).hwnd;
+        let src_worker = src.clone();
+        let out_worker = out.clone();
+        let outcome = run_worker(owner, "Repairing archive", move |_cancel| {
+            let mut guard = EnvGuard::new();
+            guard.set(&[("RUSTAR_FORCE", Some("1"))]);
+            crate::repair(&src_worker, Some(&out_worker))
+                .map(|()| {
+                    format!(
+                        "Repaired {} -> {}",
+                        src_worker.display(),
+                        out_worker.display()
+                    )
+                })
+                .map_err(|e| format!("Repair failed: {e}"))
+        });
+        match outcome {
+            Some(Ok(message)) => {
+                log_line(&message);
                 if confirm(
                     (*app).hwnd,
                     &format!("Repaired archive written to {}.\n\nOpen it?", out.display()),
@@ -5329,7 +6521,8 @@ fn repair_dialog(app: *mut App) {
                     open_archive(app, out);
                 }
             }
-            Err(e) => err_box((*app).hwnd, &format!("Repair failed: {e}")),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -5357,13 +6550,26 @@ fn protect_dialog(app: *mut App) {
                 }
             };
             extra_set(&[("recovery_percent", &percent.to_string())]);
-            match crate::protect(&archive, percent) {
-                Ok(()) => {
-                    log_line(&format!("Recovery record added to {}", archive.display()));
+            let owner = (*app).hwnd;
+            let archive_worker = archive.clone();
+            let outcome = run_worker(owner, "Adding recovery record", move |_cancel| {
+                crate::protect(&archive_worker, percent)
+                    .map(|()| {
+                        format!(
+                            "Recovery record added to {}",
+                            archive_worker.display()
+                        )
+                    })
+                    .map_err(|e| format!("Protect failed: {e}"))
+            });
+            match outcome {
+                Some(Ok(message)) => {
+                    log_line(&message);
                     info_box((*app).hwnd, "Recovery record added.");
                     open_archive(app, archive);
                 }
-                Err(e) => err_box((*app).hwnd, &format!("Protect failed: {e}")),
+                Some(Err(e)) => err_box((*app).hwnd, &e),
+                None => {}
             }
         }
     }
@@ -5386,13 +6592,22 @@ fn lock_dialog(app: *mut App) {
         if !confirm((*app).hwnd, &question) {
             return;
         }
-        match crate::lock_archive(&archive, !locked) {
-            Ok(()) => {
-                log_line(&format!(
-                    "{} {}",
-                    if locked { "Unlocked" } else { "Locked" },
-                    archive.display()
-                ));
+        let owner = (*app).hwnd;
+        let archive_worker = archive.clone();
+        let outcome = run_worker(owner, "Locking archive", move |_cancel| {
+            crate::lock_archive(&archive_worker, !locked)
+                .map(|()| {
+                    format!(
+                        "{} {}",
+                        if locked { "Unlocked" } else { "Locked" },
+                        archive_worker.display()
+                    )
+                })
+                .map_err(|e| format!("Lock failed: {e}"))
+        });
+        match outcome {
+            Some(Ok(message)) => {
+                log_line(&message);
                 info_box(
                     (*app).hwnd,
                     if locked {
@@ -5403,7 +6618,8 @@ fn lock_dialog(app: *mut App) {
                 );
                 open_archive(app, archive);
             }
-            Err(e) => err_box((*app).hwnd, &format!("Lock failed: {e}")),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -5481,6 +6697,12 @@ fn columns_dialog(app: *mut App, owner: HWND) {
                 (*app).col_visible[i] = result.is_checked(101 + i as i32);
             }
             (*app).col_visible[0] = true; // Name always stays
+            let encoded: String = (*app)
+                .col_visible
+                .iter()
+                .map(|v| if *v { '1' } else { '0' })
+                .collect();
+            extra_set(&[("col_visible", &encoded)]);
             (*app).apply_column_visibility();
         }
     }
@@ -5499,10 +6721,9 @@ fn themes_dialog(app: *mut App) {
         lists.insert(101, vec!["Default theme".to_string()]);
         let mut initial = DlgResult::default();
         initial.list_sel.insert(101, vec![0]);
-        let owner = (*app).hwnd;
-        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |_, id| {
+        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             if id == 102 {
-                let _ = shell_open_url(owner, "https://www.win-rar.com/themes.html");
+                let _ = shell_open_url(ctx.hwnd, "https://www.win-rar.com/themes.html");
             }
             DlgAction::Stay
         });
@@ -5547,6 +6768,13 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             "General", "Advanced", "Options", "Files", "Backup", "Time", "Comment",
         ];
         spec.help_button = true;
+        // Unsupported options are disabled, not fake: dictionary size,
+        // checksum choice, Options tab, duplicate Backup checks, Time
+        // tab, and temp-folder archiving have no crate support.
+        spec.disabled_ids = vec![
+            107, 207, 209, 210, 301, 302, 303, 304, 305, 306, 307, 308, 502, 503, 601,
+            602, 603, 604,
+        ];
         spec.controls = vec![
             // General
             label(0, 8, 2, 200, "Archive name"),
@@ -5625,15 +6853,23 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             button(702, 6, 8, 122, 80, "Load from file..."),
             button(703, 6, 92, 122, 80, "Save to file..."),
         ];
-        // Default archive name.
+        // Default archive name, honoring the persisted default format.
+        let default_ext = match get("default_format").as_str() {
+            "RAR" => "rar",
+            "7z" => "7z",
+            _ => "zip",
+        };
         let default_name = if let Some(archive) = &(*app).archive {
             archive.to_string_lossy().into_owned()
         } else if let Some(first) = files.first() {
             let stem = first.file_stem().unwrap_or_default().to_string_lossy();
             let parent = first.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            parent.join(format!("{stem}.zip")).to_string_lossy().into_owned()
+            parent
+                .join(format!("{stem}.{default_ext}"))
+                .to_string_lossy()
+                .into_owned()
         } else {
-            "archive.zip".to_string()
+            format!("archive.{default_ext}")
         };
         let is_rar_name = default_name.to_lowercase().ends_with(".rar");
         let mut initial = DlgResult::default();
@@ -5689,9 +6925,10 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         let password_rc = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let files_cb = files_rc.clone();
         let password_cb = password_rc.clone();
-        let owner = (*app).hwnd;
         let app_ptr = app;
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
+            // Nested dialogs/boxes owned by this dialog.
+            let owner = ctx.hwnd;
             match id {
                 102 => {
                     let current = ctx.get(101);
@@ -5701,7 +6938,13 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                         .to_string_lossy()
                         .into_owned();
                     if let Some(p) = save_file_dialog(owner, "Archive name and parameters", SAVE_ARCHIVE_FILTER, &name, "zip") {
-                        ctx.set(101, &p.to_string_lossy());
+                        match p.to_str() {
+                            Some(s) => ctx.set(101, s),
+                            None => err_box(
+                                owner,
+                                "That archive path is not valid UTF-8 and cannot be used.",
+                            ),
+                        }
                     }
                 }
                 103 => {
@@ -5722,24 +6965,32 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                     }
                 }
                 117 => {
-                    let inputs: Vec<String> = files_cb
-                        .borrow()
-                        .iter()
-                        .map(|f| f.to_string_lossy().into_owned())
-                        .collect();
+                    let inputs = match inputs_to_strings(&files_cb.borrow()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            err_box(owner, &e);
+                            return DlgAction::Stay;
+                        }
+                    };
                     let level = LEVEL_VALUES[ctx.combo_sel(106).min(5)];
-                    set_env(&[("RUSTAR_LEVEL", Some(&level.to_string()))]);
-                    match crate::estimate_size(&inputs) {
-                        Ok(est) => ctx.set(
-                            118,
-                            &format!(
-                                "{} files, {} raw, estimated ZIP {}",
-                                est.files,
-                                human_size(est.raw),
-                                human_size(est.estimated)
-                            ),
-                        ),
-                        Err(e) => err_box(owner, &format!("Estimate failed: {e}")),
+                    let outcome = run_worker(owner, "Estimating size", move |_cancel| {
+                        let mut guard = EnvGuard::new();
+                        guard.set(&[("RUSTAR_LEVEL", Some(&level.to_string()))]);
+                        crate::estimate_size(&inputs)
+                            .map(|est| {
+                                format!(
+                                    "{} files, {} raw, estimated ZIP {}",
+                                    est.files,
+                                    human_size(est.raw),
+                                    human_size(est.estimated)
+                                )
+                            })
+                            .map_err(|e| format!("Estimate failed: {e}"))
+                    });
+                    match outcome {
+                        Some(Ok(text)) => ctx.set(118, &text),
+                        Some(Err(e)) => err_box(owner, &e),
+                        None => {}
                     }
                 }
                 402 => {
@@ -5820,6 +7071,142 @@ fn expand_name_mask(mask: &str) -> String {
     mask.replace("%Y", y).replace("%M", m).replace("%D", d)
 }
 
+/// Archive entry base name for an input, mirroring crate collect:
+/// absolute inputs under cwd store the cwd-relative path, absolute
+/// inputs elsewhere store the final component, relative inputs store
+/// their components (drive/./.. dropped).
+fn archive_base_name(input: &Path) -> String {
+    if input.is_absolute() {
+        let canon = std::fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+            if let Ok(rel) = canon.strip_prefix(&cwd) {
+                if !rel.as_os_str().is_empty() {
+                    return rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                }
+                return String::new();
+            }
+        }
+        return input
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+    input
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+/// Expected entry-name set (lowercase, no trailing slash) for sync:
+/// walk inputs like crate collect, including nested files, so stale
+/// nested entries are deleted and nested inputs are kept.
+fn expected_entry_names(inputs: &[PathBuf], ep_mode: &str) -> HashSet<String> {
+    fn transform(name: &str, ep_mode: &str) -> String {
+        match ep_mode {
+            "1" => name.rsplit('/').next().unwrap_or(name).to_string(),
+            "2" => match name.split_once('/') {
+                Some((_, rest)) if !rest.is_empty() => rest.to_string(),
+                _ => name.to_string(),
+            },
+            _ => name.to_string(),
+        }
+    }
+    let mut keep: HashSet<String> = HashSet::new();
+    let add = |keep: &mut HashSet<String>, name: &str| {
+        let name = transform(name.trim_end_matches('/'), ep_mode);
+        if name.is_empty() {
+            return;
+        }
+        // Keep structural ancestors too.
+        let mut acc = String::new();
+        for part in name.split('/') {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            keep.insert(acc.to_lowercase());
+        }
+    };
+    for input in inputs {
+        let base = archive_base_name(input);
+        let Ok(meta) = std::fs::metadata(input) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            if !base.is_empty() {
+                add(&mut keep, &base);
+            }
+            continue;
+        }
+        if !base.is_empty() {
+            add(&mut keep, &base);
+        }
+        let mut stack: Vec<(PathBuf, String, Vec<PathBuf>)> = vec![(
+            input.clone(),
+            base,
+            vec![std::fs::canonicalize(input).unwrap_or_else(|_| input.clone())],
+        )];
+        while let Some((dir, dir_name, ancestors)) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> =
+                read.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            children.sort();
+            for child in children {
+                let fname = child
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let child_name = if dir_name.is_empty() {
+                    fname
+                } else {
+                    format!("{dir_name}/{fname}")
+                };
+                add(&mut keep, &child_name);
+                if let Ok(m) = std::fs::metadata(&child) {
+                    if m.is_dir() {
+                        let canon =
+                            std::fs::canonicalize(&child).unwrap_or_else(|_| child.clone());
+                        if !ancestors.contains(&canon) {
+                            let mut anc = ancestors.clone();
+                            anc.push(canon);
+                            stack.push((child, child_name, anc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    keep
+}
+/// Unique sibling temp whose name still ends with the target file
+/// name, so crate format detection by extension works.
+fn unique_sibling_named(target: &Path, tag: &str) -> PathBuf {
+    let tmp = unique_sibling_temp(target, tag);
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.zip".to_string());
+    let parent = tmp
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = tmp
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".rustrar-tmp".to_string());
+    parent.join(format!("{stem}-{file_name}"))
+}
+
 fn create_from_add(
     app: *mut App,
     result: &DlgResult,
@@ -5889,190 +7276,343 @@ fn create_from_add(
                 _ => None,
             }
         };
-        let threads = result.get(202).trim().to_string();
-        // Persist the option checkboxes.
+        let threads = {
+            let t = result.get(202).trim().to_string();
+            if t.is_empty() {
+                extra_get("threads").unwrap_or_default()
+            } else {
+                t
+            }
+        };
+        // Persist only supported options (disabled fake controls are
+        // not saved as if they worked).
         let flag = |id: i32| if result.is_checked(id) { "1" } else { "0" };
         extra_set(&[
             ("encrypt_names", flag(208)),
-            ("checksum", if result.combo_sel(209) == 1 { "BLAKE2" } else { "CRC32" }),
-            ("add_archive_attr", flag(301)),
-            ("clear_archive_attr", flag(302)),
-            ("open_shared", flag(303)),
-            ("store_timestamps", flag(304)),
-            ("store_ads", flag(305)),
-            ("store_security", flag(306)),
-            ("wait_other", flag(307)),
-            ("background", flag(308)),
             ("backup_changed", flag(501)),
             ("name_by_mask", flag(504)),
             ("name_mask", result.get(505)),
-            ("time_modified", flag(601)),
-            ("time_created", flag(602)),
-            ("time_accessed", flag(603)),
             ("threads", &threads),
             ("recovery_percent", result.get(203).trim()),
         ]);
-        // Environment for the crate operation. A password set in the
-        // dialog wins; otherwise the default password (Ctrl+P) applies
-        // and is left untouched.
-        if let Some(pw) = &password {
-            set_env(&[("RUSTAR_PASSWORD", Some(pw.as_str()))]);
+        let input_strings = match inputs_to_strings(&inputs) {
+            Ok(v) => v,
+            Err(e) => {
+                err_box((*app).hwnd, &e);
+                return;
+            }
+        };
+        if sfx && volume.is_some() {
+            err_box(
+                (*app).hwnd,
+                "SFX archives cannot be split to volumes.",
+            );
+            return;
         }
-        set_env(&[
-            ("RUSTAR_LEVEL", Some(&level.to_string())),
-            ("RUSTAR_METHOD", Some(method)),
-            ("RUSTAR_SOLID", Some(if solid { "1" } else { "0" })),
-            (
-                "RUSTAR_VOLUME",
-                volume.map(|v| v.to_string()).as_deref(),
-            ),
-            (
-                "RUSTAR_THREADS",
-                if threads.is_empty() { None } else { Some(threads.as_str()) },
-            ),
-            ("RUSTAR_FORCE", None),
-        ]);
-        let input_strings: Vec<String> =
-            inputs.iter().map(|f| f.to_string_lossy().into_owned()).collect();
         let same_as_open = (*app)
             .archive
             .as_ref()
-            .map(|a| a == &target)
+            .map(|a| same_file(a, &target))
             .unwrap_or(false);
-        let is_zip = target
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase() == "zip")
-            .unwrap_or(false);
-        let mut outcome: Result<PathBuf, String> = (|| {
-            if target.exists() && (update_mode != 0 || result.is_checked(501)) {
-                // Add-and-update / freshen / synchronize into the existing
-                // ZIP in place.
-                if !is_zip {
-                    return Err(format!(
-                        "Updating an existing archive in place is supported for ZIP archives; {} is not ZIP.",
-                        target.display()
-                    ));
-                }
-                let freshen = update_mode == 2 || result.is_checked(501);
-                crate::update_zip(&target, &input_strings, freshen)
-                    .map_err(|e| format!("Update failed: {e}"))?;
-                if update_mode == 3 {
-                    // Synchronize: drop entries whose top-level name is not
-                    // among the inputs.
-                    let keep: HashSet<String> = inputs
-                        .iter()
-                        .filter_map(|p| {
-                            p.file_name().map(|n| n.to_string_lossy().into_owned())
-                        })
-                        .collect();
-                    let infos = crate::list_entry_infos(&target)
-                        .map_err(|e| format!("Synchronize failed: {e}"))?;
-                    let stale: Vec<String> = infos
-                        .iter()
-                        .filter(|e| {
-                            let top = e.name.split('/').next().unwrap_or("");
-                            !keep.contains(top)
-                        })
-                        .map(|e| e.name.clone())
-                        .collect();
-                    if !stale.is_empty() {
-                        crate::delete_entries(&target, &stale)
-                            .map_err(|e| format!("Synchronize failed: {e}"))?;
-                    }
-                }
-                return Ok(target.clone());
-            }
-            if target.exists() {
-                // Replace mode over an existing file: confirm first, only
-                // then force. Never silent.
-                let question = if same_as_open {
-                    format!(
-                        "{} is the open archive. Replace it with a new archive containing only the selected files?",
-                        target.display()
-                    )
-                } else {
-                    format!("{} already exists. Overwrite it?", target.display())
-                };
-                if !confirm((*app).hwnd, &question) {
-                    return Err("Cancelled.".to_string());
-                }
-                set_env(&[("RUSTAR_FORCE", Some("1"))]);
-            }
-            // SFX: build a ZIP payload first, then wrap it.
-            let build_target = if sfx {
-                target.with_extension("zip")
-            } else {
-                target.clone()
-            };
-            if sfx && build_target.exists() && build_target != target {
-                if !confirm(
+        let exe_target = target.with_extension("exe");
+        let update_existing = !sfx
+            && std::fs::symlink_metadata(&target).is_ok()
+            && (update_mode != 0 || result.is_checked(501));
+        // Confirmations happen before the worker starts; the worker
+        // never shows UI and cancel/failure cannot destroy a payload
+        // or destination that was not confirmed for overwrite.
+        let mut force = false;
+        if sfx {
+            if std::fs::symlink_metadata(&exe_target).is_ok()
+                && !confirm(
                     (*app).hwnd,
-                    &format!("{} already exists. Overwrite it?", build_target.display()),
-                ) {
-                    return Err("Cancelled.".to_string());
-                }
-                set_env(&[("RUSTAR_FORCE", Some("1"))]);
+                    &format!("{} already exists. Overwrite it?", exe_target.display()),
+                )
+            {
+                return;
             }
-            crate::create_archive(&build_target, &input_strings)
-                .map_err(|e| format!("Create failed: {e}"))?;
-            if sfx {
-                let exe_target = target.with_extension("exe");
-                if exe_target.exists() && exe_target != build_target {
-                    if !confirm(
-                        (*app).hwnd,
-                        &format!("{} already exists. Overwrite it?", exe_target.display()),
-                    ) {
+        } else if !update_existing && std::fs::symlink_metadata(&target).is_ok() {
+            let question = if same_as_open {
+                format!(
+                    "{} is the open archive. Replace it with a new archive containing only the selected files?",
+                    target.display()
+                )
+            } else {
+                format!("{} already exists. Overwrite it?", target.display())
+            };
+            if !confirm((*app).hwnd, &question) {
+                return;
+            }
+            force = true;
+        }
+        let ep_mode = if result.is_checked(206) { "1" } else { "0" };
+        let encrypt_names = result.is_checked(208);
+        let delete_after = result.is_checked(110);
+        let result_worker = result.clone();
+        let inputs_worker = inputs.clone();
+        let target_worker = target.clone();
+        let exe_target_worker = exe_target.clone();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(
+            None::<Result<PathBuf, String>>,
+        ));
+        let slot_worker = slot.clone();
+        let owner = (*app).hwnd;
+        let worker_outcome = run_worker(owner, "Creating archive", move |cancel| {
+            let result = &result_worker;
+            let inputs = &inputs_worker;
+            let target = &target_worker;
+            // EnvGuard: dialog password/level/method/solid/volume/
+            // threads/HP/EP/force restored on every exit; a dialog
+            // password never replaces the session default afterwards.
+            let mut guard = EnvGuard::new();
+            if let Some(pw) = &password {
+                guard.set(&[("RUSTAR_PASSWORD", Some(pw.as_str()))]);
+            }
+            let effective_solid = solid
+                && target
+                    .extension()
+                    .map(|e| e.to_string_lossy().eq_ignore_ascii_case("7z"))
+                    .unwrap_or(false);
+            guard.set(&[
+                ("RUSTAR_LEVEL", Some(&level.to_string())),
+                ("RUSTAR_METHOD", Some(method)),
+                (
+                    "RUSTAR_SOLID",
+                    Some(if effective_solid { "1" } else { "0" }),
+                ),
+                ("RUSTAR_VOLUME", volume.map(|v| v.to_string()).as_deref()),
+                (
+                    "RUSTAR_THREADS",
+                    if threads.is_empty() {
+                        None
+                    } else {
+                        Some(threads.as_str())
+                    },
+                ),
+                ("RUSTAR_HP", Some(if encrypt_names { "1" } else { "0" })),
+                ("RUSTAR_EP", Some(ep_mode)),
+                ("RUSTAR_SFX", None),
+                ("RUSTAR_FORCE", Some(if force { "1" } else { "0" })),
+            ]);
+            let is_zip = target
+                .extension()
+                .map(|e| e.to_string_lossy().eq_ignore_ascii_case("zip"))
+                .unwrap_or(false);
+            let cancelled = |cancel: &std::sync::atomic::AtomicBool| {
+                cancel.load(std::sync::atomic::Ordering::SeqCst)
+            };
+            let mut outcome: Result<PathBuf, String> = (|| {
+                if update_existing {
+                    if !is_zip {
+                        return Err(format!(
+                            "Updating an existing archive in place is supported for ZIP archives; {} is not ZIP.",
+                            target.display()
+                        ));
+                    }
+                    let freshen = update_mode == 2 || result.is_checked(501);
+                    crate::update_zip(target, &input_strings, freshen)
+                        .map_err(|e| format!("Update failed: {e}"))?;
+                    if cancelled(cancel) {
                         return Err("Cancelled.".to_string());
                     }
+                    if update_mode == 3 {
+                        // Synchronize against the full expected entry
+                        // set (nested included), not top-level names.
+                        let keep = expected_entry_names(inputs, ep_mode);
+                        let infos = crate::list_entry_infos(target)
+                            .map_err(|e| format!("Synchronize failed: {e}"))?;
+                        let mut seen_stale: HashSet<String> = HashSet::new();
+                        let stale: Vec<String> = infos
+                            .iter()
+                            .filter(|e| {
+                                !keep.contains(
+                                    &e.name.trim_end_matches('/').to_lowercase(),
+                                )
+                            })
+                            .map(|e| e.name.clone())
+                            .filter(|n| seen_stale.insert(n.clone()))
+                            .collect();
+                        if !stale.is_empty() {
+                            crate::delete_entries(target, &stale)
+                                .map_err(|e| format!("Synchronize failed: {e}"))?;
+                        }
+                    }
+                    return Ok(target.clone());
                 }
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                let mut bytes = std::fs::read(&exe).map_err(|e| e.to_string())?;
-                let payload = std::fs::read(&build_target).map_err(|e| e.to_string())?;
-                bytes.extend_from_slice(&payload);
-                std::fs::write(&exe_target, bytes).map_err(|e| e.to_string())?;
-                let _ = std::fs::remove_file(&build_target);
-                return Ok(exe_target);
-            }
-            Ok(target.clone())
-        })();
-        // Post-steps, each reported; delete-after only on full success.
-        if let Ok(created) = &outcome {
-            let created = created.clone();
-            let mut post_error: Option<String> = None;
-            if result.is_checked(113) {
-                let percent: u32 = result.get(203).trim().parse().unwrap_or(5).clamp(1, 50);
-                if let Err(e) = crate::protect(&created, percent) {
-                    post_error = Some(format!("Recovery record failed: {e}"));
+                if sfx {
+                    // Payload and exe both built in unique sibling
+                    // temps; existing .zip/.exe are touched only by
+                    // the final rename, after confirmation.
+                    let payload = unique_sibling_named(
+                        &target.with_extension("zip"),
+                        "sfx-payload",
+                    );
+                    let build = (|| -> Result<PathBuf, String> {
+                        guard.set(&[("RUSTAR_FORCE", Some("0"))]);
+                        crate::create_archive(&payload, &input_strings)
+                            .map_err(|e| format!("Create failed: {e}"))?;
+                        if cancelled(cancel) {
+                            return Err("Cancelled.".to_string());
+                        }
+                        let exe_tmp =
+                            unique_sibling_named(&exe_target_worker, "sfx-exe");
+                        let write = (|| -> io::Result<()> {
+                            use std::io::Write;
+                            let exe = std::env::current_exe()?;
+                            let mut dst = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&exe_tmp)?;
+                            let mut src = std::fs::File::open(&exe)?;
+                            std::io::copy(&mut src, &mut dst)?;
+                            let mut pay = std::fs::File::open(&payload)?;
+                            std::io::copy(&mut pay, &mut dst)?;
+                            dst.flush()?;
+                            dst.sync_all()
+                        })();
+                        if let Err(e) = write {
+                            let _ = std::fs::remove_file(&exe_tmp);
+                            return Err(format!("SFX failed: {e}"));
+                        }
+                        if cancelled(cancel) {
+                            let _ = std::fs::remove_file(&exe_tmp);
+                            return Err("Cancelled.".to_string());
+                        }
+                        std::fs::rename(&exe_tmp, &exe_target_worker).map_err(|e| {
+                            let _ = std::fs::remove_file(&exe_tmp);
+                            format!("SFX failed: {e}")
+                        })?;
+                        Ok(exe_target_worker.clone())
+                    })();
+                    let _ = std::fs::remove_file(&payload);
+                    return build;
+                }
+                // Replace/new: build in a unique sibling temp and
+                // rename, so cancel/failure preserves any existing
+                // archive. Exceptions: volumes (sliced names) and a
+                // target inside an input (crate must exclude itself).
+                let target_in_input = inputs
+                    .iter()
+                    .any(|input| path_is_within(target, input));
+                if volume.is_some() || target_in_input {
+                    crate::create_archive(target, &input_strings)
+                        .map_err(|e| format!("Create failed: {e}"))?;
+                    if cancelled(cancel) {
+                        return Err("Cancelled.".to_string());
+                    }
+                    return Ok(target.clone());
+                }
+                let build_target = unique_sibling_named(target, "create");
+                guard.set(&[("RUSTAR_FORCE", Some("0"))]);
+                let build = crate::create_archive(&build_target, &input_strings)
+                    .map_err(|e| format!("Create failed: {e}"))
+                    .and_then(|()| {
+                        if cancelled(cancel) {
+                            Err("Cancelled.".to_string())
+                        } else {
+                            Ok(build_target.clone())
+                        }
+                    });
+                match build {
+                    Ok(tmp) => Ok(tmp),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&build_target);
+                        Err(e)
+                    }
+                }
+            })();
+            // Post-steps on the built file (temp for replace/SFX is
+            // already final for SFX; replace temp renamed after).
+            let mut final_path: Option<PathBuf> = None;
+            if let Ok(created) = &outcome {
+                let created = created.clone();
+                let mut post_error: Option<String> = None;
+                if cancelled(cancel) {
+                    post_error = Some("Cancelled.".to_string());
+                }
+                if post_error.is_none() && result.is_checked(113) {
+                    let percent: u32 =
+                        result.get(203).trim().parse().unwrap_or(5).clamp(1, 50);
+                    if let Err(e) = crate::protect(&created, percent) {
+                        post_error = Some(format!("Recovery record failed: {e}"));
+                    }
+                }
+                if post_error.is_none() && !result.get(701).trim().is_empty() {
+                    if let Err(e) = crate::comment(&created, Some(result.get(701))) {
+                        post_error = Some(format!("Comment failed: {e}"));
+                    }
+                }
+                if post_error.is_none() && result.is_checked(114) {
+                    if let Err(e) = crate::test(&created) {
+                        post_error =
+                            Some(format!("Test of the new archive failed: {e}"));
+                    }
+                }
+                if post_error.is_none() && result.is_checked(115) {
+                    if let Err(e) = crate::lock_archive(&created, true) {
+                        post_error = Some(format!("Lock failed: {e}"));
+                    }
+                }
+                if let Some(e) = post_error {
+                    // Clean up a replace temp; never delete a final
+                    // archive (update/SFX/volume/in-input) here.
+                    if !update_existing
+                        && !sfx
+                        && volume.is_none()
+                        && !inputs.iter().any(|i| path_is_within(target, i))
+                        && created != *target
+                    {
+                        let _ = std::fs::remove_file(&created);
+                    }
+                    outcome = Err(e);
+                } else if !update_existing
+                    && !sfx
+                    && volume.is_none()
+                    && !inputs.iter().any(|i| path_is_within(target, i))
+                    && created != *target
+                {
+                    match std::fs::rename(&created, target) {
+                        Ok(()) => final_path = Some(target.clone()),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&created);
+                            outcome = Err(format!("Create failed: {e}"));
+                        }
+                    }
+                } else {
+                    final_path = Some(created);
                 }
             }
-            if post_error.is_none() && !result.get(701).trim().is_empty() {
-                if let Err(e) = crate::comment(&created, Some(result.get(701))) {
-                    post_error = Some(format!("Comment failed: {e}"));
-                }
+            let outcome = match (outcome, final_path) {
+                (Ok(_), Some(p)) => Ok(p),
+                (Ok(p), None) => Ok(p),
+                (Err(e), _) => Err(e),
+            };
+            if let Ok(mut s) = slot_worker.lock() {
+                *s = Some(outcome);
             }
-            if post_error.is_none() && result.is_checked(114) {
-                if let Err(e) = crate::test(&created) {
-                    post_error = Some(format!("Test of the new archive failed: {e}"));
-                }
-            }
-            if post_error.is_none() && result.is_checked(115) {
-                if let Err(e) = crate::lock_archive(&created, true) {
-                    post_error = Some(format!("Lock failed: {e}"));
-                }
-            }
-            if let Some(e) = post_error {
-                outcome = Err(e);
-            }
-        }
-        set_env(&[("RUSTAR_FORCE", None), ("RUSTAR_VOLUME", None)]);
+            Ok(String::new())
+        });
+        let outcome = if worker_outcome.is_none() {
+            Err("Cancelled.".to_string())
+        } else {
+            slot.lock()
+                .ok()
+                .and_then(|mut s| s.take())
+                .unwrap_or_else(|| Err("Create failed.".to_string()))
+        };
         match outcome {
             Ok(created) => {
                 log_line(&format!("Created {}", created.display()));
-                if result.is_checked(110) {
-                    // Delete files after archiving: only now, on success.
+                if delete_after {
+                    // Delete after archiving: only on full success, and
+                    // never an input that contains (or is) the created
+                    // archive, which would delete the archive itself.
                     let mut failures: Vec<String> = Vec::new();
                     for input in &inputs {
-                        let r = if input.is_dir() {
+                        if path_is_within(&created, input) {
+                            continue;
+                        }
+                        let r = if input.is_dir() && !is_reparse_point(input) {
                             std::fs::remove_dir_all(input)
                         } else {
                             std::fs::remove_file(input)
@@ -6131,6 +7671,9 @@ fn extract_dialog(app: *mut App) {
         let mut spec = DlgSpec::new("Extraction path and options", 340, 230);
         spec.tabs = vec!["General", "Advanced", "Options"];
         spec.help_button = true;
+        // Unsupported: relative/absolute path modes, timestamp setting,
+        // wait/background extraction. Disabled, not fake.
+        spec.disabled_ids = vec![201, 203, 204, 205, 206, 302, 303];
         spec.controls = vec![
             // General
             label(0, 8, 2, 324, "Destination path (will be created if does not exist)"),
@@ -6208,15 +7751,21 @@ fn extract_dialog(app: *mut App) {
         let mut lists = HashMap::new();
         lists.insert(104, shortcuts.clone());
         let shortcuts_cb = shortcuts.clone();
-        let owner = (*app).hwnd;
         let password_rc = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let password_cb = password_rc.clone();
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
+            let owner = ctx.hwnd;
             match id {
                 102 => {
                     // Display: browse for the destination folder.
                     if let Some(folder) = browse_folder_dialog(owner, "Destination path") {
-                        ctx.set(101, &folder.to_string_lossy());
+                        match folder.to_str() {
+                            Some(s) => ctx.set(101, s),
+                            None => err_box(
+                                owner,
+                                "That folder path is not valid UTF-8 and cannot be used.",
+                            ),
+                        }
                     }
                 }
                 103 => {
@@ -6297,28 +7846,29 @@ fn extract_dialog(app: *mut App) {
             "ask"
         }
         .to_string();
-        if let Some(pw) = password_rc.borrow().clone() {
-            set_env(&[("RUSTAR_PASSWORD", Some(pw.as_str()))]);
-        }
-        // File mask: select matching entries, then extract selected only.
+        // File mask: compute matching entry names directly; never
+        // mutate the view or add to the existing selection.
         let mask = result.get(207).trim().to_string();
-        let mut selected_only = result.is_checked(115);
-        if !mask.is_empty() {
-            (*app).flat = true;
-            (*app).refresh_rows();
-            for i in 0..(*app).rows.len() {
-                let row = (&(*app).rows)[i].clone();
-                if wildcard_match(&mask, &row.info.name) {
-                    (*app).select_index(i, true, false);
-                }
-            }
-            selected_only = true;
-        }
+        let selected_only = result.is_checked(115);
+        let selected_names = if mask.is_empty() {
+            None
+        } else {
+            let mut seen: HashSet<String> = HashSet::new();
+            Some(
+                (*app)
+                    .entries
+                    .iter()
+                    .filter(|e| !e.is_dir && wildcard_match(&mask, &e.name))
+                    .map(|e| e.name.clone())
+                    .filter(|n| seen.insert(n.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        };
         extra_set(&[
             ("keep_broken", if result.is_checked(112) { "1" } else { "0" }),
             ("display_explorer", if result.is_checked(113) { "1" } else { "0" }),
         ]);
-        do_extract(
+        let extracted = do_extract(
             app,
             ExtractOpts {
                 dest: PathBuf::from(&dest_text),
@@ -6328,9 +7878,12 @@ fn extract_dialog(app: *mut App) {
                 keep_broken: result.is_checked(112),
                 display_explorer: result.is_checked(113),
                 selected_only,
+                selected_names,
+                password: password_rc.borrow().clone(),
             },
         );
-        if result.is_checked(301) {
+        // Delete archive only after a successful extraction.
+        if extracted && result.is_checked(301) {
             if confirm(
                 (*app).hwnd,
                 &format!("Delete the archive {} after extraction?", archive.display()),
@@ -6401,14 +7954,22 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
         }
         DlgAction::Stay
     });
+    if confirm_needed {
+        spec.validate = Some(Box::new(|ctx: &DlgCtx| {
+            let ok = ctx.get(101) == ctx.get(102);
+            if !ok {
+                err_box(ctx.hwnd, "The passwords do not match. Try again.");
+            }
+            ok
+        }));
+    }
     let result = run_dialog(owner, spec, DlgResult::default(), HashMap::new(), Some(callback))?;
     let password = result.get(101).to_string();
-    if confirm_needed && password != result.get(102) {
-        err_box(owner, "The passwords do not match. Try again.");
-        return password_prompt(owner, title, confirm_needed);
-    }
-    if result.is_checked(103) {
-        extra_set(&[("encrypt_names", "1")]);
+    if confirm_needed {
+        extra_set(&[(
+            "encrypt_names",
+            if result.is_checked(103) { "1" } else { "0" },
+        )]);
     }
     Some(password)
 }
@@ -6420,7 +7981,7 @@ fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
                 let mut s = crate::load_settings();
                 s.has_password = false;
                 let _ = crate::save_settings(&s);
-                info_box((*app).hwnd, "Default password cleared.");
+                info_box(owner, "Default password cleared.");
             } else {
                 set_env(&[("RUSTAR_PASSWORD", Some(password.as_str()))]);
                 if set_default {
@@ -6428,13 +7989,14 @@ fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
                     s.has_password = true;
                     match crate::save_settings(&s) {
                         Ok(()) => info_box(
-                            (*app).hwnd,
+                            owner,
                             "Default password set for this session. Only the fact that a password is set is saved, never the password itself.",
                         ),
-                        Err(e) => err_box((*app).hwnd, &format!("Cannot save settings: {e}")),
+                        Err(e) => err_box(owner, &format!("Cannot save settings: {e}")),
                     }
                 }
             }
+            let _ = app;
         }
     }
 }
@@ -6478,10 +8040,19 @@ fn find_dialog(app: *mut App) {
             // Search subfolders: switch to flat view so every match can
             // be selected by index.
             if result.is_checked(103) && !(*app).flat {
-                let any_deep = (*app)
-                    .entries
-                    .iter()
-                    .any(|e| matches(&e.name) && !e.name.starts_with(&(*app).current_dir.clone()));
+                // Flat view needed when a match is not a direct child
+                // of the current folder (nested or elsewhere). Prefix
+                // check via strip_prefix on the slash-terminated dir.
+                let current_dir = (*app).current_dir.clone();
+                let any_deep = (*app).entries.iter().any(|e| {
+                    if !matches(&e.name) {
+                        return false;
+                    }
+                    match e.name.strip_prefix(current_dir.as_str()) {
+                        Some(rest) => rest.trim_end_matches('/').contains('/'),
+                        None => true,
+                    }
+                });
                 if any_deep {
                     (*app).flat = true;
                     extra_set(&[("flat_view", "1")]);
@@ -6490,6 +8061,7 @@ fn find_dialog(app: *mut App) {
             }
             (*app).select_all(false);
             let mut hits: Vec<usize> = Vec::new();
+            (*app).notify_suppress += 1;
             for i in 0..(*app).rows.len() {
                 let row = (&(*app).rows)[i].clone();
                 if matches(&row.display) || matches(&row.info.name) {
@@ -6497,6 +8069,7 @@ fn find_dialog(app: *mut App) {
                     hits.push(i);
                 }
             }
+            (*app).notify_suppress -= 1;
             (*app).update_status();
             (*app).update_enablement();
             if let Some(&first) = hits.first() {
@@ -6538,6 +8111,10 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             "System",
         ];
         spec.help_button = true;
+        // Unsupported settings disabled, not fake: reuse-password
+        // toggle, dictionary, estimate-first, reuse viewer, cascaded
+        // menus, menu icons, theme choice, wipe temp, priority.
+        spec.disabled_ids = vec![1006, 1103, 1105, 1404, 1505, 1506, 1603, 1704, 1801];
         spec.controls = vec![
             // General (0)
             label(0, 8, 2, 160, "Default archive format"),
@@ -6678,33 +8255,50 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
                 get("history_size")
             },
         );
-        let owner = (*app).hwnd;
         let app_ptr = app;
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
+            let owner = ctx.hwnd;
             match id {
                 1005 | 1705 => {
                     password_dialog(app_ptr, ctx.hwnd, true);
                 }
                 1202 | 1204 => {
                     if let Some(folder) = browse_folder_dialog(owner, "Select folder") {
-                        ctx.set(
-                            if id == 1202 { 1201 } else { 1203 },
-                            &folder.to_string_lossy(),
-                        );
+                        match folder.to_str() {
+                            Some(s) => ctx.set(if id == 1202 { 1201 } else { 1203 }, s),
+                            None => err_box(
+                                owner,
+                                "That folder path is not valid UTF-8 and cannot be used.",
+                            ),
+                        }
                     }
                 }
                 1206 => {
                     if let Some(p) = save_file_dialog(owner, "Log file", &[("Log file", "*.log"), ("All files", "*.*")], "rustrar.log", "log") {
-                        ctx.set(1205, &p.to_string_lossy());
+                        match p.to_str() {
+                            Some(s) => ctx.set(1205, s),
+                            None => err_box(
+                                owner,
+                                "That log path is not valid UTF-8 and cannot be used.",
+                            ),
+                        }
                     }
                 }
                 1303 => columns_dialog(app_ptr, ctx.hwnd),
                 1403 | 1702 => {
                     if let Some(p) = open_file_dialog(owner, "Select program", &[("Programs", "*.exe"), ("All files", "*.*")], None) {
-                        if id == 1403 {
-                            ctx.set(1402, &p.to_string_lossy());
-                        } else {
-                            ctx.set(1701, &format!("\"{}\" %f", p.display()));
+                        match p.to_str() {
+                            Some(s) => {
+                                if id == 1403 {
+                                    ctx.set(1402, s);
+                                } else {
+                                    ctx.set(1701, &format!("\"{s}\" %f"));
+                                }
+                            }
+                            None => err_box(
+                                owner,
+                                "That program path is not valid UTF-8 and cannot be used.",
+                            ),
                         }
                     }
                 }
@@ -6745,26 +8339,28 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         }
         apply_settings_env(&s);
         let flag = |id: i32| if result.is_checked(id) { "1" } else { "0" };
+        let history_size = result
+            .get(1803)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(24)
+            .clamp(1, 100)
+            .to_string();
         extra_set(&[
             ("default_format", ["RAR", "ZIP", "7z"][result.combo_sel(1001).min(2)]),
-            ("reuse_password", flag(1006)),
             ("keep_history", flag(1007)),
-            ("dictionary", &result.combo_sel(1103).to_string()),
-            ("estimate_first", flag(1105)),
             ("threads", result.get(1106).trim()),
             ("temp_folder", result.get(1201).trim()),
             ("default_extract_folder", result.get(1203).trim()),
+            ("log_file", result.get(1205).trim()),
             ("folders_first", flag(1305)),
             ("grid_lines", flag(1306)),
             ("internal_viewer", flag(1401)),
             ("viewer_program", result.get(1402).trim()),
-            ("reuse_viewer", flag(1404)),
             ("shell_integration", flag(1501)),
             ("assoc_zip", flag(1502)),
             ("assoc_7z", flag(1503)),
             ("assoc_rar", flag(1504)),
-            ("cascaded_menus", flag(1505)),
-            ("menu_icons", flag(1506)),
             ("toolbar_size_set", &result.combo_sel(1601).to_string()),
             ("toolbar_labels", flag(1602)),
             (
@@ -6772,16 +8368,15 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
                 ["auto", "utf8", "cp1252", "cp1256"][result.combo_sel(1604).min(3)],
             ),
             ("encrypt_names", flag(1703)),
-            ("wipe_temp", flag(1704)),
-            ("priority", &result.combo_sel(1801).to_string()),
             ("write_log", flag(1802)),
-            ("history_size", result.get(1803).trim()),
+            ("history_size", &history_size),
         ]);
         // Apply view settings immediately.
         (*app).flat = result.is_checked(1301);
         extra_set(&[("flat_view", if (*app).flat { "1" } else { "0" })]);
         set_details_view(app, result.is_checked(1302));
         (*app).sort_col = result.combo_sel(1304).min(5);
+        extra_set(&[("sort_col", &(*app).sort_col.to_string())]);
         (*app).update_sort_arrow();
         let grid = if result.is_checked(1306) {
             0x0000_0001isize
@@ -6814,48 +8409,66 @@ fn integrate_shell(app: *mut App, result: &DlgResult) {
                 return;
             }
         };
-        let mut failures: Vec<String> = Vec::new();
-        for (id, ext) in [(1502, "zip"), (1503, "7z"), (1504, "rar")] {
-            if !result.is_checked(id) {
-                continue;
-            }
-            let prog = format!("RustRAR.{ext}");
-            let commands: Vec<Vec<String>> = vec![
-                vec![
-                    "add".into(),
-                    format!(r"HKCU\Software\Classes\.{ext}"),
-                    "/ve".into(),
-                    "/d".into(),
-                    prog.clone(),
-                    "/f".into(),
-                ],
-                vec![
-                    "add".into(),
-                    format!(r"HKCU\Software\Classes\{prog}\shell\open\command"),
-                    "/ve".into(),
-                    "/d".into(),
-                    format!("\"{exe}\" \"%1\""),
-                    "/f".into(),
-                ],
-            ];
-            for args in commands {
-                match std::process::Command::new("reg.exe").args(&args).output() {
-                    Ok(out) if out.status.success() => {}
-                    Ok(out) => failures.push(format!(
-                        ".{ext}: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    )),
-                    Err(e) => failures.push(format!(".{ext}: {e}")),
+        let exts: Vec<&'static str> = [(1502, "zip"), (1503, "7z"), (1504, "rar")]
+            .into_iter()
+            .filter(|(id, _)| result.is_checked(*id))
+            .map(|(_, ext)| ext)
+            .collect();
+        let owner = (*app).hwnd;
+        let outcome = run_worker(owner, "Updating shell integration", move |cancel| {
+            let mut failures: Vec<String> = Vec::new();
+            for ext in exts {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Cancelled.".to_string());
+                }
+                let prog = format!("RustRAR.{ext}");
+                let commands: Vec<Vec<String>> = vec![
+                    vec![
+                        "add".into(),
+                        format!(r"HKCU\Software\Classes\.{ext}"),
+                        "/ve".into(),
+                        "/d".into(),
+                        prog.clone(),
+                        "/f".into(),
+                    ],
+                    vec![
+                        "add".into(),
+                        format!(r"HKCU\Software\Classes\{prog}\shell\open\command"),
+                        "/ve".into(),
+                        "/d".into(),
+                        format!("\"{exe}\" \"%1\""),
+                        "/f".into(),
+                    ],
+                ];
+                for args in commands {
+                    // Never leak the session password env to children.
+                    match std::process::Command::new("reg.exe")
+                        .args(&args)
+                        .env_remove("RUSTAR_PASSWORD")
+                        .output()
+                    {
+                        Ok(out) if out.status.success() => {}
+                        Ok(out) => failures.push(format!(
+                            ".{ext}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        )),
+                        Err(e) => failures.push(format!(".{ext}: {e}")),
+                    }
                 }
             }
-        }
-        if failures.is_empty() {
-            info_box((*app).hwnd, "Shell integration updated.");
-        } else {
-            err_box(
-                (*app).hwnd,
-                &format!("Shell integration failed:\n{}", failures.join("\n")),
-            );
+            if failures.is_empty() {
+                Ok("Shell integration updated.".to_string())
+            } else {
+                Err(format!(
+                    "Shell integration failed:\n{}",
+                    failures.join("\n")
+                ))
+            }
+        });
+        match outcome {
+            Some(Ok(message)) => info_box((*app).hwnd, &message),
+            Some(Err(e)) => err_box((*app).hwnd, &e),
+            None => {}
         }
     }
 }
@@ -6906,8 +8519,28 @@ fn wizard_dialog(app: *mut App) {
         let files_cb = files_rc.clone();
         let step_cb = step_rc.clone();
         let password_cb = password_rc.clone();
-        let owner = (*app).hwnd;
+        let files_validate = files_rc.clone();
+        let step_validate = step_rc.clone();
+        spec.validate = Some(Box::new(move |ctx: &DlgCtx| {
+            if ctx.checked(102) {
+                return true;
+            }
+            if step_validate.get() < 2 {
+                err_box(ctx.hwnd, "Use Next to choose files and archive options first.");
+                return false;
+            }
+            if files_validate.borrow().is_empty() {
+                err_box(ctx.hwnd, "Choose files to archive first (step 2).");
+                return false;
+            }
+            if ctx.get(301).trim().is_empty() {
+                err_box(ctx.hwnd, "Enter an archive name (step 3).");
+                return false;
+            }
+            true
+        }));
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
+            let owner = ctx.hwnd;
             match id {
                 901 => {
                     let step = step_cb.get().saturating_sub(1);
@@ -6921,12 +8554,19 @@ fn wizard_dialog(app: *mut App) {
                     // Prefill the archive name from the first file.
                     if step == 2 && ctx.get(301).trim().is_empty() {
                         if let Some(first) = files_cb.borrow().first() {
-                            let stem = first.file_stem().unwrap_or_default().to_string_lossy();
-                            let parent = first.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                            ctx.set(
-                                301,
-                                &parent.join(format!("{stem}.zip")).to_string_lossy(),
-                            );
+                            if let Some(stem) =
+                                first.file_stem().and_then(|s| s.to_str())
+                            {
+                                let parent = first
+                                    .parent()
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_default();
+                                if let Some(name) =
+                                    parent.join(format!("{stem}.zip")).to_str()
+                                {
+                                    ctx.set(301, name);
+                                }
+                            }
                         }
                     }
                     step_cb.set(step);
@@ -6971,7 +8611,13 @@ fn wizard_dialog(app: *mut App) {
                 }
                 302 => {
                     if let Some(p) = save_file_dialog(owner, "Archive name", SAVE_ARCHIVE_FILTER, "archive.zip", "zip") {
-                        ctx.set(301, &p.to_string_lossy());
+                        match p.to_str() {
+                            Some(s) => ctx.set(301, s),
+                            None => err_box(
+                                owner,
+                                "That archive path is not valid UTF-8 and cannot be used.",
+                            ),
+                        }
                     }
                     DlgAction::Stay
                 }
@@ -7079,19 +8725,18 @@ fn about_dialog(app: *mut App) {
         ];
         spec.ok_text = "OK";
         spec.cancel_text = None;
-        let owner = (*app).hwnd;
-        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |_, id| {
+        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             match id {
                 103 => info_box(
-                    owner,
+                    ctx.hwnd,
                     "WinRAR is shareware. Anyone may use this software during a test period of 40 days. Following this test period, you must buy a license.",
                 ),
                 104 => info_box(
-                    owner,
+                    ctx.hwnd,
                     "RustRAR is built with the zip, sevenz-rust, tar, flate2, bzip2, xz2, zstd and unrar crates, and the windows crate for this native interface.",
                 ),
                 105 => {
-                    let _ = shell_open_url(owner, "https://www.win-rar.com");
+                    let _ = shell_open_url(ctx.hwnd, "https://www.win-rar.com");
                 }
                 _ => {}
             }
@@ -7152,13 +8797,33 @@ fn help_dialog(owner: HWND) {
     spec.cancel_text = None;
     let mut initial = DlgResult::default();
     initial.text.insert(101, text);
-    let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |_, id| {
+    let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
         if id == 102 {
-            let _ = shell_open_url(owner, "https://www.win-rar.com/support.html");
+            let _ = shell_open_url(ctx.hwnd, "https://www.win-rar.com/support.html");
         }
         DlgAction::Stay
     });
     let _ = run_dialog(owner, spec, initial, HashMap::new(), Some(callback));
+}
+/// profile_use sets process env itself; snapshot/restore around it,
+/// then apply the profile settings deliberately via apply_settings_env.
+fn profile_use_guarded(name: &str) -> io::Result<crate::Settings> {
+    let keys = [
+        "RUSTAR_LEVEL",
+        "RUSTAR_METHOD",
+        "RUSTAR_SOLID",
+        "RUSTAR_OVERWRITE",
+    ];
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+        keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+    let result = crate::profile_use(name);
+    for (k, v) in saved {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    }
+    result
 }
 fn profiles_dialog(_app: *mut App, owner: HWND) {
     unsafe {
@@ -7186,7 +8851,7 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
                 101 => {
                     // Double-click a profile to use it.
                     if let Some(name) = selected_name {
-                        match crate::profile_use(&name) {
+                        match profile_use_guarded(&name) {
                             Ok(s) => {
                                 apply_settings_env(&s);
                                 info_box(owner, &format!("Profile \"{name}\" is now active."));
@@ -7210,7 +8875,7 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
                     }
                 }
                 104 => match selected_name {
-                    Some(name) => match crate::profile_use(&name) {
+                    Some(name) => match profile_use_guarded(&name) {
                         Ok(s) => {
                             apply_settings_env(&s);
                             info_box(owner, &format!("Profile \"{name}\" is now active."));

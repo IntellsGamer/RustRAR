@@ -103,18 +103,248 @@ pub struct App {
     extract_dest: String,
     extract_update_mode: usize,
     extract_keep_broken: bool,
-    job: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>, std::time::Instant)>,
+    job: Option<Job>,
     settings_dirty_since: Option<std::time::Instant>,
     wizard_confirm_overwrite: bool,
+    add_confirm_overwrite: bool,
+}
+
+/// A running background operation. The slot is held until the worker
+/// actually finishes: "Cancel" only marks the result for discarding, it
+/// never detaches the worker and lets a second operation race it on the
+/// same archive / process environment.
+struct Job {
+    label: String,
+    rx: std::sync::mpsc::Receiver<Result<JobOutcome, String>>,
+    started: std::time::Instant,
+    cancel_requested: bool,
+}
+
+enum JobOutcome {
+    Status(String),
+    /// Archive created: open it.
+    Open(PathBuf, String),
+    /// Archive mutated in place: reload it.
+    Refresh(PathBuf, String),
+}
+
+/// Process-global env vars the crate operations read. Every operation
+/// runs under this lock with an explicit snapshot applied, and the
+/// previous values are restored afterwards, so a password / FORCE flag
+/// set for one operation can never leak into the next one, and editing
+/// settings in the UI while a worker runs cannot change the env under it.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+type EnvSnapshot = Vec<(&'static str, Option<String>)>;
+
+fn with_env<T>(snapshot: &EnvSnapshot, work: impl FnOnce() -> T) -> T {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> = snapshot
+        .iter()
+        .map(|(k, _)| (*k, std::env::var_os(k)))
+        .collect();
+    for (k, v) in snapshot {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    for (k, v) in saved {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    }
+    match result {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// Inputs for the crate API are `String`s; a path that is not valid
+/// UTF-8 (unpaired surrogates on Windows) must be refused loudly
+/// instead of lossily rewritten to a different file.
+fn inputs_to_strings(files: &[PathBuf]) -> Result<Vec<String>, String> {
+    files
+        .iter()
+        .map(|f| {
+            f.to_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("path is not valid UTF-8: {}", f.display()))
+        })
+        .collect()
+}
+
+/// True when `path` is `ancestor` or inside it (lexically, after making
+/// both absolute). Used so delete-after-archiving can never delete the
+/// archive it just created, directly or via a parent folder input.
+/// Safe destination for one entry: rejects `..`, drive/ADS colons,
+/// reserved device names, and components Windows would silently
+/// normalize (trailing dots/spaces turn ".. " into "..").
+fn safe_extract_target(dest: &PathBuf, entry_name: &str) -> Option<PathBuf> {
+    let mut out = dest.clone();
+    let mut pushed = false;
+    for part in entry_name.replace('\\', "/").split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        let trimmed = part.trim_end_matches(['.', ' ']);
+        if trimmed != part || part == ".." || part.contains(':') {
+            return None;
+        }
+        let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem[3..].chars().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        if part.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20) {
+            return None;
+        }
+        out.push(part);
+        pushed = true;
+    }
+    if pushed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn is_reparse_point(path: &PathBuf) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // FILE_ATTRIBUTE_REPARSE_POINT covers junctions too.
+                if md.file_attributes() & 0x400 != 0 {
+                    return true;
+                }
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+fn same_file(a: &PathBuf, b: &PathBuf) -> bool {
+    fn norm(p: &PathBuf) -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(p)
+        };
+        let mut out = PathBuf::new();
+        for c in abs.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    let (a, b) = (norm(a), norm(b));
+    a == b
+        || (cfg!(windows)
+            && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
+}
+
+/// Extract only `names` from `archive` into `dest`, never writing
+/// through a symlink/junction ancestor or final component.
+fn extract_selected(
+    archive: &PathBuf,
+    dest: &PathBuf,
+    names: &[String],
+) -> Result<usize, String> {
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let dest_canon = std::fs::canonicalize(dest).map_err(|e| e.to_string())?;
+    let mut done = 0usize;
+    for name in names {
+        let target = safe_extract_target(dest, name)
+            .ok_or_else(|| format!("{name}: unsafe path"))?;
+        if let Some(parent) = target.parent() {
+            // Refuse pre-existing symlink/junction ancestors.
+            let mut cur = dest.clone();
+            if let Ok(rel) = parent.strip_prefix(dest) {
+                for comp in rel.components() {
+                    cur.push(comp.as_os_str());
+                    if is_reparse_point(&cur) {
+                        return Err(format!("{name}: destination is a link"));
+                    }
+                }
+            }
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            // Re-check after creation (junction ancestors included).
+            let mut cur = dest.clone();
+            if let Ok(rel) = parent.strip_prefix(dest) {
+                for comp in rel.components() {
+                    cur.push(comp.as_os_str());
+                    if is_reparse_point(&cur) {
+                        return Err(format!("{name}: destination is a link"));
+                    }
+                }
+            }
+            let parent_canon =
+                std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+            if !parent_canon.starts_with(&dest_canon) {
+                return Err(format!("{name}: escapes destination"));
+            }
+        }
+        if is_reparse_point(&target) {
+            return Err(format!("{name}: destination is a link"));
+        }
+        let bytes = crate::read_entry_bytes(archive, name).map_err(|e| e.to_string())?;
+        std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+        done += 1;
+    }
+    Ok(done)
+}
+
+fn path_is_within(path: &PathBuf, ancestor: &PathBuf) -> bool {
+    fn absolutize(p: &PathBuf) -> PathBuf {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(p)
+        };
+        let mut out = PathBuf::new();
+        for c in abs.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    absolutize(path).starts_with(absolutize(ancestor))
 }
 
 impl Default for App {
     fn default() -> Self {
         let settings = crate::load_settings();
-        std::env::set_var("RUSTAR_LEVEL", settings.level.to_string());
-        std::env::set_var("RUSTAR_METHOD", &settings.method);
-        std::env::set_var("RUSTAR_SOLID", if settings.solid { "1" } else { "0" });
-        std::env::set_var("RUSTAR_OVERWRITE", &settings.overwrite_mode);
+        // No env vars are set here: each operation applies an explicit
+        // snapshot (see env_snapshot) and restores the previous values.
         Self {
             archive: None,
             entries: Vec::new(),
@@ -161,6 +391,7 @@ impl Default for App {
             job: None,
             settings_dirty_since: None,
             wizard_confirm_overwrite: false,
+            add_confirm_overwrite: false,
         }
     }
 }
@@ -191,38 +422,130 @@ impl App {
         });
     }
 
-    fn spawn_job(&mut self, label: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    /// Env snapshot for one operation, taken from the current UI state.
+    /// `extra` entries win over the defaults (e.g. RUSTAR_FORCE for an
+    /// overwrite the user already confirmed).
+    fn env_snapshot(&self, extra: &[(&'static str, Option<String>)]) -> EnvSnapshot {
+        let mut snap: EnvSnapshot = vec![
+            ("RUSTAR_LEVEL", Some(self.level.to_string())),
+            (
+                "RUSTAR_METHOD",
+                Some(if self.method.is_empty() {
+                    "default".into()
+                } else {
+                    self.method.clone()
+                }),
+            ),
+            (
+                "RUSTAR_SOLID",
+                Some(if self.solid { "1".into() } else { "0".into() }),
+            ),
+            ("RUSTAR_OVERWRITE", Some(self.overwrite_mode.clone())),
+            (
+                "RUSTAR_PASSWORD",
+                if self.password.is_empty() {
+                    None
+                } else {
+                    Some(self.password.clone())
+                },
+            ),
+            ("RUSTAR_FORCE", None),
+            ("RUSTAR_SFX", None),
+            ("RUSTAR_KB", None),
+        ];
+        for (k, v) in extra {
+            if let Some(slot) = snap.iter_mut().find(|(key, _)| key == k) {
+                slot.1 = v.clone();
+            } else {
+                snap.push((k, v.clone()));
+            }
+        }
+        snap
+    }
+
+    fn busy(&mut self) -> bool {
         if self.job.is_some() {
-            self.status = "Another operation is running".into();
-            return;
+            self.status = "Another operation is running; wait for it to finish".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns false (and drops nothing silently: the caller keeps its
+    /// dialog/state) when another operation is already running.
+    fn spawn_job(
+        &mut self,
+        label: &str,
+        snapshot: EnvSnapshot,
+        work: impl FnOnce() -> Result<JobOutcome, String> + Send + 'static,
+    ) -> bool {
+        if self.job.is_some() {
+            self.status = "Another operation is running; wait for it to finish".into();
+            return false;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || { let _ = tx.send(work()); });
-        self.job = Some((label.to_string(), rx, std::time::Instant::now()));
-        self.status = format!("{label}...");
+        let spawned = std::thread::Builder::new()
+            .name("rustrar-job".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    with_env(&snapshot, work)
+                }))
+                .unwrap_or_else(|_| Err("operation panicked".to_string()));
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.job = Some(Job {
+                    label: label.to_string(),
+                    rx,
+                    started: std::time::Instant::now(),
+                    cancel_requested: false,
+                });
+                self.status = format!("{label}...");
+                true
+            }
+            Err(e) => {
+                self.status = format!("Cannot start operation: {e}");
+                false
+            }
+        }
     }
     fn poll_job(&mut self, ctx: &egui::Context) {
         let done = match &self.job {
-            Some((_, rx, _)) => match rx.try_recv() {
-                Ok(r) => Some(r),
+            Some(job) => match job.rx.try_recv() {
+                Ok(r) => Some((r, job.cancel_requested)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(120));
                     None
                 }
-                Err(_) => Some(Err("operation thread died".into())),
+                Err(_) => Some((Err("operation thread died".into()), job.cancel_requested)),
             },
             None => None,
         };
-        if let Some(result) = done {
+        if let Some((result, cancelled)) = done {
             self.job = None;
-            match result {
-                Ok(msg) if msg.starts_with("OPEN:") => {
-                    let path = PathBuf::from(&msg[5..]);
-                    self.status = format!("Created {}", path.display());
-                    self.open(path);
+            if cancelled {
+                // The worker ran to completion (crate operations have no
+                // cooperative cancel); only its result is discarded. No
+                // second operation was allowed to race it meanwhile.
+                self.status =
+                    "Cancelled: operation finished in the background, result discarded".into();
+            } else {
+                match result {
+                    Ok(JobOutcome::Open(path, msg)) => {
+                        self.status = msg;
+                        self.open(path);
+                    }
+                    Ok(JobOutcome::Refresh(path, msg)) => {
+                        self.status = msg;
+                        if self.archive.as_ref() == Some(&path) {
+                            self.open(path);
+                        }
+                    }
+                    Ok(JobOutcome::Status(msg)) => self.status = msg,
+                    Err(e) => self.status = e,
                 }
-                Ok(msg) => self.status = msg,
-                Err(e) => self.status = e,
             }
         }
         if let Some(t) = self.settings_dirty_since {
@@ -258,6 +581,9 @@ impl App {
     }
 
     fn close_archive(&mut self) {
+        if self.busy() {
+            return;
+        }
         self.archive = None;
         self.entries.clear();
         self.selected.clear();
@@ -267,7 +593,24 @@ impl App {
         self.status = "Ready".into();
     }
 
+    fn open_wizard(&mut self) {
+        if self.busy() {
+            return;
+        }
+        // Fresh wizard every time: no sticky files, output name,
+        // estimate, or overwrite confirmation from a cancelled run.
+        self.wizard = true;
+        self.wizard_step = 0;
+        self.wizard_files.clear();
+        self.wizard_out = "archive.zip".into();
+        self.wizard_estimate.clear();
+        self.wizard_confirm_overwrite = false;
+    }
+
     fn open_dialog(&mut self) {
+        if self.busy() {
+            return;
+        }
         if let Some(p) = rfd::FileDialog::new()
             .add_filter("Archives", &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"])
             .pick_file()
@@ -276,31 +619,103 @@ impl App {
         }
     }
 
-    fn extract_here(&mut self) {
-        if let Some(p) = self.archive.clone() {
-            let dest = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-            self.spawn_job("Extracting", move || {
-                crate::extract(&p, dest, true).map(|()| "Extracted".into())
-                    .map_err(|e| format!("Extract failed: {e}"))
+    /// Entries matching the current selection (a selected folder means
+    /// everything under it, with a real path-boundary check so folder
+    /// "a" never matches "abc/..."). Duplicate names collapse to one.
+    fn selected_entry_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for e in &self.entries {
+            if e.is_dir || names.contains(&e.name) {
+                continue;
+            }
+            let hit = self.selected.iter().any(|sel| {
+                if sel.ends_with('/') {
+                    e.name.starts_with(sel.as_str())
+                } else if self
+                    .entries
+                    .iter()
+                    .any(|x| x.is_dir && x.name.trim_end_matches('/') == sel)
+                {
+                    e.name.starts_with(&format!("{sel}/"))
+                } else {
+                    &e.name == sel
+                }
             });
+            if hit {
+                names.push(e.name.clone());
+            }
         }
+        names
+    }
+
+    fn extract_here(&mut self) {
+        self.extract_selected_here(false);
+    }
+    /// Context-menu "Extract here": selected entries only. The toolbar /
+    /// menu path extracts the whole archive.
+    fn extract_selected_here(&mut self, selected_only: bool) {
+        if let Some(p) = self.archive.clone() {
+            let dest = p
+                .parent()
+                .map(|d| d.to_path_buf())
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or_else(|| PathBuf::from("."));
+            self.spawn_extract(p, dest, selected_only, false);
+        }
+    }
+    fn spawn_extract(
+        &mut self,
+        p: PathBuf,
+        dest: PathBuf,
+        selected_only: bool,
+        keep_broken: bool,
+    ) -> bool {
+        let names = if selected_only {
+            self.selected_entry_names()
+        } else {
+            Vec::new()
+        };
+        if selected_only && names.is_empty() {
+            self.status = "Select entries to extract".into();
+            return false;
+        }
+        let snapshot = self.env_snapshot(&[(
+            "RUSTAR_KB",
+            if keep_broken { Some("1".into()) } else { None },
+        )]);
+        self.spawn_job("Extracting", snapshot, move || {
+            if selected_only {
+                extract_selected(&p, &dest, &names)
+                    .map(|n| JobOutcome::Status(format!("Extracted {n} selected files")))
+                    .map_err(|e| format!("Extract failed: {e}"))
+            } else {
+                crate::extract(&p, dest, true)
+                    .map(|()| JobOutcome::Status("Extracted".into()))
+                    .map_err(|e| format!("Extract failed: {e}"))
+            }
+        })
     }
 
     fn extract_to(&mut self) {
+        self.extract_selected_to(false);
+    }
+    fn extract_selected_to(&mut self, selected_only: bool) {
+        if self.busy() {
+            return;
+        }
         if let (Some(p), Some(dest)) =
             (self.archive.clone(), rfd::FileDialog::new().pick_folder())
         {
-            self.spawn_job("Extracting", move || {
-                crate::extract(&p, dest, true).map(|()| "Extracted".into())
-                    .map_err(|e| format!("Extract failed: {e}"))
-            });
+            self.spawn_extract(p, dest, selected_only, false);
         }
     }
 
     fn test_archive(&mut self) {
         if let Some(p) = self.archive.clone() {
-            self.spawn_job("Testing", move || {
-                crate::test(&p).map(|()| "Archive OK".into())
+            let snapshot = self.env_snapshot(&[]);
+            self.spawn_job("Testing", snapshot, move || {
+                crate::test(&p)
+                    .map(|()| JobOutcome::Status("Archive OK".into()))
                     .map_err(|e| format!("Test failed: {e}"))
             });
         }
@@ -308,14 +723,22 @@ impl App {
 
     fn view_selected(&mut self) {
         let Some(p) = self.archive.clone() else { return };
-        let Some(name) = self.selected.iter().find(|n| !n.ends_with('/')).cloned() else {
+        let Some(name) = self
+            .selected
+            .iter()
+            .find(|n| !n.ends_with('/'))
+            .cloned()
+            .or_else(|| self.selected_entry_names().into_iter().next())
+        else {
             self.status = "Select a file to view".into();
             return;
         };
-        self.status = match crate::view_entry(&p, &name, true) {
-            Ok(out) => format!("Opened {}", out.display()),
-            Err(e) => format!("View failed: {e}"),
-        };
+        let snapshot = self.env_snapshot(&[]);
+        self.spawn_job("Viewing", snapshot, move || {
+            crate::view_entry(&p, &name, true)
+                .map(|out| JobOutcome::Status(format!("Opened {}", out.display())))
+                .map_err(|e| format!("View failed: {e}"))
+        });
     }
 
     fn delete_selected(&mut self) {
@@ -324,14 +747,20 @@ impl App {
             self.status = "Select entries to delete".into();
             return;
         }
-        let names: Vec<String> = self.selected.iter().cloned().collect();
-        match crate::delete_entries(&p, &names) {
-            Ok(()) => {
-                self.status = format!("Deleted {} entries", names.len());
-                self.open(p);
-            }
-            Err(e) => self.status = format!("Delete failed: {e}"),
-        }
+        let mut names: Vec<String> = self.selected.iter().cloned().collect();
+        names.sort();
+        names.dedup();
+        let snapshot = self.env_snapshot(&[]);
+        self.spawn_job("Deleting", snapshot, move || {
+            crate::delete_entries(&p, &names)
+                .map(|()| {
+                    JobOutcome::Refresh(
+                        p.clone(),
+                        format!("Deleted {} entries", names.len()),
+                    )
+                })
+                .map_err(|e| format!("Delete failed: {e}"))
+        });
     }
 
     fn add_files(&mut self) {
@@ -371,18 +800,32 @@ impl App {
     }
 
     fn repair_dialog(&mut self) {
+        if self.busy() {
+            return;
+        }
         if let Some(p) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).pick_file() {
             if let Some(out) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).save_file() {
-                std::env::set_var("RUSTAR_FORCE", "1");
-                self.status = match crate::repair(&p, Some(&out)) {
-                    Ok(()) => format!("Repaired to {}", out.display()),
-                    Err(e) => format!("Repair failed: {e}"),
-                };
+                if same_file(&out, &p) {
+                    self.status = "Repair destination is the archive itself".into();
+                    return;
+                }
+                // Save dialog already confirmed any overwrite.
+                let snapshot = self.env_snapshot(&[("RUSTAR_FORCE", Some("1".into()))]);
+                self.spawn_job("Repairing", snapshot, move || {
+                    crate::repair(&p, Some(&out))
+                        .map(|()| {
+                            JobOutcome::Status(format!("Repaired to {}", out.display()))
+                        })
+                        .map_err(|e| format!("Repair failed: {e}"))
+                });
             }
         }
     }
 
     fn convert_dialog(&mut self) {
+        if self.busy() {
+            return;
+        }
         let src = self.archive.clone().or_else(|| {
             rfd::FileDialog::new()
                 .add_filter("Archives", &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"])
@@ -393,25 +836,41 @@ impl App {
                 .add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"])
                 .save_file()
             {
-                self.status = match crate::convert(&p, &out) {
-                    Ok(()) => format!("Converted to {}", out.display()),
-                    Err(e) => format!("Convert failed: {e}"),
-                };
+                if same_file(&out, &p) {
+                    self.status = "Converted archive would overwrite the source".into();
+                    return;
+                }
+                let snapshot = self.env_snapshot(&[("RUSTAR_FORCE", Some("1".into()))]);
+                self.spawn_job("Converting", snapshot, move || {
+                    crate::convert(&p, &out)
+                        .map(|()| {
+                            JobOutcome::Status(format!("Converted to {}", out.display()))
+                        })
+                        .map_err(|e| format!("Convert failed: {e}"))
+                });
             }
         }
     }
 
     fn scan(&mut self) {
         if let Some(p) = self.archive.clone() {
-            self.spawn_job("Scanning", move || {
-                crate::scan_archive(&p).map(|()| "Scan clean".into())
+            let snapshot = self.env_snapshot(&[]);
+            self.spawn_job("Scanning", snapshot, move || {
+                crate::scan_archive(&p)
+                    .map(|()| JobOutcome::Status("Scan clean".into()))
                     .map_err(|e| format!("Scan: {e}"))
             });
         }
     }
 
     fn apply_profile(&mut self, name: &str) {
-        match crate::profile_use(name) {
+        if self.busy() {
+            return;
+        }
+        // profile_use also sets env vars in the crate; run it under the
+        // env lock and restore, since operations use explicit snapshots.
+        let result = with_env(&EnvSnapshot::new(), || crate::profile_use(name));
+        match result {
             Ok(s) => {
                 self.level = s.level;
                 self.method = s.method.clone();
@@ -426,9 +885,12 @@ impl App {
     }
 
     fn estimate_text(&self, files: &[PathBuf]) -> String {
-        let inputs: Vec<String> =
-            files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
-        match crate::estimate_size(&inputs) {
+        let inputs = match inputs_to_strings(files) {
+            Ok(v) => v,
+            Err(e) => return format!("estimate failed: {e}"),
+        };
+        let snapshot = self.env_snapshot(&[]);
+        match with_env(&snapshot, || crate::estimate_size(&inputs)) {
             Ok(est) => format!(
                 "{} files, {} raw, estimated ZIP {}",
                 est.files,
@@ -440,20 +902,30 @@ impl App {
     }
 
     fn create_from(&mut self, files: Vec<PathBuf>) {
-        if files.is_empty() {
+        if files.is_empty() || self.busy() {
             return;
         }
-        self.status = self.estimate_text(&files);
         if let Some(out) = rfd::FileDialog::new()
             .add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"])
             .save_file()
         {
-            let inputs: Vec<String> =
-                files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
-            std::env::set_var("RUSTAR_FORCE", "1");
-            self.spawn_job("Creating archive", move || {
+            let inputs = match inputs_to_strings(&files) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            };
+            // Save dialog already confirmed any overwrite.
+            let snapshot = self.env_snapshot(&[("RUSTAR_FORCE", Some("1".into()))]);
+            self.spawn_job("Creating archive", snapshot, move || {
                 crate::create_archive(&out, &inputs)
-                    .map(|()| format!("OPEN:{}", out.display()))
+                    .map(|()| {
+                        JobOutcome::Open(
+                            out.clone(),
+                            format!("Created {}", out.display()),
+                        )
+                    })
                     .map_err(|e| format!("Create failed: {e}"))
             });
         }
@@ -468,6 +940,9 @@ impl App {
                 .filter(|e| e.name.to_lowercase().contains(&needle))
                 .cloned()
                 .collect();
+            // Collapse exact duplicates: selection is name-based.
+            let mut seen: HashSet<(String, bool)> = HashSet::new();
+            rows.retain(|r| seen.insert((r.name.clone(), r.is_dir)));
             rows.sort_by(|a, b| {
                 b.is_dir.cmp(&a.is_dir)
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -512,6 +987,9 @@ impl App {
                 None => rows.push(e.clone()),
             }
         }
+        // Collapse exact duplicates (incl. explicit dir vs synthesized).
+        let mut seen: HashSet<(String, bool)> = HashSet::new();
+        rows.retain(|r| seen.insert((r.name.clone(), r.is_dir)));
         if self.sort_by_size {
             rows.sort_by(|a, b| {
                 b.is_dir.cmp(&a.is_dir).then_with(|| b.size.cmp(&a.size))
@@ -533,7 +1011,19 @@ impl App {
         for e in &self.entries {
             if e.is_dir { continue; }
             let hit = self.selected.iter().any(|name| {
-                if name.ends_with('/') { e.name.starts_with(name.as_str()) } else { &e.name == name }
+                if name.ends_with('/') {
+                    e.name.starts_with(name.as_str())
+                } else if self
+                    .entries
+                    .iter()
+                    .any(|x| x.is_dir && x.name.trim_end_matches('/') == name)
+                {
+                    // Folder selected without trailing slash: require a
+                    // path boundary so "a" does not match "abc/...".
+                    e.name.starts_with(&format!("{name}/"))
+                } else {
+                    &e.name == name
+                }
             });
             if hit && counted.insert(e.name.as_str()) {
                 total += e.size;
@@ -886,6 +1376,12 @@ fn apply_light_theme(ctx: &egui::Context) {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Quitting inside the 800 ms debounce window must not lose the
+        // last settings change.
+        self.flush_settings();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_light_theme(ctx);
         self.poll_job(ctx);
@@ -925,7 +1421,7 @@ impl eframe::App for App {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
         });
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !self.busy() {
             let is_archive =
                 dropped.len() == 1 && crate::list_entry_infos(&dropped[0]).is_ok();
             if is_archive {
@@ -948,10 +1444,16 @@ impl eframe::App for App {
                         if ui.add_enabled(has_archive, egui::Button::new("Save archive copy as...")).clicked() {
                             ui.close_menu();
                             if let (Some(p), Some(out)) = (self.archive.clone(), rfd::FileDialog::new().save_file()) {
-                                self.status = match std::fs::copy(&p, &out) {
-                                    Ok(_) => format!("Saved {}", out.display()),
-                                    Err(e) => format!("Save failed: {e}"),
-                                };
+                                if same_file(&out, &p) {
+                                    self.status = "Copy destination is the archive itself".into();
+                                } else {
+                                    let snapshot = self.env_snapshot(&[]);
+                                    self.spawn_job("Saving copy", snapshot, move || {
+                                        std::fs::copy(&p, &out)
+                                            .map(|_| JobOutcome::Status(format!("Saved {}", out.display())))
+                                            .map_err(|e| format!("Save failed: {e}"))
+                                    });
+                                }
                             }
                         }
                         ui.menu_button("Change drive\tCtrl+D", |ui| { ui.label("(drive list)"); });
@@ -995,18 +1497,28 @@ impl eframe::App for App {
                         if ui.add_enabled(has_archive, egui::Button::new("Protect archive from damage\tAlt+P")).clicked() {
                             ui.close_menu();
                             if let Some(p) = self.archive.clone() {
-                                self.status = match crate::protect(&p, 5) { Ok(()) => "Recovery record added".into(), Err(e) => format!("Protect failed: {e}") };
+                                let snapshot = self.env_snapshot(&[]);
+                                self.spawn_job("Protecting", snapshot, move || {
+                                    crate::protect(&p, 5)
+                                        .map(|()| JobOutcome::Refresh(p.clone(), "Recovery record added".into()))
+                                        .map_err(|e| format!("Protect failed: {e}"))
+                                });
                             }
                         }
                         if ui.add_enabled(has_archive, egui::Button::new("Lock archive\tAlt+L")).clicked() {
                             ui.close_menu();
                             if let Some(p) = self.archive.clone() {
-                                self.status = match crate::lock_archive(&p, true) { Ok(()) => "Archive locked".into(), Err(e) => format!("Lock failed: {e}") };
+                                let snapshot = self.env_snapshot(&[]);
+                                self.spawn_job("Locking", snapshot, move || {
+                                    crate::lock_archive(&p, true)
+                                        .map(|()| JobOutcome::Refresh(p.clone(), "Archive locked".into()))
+                                        .map_err(|e| format!("Lock failed: {e}"))
+                                });
                             }
                         }
                     });
                     ui.menu_button("Tools", |ui| {
-                        if ui.button("Wizard").clicked() { ui.close_menu(); self.wizard = true; self.wizard_step = 0; }
+                        if ui.button("Wizard").clicked() { ui.close_menu(); self.open_wizard(); }
                         ui.separator();
                         if ui.add_enabled(has_archive, egui::Button::new("Scan archive for viruses\tAlt+D")).clicked() { ui.close_menu(); self.scan(); }
                         if ui.button("Convert archives\tAlt+Q").clicked() { ui.close_menu(); self.convert_dialog(); }
@@ -1088,7 +1600,7 @@ impl eframe::App for App {
                     if toolbar_button(ui, tex_view, "View", has_selection, "View file") { self.view_selected(); }
                     if toolbar_button(ui, tex_delete, "Delete", has_selection, "Delete files") { self.delete_selected(); }
                     if toolbar_button(ui, tex_find, "Find", has_archive, "Find files and archives") { self.show_find = true; }
-                    if toolbar_button(ui, tex_wizard, "Wizard", true, "Wizard interface for novice users") { self.wizard = true; self.wizard_step = 0; }
+                    if toolbar_button(ui, tex_wizard, "Wizard", true, "Wizard interface for novice users") { self.open_wizard(); }
                     if toolbar_button(ui, tex_info, "Info", has_archive, "Show information") { self.show_info(); }
                 });
             });
@@ -1126,7 +1638,7 @@ impl eframe::App for App {
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let p = PathBuf::from(edit_text.trim());
-                        if p.is_file() {
+                        if p.is_file() && !self.busy() {
                             self.open(p);
                         }
                     }
@@ -1160,14 +1672,30 @@ impl eframe::App for App {
                     } else {
                         ui.label(&self.status);
                     }
-                    if let Some((label, _, started)) = &self.job {
+                    let job_info = self.job.as_ref().map(|j| {
+                        (
+                            j.label.clone(),
+                            j.started.elapsed().as_secs_f32(),
+                            j.cancel_requested,
+                        )
+                    });
+                    if let Some((label, secs, cancelling)) = job_info {
                         ui.spinner();
-                        ui.label(format!("{label} ({:.0}s)", started.elapsed().as_secs_f32()));
-                        if ui.button("Cancel").clicked() {
-                            // Abandon the result; UI stays responsive and
-                            // the worker finishes detached in background.
-                            self.job = None;
-                            self.status = "Cancelled (operation abandoned)".into();
+                        ui.label(format!("{label} ({secs:.0}s)"));
+                        // Honest cancel: crate operations cannot be
+                        // interrupted mid-flight, so the job slot stays
+                        // held (no concurrent operation can race it) and
+                        // only the result is discarded on completion.
+                        if ui
+                            .add_enabled(!cancelling, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            if let Some(job) = &mut self.job {
+                                job.cancel_requested = true;
+                            }
+                            self.status =
+                                "Cancelling: waiting for the operation to finish safely"
+                                    .into();
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1251,28 +1779,30 @@ impl eframe::App for App {
                 }
 
                 let mut navigate_to: Option<String> = None;
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if rows.is_empty() {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            if self.archive.is_some() {
-                                ui.label(
-                                    egui::RichText::new("No entries here").color(TEXT_DIM),
-                                );
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Open an archive, or drop files here to create one",
-                                    )
-                                    .color(TEXT_DIM),
-                                );
-                            }
-                        });
-                    }
-                    if rows.len() > 5000 {
-                        ui.label(format!("Showing first 5000 of {} entries (use Find to narrow)", rows.len()));
-                    }
-                    for (idx, row) in rows.iter().take(5000).enumerate() {
+                if rows.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        if self.archive.is_some() {
+                            ui.label(
+                                egui::RichText::new("No entries here").color(TEXT_DIM),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Open an archive, or drop files here to create one",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    });
+                }
+                // Virtualized: every row is reachable by scrolling, only
+                // the visible slice is drawn (no 5000-row cap).
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 21.0, rows.len(), |ui, range| {
+                    for idx in range {
+                        let row = &rows[idx];
                         let display = if self.search.is_empty() {
                             row.name
                                 .strip_prefix(self.current_dir.as_str())
@@ -1356,20 +1886,29 @@ let fg_dim = TEXT_DIM;
                                 navigate_to =
                                     Some(format!("{}/", row.name.trim_end_matches('/')));
                             } else if let Some(p) = self.archive.clone() {
-                                self.status = match crate::view_entry(&p, &row.name, true) {
-                                    Ok(out) => format!("Opened {}", out.display()),
-                                    Err(e) => format!("View failed: {e}"),
-                                };
+                                let name = row.name.clone();
+                                let snapshot = self.env_snapshot(&[]);
+                                self.spawn_job("Viewing", snapshot, move || {
+                                    crate::view_entry(&p, &name, true)
+                                        .map(|out| {
+                                            JobOutcome::Status(format!(
+                                                "Opened {}",
+                                                out.display()
+                                            ))
+                                        })
+                                        .map_err(|e| format!("View failed: {e}"))
+                                });
                             }
                         }
                         resp.context_menu(|ui| {
                             if ui.button("Extract here").clicked() {
                                 ui.close_menu();
-                                self.extract_here();
+                                // Context menu acts on the selection.
+                                self.extract_selected_here(true);
                             }
                             if ui.button("Extract to folder...").clicked() {
                                 ui.close_menu();
-                                self.extract_to();
+                                self.extract_selected_to(true);
                             }
                             if ui.button("View file").clicked() {
                                 ui.close_menu();
@@ -1436,7 +1975,6 @@ impl App {
                             )
                             .changed()
                         {
-                            std::env::set_var("RUSTAR_PASSWORD", &self.password);
                             self.save_settings();
                         }
                         ui.end_row();
@@ -1448,7 +1986,6 @@ impl App {
                                 .add(egui::Slider::new(&mut self.level, 0..=9).text(label))
                                 .changed()
                             {
-                                std::env::set_var("RUSTAR_LEVEL", self.level.to_string());
                                 self.save_settings();
                             }
                         });
@@ -1466,7 +2003,6 @@ impl App {
                                         .selectable_value(&mut self.method, m.to_string(), label)
                                         .changed()
                                     {
-                                        std::env::set_var("RUSTAR_METHOD", &self.method);
                                         self.save_settings();
                                     }
                                 }
@@ -1475,10 +2011,6 @@ impl App {
 
                         ui.label("Solid archive (7z):");
                         if ui.checkbox(&mut self.solid, "").changed() {
-                            std::env::set_var(
-                                "RUSTAR_SOLID",
-                                if self.solid { "1" } else { "0" },
-                            );
                             self.save_settings();
                         }
                         ui.end_row();
@@ -1504,10 +2036,6 @@ impl App {
                                         )
                                         .changed()
                                     {
-                                        std::env::set_var(
-                                            "RUSTAR_OVERWRITE",
-                                            &self.overwrite_mode,
-                                        );
                                         self.save_settings();
                                     }
                                 }
@@ -1571,7 +2099,10 @@ impl App {
                             .desired_width(180.0),
                     );
                     if ui.button("Save profile").clicked() {
+                        // profile_save reads the settings file: flush the
+                        // debounce first or it saves stale settings.
                         self.save_settings();
+                        self.flush_settings();
                         let name = self.profile_name.trim().to_string();
                         self.status = match crate::profile_save(&name) {
                             Ok(()) => {
@@ -1586,11 +2117,13 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui.button("OK").clicked() {
                         self.save_settings();
+                        self.flush_settings();
                         self.show_settings = false;
                     }
                 });
             });
         if !open {
+            self.flush_settings();
             self.show_settings = false;
         }
     }
@@ -1711,7 +2244,12 @@ impl App {
                         }
                     });
                 });
-                ui.add(egui::TextEdit::singleline(&mut self.add_name).desired_width(f32::INFINITY));
+                if ui
+                    .add(egui::TextEdit::singleline(&mut self.add_name).desired_width(f32::INFINITY))
+                    .changed()
+                {
+                    self.add_confirm_overwrite = false;
+                }
                 ui.add_space(4.0);
                 if ui.button("Profiles...").clicked() {
                     self.show_settings = true;
@@ -1736,7 +2274,7 @@ impl App {
                             for (lvl, name) in [(0, "Store"), (1, "Fastest"), (2, "Fast"), (5, "Normal"), (7, "Good"), (9, "Best")] {
                                 if ui.selectable_label(self.level == lvl, name).clicked() {
                                     self.level = lvl;
-                                    std::env::set_var("RUSTAR_LEVEL", lvl.to_string());
+                                    self.save_settings();
                                 }
                             }
                         });
@@ -1761,46 +2299,150 @@ impl App {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() {
-                        let files = std::mem::take(&mut self.add_files_pending);
-                        let mut out = PathBuf::from(self.add_name.trim());
-                        if out.parent().map(|p| p.as_os_str().is_empty()).unwrap_or(true) {
-                            if let Some(first) = files.first() {
-                                if let Some(parent) = first.parent() {
-                                    out = parent.join(&out);
-                                }
+                    // Effective output: format radio and SFX are honored,
+                    // not silently ignored.
+                    let mut out = PathBuf::from(self.add_name.trim());
+                    if out.parent().map(|p| p.as_os_str().is_empty()).unwrap_or(true) {
+                        if let Some(first) = self.add_files_pending.first() {
+                            if let Some(parent) = first.parent() {
+                                out = parent.join(&out);
                             }
                         }
-                        let inputs: Vec<String> =
-                            files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
-                        std::env::set_var("RUSTAR_FORCE", "1");
-                        std::env::set_var("RUSTAR_SOLID", if self.solid { "1" } else { "0" });
-                        self.status = match crate::create_archive(&out, &inputs) {
-                            Ok(()) => {
-                                if self.add_recovery {
-                                    let _ = crate::protect(&out, 5);
-                                }
-                                if self.add_lock {
-                                    let _ = crate::lock_archive(&out, true);
-                                }
-                                if self.add_test_after {
-                                    let _ = crate::test(&out);
-                                }
-                                if self.add_delete_after {
-                                    for f in &files {
-                                        let _ = std::fs::remove_file(f);
+                    }
+                    if self.add_sfx {
+                        out = out.with_extension("exe");
+                    } else if self.add_format_zip {
+                        if out.extension().map(|e| e != "zip").unwrap_or(true)
+                            && !self.add_name.to_lowercase().ends_with(".7z")
+                            && !self.add_name.to_lowercase().ends_with(".tar")
+                        {
+                            out = out.with_extension("zip");
+                        }
+                    } else if out.extension().map(|e| e != "rar").unwrap_or(true) {
+                        out = out.with_extension("rar");
+                    }
+                    let out_exists = out.symlink_metadata().is_ok();
+                    let ok_label = if out_exists && !self.add_confirm_overwrite {
+                        "Overwrite existing archive?"
+                    } else {
+                        "OK"
+                    };
+                    if ui.button(ok_label).clicked() {
+                        if out_exists && !self.add_confirm_overwrite {
+                            self.add_confirm_overwrite = true;
+                            self.status =
+                                "Archive exists; click again to overwrite".into();
+                        } else if self.add_files_pending.is_empty() {
+                            self.status = "No files to add".into();
+                        } else {
+                            let files = self.add_files_pending.clone();
+                            match inputs_to_strings(&files) {
+                                Err(e) => self.status = e,
+                                Ok(inputs) => {
+                                    let (recovery, lock, test_after, delete_after) = (
+                                        self.add_recovery,
+                                        self.add_lock,
+                                        self.add_test_after,
+                                        self.add_delete_after,
+                                    );
+                                    let snapshot = self.env_snapshot(&[
+                                        ("RUSTAR_FORCE", Some("1".into())),
+                                        (
+                                            "RUSTAR_SFX",
+                                            if self.add_sfx {
+                                                Some("1".into())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                    ]);
+                                    let out_worker = out.clone();
+                                    let spawned = self.spawn_job(
+                                        "Creating archive",
+                                        snapshot,
+                                        move || {
+                                            crate::create_archive(&out_worker, &inputs)
+                                                .map_err(|e| {
+                                                    format!("Create failed: {e}")
+                                                })?;
+                                            // Post-steps: failures are
+                                            // reported and stop delete-after.
+                                            if recovery {
+                                                crate::protect(&out_worker, 5).map_err(
+                                                    |e| {
+                                                        format!(
+                                                            "Recovery record failed: {e}"
+                                                        )
+                                                    },
+                                                )?;
+                                            }
+                                            if test_after {
+                                                crate::test(&out_worker).map_err(|e| {
+                                                    format!("Test after archiving failed: {e}")
+                                                })?;
+                                            }
+                                            if lock {
+                                                crate::lock_archive(&out_worker, true)
+                                                    .map_err(|e| {
+                                                        format!("Lock failed: {e}")
+                                                    })?;
+                                            }
+                                            let mut note = String::new();
+                                            if delete_after {
+                                                let mut failures: Vec<String> =
+                                                    Vec::new();
+                                                for f in &files {
+                                                    // Never delete the
+                                                    // archive just created,
+                                                    // nor a folder input
+                                                    // containing it.
+                                                    if path_is_within(
+                                                        &out_worker,
+                                                        f,
+                                                    ) {
+                                                        continue;
+                                                    }
+                                                    let r = if f.is_dir()
+                                                        && !is_reparse_point(f)
+                                                    {
+                                                        std::fs::remove_dir_all(f)
+                                                    } else {
+                                                        std::fs::remove_file(f)
+                                                    };
+                                                    if let Err(e) = r {
+                                                        failures.push(format!(
+                                                            "{}: {e}",
+                                                            f.display()
+                                                        ));
+                                                    }
+                                                }
+                                                if !failures.is_empty() {
+                                                    note = format!(
+                                                        " (some files not deleted: {})",
+                                                        failures.join(", ")
+                                                    );
+                                                }
+                                            }
+                                            Ok(JobOutcome::Open(
+                                                out_worker.clone(),
+                                                format!(
+                                                    "Created {}{note}",
+                                                    out_worker.display()
+                                                ),
+                                            ))
+                                        },
+                                    );
+                                    if spawned {
+                                        self.add_files_pending.clear();
+                                        self.add_confirm_overwrite = false;
+                                        self.show_add = false;
                                     }
                                 }
-                                format!("Created {}", out.display())
                             }
-                            Err(e) => format!("Create failed: {e}"),
-                        };
-                        self.show_add = false;
-                        if self.status.starts_with("Created") {
-                            self.open(out);
                         }
                     }
                     if ui.button("Cancel").clicked() {
+                        self.add_confirm_overwrite = false;
                         self.show_add = false;
                     }
                     if ui.button("Help").clicked() {
@@ -1851,8 +2493,10 @@ impl App {
                     cols[0].group(|ui| {
                         ui.label("Update mode");
                         ui.radio_value(&mut self.extract_update_mode, 0, "Extract and replace files");
-                        ui.radio_value(&mut self.extract_update_mode, 1, "Extract and update files");
-                        ui.radio_value(&mut self.extract_update_mode, 2, "Freshen existing files only");
+                        // Update/freshen are not implemented by the crate
+                        // extract path: show them disabled, never fake.
+                        ui.add_enabled(false, egui::RadioButton::new(self.extract_update_mode == 1, "Extract and update files"));
+                        ui.add_enabled(false, egui::RadioButton::new(self.extract_update_mode == 2, "Freshen existing files only"));
                     });
                     cols[0].group(|ui| {
                         ui.label("Overwrite mode");
@@ -1864,7 +2508,6 @@ impl App {
                         ] {
                             if ui.radio(self.overwrite_mode == v, label).clicked() {
                                 self.overwrite_mode = v.to_string();
-                                std::env::set_var("RUSTAR_OVERWRITE", v);
                                 self.save_settings();
                             }
                         }
@@ -1873,10 +2516,14 @@ impl App {
                         ui.label("Miscellaneous");
                         ui.checkbox(&mut self.extract_keep_broken, "Keep broken files");
                         let mut display_explorer = false;
-                        ui.checkbox(&mut display_explorer, "Display files in Explorer");
+                        ui.add_enabled(
+                            false,
+                            egui::Checkbox::new(&mut display_explorer, "Display files in Explorer"),
+                        );
                     });
                     if cols[0].button("Save settings").clicked() {
                         self.save_settings();
+                        self.flush_settings();
                     }
                     cols[1].group(|ui| {
                         ui.label("Destination folder");
@@ -1888,12 +2535,19 @@ impl App {
                     if ui.button("OK").clicked() {
                         if let Some(p) = self.archive.clone() {
                             let dest = PathBuf::from(self.extract_dest.trim());
-                            self.status = match crate::extract(&p, dest, true) {
-                                Ok(()) => "Extracted".into(),
-                                Err(e) => format!("Extract failed: {e}"),
-                            };
+                            if dest.as_os_str().is_empty() {
+                                self.status = "Enter a destination path".into();
+                            } else if self.spawn_extract(
+                                p,
+                                dest,
+                                false,
+                                self.extract_keep_broken,
+                            ) {
+                                self.show_extract = false;
+                            }
+                        } else {
+                            self.show_extract = false;
                         }
-                        self.show_extract = false;
                     }
                     if ui.button("Cancel").clicked() {
                         self.show_extract = false;
@@ -1932,6 +2586,7 @@ impl App {
                         if ui.button("Choose files...").clicked() {
                             if let Some(files) = rfd::FileDialog::new().pick_files() {
                                 self.wizard_files = files;
+                                self.wizard_estimate.clear();
                             }
                         }
                         for f in &self.wizard_files {
@@ -1950,10 +2605,12 @@ impl App {
                                 .add(egui::Slider::new(&mut self.level, 0..=9).text(label))
                                 .changed()
                             {
-                                std::env::set_var("RUSTAR_LEVEL", self.level.to_string());
                                 self.save_settings();
+                                // Do not re-estimate synchronously on
+                                // every slider tick; mark it stale and
+                                // recompute once when leaving the step.
                                 self.wizard_estimate =
-                                    self.estimate_text(&self.wizard_files.clone());
+                                    "Estimate updates on Next".into();
                             }
                         });
                         ui.horizontal(|ui| {
@@ -1966,14 +2623,10 @@ impl App {
                                 )
                                 .changed()
                             {
-                                std::env::set_var("RUSTAR_PASSWORD", &self.password);
+                                self.save_settings();
                             }
                         });
                         if ui.checkbox(&mut self.solid, "Solid archive (7z)").changed() {
-                            std::env::set_var(
-                                "RUSTAR_SOLID",
-                                if self.solid { "1" } else { "0" },
-                            );
                             self.save_settings();
                         }
                         if self.wizard_estimate.is_empty() {
@@ -1986,21 +2639,31 @@ impl App {
                         ui.label("Create the archive:");
                         ui.horizontal(|ui| {
                             ui.label("Archive name:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.wizard_out)
-                                    .desired_width(260.0),
-                            );
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.wizard_out)
+                                        .desired_width(260.0),
+                                )
+                                .changed()
+                            {
+                                // A confirmation for one path must never
+                                // carry over to a different path.
+                                self.wizard_confirm_overwrite = false;
+                            }
                             if ui.button("Browse...").clicked() {
                                 if let Some(out) = rfd::FileDialog::new()
                                     .add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"])
                                     .save_file()
                                 {
                                     self.wizard_out = out.display().to_string();
+                                    self.wizard_confirm_overwrite = false;
                                 }
                             }
                         });
                         ui.label(&self.wizard_estimate);
-                        let out_exists = PathBuf::from(self.wizard_out.trim()).exists();
+                        let out_exists = PathBuf::from(self.wizard_out.trim())
+                            .symlink_metadata()
+                            .is_ok();
                         let create_label = if out_exists && !self.wizard_confirm_overwrite {
                             "Overwrite existing archive?"
                         } else { "Create archive" };
@@ -2008,21 +2671,44 @@ impl App {
                             if out_exists && !self.wizard_confirm_overwrite {
                                 self.wizard_confirm_overwrite = true;
                                 self.status = "Archive exists; click again to overwrite".into();
+                            } else if self.wizard_out.trim().is_empty() {
+                                self.status = "Enter an archive name".into();
                             } else {
-                            let inputs: Vec<String> = self
-                                .wizard_files
-                                .iter()
-                                .map(|f| f.to_string_lossy().into_owned())
-                                .collect();
-                            let out = PathBuf::from(self.wizard_out.trim());
-                            std::env::set_var("RUSTAR_FORCE", "1");
-                            self.wizard = false;
-                            self.wizard_confirm_overwrite = false;
-                            self.spawn_job("Creating archive", move || {
-                                crate::create_archive(&out, &inputs)
-                                    .map(|()| format!("OPEN:{}", out.display()))
-                                    .map_err(|e| format!("Create failed: {e}"))
-                            });
+                                match inputs_to_strings(&self.wizard_files.clone()) {
+                                    Err(e) => self.status = e,
+                                    Ok(inputs) => {
+                                        let out =
+                                            PathBuf::from(self.wizard_out.trim());
+                                        let snapshot = self.env_snapshot(&[(
+                                            "RUSTAR_FORCE",
+                                            Some("1".into()),
+                                        )]);
+                                        // Only close the wizard when the
+                                        // job actually started.
+                                        if self.spawn_job(
+                                            "Creating archive",
+                                            snapshot,
+                                            move || {
+                                                crate::create_archive(&out, &inputs)
+                                                    .map(|()| {
+                                                        JobOutcome::Open(
+                                                            out.clone(),
+                                                            format!(
+                                                                "Created {}",
+                                                                out.display()
+                                                            ),
+                                                        )
+                                                    })
+                                                    .map_err(|e| {
+                                                        format!("Create failed: {e}")
+                                                    })
+                                            },
+                                        ) {
+                                            self.wizard = false;
+                                            self.wizard_confirm_overwrite = false;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2038,6 +2724,10 @@ impl App {
                     let can_next = self.wizard_step < 2
                         && (self.wizard_step > 0 || !self.wizard_files.is_empty());
                     if ui.add_enabled(can_next, egui::Button::new("Next")).clicked() {
+                        if self.wizard_step == 1 {
+                            self.wizard_estimate =
+                                self.estimate_text(&self.wizard_files.clone());
+                        }
                         self.wizard_step += 1;
                         if self.wizard_step == 1 {
                             self.wizard_estimate =
@@ -2046,11 +2736,13 @@ impl App {
                     }
                     if ui.button("Cancel").clicked() {
                         self.wizard = false;
+                        self.wizard_confirm_overwrite = false;
                     }
                 });
             });
         if !open {
             self.wizard = false;
+            self.wizard_confirm_overwrite = false;
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rustrar-shell"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "RustRAR Explorer cascading context menu (IExplorerCommand)"
 license = "MIT"
@@ -8,6 +8,11 @@ license = "MIT"
 [lib]
 name = "RustRARExt"
 crate-type = ["cdylib", "rlib"]
+
+# Version resource for the DLL (see build.rs); Windows only, so other
+# targets do not need to build winres at all.
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"

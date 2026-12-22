@@ -9,6 +9,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Cargo.toml is the single version source: shell/Cargo.toml,
+      # README.md and the installer fallback must match it, and the
+      # installer is built with /DVERSION from it (no hardcoded copy
+      # to drift). Binary metadata must say RustRAR, never claim
+      # WinRAR/Roshal (in-app UI text is a separate, intentional
+      # compatibility mirror and is not checked here).
+      - name: Version and metadata checks
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw "version not found in Cargo.toml" }
+          "VERSION=$version" | Out-File -Append $env:GITHUB_ENV
+          foreach ($file in 'shell/Cargo.toml', 'README.md', 'installer.nsi') {
+            if (-not (Select-String -Path $file -SimpleMatch $version -Quiet)) {
+              throw "$file does not mention version $version from Cargo.toml"
+            }
+          }
+          foreach ($file in 'build.rs', 'shell/build.rs', 'installer.nsi') {
+            if (Select-String -Path $file -Pattern 'Copyright.*Roshal|ProductName.*WinRAR' -Quiet) {
+              throw "$file metadata claims WinRAR/Roshal; it must say RustRAR"
+            }
+          }
+          if (-not (Test-Path LICENSE)) { throw "LICENSE missing" }
       - name: Build release
         run: cargo build --release
       - name: Build shell extension DLL
@@ -30,12 +54,13 @@ jobs:
           Copy-Item target\release\rustrar.exe portable\
           Copy-Item target\release\RustRARExt.dll portable\
           Copy-Item README.md portable\
+          Copy-Item LICENSE portable\
           Compress-Archive portable\* RustRAR-Portable.zip
       - name: Install NSIS
         run: choco install nsis -y --no-progress
       - name: Build installer
         shell: pwsh
-        run: '& "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi'
+        run: '& "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$env:VERSION" installer.nsi'
       - uses: actions/upload-artifact@v4
         with:
           name: RustRAR-windows

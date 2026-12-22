@@ -3,8 +3,22 @@
 Archive manager for ZIP, 7z, RAR, TAR and single-stream formats.
 Graphical shell and console commands follow the WinRAR/RAR conventions.
 
+RustRAR is an independent project. It is not WinRAR and is not
+affiliated with or endorsed by Alexander Roshal; WinRAR and RAR are
+trademarks of their respective owners. The in-window UI text mirrors
+WinRAR's for compatibility, but the installer, shortcuts, context
+menu, file associations and binary version metadata all identify the
+product as RustRAR.
+
 ## Use
-- GUI: run `rustrar.exe`, or double-click an archive after installing.
+- GUI: run `rustrar.exe`. After installing, RustRAR is registered in
+  "Open with" and Settings > Default apps for ZIP, 7z, RAR, TAR, TGZ,
+  GZ, BZ2, XZ and ZST; pick it there once and double-clicking those
+  archives opens RustRAR. The installer only claims an extension's
+  default handler where it has none — it never overrides an existing
+  default or your per-user choice. Uninstall removes the registration
+  and clears any extension default still pointing at RustRAR, so no
+  dangling ProgId is left behind.
 - CLI: `rustrar l|x|e|a|t <archive> ...`, plus `repair`, `protect`,
   `hash`, `convert`, `comment`, `split`/`join`, `sfx`, `bench`, `info`,
   `d` delete, `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`,
@@ -28,12 +42,21 @@ Graphical shell and console commands follow the WinRAR/RAR conventions.
   `RustRARExt.dll` (IExplorerCommand, the Windows 11 command model):
   Open with RustRAR, Extract Here, Extract to folder, Test archive,
   Add to ZIP archive. Registered as an ExplorerCommandHandler verb on
-  archive extensions, all files and folders, with classic
-  shellex ContextMenuHandlers keys as fallback; the flat verbs from
-  earlier versions are still registered too. Uninstall removes all
-  of it. Note: the first-level Windows 11 menu only shows packaged
-  (MSIX/sparse-package) commands, so unpackaged RustRAR appears in
-  the classic menu / "Show more options" as a cascade.
+  the same archive extensions as the file associations (ZIP, 7z, RAR,
+  TAR, TGZ, GZ, BZ2, XZ, ZST), all files and folders; flat Open /
+  Extract Here / Extract to folder / Add to ZIP verbs are registered
+  alongside as a fallback if the DLL cannot load. There is no shellex
+  ContextMenuHandlers registration (the DLL implements
+  IExplorerCommand, not IContextMenu); install and uninstall both
+  delete the legacy ContextMenuHandlers keys older versions wrote.
+  Uninstall removes all of it. If the exe or DLL is locked (RustRAR
+  running, Explorer holding the DLL) during install or uninstall,
+  the locked file is renamed aside and deleted at reboot; if it
+  cannot even be renamed, Setup/Uninstall stops before changing
+  anything else instead of half-finishing. Note: the first-level
+  Windows 11 menu only shows packaged (MSIX/sparse-package) commands,
+  so unpackaged RustRAR appears in the classic menu / "Show more
+  options" as a cascade.
 
 Formats: ZIP (AES-256 password), 7z, RAR/RAR5 extraction via UnRAR 7.30,
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
@@ -80,4 +103,20 @@ uncompressed contents plus a combined digest.
   default CPU cores up to 8, `1` = sequential). Password/other
   methods and ZIP64-sized inputs fall back to the sequential writer.
 
-Version 1.1.1.
+## License and assets
+
+RustRAR's source code is MIT-licensed; see `LICENSE` (also installed
+and shipped in the portable package). The version is single-sourced
+from `Cargo.toml`: the exe/DLL version resources, the installer and
+this README all derive from or are checked against it in CI.
+
+`assets/` holds 381 extracted reference files. Only 103 are
+referenced by the code, build or installer: the 100 toolbar PNGs
+(20 buttons x 5 sizes), the banner and logo PNGs, and
+`rustrar.ico`. The other 278 (266 `.bin` dialog/accelerator/cursor
+dumps, 11 PNGs and `manifest.json`) are unreferenced reference
+material kept for UI-parity work: they are not embedded in or shipped
+with the binaries, and the MIT license does not cover them — they
+are not RustRAR's to license or redistribute as its own.
+
+Version 1.2.0.
