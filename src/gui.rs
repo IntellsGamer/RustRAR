@@ -18,6 +18,13 @@ pub struct App {
     current_dir: String,
     search: String,
     selected: HashSet<String>,
+    profile: String,
+    profile_name: String,
+    wizard: bool,
+    wizard_step: usize,
+    wizard_files: Vec<PathBuf>,
+    wizard_out: String,
+    wizard_estimate: String,
 }
 
 impl Default for App {
@@ -40,6 +47,13 @@ impl Default for App {
             current_dir: String::new(),
             search: String::new(),
             selected: HashSet::new(),
+            profile: String::new(),
+            profile_name: String::new(),
+            wizard: false,
+            wizard_step: 0,
+            wizard_files: Vec::new(),
+            wizard_out: "archive.zip".into(),
+            wizard_estimate: String::new(),
         }
     }
 }
@@ -96,10 +110,41 @@ impl App {
         }
     }
 
+    fn apply_profile(&mut self, name: &str) {
+        match crate::profile_use(name) {
+            Ok(s) => {
+                self.level = s.level;
+                self.method = s.method.clone();
+                self.solid = s.solid;
+                self.overwrite_mode = s.overwrite_mode.clone();
+                self.scan_cmd = s.scan_cmd.clone();
+                self.profile = name.to_string();
+                self.status = format!("Profile {name:?} active");
+            }
+            Err(e) => self.status = format!("Profile failed: {e}"),
+        }
+    }
+
+    fn estimate_text(&self, files: &[PathBuf]) -> String {
+        let inputs: Vec<String> =
+            files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        match crate::estimate_size(&inputs) {
+            Ok(est) => format!(
+                "{} files, {} raw, estimated ZIP {}",
+                est.files,
+                human_size(est.raw),
+                human_size(est.estimated)
+            ),
+            Err(e) => format!("estimate failed: {e}"),
+        }
+    }
+
     fn create_from(&mut self, files: Vec<PathBuf>) {
         if files.is_empty() {
             return;
         }
+        // Show the size estimate before creating.
+        self.status = self.estimate_text(&files);
         if let Some(out) = rfd::FileDialog::new()
             .add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"])
             .save_file()
@@ -328,6 +373,69 @@ impl eframe::App for App {
                 }
             });
             ui.horizontal(|ui| {
+                ui.label("Profile:");
+                let profiles = crate::list_profiles();
+                let current = if self.profile.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    self.profile.clone()
+                };
+                let mut chosen: Option<String> = None;
+                egui::ComboBox::from_id_salt("profile")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        if profiles.is_empty() {
+                            ui.label("no profiles saved");
+                        }
+                        for name in &profiles {
+                            if ui
+                                .selectable_label(&self.profile == name, name)
+                                .clicked()
+                            {
+                                chosen = Some(name.clone());
+                            }
+                        }
+                    });
+                if let Some(name) = chosen {
+                    self.apply_profile(&name);
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.profile_name)
+                        .hint_text("new profile name")
+                        .desired_width(140.0),
+                );
+                if ui.button("Save profile").clicked() {
+                    self.save_settings();
+                    let name = self.profile_name.trim().to_string();
+                    self.status = match crate::profile_save(&name) {
+                        Ok(()) => {
+                            self.profile = name.clone();
+                            format!("Profile {name:?} saved")
+                        }
+                        Err(e) => format!("Save profile failed: {e}"),
+                    };
+                }
+                if ui.button("Delete profile").clicked() && !self.profile.is_empty() {
+                    let name = self.profile.clone();
+                    self.status = match crate::profile_delete(&name) {
+                        Ok(()) => {
+                            self.profile.clear();
+                            format!("Profile {name:?} deleted")
+                        }
+                        Err(e) => format!("Delete profile failed: {e}"),
+                    };
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(self.wizard, "Wizard")
+                    .on_hover_text("3-step create wizard")
+                    .clicked()
+                {
+                    self.wizard = !self.wizard;
+                    self.wizard_step = 0;
+                }
+            });
+            ui.horizontal(|ui| {
                 ui.label("Compression level:");
                 let level_label = if self.level == 0 { "store" } else { "" };
                 if ui
@@ -442,6 +550,131 @@ impl eframe::App for App {
             });
         });
 
+        if self.wizard {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading(format!(
+                    "Create archive wizard - step {} of 3",
+                    self.wizard_step + 1
+                ));
+                ui.separator();
+                match self.wizard_step {
+                    0 => {
+                        ui.label("Step 1: choose the files to archive");
+                        if ui.button("Choose files...").clicked() {
+                            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                                self.wizard_files = files;
+                            }
+                        }
+                        for f in &self.wizard_files {
+                            ui.label(f.display().to_string());
+                        }
+                        if self.wizard_files.is_empty() {
+                            ui.label("No files chosen yet");
+                        }
+                    }
+                    1 => {
+                        ui.label("Step 2: options");
+                        ui.horizontal(|ui| {
+                            ui.label("Compression level:");
+                            let label = if self.level == 0 { "store" } else { "" };
+                            if ui
+                                .add(egui::Slider::new(&mut self.level, 0..=9).text(label))
+                                .changed()
+                            {
+                                std::env::set_var("RUSTAR_LEVEL", self.level.to_string());
+                                self.save_settings();
+                                self.wizard_estimate =
+                                    self.estimate_text(&self.wizard_files.clone());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Password (optional):");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.password)
+                                        .password(true)
+                                        .desired_width(180.0),
+                                )
+                                .changed()
+                            {
+                                std::env::set_var("RUSTAR_PASSWORD", &self.password);
+                            }
+                        });
+                        if ui.checkbox(&mut self.solid, "Solid (7z)").changed() {
+                            std::env::set_var(
+                                "RUSTAR_SOLID",
+                                if self.solid { "1" } else { "0" },
+                            );
+                            self.save_settings();
+                        }
+                        if self.wizard_estimate.is_empty() {
+                            self.wizard_estimate =
+                                self.estimate_text(&self.wizard_files.clone());
+                        }
+                        ui.label(&self.wizard_estimate);
+                    }
+                    _ => {
+                        ui.label("Step 3: create");
+                        ui.horizontal(|ui| {
+                            ui.label("Archive name:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wizard_out)
+                                    .desired_width(260.0),
+                            );
+                            if ui.button("Browse...").clicked() {
+                                if let Some(out) = rfd::FileDialog::new()
+                                    .add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"])
+                                    .save_file()
+                                {
+                                    self.wizard_out = out.display().to_string();
+                                }
+                            }
+                        });
+                        ui.label(&self.wizard_estimate);
+                        if ui.button("Create archive").clicked() {
+                            let inputs: Vec<String> = self
+                                .wizard_files
+                                .iter()
+                                .map(|f| f.to_string_lossy().into_owned())
+                                .collect();
+                            let out = PathBuf::from(self.wizard_out.trim());
+                            std::env::set_var("RUSTAR_FORCE", "1");
+                            self.status = match crate::create_archive(&out, &inputs) {
+                                Ok(()) => format!("Created {}", out.display()),
+                                Err(e) => format!("Create failed: {e}"),
+                            };
+                            if self.status.starts_with("Created") {
+                                self.wizard = false;
+                                self.open(out);
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.wizard_step > 0, egui::Button::new("Back"))
+                        .clicked()
+                    {
+                        self.wizard_step -= 1;
+                    }
+                    let can_next = self.wizard_step < 2
+                        && (self.wizard_step > 0 || !self.wizard_files.is_empty());
+                    if ui.add_enabled(can_next, egui::Button::new("Next")).clicked() {
+                        self.wizard_step += 1;
+                        if self.wizard_step == 1 {
+                            self.wizard_estimate =
+                                self.estimate_text(&self.wizard_files.clone());
+                        }
+                    }
+                    if ui.button("Cancel wizard").clicked() {
+                        self.wizard = false;
+                    }
+                });
+            });
+            return;
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| {
             if hovering {
                 ui.colored_label(
@@ -494,9 +727,12 @@ impl eframe::App for App {
                                 navigate_to = Some(
                                     format!("{}/", row.name.trim_end_matches('/')),
                                 );
-                            } else {
-                                self.status =
-                                    format!("{} - {}", row.name, human_size(row.size));
+                            } else if let Some(p) = self.archive.clone() {
+                                // Double-click a file: extract to temp and open.
+                                self.status = match crate::view_entry(&p, &row.name, true) {
+                                    Ok(out) => format!("Opened {}", out.display()),
+                                    Err(e) => format!("View failed: {e}"),
+                                };
                             }
                         }
                         ui.add_sized(

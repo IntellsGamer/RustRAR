@@ -61,4 +61,23 @@ that falls back to local-header scanning.
 `rustrar hash <archive>` prints the SHA-256 of each entry's
 uncompressed contents plus a combined digest.
 
-Version 0.7.0.
+## Profiles, authenticity, estimate, view, wizard, threads (0.8)
+
+- `rustrar profile save|list|use|delete [name]` — named settings
+  snapshots stored beside the config file; GUI has a profile dropdown.
+- `rustrar -p<password> sign <archive.zip>` appends an HMAC-SHA256
+  authenticity trailer (key derived by 100k iterated SHA-256);
+  `verify` detects any modification or wrong password. Signed ZIPs
+  still open normally in RustRAR, and signing stacks with the
+  recovery record.
+- `rustrar estimate <files...>` predicts ZIP size by deflating
+  head/middle/tail samples; the GUI shows the estimate before create.
+- `rustrar view <archive> <entry> [--open]` extracts one entry to a
+  temp folder and prints its path; GUI double-click opens the file.
+- GUI Wizard button: 3-step create flow (files, options + estimate,
+  output).
+- ZIP creation compresses entries in parallel (`--threads N`,
+  default CPU cores up to 8, `1` = sequential). Password/other
+  methods and ZIP64-sized inputs fall back to the sequential writer.
+
+Version 0.8.0.

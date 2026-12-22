@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "rustrar"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Personal clean-room archiver in Rust, behavior modeled on WinRAR evaluation copy"
 license = "MIT"

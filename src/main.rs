@@ -12,7 +12,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -45,6 +45,11 @@ fn usage() {
          rustrar find <archive> <pattern>       Search entry names (* wildcard)\n  \
          rustrar cat <archive> <entry>          Print entry to stdout\n  \
          rustrar config [set <key> <value>]     Show/set saved settings\n  \
+         rustrar profile save|list|use|delete [name]  Named settings profiles\n  \
+         rustrar sign <archive.zip>             Add HMAC-SHA256 authenticity trailer (-p)\n  \
+         rustrar verify <archive.zip>           Verify authenticity trailer (-p)\n  \
+         rustrar estimate <files...>            Predict ZIP size by sampling\n  \
+         rustrar view <archive> <entry> [--open]  Extract entry to temp, print path\n  \
          rustrar scan <archive>         Extract to temp and run scan_cmd per file (%f)\n  \
          rustrar lock|unlock <archive.zip>      Lock/unlock ZIP against modification\n  \
          rustrar split <file> <bytes> | join <file.part001>\n  \
@@ -52,6 +57,7 @@ fn usage() {
          rustrar --version | help\n\n\
          Options: -p<password>  -0..-9 compression level (0 = store)  -f/--force overwrite\n  \
          --method store|deflate|bzip2|xz|zstd|lzma2  --solid (7z)  -v<size> volumes (e.g. -v10M)\n  \
+         --threads N parallel ZIP compression (default: CPU cores, max 8; 1 = sequential)\n  \
          -ep no paths  -ep1 strip base folder  -o+ overwrite  -o- skip existing  -or auto-rename\n\
          Formats: ZIP, 7z, RAR/RAR5 (extract), TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, GZ, BZ2, XZ, ZST"
     );
@@ -75,6 +81,9 @@ pub fn force() -> bool {
 
 /// Compression method choice: store|deflate|bzip2|xz|zstd|lzma2 (None = format default).
 pub fn method() -> Option<String> {
+    if env::var("RUSTAR_METHOD").is_ok_and(|m| m == "default") {
+        return None; // explicit override of a saved method
+    }
     env::var("RUSTAR_METHOD").ok().filter(|m| !m.is_empty())
         .or_else(|| {
             let m = load_settings().method;
@@ -195,8 +204,12 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load_settings() -> Settings {
+    load_settings_from(&config_path())
+}
+
+pub fn load_settings_from(path: &Path) -> Settings {
     let mut s = Settings::default();
-    let Ok(text) = fs::read_to_string(config_path()) else { return s };
+    let Ok(text) = fs::read_to_string(path) else { return s };
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -228,9 +241,14 @@ pub fn load_settings() -> Settings {
 }
 
 pub fn save_settings(s: &Settings) -> io::Result<()> {
-    let path = config_path();
+    save_settings_to(s, &config_path())
+}
+
+pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
     let text = format!(
         "# RustRAR settings\nlevel = {}\noverwrite = {}\nhas_password = {}\nscan_cmd = {}\nmethod = {}\nsolid = {}\noverwrite_mode = {}\n",
@@ -242,7 +260,121 @@ pub fn save_settings(s: &Settings) -> io::Result<()> {
         s.solid,
         s.overwrite_mode
     );
-    fs::write(&path, text)
+    fs::write(path, text)
+}
+
+// ---- named profiles: settings snapshots beside the config file ----
+
+pub fn profiles_dir() -> PathBuf {
+    config_path()
+        .parent()
+        .map(|p| p.join("profiles"))
+        .unwrap_or_else(|| PathBuf::from("profiles"))
+}
+
+fn profile_path(name: &str) -> io::Result<PathBuf> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+        || name.trim() != name
+    {
+        return Err(bad("profile name must be letters/digits/-/_/space, max 64 chars"));
+    }
+    Ok(profiles_dir().join(format!("{name}.toml")))
+}
+
+pub fn list_profiles() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(profiles_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "toml") {
+                if let Some(stem) = p.file_stem() {
+                    names.push(stem.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+pub fn profile_save(name: &str) -> io::Result<()> {
+    let path = profile_path(name)?;
+    save_settings_to(&load_settings(), &path)?;
+    println!("profile {name:?} saved ({})", path.display());
+    Ok(())
+}
+
+pub fn profile_use(name: &str) -> io::Result<Settings> {
+    let path = profile_path(name)?;
+    if !path.is_file() {
+        return Err(bad(&format!("no such profile {name:?} (see: profile list)")));
+    }
+    let s = load_settings_from(&path);
+    save_settings(&s)?;
+    env::set_var("RUSTAR_LEVEL", s.level.to_string());
+    env::set_var("RUSTAR_METHOD", &s.method);
+    env::set_var("RUSTAR_SOLID", if s.solid { "1" } else { "0" });
+    env::set_var("RUSTAR_OVERWRITE", &s.overwrite_mode);
+    println!(
+        "profile {name:?} active: level={} method={} solid={} overwrite_mode={}",
+        s.level,
+        if s.method.is_empty() { "default" } else { &s.method },
+        s.solid,
+        s.overwrite_mode
+    );
+    Ok(s)
+}
+
+pub fn profile_delete(name: &str) -> io::Result<()> {
+    let path = profile_path(name)?;
+    if !path.is_file() {
+        return Err(bad(&format!("no such profile {name:?}")));
+    }
+    fs::remove_file(&path)?;
+    println!("profile {name:?} deleted");
+    Ok(())
+}
+
+fn profile_cmd(args: &[String]) -> io::Result<()> {
+    match args.get(1).map(|s| s.as_str()) {
+        Some("save") => profile_save(req(args, 2)?),
+        Some("list") | None => {
+            let names = list_profiles();
+            if names.is_empty() {
+                println!("no profiles (create one: profile save <name>)");
+            }
+            for n in &names {
+                let s = load_settings_from(&profiles_dir().join(format!("{n}.toml")));
+                println!(
+                    "{n}  level={} method={} solid={} overwrite_mode={}",
+                    s.level,
+                    if s.method.is_empty() { "default" } else { &s.method },
+                    s.solid,
+                    s.overwrite_mode
+                );
+            }
+            Ok(())
+        }
+        Some("use") => profile_use(req(args, 2)?).map(|_| ()),
+        Some("delete") => profile_delete(req(args, 2)?),
+        Some(other) => Err(bad(&format!("unknown profile action {other} (save|list|use|delete)"))),
+    }
+}
+
+/// Worker threads for parallel ZIP compression.
+/// --threads N / RUSTAR_THREADS; default = CPU cores capped at 8.
+pub fn threads() -> usize {
+    if let Ok(v) = env::var("RUSTAR_THREADS") {
+        if let Ok(n) = v.parse::<usize>() {
+            return n.clamp(1, 64);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
 }
 
 fn config_cmd(args: &[String]) -> io::Result<()> {
@@ -322,6 +454,25 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
         } else if let Some(m) = a.strip_prefix("--method=") {
             env::set_var("RUSTAR_METHOD", m);
+        } else if a == "--threads" {
+            match it.next() {
+                Some(n) => {
+                    let n: usize = n.parse().map_err(|_| bad("--threads needs a number"))?;
+                    if n == 0 || n > 64 {
+                        return Err(bad("--threads must be 1-64"));
+                    }
+                    env::set_var("RUSTAR_THREADS", n.to_string());
+                }
+                None => return Err(bad("--threads needs a number")),
+            }
+        } else if let Some(n) = a.strip_prefix("--threads=") {
+            let n: usize = n.parse().map_err(|_| bad("--threads needs a number"))?;
+            if n == 0 || n > 64 {
+                return Err(bad("--threads must be 1-64"));
+            }
+            env::set_var("RUSTAR_THREADS", n.to_string());
+        } else if a == "--open" {
+            env::set_var("RUSTAR_OPEN", "1");
         } else if a == "--solid" {
             env::set_var("RUSTAR_SOLID", "1");
         } else if a == "--no-solid" {
@@ -438,6 +589,14 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "find" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
         "cat" => { exact(2)?; cat_entry(Path::new(req(args, 1)?), req(args, 2)?) }
         "config" => config_cmd(args),
+        "profile" => profile_cmd(args),
+        "sign" => { exact(1)?; sign_archive(Path::new(req(args, 1)?)) }
+        "verify" => { exact(1)?; verify_archive(Path::new(req(args, 1)?)) }
+        "estimate" => {
+            if args.len() < 2 { return Err(bad("estimate needs at least one file")); }
+            estimate_cmd(&args[1..])
+        }
+        "view" => { exact(2)?; view_entry(Path::new(req(args, 1)?), req(args, 2)?, env::var("RUSTAR_OPEN").is_ok_and(|v| v == "1")).map(|_| ()) }
         "scan" => { exact(1)?; scan_archive(Path::new(req(args, 1)?)) }
         "lock" => { exact(1)?; lock_archive(Path::new(req(args, 1)?), true) }
         "unlock" => { exact(1)?; lock_archive(Path::new(req(args, 1)?), false) }
@@ -573,11 +732,91 @@ fn recovery_orig_len(path: &Path) -> Option<u64> {
     }
 }
 
+// ---- authenticity trailer: HMAC-SHA256 over the original archive ----
+// Layout: magic(16) | orig_len u64 LE | hmac(32) = 56 bytes appended.
+// ZIP readers here treat orig_len as the archive end (like the recovery
+// trailer), so a signed ZIP still opens normally in RustRAR.
+
+const SIGN_MAGIC: &[u8; 16] = b"RUSTAR-SIGN-001!";
+const SIGN_FOOTER: usize = 56;
+
+fn parse_sign_footer(data: &[u8]) -> Option<(u64, [u8; 32])> {
+    if data.len() < SIGN_FOOTER {
+        return None;
+    }
+    let f = &data[data.len() - SIGN_FOOTER..];
+    if &f[..16] != SIGN_MAGIC {
+        return None;
+    }
+    let orig_len = u64::from_le_bytes(f[16..24].try_into().ok()?);
+    if orig_len == 0 || orig_len + SIGN_FOOTER as u64 != data.len() as u64 {
+        return None;
+    }
+    let mut mac = [0u8; 32];
+    mac.copy_from_slice(&f[24..56]);
+    Some((orig_len, mac))
+}
+
+/// Effective ZIP length with any RustRAR trailers (recovery, signature)
+/// stripped. Trailers may stack: sign after protect, etc.
+fn effective_zip_len(path: &Path, file_len: u64) -> u64 {
+    let Ok(mut f) = File::open(path) else { return file_len };
+    let mut len = file_len;
+    // Strip stacked trailers (sign after protect, protect after sign...).
+    for _ in 0..4 {
+        let mut stripped = false;
+        if len >= SIGN_FOOTER as u64
+            && f.seek(SeekFrom::Start(len - SIGN_FOOTER as u64)).is_ok()
+        {
+            let mut footer = [0u8; SIGN_FOOTER];
+            if f.read_exact(&mut footer).is_ok() && &footer[..16] == SIGN_MAGIC {
+                let orig = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+                if orig > 0 && orig + SIGN_FOOTER as u64 == len {
+                    len = orig;
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped && len >= RECOVERY_FOOTER as u64
+            && f.seek(SeekFrom::Start(len - RECOVERY_FOOTER as u64)).is_ok()
+        {
+            let mut footer = [0u8; RECOVERY_FOOTER];
+            if f.read_exact(&mut footer).is_ok()
+                && &footer[..16] == RECOVERY_MAGIC
+                && u32le(&footer, 16) == 1
+            {
+                let info = RecoveryInfo {
+                    percent: u32le(&footer, 20),
+                    orig_len: u64::from_le_bytes(footer[24..32].try_into().unwrap()),
+                    block_size: u32le(&footer, 32),
+                    num_blocks: u32le(&footer, 36),
+                    num_parity: u32le(&footer, 40),
+                    trailer_crc: u32le(&footer, 44),
+                };
+                if info.block_size > 0
+                    && info.num_blocks > 0
+                    && info.num_parity > 0
+                    && info.orig_len > 0
+                    && info.orig_len + info.trailer_len() == len
+                {
+                    len = info.orig_len;
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    len
+}
+
 /// Find ZIP end-of-central-directory; returns offset of the ZIP payload
 /// (nonzero for SFX / prepended archives).
 fn zip_offset(path: &Path) -> Option<u64> {
     let mut f = File::open(path).ok()?;
-    let len = recovery_orig_len(path).unwrap_or_else(|| f.metadata().map(|m| m.len()).unwrap_or(0));
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = effective_zip_len(path, file_len);
     if len < 22 { return None; }
     let tail_len = len.min(22 + 65536);
     f.seek(SeekFrom::Start(len - tail_len)).ok()?;
@@ -636,7 +875,7 @@ impl Seek for OffsetFile {
 fn open_zip(path: &Path) -> io::Result<zip::ZipArchive<OffsetFile>> {
     let offset = zip_offset(path).unwrap_or(0);
     let file = File::open(path)?;
-    let total = recovery_orig_len(path).unwrap_or_else(|| file.metadata().map(|m| m.len()).unwrap_or(0));
+    let total = effective_zip_len(path, file.metadata().map(|m| m.len()).unwrap_or(0));
     let reader = OffsetFile { file, offset, len: total.saturating_sub(offset) };
     zip::ZipArchive::new(reader).map_err(io::Error::other)
 }
@@ -810,9 +1049,8 @@ fn with_archive<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::R
 /// hides duplicate entries, which must still list/count correctly.
 fn zip_cd_entries(path: &Path) -> io::Result<Vec<(u64, u64, String, bool)>> {
     let mut data = fs::read(path)?;
-    if let Some(orig) = recovery_orig_len(path) {
-        data.truncate(orig as usize);
-    }
+    let eff = effective_zip_len(path, data.len() as u64);
+    data.truncate(eff as usize);
     let offset = zip_offset(path).unwrap_or(0) as usize;
     // find EOCD
     if data.len() < 22 { return Err(bad("not a zip archive")); }
@@ -1600,7 +1838,190 @@ fn zip_base_options() -> io::Result<zip::write::SimpleFileOptions> {
     })
 }
 
+/// Parallel ZIP creation: entries are deflated on worker threads, then
+/// local headers + central directory are written in entry order.
+/// Only for deflate/store without password; anything else (AES, other
+/// methods, ZIP64-sized files) falls back to the sequential writer.
+fn create_zip_parallel(
+    archive: &Path,
+    entries: &[CollectEntry],
+    workers: usize,
+) -> io::Result<bool> {
+    let level = compression_level();
+    let method_ok = matches!(method().as_deref(), None | Some("deflate") | Some("store"));
+    if workers <= 1 || password().is_some() || !method_ok || entries.len() < 2 {
+        return Ok(false);
+    }
+    let store = level == 0 || method().as_deref() == Some("store");
+    // Memory guard: whole entries are held compressed in RAM.
+    let mut total: u64 = 0;
+    for e in entries.iter().filter(|e| !e.is_dir) {
+        let size = fs::metadata(&e.disk).map(|m| m.len()).unwrap_or(0);
+        if size > 512 * 1024 * 1024 {
+            return Ok(false);
+        }
+        total += size;
+        if total > 2 * 1024 * 1024 * 1024 {
+            return Ok(false);
+        }
+    }
+
+    struct Prepared {
+        name: String,
+        is_dir: bool,
+        mode: u32,
+        crc: u32,
+        raw_size: u64,
+        data: Vec<u8>, // compressed (deflate) or stored bytes
+        dos_time: u16,
+        dos_date: u16,
+    }
+
+    fn dos_datetime(unix: i64) -> (u16, u16) {
+        // Civil-from-days (Howard Hinnant's algorithm), clamped to 1980+.
+        let days = unix.div_euclid(86400);
+        let secs = unix.rem_euclid(86400);
+        let z = days + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z.rem_euclid(146097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        let (y, m, d) = if y < 1980 { (1980, 1, 1) } else { (y, m, d) };
+        let time = ((secs / 3600) << 11) | (((secs % 3600) / 60) << 5) | ((secs % 60) / 2);
+        let date = ((y - 1980) << 9) | (m << 5) | d;
+        (time as u16, date as u16)
+    }
+
+    let prepare = |entry: &CollectEntry| -> io::Result<Prepared> {
+        let (dos_time, dos_date) = dos_datetime(disk_mtime_unix(&entry.disk));
+        if entry.is_dir {
+            return Ok(Prepared {
+                name: format!("{}/", entry.name.trim_end_matches('/')),
+                is_dir: true,
+                mode: entry.mode,
+                crc: 0,
+                raw_size: 0,
+                data: Vec::new(),
+                dos_time,
+                dos_date,
+            });
+        }
+        let raw = fs::read(&entry.disk)?;
+        let crc = crc32(&raw);
+        let data = if store || raw.is_empty() {
+            raw.clone()
+        } else {
+            let mut enc = flate2::write::DeflateEncoder::new(
+                Vec::new(),
+                flate2::Compression::new(level.clamp(1, 9) as u32),
+            );
+            enc.write_all(&raw)?;
+            enc.finish().map_err(io::Error::other)?
+        };
+        Ok(Prepared {
+            name: entry.name.clone(),
+            is_dir: false,
+            mode: entry.mode,
+            crc,
+            raw_size: raw.len() as u64,
+            data,
+            dos_time,
+            dos_date,
+        })
+    };
+
+    // Split entries into worker chunks; scoped threads preserve order.
+    let workers = workers.min(entries.len());
+    let chunk = entries.len().div_ceil(workers);
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(entries.len());
+    std::thread::scope(|scope| -> io::Result<()> {
+        let mut handles = Vec::new();
+        for part in entries.chunks(chunk) {
+            handles.push(scope.spawn(move || {
+                part.iter().map(&prepare).collect::<io::Result<Vec<_>>>()
+            }));
+        }
+        for h in handles {
+            let part = h.join().map_err(|_| bad("compression worker panicked"))??;
+            prepared.extend(part);
+        }
+        Ok(())
+    })?;
+
+    let method_id: u16 = if store { 0 } else { 8 };
+    let mut out = io::BufWriter::new(File::create(archive)?);
+    let mut central: Vec<(u64, &Prepared)> = Vec::with_capacity(prepared.len());
+    let mut offset: u64 = 0;
+    for p in &prepared {
+        central.push((offset, p));
+        let name = p.name.as_bytes();
+        let mut hdr = Vec::with_capacity(30);
+        hdr.extend_from_slice(b"PK\x03\x04");
+        hdr.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        hdr.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
+        hdr.extend_from_slice(&(if p.is_dir { 0 } else { method_id }).to_le_bytes());
+        hdr.extend_from_slice(&p.dos_time.to_le_bytes());
+        hdr.extend_from_slice(&p.dos_date.to_le_bytes());
+        hdr.extend_from_slice(&p.crc.to_le_bytes());
+        hdr.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&(p.raw_size as u32).to_le_bytes());
+        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.write_all(&hdr)?;
+        out.write_all(name)?;
+        out.write_all(&p.data)?;
+        offset += 30 + name.len() as u64 + p.data.len() as u64;
+    }
+    let cd_start = offset;
+    for (local_offset, p) in &central {
+        let name = p.name.as_bytes();
+        let ext_attrs: u32 = (p.mode << 16) | if p.is_dir { 0x10 } else { 0 };
+        let mut hdr = Vec::with_capacity(46);
+        hdr.extend_from_slice(b"PK\x01\x02");
+        hdr.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // made by Unix, v2.0
+        hdr.extend_from_slice(&20u16.to_le_bytes());
+        hdr.extend_from_slice(&0x0800u16.to_le_bytes());
+        hdr.extend_from_slice(&(if p.is_dir { 0 } else { method_id }).to_le_bytes());
+        hdr.extend_from_slice(&p.dos_time.to_le_bytes());
+        hdr.extend_from_slice(&p.dos_date.to_le_bytes());
+        hdr.extend_from_slice(&p.crc.to_le_bytes());
+        hdr.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&(p.raw_size as u32).to_le_bytes());
+        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // extra
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // comment
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // disk
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        hdr.extend_from_slice(&ext_attrs.to_le_bytes());
+        hdr.extend_from_slice(&(*local_offset as u32).to_le_bytes());
+        out.write_all(&hdr)?;
+        out.write_all(name)?;
+        offset += 46 + name.len() as u64;
+    }
+    let mut eocd = Vec::with_capacity(22);
+    eocd.extend_from_slice(b"PK\x05\x06");
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&(prepared.len() as u16).to_le_bytes());
+    eocd.extend_from_slice(&(prepared.len() as u16).to_le_bytes());
+    eocd.extend_from_slice(&((offset - cd_start) as u32).to_le_bytes());
+    eocd.extend_from_slice(&(cd_start as u32).to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    out.write_all(&eocd)?;
+    out.flush()?;
+    println!("created {} ({workers} threads)", archive.display());
+    Ok(true)
+}
+
 fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
+    if create_zip_parallel(archive, entries, threads())? {
+        return Ok(());
+    }
     let base_options = zip_base_options()?;
     let file = File::create(archive)?;
     let mut zip = zip::ZipWriter::new(file);
@@ -2309,25 +2730,13 @@ fn u16le(d: &[u8], o: usize) -> u16 { u16::from_le_bytes([d[o], d[o + 1]]) }
 fn u32le(d: &[u8], o: usize) -> u32 { u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) }
 
 fn inflate_raw(data: &[u8]) -> io::Result<(Vec<u8>, usize)> {
-    let mut decomp = flate2::Decompress::new(false);
+    // DeflateDecoder handles stored-block streams (incompressible data)
+    // correctly; a manual Decompress loop with Flush::Finish errors on
+    // them once the output buffer fills mid-stream.
+    let mut decoder = flate2::read::DeflateDecoder::new(data);
     let mut out = Vec::with_capacity(data.len() * 3 + 1024);
-    loop {
-        let before_in = decomp.total_in();
-        let before_out = decomp.total_out();
-        out.resize(out.len() + 65536, 0);
-        let status = decomp
-            .decompress(&data[before_in as usize..], &mut out[before_out as usize..], flate2::FlushDecompress::Finish)
-            .map_err(io::Error::other)?;
-        out.truncate(decomp.total_out() as usize);
-        match status {
-            flate2::Status::StreamEnd => return Ok((out, decomp.total_in() as usize)),
-            flate2::Status::Ok | flate2::Status::BufError => {
-                if decomp.total_in() as usize >= data.len() {
-                    return Err(bad("truncated deflate stream"));
-                }
-            }
-        }
-    }
+    decoder.read_to_end(&mut out)?;
+    Ok((out, decoder.total_in() as usize))
 }
 
 /// Append an XOR-parity recovery record to a ZIP archive, in place.
@@ -2450,6 +2859,10 @@ fn recovery_reconstruct(data: &[u8]) -> Option<(Vec<u8>, usize)> {
 // ---- SHA-256 (hand-written, FIPS 180-4) ----
 
 fn sha256_hex(data: &[u8]) -> String {
+    sha256_bytes(data).iter().map(|v| format!("{v:02x}")).collect()
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -2497,7 +2910,11 @@ fn sha256_hex(data: &[u8]) -> String {
             *hi = hi.wrapping_add(v);
         }
     }
-    h.iter().map(|v| format!("{v:08x}")).collect()
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
 }
 
 /// SHA-256 of every entry's uncompressed contents, plus a combined digest.
@@ -2790,7 +3207,21 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
         env::set_current_dir(&tmp)?;
         let prev_force = env::var("RUSTAR_FORCE").ok();
         env::set_var("RUSTAR_FORCE", "1");
+        // A saved method for another format must not break conversion.
+        let out_name = output_abs.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let method_ok = match method().as_deref() {
+            None => true,
+            Some("lzma2") => out_name.ends_with(".7z"),
+            Some(_) => !out_name.ends_with(".7z"),
+        };
+        let prev_method = env::var("RUSTAR_METHOD").ok();
+        if !method_ok {
+            env::set_var("RUSTAR_METHOD", "default");
+        }
         let r = create_archive(&output_abs, &names);
+        if !method_ok {
+            match prev_method { Some(v) => env::set_var("RUSTAR_METHOD", v), None => env::remove_var("RUSTAR_METHOD") }
+        }
         match prev_force { Some(v) => env::set_var("RUSTAR_FORCE", v), None => env::remove_var("RUSTAR_FORCE") }
         let _ = env::set_current_dir(prev);
         r
@@ -3333,4 +3764,291 @@ pub fn cat_entry(path: &Path, entry_name: &str) -> io::Result<()> {
         _ => return Err(bad("cat supports zip, tar, rar and 7z archives")),
     }
     out.flush()
+}
+
+// ---- authenticity: sign / verify (HMAC-SHA256 trailer) ----
+
+fn derive_sign_key(password: &str) -> [u8; 32] {
+    // Iterated SHA-256 KDF (100k rounds) with domain separation.
+    let mut key = sha256_bytes(format!("rustrar-sign-v1\0{password}").as_bytes());
+    for _ in 0..100_000 {
+        key = sha256_bytes(&key);
+    }
+    key
+}
+
+fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(data);
+    let inner_hash = sha256_bytes(&inner);
+    let mut outer = Vec::with_capacity(64 + 32);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha256_bytes(&outer)
+}
+
+pub fn sign_archive(path: &Path) -> io::Result<()> {
+    let pw = password().ok_or_else(|| bad("sign needs a password: -p<password>"))?;
+    if detect(path)? != Format::Zip {
+        return Err(bad("sign supports ZIP archives"));
+    }
+    ensure_unlocked(path)?;
+    let mut data = fs::read(path)?;
+    if let Some((orig_len, _)) = parse_sign_footer(&data) {
+        data.truncate(orig_len as usize); // re-sign: drop old trailer
+    }
+    let mac = hmac_sha256(&derive_sign_key(&pw), &data);
+    let orig_len = data.len() as u64;
+    data.extend_from_slice(SIGN_MAGIC);
+    data.extend_from_slice(&orig_len.to_le_bytes());
+    data.extend_from_slice(&mac);
+    fs::write(path, &data)?;
+    println!(
+        "signed {} (HMAC-SHA256 trailer, {} bytes total)",
+        path.display(),
+        data.len()
+    );
+    Ok(())
+}
+
+pub fn verify_archive(path: &Path) -> io::Result<()> {
+    let pw = password().ok_or_else(|| bad("verify needs a password: -p<password>"))?;
+    let data = fs::read(path)?;
+    let (orig_len, expected) = parse_sign_footer(&data)
+        .ok_or_else(|| bad("no RustRAR signature trailer found (not signed, or truncated)"))?;
+    let actual = hmac_sha256(&derive_sign_key(&pw), &data[..orig_len as usize]);
+    // constant-time compare
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= actual[i] ^ expected[i];
+    }
+    if diff != 0 {
+        return Err(bad(
+            "SIGNATURE MISMATCH: archive was modified after signing, or wrong password",
+        ));
+    }
+    println!("{}: signature OK (authentic, unmodified)", path.display());
+    Ok(())
+}
+
+// ---- estimate: predict ZIP size by sampling compression ----
+
+pub struct Estimate {
+    pub raw: u64,
+    pub estimated: u64,
+    pub files: usize,
+}
+
+pub fn estimate_size(inputs: &[String]) -> io::Result<Estimate> {
+    // Dummy archive name only used for self-exclusion in collect.
+    let entries = collect_entries(Path::new(".rustrar-estimate.zip"), inputs)?;
+    let level = compression_level();
+    let mut raw: u64 = 0;
+    let mut estimated: u64 = 22; // EOCD
+    let mut files = 0usize;
+    for entry in &entries {
+        // local header + central directory overhead, name counted twice
+        estimated += 30 + 46 + 2 * entry.name.len() as u64;
+        if entry.is_dir {
+            continue;
+        }
+        files += 1;
+        let size = fs::metadata(&entry.disk).map(|m| m.len()).unwrap_or(0);
+        raw += size;
+        if size == 0 || level == 0 {
+            estimated += size;
+            continue;
+        }
+        // Sample head/middle/tail (up to 3 x 128 KiB), deflate the
+        // sample at the chosen level, extrapolate the ratio.
+        let sample = sample_file(&entry.disk, size)?;
+        let ratio = if sample.is_empty() {
+            1.0
+        } else {
+            let mut enc = flate2::write::DeflateEncoder::new(
+                Vec::new(),
+                flate2::Compression::new(level.clamp(0, 9) as u32),
+            );
+            enc.write_all(&sample)?;
+            let compressed = enc.finish().map_err(io::Error::other)?;
+            (compressed.len() as f64 / sample.len() as f64).min(1.0)
+        };
+        estimated += (size as f64 * ratio).ceil() as u64;
+    }
+    Ok(Estimate { raw, estimated, files })
+}
+
+fn sample_file(path: &Path, size: u64) -> io::Result<Vec<u8>> {
+    const CHUNK: u64 = 128 * 1024;
+    let mut f = File::open(path)?;
+    if size <= CHUNK * 3 {
+        let mut buf = Vec::with_capacity(size as usize);
+        f.read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+    let mut out = Vec::with_capacity((CHUNK * 3) as usize);
+    for start in [0, size / 2 - CHUNK / 2, size - CHUNK] {
+        f.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; CHUNK as usize];
+        f.read_exact(&mut buf)?;
+        out.extend_from_slice(&buf);
+    }
+    Ok(out)
+}
+
+fn estimate_cmd(inputs: &[String]) -> io::Result<()> {
+    let est = estimate_size(inputs)?;
+    let ratio = if est.raw > 0 {
+        est.estimated as f64 / est.raw as f64 * 100.0
+    } else {
+        100.0
+    };
+    println!("{} files, {} bytes raw", est.files, est.raw);
+    println!(
+        "estimated ZIP size: {} bytes ({:.1}% of raw, level {})",
+        est.estimated,
+        ratio,
+        compression_level()
+    );
+    Ok(())
+}
+
+// ---- view: extract one entry to temp, optionally open it ----
+
+pub fn read_entry_bytes(path: &Path, entry_name: &str) -> io::Result<Vec<u8>> {
+    if volume_parts(path).is_some() {
+        return with_archive(path, |p| read_entry_bytes(p, entry_name));
+    }
+    let wanted = entry_name.replace('\\', "/");
+    let matches = |name: &str| name == wanted || name.ends_with(&format!("/{wanted}"));
+    match detect(path)? {
+        Format::Zip => {
+            let mut z = open_zip(path)?;
+            let mut index = None;
+            for i in 0..z.len() {
+                let name = z.by_index_raw(i).map_err(io::Error::other)?.name().to_string();
+                if matches(&name) {
+                    index = Some(i);
+                    if name == wanted {
+                        break;
+                    }
+                }
+            }
+            let i = index.ok_or_else(|| bad(&format!("entry {wanted} not found")))?;
+            let mut e = zip_entry(&mut z, i)?;
+            if e.is_dir() {
+                return Err(bad(&format!("{wanted} is a folder")));
+            }
+            let mut bytes = Vec::new();
+            e.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+        f if is_tar(f) => {
+            let mut ar = tar::Archive::new(tar_reader(path, f)?);
+            for e in ar.entries()? {
+                let mut e = e?;
+                let name = e.path()?.display().to_string().replace('\\', "/");
+                if matches(&name) {
+                    if e.header().entry_type().is_dir() {
+                        return Err(bad(&format!("{wanted} is a folder")));
+                    }
+                    let mut bytes = Vec::new();
+                    e.read_to_end(&mut bytes)?;
+                    return Ok(bytes);
+                }
+            }
+            Err(bad(&format!("entry {wanted} not found")))
+        }
+        Format::Rar => {
+            let mut archive = rar_open(path)?;
+            loop {
+                let header = match archive.read_header().map_err(io::Error::other)? {
+                    Some(h) => h,
+                    None => break,
+                };
+                let name = header.entry().filename.to_string_lossy().replace('\\', "/");
+                if matches(&name) {
+                    if header.entry().is_directory() {
+                        return Err(bad(&format!("{wanted} is a folder")));
+                    }
+                    let (bytes, _next) = header.read().map_err(io::Error::other)?;
+                    return Ok(bytes);
+                }
+                archive = header.skip().map_err(io::Error::other)?;
+            }
+            Err(bad(&format!("entry {wanted} not found")))
+        }
+        Format::SevenZ => {
+            let mut reader =
+                sevenz_rust::SevenZReader::open(path, sevenz_password()).map_err(io::Error::other)?;
+            let mut found: Option<Vec<u8>> = None;
+            reader
+                .for_each_entries(|entry, r| {
+                    let name = entry.name().replace('\\', "/");
+                    if found.is_none() && matches(&name) && !entry.is_directory() {
+                        let mut bytes = Vec::new();
+                        io::copy(r, &mut bytes)?;
+                        found = Some(bytes);
+                        Ok(false)
+                    } else {
+                        io::copy(r, &mut io::sink())?;
+                        Ok(true)
+                    }
+                })
+                .map_err(io::Error::other)?;
+            found.ok_or_else(|| bad(&format!("entry {wanted} not found")))
+        }
+        _ => Err(bad("view supports zip, tar, rar and 7z archives")),
+    }
+}
+
+pub fn open_with_system(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", &path.to_string_lossy()]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| bad(&format!("cannot open {}: {e}", path.display())))
+}
+
+pub fn view_entry(path: &Path, entry_name: &str, open: bool) -> io::Result<PathBuf> {
+    let bytes = read_entry_bytes(path, entry_name)?;
+    let base = entry_name
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("entry")
+        .to_string();
+    check_component(&base)?;
+    let dir = env::temp_dir().join(format!("rustrar-view-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let out = dir.join(&base);
+    fs::write(&out, &bytes)?;
+    println!("{}", out.display());
+    if open {
+        open_with_system(&out)?;
+    }
+    Ok(out)
 }
