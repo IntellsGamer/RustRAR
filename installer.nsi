@@ -45,25 +45,25 @@ Var PrevDefault
 ; be renamed; the renamed copy is scheduled for deletion at reboot.
 ; Sets $MoveFailed=1 if the file is still at <path> afterwards, in
 ; which case the caller must Abort before changing anything else.
-!macro MoveAside PATH
+!macro MoveAside PATH TAG
   StrCpy $MoveFailed 0
-  IfFileExists "${PATH}" 0 moveaside_done_${__LINE__}
+  IfFileExists "${PATH}" 0 moveaside_done_${TAG}
   Delete "${PATH}"
-  IfFileExists "${PATH}" 0 moveaside_done_${__LINE__}
+  IfFileExists "${PATH}" 0 moveaside_done_${TAG}
   ; Locked. Clear stale asides first (unlocked ones go now; a pending
   ; reboot-delete keeps its name, so fall through to the .old2 name).
   Delete "${PATH}.old"
   Delete "${PATH}.old2"
   Rename "${PATH}" "${PATH}.old"
-  IfFileExists "${PATH}" 0 moveaside_reap_${__LINE__}
+  IfFileExists "${PATH}" 0 moveaside_reap_${TAG}
   Rename "${PATH}" "${PATH}.old2"
-  IfFileExists "${PATH}" 0 moveaside_reap_${__LINE__}
+  IfFileExists "${PATH}" 0 moveaside_reap_${TAG}
   StrCpy $MoveFailed 1
-  Goto moveaside_done_${__LINE__}
-  moveaside_reap_${__LINE__}:
+  Goto moveaside_done_${TAG}
+  moveaside_reap_${TAG}:
   Delete /REBOOTOK "${PATH}.old"
   Delete /REBOOTOK "${PATH}.old2"
-  moveaside_done_${__LINE__}:
+  moveaside_done_${TAG}:
   ClearErrors
 !macroend
 
@@ -125,11 +125,11 @@ Section "RustRAR" SecMain
   ; Locked-file preflight, DLL first (Explorer holds it): rename any
   ; existing copies aside before writing files or registry, and abort
   ; untouched if one cannot be moved, instead of half-installing.
-  !insertmacro MoveAside "$INSTDIR\RustRARExt.dll"
+  !insertmacro MoveAside "$INSTDIR\RustRARExt.dll" inst_dll
   StrCmp $MoveFailed 0 +3
   MessageBox MB_OK|MB_ICONSTOP "RustRAR could not replace RustRARExt.dll in $INSTDIR. Close Explorer windows and any RustRAR windows, then run Setup again. Nothing was installed."
   Abort
-  !insertmacro MoveAside "$INSTDIR\rustrar.exe"
+  !insertmacro MoveAside "$INSTDIR\rustrar.exe" inst_exe
   StrCmp $MoveFailed 0 +3
   MessageBox MB_OK|MB_ICONSTOP "RustRAR could not replace rustrar.exe in $INSTDIR. Close any RustRAR windows, then run Setup again."
   Abort
@@ -229,11 +229,11 @@ Section "Uninstall"
   ; touching registry or shortcuts so uninstall can simply be
   ; retried, instead of leaving a registered-but-deleted (or
   ; deleted-but-registered) half state.
-  !insertmacro MoveAside "$INSTDIR\RustRARExt.dll"
+  !insertmacro MoveAside "$INSTDIR\RustRARExt.dll" un_dll
   StrCmp $MoveFailed 0 +3
   MessageBox MB_OK|MB_ICONSTOP "RustRAR could not remove RustRARExt.dll from $INSTDIR. Close Explorer windows and any RustRAR windows, then run Uninstall again. Nothing was uninstalled."
   Abort
-  !insertmacro MoveAside "$INSTDIR\rustrar.exe"
+  !insertmacro MoveAside "$INSTDIR\rustrar.exe" un_exe
   StrCmp $MoveFailed 0 +3
   MessageBox MB_OK|MB_ICONSTOP "RustRAR could not remove rustrar.exe from $INSTDIR. Close any RustRAR windows, then run Uninstall again."
   Abort
