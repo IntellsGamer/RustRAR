@@ -24,19 +24,28 @@ fn main() -> ExitCode {
 
 fn usage() {
     println!(
-        "RustRAR 0.1.0 - personal archiver\n\n\
+        "RustRAR 0.3.0 - personal archiver\n\n\
          Usage:\n  rustrar l <archive>            List contents\n  \
          rustrar x <archive> [dest]     Extract with paths\n  \
          rustrar e <archive> [dest]     Extract flat (no paths)\n  \
-         rustrar a <archive.zip> <files...>  Create ZIP archive\n  \
-         rustrar t <archive>            Test archive integrity\n\n\
-         Formats: ZIP, 7z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, GZ, BZ2, XZ, ZST\n\
-         RAR extraction is planned via a pure-Rust decoder."
+         rustrar a <archive> <files...> Create archive (zip/7z/tar.*)\n  \
+         rustrar t <archive>            Test archive integrity\n  \
+         rustrar repair <broken.zip> [out.zip]  Rebuild ZIP from local headers\n  \
+         rustrar convert <in> <out>     Convert archive format\n  \
+         rustrar comment <archive.zip> [text]   Get/set ZIP comment\n  \
+         rustrar split <file> <bytes> | join <file.part001>\n  \
+         rustrar sfx <out> <files...> | bench | info <archive>\n\n\
+         Options: -p<password>  -0..-9 compression level (0 = store)\n\
+         Formats: ZIP, 7z, RAR/RAR5 (extract), TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, GZ, BZ2, XZ, ZST"
     );
 }
 
 pub fn password() -> Option<String> {
     env::var("RUSTAR_PASSWORD").ok().filter(|p| !p.is_empty())
+}
+
+pub fn compression_level() -> i64 {
+    env::var("RUSTAR_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(9).clamp(0, 9)
 }
 
 fn run(raw_args: &[String]) -> io::Result<()> {
@@ -47,6 +56,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             if let Some(pw) = it.next() { env::set_var("RUSTAR_PASSWORD", pw); }
         } else if let Some(pw) = a.strip_prefix("-p") {
             if !pw.is_empty() { env::set_var("RUSTAR_PASSWORD", pw); }
+        } else if a.len() == 2 && a.starts_with('-') && a[1..].chars().all(|c| c.is_ascii_digit()) {
+            env::set_var("RUSTAR_LEVEL", &a[1..]);
         } else { owned.push(a.clone()); }
     }
     let args: &[String] = &owned;
@@ -91,6 +102,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "sfx" => sfx(Path::new(req(args, 1)?), &args[2..]),
         "split" => split(Path::new(req(args, 1)?), req(args, 2)?.parse().map_err(|_| bad("split size in bytes"))?),
         "join" => join(Path::new(req(args, 1)?)),
+        "repair" => repair(Path::new(req(args, 1)?), args.get(2).map(Path::new)),
+        "convert" => convert(Path::new(req(args, 1)?), Path::new(req(args, 2)?)),
+        "comment" => comment(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())),
         other => Err(bad(&format!("unknown command {other}"))),
     }
 }
@@ -317,9 +331,15 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
 pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
     let file = File::create(archive)?;
     let mut zip = zip::ZipWriter::new(file);
-    let mut options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .compression_level(Some(9));
+    let level = compression_level();
+    let mut options = if level == 0 {
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+    } else {
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(level))
+    };
     if let Some(pw) = password() {
         let pw: &'static str = Box::leak(pw.into_boxed_str());
         options = options.with_aes_encryption(zip::AesMode::Aes256, pw);
@@ -614,4 +634,249 @@ fn create_tar(archive: &Path, inputs: &[String], name: &str) -> io::Result<()> {
     builder.finish()?;
     println!("created {}", archive.display());
     Ok(())
+}
+
+// ---- v0.3: repair, convert, comment ----
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for i in 0..256u32 {
+        let mut c = i;
+        for _ in 0..8 { c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 }; }
+        table[i as usize] = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data { crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8); }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn u16le(d: &[u8], o: usize) -> u16 { u16::from_le_bytes([d[o], d[o + 1]]) }
+fn u32le(d: &[u8], o: usize) -> u32 { u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) }
+
+fn inflate_raw(data: &[u8]) -> io::Result<(Vec<u8>, usize)> {
+    let mut decomp = flate2::Decompress::new(false);
+    let mut out = Vec::with_capacity(data.len() * 3 + 1024);
+    loop {
+        let before_in = decomp.total_in();
+        let before_out = decomp.total_out();
+        out.resize(out.len() + 65536, 0);
+        let status = decomp
+            .decompress(&data[before_in as usize..], &mut out[before_out as usize..], flate2::FlushDecompress::Finish)
+            .map_err(io::Error::other)?;
+        out.truncate(decomp.total_out() as usize);
+        match status {
+            flate2::Status::StreamEnd => return Ok((out, decomp.total_in() as usize)),
+            flate2::Status::Ok | flate2::Status::BufError => {
+                if decomp.total_in() as usize >= data.len() {
+                    return Err(bad("truncated deflate stream"));
+                }
+            }
+        }
+    }
+}
+
+pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
+    let data = fs::read(path)?;
+    let out_path: PathBuf = match out {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            path.with_file_name(format!("{stem}-repaired.zip"))
+        }
+    };
+    let mut zip = zip::ZipWriter::new(File::create(&out_path)?);
+    let level = compression_level();
+    let options = if level == 0 {
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+    } else {
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(level))
+    };
+    let mut recovered = 0usize;
+    let mut skipped = 0usize;
+    let mut pos = 0usize;
+    while pos + 30 <= data.len() {
+        // scan for local file header signature
+        let found = data[pos..].windows(4).position(|w| w == b"PK\x03\x04");
+        let Some(rel) = found else { break };
+        let hdr = pos + rel;
+        if hdr + 30 > data.len() { break; }
+        let flags = u16le(&data, hdr + 6);
+        let method = u16le(&data, hdr + 8);
+        let crc = u32le(&data, hdr + 14);
+        let mut comp_size = u32le(&data, hdr + 18) as u64;
+        let mut uncomp_size = u32le(&data, hdr + 22) as u64;
+        let name_len = u16le(&data, hdr + 26) as usize;
+        let extra_len = u16le(&data, hdr + 28) as usize;
+        let name_start = hdr + 30;
+        let data_start = name_start + name_len + extra_len;
+        if data_start > data.len() { break; }
+        let name = String::from_utf8_lossy(&data[name_start..name_start + name_len]).into_owned();
+        // ZIP64 extra field
+        if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF {
+            let extra = &data[name_start + name_len..data_start];
+            let mut e = 0;
+            while e + 4 <= extra.len() {
+                let tag = u16le(extra, e);
+                let sz = u16le(extra, e + 2) as usize;
+                if tag == 0x0001 {
+                    let mut p = e + 4;
+                    if uncomp_size == 0xFFFF_FFFF && p + 8 <= extra.len() {
+                        uncomp_size = u64::from_le_bytes(extra[p..p + 8].try_into().unwrap()); p += 8;
+                    }
+                    if comp_size == 0xFFFF_FFFF && p + 8 <= extra.len() {
+                        comp_size = u64::from_le_bytes(extra[p..p + 8].try_into().unwrap());
+                    }
+                }
+                e += 4 + sz;
+            }
+        }
+        let has_descriptor = flags & 0x08 != 0;
+        let sizes_known = !(has_descriptor && comp_size == 0 && uncomp_size == 0);
+        // determine compressed slice
+        let (content, consumed): (Option<Vec<u8>>, usize) = if flags & 0x01 != 0 || method == 99 {
+            println!("skipping encrypted entry {name}");
+            (None, if sizes_known { comp_size as usize } else { 0 })
+        } else if name.ends_with('/') {
+            (Some(Vec::new()), comp_size as usize)
+        } else {
+            match method {
+                0 => {
+                    let n = if sizes_known {
+                        comp_size as usize
+                    } else {
+                        // stored with descriptor: data runs to descriptor/next header
+                        let tail = &data[data_start..];
+                        let dd = tail.windows(4).position(|w| w == b"PK\x07\x08");
+                        let nh = tail.windows(4).position(|w| w == b"PK\x03\x04");
+                        [dd, nh].into_iter().flatten().min().unwrap_or(tail.len())
+                    };
+                    let end = (data_start + n).min(data.len());
+                    (Some(data[data_start..end].to_vec()), end - data_start)
+                }
+                8 => {
+                    if sizes_known {
+                        let end = (data_start + comp_size as usize).min(data.len());
+                        match inflate_raw(&data[data_start..end]) {
+                            Ok((v, _)) => (Some(v), end - data_start),
+                            Err(e) => { println!("skipping {name}: {e}"); (None, end - data_start) }
+                        }
+                    } else {
+                        match inflate_raw(&data[data_start..]) {
+                            Ok((v, used)) => (Some(v), used),
+                            Err(e) => { println!("skipping {name}: {e}"); (None, 0) }
+                        }
+                    }
+                }
+                12 | 14 | 93 | 95 if sizes_known => {
+                    let end = (data_start + comp_size as usize).min(data.len());
+                    let slice = &data[data_start..end];
+                    let mut v = Vec::new();
+                    let r: io::Result<u64> = match method {
+                        12 => io::copy(&mut bzip2::read::BzDecoder::new(slice), &mut v),
+                        93 => match zstd::Decoder::new(slice) { Ok(mut d) => io::copy(&mut d, &mut v), Err(e) => Err(e) },
+                        95 => io::copy(&mut xz2::read::XzDecoder::new(slice), &mut v),
+                        _ => Err(bad("lzma zip entries not supported in repair")),
+                    };
+                    match r {
+                        Ok(_) => (Some(v), end - data_start),
+                        Err(e) => { println!("skipping {name}: {e}"); (None, end - data_start) }
+                    }
+                }
+                _ => {
+                    println!("skipping {name}: unsupported method {method}");
+                    (None, if sizes_known { comp_size as usize } else { 0 })
+                }
+            }
+        };
+        match content {
+            Some(bytes) => {
+                if crc != 0 && !bytes.is_empty() && crc32(&bytes) != crc {
+                    println!("warning: CRC mismatch for {name}, recovered anyway");
+                }
+                if name.ends_with('/') {
+                    zip.add_directory(&name, options).map_err(io::Error::other)?;
+                } else {
+                    zip.start_file(&name, options).map_err(io::Error::other)?;
+                    zip.write_all(&bytes)?;
+                }
+                println!("recovered {name} ({} bytes)", bytes.len());
+                recovered += 1;
+            }
+            None => skipped += 1,
+        }
+        // advance past data (+ optional data descriptor)
+        let mut next = data_start + consumed;
+        if has_descriptor {
+            if data[next..].starts_with(b"PK\x07\x08") { next += 16; }
+            else if sizes_known { /* descriptor without signature: 12 bytes */ }
+        }
+        pos = if next > hdr { next } else { hdr + 4 };
+    }
+    zip.finish().map_err(io::Error::other)?;
+    if recovered == 0 {
+        return Err(bad("no entries could be recovered"));
+    }
+    println!("repaired {} -> {} ({recovered} recovered, {skipped} skipped)",
+        path.display(), out_path.display());
+    Ok(())
+}
+
+pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
+    let output_abs = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        env::current_dir()?.join(output)
+    };
+    if let Some(parent) = output_abs.parent() { fs::create_dir_all(parent)?; }
+    let tmp = env::temp_dir().join(format!("rustrar-convert-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+    fs::create_dir_all(&tmp)?;
+    let result = (|| -> io::Result<()> {
+        extract(input, tmp.clone(), true)?;
+        let mut names: Vec<String> = Vec::new();
+        for e in fs::read_dir(&tmp)? {
+            let e = e?;
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+        if names.is_empty() { return Err(bad("nothing extracted to convert")); }
+        names.sort();
+        let prev = env::current_dir()?;
+        env::set_current_dir(&tmp)?;
+        let r = create_archive(&output_abs, &names);
+        let _ = env::set_current_dir(prev);
+        r
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    result?;
+    println!("converted {} -> {}", input.display(), output.display());
+    Ok(())
+}
+
+pub fn comment(path: &Path, text: Option<&str>) -> io::Result<()> {
+    match text {
+        None => {
+            let z = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            println!("{}", String::from_utf8_lossy(z.comment()));
+            Ok(())
+        }
+        Some(text) => {
+            let mut src = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            let tmp = path.with_extension("zip.tmp");
+            {
+                let mut zip = zip::ZipWriter::new(File::create(&tmp)?);
+                for i in 0..src.len() {
+                    let entry = zip_entry(&mut src, i)?;
+                    zip.raw_copy_file(entry).map_err(io::Error::other)?;
+                }
+                zip.set_comment(text);
+                zip.finish().map_err(io::Error::other)?;
+            }
+            fs::rename(&tmp, path)?;
+            println!("comment set on {}", path.display());
+            Ok(())
+        }
+    }
 }

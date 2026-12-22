@@ -6,11 +6,13 @@ pub struct App {
     entries: Vec<String>,
     status: String,
     password: String,
+    level: i64,
+    overwrite: bool,
 }
 
 impl Default for App {
     fn default() -> Self {
-        Self { archive: None, entries: Vec::new(), status: "Open an archive to begin".into(), password: String::new() }
+        Self { archive: None, entries: Vec::new(), status: "Open an archive to begin".into(), password: String::new(), level: 9, overwrite: true }
     }
 }
 
@@ -85,6 +87,38 @@ impl eframe::App for App {
                         }
                     }
                 }
+                if ui.button("Repair...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).pick_file() {
+                        if let Some(out) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).save_file() {
+                            self.status = match crate::repair(&p, Some(&out)) {
+                                Ok(()) => format!("Repaired to {}", out.display()),
+                                Err(e) => format!("Repair failed: {e}"),
+                            };
+                        }
+                    }
+                }
+                if ui.button("Convert...").clicked() {
+                    if let Some(p) = self.archive.clone().or_else(|| {
+                        rfd::FileDialog::new()
+                            .add_filter("Archives", &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"])
+                            .pick_file()
+                    }) {
+                        if let Some(out) = rfd::FileDialog::new().add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"]).save_file() {
+                            self.status = match crate::convert(&p, &out) {
+                                Ok(()) => format!("Converted to {}", out.display()),
+                                Err(e) => format!("Convert failed: {e}"),
+                            };
+                        }
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Compression level:");
+                let level_label = if self.level == 0 { "store" } else { "" };
+                if ui.add(egui::Slider::new(&mut self.level, 0..=9).text(level_label)).changed() {
+                    std::env::set_var("RUSTAR_LEVEL", self.level.to_string());
+                }
+                ui.checkbox(&mut self.overwrite, "Overwrite existing files");
             });
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
