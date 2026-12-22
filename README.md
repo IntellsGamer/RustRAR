@@ -119,4 +119,4 @@ material kept for UI-parity work: they are not embedded in or shipped
 with the binaries, and the MIT license does not cover them — they
 are not RustRAR's to license or redistribute as its own.
 
-Version 1.4.0.
+Version 1.5.0.

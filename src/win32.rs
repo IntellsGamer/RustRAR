@@ -516,7 +516,14 @@ fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
             nanos ^ ((n as u128) << 64)
         ));
         match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
+                return Ok(dir);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -719,7 +726,7 @@ fn save_kv(path: &Path, map: &HashMap<String, String>) -> io::Result<()> {
     for k in keys {
         text.push_str(&format!("{k}={}\n", map[k]));
     }
-    std::fs::write(path, text)
+    crate::atomic_write(path, text.as_bytes())
 }
 fn load_lines(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)

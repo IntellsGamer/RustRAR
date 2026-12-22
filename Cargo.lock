@@ -2927,14 +2927,18 @@ dependencies = [
 
 [[package]]
 name = "rustrar"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
+ "aes",
  "bzip2 0.4.4",
  "eframe",
  "flate2",
+ "getrandom 0.3.4",
+ "hmac",
  "image",
  "rfd",
  "sevenz-rust",
+ "sha1",
  "tar",
  "unrar",
  "windows 0.58.0",

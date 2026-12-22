@@ -4,13 +4,13 @@ default-members = ["."]
 
 [package]
 name = "rustrar"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "RustRAR archive manager"
 license = "MIT"
 
 [dependencies]
-zip = { version = "2", features = ["deflate", "bzip2", "zstd", "xz", "aes-crypto"] }
+zip = { version = "2", features = ["deflate", "bzip2", "zstd", "xz", "lzma", "aes-crypto"] }
 flate2 = "1"
 tar = "0.4"
 bzip2 = "0.4"
@@ -21,6 +21,11 @@ eframe = "0.29"
 rfd = "0.15"
 unrar = "0.5"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# WinZip AES-256 for ZIP LZMA entries (zip crate cannot write LZMA).
+aes = "0.8"
+sha1 = "0.10"
+hmac = "0.12"
+getrandom = "0.3"
 
 [profile.release]
 opt-level = 3

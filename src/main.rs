@@ -21,7 +21,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "1.4.0";
+pub const VERSION: &str = "1.5.0";
 
 fn main() -> ExitCode {
     #[cfg(unix)]
@@ -116,9 +116,9 @@ fn usage() {
 // The password lives only in this in-memory store, never in the
 // process environment (where child processes and /proc would expose
 // it). RUSTAR_PASSWORD is still accepted as input: run() scrubs it
-// from the environment into the store at startup. password() keeps an
-// env fallback read for GUI/Win32 callers that still set the variable
-// (parent updates them to set_password); the store wins when set.
+// from the environment into the store at startup and removes it;
+// password() never reads the environment, so a later env write by
+// any code path cannot re-inject or leak it to children.
 static CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static PASSWORD_STORE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -171,9 +171,25 @@ fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
 /// Set (or clear, with None/empty) the in-memory password. This is the
 /// only supported way to provide a password programmatically; the
 /// value is never written to the process environment.
+/// Overwrite a password buffer before it is dropped so the plaintext
+/// does not linger in freed heap memory.
+fn wipe_string(s: &mut String) {
+    // SAFETY: writing zero bytes keeps the buffer valid UTF-8 (NUL is
+    // a valid scalar) and length is unchanged.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
 pub fn set_password(pw: Option<String>) {
     let pw = pw.filter(|p| !p.is_empty());
     if let Ok(mut store) = PASSWORD_STORE.lock() {
+        if let Some(mut old) = store.take() {
+            wipe_string(&mut old);
+        }
         *store = pw;
     }
 }
@@ -184,8 +200,7 @@ pub fn password() -> Option<String> {
             return Some(pw.clone());
         }
     }
-    // Env fallback for callers not yet migrated to set_password().
-    env::var("RUSTAR_PASSWORD").ok().filter(|p| !p.is_empty())
+    None
 }
 
 /// Move RUSTAR_PASSWORD from the environment into the in-memory store
@@ -434,7 +449,11 @@ pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
         s.solid,
         s.overwrite_mode
     );
-    fs::write(path, text)
+    // Atomic rename over a 0600 sibling temp: never writes through a
+    // planted symlink at the config path, and the settings (scan_cmd
+    // included) are not world-readable. The password itself is never
+    // persisted, only has_password.
+    atomic_write(path, text.as_bytes())
 }
 
 // ---- named profiles: settings snapshots beside the config file ----
@@ -1070,6 +1089,20 @@ fn create_new_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
+/// Like create_new_file but owner-only (0600 on Unix) from the first
+/// byte: temp staging holds decrypted/plaintext archive contents, so
+/// it must never be world-readable even briefly under a loose umask.
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 /// Unique temp file beside `anchor`, created with create_new so a
 /// planted symlink at a predictable name is never followed.
 fn sibling_temp_file(anchor: &Path) -> io::Result<(PathBuf, File)> {
@@ -1077,7 +1110,7 @@ fn sibling_temp_file(anchor: &Path) -> io::Result<(PathBuf, File)> {
     let base = anchor.file_name().unwrap_or_default().to_string_lossy().into_owned();
     for _ in 0..100 {
         let cand = parent.join(format!(".{base}.rustrar-tmp-{}", unique_suffix()));
-        match create_new_file(&cand) {
+        match create_private_file(&cand) {
             Ok(f) => return Ok((cand, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -1092,7 +1125,16 @@ fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
     for _ in 0..100 {
         let cand = env::temp_dir().join(format!("{prefix}-{}", unique_suffix()));
         match fs::create_dir(&cand) {
-            Ok(()) => return Ok(cand),
+            Ok(()) => {
+                // Owner-only: staged plaintext (view/convert/RAR entry
+                // temps) must not be readable by other local users.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&cand, fs::Permissions::from_mode(0o700));
+                }
+                return Ok(cand);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -1103,7 +1145,7 @@ fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
 fn unique_temp_file(prefix: &str, suffix: &str) -> io::Result<(PathBuf, File)> {
     for _ in 0..100 {
         let cand = env::temp_dir().join(format!("{prefix}-{}{suffix}", unique_suffix()));
-        match create_new_file(&cand) {
+        match create_private_file(&cand) {
             Ok(f) => return Ok((cand, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -1129,7 +1171,7 @@ fn prepare_output_file(path: &Path) -> io::Result<File> {
 
 /// Write `bytes` to a fresh unique sibling temp, then rename over
 /// `path` (never writing through a symlink at either name).
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (tmp, mut f) = sibling_temp_file(path)?;
     let result = f.write_all(bytes).and_then(|()| f.flush());
     drop(f);
@@ -2339,8 +2381,8 @@ impl<W: Write> Write for CrcWriter<W> {
 /// crate index resolves duplicate names to the last occurrence and
 /// shifts every following entry (A,A,B,C corrupts B and drops C).
 fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::Result<u64> {
-    if rec.flags & 0x01 != 0 || rec.method == 99 {
-        return Err(bad("encrypted entry cannot be raw-extracted (password required)"));
+    if rec.flags & 0x01 != 0 && rec.method != 99 {
+        return Err(bad("traditional ZipCrypto entry cannot be raw-extracted"));
     }
     let offset = zip_offset(path).unwrap_or(0);
     let mut f = File::open(path)?;
@@ -2351,12 +2393,56 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
     if &hdr[..4] != b"PK\x03\x04" {
         return Err(bad("corrupt ZIP local header"));
     }
-    let name_len = u16le(&hdr, 26) as u64;
-    let extra_len = u16le(&hdr, 28) as u64;
-    f.seek(SeekFrom::Current((name_len + extra_len) as i64))?;
-    let mut limited = f.take(rec.comp);
+    let name_len = u16le(&hdr, 26) as usize;
+    let extra_len = u16le(&hdr, 28) as usize;
+    let mut name_extra = vec![0u8; name_len + extra_len];
+    f.read_exact(&mut name_extra)
+        .map_err(|_| bad("corrupt ZIP local header (truncated name/extra)"))?;
+    // WinZip AES: decrypt to a private temp first (verifier + HMAC
+    // checked), then decompress the actual method from there. The
+    // zip crate's LZMA decoder expects an .lzma-alone header, not
+    // the ZIP LZMA prefix, so crate decryption cannot read AES+LZMA.
+    let mut aes_tmp: Option<PathBuf> = None;
+    let (method, mut limited): (u16, Box<dyn Read>) = if rec.method == 99 {
+        let extra = &name_extra[name_len..];
+        let mut actual = None;
+        let mut strength = 0u8;
+        let mut pos = 0usize;
+        while pos + 4 <= extra.len() {
+            let id = u16le(extra, pos);
+            let len = u16le(extra, pos + 2) as usize;
+            if pos + 4 + len > extra.len() {
+                break;
+            }
+            if id == 0x9901 && len == 7 {
+                strength = extra[pos + 4 + 4];
+                actual = Some(u16le(extra, pos + 4 + 5));
+            }
+            pos += 4 + len;
+        }
+        let actual = actual.ok_or_else(|| bad("corrupt ZIP AES entry (no AES extra field)"))?;
+        let pw = password()
+            .ok_or_else(|| bad("encrypted entry cannot be extracted (password required)"))?;
+        let (tmp, tmp_file) = unique_temp_file("rustrar-aes", ".bin")?;
+        let result = decrypt_winzip_aes(
+            &mut f.take(rec.comp),
+            &pw,
+            strength,
+            io::BufWriter::new(tmp_file),
+        );
+        if let Err(e) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let plain_len = fs::metadata(&tmp)?.len();
+        aes_tmp = Some(tmp.clone());
+        (actual, Box::new(File::open(&tmp)?.take(plain_len)))
+    } else {
+        (rec.method, Box::new(f.take(rec.comp)))
+    };
     let mut crc_out = CrcWriter::new(out);
-    let copied = match rec.method {
+    let copied_result = (|| -> io::Result<u64> {
+        Ok(match method {
         0 => copy_cancel(&mut { limited }, &mut crc_out)?,
         8 => copy_cancel(&mut flate2::read::DeflateDecoder::new(limited), &mut crc_out)?,
         12 => copy_cancel(&mut bzip2::read::BzDecoder::new(limited), &mut crc_out)?,
@@ -2386,8 +2472,13 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
             let mut d = zstd::Decoder::new(limited)?;
             copy_cancel(&mut d, &mut crc_out)?
         }
-        _ => return Err(bad(&format!("unsupported ZIP method {}", rec.method))),
-    };
+        _ => return Err(bad(&format!("unsupported ZIP method {}", method))),
+        })
+    })();
+    if let Some(tmp) = &aes_tmp {
+        let _ = fs::remove_file(tmp);
+    }
+    let copied = copied_result?;
     crc_out.flush()?;
     if copied != rec.uncomp {
         return Err(bad(&format!(
@@ -2469,7 +2560,12 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                     // then create_new so a planted symlink is not followed.
                     ensure_no_symlink_escape(&dest, &target)?;
                     let mut out = create_new_file(&target)?;
-                    let copy_result = if encrypted {
+                    let copy_result = if rec.method == 99 {
+                        // WinZip AES via the raw path (duplicates and
+                        // AES+LZMA both work; crate index hides dupes
+                        // and its LZMA decoder rejects the ZIP prefix).
+                        copy_zip_raw_entry(path, rec, &mut out).map(|_| ())
+                    } else if encrypted {
                         if name_counts.get(&name).copied().unwrap_or(0) > 1 {
                             Err(bad("encrypted duplicate entry cannot be extracted (first occurrence is hidden by the ZIP index)"))
                         } else if let (Some(z), Some(&i)) = (z.as_mut(), crate_index.get(&name)) {
@@ -3346,8 +3442,12 @@ fn zip_method() -> io::Result<zip::CompressionMethod> {
         Some("bzip2") => Ok(zip::CompressionMethod::Bzip2),
         Some("xz") => Ok(zip::CompressionMethod::Xz),
         Some("zstd") => Ok(zip::CompressionMethod::Zstd),
+        // ZIP method 14. The plain path uses our streaming manual
+        // writer; the crate path (password AES, updates) uses the
+        // zip crate's LZMA encoder, same on-disk format.
+        Some("lzma2") => Ok(zip::CompressionMethod::Lzma),
         Some(other) => Err(bad(&format!(
-            "method {other} is not supported for ZIP (store|deflate|bzip2|xz|zstd)"
+            "method {other} is not supported for ZIP (store|deflate|bzip2|xz|zstd|lzma2)"
         ))),
     }
 }
@@ -3390,13 +3490,19 @@ fn dos_datetime_unix(unix: i64) -> (u16, u16) {
     (time as u16, date as u16)
 }
 
-/// ZIP writer options carrying the entry's mode and mtime.
-fn zip_entry_options(
-    base: zip::write::SimpleFileOptions,
+/// ZIP writer options carrying the entry's mode and mtime. The
+/// lifetime ties AES options to the caller's password String, so the
+/// password is never leaked to 'static to satisfy the zip crate.
+fn zip_entry_options<'a>(
+    base: zip::write::FileOptions<'a, ()>,
     entry: &CollectEntry,
-) -> zip::write::SimpleFileOptions {
+) -> zip::write::FileOptions<'a, ()> {
     let (time, date) = dos_datetime_unix(entry.mtime);
-    let options = base.unix_permissions(entry.mode & 0o7777);
+    // large_file (ZIP64 extra) when this entry alone can cross 4 GiB;
+    // the crate adds the ZIP64 EOCD itself for counts/offsets.
+    let large = !entry.is_dir
+        && fs::metadata(&entry.disk).map(|m| m.len() >= 0xFFFF_FFFF).unwrap_or(false);
+    let options = base.unix_permissions(entry.mode & 0o7777).large_file(large);
     match zip::DateTime::try_from((date, time)) {
         Ok(dt) => options.last_modified_time(dt),
         Err(_) => options,
@@ -3591,18 +3697,231 @@ fn create_zip_parallel(
     Ok(true)
 }
 
+/// Write one WinZip AES-256 entry body: salt(16) + verifier(2) +
+/// AES-CTR ciphertext of (prefix + stream) + HMAC-SHA1 tag(10).
+/// Keys: PBKDF2-HMAC-SHA1(password, salt, 1000, 66 bytes) split as
+/// encryption(32) + MAC(32) + verifier(2). CTR counter is a 128-bit
+/// little-endian integer starting at 1 (WinZip spec, not NIST CTR).
+/// PBKDF2-HMAC-SHA1(password, salt, 1000) -> 2*key_len+2 bytes:
+/// encryption key, MAC key, 2-byte password verifier.
+fn winzip_aes_derive(password: &str, salt: &[u8], key_len: usize) -> io::Result<Vec<u8>> {
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    type HmacSha1 = Hmac<Sha1>;
+    let mut dk = vec![0u8; 2 * key_len + 2];
+    let mut block_idx = 1u32;
+    let mut filled = 0usize;
+    while filled < dk.len() {
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(password.as_bytes())
+            .map_err(io::Error::other)?;
+        mac.update(salt);
+        mac.update(&block_idx.to_be_bytes());
+        let mut u = mac.finalize().into_bytes();
+        let mut t = u;
+        for _ in 1..1000 {
+            let mut mac = <HmacSha1 as Mac>::new_from_slice(password.as_bytes())
+                .map_err(io::Error::other)?;
+            mac.update(&u);
+            u = mac.finalize().into_bytes();
+            for i in 0..20 {
+                t[i] ^= u[i];
+            }
+        }
+        let take = (dk.len() - filled).min(20);
+        dk[filled..filled + take].copy_from_slice(&t[..take]);
+        filled += take;
+        block_idx += 1;
+    }
+    Ok(dk)
+}
+
+fn wipe_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) }
+    }
+}
+
+/// Decrypt one WinZip AES entry body (salt+verifier+ciphertext+tag)
+/// from `input` (exactly the entry's compressed size) to `out`,
+/// verifying the password verifier and HMAC-SHA1 auth tag.
+/// Strength: 1=AES-128 (salt 8), 2=AES-192 (salt 12), 3=AES-256 (16).
+fn decrypt_winzip_aes<R: Read, W: Write>(
+    input: &mut R,
+    password: &str,
+    strength: u8,
+    mut out: W,
+) -> io::Result<()> {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    type HmacSha1 = Hmac<Sha1>;
+    let (key_len, salt_len) = match strength {
+        1 => (16, 8),
+        2 => (24, 12),
+        3 => (32, 16),
+        _ => return Err(bad(&format!("unsupported ZIP AES strength {strength}"))),
+    };
+    let mut salt = vec![0u8; salt_len];
+    input
+        .read_exact(&mut salt)
+        .map_err(|_| bad("corrupt ZIP AES entry (truncated salt)"))?;
+    let mut verifier = [0u8; 2];
+    input
+        .read_exact(&mut verifier)
+        .map_err(|_| bad("corrupt ZIP AES entry (truncated verifier)"))?;
+    let mut dk = winzip_aes_derive(password, &salt, key_len)?;
+    let result = (|| -> io::Result<()> {
+        if dk[2 * key_len..] != verifier {
+            return Err(bad("provided password is incorrect"));
+        }
+        let enc_key = &dk[..key_len];
+        let mac_key = &dk[key_len..2 * key_len];
+        let encrypt_block: Box<dyn Fn(&[u8; 16]) -> [u8; 16]> = match strength {
+            1 => {
+                let c = aes::Aes128::new_from_slice(enc_key).map_err(io::Error::other)?;
+                Box::new(move |b| {
+                    let mut block =
+                        aes::cipher::generic_array::GenericArray::clone_from_slice(b);
+                    c.encrypt_block(&mut block);
+                    block.into()
+                })
+            }
+            2 => {
+                let c = aes::Aes192::new_from_slice(enc_key).map_err(io::Error::other)?;
+                Box::new(move |b| {
+                    let mut block =
+                        aes::cipher::generic_array::GenericArray::clone_from_slice(b);
+                    c.encrypt_block(&mut block);
+                    block.into()
+                })
+            }
+            _ => {
+                let c = aes::Aes256::new_from_slice(enc_key).map_err(io::Error::other)?;
+                Box::new(move |b| {
+                    let mut block =
+                        aes::cipher::generic_array::GenericArray::clone_from_slice(b);
+                    c.encrypt_block(&mut block);
+                    block.into()
+                })
+            }
+        };
+        let mut hmac = <HmacSha1 as Mac>::new_from_slice(mac_key).map_err(io::Error::other)?;
+        // Ciphertext is everything except the trailing 10-byte tag;
+        // hold back the last 10 bytes while streaming.
+        let mut counter: u128 = 1;
+        let mut keystream = [0u8; 16];
+        let mut ks_pos = 16usize;
+        let mut hold: Vec<u8> = Vec::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            check_cancel()?;
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hold.extend_from_slice(&buf[..n]);
+            if hold.len() > 10 {
+                let take = hold.len() - 10;
+                let chunk: Vec<u8> = hold.drain(..take).collect();
+                hmac.update(&chunk);
+                let mut plain = vec![0u8; chunk.len()];
+                for (i, &b) in chunk.iter().enumerate() {
+                    if ks_pos == 16 {
+                        keystream = encrypt_block(&counter.to_le_bytes());
+                        counter += 1;
+                        ks_pos = 0;
+                    }
+                    plain[i] = b ^ keystream[ks_pos];
+                    ks_pos += 1;
+                }
+                out.write_all(&plain)?;
+            }
+        }
+        if hold.len() != 10 {
+            return Err(bad("corrupt ZIP AES entry (truncated auth tag)"));
+        }
+        let tag = hmac.finalize().into_bytes();
+        if tag[..10] != hold[..] {
+            return Err(bad("ZIP AES authentication failed (corrupt entry or wrong password)"));
+        }
+        out.flush()
+    })();
+    wipe_bytes(&mut dk);
+    result
+}
+
+fn write_winzip_aes256<W: Write, R: Read>(
+    out: &mut W,
+    password: &str,
+    prefix: &[u8],
+    stream: &mut R,
+) -> io::Result<()> {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    type HmacSha1 = Hmac<Sha1>;
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(io::Error::other)?;
+    let mut dk = winzip_aes_derive(password, &salt, 32)?;
+    let (enc_key, rest) = dk.split_at(32);
+    let (mac_key, verifier) = rest.split_at(32);
+    let cipher = aes::Aes256::new_from_slice(enc_key).map_err(io::Error::other)?;
+    let mut hmac = <HmacSha1 as Mac>::new_from_slice(mac_key).map_err(io::Error::other)?;
+    out.write_all(&salt)?;
+    out.write_all(&verifier[..2])?;
+    let mut counter: u128 = 1;
+    let mut keystream = [0u8; 16];
+    let mut ks_pos = 16usize; // force first block generation
+    let mut encrypt_chunk = |out: &mut W,
+                             hmac: &mut HmacSha1,
+                             data: &[u8]|
+     -> io::Result<()> {
+        let mut buf = vec![0u8; data.len()];
+        for (i, &b) in data.iter().enumerate() {
+            if ks_pos == 16 {
+                let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(
+                    &counter.to_le_bytes(),
+                );
+                cipher.encrypt_block(&mut block);
+                keystream.copy_from_slice(&block);
+                counter += 1;
+                ks_pos = 0;
+            }
+            buf[i] = b ^ keystream[ks_pos];
+            ks_pos += 1;
+        }
+        hmac.update(&buf);
+        out.write_all(&buf)
+    };
+    encrypt_chunk(out, &mut hmac, prefix)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        check_cancel()?;
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        encrypt_chunk(out, &mut hmac, &buf[..n])?;
+    }
+    let tag = hmac.finalize().into_bytes();
+    out.write_all(&tag[..10])?;
+    wipe_bytes(&mut dk);
+    Ok(())
+}
+
 /// ZIP with LZMA entries (method 14, the ZIP form of --method=lzma2;
 /// the zip crate has no LZMA writer). Each file is compressed to a
 /// sibling temp first so CRC/sizes are known for the local header,
-/// streaming throughout. Password+lzma2 is refused (AES entries use
-/// method 99 with their own method id inside).
+/// streaming throughout. ZIP64 extra fields / EOCD64 are emitted
+/// when sizes, offsets, or the entry count cross the classic limits.
+/// With a password each file entry is WinZip AES-256 (AE-2, method
+/// 99, actual method 14 in the 0x9901 extra): PBKDF2-HMAC-SHA1
+/// 1000 iterations, 16-byte salt, 2-byte verifier, AES-CTR with a
+/// little-endian counter starting at 1, 10-byte HMAC-SHA1 auth tag.
+/// The zip crate cannot write LZMA at all, hence this manual path
+/// for both plain and encrypted entries; the crate reads both back.
 fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
-    if password().is_some() {
-        return Err(bad("method lzma2 cannot be combined with a password for ZIP; use .7z"));
-    }
-    if entries.len() >= 65535 {
-        return Err(bad("method lzma2 ZIP supports fewer than 65535 entries; use deflate for ZIP64 counts"));
-    }
+    let pw = password();
     struct CrcReader<R: Read> {
         inner: R,
         table: [u32; 256],
@@ -3668,59 +3987,115 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 }
             }
         };
-        if raw_size >= 0xFFFF_FFFF || comp_size >= 0xFFFF_FFFF || offset >= 0xFFFF_FFFF {
+        if name.len() > 0xFFFF {
             if let Some(tmp) = &tmp_path {
                 let _ = fs::remove_file(tmp);
             }
-            return Err(bad("method lzma2 ZIP does not support ZIP64 sizes; use deflate"));
+            return Err(bad("entry name too long for ZIP (over 65535 bytes)"));
         }
         let local_offset = offset;
+        let encrypted = pw.is_some() && !entry.is_dir;
+        // Stored compressed size includes salt+verifier+auth tag.
+        let stored_comp = if encrypted { comp_size + 28 } else { comp_size };
+        let stored_method = if encrypted { 99 } else { method_id };
+        let flags: u16 = if encrypted { 0x0801 } else { 0x0800 };
+        let stored_crc = if encrypted { 0 } else { crc }; // AE-2: CRC is zero
+        let aes_extra = |extra: &mut Vec<u8>| {
+            if encrypted {
+                extra.extend_from_slice(&0x9901u16.to_le_bytes());
+                extra.extend_from_slice(&7u16.to_le_bytes());
+                extra.extend_from_slice(&2u16.to_le_bytes()); // AE-2
+                extra.extend_from_slice(b"AE");
+                extra.push(3); // AES-256
+                extra.extend_from_slice(&14u16.to_le_bytes()); // actual method LZMA
+            }
+        };
+        // ZIP64 extra (0x0001) in the local header carries both sizes
+        // when either crosses 4 GiB; header fields become sentinels.
+        let local_zip64 = raw_size >= 0xFFFF_FFFF || stored_comp >= 0xFFFF_FFFF;
+        let mut local_extra = Vec::new();
+        if local_zip64 {
+            local_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            local_extra.extend_from_slice(&16u16.to_le_bytes());
+            local_extra.extend_from_slice(&raw_size.to_le_bytes());
+            local_extra.extend_from_slice(&stored_comp.to_le_bytes());
+        }
+        aes_extra(&mut local_extra);
+        let clamp32 = |v: u64| v.min(0xFFFF_FFFF) as u32;
         let mut hdr = Vec::with_capacity(30);
         hdr.extend_from_slice(b"PK\x03\x04");
-        hdr.extend_from_slice(&63u16.to_le_bytes()); // version needed (LZMA)
-        hdr.extend_from_slice(&0x0800u16.to_le_bytes());
-        hdr.extend_from_slice(&method_id.to_le_bytes());
+        hdr.extend_from_slice(&63u16.to_le_bytes()); // version needed (LZMA > ZIP64 45)
+        hdr.extend_from_slice(&flags.to_le_bytes());
+        hdr.extend_from_slice(&stored_method.to_le_bytes());
         hdr.extend_from_slice(&dos_time.to_le_bytes());
         hdr.extend_from_slice(&dos_date.to_le_bytes());
-        hdr.extend_from_slice(&crc.to_le_bytes());
-        hdr.extend_from_slice(&(comp_size as u32).to_le_bytes());
-        hdr.extend_from_slice(&(raw_size as u32).to_le_bytes());
+        hdr.extend_from_slice(&stored_crc.to_le_bytes());
+        hdr.extend_from_slice(&clamp32(stored_comp).to_le_bytes());
+        hdr.extend_from_slice(&clamp32(raw_size).to_le_bytes());
         hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
         out.write_all(&hdr)?;
         out.write_all(name.as_bytes())?;
-        offset += 30 + name.len() as u64;
+        out.write_all(&local_extra)?;
+        offset += 30 + name.len() as u64 + local_extra.len() as u64;
         if let Some(tmp) = &tmp_path {
             let mut alone = File::open(tmp)?;
             let mut head = [0u8; 13];
             alone.read_exact(&mut head)?;
-            // ZIP LZMA prefix: version 9.4, props size 5, props.
-            out.write_all(&[9, 4, 5, 0])?;
-            out.write_all(&head[..5])?;
-            copy_cancel(&mut alone, &mut out)?;
-            offset += comp_size;
+            // Plaintext entry stream: ZIP LZMA prefix (version 9.4,
+            // props size 5, props) + raw LZMA1 stream.
+            let mut prefix = Vec::with_capacity(9);
+            prefix.extend_from_slice(&[9, 4, 5, 0]);
+            prefix.extend_from_slice(&head[..5]);
+            if encrypted {
+                write_winzip_aes256(&mut out, pw.as_deref().unwrap(), &prefix, &mut alone)?;
+            } else {
+                out.write_all(&prefix)?;
+                copy_cancel(&mut alone, &mut out)?;
+            }
+            offset += stored_comp;
             let _ = fs::remove_file(tmp);
         }
         let ext_attrs: u32 = (entry.mode << 16) | if entry.is_dir { 0x10 } else { 0 };
-        let mut cd = Vec::with_capacity(46 + name.len());
+        // CD ZIP64 extra: values in spec order (raw, comp, offset),
+        // present only for fields holding the 0xFFFFFFFF sentinel.
+        let mut cd_extra = Vec::new();
+        let mut cd_zip64_vals = Vec::new();
+        if raw_size >= 0xFFFF_FFFF {
+            cd_zip64_vals.extend_from_slice(&raw_size.to_le_bytes());
+        }
+        if stored_comp >= 0xFFFF_FFFF {
+            cd_zip64_vals.extend_from_slice(&stored_comp.to_le_bytes());
+        }
+        if local_offset >= 0xFFFF_FFFF {
+            cd_zip64_vals.extend_from_slice(&local_offset.to_le_bytes());
+        }
+        if !cd_zip64_vals.is_empty() {
+            cd_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            cd_extra.extend_from_slice(&(cd_zip64_vals.len() as u16).to_le_bytes());
+            cd_extra.extend_from_slice(&cd_zip64_vals);
+        }
+        aes_extra(&mut cd_extra);
+        let mut cd = Vec::with_capacity(46 + name.len() + cd_extra.len());
         cd.extend_from_slice(b"PK\x01\x02");
         cd.extend_from_slice(&((3u16 << 8) | 63).to_le_bytes());
         cd.extend_from_slice(&63u16.to_le_bytes());
-        cd.extend_from_slice(&0x0800u16.to_le_bytes());
-        cd.extend_from_slice(&method_id.to_le_bytes());
+        cd.extend_from_slice(&flags.to_le_bytes());
+        cd.extend_from_slice(&stored_method.to_le_bytes());
         cd.extend_from_slice(&dos_time.to_le_bytes());
         cd.extend_from_slice(&dos_date.to_le_bytes());
-        cd.extend_from_slice(&crc.to_le_bytes());
-        cd.extend_from_slice(&(comp_size as u32).to_le_bytes());
-        cd.extend_from_slice(&(raw_size as u32).to_le_bytes());
+        cd.extend_from_slice(&stored_crc.to_le_bytes());
+        cd.extend_from_slice(&clamp32(stored_comp).to_le_bytes());
+        cd.extend_from_slice(&clamp32(raw_size).to_le_bytes());
         cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&(cd_extra.len() as u16).to_le_bytes());
         cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&ext_attrs.to_le_bytes());
-        cd.extend_from_slice(&(local_offset as u32).to_le_bytes());
+        cd.extend_from_slice(&clamp32(local_offset).to_le_bytes());
         cd.extend_from_slice(name.as_bytes());
+        cd.extend_from_slice(&cd_extra);
         central.push(cd);
     }
     let cd_start = offset;
@@ -3728,14 +4103,37 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         out.write_all(cd)?;
         offset += cd.len() as u64;
     }
+    let cd_size = offset - cd_start;
+    let count = central.len() as u64;
+    if count >= 0xFFFF || cd_size >= 0xFFFF_FFFF || cd_start >= 0xFFFF_FFFF {
+        // ZIP64 EOCD record + locator, then a sentinel EOCD.
+        let mut rec = Vec::with_capacity(56);
+        rec.extend_from_slice(b"PK\x06\x06");
+        rec.extend_from_slice(&44u64.to_le_bytes()); // record size after this field
+        rec.extend_from_slice(&((3u16 << 8) | 63).to_le_bytes());
+        rec.extend_from_slice(&63u16.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&count.to_le_bytes());
+        rec.extend_from_slice(&count.to_le_bytes());
+        rec.extend_from_slice(&cd_size.to_le_bytes());
+        rec.extend_from_slice(&cd_start.to_le_bytes());
+        out.write_all(&rec)?;
+        let mut loc = Vec::with_capacity(20);
+        loc.extend_from_slice(b"PK\x06\x07");
+        loc.extend_from_slice(&0u32.to_le_bytes());
+        loc.extend_from_slice(&offset.to_le_bytes()); // EOCD64 offset
+        loc.extend_from_slice(&1u32.to_le_bytes());
+        out.write_all(&loc)?;
+    }
     let mut eocd = Vec::with_capacity(22);
     eocd.extend_from_slice(b"PK\x05\x06");
     eocd.extend_from_slice(&0u16.to_le_bytes());
     eocd.extend_from_slice(&0u16.to_le_bytes());
-    eocd.extend_from_slice(&(central.len() as u16).to_le_bytes());
-    eocd.extend_from_slice(&(central.len() as u16).to_le_bytes());
-    eocd.extend_from_slice(&((offset - cd_start) as u32).to_le_bytes());
-    eocd.extend_from_slice(&(cd_start as u32).to_le_bytes());
+    eocd.extend_from_slice(&(count.min(0xFFFF) as u16).to_le_bytes());
+    eocd.extend_from_slice(&(count.min(0xFFFF) as u16).to_le_bytes());
+    eocd.extend_from_slice(&(cd_size.min(0xFFFF_FFFF) as u32).to_le_bytes());
+    eocd.extend_from_slice(&(cd_start.min(0xFFFF_FFFF) as u32).to_le_bytes());
     eocd.extend_from_slice(&0u16.to_le_bytes());
     out.write_all(&eocd)?;
     out.flush()?;
@@ -3744,6 +4142,8 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
 }
 
 fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
+    // LZMA streams through the manual writer (ZIP64 + WinZip AES-256
+    // included); the zip crate cannot write LZMA entries.
     if method().as_deref() == Some("lzma2") {
         return create_zip_lzma(archive, entries);
     }
@@ -3753,11 +4153,9 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
     let base_options = zip_base_options()?;
     let file = prepare_output_file(archive)?;
     let mut zip = zip::ZipWriter::new(file);
-    let base_options = match password() {
-        Some(pw) => {
-            let pw: &'static str = Box::leak(pw.into_boxed_str());
-            base_options.with_aes_encryption(zip::AesMode::Aes256, pw)
-        }
+    let pw = password();
+    let base_options = match pw.as_deref() {
+        Some(pw) => base_options.with_aes_encryption(zip::AesMode::Aes256, pw),
         None => base_options,
     };
     for entry in entries {
@@ -4007,6 +4405,8 @@ pub fn test(path: &Path) -> io::Result<()> {
                 let encrypted = rec.flags & 0x01 != 0 || rec.method == 99;
                 let result = if rec.is_dir {
                     Ok(())
+                } else if rec.method == 99 {
+                    copy_zip_raw_entry(path, rec, io::sink()).map(|_| ())
                 } else if encrypted {
                     match (z.as_mut(), crate_index.get(&rec.name)) {
                         (Some(z), Some(&i)) => match zip_entry(z, i) {
@@ -6792,6 +7192,11 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
         .iter()
         .map(|e| e.name.trim_end_matches('/').to_string())
         .collect();
+    if method().as_deref() == Some("lzma2") {
+        return Err(bad(
+            "updating a ZIP with method lzma2 is not supported (the zip crate cannot write LZMA); recreate the archive",
+        ));
+    }
     let manual_ok = password().is_none()
         && matches!(method().as_deref(), None | Some("store") | Some("deflate"));
     if manual_ok {
@@ -6825,11 +7230,9 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
         let comment = src.comment().to_vec();
         let (tmp, tmp_file) = sibling_temp_file(path)?;
         let base_options = zip_base_options()?;
-        let base_options = match password() {
-            Some(pw) => {
-                let pw: &'static str = Box::leak(pw.into_boxed_str());
-                base_options.with_aes_encryption(zip::AesMode::Aes256, pw)
-            }
+        let pw = password();
+        let base_options = match pw.as_deref() {
+            Some(pw) => base_options.with_aes_encryption(zip::AesMode::Aes256, pw),
             None => base_options,
         };
         let result = (|| -> io::Result<()> {
@@ -7151,8 +7554,11 @@ pub fn copy_entry_by_index(
             if rec.is_dir {
                 return Err(bad(&format!("entry {} is a directory", rec.name)));
             }
-            if rec.flags & 0x01 != 0 || rec.method == 99 {
-                // Encrypted: go through the zip crate, picking the
+            if rec.method == 99 {
+                return copy_zip_raw_entry(path, rec, out);
+            }
+            if rec.flags & 0x01 != 0 {
+                // ZipCrypto: go through the zip crate, picking the
                 // same occurrence of this name as the CD record.
                 let occurrence = records[..index]
                     .iter()
@@ -9695,6 +10101,69 @@ mod tests {
         let mut out = Vec::new();
         copy_entry_by_index(&gz_path, 0, &mut out).unwrap();
         assert_eq!(out, b"streamed");
+
+        // Env alone never supplies a password after scrub removal:
+        // password() reads only the in-memory store.
+        set_password(None);
+        env::set_var("RUSTAR_PASSWORD", "env-only");
+        assert_eq!(password(), None);
+        env::remove_var("RUSTAR_PASSWORD");
+
+        // Temp staging is owner-only (plaintext/decrypted contents).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (tmp, f) = unique_temp_file("rustrar-test-priv", ".bin").unwrap();
+            drop(f);
+            assert_eq!(fs::metadata(&tmp).unwrap().mode() & 0o777, 0o600);
+            let _ = fs::remove_file(&tmp);
+            assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        }
+
+        // ZIP LZMA + WinZip AES-256 round-trip, Persian name/content.
+        let persian = dir.join("سلام دنیا.txt");
+        fs::write(&persian, "سلام دنیا\n".repeat(500)).unwrap();
+        let aes_path = dir.join("aes-lzma.zip");
+        set_password(Some("secretpw".to_string()));
+        create_zip_lzma(
+            &aes_path,
+            &[CollectEntry {
+                disk: persian.clone(),
+                name: "سلام دنیا.txt".to_string(),
+                is_dir: false,
+                mode: 0o644,
+                mtime: 0,
+                link_target: None,
+            }],
+        )
+        .unwrap();
+        let records = zip_cd_records(&aes_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].method, 99);
+        let mut out = Vec::new();
+        copy_zip_raw_entry(&aes_path, &records[0], &mut out).unwrap();
+        assert_eq!(out, "سلام دنیا\n".repeat(500).into_bytes());
+        set_password(Some("wrong".to_string()));
+        assert!(copy_zip_raw_entry(&aes_path, &records[0], Vec::new()).is_err());
+        set_password(None);
+        assert!(copy_zip_raw_entry(&aes_path, &records[0], Vec::new()).is_err());
+
+        // ZIP64 EOCD for entry counts at/over the 65535 sentinel.
+        let many: Vec<CollectEntry> = (0..65536)
+            .map(|i| CollectEntry {
+                disk: dir.clone(),
+                name: format!("d{i}"),
+                is_dir: true,
+                mode: 0o755,
+                mtime: 0,
+                link_target: None,
+            })
+            .collect();
+        let z64_path = dir.join("many.zip");
+        create_zip_lzma(&z64_path, &many).unwrap();
+        let eocd = parse_zip_eocd(&z64_path).unwrap();
+        assert_eq!(eocd.total, Some(65536));
+        assert_eq!(zip_cd_records(&z64_path).unwrap().len(), 65536);
         let _ = fs::remove_dir_all(&dir);
     }
 }

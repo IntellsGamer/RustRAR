@@ -146,7 +146,7 @@ fn save_extra(map: &HashMap<String, String>) {
     for k in keys {
         text.push_str(&format!("{k}={}\n", map[k]));
     }
-    let _ = std::fs::write(path, text);
+    let _ = crate::atomic_write(&path, text.as_bytes());
 }
 fn extra_set(pairs: &[(&str, &str)]) {
     let mut map = load_extra();
@@ -535,7 +535,14 @@ fn unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     for _ in 0..100 {
         let dir = base.join(format!("rustrar-{prefix}-{}", unique_suffix()));
         match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
+                return Ok(dir);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
         }
