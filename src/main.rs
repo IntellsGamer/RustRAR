@@ -21,7 +21,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "1.3.0";
+pub const VERSION: &str = "1.4.0";
 
 fn main() -> ExitCode {
     #[cfg(unix)]
@@ -650,6 +650,14 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
                 || (a.starts_with("-m") && a.len() == 3 && a[2..].chars().all(|c| c.is_ascii_digit()))
                 || (a.starts_with("-p") && a.len() > 2);
+            if is_switch && Path::new(a).exists() {
+                // A file literally named like a switch (e.g. -psecret)
+                // must never be silently swallowed as that switch and
+                // omitted from the archive: force the explicit form.
+                return Err(bad(&format!(
+                    "{a} is both a switch and an existing file; use -- before it to archive the file, or move the switch before the archive"
+                )));
+            }
             if literal_cmd || !is_switch {
                 owned.push(a.clone());
                 continue;
@@ -1222,36 +1230,7 @@ impl RecoveryInfo {
 }
 
 /// Original ZIP length if the file carries a recovery trailer.
-fn recovery_orig_len(path: &Path) -> Option<u64> {
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    if len < RECOVERY_FOOTER as u64 {
-        return None;
-    }
-    f.seek(SeekFrom::Start(len - RECOVERY_FOOTER as u64)).ok()?;
-    let mut footer = [0u8; RECOVERY_FOOTER];
-    f.read_exact(&mut footer).ok()?;
-    // Validate footer fields against the real file length.
-    if &footer[..16] != RECOVERY_MAGIC || u32le(&footer, 16) != 1 {
-        return None;
-    }
-    let info = RecoveryInfo {
-        percent: u32le(&footer, 20),
-        orig_len: u64::from_le_bytes(footer[24..32].try_into().ok()?),
-        block_size: u32le(&footer, 32),
-        num_blocks: u32le(&footer, 36),
-        num_parity: u32le(&footer, 40),
-        trailer_crc: u32le(&footer, 44),
-    };
-    if info.block_size == 0 || info.num_blocks == 0 || info.num_parity == 0 {
-        return None;
-    }
-    if info.orig_len + info.trailer_len() == len {
-        Some(info.orig_len)
-    } else {
-        None
-    }
-}
+
 
 // ---- authenticity trailer: HMAC-SHA256 over the original archive ----
 // Layout: magic(16) | orig_len u64 LE | hmac(32) = 56 bytes appended.
@@ -1521,6 +1500,9 @@ fn validate_7z_header(path: &Path) -> io::Result<()> {
     f.read_exact(&mut head)?;
     if !head.starts_with(b"7z\xbc\xaf\x27\x1c") {
         return Err(bad("not a 7z archive"));
+    }
+    if head[6] != 0 || head[7] > 4 {
+        return Err(bad("corrupt 7z archive (unsupported signature version)"));
     }
     let stored_start_crc = u32::from_le_bytes(head[8..12].try_into().unwrap());
     if crc32(&head[12..32]) != stored_start_crc {
@@ -1906,6 +1888,47 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             )));
         }
     }
+    // Cross-check every local header against its central record: a
+    // flipped signature/method/name/CRC/size byte must fail listing
+    // instead of listing cleanly and only failing at extraction.
+    for rec in &out {
+        let mut hdr = [0u8; 30];
+        f.seek(SeekFrom::Start(eocd.offset + rec.local_off))
+            .and_then(|_| f.read_exact(&mut hdr))
+            .map_err(|_| bad("corrupt ZIP: local header truncated"))?;
+        if &hdr[..4] != b"PK\x03\x04" {
+            return Err(bad("corrupt ZIP: bad local header signature"));
+        }
+        let version_needed = u16le(&hdr, 4);
+        let lflags = u16le(&hdr, 6);
+        let lmethod = u16le(&hdr, 8);
+        let lcrc = u32::from_le_bytes(hdr[14..18].try_into().unwrap());
+        let lcomp = u32::from_le_bytes(hdr[18..22].try_into().unwrap()) as u64;
+        let luncomp = u32::from_le_bytes(hdr[22..26].try_into().unwrap()) as u64;
+        let lname_len = u16le(&hdr, 26) as usize;
+        let lextra_len = u16le(&hdr, 28) as usize;
+        if version_needed > 63 || lmethod != rec.method {
+            return Err(bad("corrupt ZIP: local/central header mismatch"));
+        }
+        // Bit 3 (data descriptor): local CRC/sizes may be zero.
+        if lflags & 0x08 == 0
+            && (lcrc != rec.crc
+                || (lcomp != rec.comp && lcomp != 0xFFFF_FFFF)
+                || (luncomp != rec.uncomp && luncomp != 0xFFFF_FFFF))
+        {
+            return Err(bad("corrupt ZIP: local/central CRC or size mismatch"));
+        }
+        let mut lname = vec![0u8; lname_len];
+        f.read_exact(&mut lname)
+            .map_err(|_| bad("corrupt ZIP: local header name truncated"))?;
+        if lname != rec.name_bytes {
+            return Err(bad("corrupt ZIP: local/central name mismatch"));
+        }
+        let data_start = rec.local_off + 30 + lname_len as u64 + lextra_len as u64;
+        if data_start.checked_add(rec.comp).is_none_or(|end| end > eocd.cd_off) {
+            return Err(bad("corrupt ZIP: entry data overruns central directory"));
+        }
+    }
     Ok(out)
 }
 
@@ -2074,14 +2097,12 @@ fn tar_reader(path: &Path, f: Format) -> io::Result<Box<dyn Read>> {
 }
 
 fn check_component(name: &str) -> io::Result<()> {
-    // Colon: drive/ADS on Windows. On Unix a:b.txt is a legal name and
-    // must roundtrip; only reject drive-letter forms there.
-    #[cfg(windows)]
-    if name.contains(':') {
-        return Err(bad(&format!("unsafe path in archive: {name}")));
-    }
-    #[cfg(not(windows))]
-    if name.len() >= 2 && name.as_bytes()[1] == b':' && name.as_bytes()[0].is_ascii_alphabetic() && (name.len() == 2 || matches!(name.as_bytes()[2], b'/' | b'\\')) {
+    // Colon is a drive/ADS separator on Windows (a:b writes stream b
+    // of file a there), and <>"|?* plus controls are Windows-illegal.
+    // Reject on every platform: an archive extracted on Linux today
+    // may be extracted on Windows tomorrow, and the GUI/Win32 paths
+    // already refuse these names.
+    if name.chars().any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()) {
         return Err(bad(&format!("unsafe path in archive: {name}")));
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -2333,12 +2354,33 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
     let name_len = u16le(&hdr, 26) as u64;
     let extra_len = u16le(&hdr, 28) as u64;
     f.seek(SeekFrom::Current((name_len + extra_len) as i64))?;
-    let limited = f.take(rec.comp);
+    let mut limited = f.take(rec.comp);
     let mut crc_out = CrcWriter::new(out);
     let copied = match rec.method {
         0 => copy_cancel(&mut { limited }, &mut crc_out)?,
         8 => copy_cancel(&mut flate2::read::DeflateDecoder::new(limited), &mut crc_out)?,
         12 => copy_cancel(&mut bzip2::read::BzDecoder::new(limited), &mut crc_out)?,
+        14 => {
+            // ZIP LZMA: version(2) + props-size(2)=5 + props(5) +
+            // raw LZMA1 stream. Rebuild the .lzma-alone header
+            // (props + unknown size) for the xz2 decoder.
+            let mut prefix = [0u8; 9];
+            limited
+                .read_exact(&mut prefix)
+                .map_err(|_| bad("corrupt ZIP LZMA entry (truncated header)"))?;
+            if u16le(&prefix, 2) != 5 {
+                return Err(bad("corrupt ZIP LZMA entry (bad properties size)"));
+            }
+            let mut alone = Vec::with_capacity(13);
+            alone.extend_from_slice(&prefix[4..9]);
+            alone.extend_from_slice(&[0xFF; 8]);
+            let chained = io::Cursor::new(alone).chain(limited);
+            let stream = xz2::stream::Stream::new_lzma_decoder(u64::MAX)
+                .map_err(io::Error::other)?;
+            let mut decoder =
+                xz2::bufread::XzDecoder::new_stream(io::BufReader::new(chained), stream);
+            copy_cancel(&mut decoder, &mut crc_out)?
+        }
         95 => copy_cancel(&mut xz2::read::XzDecoder::new_multi_decoder(limited), &mut crc_out)?,
         93 => {
             let mut d = zstd::Decoder::new(limited)?;
@@ -2359,17 +2401,7 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
     Ok(copied)
 }
 
-fn read_zip_raw_entry(path: &Path, rec: &ZipCdRecord) -> io::Result<Vec<u8>> {
-    if rec.uncomp > 256 * 1024 * 1024 {
-        return Err(bad(&format!(
-            "entry {} is too large to load into memory ({} bytes); extract it instead",
-            rec.name, rec.uncomp
-        )));
-    }
-    let mut out = Vec::with_capacity(rec.uncomp as usize);
-    copy_zip_raw_entry(path, rec, &mut out)?;
-    Ok(out)
-}
+
 
 pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
     check_volume_path(path)?;
@@ -3559,7 +3591,162 @@ fn create_zip_parallel(
     Ok(true)
 }
 
+/// ZIP with LZMA entries (method 14, the ZIP form of --method=lzma2;
+/// the zip crate has no LZMA writer). Each file is compressed to a
+/// sibling temp first so CRC/sizes are known for the local header,
+/// streaming throughout. Password+lzma2 is refused (AES entries use
+/// method 99 with their own method id inside).
+fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
+    if password().is_some() {
+        return Err(bad("method lzma2 cannot be combined with a password for ZIP; use .7z"));
+    }
+    if entries.len() >= 65535 {
+        return Err(bad("method lzma2 ZIP supports fewer than 65535 entries; use deflate for ZIP64 counts"));
+    }
+    struct CrcReader<R: Read> {
+        inner: R,
+        table: [u32; 256],
+        crc: u32,
+        read: u64,
+    }
+    impl<R: Read> Read for CrcReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            for &b in &buf[..n] {
+                self.crc = self.table[((self.crc ^ b as u32) & 0xFF) as usize] ^ (self.crc >> 8);
+            }
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+    let level = compression_level().clamp(0, 9) as u32;
+    let mut out = io::BufWriter::new(prepare_output_file(archive)?);
+    let mut central: Vec<Vec<u8>> = Vec::new();
+    let mut offset: u64 = 0;
+    for entry in entries {
+        check_cancel()?;
+        let (dos_time, dos_date) = dos_datetime_unix(entry.mtime);
+        let name = if entry.is_dir {
+            format!("{}/", entry.name.trim_end_matches('/'))
+        } else {
+            entry.name.clone()
+        };
+        let (method_id, crc, raw_size, comp_size, tmp_path) = if entry.is_dir {
+            (0u16, 0u32, 0u64, 0u64, None)
+        } else {
+            let (tmp, tmp_file) = sibling_temp_file(archive)?;
+            let result = (|| -> io::Result<(u32, u64, u64)> {
+                let options = xz2::stream::LzmaOptions::new_preset(level)
+                    .map_err(io::Error::other)?;
+                let stream = xz2::stream::Stream::new_lzma_encoder(&options)
+                    .map_err(io::Error::other)?;
+                let raw = CrcReader {
+                    inner: File::open(&entry.disk)?,
+                    table: crc32_table(),
+                    crc: 0xFFFF_FFFF,
+                    read: 0,
+                };
+                let mut encoder = xz2::bufread::XzEncoder::new_stream(
+                    io::BufReader::new(raw),
+                    stream,
+                );
+                let mut sink = io::BufWriter::new(tmp_file);
+                copy_cancel(&mut encoder, &mut sink)?;
+                sink.flush()?;
+                let raw = encoder.into_inner().into_inner();
+                let alone_len = fs::metadata(&tmp)?.len();
+                if alone_len < 13 {
+                    return Err(bad("LZMA encoder produced no stream"));
+                }
+                Ok((raw.crc ^ 0xFFFF_FFFF, raw.read, alone_len - 4))
+            })();
+            match result {
+                Ok((crc, raw_size, comp_size)) => (14u16, crc, raw_size, comp_size, Some(tmp)),
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        };
+        if raw_size >= 0xFFFF_FFFF || comp_size >= 0xFFFF_FFFF || offset >= 0xFFFF_FFFF {
+            if let Some(tmp) = &tmp_path {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(bad("method lzma2 ZIP does not support ZIP64 sizes; use deflate"));
+        }
+        let local_offset = offset;
+        let mut hdr = Vec::with_capacity(30);
+        hdr.extend_from_slice(b"PK\x03\x04");
+        hdr.extend_from_slice(&63u16.to_le_bytes()); // version needed (LZMA)
+        hdr.extend_from_slice(&0x0800u16.to_le_bytes());
+        hdr.extend_from_slice(&method_id.to_le_bytes());
+        hdr.extend_from_slice(&dos_time.to_le_bytes());
+        hdr.extend_from_slice(&dos_date.to_le_bytes());
+        hdr.extend_from_slice(&crc.to_le_bytes());
+        hdr.extend_from_slice(&(comp_size as u32).to_le_bytes());
+        hdr.extend_from_slice(&(raw_size as u32).to_le_bytes());
+        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        out.write_all(&hdr)?;
+        out.write_all(name.as_bytes())?;
+        offset += 30 + name.len() as u64;
+        if let Some(tmp) = &tmp_path {
+            let mut alone = File::open(tmp)?;
+            let mut head = [0u8; 13];
+            alone.read_exact(&mut head)?;
+            // ZIP LZMA prefix: version 9.4, props size 5, props.
+            out.write_all(&[9, 4, 5, 0])?;
+            out.write_all(&head[..5])?;
+            copy_cancel(&mut alone, &mut out)?;
+            offset += comp_size;
+            let _ = fs::remove_file(tmp);
+        }
+        let ext_attrs: u32 = (entry.mode << 16) | if entry.is_dir { 0x10 } else { 0 };
+        let mut cd = Vec::with_capacity(46 + name.len());
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&((3u16 << 8) | 63).to_le_bytes());
+        cd.extend_from_slice(&63u16.to_le_bytes());
+        cd.extend_from_slice(&0x0800u16.to_le_bytes());
+        cd.extend_from_slice(&method_id.to_le_bytes());
+        cd.extend_from_slice(&dos_time.to_le_bytes());
+        cd.extend_from_slice(&dos_date.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(comp_size as u32).to_le_bytes());
+        cd.extend_from_slice(&(raw_size as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&ext_attrs.to_le_bytes());
+        cd.extend_from_slice(&(local_offset as u32).to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+        central.push(cd);
+    }
+    let cd_start = offset;
+    for cd in &central {
+        out.write_all(cd)?;
+        offset += cd.len() as u64;
+    }
+    let mut eocd = Vec::with_capacity(22);
+    eocd.extend_from_slice(b"PK\x05\x06");
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&(central.len() as u16).to_le_bytes());
+    eocd.extend_from_slice(&(central.len() as u16).to_le_bytes());
+    eocd.extend_from_slice(&((offset - cd_start) as u32).to_le_bytes());
+    eocd.extend_from_slice(&(cd_start as u32).to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    out.write_all(&eocd)?;
+    out.flush()?;
+    println!("created {}", archive.display());
+    Ok(())
+}
+
 fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
+    if method().as_deref() == Some("lzma2") {
+        return create_zip_lzma(archive, entries);
+    }
     if create_zip_parallel(archive, entries, threads())? {
         return Ok(());
     }
@@ -4658,7 +4845,11 @@ fn info(path: &Path) -> io::Result<()> {
     if zip_is_locked(path) || rar_is_locked(path) {
         println!("Locked: yes");
     }
-    if recovery_orig_len(path).is_some() {
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if recovery_info_at(path, file_len).is_some()
+        || sign_orig_len_at(path, file_len)
+            .is_some_and(|n| recovery_info_at(path, n).is_some())
+    {
         println!("Recovery record: yes (rr)");
     }
     match get_comment(path) {
@@ -4883,9 +5074,10 @@ fn copy_file_prefix(path: &Path, len: u64, out: &mut dyn Write) -> io::Result<u6
 }
 
 /// Append an XOR-parity recovery record to a ZIP archive, in place.
-/// Any existing trailers (recovery/signature, either order) are
-/// stripped first so they never accumulate. Fully streamed: parity
-/// lives in a temp file, not RAM.
+/// An existing outermost recovery record is replaced; a signature
+/// trailer is kept and covered by the new parity, so sign+protect
+/// stack in either order. Fully streamed: parity lives in a temp
+/// file, not RAM.
 pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
     if !(1..=50).contains(&percent) {
         return Err(bad("percent must be 1-50"));
@@ -4896,10 +5088,12 @@ pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
     }
     ensure_unlocked(path)?;
     let file_len = fs::metadata(path)?.len();
-    // Strip any stacked trailers (sign/recovery, either order).
-    let n = effective_zip_len(path, file_len);
+    // Replace only an outermost recovery record. A signature (with
+    // or without recovery under it) stays: parity covers it, and
+    // verify strips this recovery layer to find the signature.
+    let n = recovery_info_at(path, file_len).map_or(file_len, |i| i.orig_len);
     if n < file_len {
-        eprintln!("warning: existing recovery/signature trailer(s) replaced");
+        eprintln!("warning: existing recovery record replaced");
     }
     if format == Format::Zip && zip_offset(path).is_none() {
         return Err(bad("not a readable ZIP archive (no end of central directory)"));
@@ -6050,11 +6244,7 @@ fn warn_trailer_strip(path: &Path) {
     }
 }
 
-fn zip_tmp_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".rustrar-tmp");
-    PathBuf::from(s)
-}
+
 
 enum ZipKeep {
     Keep,
@@ -6539,19 +6729,7 @@ pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn zip_datetime_unix(dt: zip::DateTime) -> i64 {
-    // days-from-civil (Howard Hinnant), local time treated as UTC: good
-    // enough for newer/older comparisons within a couple of hours.
-    let (y, m, d) = (dt.year() as i64, dt.month() as i64, dt.day() as i64);
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    days * 86400 + dt.hour() as i64 * 3600 + dt.minute() as i64 * 60 + dt.second() as i64
-}
+
 
 fn disk_mtime_unix(path: &Path) -> i64 {
     fs::metadata(path)
@@ -6761,22 +6939,7 @@ fn derive_sign_key(password: &str) -> [u8; 32] {
     key
 }
 
-fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..32 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    outer.finalize()
-}
+
 
 /// HMAC over the first `len` bytes of a file, streamed.
 fn hmac_sha256_file(key: &[u8; 32], path: &Path, len: u64) -> io::Result<[u8; 32]> {
@@ -6803,11 +6966,12 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     }
     ensure_unlocked(path)?;
     let file_len = fs::metadata(path)?.len();
-    // Re-signing replaces any stacked sign/recovery trailers instead
-    // of accumulating them: sign the bare archive.
-    let orig_len = effective_zip_len(path, file_len);
+    // Re-signing replaces only an outermost signature. A recovery
+    // record stays and is covered by the signature, so protect+sign
+    // stack in either order.
+    let orig_len = sign_orig_len_at(path, file_len).unwrap_or(file_len);
     if orig_len < file_len {
-        eprintln!("warning: existing recovery/signature trailer(s) replaced");
+        eprintln!("warning: existing signature replaced");
     }
     let mac = hmac_sha256_file(&derive_sign_key(&pw), path, orig_len)?;
     let (tmp, tmp_file) = sibling_temp_file(path)?;
@@ -6856,12 +7020,11 @@ pub fn verify_archive(path: &Path) -> io::Result<()> {
                 }
             }
         }
-        // Strip one recovery trailer and look again.
-        let stripped = effective_zip_len(path, len);
-        if stripped == len {
+        // Strip one recovery trailer (only that layer) and look again.
+        let Some(info) = recovery_info_at(path, len) else {
             break;
-        }
-        len = stripped;
+        };
+        len = info.orig_len;
     }
     let (orig_len, expected) = found
         .ok_or_else(|| bad("no RustRAR signature trailer found (not signed, or truncated)"))?;
@@ -7722,25 +7885,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
 }
 
 /// Inverse of fmt_unix_time ("YYYY-MM-DD HH:MM", UTC); 0 if unparsable.
-fn parse_fmt_time(s: &str) -> i64 {
-    let parts: Vec<&str> = s.split(['-', ' ', ':']).collect();
-    if parts.len() != 5 {
-        return 0;
-    }
-    let num = |i: usize| parts[i].parse::<i64>().unwrap_or(0);
-    let (y, m, d, hh, mm) = (num(0), num(1), num(2), num(3), num(4));
-    if y == 0 || m == 0 || d == 0 {
-        return 0;
-    }
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    days * 86400 + hh * 3600 + mm * 60
-}
+
 
 /// rr[N] command / protect: add a recovery record; rr0 removes it.
 fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
@@ -7750,12 +7895,22 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
     if percent == 0 {
         ensure_unlocked(path)?;
         let file_len = fs::metadata(path)?.len();
-        let bare = effective_zip_len(path, file_len);
-        if bare == file_len {
+        // Remove only an outermost recovery record. A signature over
+        // a recovery record covers it, so removing the record would
+        // silently invalidate/drop the signature: refuse clearly.
+        let Some(info) = recovery_info_at(path, file_len) else {
+            if sign_orig_len_at(path, file_len)
+                .is_some_and(|n| recovery_info_at(path, n).is_some())
+            {
+                return Err(bad(
+                    "recovery record is under a signature trailer; re-sign after removing it is not possible without dropping the signature",
+                ));
+            }
             println!("{} has no recovery record", path.display());
             return Ok(());
-        }
-        // Removing trailers: stream the bare archive to a unique
+        };
+        let bare = info.orig_len;
+        // Removing the record: stream the prefix to a unique
         // sibling temp and rename (never write through a symlink).
         let (tmp, tmp_file) = sibling_temp_file(path)?;
         let result = (|| -> io::Result<()> {
@@ -7886,6 +8041,7 @@ fn set_comment_dispatch(path: &Path, text: &str) -> io::Result<()> {
 
 // ---- RAR5 header walking (for comment CMT service header + lock bit) ----
 
+#[allow(dead_code)] // extra-area range kept for header parity
 struct Rar5Header {
     start: usize,
     header_end: usize, // end of header, start of data area
@@ -7928,6 +8084,7 @@ fn write_vint(out: &mut Vec<u8>, mut val: u64) {
 
 /// Walk RAR5 block headers. Stops (without error) at the end header,
 /// an encryption header, or trailing data such as our recovery trailer.
+#[allow(dead_code)] // in-memory twin of rar5_headers_file
 fn rar5_headers(data: &[u8]) -> Vec<Rar5Header> {
     let mut out = Vec::new();
     if !data.starts_with(b"Rar!\x1a\x07\x01\x00") {
@@ -8264,7 +8421,7 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
         let mut src = File::open(path)?;
         let mut cursor: u64 = 0;
-        let mut copy_range = |src: &mut File,
+        let copy_range = |src: &mut File,
                               out: &mut io::BufWriter<File>,
                               from: u64,
                               to: u64|

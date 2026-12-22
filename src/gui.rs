@@ -1534,6 +1534,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)] // wired via menu in win32; egui keeps parity
     fn close_archive(&mut self) {
         if self.busy() {
             return;
@@ -1772,6 +1773,7 @@ impl App {
         })
     }
 
+    #[allow(dead_code)]
     fn extract_to(&mut self) {
         self.extract_selected_to(false);
     }
@@ -2603,6 +2605,7 @@ fn type_of(row: &EntryInfo) -> String {
 // ---- drawn vector icons (egui painter, no emoji / unicode symbols) ----
 
 #[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)] // full icon set; toolbar uses PNG artwork
 enum Icon {
     Add,
     Extract,
@@ -2625,13 +2628,13 @@ fn draw_box(p: &egui::Painter, r: egui::Rect, fill: egui::Color32, line: egui::C
         egui::pos2(r.max.x - 2.0, r.max.y - 1.0),
     );
     p.rect_filled(body, 1.0, fill);
-    p.rect_stroke(body, 1.0, egui::Stroke::new(1.2, line));
+    p.rect_stroke(body, 1.0, egui::Stroke::new(1.2_f32, line));
     let lid = egui::Rect::from_min_max(
         egui::pos2(r.min.x, r.min.y + r.height() * 0.14),
         egui::pos2(r.max.x, r.min.y + r.height() * 0.34),
     );
     p.rect_filled(lid, 1.0, fill);
-    p.rect_stroke(lid, 1.0, egui::Stroke::new(1.2, line));
+    p.rect_stroke(lid, 1.0, egui::Stroke::new(1.2_f32, line));
     let clasp = egui::Rect::from_center_size(
         egui::pos2(r.center().x, r.min.y + r.height() * 0.40),
         egui::vec2(r.width() * 0.22, r.height() * 0.16),
@@ -2652,7 +2655,7 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
     match icon {
         Icon::Add => {
             draw_box(p, r.shrink(2.0), gold, gold_line);
-            let s = egui::Stroke::new(2.6, green);
+            let s = egui::Stroke::new(2.6_f32, green);
             let q = egui::pos2(r.max.x - 5.0, r.max.y - 5.0);
             p.line_segment([egui::pos2(q.x - 4.0, q.y), egui::pos2(q.x + 4.0, q.y)], s);
             p.line_segment([egui::pos2(q.x, q.y - 4.0), egui::pos2(q.x, q.y + 4.0)], s);
@@ -2660,7 +2663,7 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
         Icon::Extract => {
             draw_box(p, r.shrink(2.0), gold, gold_line);
             // arrow coming out of the box, pointing down-right
-            let s = egui::Stroke::new(2.4, blue);
+            let s = egui::Stroke::new(2.4_f32, blue);
             let tip = egui::pos2(r.max.x - 3.0, r.max.y - 3.0);
             p.line_segment([egui::pos2(c.x, c.y), tip], s);
             p.line_segment([tip, egui::pos2(tip.x - 6.0, tip.y)], s);
@@ -2668,7 +2671,7 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
         }
         Icon::Test => {
             draw_box(p, r.shrink(3.0), gold, gold_line);
-            let s = egui::Stroke::new(2.6, green);
+            let s = egui::Stroke::new(2.6_f32, green);
             p.line_segment(
                 [egui::pos2(c.x - 6.0, c.y + 3.0), egui::pos2(c.x - 1.5, c.y + 7.0)],
                 s,
@@ -2685,25 +2688,25 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
                 egui::pos2(r.max.x - 5.0, r.max.y - 2.0),
             );
             p.rect_filled(doc, 1.0, white);
-            p.rect_stroke(doc, 1.0, egui::Stroke::new(1.2, gray));
+            p.rect_stroke(doc, 1.0, egui::Stroke::new(1.2_f32, gray));
             p.line_segment(
                 [
                     egui::pos2(doc.max.x - 6.0, doc.min.y),
                     egui::pos2(doc.max.x, doc.min.y + 6.0),
                 ],
-                egui::Stroke::new(1.2, gray),
+                egui::Stroke::new(1.2_f32, gray),
             );
             for i in 0..3 {
                 let y = doc.min.y + 10.0 + i as f32 * 4.5;
                 p.line_segment(
                     [egui::pos2(doc.min.x + 3.0, y), egui::pos2(doc.max.x - 3.0, y)],
-                    egui::Stroke::new(1.4, blue),
+                    egui::Stroke::new(1.4_f32, blue),
                 );
             }
         }
         Icon::Delete => {
             // trash can
-            let s = egui::Stroke::new(1.6, gray);
+            let s = egui::Stroke::new(1.6_f32, gray);
             let body = egui::Rect::from_min_max(
                 egui::pos2(r.min.x + 6.0, r.min.y + 8.0),
                 egui::pos2(r.max.x - 6.0, r.max.y - 2.0),
@@ -2711,7 +2714,7 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
             p.rect_stroke(body, 1.0, s);
             p.line_segment(
                 [egui::pos2(r.min.x + 4.0, r.min.y + 8.0), egui::pos2(r.max.x - 4.0, r.min.y + 8.0)],
-                egui::Stroke::new(2.0, gray),
+                egui::Stroke::new(2.0_f32, gray),
             );
             p.line_segment(
                 [egui::pos2(c.x - 3.0, r.min.y + 8.0), egui::pos2(c.x - 3.0, r.min.y + 4.0)],
@@ -2721,26 +2724,26 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
                 [egui::pos2(c.x + 3.0, r.min.y + 8.0), egui::pos2(c.x + 3.0, r.min.y + 4.0)],
                 s,
             );
-            let xs = egui::Stroke::new(2.2, red);
+            let xs = egui::Stroke::new(2.2_f32, red);
             p.line_segment([egui::pos2(c.x - 3.5, c.y + 1.0), egui::pos2(c.x + 3.5, c.y + 8.0)], xs);
             p.line_segment([egui::pos2(c.x + 3.5, c.y + 1.0), egui::pos2(c.x - 3.5, c.y + 8.0)], xs);
         }
         Icon::Find => {
             let center = egui::pos2(c.x - 2.5, c.y - 2.5);
-            p.circle_stroke(center, 7.5, egui::Stroke::new(2.4, blue));
+            p.circle_stroke(center, 7.5, egui::Stroke::new(2.4_f32, blue));
             p.line_segment(
                 [egui::pos2(c.x + 2.5, c.y + 2.5), egui::pos2(r.max.x - 3.0, r.max.y - 3.0)],
-                egui::Stroke::new(3.0, gray),
+                egui::Stroke::new(3.0_f32, gray),
             );
         }
         Icon::Wizard => {
             // wand with star sparkles
             p.line_segment(
                 [egui::pos2(r.min.x + 4.0, r.max.y - 4.0), egui::pos2(c.x + 2.0, c.y - 2.0)],
-                egui::Stroke::new(2.6, egui::Color32::from_rgba_unmultiplied(0x6B, 0x4A, 0x2A, a)),
+                egui::Stroke::new(2.6_f32, egui::Color32::from_rgba_unmultiplied(0x6B, 0x4A, 0x2A, a)),
             );
             let star = egui::pos2(r.max.x - 7.0, r.min.y + 7.0);
-            let s = egui::Stroke::new(2.0, gold_line);
+            let s = egui::Stroke::new(2.0_f32, gold_line);
             p.line_segment([egui::pos2(star.x - 5.0, star.y), egui::pos2(star.x + 5.0, star.y)], s);
             p.line_segment([egui::pos2(star.x, star.y - 5.0), egui::pos2(star.x, star.y + 5.0)], s);
             p.line_segment(
@@ -2759,7 +2762,7 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
             p.circle_filled(egui::pos2(c.x, c.y - 5.0), 1.9, white);
             p.line_segment(
                 [egui::pos2(c.x, c.y - 1.0), egui::pos2(c.x, c.y + 6.0)],
-                egui::Stroke::new(3.0, white),
+                egui::Stroke::new(3.0_f32, white),
             );
         }
         Icon::Folder => {
@@ -2773,7 +2776,7 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
                 egui::pos2(r.max.x - 1.0, r.max.y - 2.0),
             );
             p.rect_filled(body, 1.5, egui::Color32::from_rgba_unmultiplied(0xF7, 0xC8, 0x5C, a));
-            p.rect_stroke(body, 1.5, egui::Stroke::new(1.0, gold_line));
+            p.rect_stroke(body, 1.5, egui::Stroke::new(1.0_f32, gold_line));
         }
         Icon::Archive => {
             draw_box(p, r.shrink(1.0), gold, gold_line);
@@ -2784,19 +2787,19 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
                 egui::pos2(r.max.x - 3.0, r.max.y - 1.0),
             );
             p.rect_filled(doc, 1.0, white);
-            p.rect_stroke(doc, 1.0, egui::Stroke::new(1.0, gray));
+            p.rect_stroke(doc, 1.0, egui::Stroke::new(1.0_f32, gray));
             p.line_segment(
                 [
                     egui::pos2(doc.max.x - 4.0, doc.min.y),
                     egui::pos2(doc.max.x, doc.min.y + 4.0),
                 ],
-                egui::Stroke::new(1.0, gray),
+                egui::Stroke::new(1.0_f32, gray),
             );
         }
         Icon::Up => {
             // folder with up arrow
             draw_icon(p, Icon::Folder, r, enabled);
-            let s = egui::Stroke::new(2.0, green);
+            let s = egui::Stroke::new(2.0_f32, green);
             let tip = egui::pos2(c.x, r.min.y + 2.0);
             p.line_segment([egui::pos2(c.x, r.max.y - 4.0), tip], s);
             p.line_segment([tip, egui::pos2(tip.x - 4.0, tip.y + 4.0)], s);
@@ -2850,7 +2853,7 @@ fn toolbar_button(
     let painter = ui.painter();
     if enabled && resp.hovered() {
         painter.rect_filled(rect, 0.0, HOVER_BG);
-        painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x99, 0xD1, 0xFF)));
+        painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x99, 0xD1, 0xFF)));
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.center().x, rect.min.y + 20.0),
@@ -2895,18 +2898,18 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.faint_bg_color = if dark { DARK_BG } else { ROW_ALT };
     visuals.override_text_color = Some(if dark { DARK_TEXT } else { TEXT });
     visuals.selection.bg_fill = if dark { DARK_SELECT } else { SELECT_BG };
-    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.widgets.noninteractive.bg_fill = chrome;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, line);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, line);
     visuals.widgets.inactive.bg_fill = if dark { DARK_BG } else { egui::Color32::WHITE };
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, line);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, line);
     visuals.widgets.hovered.bg_fill = if dark { DARK_HOVER } else { HOVER_BG };
     visuals.widgets.active.bg_fill = if dark {
         DARK_SELECT
     } else {
         egui::Color32::from_rgb(0xCC, 0xE4, 0xF7)
     };
-    visuals.window_stroke = egui::Stroke::new(1.0, line);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, line);
     visuals.window_rounding = egui::Rounding::ZERO;
     visuals.menu_rounding = egui::Rounding::ZERO;
     ctx.set_visuals(visuals);
@@ -3493,8 +3496,7 @@ impl eframe::App for App {
                 );
                 ui.painter().line_segment(
                     [egui::pos2(hdr.min.x, hdr.max.y), egui::pos2(hdr.max.x, hdr.max.y)],
-                    egui::Stroke::new(
-                        1.0,
+                    egui::Stroke::new(1.0_f32,
                         if self.dark_theme { DARK_LINE } else { CHROME_LINE },
                     ),
                 );
@@ -3515,8 +3517,7 @@ impl eframe::App for App {
                     if i > 0 {
                         ui.painter().line_segment(
                             [egui::pos2(x - 3.0, hdr.min.y + 3.0), egui::pos2(x - 3.0, hdr.max.y - 3.0)],
-                            egui::Stroke::new(
-                                1.0,
+                            egui::Stroke::new(1.0_f32,
                                 if self.dark_theme { DARK_LINE } else { CHROME_LINE },
                             ),
                         );
