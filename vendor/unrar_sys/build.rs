@@ -57,6 +57,8 @@ fn main() {
         "dll",
         "qopen",
         "largepage",
+        #[cfg(windows)]
+        "motw",
     ].iter().map(|&s| format!("vendor/unrar/{s}.cpp")).collect();
     cc::Build::new()
         .cpp(true) // Switch to C++ library compilation.
