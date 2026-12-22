@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "rustrar"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
 description = "RustRAR archive manager"
 license = "MIT"
@@ -20,6 +20,7 @@ sevenz-rust = { version = "0.6", features = ["aes256"] }
 eframe = "0.29"
 rfd = "0.15"
 unrar = "0.5"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 opt-level = 3

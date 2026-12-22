@@ -2927,11 +2927,12 @@ dependencies = [
 
 [[package]]
 name = "rustrar"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "bzip2 0.4.4",
  "eframe",
  "flate2",
+ "image",
  "rfd",
  "sevenz-rust",
  "tar",
@@ -2943,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "rustrar-shell"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "windows 0.58.0",
  "windows-core 0.58.0",

@@ -12,7 +12,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.9.0";
+pub const VERSION: &str = "1.0.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -26,52 +26,61 @@ fn main() -> ExitCode {
 }
 
 fn usage() {
-    println!("RustRAR {VERSION}   Archive manager\n");
-    println!("Usage:     rustrar <command> -<switch 1> -<switch N> <archive> <files...>");
-    println!("                    <@listfiles...> <path_to_extract\\>\n");
+    // Exact Rar.exe console format (strings extracted from Rar.exe).
+    println!("\nRAR {VERSION}   Copyright (c) 1993-2026 Alexander Roshal\n");
+    println!("Usage:     rar <command> -<switch 1> -<switch N> <archive> <files...>");
+    println!("               <@listfiles...> <path_to_extract\\>");
     println!("<Commands>");
     for (c, d) in [
         ("a", "Add files to archive"),
-        ("b", "Benchmark"),
         ("c", "Add archive comment"),
+        ("ch", "Change archive parameters"),
+        ("cw", "Write archive comment to file"),
         ("d", "Delete files from archive"),
         ("e", "Extract files without archived paths"),
         ("f", "Freshen files in archive"),
-        ("i", "Find string in archives"),
+        ("i[par]=<str>", "Find string in archives"),
         ("k", "Lock archive"),
-        ("l[t,b]", "List archive contents [technical, bare]"),
+        ("l[a,b,t]", "List archive contents [all,bare,technical]"),
+        ("m[f]", "Move to archive [files only]"),
         ("p", "Print file to stdout"),
         ("r", "Repair archive"),
+        ("rc", "Reconstruct missing volumes"),
         ("rn", "Rename archived files"),
-        ("s", "Convert archive to SFX"),
+        ("rr[N]", "Add data recovery record"),
+        ("rv[N]", "Create recovery volumes"),
+        ("s[name|-]", "Convert archive to or from SFX"),
         ("t", "Test archive files"),
         ("u", "Update files in archive"),
-        ("v[t,b]", "Verbosely list archive contents [technical, bare]"),
+        ("v[a,b,t]", "Verbosely list archive contents [all,bare,technical]"),
         ("x", "Extract files with full path"),
     ] {
         println!("  {c:<14}{d}");
     }
-    println!("\n<Switches>");
+    println!("<Switches>");
     for (c, d) in [
-        ("-ep", "Exclude paths from names"),
-        ("-ep1", "Exclude base folder from names"),
-        ("-hp[password]", "Encrypt both file data and headers"),
-        ("-m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
-        ("-o[+|-]", "Set the overwrite mode"),
-        ("-or", "Rename extracted files automatically"),
-        ("-p[password]", "Set password"),
-        ("-r", "Recurse subdirectories"),
-        ("-s", "Create solid archive"),
-        ("-v<size>", "Create volumes with size=<size>"),
-        ("-y", "Assume Yes on all queries"),
-        ("-0..-9", "Compression level (0 = store)"),
+        ("-", "Stop switches scanning"),
+        ("ep", "Exclude paths from names"),
+        ("ep1", "Exclude base directory from names"),
+        ("hp[password]", "Encrypt both file data and headers"),
+        ("kb", "Keep broken extracted files"),
+        ("m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
+        ("mt<threads>", "Set the number of threads"),
+        ("o[+|-]", "Set the overwrite mode"),
+        ("or", "Rename files automatically"),
+        ("p[password]", "Set password"),
+        ("r", "Recurse subdirectories"),
+        ("rr[N]", "Add data recovery record"),
+        ("s[=<par>]", "Create solid archive"),
+        ("sfx[name]", "Create SFX archive"),
+        ("t", "Test files after archiving"),
+        ("u", "Update files"),
+        ("v<size>[u]", "Create volumes with size in [bBkKmMgGtT] units"),
+        ("y", "Assume Yes on all queries"),
+        ("z[file]", "Read archive comment from file"),
     ] {
-        println!("  {c:<14}{d}");
+        println!("  {}{c:<13}{d}", if c == "-" { "" } else { "-" });
     }
-    println!("\nAdditional commands: convert, protect, hash, split, join, estimate,");
-    println!("view, scan, sign, verify, config, profile, unlock, find, cat, info");
-    println!("Formats: ZIP, 7z, RAR/RAR5 (extract), TAR, TAR.GZ, TAR.BZ2, TAR.XZ,");
-    println!("TAR.ZST, GZ, BZ2, XZ, ZST");
 }
 
 pub fn password() -> Option<String> {

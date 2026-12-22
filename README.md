@@ -80,4 +80,4 @@ uncompressed contents plus a combined digest.
   default CPU cores up to 8, `1` = sequential). Password/other
   methods and ZIP64-sized inputs fall back to the sequential writer.
 
-Version 0.9.0.
+Version 1.0.0.

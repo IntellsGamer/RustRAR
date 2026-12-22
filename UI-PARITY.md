@@ -1,0 +1,59 @@
+# UI parity map — WinRAR 7.30 binary -> RustRAR 1.0.0
+
+Rule: everything is WinRAR, only logic/function implementation is Rust.
+All assets extracted from `WinRAR.exe` PE resources with a written parser
+(pefile + custom MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
+Personal use only.
+
+## Extracted resources (assets/, 379 files, 822,193 bytes)
+
+| Type | Count | Notes |
+|---|---|---|
+| PNG | 111 | toolbar artwork ids 1001-1195 (20 buttons x 5 sizes 24x18..128x96), banner 101/102, logo 111-113, icon 121-123, small 131-133 |
+| dialog | 83 | DLGTEMPLATEEX, named (GETARC, GETEXTRPATH, CONFIG*, ABOUTRARDLG, ...) |
+| string | 120 blocks | 619 strings parsed |
+| icon | 46 | RT_ICON images |
+| group_icon | 6 | ids 101-106 |
+| accel | 6 | CMTACC/ERRACC/FILEACC/... |
+| menu | 2 | MAIN_MENU (2914 B), VIEW_MENU (564 B) |
+| cursor/group_cursor | 3 | |
+| version/manifest | 2 | |
+
+## Element map
+
+| Element | Original source | Port |
+|---|---|---|
+| Menu bar | MAIN_MENU resource | Exact popups File/Commands/Tools/Favorites/Options/Help, exact captions, order, accelerators, separators, submenus (Change drive, Import and export, File list, Folder tree, Themes, Name encoding). Unimplemented items shown disabled-or-status, never removed. |
+| Toolbar | PNG ids 1003/1073/1163/1143/1043/1083/1193/1133... (48x36 set) | Original artwork embedded via include_bytes, decoded PNG -> egui texture. Default buttons Add/Extract To/Test/View/Delete/Find/Wizard/Info. Labels string table 180-199, tooltips 140-161. Button 64x58, icon 48x36, label 12px, hot #E5F3FF/#99D1FF, disabled gray tint. Icon id mapping verified visually: 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit, 106 Extract, 107 Extract To, 108 Find, 109 Info, 110 Lock, 111 Print, 112 Protect, 113 Repair, 114 View, 115 SFX, 116 Test, 117 Help, 118 VirusScan, 119 Wizard. |
+| App/window icon | PNG 112 (130x130) | eframe viewport icon. Title "WinRAR" / "<archive> - WinRAR". |
+| Address bar | main window layout, string 170 "Up one level" | Up button + path field, backslash archive path. |
+| File list columns | strings 120-132, FILELISTCOLUMNS dialog | Name/Size/Packed/Type/Modified/CRC32 in template order, thousands separators, right-aligned Size/Packed, header #F5F6F7, row 21px, selection #CCE8FF black text (Win32 ListView), white rows. |
+| Status bar | strings 280-288 | "Selected: %s bytes in %d files" / "Total: %s bytes in %d files", right packed/total numbers. |
+| Add dialog | GETARC template 288x200 du, tabs GETARC/GETARCADV/GETARCBACKUP/GETARCCMT/GETARCFILES/GETARCOPT/GETARCTIME | "Archive name and parameters", tab strip General/Advanced/Options/Files/Backup/Time/Comment, Archive name + Browse..., Profiles..., Archive format RAR/ZIP radios, Compression method Store/Fastest/Fast/Normal/Good/Best, Dictionary size, Split to volumes, Update mode, Archiving options group (Delete files after archiving / Create SFX archive / Create solid archive / Add recovery record / Test archived files / Lock archive), Set password..., OK/Cancel/Help. Options wired to create/protect/lock/test/delete. |
+| Extract dialog | GETEXTRPATH 340x230 du + ADV/OPT tabs | "Extraction path and options", Destination path label verbatim, Display/New folder, Update mode radios, Overwrite mode radios (Ask/Overwrite/Skip/Rename verbatim), Miscellaneous (Keep broken files / Display files in Explorer), Save settings, OK/Cancel/Help. |
+| Settings | CONFIGINTERFACE/COMPRESSION/PATHS/LIST/VIEWER/INTEGRATION/SECURITY/SYSTEM templates | Tab strip General/Compression/Paths/File list/Viewer/Integration/Interface/Security/System in template order; existing settings controls under it. |
+| Find | FINDDLG 218x74 du | Title "Find", "Find:" label, Find/Cancel. |
+| About | ABOUTRARDLG 310x210 du | Title "About WinRAR", banner PNG 101 (256x64), icon, "WinRAR", Copyright, Alexander Roshal, Published by win.rar GmbH, OK/License/Acknowledgments/Home page buttons. |
+| Font | dialog templates "MS Shell Dlg 2" 8pt | 12px proportional (Segoe UI 9pt equivalent at 96dpi), square corners (Win32), chrome #F0F0F0. |
+| CLI usage | Rar.exe strings | "RAR <version> Copyright (c) 1993-2026 Alexander Roshal", "Usage: rar <command> -<switch 1> -<switch N> <archive> <files...>", <Commands> a/c/ch/cw/d/e/f/i/k/l/m/p/r/rc/rn/rr/rv/s/t/u/v/x verbatim descriptions, <Switches> verbatim. |
+
+## Remaining deltas (honest)
+
+- egui rendering vs Win32: no native ListView header sort arrow, menu
+  checkmarks/radio glyphs, dialog group-box etching, or ClearType text.
+  Layout/captions/artwork match; rasterization differs.
+- Dialog positions are template-ordered and grouped, not placed at exact
+  dialog-unit coordinates (egui flow layout). Sizes approximate du*1.9.
+- Settings tabs beyond General show the shared settings controls, not each
+  CONFIG* template's full control set (templates extracted in assets/).
+- Add/Extract secondary tabs (Advanced/Options/Files/...) are tab strips;
+  their template controls are extracted but not all rendered.
+- File-list row icons are drawn folder/file glyphs, not shell icons;
+  WinRAR uses Explorer shell icons there, which are not in WinRAR.exe.
+- Menu items with no logic yet (Change drive list, Print, Rename, themes,
+  favorites organize, import/export) are present with exact captions and
+  report status; they do not fake success.
+- RAR format creation remains impossible (UnRAR is extraction-only);
+  Archive format RAR radio creates ZIP payload. Documented, not hidden.
+- No screenshot verification possible on headless VM (no libxkbcommon-x11);
+  visual confirmation needs the Windows build on a real desktop.

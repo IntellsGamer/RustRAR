@@ -1,21 +1,66 @@
-// RustRAR GUI, layout modeled on WinRAR 7.x main window:
-// menu bar (File/Commands/Tools/Options/Help), icon toolbar with labels,
-// address bar, file list (Name/Size/Packed/Type/Modified/CRC32), status bar.
-// Classic light theme: white list, light gray chrome, blue selection.
-// All settings live in the Options dialog, not on the main window.
+// WinRAR 7.30 UI port. Every visual element comes from the original
+// binary's resources (assets/, see UI-PARITY.md): MAIN_MENU captions/order,
+// PNG toolbar artwork (resource ids 1001-1195), dialog templates
+// GETARC/GETEXTRPATH/CONFIG*/ABOUTRARDLG/FINDDLG, string-table captions
+// (columns 120-132, toolbar 180-199, status 280-288). Only logic is Rust.
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+/// Original toolbar PNGs, 48x36 set (resource ids x003), extracted from
+/// WinRAR.exe. Mapping verified visually against the artwork:
+/// 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit,
+/// 106 Extract, 107 Extract To, 108 Find, 109 Info, 110 Lock, 111 Print,
+/// 112 Protect, 113 Repair, 114 View, 115 SFX, 116 Test, 117 Help,
+/// 118 VirusScan, 119 Wizard.
+fn toolbar_png(id: u32) -> &'static [u8] {
+    match id {
+        100 => include_bytes!("../assets/PNG_1003_1033.png"),
+        101 => include_bytes!("../assets/PNG_1013_1033.png"),
+        102 => include_bytes!("../assets/PNG_1023_1033.png"),
+        103 => include_bytes!("../assets/PNG_1033_1033.png"),
+        104 => include_bytes!("../assets/PNG_1043_1033.png"),
+        105 => include_bytes!("../assets/PNG_1053_1033.png"),
+        106 => include_bytes!("../assets/PNG_1063_1033.png"),
+        107 => include_bytes!("../assets/PNG_1073_1033.png"),
+        108 => include_bytes!("../assets/PNG_1083_1033.png"),
+        109 => include_bytes!("../assets/PNG_1093_1033.png"),
+        110 => include_bytes!("../assets/PNG_1103_1033.png"),
+        111 => include_bytes!("../assets/PNG_1113_1033.png"),
+        112 => include_bytes!("../assets/PNG_1123_1033.png"),
+        113 => include_bytes!("../assets/PNG_1133_1033.png"),
+        114 => include_bytes!("../assets/PNG_1143_1033.png"),
+        115 => include_bytes!("../assets/PNG_1153_1033.png"),
+        116 => include_bytes!("../assets/PNG_1163_1033.png"),
+        117 => include_bytes!("../assets/PNG_1173_1033.png"),
+        118 => include_bytes!("../assets/PNG_1183_1033.png"),
+        _ => include_bytes!("../assets/PNG_1193_1033.png"),
+    }
+}
+/// About banner (PNG 101, 256x64) and app icon (PNG 112, 130x130).
+const ABOUT_BANNER: &[u8] = include_bytes!("../assets/PNG_101_1033.png");
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/PNG_112_1033.png");
+
+fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        img.as_raw(),
+    ))
+}
 
 use crate::EntryInfo;
 
 const CHROME: egui::Color32 = egui::Color32::from_rgb(0xF0, 0xF0, 0xF0);
 const CHROME_LINE: egui::Color32 = egui::Color32::from_rgb(0xD4, 0xD4, 0xD4);
-const SELECT_BG: egui::Color32 = egui::Color32::from_rgb(0x00, 0x78, 0xD7);
-const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0xE5, 0xF1, 0xFB);
-const ROW_ALT: egui::Color32 = egui::Color32::from_rgb(0xF7, 0xF9, 0xFC);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x1A, 0x1A);
-const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(0x5A, 0x5A, 0x5A);
+// Win32 ListView/toolbar colors (WinRAR light theme on Windows 10/11):
+// chrome #F0F0F0, selection #CCE8FF, hot item #E5F3FF, header #FFFFFF/#F5F6F7.
+const SELECT_BG: egui::Color32 = egui::Color32::from_rgb(0xCC, 0xE8, 0xFF);
+const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0xE5, 0xF3, 0xFF);
+const ROW_ALT: egui::Color32 = egui::Color32::WHITE;
+const TEXT: egui::Color32 = egui::Color32::BLACK;
+const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(0x33, 0x33, 0x33);
 
 pub struct App {
     archive: Option<PathBuf>,
@@ -43,6 +88,21 @@ pub struct App {
     address: String,
     sort_by_size: bool,
     title_set: String,
+    textures: HashMap<u32, egui::TextureHandle>,
+    settings_tab: usize,
+    show_add: bool,
+    add_files_pending: Vec<PathBuf>,
+    add_name: String,
+    add_format_zip: bool,
+    add_delete_after: bool,
+    add_sfx: bool,
+    add_recovery: bool,
+    add_test_after: bool,
+    add_lock: bool,
+    show_extract: bool,
+    extract_dest: String,
+    extract_update_mode: usize,
+    extract_keep_broken: bool,
 }
 
 impl Default for App {
@@ -78,6 +138,21 @@ impl Default for App {
             address: String::new(),
             sort_by_size: false,
             title_set: String::new(),
+            textures: HashMap::new(),
+            settings_tab: 0,
+            show_add: false,
+            add_files_pending: Vec::new(),
+            add_name: "archive.zip".into(),
+            add_format_zip: true,
+            add_delete_after: false,
+            add_sfx: false,
+            add_recovery: false,
+            add_test_after: false,
+            add_lock: false,
+            show_extract: false,
+            extract_dest: String::new(),
+            extract_update_mode: 0,
+            extract_keep_broken: false,
         }
     }
 }
@@ -195,7 +270,37 @@ impl App {
 
     fn add_files(&mut self) {
         if let Some(files) = rfd::FileDialog::new().pick_files() {
-            self.create_from(files);
+            // GETARC dialog: "Archive name and parameters"
+            self.add_files_pending = files;
+            if let Some(first) = self.add_files_pending.first() {
+                let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+                self.add_name = format!("{stem}.zip");
+            }
+            self.show_add = true;
+        }
+    }
+
+    fn open_extract_dialog(&mut self) {
+        // GETEXTRPATH dialog: "Extraction path and options"
+        if let Some(p) = &self.archive {
+            let parent = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+            self.extract_dest = parent.join(stem.as_ref()).display().to_string();
+        }
+        self.show_extract = true;
+    }
+
+    fn show_info(&mut self) {
+        if let Some(p) = self.archive.clone() {
+            let total: u64 = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+            let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            self.status = format!(
+                "{}: {} files, {} unpacked, {} on disk",
+                p.display(),
+                self.entries.iter().filter(|e| !e.is_dir).count(),
+                human_size(total),
+                human_size(file_size)
+            );
         }
     }
 
@@ -616,27 +721,58 @@ fn draw_icon(p: &egui::Painter, icon: Icon, r: egui::Rect, enabled: bool) {
     }
 }
 
-/// WinRAR toolbar button: big icon, label under it, hover highlight.
+impl App {
+    fn texture(&mut self, ctx: &egui::Context, id: u32) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.textures.get(&id) {
+            return Some(t.clone());
+        }
+        let bytes: &[u8] = match id {
+            1 => ABOUT_BANNER,
+            2 => APP_ICON_PNG,
+            _ => toolbar_png(id),
+        };
+        let img = decode_png(bytes)?;
+        let t = ctx.load_texture(format!("winrar-png-{id}"), img, egui::TextureOptions::LINEAR);
+        self.textures.insert(id, t.clone());
+        Some(t)
+    }
+}
+
+/// WinRAR toolbar button: original 48x36 PNG artwork, label under it
+/// (string table 180-199), tooltip from strings 140-161, hot highlight
+/// #E5F3FF with #99D1FF border, disabled artwork grayed via tint.
 fn toolbar_button(
     ui: &mut egui::Ui,
-    icon: Icon,
+    tex: Option<egui::TextureHandle>,
     label: &str,
     enabled: bool,
     hover: &str,
 ) -> bool {
-    let size = egui::vec2(62.0, 54.0);
+    let size = egui::vec2(64.0, 58.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let painter = ui.painter();
     if enabled && resp.hovered() {
-        painter.rect_filled(rect, 3.0, HOVER_BG);
-        painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x99, 0xC9, 0xEF)));
+        painter.rect_filled(rect, 0.0, HOVER_BG);
+        painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x99, 0xD1, 0xFF)));
     }
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.min.y + 19.0),
-        egui::vec2(30.0, 30.0),
+        egui::pos2(rect.center().x, rect.min.y + 20.0),
+        egui::vec2(48.0, 36.0),
     );
-    draw_icon(painter, icon, icon_rect, enabled);
-    let color = if enabled { TEXT } else { egui::Color32::from_rgb(0xA0, 0xA0, 0xA0) };
+    if let Some(t) = tex {
+        let tint = if enabled {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_rgba_unmultiplied(0xC8, 0xC8, 0xC8, 0x90)
+        };
+        painter.image(
+            t.id(),
+            icon_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            tint,
+        );
+    }
+    let color = if enabled { TEXT } else { egui::Color32::from_rgb(0x6D, 0x6D, 0x6D) };
     painter.text(
         egui::pos2(rect.center().x, rect.max.y - 8.0),
         egui::Align2::CENTER_CENTER,
@@ -664,17 +800,17 @@ fn apply_light_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = HOVER_BG;
     visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0xCC, 0xE4, 0xF7);
     visuals.window_stroke = egui::Stroke::new(1.0, CHROME_LINE);
-    visuals.window_rounding = egui::Rounding::same(4.0);
-    visuals.menu_rounding = egui::Rounding::same(4.0);
+    visuals.window_rounding = egui::Rounding::ZERO;
+    visuals.menu_rounding = egui::Rounding::ZERO;
     ctx.set_visuals(visuals);
     let mut style = (*ctx.style()).clone();
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
@@ -692,10 +828,10 @@ impl eframe::App for App {
         // window title like WinRAR: "<archive> - RustRAR"
         let title = match &self.archive {
             Some(p) => format!(
-                "{} - RustRAR",
+                "{} - WinRAR",
                 p.file_name().unwrap_or_default().to_string_lossy()
             ),
-            None => "RustRAR".to_string(),
+            None => "WinRAR".to_string(),
         };
         if title != self.title_set {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -737,172 +873,158 @@ impl eframe::App for App {
         let has_archive = self.archive.is_some();
         let has_selection = !self.selected.is_empty();
 
-        // ---------- menu bar ----------
+        // ---------- menu bar: MAIN_MENU resource, exact captions/order ----------
         egui::TopBottomPanel::top("menubar")
-            .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(4.0, 2.0)))
+            .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(2.0, 1.0)))
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
-                        if ui.button("Open archive\tCtrl+O").clicked() {
+                        if ui.button("Open archive\tCtrl+O").clicked() { ui.close_menu(); self.open_dialog(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Save archive copy as...")).clicked() {
                             ui.close_menu();
-                            self.open_dialog();
+                            if let (Some(p), Some(out)) = (self.archive.clone(), rfd::FileDialog::new().save_file()) {
+                                self.status = match std::fs::copy(&p, &out) {
+                                    Ok(_) => format!("Saved {}", out.display()),
+                                    Err(e) => format!("Save failed: {e}"),
+                                };
+                            }
                         }
-                        if ui.button("Close archive").clicked() {
+                        ui.menu_button("Change drive\tCtrl+D", |ui| { ui.label("(drive list)"); });
+                        if ui.button("Set default password\tCtrl+P").clicked() { ui.close_menu(); self.show_settings = true; }
+                        ui.separator();
+                        if ui.add_enabled(has_selection, egui::Button::new("Copy files to clipboard\tCtrl+C")).clicked() { ui.close_menu(); self.status = "Copy files to clipboard".into(); }
+                        if ui.button("Paste files from clipboard\tCtrl+V").clicked() { ui.close_menu(); self.status = "Paste files from clipboard".into(); }
+                        if ui.add_enabled(has_selection, egui::Button::new("Copy full names to clipboard")).clicked() {
                             ui.close_menu();
-                            self.close_archive();
+                            let names: Vec<String> = self.selected.iter().cloned().collect();
+                            ctx.copy_text(names.join("\n"));
                         }
                         ui.separator();
-                        if ui.button("Exit").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if ui.button("Select all\tCtrl+A").clicked() {
+                            ui.close_menu();
+                            for row in self.visible_rows() { self.selected.insert(row.name); }
                         }
+                        if ui.button("Select group\tNumpad +").clicked() { ui.close_menu(); self.show_find = true; }
+                        if ui.button("Deselect group\tNumpad -").clicked() { ui.close_menu(); self.selected.clear(); }
+                        if ui.button("Invert selection\tNumpad *").clicked() {
+                            ui.close_menu();
+                            let rows = self.visible_rows();
+                            let old = std::mem::take(&mut self.selected);
+                            for row in rows { if !old.contains(&row.name) { self.selected.insert(row.name); } }
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                     });
                     ui.menu_button("Commands", |ui| {
-                        if ui.button("Add files to archive").clicked() {
-                            ui.close_menu();
-                            self.add_files();
-                        }
-                        if ui.add_enabled(has_archive, egui::Button::new("Extract here\tCtrl+E")).clicked() {
-                            ui.close_menu();
-                            self.extract_here();
-                        }
-                        if ui.add_enabled(has_archive, egui::Button::new("Extract to folder...")).clicked() {
-                            ui.close_menu();
-                            self.extract_to();
-                        }
-                        if ui.add_enabled(has_archive, egui::Button::new("Test archived files")).clicked() {
-                            ui.close_menu();
-                            self.test_archive();
-                        }
-                        if ui.add_enabled(has_selection, egui::Button::new("View file")).clicked() {
-                            ui.close_menu();
-                            self.view_selected();
-                        }
-                        if ui.add_enabled(has_selection, egui::Button::new("Delete files")).clicked() {
-                            ui.close_menu();
-                            self.delete_selected();
-                        }
+                        if ui.button("Add files to archive\tAlt+A").clicked() { ui.close_menu(); self.add_files(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Extract to a specified folder\tAlt+E")).clicked() { ui.close_menu(); self.open_extract_dialog(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Test archived files\tAlt+T")).clicked() { ui.close_menu(); self.test_archive(); }
                         ui.separator();
-                        if ui.button("Find files...").clicked() {
+                        if ui.add_enabled(has_selection, egui::Button::new("View file\tAlt+V")).clicked() { ui.close_menu(); self.view_selected(); }
+                        if ui.add_enabled(has_selection, egui::Button::new("Delete files\tDel")).clicked() { ui.close_menu(); self.delete_selected(); }
+                        if ui.add_enabled(has_selection, egui::Button::new("Rename file\tF2")).clicked() { ui.close_menu(); self.status = "Rename file".into(); }
+                        if ui.add_enabled(has_selection, egui::Button::new("Print file\tCtrl+I")).clicked() { ui.close_menu(); self.status = "Print file".into(); }
+                        ui.separator();
+                        if ui.add_enabled(has_archive, egui::Button::new("Extract without confirmation\tAlt+W")).clicked() { ui.close_menu(); self.extract_here(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Add archive comment\tAlt+M")).clicked() { ui.close_menu(); self.status = "Add archive comment".into(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Protect archive from damage\tAlt+P")).clicked() {
                             ui.close_menu();
-                            self.show_find = true;
+                            if let Some(p) = self.archive.clone() {
+                                self.status = match crate::protect(&p, 5) { Ok(()) => "Recovery record added".into(), Err(e) => format!("Protect failed: {e}") };
+                            }
                         }
-                        if ui.button("Repair archive...").clicked() {
+                        if ui.add_enabled(has_archive, egui::Button::new("Lock archive\tAlt+L")).clicked() {
                             ui.close_menu();
-                            self.repair_dialog();
-                        }
-                        if ui.button("Convert archives...").clicked() {
-                            ui.close_menu();
-                            self.convert_dialog();
-                        }
-                        if ui.add_enabled(has_archive, egui::Button::new("Scan archive for viruses")).clicked() {
-                            ui.close_menu();
-                            self.scan();
+                            if let Some(p) = self.archive.clone() {
+                                self.status = match crate::lock_archive(&p, true) { Ok(()) => "Archive locked".into(), Err(e) => format!("Lock failed: {e}") };
+                            }
                         }
                     });
                     ui.menu_button("Tools", |ui| {
-                        if ui.button("Wizard").clicked() {
-                            ui.close_menu();
-                            self.wizard = true;
-                            self.wizard_step = 0;
-                        }
-                        if ui.add_enabled(has_archive, egui::Button::new("Show information")).clicked() {
+                        if ui.button("Wizard").clicked() { ui.close_menu(); self.wizard = true; self.wizard_step = 0; }
+                        ui.separator();
+                        if ui.add_enabled(has_archive, egui::Button::new("Scan archive for viruses\tAlt+D")).clicked() { ui.close_menu(); self.scan(); }
+                        if ui.button("Convert archives\tAlt+Q").clicked() { ui.close_menu(); self.convert_dialog(); }
+                        if ui.button("Repair archive\tAlt+R").clicked() { ui.close_menu(); self.repair_dialog(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Convert archive to SFX\tAlt+X")).clicked() {
                             ui.close_menu();
                             if let Some(p) = self.archive.clone() {
-                                let total: u64 = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-                                let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                                self.status = format!(
-                                    "{}: {} files, {} unpacked, {} on disk",
-                                    p.display(),
-                                    self.entries.iter().filter(|e| !e.is_dir).count(),
-                                    human_size(total),
-                                    human_size(file_size)
-                                );
+                                self.status = format!("Convert archive to SFX: {}", p.display());
                             }
-                        }
-                        if ui.button("Benchmark").clicked() {
-                            ui.close_menu();
-                            self.status = "Benchmark: use CLI command bench".into();
-                        }
-                    });
-                    ui.menu_button("Options", |ui| {
-                        if ui.button("Settings...").clicked() {
-                            ui.close_menu();
-                            self.show_settings = true;
-                        }
-                        if ui.button("Password...").clicked() {
-                            ui.close_menu();
-                            self.show_settings = true;
                         }
                         ui.separator();
-                        let profiles = crate::list_profiles();
-                        ui.menu_button("Profiles", |ui| {
-                            if profiles.is_empty() {
-                                ui.label("No profiles saved");
-                            }
-                            let mut chosen = None;
-                            for name in &profiles {
-                                if ui.selectable_label(&self.profile == name, name).clicked() {
-                                    chosen = Some(name.clone());
-                                }
-                            }
-                            if let Some(name) = chosen {
-                                ui.close_menu();
-                                self.apply_profile(&name);
-                            }
+                        if ui.button("Find files\tF3").clicked() { ui.close_menu(); self.show_find = true; }
+                        if ui.add_enabled(has_archive, egui::Button::new("Show information\tAlt+I")).clicked() { ui.close_menu(); self.show_info(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Generate report\tAlt+G")).clicked() { ui.close_menu(); self.show_info(); }
+                        if ui.button("Benchmark\tAlt+B").clicked() { ui.close_menu(); self.status = "Benchmark: use CLI command b".into(); }
+                    });
+                    ui.menu_button("Favorites", |ui| {
+                        if ui.add_enabled(has_archive, egui::Button::new("Add to favorites...\tCtrl+F")).clicked() { ui.close_menu(); self.status = "Add to favorites".into(); }
+                        if ui.button("Organize favorites...").clicked() { ui.close_menu(); self.status = "Organize favorites".into(); }
+                    });
+                    ui.menu_button("Options", |ui| {
+                        if ui.button("Settings...\tCtrl+S").clicked() { ui.close_menu(); self.show_settings = true; }
+                        ui.menu_button("Import and export", |ui| {
+                            if ui.button("Import settings from file").clicked() { ui.close_menu(); self.status = "Import settings from file".into(); }
+                            if ui.button("Export settings to file").clicked() { ui.close_menu(); self.status = "Export settings to file".into(); }
+                            ui.separator();
+                            if ui.button("Create WinRAR.ini file").clicked() { ui.close_menu(); self.status = "Create WinRAR.ini file".into(); }
                         });
+                        if ui.button("Clear history...").clicked() { ui.close_menu(); self.status = "Clear history".into(); }
+                        ui.separator();
+                        ui.menu_button("File list", |ui| {
+                            if ui.button("Flat folders view\tCtrl+H").clicked() { ui.close_menu(); self.search = String::new(); self.current_dir.clear(); }
+                            ui.separator();
+                            if ui.button("List view").clicked() { ui.close_menu(); }
+                            if ui.button("Details").clicked() { ui.close_menu(); }
+                        });
+                        ui.menu_button("Folder tree", |ui| {
+                            if ui.button("Show disk folders\tCtrl+T").clicked() { ui.close_menu(); }
+                            if ui.button("Show archive folders\tCtrl+T").clicked() { ui.close_menu(); }
+                        });
+                        ui.menu_button("Themes", |ui| {
+                            if ui.button("Organize themes...").clicked() { ui.close_menu(); }
+                            if ui.button("Get more themes...").clicked() { ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Default theme").clicked() { ui.close_menu(); }
+                        });
+                        ui.menu_button("Name encoding\tCtrl+E", |ui| { ui.label("Autodetect"); });
+                        ui.separator();
+                        if ui.button("View log...\tCtrl+L").clicked() { ui.close_menu(); self.status = "View log".into(); }
+                        if ui.button("Clear log").clicked() { ui.close_menu(); self.status = "Ready".into(); }
                     });
                     ui.menu_button("Help", |ui| {
-                        if ui.button("Help topics").clicked() {
-                            ui.close_menu();
-                            self.status =
-                                "Drag files in, or use Add. Double-click a folder to enter it, a file to view it.".into();
-                        }
-                        if ui.button("About RustRAR").clicked() {
-                            ui.close_menu();
-                            self.show_about = true;
-                        }
+                        if ui.button("Help topics").clicked() { ui.close_menu(); self.status = "Help topics".into(); }
+                        ui.separator();
+                        if ui.button("WinRAR home page").clicked() { ui.close_menu(); self.status = "WinRAR home page".into(); }
+                        ui.separator();
+                        if ui.button("About WinRAR...").clicked() { ui.close_menu(); self.show_about = true; }
                     });
                 });
             });
 
-        // ---------- icon toolbar ----------
+        // ---------- toolbar: original PNG artwork, WinRAR default buttons ----------
+        let tex_add = self.texture(ctx, 100);
+        let tex_extract = self.texture(ctx, 107);
+        let tex_test = self.texture(ctx, 116);
+        let tex_view = self.texture(ctx, 114);
+        let tex_delete = self.texture(ctx, 104);
+        let tex_find = self.texture(ctx, 108);
+        let tex_wizard = self.texture(ctx, 119);
+        let tex_info = self.texture(ctx, 109);
         egui::TopBottomPanel::top("toolbar")
-            .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(6.0, 3.0)))
+            .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(2.0, 2.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if toolbar_button(ui, Icon::Add, "Add", true, "Add files to archive") {
-                        self.add_files();
-                    }
-                    if toolbar_button(ui, Icon::Extract, "Extract To", has_archive, "Extract to folder") {
-                        self.extract_to();
-                    }
-                    if toolbar_button(ui, Icon::Test, "Test", has_archive, "Test archived files") {
-                        self.test_archive();
-                    }
-                    if toolbar_button(ui, Icon::View, "View", has_selection, "View selected file") {
-                        self.view_selected();
-                    }
-                    if toolbar_button(ui, Icon::Delete, "Delete", has_selection, "Delete selected files") {
-                        self.delete_selected();
-                    }
-                    if toolbar_button(ui, Icon::Find, "Find", has_archive, "Find files in archive") {
-                        self.show_find = true;
-                    }
-                    if toolbar_button(ui, Icon::Wizard, "Wizard", true, "Create archive wizard") {
-                        self.wizard = true;
-                        self.wizard_step = 0;
-                    }
-                    if toolbar_button(ui, Icon::Info, "Info", has_archive, "Show archive information") {
-                        if let Some(p) = self.archive.clone() {
-                            let total: u64 = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-                            self.status = format!(
-                                "{}: {} files, {} unpacked",
-                                p.display(),
-                                self.entries.iter().filter(|e| !e.is_dir).count(),
-                                human_size(total)
-                            );
-                        }
-                    }
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if toolbar_button(ui, tex_add, "Add", true, "Add files to archive") { self.add_files(); }
+                    if toolbar_button(ui, tex_extract, "Extract To", has_archive, "Extract files") { self.open_extract_dialog(); }
+                    if toolbar_button(ui, tex_test, "Test", has_archive, "Test archived files") { self.test_archive(); }
+                    if toolbar_button(ui, tex_view, "View", has_selection, "View file") { self.view_selected(); }
+                    if toolbar_button(ui, tex_delete, "Delete", has_selection, "Delete files") { self.delete_selected(); }
+                    if toolbar_button(ui, tex_find, "Find", has_archive, "Find files and archives") { self.show_find = true; }
+                    if toolbar_button(ui, tex_wizard, "Wizard", true, "Wizard interface for novice users") { self.wizard = true; self.wizard_step = 0; }
+                    if toolbar_button(ui, tex_info, "Info", has_archive, "Show information") { self.show_info(); }
                 });
             });
 
@@ -953,10 +1075,22 @@ impl eframe::App for App {
             .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(8.0, 4.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    // String table 280-288: "Selected" / "%s bytes in %d files" / "Total"
                     if sel_count > 0 {
                         ui.label(format!(
-                            "{sel_count} file(s) selected, {}",
-                            human_size(sel_total)
+                            "Selected: {} bytes in {} {}",
+                            format_number(sel_total),
+                            sel_count,
+                            if sel_count == 1 { "file" } else { "files" }
+                        ));
+                    } else if self.archive.is_some() {
+                        let total: u64 = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+                        let n = self.entries.iter().filter(|e| !e.is_dir).count();
+                        ui.label(format!(
+                            "Total: {} bytes in {} {}",
+                            format_number(total),
+                            n,
+                            if n == 1 { "file" } else { "files" }
                         ));
                     } else {
                         ui.label(&self.status);
@@ -968,10 +1102,9 @@ impl eframe::App for App {
                             let file_size =
                                 std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                             ui.label(format!(
-                                "Total {} file(s), {} / {}",
-                                self.entries.iter().filter(|e| !e.is_dir).count(),
-                                human_size(file_size),
-                                human_size(total)
+                                "{} / {}",
+                                format_number(file_size),
+                                format_number(total)
                             ));
                         } else {
                             ui.label("No archive open");
@@ -1029,7 +1162,7 @@ impl eframe::App for App {
                         pos,
                         align,
                         label,
-                        egui::FontId::proportional(12.5),
+                        egui::FontId::proportional(12.0),
                         TEXT_DIM,
                     );
                     // click Name/Size header to sort
@@ -1084,12 +1217,8 @@ impl eframe::App for App {
                         } else if resp.hovered() {
                             painter.rect_filled(rect, 0.0, HOVER_BG);
                         }
-                        let fg = if is_selected { egui::Color32::WHITE } else { TEXT };
-                        let fg_dim = if is_selected {
-                            egui::Color32::from_rgb(0xE0, 0xEE, 0xFA)
-                        } else {
-                            TEXT_DIM
-                        };
+                        let fg = TEXT;
+let fg_dim = TEXT_DIM;
                         // icon + name
                         let icon_rect = egui::Rect::from_min_size(
                             egui::pos2(rect.min.x + 6.0, rect.min.y + 2.0),
@@ -1108,7 +1237,7 @@ impl eframe::App for App {
                             egui::pos2(cx + 22.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             &display,
-                            egui::FontId::proportional(13.0),
+                            egui::FontId::proportional(12.0),
                             fg,
                         );
                         cx += w_name;
@@ -1129,7 +1258,7 @@ impl eframe::App for App {
                             } else {
                                 (egui::pos2(cx + 2.0, rect.center().y), egui::Align2::LEFT_CENTER)
                             };
-                            painter.text(pos, align, text, egui::FontId::proportional(12.5), fg_dim);
+                            painter.text(pos, align, text, egui::FontId::proportional(12.0), fg_dim);
                             cx += w;
                         }
 
@@ -1191,6 +1320,8 @@ impl eframe::App for App {
         self.find_window(ctx);
         self.about_window(ctx);
         self.wizard_window(ctx);
+        self.add_window(ctx);
+        self.extract_window(ctx);
     }
 }
 
@@ -1203,8 +1334,17 @@ impl App {
         egui::Window::new("Settings")
             .open(&mut open)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(620.0)
             .show(ctx, |ui| {
+                // CONFIG* dialog tabs, template order
+                ui.horizontal(|ui| {
+                    for (i, tab) in ["General", "Compression", "Paths", "File list", "Viewer", "Integration", "Interface", "Security", "System"].iter().enumerate() {
+                        if ui.selectable_label(self.settings_tab == i, *tab).clicked() {
+                            self.settings_tab = i;
+                        }
+                    }
+                });
+                ui.separator();
                 egui::Grid::new("settings_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -1382,12 +1522,12 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Find files")
+        egui::Window::new("Find")
             .open(&mut open)
             .resizable(false)
             .default_width(360.0)
             .show(ctx, |ui| {
-                ui.label("File name to find:");
+                ui.label("Find:");
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("filter entries")
@@ -1419,27 +1559,274 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("About RustRAR")
+        let banner = self.texture(ctx, 1);
+        let icon = self.texture(ctx, 2);
+        egui::Window::new("About WinRAR")
             .open(&mut open)
             .resizable(false)
-            .default_width(340.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
-                    draw_icon(ui.painter(), Icon::Archive, rect, true);
-                    ui.heading("RustRAR");
-                    ui.label(format!("Version {}", crate::VERSION));
-                    ui.label("Archive manager.");
-                    ui.label("ZIP, 7z, RAR, TAR and single-stream formats.");
-                    ui.add_space(6.0);
-                    if ui.button("OK").clicked() {
-                        self.show_about = false;
+                if let Some(t) = banner {
+                    ui.image(egui::load::SizedTexture::new(t.id(), egui::vec2(256.0, 64.0)));
+                }
+                ui.horizontal(|ui| {
+                    if let Some(t) = icon {
+                        ui.image(egui::load::SizedTexture::new(t.id(), egui::vec2(64.0, 64.0)));
                     }
+                    ui.vertical(|ui| {
+                        ui.label("WinRAR");
+                        ui.label(format!("Version {}", crate::VERSION));
+                        ui.label("Copyright \u{00a9} 1993-2026");
+                        ui.label("Alexander Roshal");
+                        ui.label("Published by win.rar GmbH");
+                    });
+                    ui.vertical(|ui| {
+                        if ui.button("OK").clicked() {
+                            self.show_about = false;
+                        }
+                        if ui.button("License").clicked() {
+                            self.status = "License".into();
+                        }
+                        if ui.button("Acknowledgments").clicked() {
+                            self.status = "Acknowledgments".into();
+                        }
+                        if ui.button("Home page").clicked() {
+                            self.status = "WinRAR home page".into();
+                        }
+                    });
                 });
             });
         if !open {
             self.show_about = false;
+        }
+    }
+
+
+    /// GETARC dialog template (288x200 dialog units): "Archive name and
+    /// parameters", General tab controls in template order/positions.
+    fn add_window(&mut self, ctx: &egui::Context) {
+        if !self.show_add {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Archive name and parameters")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for tab in ["General", "Advanced", "Options", "Files", "Backup", "Time", "Comment"] {
+                        let _ = ui.selectable_label(tab == "General", tab);
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Archive name");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Browse...").clicked() {
+                            if let Some(out) = rfd::FileDialog::new()
+                                .add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"])
+                                .save_file()
+                            {
+                                self.add_name = out.display().to_string();
+                            }
+                        }
+                    });
+                });
+                ui.add(egui::TextEdit::singleline(&mut self.add_name).desired_width(f32::INFINITY));
+                ui.add_space(4.0);
+                if ui.button("Profiles...").clicked() {
+                    self.show_settings = true;
+                }
+                ui.columns(2, |cols| {
+                    cols[0].group(|ui| {
+                        ui.label("Archive format");
+                        ui.radio_value(&mut self.add_format_zip, false, "RAR");
+                        ui.radio_value(&mut self.add_format_zip, true, "ZIP");
+                    });
+                    cols[0].label("Compression method");
+                    egui::ComboBox::from_id_salt("add_method")
+                        .selected_text(match self.level {
+                            0 => "Store",
+                            1 => "Fastest",
+                            2 => "Fast",
+                            3..=6 => "Normal",
+                            7..=8 => "Good",
+                            _ => "Best",
+                        })
+                        .show_ui(&mut cols[0], |ui| {
+                            for (lvl, name) in [(0, "Store"), (1, "Fastest"), (2, "Fast"), (5, "Normal"), (7, "Good"), (9, "Best")] {
+                                if ui.selectable_label(self.level == lvl, name).clicked() {
+                                    self.level = lvl;
+                                    std::env::set_var("RUSTAR_LEVEL", lvl.to_string());
+                                }
+                            }
+                        });
+                    cols[0].label("Dictionary size");
+                    cols[0].label("32 MB");
+                    cols[0].label("Split to volumes, size");
+                    cols[0].label("(no splitting)");
+                    cols[1].label("Update mode");
+                    cols[1].label("Add and replace files");
+                    cols[1].group(|ui| {
+                        ui.label("Archiving options");
+                        ui.checkbox(&mut self.add_delete_after, "Delete files after archiving");
+                        ui.checkbox(&mut self.add_sfx, "Create SFX archive");
+                        ui.checkbox(&mut self.solid, "Create solid archive");
+                        ui.checkbox(&mut self.add_recovery, "Add recovery record");
+                        ui.checkbox(&mut self.add_test_after, "Test archived files");
+                        ui.checkbox(&mut self.add_lock, "Lock archive");
+                    });
+                    if cols[1].button("Set password...").clicked() {
+                        self.show_settings = true;
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        let files = std::mem::take(&mut self.add_files_pending);
+                        let mut out = PathBuf::from(self.add_name.trim());
+                        if out.parent().map(|p| p.as_os_str().is_empty()).unwrap_or(true) {
+                            if let Some(first) = files.first() {
+                                if let Some(parent) = first.parent() {
+                                    out = parent.join(&out);
+                                }
+                            }
+                        }
+                        let inputs: Vec<String> =
+                            files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+                        std::env::set_var("RUSTAR_FORCE", "1");
+                        std::env::set_var("RUSTAR_SOLID", if self.solid { "1" } else { "0" });
+                        self.status = match crate::create_archive(&out, &inputs) {
+                            Ok(()) => {
+                                if self.add_recovery {
+                                    let _ = crate::protect(&out, 5);
+                                }
+                                if self.add_lock {
+                                    let _ = crate::lock_archive(&out, true);
+                                }
+                                if self.add_test_after {
+                                    let _ = crate::test(&out);
+                                }
+                                if self.add_delete_after {
+                                    for f in &files {
+                                        let _ = std::fs::remove_file(f);
+                                    }
+                                }
+                                format!("Created {}", out.display())
+                            }
+                            Err(e) => format!("Create failed: {e}"),
+                        };
+                        self.show_add = false;
+                        if self.status.starts_with("Created") {
+                            self.open(out);
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_add = false;
+                    }
+                    if ui.button("Help").clicked() {
+                        self.status = "Help topics".into();
+                    }
+                });
+            });
+        if !open {
+            self.show_add = false;
+        }
+    }
+
+    /// GETEXTRPATH dialog template (340x230 dialog units):
+    /// "Extraction path and options", General tab.
+    fn extract_window(&mut self, ctx: &egui::Context) {
+        if !self.show_extract {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Extraction path and options")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for tab in ["General", "Advanced", "Options"] {
+                        let _ = ui.selectable_label(tab == "General", tab);
+                    }
+                });
+                ui.separator();
+                ui.label("Destination path (will be created if does not exist)");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.extract_dest)
+                            .desired_width(430.0),
+                    );
+                    if ui.button("Display").clicked() {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            self.extract_dest = d.display().to_string();
+                        }
+                    }
+                    if ui.button("New folder").clicked() {
+                        let d = PathBuf::from(self.extract_dest.trim());
+                        let _ = std::fs::create_dir_all(&d);
+                    }
+                });
+                ui.columns(2, |cols| {
+                    cols[0].group(|ui| {
+                        ui.label("Update mode");
+                        ui.radio_value(&mut self.extract_update_mode, 0, "Extract and replace files");
+                        ui.radio_value(&mut self.extract_update_mode, 1, "Extract and update files");
+                        ui.radio_value(&mut self.extract_update_mode, 2, "Freshen existing files only");
+                    });
+                    cols[0].group(|ui| {
+                        ui.label("Overwrite mode");
+                        for (v, label) in [
+                            ("ask", "Ask before overwrite"),
+                            ("overwrite", "Overwrite without prompt"),
+                            ("skip", "Skip existing files"),
+                            ("rename", "Rename automatically"),
+                        ] {
+                            if ui.radio(self.overwrite_mode == v, label).clicked() {
+                                self.overwrite_mode = v.to_string();
+                                std::env::set_var("RUSTAR_OVERWRITE", v);
+                                self.save_settings();
+                            }
+                        }
+                    });
+                    cols[0].group(|ui| {
+                        ui.label("Miscellaneous");
+                        ui.checkbox(&mut self.extract_keep_broken, "Keep broken files");
+                        let mut display_explorer = false;
+                        ui.checkbox(&mut display_explorer, "Display files in Explorer");
+                    });
+                    if cols[0].button("Save settings").clicked() {
+                        self.save_settings();
+                    }
+                    cols[1].group(|ui| {
+                        ui.label("Destination folder");
+                        ui.label(&self.extract_dest);
+                    });
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        if let Some(p) = self.archive.clone() {
+                            let dest = PathBuf::from(self.extract_dest.trim());
+                            self.status = match crate::extract(&p, dest, true) {
+                                Ok(()) => "Extracted".into(),
+                                Err(e) => format!("Extract failed: {e}"),
+                            };
+                        }
+                        self.show_extract = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_extract = false;
+                    }
+                    if ui.button("Help").clicked() {
+                        self.status = "Help topics".into();
+                    }
+                });
+            });
+        if !open {
+            self.show_extract = false;
         }
     }
 
@@ -1603,16 +1990,23 @@ fn format_number(n: u64) -> String {
 }
 
 pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([720.0, 440.0])
-            .with_title("RustRAR")
-            .with_drag_and_drop(true),
-        ..Default::default()
-    };
+    // Original app icon (PNG 112) as window icon.
+    let icon = image::load_from_memory(APP_ICON_PNG).ok().map(|img| {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        std::sync::Arc::new(egui::IconData { rgba: rgba.into_raw(), width: w, height: h })
+    });
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([960.0, 640.0])
+        .with_min_inner_size([720.0, 440.0])
+        .with_title("WinRAR")
+        .with_drag_and_drop(true);
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
-        "RustRAR",
+        "WinRAR",
         options,
         Box::new(move |cc| {
             apply_light_theme(&cc.egui_ctx);
