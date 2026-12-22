@@ -21,7 +21,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "1.6.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
     #[cfg(unix)]
@@ -10393,6 +10393,12 @@ mod tests {
     // are process-global, so parallel tests would race each other.
     #[test]
     fn cancel_password_and_duplicate_index() {
+        // Printed version always matches Cargo.toml (was hardcoded
+        // 1.6.0 through 1.8.0).
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        // 7z split-volume names parse as a volume set.
+        let (prefix, num, _w, suffix, base) = parse_volume_name("test.7z.001").unwrap();
+        assert_eq!((prefix.as_str(), num, suffix.as_str(), base.as_str()), ("test.7z.", 1, "", "test.7z"));
         // Cooperative cancel: copy_cancel aborts, reset restores.
         reset_cancel();
         assert!(!cancel_requested());

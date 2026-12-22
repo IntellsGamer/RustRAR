@@ -27,6 +27,9 @@ jobs:
               throw "$file does not mention version $version from Cargo.toml"
             }
           }
+          if (Select-String -Path 'src/main.rs' -Pattern 'pub const VERSION: &str = "' -Quiet) {
+            throw "src/main.rs hardcodes VERSION; it must use env!(CARGO_PKG_VERSION)"
+          }
           foreach ($file in 'build.rs', 'shell/build.rs', 'installer.nsi') {
             if (Select-String -Path $file -Pattern 'Copyright.*Roshal|ProductName.*WinRAR' -Quiet) {
               throw "$file metadata claims WinRAR/Roshal; it must say RustRAR"
