@@ -5,11 +5,14 @@
 
 mod gui;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+
+pub const VERSION: &str = "0.4.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -24,7 +27,7 @@ fn main() -> ExitCode {
 
 fn usage() {
     println!(
-        "RustRAR 0.3.0 - personal archiver\n\n\
+        "RustRAR {VERSION} - personal archiver\n\n\
          Usage:\n  rustrar l <archive>            List contents\n  \
          rustrar x <archive> [dest]     Extract with paths\n  \
          rustrar e <archive> [dest]     Extract flat (no paths)\n  \
@@ -34,8 +37,9 @@ fn usage() {
          rustrar convert <in> <out>     Convert archive format\n  \
          rustrar comment <archive.zip> [text]   Get/set ZIP comment\n  \
          rustrar split <file> <bytes> | join <file.part001>\n  \
-         rustrar sfx <out> <files...> | bench | info <archive>\n\n\
-         Options: -p<password>  -0..-9 compression level (0 = store)\n\
+         rustrar sfx <out> <files...> | bench | info <archive>\n  \
+         rustrar --version | help\n\n\
+         Options: -p<password>  -0..-9 compression level (0 = store)  -f/--force overwrite\n\
          Formats: ZIP, 7z, RAR/RAR5 (extract), TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, GZ, BZ2, XZ, ZST"
     );
 }
@@ -48,17 +52,32 @@ pub fn compression_level() -> i64 {
     env::var("RUSTAR_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(9).clamp(0, 9)
 }
 
+pub fn force() -> bool {
+    env::var("RUSTAR_FORCE").map(|v| v == "1").unwrap_or(false)
+}
+
 fn run(raw_args: &[String]) -> io::Result<()> {
     let mut owned: Vec<String> = Vec::new();
     let mut it = raw_args.iter();
     while let Some(a) = it.next() {
         if a == "-p" {
-            if let Some(pw) = it.next() { env::set_var("RUSTAR_PASSWORD", pw); }
+            match it.next() {
+                Some(pw) => env::set_var("RUSTAR_PASSWORD", pw),
+                None => return Err(bad("-p needs a password")),
+            }
+        } else if a == "-f" || a == "--force" {
+            env::set_var("RUSTAR_FORCE", "1");
         } else if let Some(pw) = a.strip_prefix("-p") {
-            if !pw.is_empty() { env::set_var("RUSTAR_PASSWORD", pw); }
+            if !pw.is_empty() && !owned.is_empty() || !pw.is_empty() && raw_args.len() > 1 {
+                env::set_var("RUSTAR_PASSWORD", pw);
+            } else if !pw.is_empty() {
+                env::set_var("RUSTAR_PASSWORD", pw);
+            }
         } else if a.len() == 2 && a.starts_with('-') && a[1..].chars().all(|c| c.is_ascii_digit()) {
             env::set_var("RUSTAR_LEVEL", &a[1..]);
-        } else { owned.push(a.clone()); }
+        } else {
+            owned.push(a.clone());
+        }
     }
     let args: &[String] = &owned;
     if args.is_empty() {
@@ -67,26 +86,34 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     if args.len() == 1 && Path::new(&args[0]).is_file() {
         return gui::run(Some(PathBuf::from(&args[0])));
     }
+    // exact-arg-count validation helper
+    let exact = |n: usize| -> io::Result<()> {
+        if args.len() > n + 1 {
+            Err(bad(&format!("too many arguments for {}", args[0])))
+        } else {
+            Ok(())
+        }
+    };
     match args[0].as_str() {
-        "l" | "list" => list(Path::new(req(args, 1)?)),
-        "x" | "extract" => extract(Path::new(req(args, 1)?), dest(args, 2), true),
-        "e" => extract(Path::new(req(args, 1)?), dest(args, 2), false),
+        "l" | "list" => { exact(1)?; list(Path::new(req(args, 1)?)) }
+        "x" | "extract" => { exact(2)?; extract(Path::new(req(args, 1)?), dest(args, 2), true) }
+        "e" => { exact(2)?; extract(Path::new(req(args, 1)?), dest(args, 2), false) }
         "a" | "add" => {
             if args.len() < 3 {
                 return Err(bad("a needs an archive and at least one file"));
             }
             create_archive(Path::new(&args[1]), &args[2..])
         }
-        "t" | "test" => test(Path::new(req(args, 1)?)),
-        "-h" | "--help" | "help" => {
-            usage();
-            Ok(())
-        }
+        "t" | "test" => { exact(1)?; test(Path::new(req(args, 1)?)) }
+        "-h" | "--help" | "help" | "h" => { exact(0)?; usage(); Ok(()) }
+        "-V" | "--version" | "version" => { exact(0)?; println!("RustRAR {VERSION}"); Ok(()) }
         "extract-here" => {
+            exact(1)?;
             let p = Path::new(req(args, 1)?);
             extract(p, p.parent().map(|d| d.to_path_buf()).unwrap_or_default(), true)
         }
         "extract-to" => {
+            exact(1)?;
             let p = Path::new(req(args, 1)?);
             let stem = p.file_stem().unwrap_or_default();
             let dest = p.parent().map(|d| d.join(stem)).unwrap_or_else(|| PathBuf::from(stem));
@@ -97,14 +124,17 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             let out = first.with_extension("zip");
             create_zip(&out, &args[1..])
         }
-        "bench" | "b" => bench(),
-        "info" | "i" => info(Path::new(req(args, 1)?)),
-        "sfx" => sfx(Path::new(req(args, 1)?), &args[2..]),
-        "split" => split(Path::new(req(args, 1)?), req(args, 2)?.parse().map_err(|_| bad("split size in bytes"))?),
-        "join" => join(Path::new(req(args, 1)?)),
-        "repair" => repair(Path::new(req(args, 1)?), args.get(2).map(Path::new)),
-        "convert" => convert(Path::new(req(args, 1)?), Path::new(req(args, 2)?)),
-        "comment" => comment(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())),
+        "bench" | "b" => { exact(0)?; bench() }
+        "info" | "i" => { exact(1)?; info(Path::new(req(args, 1)?)) }
+        "sfx" => {
+            if args.len() < 3 { return Err(bad("sfx needs an output and at least one file")); }
+            sfx(Path::new(req(args, 1)?), &args[2..])
+        }
+        "split" => { exact(2)?; split(Path::new(req(args, 1)?), req(args, 2)?.parse().map_err(|_| bad("split size in bytes"))?) }
+        "join" => { exact(1)?; join(Path::new(req(args, 1)?)) }
+        "repair" => { exact(2)?; repair(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
+        "convert" => { exact(2)?; convert(Path::new(req(args, 1)?), Path::new(req(args, 2)?)) }
+        "comment" => { exact(2)?; comment(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())) }
         other => Err(bad(&format!("unknown command {other}"))),
     }
 }
@@ -135,7 +165,87 @@ enum Format {
     Rar,
 }
 
+fn is_tar(f: Format) -> bool {
+    matches!(f, Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst)
+}
+
+/// Find ZIP end-of-central-directory; returns offset of the ZIP payload
+/// (nonzero for SFX / prepended archives).
+fn zip_offset(path: &Path) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < 22 { return None; }
+    let tail_len = len.min(22 + 65536);
+    f.seek(SeekFrom::Start(len - tail_len)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail).ok()?;
+    // scan backwards for EOCD signature with matching comment length
+    let mut i = tail.len() - 22;
+    loop {
+        if &tail[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            if i + 22 + comment_len == tail.len() {
+                let cd_size = u32::from_le_bytes(tail[i + 12..i + 16].try_into().unwrap()) as u64;
+                let cd_off = u32::from_le_bytes(tail[i + 16..i + 20].try_into().unwrap()) as u64;
+                if cd_off == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
+                    return Some(0); // ZIP64: let the zip crate handle it from 0
+                }
+                let eocd_abs = len - tail_len + i as u64;
+                return eocd_abs.checked_sub(cd_size + cd_off);
+            }
+        }
+        if i == 0 { return None; }
+        i -= 1;
+    }
+}
+
+/// Reader that presents a file starting at `offset` as starting at 0,
+/// so prepended (SFX) ZIP payloads parse with correct offsets.
+struct OffsetFile {
+    file: File,
+    offset: u64,
+    len: u64,
+}
+impl Read for OffsetFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+impl Seek for OffsetFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => (self.offset + n) as i64,
+            SeekFrom::End(n) => (self.offset + self.len) as i64 + n,
+            SeekFrom::Current(n) => {
+                let cur = self.file.stream_position()? as i64;
+                cur + n
+            }
+        };
+        if target < self.offset as i64 {
+            return Err(bad("seek before archive start"));
+        }
+        let abs = self.file.seek(SeekFrom::Start(target as u64))?;
+        Ok(abs - self.offset)
+    }
+}
+
+fn open_zip(path: &Path) -> io::Result<zip::ZipArchive<OffsetFile>> {
+    let offset = zip_offset(path).unwrap_or(0);
+    let file = File::open(path)?;
+    let total = file.metadata()?.len();
+    let reader = OffsetFile { file, offset, len: total.saturating_sub(offset) };
+    zip::ZipArchive::new(reader).map_err(io::Error::other)
+}
+
 fn detect(path: &Path) -> io::Result<Format> {
+    let meta = fs::metadata(path)
+        .map_err(|e| bad(&format!("cannot open {}: {e}", path.display())))?;
+    if meta.is_dir() {
+        return Err(bad(&format!("{} is a directory, not an archive", path.display())));
+    }
+    if meta.len() == 0 {
+        return Err(bad(&format!("{} is empty", path.display())));
+    }
     let mut f = File::open(path)?;
     let mut magic = [0u8; 8];
     let n = f.read(&mut magic)?;
@@ -146,7 +256,7 @@ fn detect(path: &Path) -> io::Result<Format> {
     if m.starts_with(b"7z\xbc\xaf\x27\x1c") {
         return Ok(Format::SevenZ);
     }
-    if m.starts_with(b"Rar!\x1a\x07") {
+    if m.starts_with(b"Rar!\x1a\x07\x00") || m.starts_with(b"Rar!\x1a\x07\x01\x00") {
         return Ok(Format::Rar);
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -166,30 +276,111 @@ fn detect(path: &Path) -> io::Result<Format> {
     if name.ends_with(".tar") {
         return Ok(Format::Tar);
     }
+    // SFX / prepended ZIP: EOCD present near the end
+    if zip_offset(path).is_some() {
+        return Ok(Format::Zip);
+    }
     Err(bad("unknown archive format"))
+}
+
+
+/// Parse ZIP central directory directly: the zip crate indexes by name and
+/// hides duplicate entries, which must still list/count correctly.
+fn zip_cd_entries(path: &Path) -> io::Result<Vec<(u64, u64, String, bool)>> {
+    let data = fs::read(path)?;
+    let offset = zip_offset(path).unwrap_or(0) as usize;
+    // find EOCD
+    if data.len() < 22 { return Err(bad("not a zip archive")); }
+    let mut eocd = None;
+    let start = data.len().saturating_sub(22 + 65536);
+    for i in (start..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            let comment = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
+            if i + 22 + comment == data.len() { eocd = Some(i); break; }
+        }
+    }
+    let eocd = eocd.ok_or_else(|| bad("zip end of central directory not found"))?;
+    let total = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+    let cd_off = u32::from_le_bytes(data[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let mut pos = offset + cd_off;
+    let mut out = Vec::new();
+    for _ in 0..total {
+        if pos + 46 > data.len() || &data[pos..pos + 4] != b"PK\x01\x02" { break; }
+        let mut comp = u32::from_le_bytes(data[pos + 20..pos + 24].try_into().unwrap()) as u64;
+        let mut uncomp = u32::from_le_bytes(data[pos + 24..pos + 28].try_into().unwrap()) as u64;
+        let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
+        let name_start = pos + 46;
+        if name_start + name_len > data.len() { break; }
+        let name = String::from_utf8_lossy(&data[name_start..name_start + name_len]).into_owned();
+        if comp == 0xFFFF_FFFF || uncomp == 0xFFFF_FFFF {
+            let extra = &data[name_start + name_len..(name_start + name_len + extra_len).min(data.len())];
+            let mut e = 0;
+            while e + 4 <= extra.len() {
+                let tag = u16::from_le_bytes([extra[e], extra[e + 1]]);
+                let sz = u16::from_le_bytes([extra[e + 2], extra[e + 3]]) as usize;
+                if tag == 0x0001 {
+                    let mut q = e + 4;
+                    if uncomp == 0xFFFF_FFFF && q + 8 <= extra.len() {
+                        uncomp = u64::from_le_bytes(extra[q..q + 8].try_into().unwrap()); q += 8;
+                    }
+                    if comp == 0xFFFF_FFFF && q + 8 <= extra.len() {
+                        comp = u64::from_le_bytes(extra[q..q + 8].try_into().unwrap());
+                    }
+                }
+                e += 4 + sz;
+            }
+        }
+        let is_dir = name.ends_with('/');
+        out.push((uncomp, comp, name, is_dir));
+        pos = name_start + name_len + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
+fn sevenz_password() -> sevenz_rust::Password {
+    match password() {
+        Some(pw) => sevenz_rust::Password::from(pw.as_str()),
+        None => sevenz_rust::Password::empty(),
+    }
+}
+
+/// Validate a single compressed stream by decoding it fully; returns size.
+fn validate_stream(path: &Path, f: Format) -> io::Result<u64> {
+    let file = File::open(path)?;
+    let mut reader: Box<dyn Read> = match f {
+        Format::Gz => Box::new(flate2::read::GzDecoder::new(file)),
+        Format::Bz2 => Box::new(bzip2::read::BzDecoder::new(file)),
+        Format::Xz => Box::new(xz2::read::XzDecoder::new(file)),
+        Format::Zst => Box::new(zstd::Decoder::new(file)?),
+        _ => return Err(bad("not a single stream")),
+    };
+    io::copy(&mut reader, &mut io::sink())
 }
 
 fn list(path: &Path) -> io::Result<()> {
     match detect(path)? {
         Format::Zip => {
-            let mut z = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            let entries = zip_cd_entries(path)?;
             println!("{:>12} {:>12}  Name", "Size", "Packed");
-            for i in 0..z.len() {
-                let e = z.by_index(i).map_err(io::Error::other)?;
-                println!("{:>12} {:>12}  {}", e.size(), e.compressed_size(), e.name());
+            let mut files = 0;
+            for (size, packed, name, is_dir) in &entries {
+                if !is_dir { files += 1; }
+                println!("{size:>12} {packed:>12}  {name}");
             }
-            println!("{} files", z.len());
+            println!("{files} files");
         }
         Format::SevenZ => {
-            let mut sz = sevenz_rust::SevenZArchiveEntry::new();
-            let _ = &mut sz;
-            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
+            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
                 .map_err(io::Error::other)?;
             let mut count = 0;
+            let mut sink = io::sink();
             reader
-                .for_each_entries(|entry, _| {
+                .for_each_entries(|entry, r| {
                     println!("{:>12}  {}", entry.size(), entry.name());
-                    count += 1;
+                    if !entry.is_directory() { count += 1; }
+                    io::copy(r, &mut sink)?;
                     Ok(true)
                 })
                 .map_err(io::Error::other)?;
@@ -200,23 +391,23 @@ fn list(path: &Path) -> io::Result<()> {
             let mut count = 0;
             for e in ar.entries()? {
                 let e = e?;
+                if e.header().entry_type().is_file() { count += 1; }
                 println!("{:>12}  {}", e.size(), e.path()?.display());
-                count += 1;
             }
             println!("{count} files");
         }
         Format::Rar => {
-            let entries = rar_entries(path)?;
+            let (entries, files) = rar_list(path)?;
             for e in &entries { println!("{e}"); }
-            println!("{} files", entries.len());
+            println!("{files} files");
         }
-        _ => println!("{} (single compressed stream)", path.display()),
+        f => {
+            let size = validate_stream(path, f)?;
+            println!("{:>12}  {}", size, path.file_stem().unwrap_or_default().to_string_lossy());
+            println!("1 files");
+        }
     }
     Ok(())
-}
-
-fn is_tar(f: Format) -> bool {
-    matches!(f, Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst)
 }
 
 fn tar_reader(path: &Path, f: Format) -> io::Result<Box<dyn Read>> {
@@ -231,84 +422,263 @@ fn tar_reader(path: &Path, f: Format) -> io::Result<Box<dyn Read>> {
     })
 }
 
+fn check_component(name: &str) -> io::Result<()> {
+    if name.contains(':') {
+        return Err(bad(&format!("unsafe path in archive: {name}")));
+    }
+    let stem = name.split('.').next().unwrap_or("").to_uppercase();
+    if ["CON","PRN","AUX","NUL","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"].contains(&stem.as_str()) {
+        return Err(bad(&format!("reserved name in archive: {name}")));
+    }
+    Ok(())
+}
+
+/// Join an archive entry name onto dest, rejecting traversal, absolute
+/// paths, drive letters, ADS colons and reserved device names.
+/// Backslashes are treated as separators too.
 fn safe_join(dest: &Path, name: &str) -> io::Result<PathBuf> {
+    let normalized = name.replace('\\', "/");
     let mut out = dest.to_path_buf();
-    for part in Path::new(name).components() {
-        match part {
-            std::path::Component::Normal(c) => {
-                let name = c.to_string_lossy();
-                if name.contains(':') {
-                    return Err(bad(&format!("unsafe path in archive: {name}")));
-                }
-                let stem = name.split('.').next().unwrap_or("").to_uppercase();
-                if ["CON","PRN","AUX","NUL","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"].contains(&stem.as_str()) {
-                    return Err(bad(&format!("reserved name in archive: {name}")));
-                }
-                out.push(c)
-            }
-            std::path::Component::CurDir => {}
-            _ => return Err(bad(&format!("unsafe path in archive: {name}"))),
+    let mut any = false;
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." { continue; }
+        if part == ".." {
+            return Err(bad(&format!("unsafe path in archive: {name}")));
         }
+        check_component(part)?;
+        out.push(part);
+        any = true;
+    }
+    if !any {
+        return Err(bad(&format!("unsafe path in archive: {name}")));
     }
     Ok(out)
 }
 
+fn safe_join_path(dest: &Path, name: &Path) -> io::Result<PathBuf> {
+    // RAR filenames come back as PathBuf; normalize separators via string
+    // form but keep the exact unicode characters.
+    safe_join(dest, &name.to_string_lossy())
+}
+
+fn flat_target(dest: &Path, name: &str) -> io::Result<PathBuf> {
+    let normalized = name.replace('\\', "/");
+    let base = normalized.rsplit('/').next().unwrap_or("");
+    if base.is_empty() || base == "." || base == ".." {
+        return Err(bad(&format!("unsafe path in archive: {name}")));
+    }
+    check_component(base)?;
+    Ok(dest.join(base))
+}
+
+#[derive(Default)]
+struct Stats {
+    ok: usize,
+    failed: usize,
+    skipped: usize,
+}
+impl Stats {
+    fn fail(&mut self, name: &str, e: &io::Error) {
+        eprintln!("error: {name}: {e}");
+        self.failed += 1;
+    }
+    fn finish(self, what: &str) -> io::Result<()> {
+        if self.failed > 0 {
+            println!("{what}: {} extracted, {} failed, {} skipped", self.ok, self.failed, self.skipped);
+            return Err(bad(&format!("{} of {} entries failed", self.failed, self.ok + self.failed)));
+        }
+        Ok(())
+    }
+}
+
+fn apply_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = mode & 0o777;
+        if mode != 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+fn disk_mode(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map(|m| m.mode() & 0o7777).unwrap_or(0o644)
+    }
+    #[cfg(not(unix))]
+    {
+        if path.is_dir() { 0o755 } else { 0o644 }
+    }
+}
+
+/// Prepare a file target: create parents, remove existing file/symlink
+/// (handles read-only files), error if a directory blocks the path.
+fn prepare_target(target: &Path) -> io::Result<()> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    match fs::symlink_metadata(target) {
+        Ok(m) if m.is_dir() => Err(bad(&format!("{} is a directory", target.display()))),
+        Ok(_) => fs::remove_file(target),
+        Err(_) => Ok(()),
+    }
+}
+
 pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
-    fs::create_dir_all(&dest)?;
-    match detect(path)? {
+    let format = detect(path)?;
+    fs::create_dir_all(&dest)
+        .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
+    let mut stats = Stats::default();
+    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    match format {
         Format::Zip => {
-            let mut z = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            let mut z = open_zip(path)?;
             for i in 0..z.len() {
-                let mut e = zip_entry(&mut z, i)?;
-                let name = e.name().to_string();
-                let target = if keep_paths {
-                    safe_join(&dest, &name)?
-                } else {
-                    dest.join(Path::new(&name).file_name().unwrap_or_default())
+                let name = match z.by_index(i) {
+                    Ok(e) => e.name().to_string(),
+                    Err(e) => { stats.fail(&format!("entry {i}"), &io::Error::other(e)); continue; }
                 };
-                if e.is_dir() {
-                    fs::create_dir_all(&target)?;
-                } else {
-                    if let Some(p) = target.parent() {
-                        fs::create_dir_all(p)?;
+                let result = (|| -> io::Result<bool> {
+                    let mut e = zip_entry(&mut z, i)?;
+                    let mode = e.unix_mode().unwrap_or(0);
+                    let ftype = mode & 0o170000;
+                    if ftype == 0o120000 || (ftype != 0 && ftype != 0o100000 && ftype != 0o040000) {
+                        println!("skipping special file {name}");
+                        return Ok(false);
                     }
-                    let mut out = File::create(&target)?;
-                    io::copy(&mut e, &mut out)?;
-                    println!("{}", target.display());
+                    let target = if keep_paths { safe_join(&dest, &name)? } else { flat_target(&dest, &name)? };
+                    if e.is_dir() {
+                        fs::create_dir_all(&target)?;
+                        dir_modes.push((target, mode));
+                    } else {
+                        prepare_target(&target)?;
+                        let mut out = File::create(&target)?;
+                        if let Err(err) = io::copy(&mut e, &mut out) {
+                            drop(out);
+                            let _ = fs::remove_file(&target);
+                            return Err(err);
+                        }
+                        drop(out);
+                        apply_mode(&target, mode);
+                        println!("{}", target.display());
+                    }
+                    Ok(true)
+                })();
+                match result {
+                    Ok(true) => stats.ok += 1,
+                    Ok(false) => stats.skipped += 1,
+                    Err(e) => stats.fail(&name, &e),
                 }
             }
         }
         Format::SevenZ => {
-            sevenz_rust::decompress_file(path, &dest).map_err(io::Error::other)?;
-            println!("extracted to {}", dest.display());
+            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
+                .map_err(io::Error::other)?;
+            let dest_ref = &dest;
+            let stats_ref = &mut stats;
+            let dir_modes_ref = &mut dir_modes;
+            let overall = reader.for_each_entries(|entry, r| {
+                let name = entry.name().to_string();
+                let mode = if entry.has_windows_attributes {
+                    (entry.windows_attributes >> 16) & 0o7777
+                } else { 0 };
+                let result = (|| -> io::Result<()> {
+                    let target = if keep_paths { safe_join(dest_ref, &name)? } else { flat_target(dest_ref, &name)? };
+                    if entry.is_directory() {
+                        fs::create_dir_all(&target)?;
+                        dir_modes_ref.push((target, mode));
+                        io::copy(r, &mut io::sink())?;
+                    } else {
+                        prepare_target(&target)?;
+                        let mut out = File::create(&target)?;
+                        if let Err(err) = io::copy(r, &mut out) {
+                            drop(out);
+                            let _ = fs::remove_file(&target);
+                            return Err(err);
+                        }
+                        drop(out);
+                        apply_mode(&target, mode);
+                        println!("{}", target.display());
+                    }
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => stats_ref.ok += 1,
+                    Err(e) => {
+                        // drain remaining entry data so iteration can continue
+                        let _ = io::copy(r, &mut io::sink());
+                        stats_ref.fail(&name, &e);
+                    }
+                }
+                Ok(true)
+            });
+            if let Err(e) = overall {
+                if stats.ok == 0 && stats.failed == 0 {
+                    return Err(io::Error::other(e));
+                }
+                stats.fail("archive", &io::Error::other(e));
+            }
         }
         f if is_tar(f) => {
             let mut ar = tar::Archive::new(tar_reader(path, f)?);
-            for e in ar.entries()? {
-                let mut e = e?;
-                let p = e.path()?.into_owned();
-                let target = if keep_paths {
-                    safe_join(&dest, &p.to_string_lossy())?
-                } else {
-                    dest.join(p.file_name().unwrap_or_default())
+            let entries = ar.entries()?;
+            for entry in entries {
+                let mut e = match entry {
+                    Ok(e) => e,
+                    Err(err) => { stats.fail("tar entry", &err); break; }
                 };
-                if e.header().entry_type().is_symlink() || e.header().entry_type().is_hard_link() {
-                    println!("skipping link {}", p.display());
+                let p = match e.path() {
+                    Ok(p) => p.into_owned(),
+                    Err(err) => { stats.fail("tar entry", &err); continue; }
+                };
+                let name = p.to_string_lossy().into_owned();
+                let etype = e.header().entry_type();
+                if etype.is_symlink() || etype.is_hard_link() {
+                    println!("skipping link {name}");
+                    stats.skipped += 1;
                     continue;
                 }
-                if e.header().entry_type().is_dir() {
-                    fs::create_dir_all(&target)?;
-                } else {
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
+                if !etype.is_file() && !etype.is_dir() {
+                    println!("skipping special file {name}");
+                    stats.skipped += 1;
+                    continue;
+                }
+                let mode = e.header().mode().unwrap_or(0);
+                let result = (|| -> io::Result<()> {
+                    let target = if keep_paths { safe_join(&dest, &name)? } else { flat_target(&dest, &name)? };
+                    if etype.is_dir() {
+                        fs::create_dir_all(&target)?;
+                        dir_modes.push((target, mode));
+                    } else {
+                        prepare_target(&target)?;
+                        let mut out = File::create(&target)?;
+                        if let Err(err) = io::copy(&mut e, &mut out) {
+                            drop(out);
+                            let _ = fs::remove_file(&target);
+                            return Err(err);
+                        }
+                        drop(out);
+                        apply_mode(&target, mode);
+                        println!("{}", target.display());
                     }
-                    let mut out = File::create(&target)?;
-                    io::copy(&mut e, &mut out)?;
-                    println!("{}", target.display());
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => stats.ok += 1,
+                    Err(err) => stats.fail(&name, &err),
                 }
             }
         }
-        Format::Rar => rar_extract(path, &dest, keep_paths)?,
+        Format::Rar => {
+            rar_extract(path, &dest, keep_paths, &mut stats, &mut dir_modes)?;
+        }
         f => {
             let stem = path.file_stem().unwrap_or_default();
             let target = dest.join(stem);
@@ -320,19 +690,232 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                 Format::Zst => Box::new(zstd::Decoder::new(file)?),
                 _ => unreachable!(),
             };
+            prepare_target(&target)?;
             let mut out = File::create(&target)?;
-            io::copy(&mut reader, &mut out)?;
+            if let Err(err) = io::copy(&mut reader, &mut out) {
+                drop(out);
+                let _ = fs::remove_file(&target);
+                return Err(err);
+            }
             println!("{}", target.display());
+            stats.ok += 1;
+        }
+    }
+    // apply directory modes deepest-first so read-only dirs don't block children
+    dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    for (p, mode) in dir_modes {
+        apply_mode(&p, mode);
+    }
+    stats.finish("extract")
+}
+
+// ---- creation ----
+
+struct CollectEntry {
+    disk: PathBuf,
+    name: String,
+    is_dir: bool,
+    mode: u32,
+}
+
+/// Sanitize an input path into a safe relative archive name:
+/// strips leading /, drive letters, ./ and ../ components.
+fn archive_name(input: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in input.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." {
+            continue;
+        }
+        if part.len() == 2 && part.ends_with(':') && part[..1].chars().all(|c| c.is_ascii_alphabetic()) {
+            continue; // drive letter
+        }
+        parts.push(part);
+    }
+    parts.join("/")
+}
+
+fn canonical_or_abs(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        env::current_dir().unwrap_or_default().join(p)
+    };
+    // normalize . and .. lexically
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::ParentDir => { out.pop(); }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Validate inputs and collect the full entry list BEFORE creating any
+/// output file, so failures never leave an empty archive behind.
+fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectEntry>> {
+    let archive_abs = canonical_or_abs(archive);
+    let mut out: Vec<CollectEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+
+    fn push(
+        out: &mut Vec<CollectEntry>,
+        seen: &mut HashSet<String>,
+        archive_abs: &Path,
+        disk: PathBuf,
+        name: String,
+        is_dir: bool,
+    ) {
+        if name.is_empty() {
+            return;
+        }
+        if !is_dir && canonical_or_abs(&disk) == archive_abs {
+            eprintln!("warning: excluding the output archive itself: {}", disk.display());
+            return;
+        }
+        if !seen.insert(name.clone()) {
+            eprintln!("warning: duplicate input skipped: {name}");
+            return;
+        }
+        let mode = disk_mode(&disk);
+        out.push(CollectEntry { disk, name, is_dir, mode });
+    }
+
+    fn walk(
+        out: &mut Vec<CollectEntry>,
+        seen: &mut HashSet<String>,
+        visited: &mut HashSet<PathBuf>,
+        archive_abs: &Path,
+        disk: &Path,
+        name: &str,
+    ) -> io::Result<()> {
+        let canon = canonical_or_abs(disk);
+        if !visited.insert(canon) {
+            eprintln!("warning: directory loop skipped: {}", disk.display());
+            return Ok(());
+        }
+        let mut children: Vec<PathBuf> = Vec::new();
+        for e in fs::read_dir(disk)? {
+            children.push(e?.path());
+        }
+        children.sort();
+        for child in children {
+            let fname = child.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let child_name = if name.is_empty() { fname } else { format!("{name}/{fname}") };
+            let meta = fs::symlink_metadata(&child)?;
+            if meta.file_type().is_symlink() {
+                match fs::metadata(&child) {
+                    Ok(m) if m.is_dir() => {
+                        eprintln!("warning: following symlink to directory: {}", child.display());
+                        push(out, seen, archive_abs, child.clone(), child_name.clone(), true);
+                        walk(out, seen, visited, archive_abs, &child, &child_name)?;
+                    }
+                    Ok(_) => {
+                        eprintln!("warning: following symlink: {}", child.display());
+                        push(out, seen, archive_abs, child, child_name, false);
+                    }
+                    Err(e) => {
+                        eprintln!("warning: skipping broken symlink {}: {e}", child.display());
+                    }
+                }
+            } else if meta.is_dir() {
+                push(out, seen, archive_abs, child.clone(), child_name.clone(), true);
+                walk(out, seen, visited, archive_abs, &child, &child_name)?;
+            } else if meta.is_file() {
+                push(out, seen, archive_abs, child, child_name, false);
+            } else {
+                eprintln!("warning: skipping special file: {}", child.display());
+            }
+        }
+        Ok(())
+    }
+
+    for input in inputs {
+        let p = Path::new(input);
+        let meta = fs::symlink_metadata(p)
+            .map_err(|_| bad(&format!("input not found: {input}")))?;
+        let name = archive_name(input);
+        if meta.file_type().is_symlink() {
+            let m = fs::metadata(p)
+                .map_err(|e| bad(&format!("broken symlink {input}: {e}")))?;
+            eprintln!("warning: following symlink: {input}");
+            if m.is_dir() {
+                push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name.clone(), true);
+                walk(&mut out, &mut seen, &mut visited_dirs, &archive_abs, p, &name)?;
+            } else {
+                let name = if name.is_empty() {
+                    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                } else { name };
+                push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name, false);
+            }
+        } else if meta.is_dir() {
+            // "." or "/" -> archive children at top level, no prefix entry
+            if !name.is_empty() {
+                push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name.clone(), true);
+            }
+            walk(&mut out, &mut seen, &mut visited_dirs, &archive_abs, p, &name)?;
+        } else if meta.is_file() {
+            let name = if name.is_empty() {
+                p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            } else { name };
+            push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name, false);
+        } else {
+            return Err(bad(&format!("not a regular file: {input}")));
+        }
+    }
+    if out.is_empty() {
+        return Err(bad("nothing to archive"));
+    }
+    Ok(out)
+}
+
+fn check_create_target(archive: &Path) -> io::Result<()> {
+    if archive.exists() && !force() {
+        return Err(bad(&format!(
+            "{} already exists (use --force to overwrite)",
+            archive.display()
+        )));
+    }
+    if let Some(parent) = archive.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(bad(&format!("destination directory does not exist: {}", parent.display())));
         }
     }
     Ok(())
 }
 
+pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    if password().is_some() && name.contains(".tar") {
+        return Err(bad("tar formats cannot be encrypted; use zip or 7z for password protection"));
+    }
+    check_create_target(archive)?;
+    let entries = collect_entries(archive, inputs)?;
+    if name.ends_with(".7z") {
+        return create_7z(archive, &entries);
+    }
+    if name.contains(".tar") {
+        return create_tar(archive, &entries, &name);
+    }
+    create_zip_entries(archive, &entries)
+}
+
 pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
+    check_create_target(archive)?;
+    let entries = collect_entries(archive, inputs)?;
+    create_zip_entries(archive, &entries)
+}
+
+fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     let file = File::create(archive)?;
     let mut zip = zip::ZipWriter::new(file);
     let level = compression_level();
-    let mut options = if level == 0 {
+    let base_options = if level == 0 {
         zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
     } else {
@@ -340,21 +923,21 @@ pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
             .compression_method(zip::CompressionMethod::Deflated)
             .compression_level(Some(level))
     };
-    if let Some(pw) = password() {
-        let pw: &'static str = Box::leak(pw.into_boxed_str());
-        options = options.with_aes_encryption(zip::AesMode::Aes256, pw);
-    }
-    for input in inputs {
-        let p = Path::new(input);
-        if p.is_dir() {
-            for entry in walkdir::WalkDir::new(p) {
-                let entry = entry.map_err(io::Error::other)?;
-                if entry.file_type().is_file() {
-                    add_file(&mut zip, entry.path(), options)?;
-                }
-            }
+    let base_options = match password() {
+        Some(pw) => {
+            let pw: &'static str = Box::leak(pw.into_boxed_str());
+            base_options.with_aes_encryption(zip::AesMode::Aes256, pw)
+        }
+        None => base_options,
+    };
+    for entry in entries {
+        let options = base_options.unix_permissions(entry.mode);
+        if entry.is_dir {
+            zip.add_directory(&entry.name, options).map_err(io::Error::other)?;
         } else {
-            add_file(&mut zip, p, options)?;
+            zip.start_file(&entry.name, options).map_err(io::Error::other)?;
+            let mut f = File::open(&entry.disk)?;
+            io::copy(&mut f, &mut zip)?;
         }
     }
     zip.finish().map_err(io::Error::other)?;
@@ -362,51 +945,108 @@ pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn add_file(
-    zip: &mut zip::ZipWriter<File>,
-    path: &Path,
-    options: zip::write::SimpleFileOptions,
-) -> io::Result<()> {
-    let name = path.to_string_lossy().replace('\\', "/");
-    zip.start_file(name.trim_start_matches("./"), options)
-        .map_err(io::Error::other)?;
-    let mut f = File::open(path)?;
-    io::copy(&mut f, zip)?;
+fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
+    let mut writer = sevenz_rust::SevenZWriter::create(archive).map_err(io::Error::other)?;
+    if let Some(pw) = password() {
+        writer.set_content_methods(vec![
+            sevenz_rust::AesEncoderOptions::new(sevenz_rust::Password::from(pw.as_str())).into(),
+            sevenz_rust::SevenZMethod::LZMA2.into(),
+        ]);
+    }
+    for entry in entries {
+        let mut e = sevenz_rust::SevenZArchiveEntry::from_path(&entry.disk, entry.name.clone());
+        e.is_directory = entry.is_dir;
+        e.has_stream = !entry.is_dir;
+        e.has_windows_attributes = true;
+        e.windows_attributes = (entry.mode << 16) | if entry.is_dir { 0x10 } else { 0 };
+        if entry.is_dir {
+            writer.push_archive_entry::<&[u8]>(e, None).map_err(io::Error::other)?;
+        } else {
+            writer.push_archive_entry(e, Some(File::open(&entry.disk)?)).map_err(io::Error::other)?;
+        }
+    }
+    writer.finish().map_err(io::Error::other)?;
+    println!("created {}", archive.display());
+    Ok(())
+}
+
+fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Result<()> {
+    let file = File::create(archive)?;
+    let writer: Box<dyn Write> = if name.ends_with(".gz") {
+        Box::new(flate2::write::GzEncoder::new(file, flate2::Compression::best()))
+    } else if name.ends_with(".bz2") {
+        Box::new(bzip2::write::BzEncoder::new(file, bzip2::Compression::best()))
+    } else if name.ends_with(".xz") {
+        Box::new(xz2::write::XzEncoder::new(file, 9))
+    } else if name.ends_with(".zst") {
+        Box::new(zstd::Encoder::new(file, 19)?.auto_finish())
+    } else {
+        Box::new(file)
+    };
+    let mut builder = tar::Builder::new(writer);
+    for entry in entries {
+        if entry.is_dir {
+            builder.append_dir(&entry.name, &entry.disk)?;
+        } else {
+            builder.append_path_with_name(&entry.disk, &entry.name)?;
+        }
+    }
+    builder.finish()?;
+    println!("created {}", archive.display());
     Ok(())
 }
 
 pub fn test(path: &Path) -> io::Result<()> {
     match detect(path)? {
         Format::Zip => {
-            let mut z = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            let mut z = open_zip(path)?;
+            let mut stats = Stats::default();
+            let mut files = 0;
             for i in 0..z.len() {
-                let mut e = z.by_index(i).map_err(io::Error::other)?;
-                io::copy(&mut e, &mut io::sink())?;
+                let name = z.by_index(i).map(|e| e.name().to_string()).unwrap_or_else(|_| format!("entry {i}"));
+                let is_dir = z.by_index(i).map(|e| e.is_dir()).unwrap_or(false);
+                if !is_dir { files += 1; }
+                match zip_entry(&mut z, i) {
+                    Ok(mut e) => match io::copy(&mut e, &mut io::sink()) {
+                        Ok(_) => stats.ok += 1,
+                        Err(err) => stats.fail(&name, &err),
+                    },
+                    Err(err) => stats.fail(&name, &err),
+                }
             }
-            println!("{}: OK ({} files)", path.display(), z.len());
+            stats.finish("test")?;
+            println!("{}: OK ({files} files)", path.display());
+        }
+        Format::SevenZ => {
+            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
+                .map_err(io::Error::other)?;
+            let mut files = 0;
+            let mut sink = io::sink();
+            reader
+                .for_each_entries(|entry, r| {
+                    if !entry.is_directory() { files += 1; }
+                    io::copy(r, &mut sink)?;
+                    Ok(true)
+                })
+                .map_err(io::Error::other)?;
+            println!("{}: OK ({files} files)", path.display());
         }
         f if is_tar(f) => {
             let mut ar = tar::Archive::new(tar_reader(path, f)?);
             let mut n = 0;
             for e in ar.entries()? {
                 let mut e = e?;
+                if e.header().entry_type().is_file() { n += 1; }
                 io::copy(&mut e, &mut io::sink())?;
-                n += 1;
             }
             println!("{}: OK ({n} files)", path.display());
         }
         Format::Rar => {
-            let mut archive = rar_open(path)?;
-            let mut n = 0;
-            while let Some(header) = archive.read_header().map_err(io::Error::other)? {
-                archive = header.test().map_err(io::Error::other)?;
-                n += 1;
-            }
-            println!("{}: OK ({n} files)", path.display());
+            let files = rar_test(path)?;
+            println!("{}: OK ({files} files)", path.display());
         }
-        _ => {
-            let dest = env::temp_dir().join("rustrar-test");
-            extract(path, dest, true)?;
+        f => {
+            validate_stream(path, f)?;
             println!("{}: OK", path.display());
         }
     }
@@ -418,18 +1058,18 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
     match detect(path)? {
         Format::Zip => {
-            let mut z = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
-            for i in 0..z.len() {
-                let e = z.by_index(i).map_err(io::Error::other)?;
-                out.push(format!("{:>12} {:>12}  {}", e.size(), e.compressed_size(), e.name()));
+            for (size, packed, name, _) in zip_cd_entries(path)? {
+                out.push(format!("{size:>12} {packed:>12}  {name}"));
             }
         }
         Format::SevenZ => {
-            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
+            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
                 .map_err(io::Error::other)?;
+            let mut sink = io::sink();
             reader
-                .for_each_entries(|entry, _| {
+                .for_each_entries(|entry, r| {
                     out.push(format!("{:>12}  {}", entry.size(), entry.name()));
+                    io::copy(r, &mut sink)?;
                     Ok(true)
                 })
                 .map_err(io::Error::other)?;
@@ -441,18 +1081,108 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
                 out.push(format!("{:>12}  {}", e.size(), e.path()?.display()));
             }
         }
-        Format::Rar => out.extend(rar_entries(path)?),
-        _ => out.push(format!("{} (single compressed stream)", path.display())),
+        Format::Rar => out.extend(rar_list(path)?.0),
+        f => {
+            let size = validate_stream(path, f)?;
+            out.push(format!("{:>12}  {}", size, path.file_stem().unwrap_or_default().to_string_lossy()));
+        }
     }
     Ok(out)
 }
 
-
-fn zip_entry<'a>(z: &'a mut zip::ZipArchive<File>, i: usize) -> io::Result<zip::read::ZipFile<'a, File>> {
+fn zip_entry<'a>(z: &'a mut zip::ZipArchive<OffsetFile>, i: usize) -> io::Result<zip::read::ZipFile<'a, OffsetFile>> {
     match password() {
         Some(pw) => z.by_index_decrypt(i, pw.as_bytes()).map_err(io::Error::other),
         None => z.by_index(i).map_err(io::Error::other),
     }
+}
+
+// ---- RAR ----
+
+
+/// Walk RAR block headers to verify the end-of-archive block exists.
+/// UnRAR silently stops at EOF, so a truncated archive that lost only
+/// trailing entries (e.g. empty dirs / recovery record) would otherwise
+/// report success. Skipped for multi-volume parts and encrypted headers.
+fn rar_check_complete(path: &Path) -> io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let multipart = name.contains(".part") || {
+        let ext = name.rsplit('.').next().unwrap_or("");
+        ext.len() >= 2 && ext.starts_with('r') && ext[1..].chars().all(|c| c.is_ascii_digit())
+    };
+    if multipart { return Ok(()); }
+    let data = fs::read(path)?;
+    fn vint(d: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut val: u64 = 0;
+        let mut shift = 0;
+        loop {
+            let b = *d.get(*pos)?;
+            *pos += 1;
+            val |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 { return Some(val); }
+            shift += 7;
+            if shift > 63 { return None; }
+        }
+    }
+    if data.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        // RAR5
+        let mut pos = 8usize;
+        loop {
+            if pos >= data.len() {
+                return Err(bad("truncated RAR archive (missing end block)"));
+            }
+            let block_start = pos;
+            pos += 4; // header CRC
+            let Some(hsize) = vint(&data, &mut pos) else {
+                return Err(bad("truncated RAR archive (bad block header)"));
+            };
+            let header_end = pos + hsize as usize;
+            if header_end > data.len() {
+                return Err(bad("truncated RAR archive (block past EOF)"));
+            }
+            let mut hp = pos;
+            let Some(htype) = vint(&data, &mut hp) else { return Ok(()) };
+            let Some(hflags) = vint(&data, &mut hp) else { return Ok(()) };
+            if htype == 4 { return Ok(()); } // encryption header: cannot walk
+            if htype == 5 { return Ok(()); } // end of archive
+            let mut data_size = 0u64;
+            if hflags & 0x0001 != 0 { let _ = vint(&data, &mut hp); } // extra area size
+            if hflags & 0x0002 != 0 {
+                match vint(&data, &mut hp) {
+                    Some(v) => data_size = v,
+                    None => return Ok(()),
+                }
+            }
+            let next = header_end as u64 + data_size;
+            if next > data.len() as u64 {
+                return Err(bad("truncated RAR archive (data past EOF)"));
+            }
+            if next as usize <= block_start { return Ok(()); }
+            pos = next as usize;
+        }
+    } else if data.starts_with(b"Rar!\x1a\x07\x00") {
+        // RAR4
+        let mut pos = 7usize;
+        loop {
+            if pos + 7 > data.len() {
+                return Err(bad("truncated RAR archive (missing end block)"));
+            }
+            let btype = data[pos + 2];
+            let flags = u16::from_le_bytes([data[pos + 3], data[pos + 4]]);
+            let hsize = u16::from_le_bytes([data[pos + 5], data[pos + 6]]) as usize;
+            if btype == 0x7b { return Ok(()); } // end block
+            let mut total = hsize;
+            if flags & 0x8000 != 0 {
+                if pos + 11 > data.len() { return Err(bad("truncated RAR archive")); }
+                total += u32::from_le_bytes(data[pos + 7..pos + 11].try_into().unwrap()) as usize;
+            }
+            if hsize < 7 || pos + total > data.len() {
+                return Err(bad("truncated RAR archive (block past EOF)"));
+            }
+            pos += total;
+        }
+    }
+    Ok(())
 }
 
 fn rar_open(path: &Path) -> io::Result<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>> {
@@ -463,7 +1193,9 @@ fn rar_open(path: &Path) -> io::Result<unrar::OpenArchive<unrar::Process, unrar:
     .map_err(io::Error::other)
 }
 
-pub fn rar_entries(path: &Path) -> io::Result<Vec<String>> {
+/// Returns (display lines, file count). Directories are shown but not counted.
+pub fn rar_list(path: &Path) -> io::Result<(Vec<String>, usize)> {
+    rar_check_complete(path)?;
     let pw = password();
     let archive = match &pw {
         Some(pw) => unrar::Archive::with_password(path, pw.as_bytes()).open_for_listing(),
@@ -471,40 +1203,177 @@ pub fn rar_entries(path: &Path) -> io::Result<Vec<String>> {
     }
     .map_err(io::Error::other)?;
     let mut out = Vec::new();
+    let mut files = 0;
     for e in archive {
         let e = e.map_err(io::Error::other)?;
-        out.push(format!("{:>12} {:>12}  {}", e.unpacked_size, e.unpacked_size, e.filename.to_string_lossy()));
+        let name = e.filename.to_string_lossy().into_owned();
+        if e.is_directory() {
+            out.push(format!("{:>12}  {name}/", 0));
+        } else {
+            files += 1;
+            out.push(format!("{:>12}  {name}", e.unpacked_size));
+        }
     }
-    Ok(out)
+    if out.is_empty() {
+        return Err(bad("no entries found (corrupt or empty RAR archive)"));
+    }
+    Ok((out, files))
 }
 
-fn rar_extract(path: &Path, dest: &Path, keep_paths: bool) -> io::Result<()> {
+fn rar_mode(attr: u32) -> u32 {
+    // Unix mode may be in the high 16 bits or the low bits depending on
+    // the creating host; take whichever looks like a mode.
+    let hi = (attr >> 16) & 0o7777;
+    if hi != 0 { return hi; }
+    attr & 0o7777
+}
+
+/// Reopen a RAR archive and skip `n` headers, to resume after a failed entry.
+fn rar_reopen_skip(
+    path: &Path,
+    n: usize,
+) -> io::Result<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>> {
     let mut archive = rar_open(path)?;
-    while let Some(header) = archive.read_header().map_err(io::Error::other)? {
-        let entry = header.entry();
-        if entry.is_file() {
-            let name = entry.filename.to_string_lossy().into_owned();
-            let target = if keep_paths {
-                safe_join(dest, &name)?
-            } else {
-                dest.join(Path::new(&name).file_name().unwrap_or_default())
-            };
-            if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
-            println!("{}", target.display());
-            archive = header.extract_to(&target).map_err(io::Error::other)?;
-        } else {
-            archive = header.skip().map_err(io::Error::other)?;
+    for _ in 0..n {
+        match archive.read_header().map_err(io::Error::other)? {
+            Some(header) => archive = header.skip().map_err(io::Error::other)?,
+            None => return rar_open(path),
         }
+    }
+    Ok(archive)
+}
+
+fn rar_extract(
+    path: &Path,
+    dest: &Path,
+    keep_paths: bool,
+    stats: &mut Stats,
+    dir_modes: &mut Vec<(PathBuf, u32)>,
+) -> io::Result<()> {
+    let mut archive = rar_open(path)?;
+    let mut index = 0usize;
+    let mut seen_any = false;
+    loop {
+        let header = match archive.read_header() {
+            Ok(Some(h)) => h,
+            Ok(None) => break,
+            Err(e) => {
+                stats.fail("archive header", &io::Error::other(e));
+                break;
+            }
+        };
+        seen_any = true;
+        let entry = header.entry();
+        let filename = entry.filename.clone();
+        let name = filename.to_string_lossy().into_owned();
+        let is_dir = entry.is_directory();
+        let mode = rar_mode(entry.file_attr);
+        if is_dir {
+            let result = (|| -> io::Result<()> {
+                let target = if keep_paths { safe_join_path(dest, &filename)? } else { flat_target(dest, &name)? };
+                fs::create_dir_all(&target)?;
+                dir_modes.push((target, mode));
+                Ok(())
+            })();
+            match result {
+                Ok(()) => stats.ok += 1,
+                Err(e) => stats.fail(&name, &e),
+            }
+            match header.skip() {
+                Ok(a) => archive = a,
+                Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
+            }
+        } else {
+            // Read entry bytes ourselves and write them: extract_to passes
+            // the target path through UnRAR's narrow-char API, which
+            // truncates Persian/emoji filenames.
+            match header.read() {
+                Ok((bytes, next)) => {
+                    archive = next;
+                    let result = (|| -> io::Result<()> {
+                        let target = if keep_paths { safe_join_path(dest, &filename)? } else { flat_target(dest, &name)? };
+                        prepare_target(&target)?;
+                        fs::write(&target, &bytes)?;
+                        apply_mode(&target, mode);
+                        println!("{}", target.display());
+                        Ok(())
+                    })();
+                    match result {
+                        Ok(()) => stats.ok += 1,
+                        Err(e) => stats.fail(&name, &e),
+                    }
+                }
+                Err(e) => {
+                    stats.fail(&name, &io::Error::other(e));
+                    // resume after this entry if possible
+                    match rar_reopen_skip(path, index + 1) {
+                        Ok(a) => archive = a,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    if !seen_any && stats.failed == 0 {
+        return Err(bad("no entries found (corrupt or empty RAR archive)"));
+    }
+    if let Err(e) = rar_check_complete(path) {
+        stats.fail("archive", &e);
     }
     Ok(())
 }
 
+fn rar_test(path: &Path) -> io::Result<usize> {
+    rar_check_complete(path)?;
+    let mut archive = rar_open(path)?;
+    let mut files = 0;
+    let mut seen_any = false;
+    let mut stats = Stats::default();
+    let mut index = 0usize;
+    loop {
+        let header = match archive.read_header() {
+            Ok(Some(h)) => h,
+            Ok(None) => break,
+            Err(e) => {
+                stats.fail("archive header", &io::Error::other(e));
+                break;
+            }
+        };
+        seen_any = true;
+        let is_dir = header.entry().is_directory();
+        let name = header.entry().filename.to_string_lossy().into_owned();
+        match header.test() {
+            Ok(next) => {
+                archive = next;
+                if !is_dir { files += 1; }
+                stats.ok += 1;
+            }
+            Err(e) => {
+                stats.fail(&name, &io::Error::other(e));
+                match rar_reopen_skip(path, index + 1) {
+                    Ok(a) => archive = a,
+                    Err(_) => break,
+                }
+            }
+        }
+        index += 1;
+    }
+    if !seen_any && stats.failed == 0 {
+        return Err(bad("no entries found (corrupt or empty RAR archive)"));
+    }
+    stats.finish("test")?;
+    Ok(files)
+}
+
 fn info(path: &Path) -> io::Result<()> {
+    // gather everything first: no partial stdout on garbage input
+    let format = detect(path)?;
+    let entries = list_entries(path)?;
     let meta = fs::metadata(path)?;
     println!("File: {}", path.display());
     println!("Size: {} bytes", meta.len());
-    println!("Format: {:?}", detect(path)?);
-    let entries = list_entries(path)?;
+    println!("Format: {format:?}");
     println!("Entries: {}", entries.len());
     Ok(())
 }
@@ -522,17 +1391,19 @@ fn bench() -> io::Result<()> {
 }
 
 /// Create a self-extracting archive: copy of this executable + appended ZIP.
-/// Our own exe detects the appended ZIP at startup via the sfx-run command;
-/// the produced file is named <name>.sfx.exe and needs `sfx-run` on Windows
-/// association, or simply rename the payload extraction with `rustrar x`.
+/// `rustrar l/x` on the result works via EOCD scanning for the payload.
 fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     if inputs.is_empty() { return Err(bad("sfx needs files to pack")); }
-    let tmp = env::temp_dir().join("rustrar-sfx-payload.zip");
-    create_zip(&tmp, inputs)?;
+    check_create_target(out)?;
+    let entries = collect_entries(out, inputs)?;
+    let tmp = env::temp_dir().join(format!("rustrar-sfx-payload-{}.zip", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    create_zip_entries(&tmp, &entries)?;
     let exe = env::current_exe()?;
     let mut f = File::create(out)?;
     io::copy(&mut File::open(&exe)?, &mut f)?;
     io::copy(&mut File::open(&tmp)?, &mut f)?;
+    let _ = fs::remove_file(&tmp);
     println!("created SFX {}", out.display());
     Ok(())
 }
@@ -575,68 +1446,7 @@ fn join(first: &Path) -> io::Result<()> {
     println!("joined into {base}");
     Ok(())
 }
-
-
-pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
-    let name = archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    if name.ends_with(".7z") {
-        return create_7z(archive, inputs);
-    }
-    if name.contains(".tar") {
-        return create_tar(archive, inputs, &name);
-    }
-    create_zip(archive, inputs)
-}
-
-fn collect_files(inputs: &[String]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for input in inputs {
-        let p = Path::new(input);
-        if p.is_dir() {
-            for e in walkdir::WalkDir::new(p).into_iter().filter_map(|e| e.ok()) {
-                if e.file_type().is_file() { out.push(e.path().to_path_buf()); }
-            }
-        } else {
-            out.push(p.to_path_buf());
-        }
-    }
-    out
-}
-
-fn create_7z(archive: &Path, inputs: &[String]) -> io::Result<()> {
-    let mut writer = sevenz_rust::SevenZWriter::create(archive).map_err(io::Error::other)?;
-    for f in collect_files(inputs) {
-        let entry = sevenz_rust::SevenZArchiveEntry::from_path(&f, f.to_string_lossy().trim_start_matches("./").to_string());
-        writer.push_archive_entry(entry, Some(File::open(&f)?)).map_err(io::Error::other)?;
-    }
-    writer.finish().map_err(io::Error::other)?;
-    println!("created {}", archive.display());
-    Ok(())
-}
-
-fn create_tar(archive: &Path, inputs: &[String], name: &str) -> io::Result<()> {
-    let file = File::create(archive)?;
-    let writer: Box<dyn Write> = if name.ends_with(".gz") {
-        Box::new(flate2::write::GzEncoder::new(file, flate2::Compression::best()))
-    } else if name.ends_with(".bz2") {
-        Box::new(bzip2::write::BzEncoder::new(file, bzip2::Compression::best()))
-    } else if name.ends_with(".xz") {
-        Box::new(xz2::write::XzEncoder::new(file, 9))
-    } else if name.ends_with(".zst") {
-        Box::new(zstd::Encoder::new(file, 19)?.auto_finish())
-    } else {
-        Box::new(file)
-    };
-    let mut builder = tar::Builder::new(writer);
-    for f in collect_files(inputs) {
-        builder.append_path_with_name(&f, f.to_string_lossy().trim_start_matches("./"))?;
-    }
-    builder.finish()?;
-    println!("created {}", archive.display());
-    Ok(())
-}
-
-// ---- v0.3: repair, convert, comment ----
+// ---- repair, convert, comment ----
 
 fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
@@ -684,6 +1494,7 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
             path.with_file_name(format!("{stem}-repaired.zip"))
         }
     };
+    check_create_target(&out_path)?;
     let mut zip = zip::ZipWriter::new(File::create(&out_path)?);
     let level = compression_level();
     let options = if level == 0 {
@@ -845,7 +1656,10 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
         names.sort();
         let prev = env::current_dir()?;
         env::set_current_dir(&tmp)?;
+        let prev_force = env::var("RUSTAR_FORCE").ok();
+        env::set_var("RUSTAR_FORCE", "1");
         let r = create_archive(&output_abs, &names);
+        match prev_force { Some(v) => env::set_var("RUSTAR_FORCE", v), None => env::remove_var("RUSTAR_FORCE") }
         let _ = env::set_current_dir(prev);
         r
     })();
@@ -858,12 +1672,12 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
 pub fn comment(path: &Path, text: Option<&str>) -> io::Result<()> {
     match text {
         None => {
-            let z = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            let z = open_zip(path)?;
             println!("{}", String::from_utf8_lossy(z.comment()));
             Ok(())
         }
         Some(text) => {
-            let mut src = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            let mut src = open_zip(path)?;
             let tmp = path.with_extension("zip.tmp");
             {
                 let mut zip = zip::ZipWriter::new(File::create(&tmp)?);

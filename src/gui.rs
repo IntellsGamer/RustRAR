@@ -80,6 +80,8 @@ impl eframe::App for App {
                         if let Some(out) = rfd::FileDialog::new().add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"]).save_file() {
                             let inputs: Vec<String> =
                                 files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+                            // save dialog already confirmed overwrite
+                            std::env::set_var("RUSTAR_FORCE", "1");
                             self.status = match crate::create_archive(&out, &inputs) {
                                 Ok(()) => format!("Created {}", out.display()),
                                 Err(e) => format!("Create failed: {e}"),
@@ -90,7 +92,7 @@ impl eframe::App for App {
                 if ui.button("Repair...").clicked() {
                     if let Some(p) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).pick_file() {
                         if let Some(out) = rfd::FileDialog::new().add_filter("ZIP", &["zip"]).save_file() {
-                            self.status = match crate::repair(&p, Some(&out)) {
+                            std::env::set_var("RUSTAR_FORCE", "1"); self.status = match crate::repair(&p, Some(&out)) {
                                 Ok(()) => format!("Repaired to {}", out.display()),
                                 Err(e) => format!("Repair failed: {e}"),
                             };
