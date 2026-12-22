@@ -6,3 +6,5 @@ v1.2 part2 branding assets About banner, sign protect stacking, reserved ADS, -p
 v1.3 Morty: queue untouched identity About banner sign protect ADS -p corrupt 7z lzma; new streaming repair rv rc hp password cancel duplicate browse settings menu volume selected unverified, password plaintext permissions audit.
 v1.4 Morty: identity About banner, create a:b rc0 warn, corrupt flip rc0, 7z header, password GUI migrate.
 v1.5 Morty identity blocker links About banner colon corrupt7z.
+v1.6 Morty harness regression 7z stricter CRC list header warning test, identity decision.
+v1.7 Morty VERSION 1.6 prints, 7z split flips, identity.

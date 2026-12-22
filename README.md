@@ -110,13 +110,13 @@ and shipped in the portable package). The version is single-sourced
 from `Cargo.toml`: the exe/DLL version resources, the installer and
 this README all derive from or are checked against it in CI.
 
-`assets/` holds 381 extracted reference files. Only 103 are
-referenced by the code, build or installer: the 100 toolbar PNGs
-(20 buttons x 5 sizes), the banner and logo PNGs, and
-`rustrar.ico`. The other 278 (266 `.bin` dialog/accelerator/cursor
-dumps, 11 PNGs and `manifest.json`) are unreferenced reference
-material kept for UI-parity work: they are not embedded in or shipped
-with the binaries, and the MIT license does not cover them — they
-are not RustRAR's to license or redistribute as its own.
+`assets/` holds only the 103 extracted files referenced by the
+code, build or installer: the 100 toolbar PNGs (20 buttons x 5
+sizes), the banner and logo PNGs, and `rustrar.ico`. The 278
+unreferenced reference dumps (dialog/accelerator/cursor/string
+templates and unused PNGs) were removed from the repository in
+1.8.0; they remain in earlier git history. The MIT license does
+not cover the extracted artwork — it is not RustRAR's to license
+or redistribute as its own.
 
-Version 1.7.0.
+Version 1.8.0.

@@ -1537,10 +1537,18 @@ fn detect(path: &Path) -> io::Result<Format> {
     Err(bad("unknown archive format"))
 }
 
-/// Verify the 7z signature header: start-header CRC, next-header
-/// bounds and next-header CRC. A corrupt header must fail listing
-/// instead of returning partial/empty results with rc 0.
-fn validate_7z_header(path: &Path) -> io::Result<()> {
+/// Result of checking a 7z signature header. WinRAR/7-Zip treat a
+/// header CRC mismatch or data after the end of the archive as a
+/// warning: the archive still lists/extracts, with the warning shown
+/// and (for CRC damage) a nonzero exit. Hard errors are only the
+/// unparseable cases (truncated, not 7z, header past end of file).
+struct SevenZCheck {
+    warnings: Vec<String>,
+    /// A CRC mismatch: data is damaged even if it still parses.
+    corrupt: bool,
+}
+
+fn check_7z_header(path: &Path) -> io::Result<SevenZCheck> {
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
     if len < 32 {
@@ -1551,12 +1559,14 @@ fn validate_7z_header(path: &Path) -> io::Result<()> {
     if !head.starts_with(b"7z\xbc\xaf\x27\x1c") {
         return Err(bad("not a 7z archive"));
     }
+    let mut check = SevenZCheck { warnings: Vec::new(), corrupt: false };
     if head[6] != 0 || head[7] > 4 {
-        return Err(bad("corrupt 7z archive (unsupported signature version)"));
+        check.warnings.push("unsupported 7z signature version".to_string());
     }
     let stored_start_crc = u32::from_le_bytes(head[8..12].try_into().unwrap());
     if crc32(&head[12..32]) != stored_start_crc {
-        return Err(bad("corrupt 7z archive (signature header CRC mismatch)"));
+        check.warnings.push("7z signature header CRC mismatch".to_string());
+        check.corrupt = true;
     }
     let next_off = u64::from_le_bytes(head[12..20].try_into().unwrap());
     let next_size = u64::from_le_bytes(head[20..28].try_into().unwrap());
@@ -1573,12 +1583,26 @@ fn validate_7z_header(path: &Path) -> io::Result<()> {
     let mut next = vec![0u8; next_size as usize];
     f.read_exact(&mut next)?;
     if crc32(&next) != next_crc {
-        return Err(bad("corrupt 7z archive (next header CRC mismatch)"));
+        check.warnings.push("7z next header CRC mismatch".to_string());
+        check.corrupt = true;
     }
-    // Nothing may follow the next header except our own sign/recovery
-    // trailers (stripped by effective_zip_len despite the name).
+    // Data after the next header (other than our own sign/recovery
+    // trailers, stripped by effective_zip_len despite the name) is a
+    // warning, not corruption: appended junk must not block listing,
+    // testing or extracting an otherwise intact archive.
     if end != effective_zip_len(path, len) {
-        return Err(bad("corrupt 7z archive (trailing data after header)"));
+        check.warnings.push("There are some data after the end of archive".to_string());
+    }
+    Ok(check)
+}
+
+/// Gate for operations other than listing: hard errors only, with
+/// recoverable damage reported as warnings while the operation
+/// proceeds (the decoder's own CRC checks still catch bad data).
+fn validate_7z_header(path: &Path) -> io::Result<()> {
+    let check = check_7z_header(path)?;
+    for w in &check.warnings {
+        eprintln!("warning: {w}");
     }
     Ok(())
 }
@@ -1623,6 +1647,52 @@ fn validate_7z_packed(path: &Path, archive: &sevenz_rust::Archive) -> io::Result
             .ok_or_else(|| bad("corrupt 7z archive (pack size overflow)"))?;
     }
     Ok(())
+}
+
+/// Entry list for a 7z archive, recovering from header CRC damage:
+/// sevenz-rust refuses to open on a next-header CRC mismatch, but
+/// WinRAR lists such archives with a warning. On open failure with
+/// a corrupt header, retry once on a temp copy whose signature CRCs
+/// are recomputed (the header bytes themselves are untouched, so a
+/// genuinely garbled header still fails to parse).
+fn sevenz_archive_files(
+    path: &Path,
+) -> io::Result<Vec<sevenz_rust::SevenZArchiveEntry>> {
+    match sevenz_rust::SevenZReader::open(path, sevenz_password()) {
+        Ok(reader) => Ok(reader.archive().files.clone()),
+        Err(e) => {
+            let check = check_7z_header(path)?;
+            if !check.corrupt {
+                return Err(io::Error::other(e));
+            }
+            let mut src = File::open(path)?;
+            let mut head = [0u8; 32];
+            src.read_exact(&mut head)?;
+            let next_off = u64::from_le_bytes(head[12..20].try_into().unwrap());
+            let next_size = u64::from_le_bytes(head[20..28].try_into().unwrap());
+            if next_size > 64 * 1024 * 1024 {
+                return Err(io::Error::other(e));
+            }
+            src.seek(SeekFrom::Start(32 + next_off))?;
+            let mut next = vec![0u8; next_size as usize];
+            src.read_exact(&mut next)?;
+            head[28..32].copy_from_slice(&crc32(&next).to_le_bytes());
+            let start_crc = crc32(&head[12..32]);
+            head[8..12].copy_from_slice(&start_crc.to_le_bytes());
+            let (tmp_path, mut tmp) = unique_temp_file("rustrar-7z-repair", ".7z")?;
+            let result = (|| -> io::Result<Vec<sevenz_rust::SevenZArchiveEntry>> {
+                tmp.write_all(&head)?;
+                src.seek(SeekFrom::Start(32))?;
+                copy_cancel(&mut src, &mut tmp)?;
+                drop(tmp);
+                let reader = sevenz_rust::SevenZReader::open(&tmp_path, sevenz_password())
+                    .map_err(io::Error::other)?;
+                Ok(reader.archive().files.clone())
+            })();
+            let _ = fs::remove_file(&tmp_path);
+            result
+        }
+    }
 }
 
 
@@ -1737,7 +1807,7 @@ fn check_volume_path(path: &Path) -> io::Result<()> {
 fn archive_looks_complete(path: &Path) -> bool {
     match detect(path) {
         Ok(Format::Zip) => zip_cd_entries(path).is_ok(),
-        Ok(Format::SevenZ) => validate_7z_header(path).is_ok(),
+        Ok(Format::SevenZ) => check_7z_header(path).map(|c| !c.corrupt).unwrap_or(false),
         Ok(Format::Rar) => rar_check_complete(path).is_ok(),
         Ok(_) => true,
         Err(_) => false,
@@ -2277,12 +2347,20 @@ fn list(path: &Path) -> io::Result<()> {
             verify_zip_payloads(path, &records)?;
         }
         Format::SevenZ => {
-            validate_7z_header(path)?;
-            let reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
-                .map_err(io::Error::other)?;
-            validate_7z_packed(path, reader.archive())?;
+            // List first, warn after (WinRAR behavior): a packed-data
+            // or header CRC flip must not hide the entry list, but it
+            // still exits nonzero. Trailing data alone warns, rc 0.
+            let check = check_7z_header(path)?;
+            let (files, packed) =
+                match sevenz_rust::SevenZReader::open(path, sevenz_password()) {
+                    Ok(reader) => {
+                        let packed = validate_7z_packed(path, reader.archive());
+                        (reader.archive().files.clone(), packed)
+                    }
+                    Err(_) => (sevenz_archive_files(path)?, Ok(())),
+                };
             let mut count = 0;
-            for entry in &reader.archive().files {
+            for entry in &files {
                 if is_sevenz_pad(entry.name()) {
                     continue;
                 }
@@ -2290,6 +2368,13 @@ fn list(path: &Path) -> io::Result<()> {
                 if !entry.is_directory() { count += 1; }
             }
             println!("{count} files");
+            for w in &check.warnings {
+                eprintln!("warning: {w}");
+            }
+            packed?;
+            if check.corrupt {
+                return Err(bad("corrupt 7z archive (header CRC mismatch)"));
+            }
         }
         f if is_tar(f) => {
             let mut ar = tar::Archive::new(tar_reader(path, f)?);
@@ -4756,10 +4841,21 @@ pub fn list_entry_infos_verified(path: &Path) -> io::Result<Vec<EntryInfo>> {
 }
 
 pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
+    list_entry_infos_inner(path, true).map(|(infos, _)| infos)
+}
+
+/// Strict listing (GUI) fails on CRC damage. Lenient listing (CLI
+/// list modes) returns the entries plus a corruption message to
+/// report after printing, WinRAR-style; warnings print immediately.
+fn list_entry_infos_inner(
+    path: &Path,
+    strict: bool,
+) -> io::Result<(Vec<EntryInfo>, Option<String>)> {
     check_volume_path(path)?;
     if volume_parts(path).is_some() {
-        return with_archive(path, list_entry_infos);
+        return with_archive(path, |p| list_entry_infos_inner(p, strict));
     }
+    let mut corrupt_msg: Option<String> = None;
     let mut out = Vec::new();
     match detect(path)? {
         Format::Zip => {
@@ -4778,11 +4874,37 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
             }
         }
         Format::SevenZ => {
-            validate_7z_header(path)?;
-            let reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
-                .map_err(io::Error::other)?;
-            validate_7z_packed(path, reader.archive())?;
-            for (index, entry) in reader.archive().files.iter().enumerate() {
+            // Strict (GUI) listing: CRC damage fails the open,
+            // trailing data alone does not. Lenient (CLI) listing
+            // returns entries plus the corruption to report after.
+            let check = check_7z_header(path)?;
+            for w in &check.warnings {
+                eprintln!("warning: {w}");
+            }
+            if check.corrupt {
+                if strict {
+                    return Err(bad("corrupt 7z archive (header CRC mismatch)"));
+                }
+                corrupt_msg = Some("corrupt 7z archive (header CRC mismatch)".to_string());
+            }
+            let files = match sevenz_rust::SevenZReader::open(path, sevenz_password()) {
+                Ok(reader) => {
+                    if let Err(e) = validate_7z_packed(path, reader.archive()) {
+                        if strict {
+                            return Err(e);
+                        }
+                        corrupt_msg = Some(e.to_string());
+                    }
+                    reader.archive().files.clone()
+                }
+                Err(e) => {
+                    if strict {
+                        return Err(io::Error::other(e));
+                    }
+                    sevenz_archive_files(path)?
+                }
+            };
+            for (index, entry) in files.iter().enumerate() {
                 if is_sevenz_pad(entry.name()) {
                     continue; // -hp header padding, not a real entry
                 }
@@ -4856,7 +4978,7 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
             ));
         }
     }
-    Ok(out)
+    Ok((out, corrupt_msg))
 }
 
 pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
@@ -8137,7 +8259,7 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
     if mode == ListMode::Normal {
         return list(path);
     }
-    let entries = list_entry_infos(path)?;
+    let (entries, corrupt_msg) = list_entry_infos_inner(path, false)?;
     let files: Vec<&EntryInfo> = entries.iter().filter(|e| !e.is_dir).collect();
     match mode {
         ListMode::Bare => {
@@ -8226,6 +8348,9 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
             println!("{shown} entries, {total} bytes unpacked");
         }
         ListMode::Normal => unreachable!(),
+    }
+    if let Some(msg) = corrupt_msg {
+        return Err(bad(&msg));
     }
     Ok(())
 }
@@ -10411,6 +10536,36 @@ mod tests {
         let mut out = Vec::new();
         copy_entry_by_index(&sevenz_path, infos[1].index, &mut out).unwrap();
         assert_eq!(out, b"second-duplicate");
+
+        // 7z warning semantics: trailing data lists clean (warning
+        // only); packed/header CRC damage fails strict listing but
+        // lenient listing still returns entries plus the corruption.
+        let clean7z = fs::read(&sevenz_path).unwrap();
+        let trailing7z = dir.join("trailing.7z");
+        let mut bytes = clean7z.clone();
+        bytes.extend_from_slice(b"GARBAGE");
+        fs::write(&trailing7z, &bytes).unwrap();
+        assert_eq!(list_entry_infos(&trailing7z).unwrap().len(), 2);
+        assert!(check_7z_header(&trailing7z).map(|c| !c.corrupt).unwrap_or(false));
+
+        let packed7z = dir.join("packed-flip.7z");
+        let mut bytes = clean7z.clone();
+        bytes[40] ^= 0xff;
+        fs::write(&packed7z, &bytes).unwrap();
+        assert!(list_entry_infos(&packed7z).is_err());
+        let (infos, corrupt) = list_entry_infos_inner(&packed7z, false).unwrap();
+        assert_eq!(infos.len(), 2);
+        assert!(corrupt.is_some());
+
+        let header7z = dir.join("header-flip.7z");
+        let mut bytes = clean7z;
+        let last = bytes.len() - 5;
+        bytes[last] ^= 0xff;
+        fs::write(&header7z, &bytes).unwrap();
+        assert!(list_entry_infos(&header7z).is_err());
+        let (infos, corrupt) = list_entry_infos_inner(&header7z, false).unwrap();
+        assert_eq!(infos.len(), 2);
+        assert!(corrupt.is_some());
 
         let rar_path = dir.join("dup.rar");
         let f1 = dir.join("one.bin");

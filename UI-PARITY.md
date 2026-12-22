@@ -5,7 +5,7 @@ All assets extracted from `WinRAR.exe` PE resources with a written parser
 (pefile + custom MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
 Personal use only.
 
-## Extracted resources (assets/, 379 files, 822,193 bytes)
+## Extracted resources (originally 379 files; assets/ now holds only the 103 referenced files, unreferenced dumps removed in 1.8.0)
 
 | Type | Count | Notes |
 |---|---|---|
