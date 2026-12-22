@@ -1,0 +1,37 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --release
+      - name: Test CLI
+        shell: pwsh
+        run: |
+          .\target\release\rustrar.exe a test.zip Cargo.toml
+          .\target\release\rustrar.exe l test.zip
+          .\target\release\rustrar.exe t test.zip
+      - name: Portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory portable | Out-Null
+          Copy-Item target\release\rustrar.exe portable\
+          Copy-Item README.md portable\
+          Compress-Archive portable\* RustRAR-Portable.zip
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: '& "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustRAR-windows
+          path: |
+            RustRAR-Portable.zip
+            RustRAR-Setup.exe

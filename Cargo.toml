@@ -1,0 +1,24 @@
+[package]
+name = "rustrar"
+version = "0.1.0"
+edition = "2021"
+description = "Personal clean-room archiver in Rust, behavior modeled on WinRAR evaluation copy"
+license = "MIT"
+
+[dependencies]
+zip = { version = "2", features = ["deflate", "bzip2", "zstd", "xz", "aes-crypto"] }
+flate2 = "1"
+tar = "0.4"
+bzip2 = "0.4"
+xz2 = "0.1"
+zstd = "0.13"
+sevenz-rust = "0.6"
+walkdir = "2"
+eframe = "0.29"
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
