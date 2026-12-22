@@ -5412,7 +5412,7 @@ fn open_archive(app: *mut App, path: PathBuf) {
         let path_worker = path.clone();
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Opening archive", move |_cancel| {
-            let result = crate::list_entry_infos(&path_worker)
+            let result = crate::list_entry_infos_verified(&path_worker)
                 .map_err(|e| e.to_string());
             if let Ok(mut s) = slot_worker.lock() {
                 *s = Some(result);

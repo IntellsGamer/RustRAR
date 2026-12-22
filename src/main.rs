@@ -2274,19 +2274,7 @@ fn list(path: &Path) -> io::Result<()> {
                 println!("{:>12} {:>12}  {}", rec.uncomp, rec.comp, sanitize_display(&rec.name));
             }
             println!("{files} files");
-            // A corrupt archive must not list with rc 0: verify CRCs
-            // by streaming decompression (discarded). Encrypted
-            // entries without a password and unsupported methods are
-            // metadata-only, as in WinRAR.
-            for rec in &records {
-                if rec.is_dir || !matches!(rec.method, 0 | 8 | 12 | 14 | 93 | 95 | 99) {
-                    continue;
-                }
-                if rec.flags & 0x01 != 0 && !(rec.method == 99 && password().is_some()) {
-                    continue;
-                }
-                copy_zip_raw_entry(path, rec, io::sink())?;
-            }
+            verify_zip_payloads(path, &records)?;
         }
         Format::SevenZ => {
             validate_7z_header(path)?;
@@ -4736,6 +4724,35 @@ fn fmt_dos_time(time: u16, date: u16) -> String {
     let (y, m, d) = (((date >> 9) & 0x7f) as u32 + 1980, (date >> 5) & 0xf, date & 0x1f);
     let (hh, mm) = ((time >> 11) & 0x1f, (time >> 5) & 0x3f);
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+/// Verify ZIP entry payloads by streaming decompression (discarded),
+/// checking CRC and size. Encrypted entries without a password and
+/// unsupported methods are metadata-only, as in WinRAR.
+fn verify_zip_payloads(path: &Path, records: &[ZipCdRecord]) -> io::Result<()> {
+    for rec in records {
+        if rec.is_dir || !matches!(rec.method, 0 | 8 | 12 | 14 | 93 | 95 | 99) {
+            continue;
+        }
+        if rec.flags & 0x01 != 0 && !(rec.method == 99 && password().is_some()) {
+            continue;
+        }
+        copy_zip_raw_entry(path, rec, io::sink())?;
+    }
+    Ok(())
+}
+
+/// list_entry_infos plus payload CRC verification for ZIP, so a
+/// corrupt-payload archive fails to open in the GUI instead of
+/// listing clean and only failing at extract/test time. Other
+/// formats already validate on list (7z packed CRCs, tar/stream
+/// decode, RAR completeness).
+pub fn list_entry_infos_verified(path: &Path) -> io::Result<Vec<EntryInfo>> {
+    let infos = list_entry_infos(path)?;
+    if volume_parts(path).is_none() && matches!(detect(path)?, Format::Zip) {
+        verify_zip_payloads(path, &zip_cd_records(path)?)?;
+    }
+    Ok(infos)
 }
 
 pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
@@ -10349,6 +10366,16 @@ mod tests {
         copy_entry_by_index(&archive, infos[0].index, &mut out).unwrap();
         assert_eq!(out, b"first");
         assert!(copy_entry_by_index(&archive, 99, &mut Vec::new()).is_err());
+        // GUI verified listing: clean archive passes, payload-corrupt
+        // copy still lists metadata but fails verified listing.
+        assert_eq!(list_entry_infos_verified(&archive).unwrap().len(), 2);
+        let corrupt = dir.join("corrupt.zip");
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let pos = bytes.windows(5).position(|w| w == b"first").unwrap();
+        bytes[pos] ^= 0xFF;
+        std::fs::write(&corrupt, &bytes).unwrap();
+        assert!(list_entry_infos(&corrupt).is_ok());
+        assert!(list_entry_infos_verified(&corrupt).is_err());
 
         // Same for tar, 7z and rar duplicates.
         let tar_path = dir.join("dup.tar");

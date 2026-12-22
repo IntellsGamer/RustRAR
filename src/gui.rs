@@ -1515,7 +1515,7 @@ impl App {
             self.cleanup_view_temps();
         }
         let snapshot = self.env_snapshot(&[]);
-        let listed = with_env(&snapshot, || crate::list_entry_infos(&path));
+        let listed = with_env(&snapshot, || crate::list_entry_infos_verified(&path));
         match listed {
             Ok(entries) => {
                 self.status = format!("{} entries", entries.len());
