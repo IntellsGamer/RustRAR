@@ -103,6 +103,9 @@ pub struct App {
     extract_dest: String,
     extract_update_mode: usize,
     extract_keep_broken: bool,
+    job: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>, std::time::Instant)>,
+    settings_dirty_since: Option<std::time::Instant>,
+    wizard_confirm_overwrite: bool,
 }
 
 impl Default for App {
@@ -116,7 +119,9 @@ impl Default for App {
             archive: None,
             entries: Vec::new(),
             status: "Ready".into(),
-            password: String::new(),
+            // Inherited env password is shown (masked) in the field,
+            // never applied silently behind an empty field.
+            password: std::env::var("RUSTAR_PASSWORD").unwrap_or_default(),
             level: settings.level,
             method: settings.method.clone(),
             solid: settings.solid,
@@ -153,6 +158,9 @@ impl Default for App {
             extract_dest: String::new(),
             extract_update_mode: 0,
             extract_keep_broken: false,
+            job: None,
+            settings_dirty_since: None,
+            wizard_confirm_overwrite: false,
         }
     }
 }
@@ -164,7 +172,14 @@ impl App {
         app
     }
 
-    fn save_settings(&self) {
+    fn save_settings(&mut self) {
+        // Debounced: mark dirty, flushed from update() after 800 ms
+        // (previously every password keystroke wrote the config file).
+        self.settings_dirty_since = Some(std::time::Instant::now());
+    }
+    fn flush_settings(&mut self) {
+        if self.settings_dirty_since.is_none() { return; }
+        self.settings_dirty_since = None;
         let _ = crate::save_settings(&crate::Settings {
             level: self.level,
             overwrite: self.overwrite_mode == "overwrite",
@@ -174,6 +189,49 @@ impl App {
             solid: self.solid,
             overwrite_mode: self.overwrite_mode.clone(),
         });
+    }
+
+    fn spawn_job(&mut self, label: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        if self.job.is_some() {
+            self.status = "Another operation is running".into();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(work()); });
+        self.job = Some((label.to_string(), rx, std::time::Instant::now()));
+        self.status = format!("{label}...");
+    }
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let done = match &self.job {
+            Some((_, rx, _)) => match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                    None
+                }
+                Err(_) => Some(Err("operation thread died".into())),
+            },
+            None => None,
+        };
+        if let Some(result) = done {
+            self.job = None;
+            match result {
+                Ok(msg) if msg.starts_with("OPEN:") => {
+                    let path = PathBuf::from(&msg[5..]);
+                    self.status = format!("Created {}", path.display());
+                    self.open(path);
+                }
+                Ok(msg) => self.status = msg,
+                Err(e) => self.status = e,
+            }
+        }
+        if let Some(t) = self.settings_dirty_since {
+            if t.elapsed() > std::time::Duration::from_millis(800) {
+                self.flush_settings();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -187,7 +245,15 @@ impl App {
                 self.search.clear();
                 self.selected.clear();
             }
-            Err(e) => self.status = format!("Cannot open {}: {e}", path.display()),
+            Err(e) => {
+                // Never leave the previous archive loaded on failure:
+                // Extract/Test would silently act on the old archive.
+                self.archive = None;
+                self.entries.clear();
+                self.selected.clear();
+                self.current_dir.clear();
+                self.status = format!("Cannot open {}: {e}", path.display());
+            }
         }
     }
 
@@ -213,10 +279,10 @@ impl App {
     fn extract_here(&mut self) {
         if let Some(p) = self.archive.clone() {
             let dest = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-            self.status = match crate::extract(&p, dest, true) {
-                Ok(()) => "Extracted".into(),
-                Err(e) => format!("Extract failed: {e}"),
-            };
+            self.spawn_job("Extracting", move || {
+                crate::extract(&p, dest, true).map(|()| "Extracted".into())
+                    .map_err(|e| format!("Extract failed: {e}"))
+            });
         }
     }
 
@@ -224,19 +290,19 @@ impl App {
         if let (Some(p), Some(dest)) =
             (self.archive.clone(), rfd::FileDialog::new().pick_folder())
         {
-            self.status = match crate::extract(&p, dest, true) {
-                Ok(()) => "Extracted".into(),
-                Err(e) => format!("Extract failed: {e}"),
-            };
+            self.spawn_job("Extracting", move || {
+                crate::extract(&p, dest, true).map(|()| "Extracted".into())
+                    .map_err(|e| format!("Extract failed: {e}"))
+            });
         }
     }
 
     fn test_archive(&mut self) {
         if let Some(p) = self.archive.clone() {
-            self.status = match crate::test(&p) {
-                Ok(()) => "Archive OK".into(),
-                Err(e) => format!("Test failed: {e}"),
-            };
+            self.spawn_job("Testing", move || {
+                crate::test(&p).map(|()| "Archive OK".into())
+                    .map_err(|e| format!("Test failed: {e}"))
+            });
         }
     }
 
@@ -337,10 +403,10 @@ impl App {
 
     fn scan(&mut self) {
         if let Some(p) = self.archive.clone() {
-            self.status = match crate::scan_archive(&p) {
-                Ok(()) => "Scan clean".into(),
-                Err(e) => format!("Scan: {e}"),
-            };
+            self.spawn_job("Scanning", move || {
+                crate::scan_archive(&p).map(|()| "Scan clean".into())
+                    .map_err(|e| format!("Scan: {e}"))
+            });
         }
     }
 
@@ -385,13 +451,11 @@ impl App {
             let inputs: Vec<String> =
                 files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
             std::env::set_var("RUSTAR_FORCE", "1");
-            self.status = match crate::create_archive(&out, &inputs) {
-                Ok(()) => format!("Created {}", out.display()),
-                Err(e) => format!("Create failed: {e}"),
-            };
-            if self.status.starts_with("Created") {
-                self.open(out);
-            }
+            self.spawn_job("Creating archive", move || {
+                crate::create_archive(&out, &inputs)
+                    .map(|()| format!("OPEN:{}", out.display()))
+                    .map_err(|e| format!("Create failed: {e}"))
+            });
         }
     }
 
@@ -410,6 +474,19 @@ impl App {
             });
             return rows;
         }
+        // One pass folder totals (was O(n^2) rescanning per folder).
+        let mut folder_totals: HashMap<String, (u64, u64, bool)> = HashMap::new();
+        for x in &self.entries {
+            if x.is_dir { continue; }
+            if let Some(rest) = x.name.strip_prefix(self.current_dir.as_str()) {
+                if let Some((dir, _)) = rest.split_once('/') {
+                    let full = format!("{}{dir}/", self.current_dir);
+                    let e = folder_totals.entry(full).or_insert((0, 0, false));
+                    e.0 += x.size;
+                    if let Some(pk) = x.packed { e.1 += pk; e.2 = true; }
+                }
+            }
+        }
         let mut rows: Vec<EntryInfo> = Vec::new();
         let mut seen_dirs: HashSet<String> = HashSet::new();
         for e in &self.entries {
@@ -424,18 +501,7 @@ impl App {
                 Some((dir, _)) => {
                     let full = format!("{}{dir}/", self.current_dir);
                     if seen_dirs.insert(full.clone()) {
-                        let mut size = 0u64;
-                        let mut packed = 0u64;
-                        let mut any_packed = false;
-                        for x in &self.entries {
-                            if !x.is_dir && x.name.starts_with(&full) {
-                                size += x.size;
-                                if let Some(pk) = x.packed {
-                                    packed += pk;
-                                    any_packed = true;
-                                }
-                            }
-                        }
+                        let (size, packed, any_packed) = folder_totals.get(&full).copied().unwrap_or((0, 0, false));
                         let mut row = EntryInfo::basic(full, size, true);
                         if any_packed {
                             row.packed = Some(packed);
@@ -460,22 +526,20 @@ impl App {
     }
 
     fn selected_totals(&self) -> (usize, u64) {
-        let mut count = 0;
+        // Dedupe by entry: selecting a folder AND a file inside it
+        // must not double-count the file.
+        let mut counted: HashSet<&str> = HashSet::new();
         let mut total = 0u64;
-        for name in &self.selected {
-            if name.ends_with('/') {
-                for e in &self.entries {
-                    if !e.is_dir && e.name.starts_with(name.as_str()) {
-                        count += 1;
-                        total += e.size;
-                    }
-                }
-            } else if let Some(e) = self.entries.iter().find(|e| &e.name == name) {
-                count += 1;
+        for e in &self.entries {
+            if e.is_dir { continue; }
+            let hit = self.selected.iter().any(|name| {
+                if name.ends_with('/') { e.name.starts_with(name.as_str()) } else { &e.name == name }
+            });
+            if hit && counted.insert(e.name.as_str()) {
                 total += e.size;
             }
         }
-        (count, total)
+        (counted.len(), total)
     }
 
     fn go_up(&mut self) {
@@ -824,6 +888,7 @@ fn apply_light_theme(ctx: &egui::Context) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_light_theme(ctx);
+        self.poll_job(ctx);
 
         // window title like WinRAR: "<archive> - RustRAR"
         let title = match &self.archive {
@@ -1095,6 +1160,16 @@ impl eframe::App for App {
                     } else {
                         ui.label(&self.status);
                     }
+                    if let Some((label, _, started)) = &self.job {
+                        ui.spinner();
+                        ui.label(format!("{label} ({:.0}s)", started.elapsed().as_secs_f32()));
+                        if ui.button("Cancel").clicked() {
+                            // Abandon the result; UI stays responsive and
+                            // the worker finishes detached in background.
+                            self.job = None;
+                            self.status = "Cancelled (operation abandoned)".into();
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(p) = &self.archive {
                             let total: u64 =
@@ -1194,7 +1269,10 @@ impl eframe::App for App {
                             }
                         });
                     }
-                    for (idx, row) in rows.iter().enumerate() {
+                    if rows.len() > 5000 {
+                        ui.label(format!("Showing first 5000 of {} entries (use Find to narrow)", rows.len()));
+                    }
+                    for (idx, row) in rows.iter().take(5000).enumerate() {
                         let display = if self.search.is_empty() {
                             row.name
                                 .strip_prefix(self.current_dir.as_str())
@@ -1922,7 +2000,15 @@ impl App {
                             }
                         });
                         ui.label(&self.wizard_estimate);
-                        if ui.button("Create archive").clicked() {
+                        let out_exists = PathBuf::from(self.wizard_out.trim()).exists();
+                        let create_label = if out_exists && !self.wizard_confirm_overwrite {
+                            "Overwrite existing archive?"
+                        } else { "Create archive" };
+                        if ui.button(create_label).clicked() {
+                            if out_exists && !self.wizard_confirm_overwrite {
+                                self.wizard_confirm_overwrite = true;
+                                self.status = "Archive exists; click again to overwrite".into();
+                            } else {
                             let inputs: Vec<String> = self
                                 .wizard_files
                                 .iter()
@@ -1930,13 +2016,13 @@ impl App {
                                 .collect();
                             let out = PathBuf::from(self.wizard_out.trim());
                             std::env::set_var("RUSTAR_FORCE", "1");
-                            self.status = match crate::create_archive(&out, &inputs) {
-                                Ok(()) => format!("Created {}", out.display()),
-                                Err(e) => format!("Create failed: {e}"),
-                            };
-                            if self.status.starts_with("Created") {
-                                self.wizard = false;
-                                self.open(out);
+                            self.wizard = false;
+                            self.wizard_confirm_overwrite = false;
+                            self.spawn_job("Creating archive", move || {
+                                crate::create_archive(&out, &inputs)
+                                    .map(|()| format!("OPEN:{}", out.display()))
+                                    .map_err(|e| format!("Create failed: {e}"))
+                            });
                             }
                         }
                     }
