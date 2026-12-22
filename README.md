@@ -7,13 +7,20 @@ WinRAR 7.30 evaluation copy analyzed with REA + Ghidra; all code original.
 - GUI: run `rustrar.exe`, or double-click an archive after installing.
 - CLI: `rustrar l|x|e|a|t <archive> ...`, plus `repair`, `protect`,
   `hash`, `convert`, `comment`, `split`/`join`, `sfx`, `bench`, `info`,
-  `d` delete, `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`.
+  `d` delete, `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`,
+  `scan` (run configured `scan_cmd` per extracted file, `%f` = path),
+  `lock`/`unlock` (ZIP comment marker; modification commands refuse).
   Options: `-p<password>` (ZIP AES-256, 7z AES-256; tar refuses),
-  `-0`..`-9` compression level (0 = store), `-f`/`--force` overwrite.
+  `-0`..`-9` compression level (0 = store), `-f`/`--force` overwrite,
+  `--method store|deflate|bzip2|xz|zstd|lzma2` where the format supports
+  it, `--solid` for 7z, `-v<size>` volume splitting (`out.zip.001`...,
+  reassembled transparently on list/test/extract; `.part1.rar` native),
+  `-ep`/`-ep1` path modes, `-o+`/`-o-`/`-or` overwrite modes.
 - GUI: archive manager with folder navigation (double-click, Up,
   breadcrumb), search filter, selection totals, drag-and-drop
   open/create, Ctrl+O/Ctrl+E, password field, compression level
-  slider, overwrite toggle, Repair and Convert buttons. Settings
+  slider, method dropdown, solid toggle, overwrite-mode dropdown,
+  Scan, Repair and Convert buttons. Settings
   persist to `~/.config/rustrar/config.toml` (or `rustrar.toml`
   next to the exe for portable mode); the password itself is never
   saved, only whether one was set.
@@ -54,4 +61,4 @@ that falls back to local-header scanning.
 `rustrar hash <archive>` prints the SHA-256 of each entry's
 uncompressed contents plus a combined digest.
 
-Version 0.6.0.
+Version 0.7.0.

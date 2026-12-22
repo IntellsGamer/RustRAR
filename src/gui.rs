@@ -10,7 +10,10 @@ pub struct App {
     status: String,
     password: String,
     level: i64,
-    overwrite: bool,
+    method: String,
+    solid: bool,
+    overwrite_mode: String,
+    scan_cmd: String,
     /// Folder currently shown inside the archive, "" = root, else "a/b/".
     current_dir: String,
     search: String,
@@ -21,13 +24,19 @@ impl Default for App {
     fn default() -> Self {
         let settings = crate::load_settings();
         std::env::set_var("RUSTAR_LEVEL", settings.level.to_string());
+        std::env::set_var("RUSTAR_METHOD", &settings.method);
+        std::env::set_var("RUSTAR_SOLID", if settings.solid { "1" } else { "0" });
+        std::env::set_var("RUSTAR_OVERWRITE", &settings.overwrite_mode);
         Self {
             archive: None,
             entries: Vec::new(),
             status: "Open an archive, or drop files here".into(),
             password: String::new(),
             level: settings.level,
-            overwrite: settings.overwrite,
+            method: settings.method.clone(),
+            solid: settings.solid,
+            overwrite_mode: settings.overwrite_mode.clone(),
+            scan_cmd: settings.scan_cmd.clone(),
             current_dir: String::new(),
             search: String::new(),
             selected: HashSet::new(),
@@ -45,8 +54,12 @@ impl App {
     fn save_settings(&self) {
         let _ = crate::save_settings(&crate::Settings {
             level: self.level,
-            overwrite: self.overwrite,
+            overwrite: self.overwrite_mode == "overwrite",
             has_password: !self.password.is_empty(),
+            scan_cmd: self.scan_cmd.clone(),
+            method: self.method.clone(),
+            solid: self.solid,
+            overwrite_mode: self.overwrite_mode.clone(),
         });
     }
 
@@ -266,6 +279,14 @@ impl eframe::App for App {
                         };
                     }
                 }
+                if ui.button("Scan").on_hover_text("Run configured scan_cmd on extracted files").clicked() {
+                    if let Some(p) = self.archive.clone() {
+                        self.status = match crate::scan_archive(&p) {
+                            Ok(()) => "Scan clean".into(),
+                            Err(e) => format!("Scan: {e}"),
+                        };
+                    }
+                }
                 if ui.button("Create archive...").clicked() {
                     if let Some(files) = rfd::FileDialog::new().pick_files() {
                         self.create_from(files);
@@ -316,9 +337,45 @@ impl eframe::App for App {
                     std::env::set_var("RUSTAR_LEVEL", self.level.to_string());
                     self.save_settings();
                 }
-                if ui.checkbox(&mut self.overwrite, "Overwrite existing files").changed() {
+                ui.label("Method:");
+                let method_label = if self.method.is_empty() { "default" } else { self.method.as_str() };
+                egui::ComboBox::from_id_salt("method")
+                    .selected_text(method_label)
+                    .show_ui(ui, |ui| {
+                        for m in ["", "store", "deflate", "bzip2", "xz", "zstd", "lzma2"] {
+                            let label = if m.is_empty() { "default" } else { m };
+                            if ui.selectable_value(&mut self.method, m.to_string(), label).changed() {
+                                std::env::set_var("RUSTAR_METHOD", &self.method);
+                                self.save_settings();
+                            }
+                        }
+                    });
+                if ui.checkbox(&mut self.solid, "Solid (7z)").changed() {
+                    std::env::set_var("RUSTAR_SOLID", if self.solid { "1" } else { "0" });
                     self.save_settings();
                 }
+                ui.label("Existing files:");
+                egui::ComboBox::from_id_salt("overwrite_mode")
+                    .selected_text(match self.overwrite_mode.as_str() {
+                        "skip" => "Skip",
+                        "rename" => "Auto-rename",
+                        _ => "Overwrite",
+                    })
+                    .show_ui(ui, |ui| {
+                        for (value, label) in [
+                            ("overwrite", "Overwrite"),
+                            ("skip", "Skip"),
+                            ("rename", "Auto-rename"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut self.overwrite_mode, value.to_string(), label)
+                                .changed()
+                            {
+                                std::env::set_var("RUSTAR_OVERWRITE", &self.overwrite_mode);
+                                self.save_settings();
+                            }
+                        }
+                    });
                 ui.separator();
                 ui.label("Search:");
                 ui.add(
