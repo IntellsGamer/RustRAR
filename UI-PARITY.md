@@ -57,3 +57,6 @@ Personal use only.
   Archive format RAR radio creates ZIP payload. Documented, not hidden.
 - No screenshot verification possible on headless VM (no libxkbcommon-x11);
   visual confirmation needs the Windows build on a real desktop.
+
+## 1.1.0 native Win32
+Windows GUI is native Win32 (src/win32.rs): real menu/ToolbarWindow32/ListView/status bar, Segoe UI 9pt, shell icons, dialog-unit dialogs all tabs working, HiDPI PNG size sets. egui remains non-Windows fallback only. Wine+Xvfb screenshot-verified main window, Extract dialog, Add dialog (screenshots in workspace winrar-rust/screenshots). RAR5 store writer creates real .rar. CLI ch/cw/m/rc/rr/rv/la/va/lb/lt/vb/vt/s/i and switches -mt/-kb/-z/-t/-u/-rr/-sfx/-y/-r/@list/-v units implemented; -hp refuses false header-encryption guarantees.

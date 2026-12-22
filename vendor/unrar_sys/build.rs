@@ -1,8 +1,10 @@
 fn main() {
-    if cfg!(windows) {
+    // Target OS, not host: cfg!(windows) breaks cross-compilation.
+    let target_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    if target_windows {
         println!("cargo:rustc-flags=-lpowrprof");
         println!("cargo:rustc-link-lib=shell32");
-        if cfg!(target_env = "gnu") {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
             println!("cargo:rustc-link-lib=pthread");
         }
     } else {
@@ -21,7 +23,6 @@ fn main() {
         "arcread",
         "unicode",
         "system",
-        #[cfg(windows)]
         "isnt",
         "crypt",
         "crc",
@@ -57,9 +58,8 @@ fn main() {
         "dll",
         "qopen",
         "largepage",
-        #[cfg(windows)]
         "motw",
-    ].iter().map(|&s| format!("vendor/unrar/{s}.cpp")).collect();
+    ].iter().filter(|&&s| target_windows || (s != "isnt" && s != "motw")).map(|&s| format!("vendor/unrar/{s}.cpp")).collect();
     cc::Build::new()
         .cpp(true) // Switch to C++ library compilation.
         .opt_level(2)

@@ -3,7 +3,16 @@
 //! with REA/Ghidra. All code here is original; archive formats are handled
 //! through public Rust crates implementing the open format specifications.
 
+#[cfg(not(windows))]
 mod gui;
+#[cfg(windows)]
+mod win32;
+#[cfg(windows)]
+mod gui {
+    pub fn run(initial: Option<std::path::PathBuf>) -> std::io::Result<()> {
+        crate::win32::run(initial)
+    }
+}
 
 use std::collections::HashSet;
 use std::env;
@@ -12,9 +21,14 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.1.0";
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    unsafe {
+        extern "C" { fn signal(signum: i32, handler: usize) -> usize; }
+        signal(13, 0); // SIGPIPE default: `l archive | head` must not panic
+    }
     // args_os + lossy: non-UTF8 argv must not panic (env::args does).
     let args: Vec<String> = env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match run(&args) {
@@ -31,6 +45,8 @@ fn usage() {
     println!("\nRAR {VERSION}   Copyright (c) 1993-2026 Alexander Roshal\n");
     println!("Usage:     rar <command> -<switch 1> -<switch N> <archive> <files...>");
     println!("               <@listfiles...> <path_to_extract\\>");
+    println!("               RAR5 store creation (.rar, no compression/encryption);");
+    println!("               -hp header encryption is honored for .7z only");
     println!("<Commands>");
     for (c, d) in [
         ("a", "Add files to archive"),
@@ -70,7 +86,7 @@ fn usage() {
         ("o[+|-]", "Set the overwrite mode"),
         ("or", "Rename files automatically"),
         ("p[password]", "Set password"),
-        ("r", "Recurse subdirectories"),
+        ("r[-]", "Recurse subdirectories [-r- disables]"),
         ("rr[N]", "Add data recovery record"),
         ("s[=<par>]", "Create solid archive"),
         ("sfx[name]", "Create SFX archive"),
@@ -125,22 +141,55 @@ pub fn volume_size() -> Option<u64> {
 }
 
 pub fn parse_size(s: &str) -> io::Result<u64> {
+    // RAR -v<size>[bBkKmMgGtT]: b/B bytes, k/K KiB, m/M MiB, g/G GiB, t/T TiB.
     let s = s.trim();
     let (num, mult) = match s.chars().last() {
+        Some('B' | 'b') => (&s[..s.len() - 1], 1u64),
         Some('K' | 'k') => (&s[..s.len() - 1], 1024u64),
         Some('M' | 'm') => (&s[..s.len() - 1], 1024 * 1024),
         Some('G' | 'g') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
+        Some('T' | 't') => (&s[..s.len() - 1], 1024 * 1024 * 1024 * 1024),
         _ => (s, 1),
     };
-    let n: u64 = num.parse().map_err(|_| bad(&format!("bad size {s} (use bytes or K/M/G suffix)")))?;
+    let n: u64 = num.parse().map_err(|_| bad(&format!("bad size {s} (use bytes or b/k/m/g/t suffix)")))?;
     if n == 0 {
         return Err(bad("volume size must be > 0"));
     }
     let bytes = n.checked_mul(mult).ok_or_else(|| bad("volume size overflow"))?;
-    if bytes > 16 * 1024 * 1024 * 1024 {
-        return Err(bad("volume size too large (max 16 GiB)"));
+    if bytes > 1024 * 1024 * 1024 * 1024 {
+        return Err(bad("volume size too large (max 1 TiB)"));
     }
     Ok(bytes)
+}
+
+/// -hp: encrypt file data AND headers (names). Only 7z creation can
+/// honor this here; zip/rar/tar refuse clearly instead of faking it.
+pub fn header_encrypt() -> bool {
+    env::var("RUSTAR_HP").map(|v| v == "1").unwrap_or(false)
+}
+
+/// -kb: keep broken (partially) extracted files instead of deleting them.
+pub fn keep_broken() -> bool {
+    env::var("RUSTAR_KB").map(|v| v == "1").unwrap_or(false)
+}
+
+/// Delete a partially extracted file after an error, unless -kb.
+fn remove_partial(target: &Path) {
+    if keep_broken() {
+        eprintln!("warning: keeping broken extracted file {}", target.display());
+    } else {
+        let _ = fs::remove_file(target);
+    }
+}
+
+/// Recursion into subdirectories; on by default, -r- turns it off.
+pub fn recurse() -> bool {
+    env::var("RUSTAR_RECURSE").map(|v| v != "0").unwrap_or(true)
+}
+
+/// mf: store files only, no directory entries.
+pub fn files_only() -> bool {
+    env::var("RUSTAR_FILES_ONLY").map(|v| v == "1").unwrap_or(false)
 }
 
 /// Extract path mode: 0 = full paths, 1 = -ep (no paths), 2 = -ep1 (strip base).
@@ -466,7 +515,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     let mut it = raw_args.iter();
     let mut switches_done = false;
     while let Some(a) = it.next() {
-        if a == "--" && !switches_done {
+        if (a == "--" || a == "-") && !switches_done {
+            // '-' / '--' stop switch scanning: everything after is literal,
+            // even an archive or file name starting with '-'.
             switches_done = true;
             continue;
         }
@@ -477,6 +528,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             continue;
         }
         if a == "-p" {
+            // Legacy form: -p <password>. Data-only encryption (-hp is
+            // the header-encrypting form).
+            env::set_var("RUSTAR_HP", "0");
             match it.next() {
                 Some(pw) => env::set_var("RUSTAR_PASSWORD", pw),
                 None => return Err(bad("-p needs a password")),
@@ -522,43 +576,108 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_VOLUME", parse_size(v)?.to_string());
         } else if a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
             env::set_var("RUSTAR_VOLUME", parse_size(&a[2..])?.to_string());
-        } else if a == "-r" || a == "-R" {
-            // recurse subdirectories: always on
+        } else if a == "-r" || a == "-R" || a == "-r+" {
+            env::set_var("RUSTAR_RECURSE", "1");
+        } else if a == "-r-" {
+            env::set_var("RUSTAR_RECURSE", "0");
         } else if a == "-y" {
+            // Assume Yes: overwrite existing archives and extracted files
+            // (turns an -o- skip into overwrite).
             env::set_var("RUSTAR_FORCE", "1");
+            env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        } else if a == "-kb" {
+            env::set_var("RUSTAR_KB", "1");
+        } else if a == "-k" {
+            env::set_var("RUSTAR_LOCK", "1");
+        } else if a == "-t" {
+            env::set_var("RUSTAR_TEST_AFTER", "1");
+        } else if a == "-u" {
+            env::set_var("RUSTAR_UPDATE", "1");
+        } else if let Some(n) = a.strip_prefix("-mt") {
+            if n.is_empty() {
+                return Err(bad("-mt needs an attached thread count, e.g. -mt4"));
+            }
+            let n: usize = n.parse().map_err(|_| bad("-mt needs a number, e.g. -mt4"))?;
+            if n == 0 || n > 64 {
+                return Err(bad("-mt threads must be 1-64"));
+            }
+            env::set_var("RUSTAR_THREADS", n.to_string());
+        } else if let Some(pct) = a.strip_prefix("-rr") {
+            // -rr[N]: add recovery record, N percent (default 5, 0 removes)
+            let pct: u32 = if pct.is_empty() {
+                5
+            } else {
+                pct.parse().map_err(|_| bad("-rr needs a percent, e.g. -rr5"))?
+            };
+            if pct > 50 {
+                return Err(bad("-rr percent must be 0-50"));
+            }
+            env::set_var("RUSTAR_RR", pct.to_string());
+        } else if let Some(module) = a.strip_prefix("-sfx") {
+            env::set_var("RUSTAR_SFX", "1");
+            if !module.is_empty() {
+                env::set_var("RUSTAR_SFX_MODULE", module);
+            }
+        } else if let Some(file) = a.strip_prefix("-z") {
+            // -z[file]: archive comment from file; bare -z reads stdin.
+            if file.is_empty() {
+                env::set_var("RUSTAR_COMMENT_STDIN", "1");
+            } else {
+                env::set_var("RUSTAR_COMMENT_FILE", file);
+            }
         } else if a == "-s" {
             env::set_var("RUSTAR_SOLID", "1");
+        } else if a == "-s-" {
+            env::set_var("RUSTAR_SOLID", "0");
         } else if let Some(pw) = a.strip_prefix("-hp") {
+            // Bare -hp must NOT consume the next operand (the archive);
+            // the password then comes from RUSTAR_PASSWORD.
+            env::set_var("RUSTAR_HP", "1");
             if pw.is_empty() {
-                match it.next() {
-                    Some(pw) => env::set_var("RUSTAR_PASSWORD", pw),
-                    None => return Err(bad("-hp needs a password")),
+                if password().is_none() {
+                    return Err(bad(
+                        "bare -hp needs a password: use -hp<password> or set RUSTAR_PASSWORD (the next argument is the archive, not the password)",
+                    ));
                 }
             } else {
                 env::set_var("RUSTAR_PASSWORD", pw);
             }
-        } else if a.len() == 3 && a.starts_with("-m") && a[2..].chars().all(|c| c.is_ascii_digit()) {
-            // RAR -m0..-m5 -> level 0,1,3,5,7,9
-            let lvl = match &a[2..] { "0" => 0, "1" => 1, "2" => 3, "3" => 5, "4" => 7, _ => 9 };
+        } else if a.starts_with("-m") {
+            // RAR -m0..-m5 -> level 0,1,3,5,7,9; anything else is an error.
+            let rest = &a[2..];
+            let lvl = match rest {
+                "0" => 0, "1" => 1, "2" => 3, "3" => 5, "4" => 7, "5" => 9,
+                _ => return Err(bad(&format!("bad compression level {a} (use -m0..-m5)"))),
+            };
             env::set_var("RUSTAR_LEVEL", lvl.to_string());
         } else if a == "-ep" {
             env::set_var("RUSTAR_EP", "1");
+        } else if a == "-ep0" {
+            env::set_var("RUSTAR_EP", "0");
         } else if a == "-ep1" {
             env::set_var("RUSTAR_EP", "2");
-        } else if a == "-o+" {
+        } else if a == "-ep2" || a == "-ep3" {
+            return Err(bad(&format!("{a} is not supported (use -ep or -ep1)")));
+        } else if a == "-o" || a == "-o+" {
             env::set_var("RUSTAR_OVERWRITE", "overwrite");
         } else if a == "-o-" {
             env::set_var("RUSTAR_OVERWRITE", "skip");
         } else if a == "-or" {
             env::set_var("RUSTAR_OVERWRITE", "rename");
         } else if let Some(pw) = a.strip_prefix("-p") {
-            if !pw.is_empty() && !owned.is_empty() || !pw.is_empty() && raw_args.len() > 1 {
-                env::set_var("RUSTAR_PASSWORD", pw);
-            } else if !pw.is_empty() {
-                env::set_var("RUSTAR_PASSWORD", pw);
+            if pw.is_empty() {
+                return Err(bad("-p needs a password, e.g. -p<password>"));
             }
+            env::set_var("RUSTAR_HP", "0");
+            env::set_var("RUSTAR_PASSWORD", pw);
         } else if a.len() == 2 && a.starts_with('-') && a[1..].chars().all(|c| c.is_ascii_digit()) {
             env::set_var("RUSTAR_LEVEL", &a[1..]);
+        } else if matches!(a.as_str(), "-h" | "--help" | "-V" | "--version") && owned.is_empty() {
+            owned.push(a.clone());
+        } else if a.starts_with('-') && a.len() > 1 {
+            // Unknown switches are errors, never positional operands.
+            // Use '-' to stop switch scanning for names starting with '-'.
+            return Err(bad(&format!("unknown switch {a}")));
         } else {
             owned.push(a.clone());
         }
@@ -589,16 +708,59 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             Ok(())
         }
     };
+    // Commands with attached parameters: rr[N], rv[N], i[par]=<str>,
+    // s<module> (convert to SFX). Exact commands win in the match below.
+    let cmd0 = args[0].as_str();
+    if let Some(n) = cmd0.strip_prefix("rr").filter(|n| n.chars().all(|c| c.is_ascii_digit())) {
+        exact(1)?;
+        let pct: u32 = if n.is_empty() { 5 } else { n.parse().map_err(|_| bad("rr percent must be 0-50"))? };
+        return rr_cmd(Path::new(req(args, 1)?), pct);
+    }
+    if let Some(n) = cmd0.strip_prefix("rv").filter(|n| n.chars().all(|c| c.is_ascii_digit())) {
+        exact(1)?;
+        let count: u32 = if n.is_empty() { 1 } else { n.parse().map_err(|_| bad("rv needs a count, e.g. rv3"))? };
+        return rv_cmd(Path::new(req(args, 1)?), count);
+    }
+    if cmd0.starts_with('i') && cmd0.contains('=') {
+        exact(1)?;
+        let (par, pattern) = cmd0[1..].split_once('=').unwrap();
+        return find_content(Path::new(req(args, 1)?), pattern, par);
+    }
+    if cmd0.len() > 1
+        && cmd0.starts_with('s')
+        && !matches!(cmd0, "sfx" | "sign" | "scan" | "split" | "s-")
+    {
+        exact(1)?;
+        eprintln!("note: SFX module {cmd0:?} not available; using the built-in stub");
+        return convert_to_sfx(Path::new(req(args, 1)?)).map(|_| ());
+    }
     match args[0].as_str() {
-        "l" | "list" | "v" | "vt" | "vb" | "lt" | "lb" => { exact(1)?; list(Path::new(req(args, 1)?)) }
-        "x" | "extract" => { exact(2)?; extract(Path::new(req(args, 1)?), dest(args, 2), true) }
-        "e" => { exact(2)?; extract(Path::new(req(args, 1)?), dest(args, 2), false) }
+        "l" | "list" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Normal) }
+        "v" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Verbose) }
+        "lb" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Bare) }
+        "vb" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::BareAll) }
+        "lt" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Technical) }
+        "vt" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::VerboseTechnical) }
+        "la" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::TechnicalAll) }
+        "va" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::VerboseAll) }
+        "x" | "extract" => extract_cmd(args, true),
+        "e" => extract_cmd(args, false),
         "a" | "add" => {
             if args.len() < 3 {
                 return Err(bad("a needs an archive and at least one file"));
             }
-            create_archive(Path::new(&args[1]), &args[2..])
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            create_archive(Path::new(&args[1]), &expand_listfiles(&args[2..])?)
         }
+        "m" | "mf" => {
+            if args.len() < 3 {
+                return Err(bad("m needs an archive and at least one file"));
+            }
+            move_cmd(Path::new(&args[1]), &expand_listfiles(&args[2..])?, args[0] == "mf")
+        }
+        "ch" => ch_cmd(args),
+        "cw" => { exact(2)?; cw_cmd(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
+        "rc" => { exact(1)?; rc_cmd(Path::new(req(args, 1)?)) }
         "t" | "test" => { exact(1)?; test(Path::new(req(args, 1)?)) }
         "-h" | "--help" | "help" | "h" => { exact(0)?; usage(); Ok(()) }
         "-V" | "--version" | "version" => { exact(0)?; println!("RustRAR {VERSION}"); Ok(()) }
@@ -621,38 +783,61 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         "bench" | "b" => { exact(0)?; bench() }
         "info" => { exact(1)?; info(Path::new(req(args, 1)?)) }
-        "sfx" | "s" => {
+        "sfx" => {
             if args.len() < 3 { return Err(bad("sfx needs an output and at least one file")); }
-            sfx(Path::new(req(args, 1)?), &args[2..])
+            sfx(Path::new(req(args, 1)?), &expand_listfiles(&args[2..])?)
         }
+        "s" => {
+            // s <archive>: convert archive to SFX (.exe). Legacy form
+            // s <output> <files...> creates an SFX from files.
+            if args.len() == 2 {
+                convert_to_sfx(Path::new(&args[1])).map(|_| ())
+            } else if args.len() >= 3 {
+                sfx(Path::new(req(args, 1)?), &expand_listfiles(&args[2..])?)
+            } else {
+                Err(bad("s needs an archive to convert to SFX"))
+            }
+        }
+        "s-" => { exact(1)?; convert_from_sfx(Path::new(req(args, 1)?)).map(|_| ()) }
         "split" => { exact(2)?; split(Path::new(req(args, 1)?), req(args, 2)?.parse().map_err(|_| bad("split size in bytes"))?) }
         "join" => { exact(1)?; join(Path::new(req(args, 1)?)) }
         "repair" | "r" => { exact(2)?; repair(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
         "protect" => {
             exact(2)?;
             let pct: u32 = match args.get(2) {
-                Some(s) => s.trim_end_matches('%').trim_start_matches('-').parse().map_err(|_| bad("percent must be 1-50"))?,
+                Some(s) => s.trim_end_matches('%').trim_start_matches('-').parse().map_err(|_| bad("percent must be 0-50"))?,
                 None => 5,
             };
-            protect(Path::new(req(args, 1)?), pct)
+            rr_cmd(Path::new(req(args, 1)?), pct)
         }
         "hash" => { exact(1)?; hash_archive(Path::new(req(args, 1)?)) }
         "convert" => { exact(2)?; convert(Path::new(req(args, 1)?), Path::new(req(args, 2)?)) }
-        "comment" | "c" => { exact(2)?; comment(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())) }
+        "comment" | "c" => { exact(2)?; comment_cmd(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())) }
         "d" | "delete" => {
             if args.len() < 3 { return Err(bad("d needs an archive and at least one entry name")); }
-            delete_entries(Path::new(&args[1]), &args[2..])
+            delete_entries(Path::new(&args[1]), &expand_listfiles(&args[2..])?)
         }
         "rn" | "rename" => { exact(3)?; rename_entry(Path::new(req(args, 1)?), req(args, 2)?, req(args, 3)?) }
         "u" | "update" => {
             if args.len() < 3 { return Err(bad("u needs an archive and at least one file")); }
-            update_zip(Path::new(&args[1]), &args[2..], false)
+            update_cmd(Path::new(&args[1]), &expand_listfiles(&args[2..])?, false)
         }
         "f" | "freshen" => {
             if args.len() < 3 { return Err(bad("f needs an archive and at least one file")); }
-            update_zip(Path::new(&args[1]), &args[2..], true)
+            update_cmd(Path::new(&args[1]), &expand_listfiles(&args[2..])?, true)
         }
-        "find" | "i" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
+        "find" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
+        "i" => {
+            // i <archive>: archive info. Legacy i <archive> <pattern>:
+            // find entries by name. i=<str> <archive> searches contents.
+            if args.len() == 2 {
+                info(Path::new(&args[1]))
+            } else if args.len() == 3 {
+                find_entries(Path::new(&args[1]), &args[2])
+            } else {
+                Err(bad("i needs an archive (info), or i=<string> <archive> (find in contents)"))
+            }
+        }
         "cat" | "p" => { exact(2)?; cat_entry(Path::new(req(args, 1)?), req(args, 2)?) }
         "config" => config_cmd(args),
         "profile" => profile_cmd(args),
@@ -660,7 +845,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "verify" => { exact(1)?; verify_archive(Path::new(req(args, 1)?)) }
         "estimate" => {
             if args.len() < 2 { return Err(bad("estimate needs at least one file")); }
-            estimate_cmd(&args[1..])
+            estimate_cmd(&expand_listfiles(&args[1..])?)
         }
         "view" => { exact(2)?; view_entry(Path::new(req(args, 1)?), req(args, 2)?, env::var("RUSTAR_OPEN").is_ok_and(|v| v == "1")).map(|_| ()) }
         "scan" => { exact(1)?; scan_archive(Path::new(req(args, 1)?)) }
@@ -672,9 +857,6 @@ fn run(raw_args: &[String]) -> io::Result<()> {
 
 fn req<'a>(args: &'a [String], i: usize) -> io::Result<&'a str> {
     args.get(i).map(|s| s.as_str()).ok_or_else(|| bad("missing argument"))
-}
-fn dest(args: &[String], i: usize) -> PathBuf {
-    args.get(i).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_string())
@@ -1670,7 +1852,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                         let mut out = File::create(&target)?;
                         if let Err(err) = io::copy(&mut e, &mut out) {
                             drop(out);
-                            let _ = fs::remove_file(&target);
+                            remove_partial(&target);
                             return Err(err);
                         }
                         drop(out);
@@ -1718,7 +1900,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                         let mut out = File::create(&target)?;
                         if let Err(err) = io::copy(r, &mut out) {
                             drop(out);
-                            let _ = fs::remove_file(&target);
+                            remove_partial(&target);
                             return Err(err);
                         }
                         drop(out);
@@ -1790,12 +1972,12 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                             Ok(n) if n == expected => {}
                             Ok(n) => {
                                 drop(out);
-                                let _ = fs::remove_file(&target);
+                                remove_partial(&target);
                                 return Err(bad(&format!("truncated tar entry: {n} of {expected} bytes")));
                             }
                             Err(err) => {
                                 drop(out);
-                                let _ = fs::remove_file(&target);
+                                remove_partial(&target);
                                 return Err(err);
                             }
                         }
@@ -1832,7 +2014,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                     let mut out = File::create(&target)?;
                     if let Err(err) = io::copy(&mut reader, &mut out) {
                         drop(out);
-                        let _ = fs::remove_file(&target);
+                        remove_partial(&target);
                         return Err(err);
                     }
                     println!("{}", target.display());
@@ -1918,6 +2100,21 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         if name.is_empty() {
             return;
         }
+        if is_dir && files_only() {
+            return; // mf: files only, no directory entries
+        }
+        // -ep: store base names only. -ep1: strip the base folder.
+        let name = match path_mode() {
+            1 => name.rsplit('/').next().unwrap_or(&name).to_string(),
+            2 => match name.split_once('/') {
+                Some((_, rest)) if !rest.is_empty() => rest.to_string(),
+                _ => name,
+            },
+            _ => name,
+        };
+        if name.is_empty() {
+            return;
+        }
         if !is_dir && canonical_or_abs(&disk) == archive_abs {
             eprintln!("warning: excluding the output archive itself: {}", disk.display());
             return;
@@ -1955,6 +2152,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             if meta.file_type().is_symlink() {
                 match fs::metadata(&child) {
                     Ok(m) if m.is_dir() => {
+                        if !recurse() {
+                            continue; // -r-: do not descend into subdirectories
+                        }
                         eprintln!("warning: following symlink to directory: {}", child.display());
                         push(out, seen, archive_abs, child.clone(), child_name.clone(), true);
                         walk(out, seen, visited, archive_abs, &child, &child_name)?;
@@ -1968,6 +2168,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                     }
                 }
             } else if meta.is_dir() {
+                if !recurse() {
+                    continue; // -r-: subdirectories and their contents are skipped
+                }
                 push(out, seen, archive_abs, child.clone(), child_name.clone(), true);
                 walk(out, seen, visited, archive_abs, &child, &child_name)?;
             } else if meta.is_file() {
@@ -2043,32 +2246,202 @@ fn check_create_target(archive: &Path) -> io::Result<()> {
 }
 
 pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
+    // Post-creation switches (-z comment, -rr recovery record, -t test
+    // after archiving, -sfx convert) run once, in the outermost call;
+    // volume/temp inner calls skip them via RUSTAR_POST_ACTIVE.
+    if env::var("RUSTAR_POST_ACTIVE").is_ok() {
+        return create_archive_inner(archive, inputs);
+    }
+    env::remove_var("RUSTAR_POST_DONE");
+    // -sfx with an .exe target: build the ZIP payload first, then convert.
+    let sfx_exe_target = env::var("RUSTAR_SFX").is_ok_and(|v| v == "1")
+        && archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase().ends_with(".exe");
+    let build_path;
+    let archive = if sfx_exe_target {
+        if fs::symlink_metadata(archive).is_ok() && !force() {
+            return Err(bad(&format!("{} already exists (use -y to overwrite)", archive.display())));
+        }
+        build_path = archive.with_extension("zip");
+        &build_path
+    } else {
+        archive
+    };
+    validate_create_switches(archive)?;
+    env::set_var("RUSTAR_POST_ACTIVE", "1");
+    let built = create_archive_inner(archive, inputs);
+    env::remove_var("RUSTAR_POST_ACTIVE");
+    built?;
+    post_create(archive)?;
+    env::set_var("RUSTAR_POST_DONE", "1");
+    Ok(())
+}
+
+/// Refuse switch/format combinations we cannot honor, before creating
+/// anything, so a guarantee is never silently false.
+fn validate_create_switches(archive: &Path) -> io::Result<()> {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let is_rar = name.ends_with(".rar");
+    let is_zip = name.ends_with(".zip");
+    let is_7z = name.ends_with(".7z");
+    if header_encrypt() {
+        if password().is_none() {
+            return Err(bad("-hp needs a password: use -hp<password> or set RUSTAR_PASSWORD"));
+        }
+        if is_zip {
+            return Err(bad(
+                "-hp cannot encrypt ZIP file names (ZIP AES encrypts data only, names stay visible); use -p<password> for data-only ZIP encryption, or .7z with -hp for encrypted names+data",
+            ));
+        }
+        if is_rar {
+            return Err(bad(
+                "-hp header encryption is not supported for RAR creation (store-only writer, no encryption); use .7z with -hp for encrypted names+data",
+            ));
+        }
+        if !is_7z {
+            return Err(bad("-hp header encryption is only supported for .7z archives"));
+        }
+    }
+    if password().is_some() && is_rar {
+        return Err(bad(
+            "password encryption is not supported for RAR creation (store-only writer); use .zip/.7z with -p, or .7z with -hp",
+        ));
+    }
+    if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+        if !is_zip {
+            return Err(bad("-sfx conversion is only supported for ZIP archives (the built-in stub extracts a ZIP payload)"));
+        }
+        if volume_size().is_some() {
+            return Err(bad("-sfx cannot be combined with volumes (-v)"));
+        }
+    }
+    if env::var("RUSTAR_RR").is_ok() {
+        if volume_size().is_some() {
+            return Err(bad("-rr recovery record cannot be combined with volumes (-v); use rv to create recovery volumes"));
+        }
+        if !is_zip && !is_rar {
+            return Err(bad("-rr recovery record is only supported for ZIP and RAR archives"));
+        }
+    }
+    if comment_requested() {
+        if volume_size().is_some() {
+            return Err(bad("-z archive comment cannot be combined with volumes (-v)"));
+        }
+        if !is_zip && !is_rar {
+            return Err(bad("-z archive comment is only supported for ZIP and RAR archives"));
+        }
+        // Read it now so a missing comment file fails before creation.
+        let _ = comment_text_from_env()?;
+    }
+    Ok(())
+}
+
+fn comment_requested() -> bool {
+    env::var("RUSTAR_COMMENT_FILE").is_ok_and(|v| !v.is_empty())
+        || env::var("RUSTAR_COMMENT_STDIN").is_ok_and(|v| v == "1")
+}
+
+/// Comment text from -z[file] / bare -z (stdin), read once and cached.
+fn comment_text_from_env() -> io::Result<Option<String>> {
+    if let Ok(text) = env::var("RUSTAR_COMMENT_TEXT") {
+        return Ok(Some(text));
+    }
+    let text = if let Ok(file) = env::var("RUSTAR_COMMENT_FILE") {
+        if file.is_empty() {
+            return Ok(None);
+        }
+        fs::read_to_string(&file)
+            .map_err(|e| bad(&format!("cannot read comment file {file}: {e}")))?
+    } else if env::var("RUSTAR_COMMENT_STDIN").is_ok_and(|v| v == "1") {
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        text
+    } else {
+        return Ok(None);
+    };
+    let text = text.trim_end_matches(['\n', '\r']).to_string();
+    env::set_var("RUSTAR_COMMENT_TEXT", &text);
+    Ok(Some(text))
+}
+
+/// -z / -rr / -t / -sfx steps after an archive was created or updated.
+fn post_create(archive: &Path) -> io::Result<()> {
+    if let Some(text) = comment_text_from_env()? {
+        set_comment_dispatch(archive, &text)?;
+        println!("comment set on {}", archive.display());
+    }
+    if let Ok(pct) = env::var("RUSTAR_RR") {
+        let pct: u32 = pct.parse().unwrap_or(5);
+        if pct > 0 {
+            protect(archive, pct)?;
+        }
+    }
+    if env::var("RUSTAR_TEST_AFTER").is_ok_and(|v| v == "1") {
+        // With volumes the archive itself does not exist; test part 1.
+        let target = if volume_size().is_some() {
+            PathBuf::from(format!("{}.001", archive.display()))
+        } else {
+            archive.to_path_buf()
+        };
+        test(&target)?;
+    }
+    if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+        convert_to_sfx(archive)?;
+    }
+    Ok(())
+}
+
+fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     if let Some(m) = method() {
         if !matches!(m.as_str(), "store" | "deflate" | "bzip2" | "xz" | "zstd" | "lzma2") {
             return Err(bad(&format!("unknown method {m} (store|deflate|bzip2|xz|zstd|lzma2)")));
+        }
+    }
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let is_tar_name = [".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"]
+        .iter().any(|e| name.ends_with(e));
+    let is_rar = name.ends_with(".rar");
+    if !name.ends_with(".zip") && !name.ends_with(".7z") && !is_rar && !is_tar_name {
+        return Err(bad("unknown archive extension (use .zip, .7z, .rar, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst)"));
+    }
+    validate_create_switches(archive)?;
+    if password().is_some() && is_tar_name {
+        return Err(bad("tar formats cannot be encrypted; use zip or 7z for password protection"));
+    }
+    if is_rar {
+        if let Some(m) = env::var("RUSTAR_METHOD").ok().filter(|m| !m.is_empty() && m != "default") {
+            if m != "store" {
+                return Err(bad(&format!(
+                    "method {m} is not supported for RAR creation (store only, -m0); use .zip or .7z for compression"
+                )));
+            }
+        }
+        if env::var("RUSTAR_LEVEL").ok().and_then(|v| v.parse::<i64>().ok()).is_some_and(|l| l > 0) {
+            eprintln!("note: RAR creation is store-only (no compression); ignoring compression level");
         }
     }
     // Volume splitting: build the whole archive to a temp sibling, then
     // slice it into archive.001, archive.002, ...
     if let Some(size) = volume_size() {
         if env::var("RUSTAR_VOLUME_ACTIVE").is_err() {
+            if env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1") {
+                return Err(bad("-u update mode cannot be combined with volumes (-v)"));
+            }
             return create_volumes(archive, inputs, size);
         }
     }
-    let name = archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    let is_tar_name = [".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"]
-        .iter().any(|e| name.ends_with(e));
-    if name.ends_with(".rar") {
-        return Err(bad("cannot create RAR archives (RAR compression is proprietary; use .zip or .7z)"));
-    }
-    if !name.ends_with(".zip") && !name.ends_with(".7z") && !is_tar_name {
-        return Err(bad("unknown archive extension (use .zip, .7z, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst)"));
-    }
-    if password().is_some() && is_tar_name {
-        return Err(bad("tar formats cannot be encrypted; use zip or 7z for password protection"));
+    // -u update mode, and plain `a`/`m` onto an existing archive, add or
+    // replace entries instead of failing / overwriting the whole archive.
+    // (-y/--force still overwrites from scratch, as before.)
+    let update_mode = env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1");
+    let cli_add = env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1");
+    if archive.is_file() && !force() && (update_mode || cli_add) {
+        return update_archive(archive, inputs, false);
     }
     check_create_target(archive)?;
     let entries = collect_entries(archive, inputs)?;
+    if is_rar {
+        return create_rar5(archive, &entries);
+    }
     if name.ends_with(".7z") {
         return create_7z(archive, &entries);
     }
@@ -2407,6 +2780,14 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             sevenz_rust::AesEncoderOptions::new(sevenz_rust::Password::from(pw.as_str())).into(),
             sevenz_rust::SevenZMethod::LZMA2.into(),
         ]);
+        // -hp (RUSTAR_HP=1): encrypt headers so names are hidden.
+        // Explicit CLI -p (RUSTAR_HP=0): data only, names visible.
+        // Unset (GUI): keep sevenz-rust's default (header encryption on).
+        match env::var("RUSTAR_HP").as_deref() {
+            Ok("1") => writer.set_encrypt_header(true),
+            Ok("0") => writer.set_encrypt_header(false),
+            _ => {}
+        }
     }
     let make_entry = |entry: &CollectEntry| {
         let mut e = sevenz_rust::SevenZArchiveEntry::from_path(&entry.disk, entry.name.clone());
@@ -2448,6 +2829,34 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         }
     }
     writer.finish().map_err(io::Error::other)?;
+    if header_encrypt() {
+        // sevenz-rust falls back to a plain header when the encrypted
+        // header would not compress smaller (tiny archives), which
+        // would silently leak file names. Verify, and refuse rather
+        // than ship a false -hp guarantee.
+        let bytes = fs::read(archive)?;
+        let leaked = entries.iter().any(|e| {
+            let base = e.name.rsplit('/').next().unwrap_or(&e.name);
+            base.len() >= 4
+                && bytes.windows(base.len()).any(|w| w == base.as_bytes())
+        }) || {
+            // Stronger check: if the archive opens and lists entry
+            // names without the password, the header is not encrypted
+            // (names may merely be LZMA-compressed, not hidden).
+            match sevenz_rust::SevenZReader::open(archive, sevenz_rust::Password::empty()) {
+                Ok(reader) => reader.archive().files.iter().any(|f| {
+                    entries.iter().any(|e| e.name.trim_end_matches('/') == f.name().trim_end_matches('/'))
+                }),
+                Err(_) => false,
+            }
+        };
+        if leaked {
+            let _ = fs::remove_file(archive);
+            return Err(bad(
+                "-hp header encryption could not be applied (archive header too small to encrypt); no archive created. Add more/longer file names, or use -p for data-only encryption",
+            ));
+        }
+    }
     println!(
         "created {}{}",
         archive.display(),
@@ -2664,12 +3073,7 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
         }
         Format::Rar => {
             rar_check_complete(path)?;
-            let pw = password();
-            let archive = match &pw {
-                Some(pw) => unrar::Archive::with_password(path, pw.as_bytes()).open_for_listing(),
-                None => unrar::Archive::new(path).open_for_listing(),
-            }
-            .map_err(io::Error::other)?;
+            let archive = rar_open_listing(path)?;
             for e in archive {
                 let e = e.map_err(io::Error::other)?;
                 out.push(EntryInfo {
@@ -2827,23 +3231,64 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn rar_open(path: &Path) -> io::Result<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>> {
-    match password() {
-        Some(pw) => unrar::Archive::with_password(path, pw.as_bytes()).open_for_processing(),
-        None => unrar::Archive::new(path).open_for_processing(),
+/// The unrar crate cannot open archives whose path is non-ASCII
+/// (Persian file/directory names fail with "Could not open archive").
+/// Stage such archives under an ASCII temp name; the staged copy is
+/// unlinked right after opening (the open handle keeps the inode).
+/// Multi-volume RAR sets with non-ASCII names still cannot chain to
+/// the next volume through the staged name.
+fn rar_stage(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    let ascii = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().is_ascii()
+    };
+    #[cfg(not(unix))]
+    let ascii = path.to_string_lossy().is_ascii();
+    if ascii {
+        return Ok(path.to_path_buf());
     }
-    .map_err(io::Error::other)
+    let tmp = env::temp_dir().join(format!(
+        "rustrar-rar-{}-{}.rar",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    fs::copy(path, &tmp)?;
+    Ok(tmp)
+}
+
+fn rar_unstage(staged: &Path, original: &Path) {
+    if staged != original {
+        let _ = fs::remove_file(staged);
+    }
+}
+
+fn rar_open(path: &Path) -> io::Result<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>> {
+    let staged = rar_stage(path)?;
+    let result = match password() {
+        Some(pw) => unrar::Archive::with_password(&staged, pw.as_bytes()).open_for_processing(),
+        None => unrar::Archive::new(&staged).open_for_processing(),
+    }
+    .map_err(io::Error::other);
+    rar_unstage(&staged, path);
+    result
+}
+
+fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, unrar::CursorBeforeHeader>> {
+    let staged = rar_stage(path)?;
+    let result = match password() {
+        Some(pw) => unrar::Archive::with_password(&staged, pw.as_bytes()).open_for_listing(),
+        None => unrar::Archive::new(&staged).open_for_listing(),
+    }
+    .map_err(io::Error::other);
+    rar_unstage(&staged, path);
+    result
 }
 
 /// Returns (display lines, file count). Directories are shown but not counted.
 pub fn rar_list(path: &Path) -> io::Result<(Vec<String>, usize)> {
     rar_check_complete(path)?;
-    let pw = password();
-    let archive = match &pw {
-        Some(pw) => unrar::Archive::with_password(path, pw.as_bytes()).open_for_listing(),
-        None => unrar::Archive::new(path).open_for_listing(),
-    }
-    .map_err(io::Error::other)?;
+    let archive = rar_open_listing(path)?;
     let mut out = Vec::new();
     let mut files = 0;
     for e in archive {
@@ -3023,12 +3468,29 @@ fn info(path: &Path) -> io::Result<()> {
     }
     // gather everything first: no partial stdout on garbage input
     let format = detect(path)?;
-    let entries = list_entries(path)?;
+    let entries = list_entry_infos(path)?;
     let meta = fs::metadata(path)?;
+    let files = entries.iter().filter(|e| !e.is_dir).count();
+    let dirs = entries.len() - files;
+    let unpacked: u64 = entries.iter().map(|e| e.size).sum();
     println!("File: {}", path.display());
     println!("Size: {} bytes", meta.len());
     println!("Format: {format:?}");
-    println!("Entries: {}", entries.len());
+    println!("Entries: {} ({files} files, {dirs} folders)", entries.len());
+    println!("Unpacked size: {unpacked} bytes");
+    if format == Format::Rar {
+        println!("RAR version: {}", if fs::read(path).is_ok_and(|d| d.starts_with(b"Rar!\x1a\x07\x01\x00")) { "5" } else { "4" });
+    }
+    if zip_is_locked(path) || rar_is_locked(path) {
+        println!("Locked: yes");
+    }
+    if recovery_orig_len(path).is_some() {
+        println!("Recovery record: yes (rr)");
+    }
+    match get_comment(path) {
+        Ok(Some(text)) if !text.is_empty() => println!("Comment: {text}"),
+        _ => {}
+    }
     Ok(())
 }
 
@@ -3184,14 +3646,15 @@ pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
     if !(1..=50).contains(&percent) {
         return Err(bad("percent must be 1-50"));
     }
-    if detect(path)? != Format::Zip {
-        return Err(bad("protect only supports ZIP archives"));
+    let format = detect(path)?;
+    if format != Format::Zip && format != Format::Rar {
+        return Err(bad("protect (rr) only supports ZIP and RAR archives"));
     }
     ensure_unlocked(path)?;
     let raw = fs::read(path)?;
     let orig_len = parse_recovery_footer(&raw).map(|i| i.orig_len as usize).unwrap_or(raw.len());
     let data = &raw[..orig_len];
-    if zip_offset(path).is_none() && parse_recovery_footer(&raw).is_none() {
+    if format == Format::Zip && zip_offset(path).is_none() && parse_recovery_footer(&raw).is_none() {
         return Err(bad("not a readable ZIP archive (no end of central directory)"));
     }
     let n = data.len();
@@ -3704,7 +4167,8 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
         let method_ok = match method().as_deref() {
             None => true,
             Some("lzma2") => out_name.ends_with(".7z"),
-            Some(_) => !out_name.ends_with(".7z"),
+            Some("store") => true,
+            Some(_) => !out_name.ends_with(".7z") && !out_name.ends_with(".rar"),
         };
         let prev_method = env::var("RUSTAR_METHOD").ok();
         if !method_ok {
@@ -3829,7 +4293,7 @@ pub fn zip_is_locked(path: &Path) -> bool {
 }
 
 fn ensure_unlocked(path: &Path) -> io::Result<()> {
-    if zip_is_locked(path) {
+    if zip_is_locked(path) || rar_is_locked(path) {
         return Err(bad(&format!(
             "{} is locked (rustrar unlock to modify)",
             path.display()
@@ -3842,10 +4306,12 @@ fn ensure_unlocked(path: &Path) -> io::Result<()> {
 /// update and comment changes refuse locked archives.
 pub fn lock_archive(path: &Path, lock: bool) -> io::Result<()> {
     if volume_parts(path).is_some() {
-        return Err(bad("lock supports a single ZIP file, not volumes"));
+        return Err(bad("lock supports a single archive file, not volumes"));
     }
-    if detect(path)? != Format::Zip {
-        return Err(bad("lock only supports ZIP archives"));
+    match detect(path)? {
+        Format::Zip => {}
+        Format::Rar => return rar_set_locked(path, lock),
+        _ => return Err(bad("lock only supports ZIP and RAR archives")),
     }
     let current = {
         let z = open_zip(path)?;
@@ -3902,18 +4368,32 @@ fn set_zip_comment(path: &Path, text: &str) -> io::Result<()> {
 
 pub fn comment(path: &Path, text: Option<&str>) -> io::Result<()> {
     match text {
-        None => {
-            let z = open_zip(path)?;
-            println!("{}", String::from_utf8_lossy(z.comment()));
-            Ok(())
-        }
+        None => match get_comment(path)? {
+            Some(text) => {
+                println!("{text}");
+                Ok(())
+            }
+            None => Err(bad(&format!("{} has no archive comment", path.display()))),
+        },
         Some(text) => {
-            ensure_unlocked(path)?;
-            set_zip_comment(path, text)?;
+            set_comment_dispatch(path, text)?;
             println!("comment set on {}", path.display());
             Ok(())
         }
     }
+}
+
+/// `c` command: text argument, else -z[file]/bare -z (stdin, explicit),
+/// else show the current comment. (Never reads stdin implicitly: that
+/// would hang scripts that merely want to display the comment.)
+fn comment_cmd(path: &Path, text: Option<&str>) -> io::Result<()> {
+    if let Some(text) = text {
+        return comment(path, Some(text));
+    }
+    if let Some(text) = comment_text_from_env()? {
+        return comment(path, Some(&text));
+    }
+    comment(path, None)
 }
 
 // ---- v0.5: delete / rename / update / freshen / find / cat ----
@@ -4553,43 +5033,57 @@ pub fn read_entry_bytes(path: &Path, entry_name: &str) -> io::Result<Vec<u8>> {
             suffix_hit.ok_or_else(|| bad(&format!("entry {wanted} not found")))
         }
         Format::Rar => {
+            // Exact match wins over suffix match anywhere in the archive.
             let mut archive = rar_open(path)?;
+            let mut suffix_hit: Option<Vec<u8>> = None;
             loop {
                 let header = match archive.read_header().map_err(io::Error::other)? {
                     Some(h) => h,
                     None => break,
                 };
                 let name = header.entry().filename.to_string_lossy().replace('\\', "/");
-                if matches(&name) {
+                if name == wanted {
                     if header.entry().is_directory() {
                         return Err(bad(&format!("{wanted} is a folder")));
                     }
                     let (bytes, _next) = header.read().map_err(io::Error::other)?;
                     return Ok(bytes);
                 }
+                if suffix_hit.is_none() && matches(&name) && !header.entry().is_directory() {
+                    let (bytes, next) = header.read().map_err(io::Error::other)?;
+                    suffix_hit = Some(bytes);
+                    archive = next;
+                    continue;
+                }
                 archive = header.skip().map_err(io::Error::other)?;
             }
-            Err(bad(&format!("entry {wanted} not found")))
+            suffix_hit.ok_or_else(|| bad(&format!("entry {wanted} not found")))
         }
         Format::SevenZ => {
             let mut reader =
                 sevenz_rust::SevenZReader::open(path, sevenz_password()).map_err(io::Error::other)?;
-            let mut found: Option<Vec<u8>> = None;
+            let mut exact: Option<Vec<u8>> = None;
+            let mut suffix_hit: Option<Vec<u8>> = None;
             reader
                 .for_each_entries(|entry, r| {
                     let name = entry.name().replace('\\', "/");
-                    if found.is_none() && matches(&name) && !entry.is_directory() {
+                    if name == wanted && !entry.is_directory() {
                         let mut bytes = Vec::new();
                         io::copy(r, &mut bytes)?;
-                        found = Some(bytes);
+                        exact = Some(bytes);
                         Ok(false)
+                    } else if suffix_hit.is_none() && matches(&name) && !entry.is_directory() {
+                        let mut bytes = Vec::new();
+                        io::copy(r, &mut bytes)?;
+                        suffix_hit = Some(bytes);
+                        Ok(true)
                     } else {
                         io::copy(r, &mut io::sink())?;
                         Ok(true)
                     }
                 })
                 .map_err(io::Error::other)?;
-            found.ok_or_else(|| bad(&format!("entry {wanted} not found")))
+            exact.or(suffix_hit).ok_or_else(|| bad(&format!("entry {wanted} not found")))
         }
         _ => Err(bad("view supports zip, tar, rar and 7z archives")),
     }
@@ -4645,4 +5139,1418 @@ pub fn view_entry(path: &Path, entry_name: &str, open: bool) -> io::Result<PathB
         open_with_system(&out)?;
     }
     Ok(out)
+}
+
+// ---- CLI parity: list variants, @listfiles, filtered extract, move,
+// ---- update, ch/cw, rr/rv/rc, SFX conversion, RAR5 store writer ----
+
+#[derive(Clone, Copy, PartialEq)]
+enum ListMode {
+    Normal,           // l
+    Verbose,          // v
+    Bare,             // lb: bare file names only
+    BareAll,          // vb: bare names incl. folders
+    Technical,        // lt: technical blocks, files
+    VerboseTechnical, // vt: technical blocks + ratio/totals, files
+    TechnicalAll,     // la: technical, all entries incl. folders + comment
+    VerboseAll,       // va: verbose technical, all entries + comment
+}
+
+fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
+    if mode == ListMode::Normal {
+        return list(path);
+    }
+    let entries = list_entry_infos(path)?;
+    let files: Vec<&EntryInfo> = entries.iter().filter(|e| !e.is_dir).collect();
+    match mode {
+        ListMode::Bare => {
+            for e in &files {
+                println!("{}", sanitize_display(e.name.trim_end_matches('/')));
+            }
+        }
+        ListMode::BareAll => {
+            for e in &entries {
+                let name = e.name.trim_end_matches('/');
+                if e.is_dir {
+                    println!("{}/", sanitize_display(name));
+                } else {
+                    println!("{}", sanitize_display(name));
+                }
+            }
+        }
+        ListMode::Verbose => {
+            println!("{:>12} {:>12} {:>6}  {:<16} Name", "Size", "Packed", "Ratio", "Modified");
+            let (mut total, mut packed_total) = (0u64, 0u64);
+            for e in &entries {
+                total += e.size;
+                packed_total += e.packed.unwrap_or(e.size);
+                let ratio = if e.size > 0 {
+                    format!("{}%", e.packed.unwrap_or(e.size) * 100 / e.size)
+                } else {
+                    "-".to_string()
+                };
+                println!(
+                    "{:>12} {:>12} {:>6}  {:<16} {}{}",
+                    e.size,
+                    e.packed.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                    ratio,
+                    e.modified,
+                    sanitize_display(e.name.trim_end_matches('/')),
+                    if e.is_dir { "/" } else { "" }
+                );
+            }
+            println!("{} files, {} folders, {total} bytes unpacked, {packed_total} packed",
+                files.len(), entries.len() - files.len());
+        }
+        ListMode::Technical | ListMode::VerboseTechnical | ListMode::TechnicalAll | ListMode::VerboseAll => {
+            let all = matches!(mode, ListMode::TechnicalAll | ListMode::VerboseAll);
+            let verbose = matches!(mode, ListMode::VerboseTechnical | ListMode::VerboseAll);
+            if all {
+                if let Ok(Some(text)) = get_comment(path) {
+                    if !text.is_empty() {
+                        println!("Comment: {text}");
+                    }
+                }
+            }
+            let mut shown = 0usize;
+            let mut total = 0u64;
+            for e in &entries {
+                if e.is_dir && !all {
+                    continue;
+                }
+                shown += 1;
+                total += e.size;
+                println!("Name: {}", sanitize_display(e.name.trim_end_matches('/')));
+                println!("Type: {}", if e.is_dir { "Folder" } else { "File" });
+                println!("Size: {}", e.size);
+                if let Some(packed) = e.packed {
+                    println!("Packed size: {packed}");
+                    if verbose {
+                        if e.size > 0 {
+                            println!("Ratio: {}%", packed * 100 / e.size);
+                        } else {
+                            println!("Ratio: -");
+                        }
+                    }
+                } else if verbose {
+                    // Verbose technical always shows packed/ratio fields,
+                    // even when the format does not report them (RAR).
+                    println!("Packed size: -");
+                    println!("Ratio: -");
+                }
+                if !e.modified.is_empty() {
+                    println!("Modified: {}", e.modified);
+                }
+                if let Some(crc) = e.crc {
+                    println!("CRC32: {crc:08X}");
+                }
+                println!();
+            }
+            println!("{shown} entries, {total} bytes unpacked");
+        }
+        ListMode::Normal => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Expand @listfile operands (one input per line; blank lines and
+/// ';' comment lines skipped, surrounding quotes stripped).
+fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
+    fn expand(inputs: &[String], depth: usize, out: &mut Vec<String>) -> io::Result<()> {
+        if depth > 8 {
+            return Err(bad("@listfile nesting too deep"));
+        }
+        for input in inputs {
+            if let Some(file) = input.strip_prefix('@').filter(|f| !f.is_empty()) {
+                let text = fs::read_to_string(file)
+                    .map_err(|e| bad(&format!("cannot read list file @{file}: {e}")))?;
+                let lines: Vec<String> = text
+                    .lines()
+                    .map(|l| l.trim().trim_matches('"').to_string())
+                    .filter(|l| !l.is_empty() && !l.starts_with(';'))
+                    .collect();
+                expand(&lines, depth + 1, out)?;
+            } else {
+                out.push(input.clone());
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    expand(inputs, 0, &mut out)?;
+    Ok(out)
+}
+
+/// x/e command: x <archive> [dest] [file filters...]. With one extra
+/// operand it is the destination, unless it matches archive entries
+/// (then it is a filter and extraction goes to the current directory).
+fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
+    let archive = Path::new(req(args, 1)?);
+    let rest = expand_listfiles(&args[2..])?;
+    let (dest_dir, filters): (PathBuf, Vec<String>) = match rest.len() {
+        0 => (PathBuf::from("."), Vec::new()),
+        1 => {
+            let only = &rest[0];
+            let looks_like_dest = only.ends_with('/') || only.ends_with('\\') || Path::new(only).is_dir();
+            let matches_entry = !looks_like_dest
+                && list_entry_infos(archive)
+                    .map(|infos| infos.iter().any(|e| filter_matches(only, &e.name)))
+                    .unwrap_or(false);
+            if matches_entry {
+                (PathBuf::from("."), rest.clone())
+            } else {
+                (PathBuf::from(only), Vec::new())
+            }
+        }
+        _ => (PathBuf::from(&rest[0]), rest[1..].to_vec()),
+    };
+    extract_filtered(archive, dest_dir, keep_paths, &filters)
+}
+
+fn filter_matches(filter: &str, name: &str) -> bool {
+    let f = filter.replace('\\', "/");
+    let n = name.trim_end_matches('/');
+    name_matches(&f, n)
+        || n.starts_with(&format!("{}/", f.trim_end_matches('/')))
+}
+
+/// Extract only entries matching `filters` (glob/substring, folder
+/// prefix matches its contents). Empty filters = full extract.
+fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[String]) -> io::Result<()> {
+    if filters.is_empty() {
+        return extract(path, dest, keep_paths);
+    }
+    let infos = list_entry_infos(path)?;
+    let selected: Vec<&EntryInfo> = infos
+        .iter()
+        .filter(|e| filters.iter().any(|f| filter_matches(f, &e.name)))
+        .collect();
+    if selected.is_empty() {
+        return Err(bad(&format!("no entries match {}", filters.join(", "))));
+    }
+    fs::create_dir_all(&dest)
+        .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
+    let mut stats = Stats::default();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    for entry in selected {
+        let result = (|| -> io::Result<bool> {
+            let target = target_for(&dest, &entry.name, keep_paths, entry.is_dir)?;
+            if entry.is_dir {
+                fs::create_dir_all(&target)?;
+                return Ok(true);
+            }
+            if !claim_target(&mut seen_targets, &target, &entry.name) {
+                return Ok(false);
+            }
+            let Some(target) = resolve_target(&target)? else {
+                return Ok(false);
+            };
+            let bytes = read_entry_bytes(path, &entry.name)?;
+            fs::write(&target, &bytes)?;
+            println!("{}", target.display());
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => stats.ok += 1,
+            Ok(false) => stats.skipped += 1,
+            Err(e) => stats.fail(&entry.name, &e),
+        }
+    }
+    stats.finish("extract")
+}
+
+/// m/mf: archive, then delete the sources — only after the archive was
+/// created/updated successfully. mf stores files only and keeps folders.
+fn move_cmd(archive: &Path, inputs: &[String], mf: bool) -> io::Result<()> {
+    if mf {
+        env::set_var("RUSTAR_FILES_ONLY", "1");
+    }
+    env::set_var("RUSTAR_CLI_ADD", "1");
+    // Collect first (validates inputs, records exactly what will be
+    // archived); nothing is deleted if creation fails.
+    let collected = collect_entries(archive, inputs)?;
+    create_archive(archive, inputs)?;
+    let mut deleted = 0usize;
+    for entry in collected.iter().filter(|e| !e.is_dir) {
+        match fs::remove_file(&entry.disk) {
+            Ok(()) => deleted += 1,
+            Err(e) => eprintln!("warning: could not delete {}: {e}", entry.disk.display()),
+        }
+    }
+    if !mf {
+        // Remove archived folders deepest-first, only when now empty
+        // (anything not archived, e.g. under -r-, keeps its folder).
+        let mut dirs: Vec<&CollectEntry> = collected.iter().filter(|e| e.is_dir).collect();
+        dirs.sort_by_key(|e| std::cmp::Reverse(e.disk.components().count()));
+        for entry in dirs {
+            if fs::remove_dir(&entry.disk).is_err() && entry.disk.is_dir() {
+                eprintln!("warning: folder kept (not empty): {}", entry.disk.display());
+            }
+        }
+    }
+    println!("moved {deleted} files to {}", archive.display());
+    Ok(())
+}
+
+/// u/f dispatch with post switches (-z/-rr/-t/-sfx) honored once.
+fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Result<()> {
+    env::remove_var("RUSTAR_POST_DONE");
+    validate_create_switches(archive)?;
+    update_archive(archive, inputs, freshen_only)?;
+    if env::var("RUSTAR_POST_DONE").is_err() {
+        post_create(archive)?;
+    }
+    Ok(())
+}
+
+/// Update/freshen an existing archive of any creatable format.
+/// ZIP keeps its in-place rewrite; RAR/7z/TAR are rebuilt from the
+/// surviving entries plus the new/newer inputs.
+fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Result<()> {
+    if !archive.is_file() {
+        if freshen_only {
+            return Err(bad(&format!("{} does not exist", archive.display())));
+        }
+        return create_archive(archive, inputs);
+    }
+    ensure_unlocked(archive)?;
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    if name.ends_with(".zip") {
+        return update_zip(archive, inputs, freshen_only);
+    }
+    let is_rar = name.ends_with(".rar");
+    let is_7z = name.ends_with(".7z");
+    let is_tar_name = [".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"]
+        .iter().any(|e| name.ends_with(e));
+    if !is_rar && !is_7z && !is_tar_name {
+        return Err(bad("update/freshen supports ZIP, RAR, 7z and TAR archives"));
+    }
+    if is_rar && password().is_some() {
+        return Err(bad("updating a RAR archive with a password would drop encryption (store-only writer); refused"));
+    }
+    let existing = list_entry_infos(archive)?;
+    let collected = collect_entries(archive, inputs)?;
+    let existing_names: HashSet<String> = existing.iter().map(|e| e.name.trim_end_matches('/').to_string()).collect();
+    // Decide which inputs actually replace/add.
+    let mut incoming: Vec<&CollectEntry> = Vec::new();
+    for entry in &collected {
+        let key = entry.name.trim_end_matches('/').to_string();
+        match existing.iter().find(|e| e.name.trim_end_matches('/') == key) {
+            None => {
+                if !freshen_only {
+                    incoming.push(entry);
+                }
+            }
+            Some(old) => {
+                if entry.is_dir || old.modified.is_empty()
+                    || disk_mtime_unix(&entry.disk) > parse_fmt_time(&old.modified) + 2
+                {
+                    incoming.push(entry);
+                }
+            }
+        }
+    }
+    if incoming.is_empty() {
+        println!("{} is already up to date", archive.display());
+        return Ok(());
+    }
+    let incoming_names: HashSet<String> = incoming.iter().map(|e| e.name.trim_end_matches('/').to_string()).collect();
+    let kept: Vec<&EntryInfo> = existing
+        .iter()
+        .filter(|e| !incoming_names.contains(e.name.trim_end_matches('/')))
+        .collect();
+    let kept_bytes: u64 = kept.iter().map(|e| e.size).sum();
+    if kept_bytes > 1024 * 1024 * 1024 {
+        return Err(bad("archive too large to rebuild for update (>1 GiB of surviving entries)"));
+    }
+    // Stage surviving entries on disk, then rebuild beside the original.
+    let tmp_dir = env::temp_dir().join(format!(
+        "rustrar-update-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    let result = (|| -> io::Result<usize> {
+        fs::create_dir_all(&tmp_dir)?;
+        let mut merged: Vec<CollectEntry> = Vec::new();
+        for (i, old) in kept.iter().enumerate() {
+            let staged = tmp_dir.join(format!("entry-{i}"));
+            if old.is_dir {
+                fs::create_dir_all(&staged)?;
+                merged.push(CollectEntry { disk: staged, name: old.name.trim_end_matches('/').to_string(), is_dir: true, mode: 0o755 });
+            } else {
+                let bytes = read_entry_bytes(archive, &old.name)?;
+                fs::write(&staged, &bytes)?;
+                merged.push(CollectEntry { disk: staged, name: old.name.clone(), is_dir: false, mode: 0o644 });
+            }
+        }
+        let added = incoming.iter().filter(|e| !e.is_dir).count();
+        for entry in &incoming {
+            merged.push(CollectEntry {
+                disk: entry.disk.clone(),
+                name: entry.name.clone(),
+                is_dir: entry.is_dir,
+                mode: entry.mode,
+            });
+        }
+        let _ = existing_names;
+        let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let fname = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let tmp_archive = parent.join(format!(".rustrar-upd-{}-{fname}", std::process::id()));
+        let _ = fs::remove_file(&tmp_archive);
+        let built = if is_rar {
+            create_rar5(&tmp_archive, &merged)
+        } else if is_7z {
+            create_7z(&tmp_archive, &merged)
+        } else {
+            create_tar(&tmp_archive, &merged, &name)
+        };
+        if let Err(e) = built {
+            let _ = fs::remove_file(&tmp_archive);
+            return Err(e);
+        }
+        fs::rename(&tmp_archive, archive)?;
+        Ok(added)
+    })();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let added = result?;
+    println!(
+        "{} {added} entries in {}",
+        if freshen_only { "freshened" } else { "updated" },
+        archive.display()
+    );
+    Ok(())
+}
+
+/// Inverse of fmt_unix_time ("YYYY-MM-DD HH:MM", UTC); 0 if unparsable.
+fn parse_fmt_time(s: &str) -> i64 {
+    let parts: Vec<&str> = s.split(['-', ' ', ':']).collect();
+    if parts.len() != 5 {
+        return 0;
+    }
+    let num = |i: usize| parts[i].parse::<i64>().unwrap_or(0);
+    let (y, m, d, hh, mm) = (num(0), num(1), num(2), num(3), num(4));
+    if y == 0 || m == 0 || d == 0 {
+        return 0;
+    }
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + hh * 3600 + mm * 60
+}
+
+/// rr[N] command / protect: add a recovery record; rr0 removes it.
+fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
+    if percent > 50 {
+        return Err(bad("rr percent must be 0-50"));
+    }
+    if percent == 0 {
+        ensure_unlocked(path)?;
+        let raw = fs::read(path)?;
+        return match parse_recovery_footer(&raw) {
+            Some(info) => {
+                fs::write(path, &raw[..info.orig_len as usize])?;
+                println!("recovery record removed from {}", path.display());
+                Ok(())
+            }
+            None => {
+                println!("{} has no recovery record", path.display());
+                Ok(())
+            }
+        };
+    }
+    protect(path, percent)
+}
+
+/// ch: change archive parameters. Switches may come before the archive
+/// (parsed into env) or after it (parsed here): -rr[N], -k, -z[file],
+/// -sfx. At least one change is required.
+fn ch_cmd(args: &[String]) -> io::Result<()> {
+    let archive = Path::new(req(args, 1)?);
+    for a in &args[2..] {
+        if let Some(pct) = a.strip_prefix("-rr") {
+            let pct: u32 = if pct.is_empty() { 5 } else {
+                pct.parse().map_err(|_| bad("-rr needs a percent, e.g. -rr5"))?
+            };
+            if pct > 50 {
+                return Err(bad("-rr percent must be 0-50"));
+            }
+            env::set_var("RUSTAR_RR", pct.to_string());
+        } else if a == "-k" {
+            env::set_var("RUSTAR_LOCK", "1");
+        } else if let Some(file) = a.strip_prefix("-z") {
+            if file.is_empty() {
+                env::set_var("RUSTAR_COMMENT_STDIN", "1");
+            } else {
+                env::set_var("RUSTAR_COMMENT_FILE", file);
+            }
+        } else if a.starts_with("-sfx") {
+            env::set_var("RUSTAR_SFX", "1");
+        } else {
+            return Err(bad(&format!("unknown ch switch {a} (use -rr[N], -k, -z[file], -sfx)")));
+        }
+    }
+    let mut changed = false;
+    if let Some(text) = comment_text_from_env()? {
+        set_comment_dispatch(archive, &text)?;
+        println!("comment set on {}", archive.display());
+        changed = true;
+    }
+    if let Ok(pct) = env::var("RUSTAR_RR") {
+        rr_cmd(archive, pct.parse().unwrap_or(5))?;
+        changed = true;
+    }
+    if env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
+        lock_archive(archive, true)?;
+        changed = true;
+    }
+    if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+        convert_to_sfx(archive)?;
+        changed = true;
+    }
+    if !changed {
+        return Err(bad("ch needs a change: -rr[N] recovery record, -k lock, -z[file] comment, or -sfx convert"));
+    }
+    Ok(())
+}
+
+/// cw: write the archive comment to a file (or stdout without a file).
+fn cw_cmd(path: &Path, out: Option<&Path>) -> io::Result<()> {
+    let text = get_comment(path)?
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| bad(&format!("{} has no archive comment", path.display())))?;
+    match out {
+        Some(out) => {
+            if fs::symlink_metadata(out).is_ok() && !force() {
+                return Err(bad(&format!("{} already exists (use -y to overwrite)", out.display())));
+            }
+            fs::write(out, format!("{text}\n"))?;
+            println!("comment written to {}", out.display());
+            Ok(())
+        }
+        None => {
+            println!("{text}");
+            Ok(())
+        }
+    }
+}
+
+fn get_comment(path: &Path) -> io::Result<Option<String>> {
+    if volume_parts(path).is_some() {
+        return with_archive(path, get_comment);
+    }
+    match detect(path)? {
+        Format::Zip => {
+            let z = open_zip(path)?;
+            let raw = String::from_utf8_lossy(z.comment()).into_owned();
+            let text = raw
+                .lines()
+                .filter(|l| l.trim() != LOCK_MARKER)
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(if text.is_empty() { None } else { Some(text) })
+        }
+        Format::Rar => rar_get_comment(path),
+        f => Err(bad(&format!("archive comments are not supported for {f:?} archives (ZIP and RAR only)"))),
+    }
+}
+
+fn set_comment_dispatch(path: &Path, text: &str) -> io::Result<()> {
+    match detect(path)? {
+        Format::Zip => {
+            ensure_unlocked(path)?;
+            // Preserve the lock marker if present (ensure_unlocked above
+            // already refused locked archives, so this is just the text).
+            set_zip_comment(path, text)
+        }
+        Format::Rar => {
+            ensure_unlocked(path)?;
+            rar_set_comment(path, text)
+        }
+        f => Err(bad(&format!("archive comments are not supported for {f:?} archives (ZIP and RAR only)"))),
+    }
+}
+
+// ---- RAR5 header walking (for comment CMT service header + lock bit) ----
+
+struct Rar5Header {
+    start: usize,
+    header_end: usize, // end of header, start of data area
+    data_end: usize,
+    htype: u64,
+    name: Option<String>,
+}
+
+fn read_vint(d: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val: u64 = 0;
+    let mut shift = 0;
+    loop {
+        let b = *d.get(*pos)?;
+        *pos += 1;
+        val |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+fn write_vint(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+/// Walk RAR5 block headers. Stops (without error) at the end header,
+/// an encryption header, or trailing data such as our recovery trailer.
+fn rar5_headers(data: &[u8]) -> Vec<Rar5Header> {
+    let mut out = Vec::new();
+    if !data.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        return out;
+    }
+    let mut pos = 8usize;
+    loop {
+        let start = pos;
+        let mut p = pos + 4; // header CRC
+        let Some(hsize) = read_vint(data, &mut p) else { break };
+        let header_end = p + hsize as usize;
+        if header_end > data.len() {
+            break;
+        }
+        let mut hp = p;
+        let (Some(htype), Some(hflags)) = (read_vint(data, &mut hp), read_vint(data, &mut hp)) else { break };
+        if hflags & 0x0001 != 0 && read_vint(data, &mut hp).is_none() {
+            break;
+        }
+        let mut data_size = 0u64;
+        if hflags & 0x0002 != 0 {
+            match read_vint(data, &mut hp) {
+                Some(v) => data_size = v,
+                None => break,
+            }
+        }
+        let data_end = header_end + data_size as usize;
+        if data_end > data.len() {
+            break;
+        }
+        // File (2) and service (3) headers carry a name.
+        let name = if htype == 2 || htype == 3 {
+            let mut fp = hp;
+            let parsed = (|| -> Option<String> {
+                let file_flags = read_vint(data, &mut fp)?;
+                read_vint(data, &mut fp)?; // unpacked size
+                read_vint(data, &mut fp)?; // attributes
+                if file_flags & 0x0002 != 0 {
+                    fp += 4; // mtime
+                }
+                if file_flags & 0x0004 != 0 {
+                    fp += 4; // data CRC32
+                }
+                read_vint(data, &mut fp)?; // compression info
+                read_vint(data, &mut fp)?; // host OS
+                let name_len = read_vint(data, &mut fp)? as usize;
+                let bytes = data.get(fp..fp + name_len)?;
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            })();
+            parsed
+        } else {
+            None
+        };
+        out.push(Rar5Header { start, header_end, data_end, htype, name });
+        if htype == 5 || htype == 4 {
+            break; // end of archive / encryption header
+        }
+        if data_end <= start {
+            break;
+        }
+        pos = data_end;
+    }
+    out
+}
+
+fn rar_get_comment(path: &Path) -> io::Result<Option<String>> {
+    let data = fs::read(path)?;
+    if data.starts_with(b"Rar!\x1a\x07\x00") {
+        return Ok(None); // RAR4 comment blocks are not read here
+    }
+    for h in rar5_headers(&data) {
+        if h.htype == 3 && h.name.as_deref() == Some("CMT") {
+            let text = String::from_utf8_lossy(&data[h.header_end..h.data_end]).into_owned();
+            return Ok(if text.is_empty() { None } else { Some(text) });
+        }
+    }
+    Ok(None)
+}
+
+/// Insert/replace the CMT service header before the end header.
+/// Any trailing recovery trailer after the end header is preserved.
+fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
+    let data = fs::read(path)?;
+    if data.starts_with(b"Rar!\x1a\x07\x00") {
+        return Err(bad("setting a comment on RAR4 archives is not supported (RAR5 only)"));
+    }
+    let headers = rar5_headers(&data);
+    let Some(end) = headers.iter().find(|h| h.htype == 5) else {
+        return Err(bad("not a complete RAR5 archive (missing end header)"));
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() + text.len() + 64);
+    // Copy everything except an existing CMT block, up to the end header.
+    let mut cursor = 0usize;
+    for h in &headers {
+        if h.htype == 3 && h.name.as_deref() == Some("CMT") {
+            out.extend_from_slice(&data[cursor..h.start]);
+            cursor = h.data_end;
+        }
+    }
+    out.extend_from_slice(&data[cursor..end.start]);
+    if !text.is_empty() {
+        out.extend_from_slice(&rar5_service_header("CMT", text.as_bytes()));
+        out.extend_from_slice(text.as_bytes());
+    }
+    out.extend_from_slice(&data[end.start..]);
+    fs::write(path, &out)?;
+    Ok(())
+}
+
+/// RAR5 service header (type 3, stored data follows the header).
+fn rar5_service_header(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    write_vint(&mut body, 0x0004); // file flags: data CRC present
+    write_vint(&mut body, data.len() as u64); // unpacked size
+    write_vint(&mut body, 0); // attributes
+    body.extend_from_slice(&crc32(data).to_le_bytes());
+    write_vint(&mut body, 0); // compression info: store
+    write_vint(&mut body, 1); // host OS: Unix
+    write_vint(&mut body, name.len() as u64);
+    body.extend_from_slice(name.as_bytes());
+    rar5_block(3, 0x0002, None, Some(data.len() as u64), &body)
+}
+
+/// One RAR5 header block: CRC32, header-size vint, header data.
+/// The CRC covers the size field plus the header data.
+fn rar5_block(htype: u64, hflags: u64, extra: Option<&[u8]>, data_size: Option<u64>, body: &[u8]) -> Vec<u8> {
+    let mut header = Vec::new();
+    write_vint(&mut header, htype);
+    write_vint(&mut header, hflags);
+    if hflags & 0x0001 != 0 {
+        write_vint(&mut header, extra.map(|e| e.len()).unwrap_or(0) as u64);
+    }
+    if hflags & 0x0002 != 0 {
+        write_vint(&mut header, data_size.unwrap_or(0));
+    }
+    header.extend_from_slice(body);
+    if let Some(extra) = extra {
+        header.extend_from_slice(extra);
+    }
+    let mut size_field = Vec::new();
+    write_vint(&mut size_field, header.len() as u64);
+    let mut crc_input = size_field.clone();
+    crc_input.extend_from_slice(&header);
+    let mut out = Vec::with_capacity(4 + size_field.len() + header.len());
+    out.extend_from_slice(&crc32(&crc_input).to_le_bytes());
+    out.extend_from_slice(&size_field);
+    out.extend_from_slice(&header);
+    out
+}
+
+fn rar_is_locked(path: &Path) -> bool {
+    let Ok(data) = fs::read(path) else { return false };
+    if !data.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        return false;
+    }
+    // Main header: CRC(4), size vint, type vint, flags vint,
+    // [extra size], [data size], archive flags vint (bit 0x10 = locked).
+    let mut p = 8 + 4;
+    if read_vint(&data, &mut p).is_none() {
+        return false;
+    }
+    let (Some(htype), Some(hflags)) = (read_vint(&data, &mut p), read_vint(&data, &mut p)) else {
+        return false;
+    };
+    if htype != 1 {
+        return false;
+    }
+    if hflags & 0x0001 != 0 && read_vint(&data, &mut p).is_none() {
+        return false;
+    }
+    if hflags & 0x0002 != 0 && read_vint(&data, &mut p).is_none() {
+        return false;
+    }
+    read_vint(&data, &mut p).is_some_and(|flags| flags & 0x0010 != 0)
+}
+
+/// Lock/unlock RAR5 by toggling the main-header archive-flags bit and
+/// recomputing that header's CRC. The flags vint is rewritten in place
+/// when its encoded length does not change (the common case).
+fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
+    let mut data = fs::read(path)?;
+    if data.starts_with(b"Rar!\x1a\x07\x00") {
+        return Err(bad("locking RAR4 archives is not supported (RAR5 only)"));
+    }
+    if !data.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        return Err(bad("not a RAR archive"));
+    }
+    let already = rar_is_locked(path);
+    if lock == already {
+        println!("{} is {}locked", path.display(), if already { "already " } else { "not " });
+        return Ok(());
+    }
+    let mut p = 8 + 4;
+    let size_start = p;
+    let hsize = read_vint(&data, &mut p).ok_or_else(|| bad("corrupt RAR5 main header"))? as usize;
+    let header_start = p;
+    let header_end = header_start + hsize;
+    if header_end > data.len() {
+        return Err(bad("corrupt RAR5 main header"));
+    }
+    let mut hp = header_start;
+    let htype = read_vint(&data, &mut hp).ok_or_else(|| bad("corrupt RAR5 main header"))?;
+    let hflags = read_vint(&data, &mut hp).ok_or_else(|| bad("corrupt RAR5 main header"))?;
+    if htype != 1 {
+        return Err(bad("RAR5 main header not found"));
+    }
+    if hflags & 0x0001 != 0 {
+        read_vint(&data, &mut hp).ok_or_else(|| bad("corrupt RAR5 main header"))?;
+    }
+    if hflags & 0x0002 != 0 {
+        read_vint(&data, &mut hp).ok_or_else(|| bad("corrupt RAR5 main header"))?;
+    }
+    let flags_start = hp;
+    let archive_flags = read_vint(&data, &mut hp).ok_or_else(|| bad("corrupt RAR5 main header"))?;
+    let flags_len = hp - flags_start;
+    let new_flags = if lock { archive_flags | 0x0010 } else { archive_flags & !0x0010 };
+    let mut encoded = Vec::new();
+    write_vint(&mut encoded, new_flags);
+    if encoded.len() != flags_len {
+        return Err(bad("cannot lock this RAR archive in place (archive flags would change size)"));
+    }
+    data[flags_start..flags_start + flags_len].copy_from_slice(&encoded);
+    let crc = crc32(&data[size_start..header_end]);
+    data[8..12].copy_from_slice(&crc.to_le_bytes());
+    fs::write(path, &data)?;
+    println!("{} {}", if lock { "locked" } else { "unlocked" }, path.display());
+    Ok(())
+}
+
+/// s: convert a ZIP archive to SFX by prepending this executable.
+/// The original archive is replaced by the .exe.
+fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
+    if volume_parts(archive).is_some() {
+        return Err(bad("s conversion does not support volumes"));
+    }
+    if detect(archive)? != Format::Zip {
+        return Err(bad("s conversion is only supported for ZIP archives (the built-in stub extracts a ZIP payload)"));
+    }
+    let offset = zip_offset(archive).ok_or_else(|| bad("not a readable ZIP archive"))?;
+    if offset > 0 {
+        return Err(bad(&format!("{} is already an SFX archive", archive.display())));
+    }
+    let out = archive.with_extension("exe");
+    if out == archive {
+        return Err(bad("archive already has an .exe name"));
+    }
+    if fs::symlink_metadata(&out).is_ok() && !force() {
+        return Err(bad(&format!("{} already exists (use -y to overwrite)", out.display())));
+    }
+    let payload = fs::read(archive)?;
+    let exe = env::current_exe()?;
+    let tmp = zip_tmp_path(&out);
+    {
+        let mut f = File::create(&tmp)?;
+        io::copy(&mut File::open(&exe)?, &mut f)?;
+        f.write_all(&payload[..effective_zip_len(archive, payload.len() as u64) as usize])?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
+    fs::rename(&tmp, &out)?;
+    fs::remove_file(archive)?;
+    println!("converted {} -> {}", archive.display(), out.display());
+    Ok(out)
+}
+
+/// s-: remove the SFX stub, leaving the plain ZIP archive.
+fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
+    let offset = zip_offset(path)
+        .filter(|&o| o > 0)
+        .ok_or_else(|| bad(&format!("{} is not an SFX archive (no appended ZIP payload)", path.display())))?;
+    let out = path.with_extension("zip");
+    if out == path {
+        return Err(bad("SFX archive already has a .zip name"));
+    }
+    if fs::symlink_metadata(&out).is_ok() && !force() {
+        return Err(bad(&format!("{} already exists (use -y to overwrite)", out.display())));
+    }
+    let data = fs::read(path)?;
+    let end = effective_zip_len(path, data.len() as u64) as usize;
+    if (offset as usize) >= end {
+        return Err(bad("corrupt SFX payload"));
+    }
+    fs::write(&out, &data[offset as usize..end])?;
+    fs::remove_file(path)?;
+    println!("converted {} -> {}", path.display(), out.display());
+    Ok(out)
+}
+
+/// i[par]=<str>: find a string inside archived file contents.
+/// Parameter 'c' = case sensitive; default is case-insensitive.
+fn find_content(path: &Path, pattern: &str, par: &str) -> io::Result<()> {
+    if pattern.is_empty() {
+        return Err(bad("i= needs a search string, e.g. i=hello archive.zip"));
+    }
+    let mut case_sensitive = false;
+    for c in par.chars() {
+        match c {
+            'c' => case_sensitive = true,
+            other => return Err(bad(&format!("unknown i parameter {other} (only c = case sensitive)"))),
+        }
+    }
+    let infos = list_entry_infos(path)?;
+    let needle = if case_sensitive { pattern.to_string() } else { pattern.to_lowercase() };
+    let mut hits = 0usize;
+    for entry in infos.iter().filter(|e| !e.is_dir) {
+        let bytes = match read_entry_bytes(path, &entry.name) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("warning: cannot read {}: {e}", entry.name);
+                continue;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let haystack = if case_sensitive { text.clone().into_owned() } else { text.to_lowercase() };
+        let count = haystack.matches(&needle).count();
+        if count > 0 {
+            hits += 1;
+            println!("{}: {count} match(es)", sanitize_display(&entry.name));
+            if let Some(line) = text.lines().find(|l| {
+                if case_sensitive { l.contains(pattern) } else { l.to_lowercase().contains(&needle) }
+            }) {
+                let line: String = line.trim().chars().take(120).collect();
+                println!("    {}", sanitize_display(&line));
+            }
+        }
+    }
+    println!("{hits} file(s) contain {pattern:?}");
+    if hits == 0 {
+        return Err(bad(&format!("no archived file contains {pattern:?}")));
+    }
+    Ok(())
+}
+
+// ---- RAR5 store writer (clean-room, from the public format layout) ----
+//
+// Signature, main header, one file header per entry (stored data,
+// compression method 0), end header. Names are UTF-8 with '/' separators.
+// Each file header carries unpacked size, Unix attributes, mtime and
+// data CRC32, plus an extra-area time record. No compression and no
+// encryption: those are refused clearly by the caller, never faked.
+
+fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    for i in 0..256u32 {
+        let mut c = i;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+        }
+        table[i as usize] = c;
+    }
+    table
+}
+
+/// Streaming CRC32 + size of a file (for the file header, which must
+/// precede the stored data).
+fn crc32_file(path: &Path) -> io::Result<(u32, u64)> {
+    let table = crc32_table();
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut size = 0u64;
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        for &b in &buf[..n] {
+            crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
+    }
+    Ok((crc ^ 0xFFFF_FFFF, size))
+}
+
+fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
+    if entries.is_empty() {
+        return Err(bad("nothing to archive"));
+    }
+    let tmp = zip_tmp_path(archive);
+    let result = (|| -> io::Result<()> {
+        let mut out = io::BufWriter::new(File::create(&tmp)?);
+        out.write_all(b"Rar!\x1a\x07\x01\x00")?;
+        // Main header: type 1, no extra/data area, archive flags 0.
+        let mut main_body = Vec::new();
+        write_vint(&mut main_body, 0);
+        out.write_all(&rar5_block(1, 0, None, None, &main_body))?;
+        for entry in entries {
+            let name = entry.name.trim_end_matches('/').replace('\\', "/");
+            if name.is_empty() {
+                continue;
+            }
+            let mtime = disk_mtime_unix(&entry.disk).max(0) as u32;
+            // Extra area: time record (type 3), mtime in Unix format.
+            let mut time_record = Vec::new();
+            write_vint(&mut time_record, 0x01 | 0x08); // mtime present, Unix time
+            time_record.extend_from_slice(&mtime.to_le_bytes());
+            let mut extra = Vec::new();
+            let mut record = Vec::new();
+            write_vint(&mut record, 3); // record type: time
+            record.extend_from_slice(&time_record);
+            write_vint(&mut extra, record.len() as u64);
+            extra.extend_from_slice(&record);
+
+            if entry.is_dir {
+                let mut body = Vec::new();
+                write_vint(&mut body, 0x0001 | 0x0002); // directory + mtime present
+                write_vint(&mut body, 0); // unpacked size
+                write_vint(&mut body, (0o040000 | (entry.mode & 0o7777)) as u64);
+                body.extend_from_slice(&mtime.to_le_bytes());
+                write_vint(&mut body, 0); // compression info: store
+                write_vint(&mut body, 1); // host OS: Unix
+                write_vint(&mut body, name.len() as u64);
+                body.extend_from_slice(name.as_bytes());
+                out.write_all(&rar5_block(2, 0x0001, Some(&extra), None, &body))?;
+            } else {
+                let (crc, size) = crc32_file(&entry.disk)?;
+                let mut body = Vec::new();
+                write_vint(&mut body, 0x0002 | 0x0004); // mtime + CRC present
+                write_vint(&mut body, size);
+                write_vint(&mut body, (0o100000 | (entry.mode & 0o7777)) as u64);
+                body.extend_from_slice(&mtime.to_le_bytes());
+                body.extend_from_slice(&crc.to_le_bytes());
+                write_vint(&mut body, 0); // compression info: store
+                write_vint(&mut body, 1); // host OS: Unix
+                write_vint(&mut body, name.len() as u64);
+                body.extend_from_slice(name.as_bytes());
+                let hflags = if size > 0 { 0x0001 | 0x0002 } else { 0x0001 };
+                out.write_all(&rar5_block(2, hflags, Some(&extra), Some(size), &body))?;
+                if size > 0 {
+                    let mut f = File::open(&entry.disk)?;
+                    let copied = io::copy(&mut f, &mut out)?;
+                    if copied != size {
+                        return Err(bad(&format!("{} changed size while archiving", entry.disk.display())));
+                    }
+                }
+            }
+        }
+        // End header: type 5, end flags 0 (no more volumes).
+        let mut end_body = Vec::new();
+        write_vint(&mut end_body, 0);
+        out.write_all(&rar5_block(5, 0, None, None, &end_body))?;
+        out.flush()
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, archive)?;
+    println!("created {} (RAR5 store, no compression)", archive.display());
+    Ok(())
+}
+
+// ---- rv/rc: recovery volumes (.rev) with GF(256) parity ----
+//
+// rv[N] writes N parity files over the volume set (a single archive is
+// a one-volume set). Parity file r holds, byte by byte over volumes
+// padded to the largest volume size, sum_j (r+1)^j * volume_j in
+// GF(256). Any N missing volumes can be rebuilt by rc from the
+// surviving volumes plus the .rev files (linear system over GF(256)).
+
+struct Gf256 {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+impl Gf256 {
+    fn new() -> Self {
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut x: u16 = 1;
+        for i in 0..255 {
+            exp[i] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if x & 0x100 != 0 {
+                x ^= 0x11d;
+            }
+        }
+        for i in 255..512 {
+            exp[i] = exp[i - 255];
+        }
+        Self { exp, log }
+    }
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 {
+            0
+        } else {
+            self.exp[self.log[a as usize] as usize + self.log[b as usize] as usize]
+        }
+    }
+    fn div(&self, a: u8, b: u8) -> u8 {
+        if a == 0 {
+            0
+        } else {
+            self.exp[(self.log[a as usize] as usize + 255 - self.log[b as usize] as usize) % 255]
+        }
+    }
+    fn pow(&self, a: u8, n: usize) -> u8 {
+        let mut r = 1u8;
+        for _ in 0..n {
+            r = self.mul(r, a);
+        }
+        r
+    }
+    /// Coefficient of volume j in recovery volume r.
+    fn coeff(&self, r: usize, j: usize) -> u8 {
+        self.pow((r + 1) as u8, j)
+    }
+}
+
+/// Archive stem for .rev naming: vol.zip.001 / vol.part1.rar / data.zip
+/// all map to stem "vol" / "data".
+fn archive_stem(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let mut base = name.to_string();
+    if let Some(idx) = lower.rfind(".part") {
+        let rest = &name[idx + 5..];
+        if let Some((digits, ext)) = rest.split_once('.') {
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                base = format!("{}.{}", &name[..idx], ext);
+            }
+        } else if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            base = name[..idx].to_string();
+        }
+    } else if let Some(idx) = name.rfind('.') {
+        let digits = &name[idx + 1..];
+        if digits.len() >= 3 && digits.chars().all(|c| c.is_ascii_digit()) {
+            base = name[..idx].to_string();
+        }
+    }
+    let lower_base = base.to_lowercase();
+    for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".zip", ".rar", ".7z", ".tar", ".tgz", ".tbz2", ".txz", ".tzst", ".exe"] {
+        if lower_base.ends_with(ext) {
+            return base[..base.len() - ext.len()].to_string();
+        }
+    }
+    match base.rfind('.') {
+        Some(idx) if idx > 0 => base[..idx].to_string(),
+        _ => base,
+    }
+}
+
+fn rev_path(dir: &Path, stem: &str, index: usize) -> PathBuf {
+    if index == 0 {
+        dir.join(format!("{stem}.rev"))
+    } else {
+        dir.join(format!("{stem}{}.rev", index + 1))
+    }
+}
+
+struct RevInfo {
+    index: usize,
+    names: Vec<String>,
+    sizes: Vec<u64>,
+    padded: usize,
+    parity: Vec<u8>,
+}
+
+fn parse_rev(data: &[u8]) -> Option<RevInfo> {
+    let split = data.windows(2).position(|w| w == b"\n\n")?;
+    let header = std::str::from_utf8(&data[..split]).ok()?;
+    let parity = data[split + 2..].to_vec();
+    let mut lines = header.lines();
+    if lines.next()? != "RUSTAR-REV1" {
+        return None;
+    }
+    let (mut index, mut count, mut base, mut padded, mut crc) = (None, None, String::new(), None, None);
+    let (mut names, mut sizes) = (Vec::new(), Vec::new());
+    for line in lines {
+        if let Some(v) = line.strip_prefix("index=") {
+            index = v.parse().ok();
+        } else if let Some(v) = line.strip_prefix("count=") {
+            count = v.parse::<usize>().ok();
+        } else if let Some(v) = line.strip_prefix("base=") {
+            base = v.to_string();
+        } else if let Some(v) = line.strip_prefix("padded=") {
+            padded = v.parse().ok();
+        } else if let Some(v) = line.strip_prefix("crc=") {
+            crc = u32::from_str_radix(v, 16).ok();
+        } else if let Some(v) = line.strip_prefix("name=") {
+            names.push(v.to_string());
+        } else if let Some(v) = line.strip_prefix("sizes=") {
+            sizes = v.split(',').filter_map(|s| s.parse().ok()).collect();
+        }
+    }
+    let (index, _count, padded, crc) = (index?, count?, padded?, crc?);
+    let _ = base;
+    if names.is_empty() || names.len() != sizes.len() || parity.len() != padded || crc32(&parity) != crc {
+        return None;
+    }
+    Some(RevInfo { index, names, sizes, padded, parity })
+}
+
+/// The volume set for rv: existing split parts, or the single archive.
+fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
+    if let Some((_base, parts)) = volume_parts(path) {
+        return Ok(parts);
+    }
+    if !path.is_file() {
+        return Err(bad(&format!("cannot open {}: no such file", path.display())));
+    }
+    Ok(vec![path.to_path_buf()])
+}
+
+fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
+    if count == 0 || count > 100 {
+        return Err(bad("rv count must be 1-100, e.g. rv3"));
+    }
+    let volumes = volume_set_files(path)?;
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem = archive_stem(&path.file_name().unwrap_or_default().to_string_lossy());
+    let mut datas: Vec<Vec<u8>> = Vec::new();
+    let mut total = 0u64;
+    for v in &volumes {
+        let data = fs::read(v)?;
+        total += data.len() as u64;
+        if total > 2 * 1024 * 1024 * 1024 {
+            return Err(bad("volume set too large for recovery volumes (>2 GiB)"));
+        }
+        datas.push(data);
+    }
+    let padded = datas.iter().map(|d| d.len()).max().unwrap_or(0);
+    if padded == 0 {
+        return Err(bad("cannot create recovery volumes for an empty archive"));
+    }
+    for r in 0..count as usize {
+        let out = rev_path(&dir, &stem, r);
+        if fs::symlink_metadata(&out).is_ok() && !force() {
+            return Err(bad(&format!("{} already exists (use -y to overwrite)", out.display())));
+        }
+    }
+    let gf = Gf256::new();
+    let names: Vec<String> = volumes
+        .iter()
+        .map(|v| v.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .collect();
+    let sizes: Vec<String> = datas.iter().map(|d| d.len().to_string()).collect();
+    for r in 0..count as usize {
+        let mut parity = vec![0u8; padded];
+        for (j, data) in datas.iter().enumerate() {
+            let c = gf.coeff(r, j);
+            if c == 1 {
+                for (dst, src) in parity.iter_mut().zip(data) {
+                    *dst ^= src;
+                }
+            } else {
+                for (dst, src) in parity.iter_mut().zip(data) {
+                    *dst ^= gf.mul(c, *src);
+                }
+            }
+        }
+        let mut header = format!(
+            "RUSTAR-REV1\nbase={}\nindex={r}\ncount={count}\npadded={padded}\nsizes={}\ncrc={:08x}\n",
+            names.first().cloned().unwrap_or_default(),
+            sizes.join(","),
+            crc32(&parity)
+        );
+        for n in &names {
+            header.push_str(&format!("name={n}\n"));
+        }
+        header.push('\n');
+        let out = rev_path(&dir, &stem, r);
+        let mut f = File::create(&out)?;
+        f.write_all(header.as_bytes())?;
+        f.write_all(&parity)?;
+        println!("created recovery volume {}", out.display());
+    }
+    println!(
+        "{} recovery volume(s) for {} volume(s); rc can rebuild up to {} missing volume(s)",
+        count,
+        volumes.len(),
+        count
+    );
+    Ok(())
+}
+
+fn rc_cmd(path: &Path) -> io::Result<()> {
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = if file_name.to_lowercase().ends_with(".rev") {
+        archive_stem(&file_name.trim_end_matches(".rev").trim_end_matches(|c: char| c.is_ascii_digit()).to_string())
+    } else {
+        archive_stem(&file_name)
+    };
+    // Collect .rev files for this stem.
+    let mut revs: Vec<RevInfo> = Vec::new();
+    for r in 0..100 {
+        let p = rev_path(&dir, &stem, r);
+        if p.is_file() {
+            let data = fs::read(&p)?;
+            match parse_rev(&data) {
+                Some(info) => revs.push(info),
+                None => return Err(bad(&format!("{} is not a readable recovery volume (corrupt header or parity)", p.display()))),
+            }
+        } else if r > 0 && !revs.is_empty() {
+            break;
+        }
+    }
+    if revs.is_empty() {
+        // No recovery volumes: a recovery record (rr trailer) can repair
+        // damaged blocks in place, but cannot rebuild a missing volume.
+        if path.is_file() {
+            let raw = fs::read(path)?;
+            if parse_recovery_footer(&raw).is_some() {
+                return match recovery_reconstruct(&raw) {
+                    Some((rebuilt, bad_blocks)) => {
+                        fs::write(path, &rebuilt)?;
+                        if bad_blocks == 0 {
+                            println!("{}: recovery record intact, no missing volumes", path.display());
+                        } else {
+                            println!("{}: rebuilt {bad_blocks} damaged block(s) from the recovery record", path.display());
+                        }
+                        Ok(())
+                    }
+                    None => Err(bad(&format!(
+                        "{}: damage exceeds the recovery record parity; recovery volumes (.rev, created with rv) would be needed",
+                        path.display()
+                    ))),
+                };
+            }
+            return Err(bad(&format!(
+                "no recovery volumes ({stem}.rev) found for {}; create them with rv[N] before a volume is lost",
+                path.display()
+            )));
+        }
+        return Err(bad(&format!(
+            "missing volume {} and no recovery volumes ({stem}.rev) found; a recovery record (rr) cannot rebuild a whole missing volume — create recovery volumes with rv[N] while the set is complete",
+            path.display()
+        )));
+    }
+    revs.sort_by_key(|r| r.index);
+    let first = &revs[0];
+    let (names, sizes, padded) = (first.names.clone(), first.sizes.clone(), first.padded);
+    if revs.iter().any(|r| r.names != names || r.sizes != sizes || r.padded != padded) {
+        return Err(bad("recovery volumes do not belong to the same volume set"));
+    }
+    let mut present: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut missing: Vec<usize> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let p = dir.join(name);
+        if p.is_file() {
+            present.push(Some(fs::read(&p)?));
+        } else {
+            present.push(None);
+            missing.push(i);
+        }
+    }
+    if missing.is_empty() {
+        println!("all {} volume(s) present; nothing to reconstruct", names.len());
+        return Ok(());
+    }
+    if missing.len() > revs.len() {
+        return Err(bad(&format!(
+            "{} volume(s) missing ({}) but only {} recovery volume(s) available; cannot reconstruct",
+            missing.len(),
+            missing.iter().map(|&i| names[i].clone()).collect::<Vec<_>>().join(", "),
+            revs.len()
+        )));
+    }
+    // Solve A x = rhs over GF(256), A[r][k] = coeff(rev_r, missing_k).
+    let gf = Gf256::new();
+    let m = missing.len();
+    let used = &revs[..m];
+    let mut a: Vec<Vec<u8>> = used
+        .iter()
+        .map(|rev| missing.iter().map(|&j| gf.coeff(rev.index, j)).collect())
+        .collect();
+    let mut inv: Vec<Vec<u8>> = (0..m)
+        .map(|i| (0..m).map(|j| if i == j { 1 } else { 0 }).collect())
+        .collect();
+    for col in 0..m {
+        let pivot = (col..m).find(|&row| a[row][col] != 0)
+            .ok_or_else(|| bad("recovery volumes are not independent; cannot reconstruct"))?;
+        a.swap(col, pivot);
+        inv.swap(col, pivot);
+        let d = a[col][col];
+        for j in 0..m {
+            a[col][j] = gf.div(a[col][j], d);
+            inv[col][j] = gf.div(inv[col][j], d);
+        }
+        for row in 0..m {
+            if row != col && a[row][col] != 0 {
+                let factor = a[row][col];
+                for j in 0..m {
+                    a[row][j] ^= gf.mul(factor, a[col][j]);
+                    inv[row][j] ^= gf.mul(factor, inv[col][j]);
+                }
+            }
+        }
+    }
+    // rhs_r = parity_r XOR sum over present volumes coeff(r, j) * vol_j
+    let mut rhs: Vec<Vec<u8>> = Vec::new();
+    for rev in used {
+        let mut acc = rev.parity.clone();
+        for (j, data) in present.iter().enumerate() {
+            if let Some(data) = data {
+                let c = gf.coeff(rev.index, j);
+                if c == 1 {
+                    for (dst, src) in acc.iter_mut().zip(data) {
+                        *dst ^= src;
+                    }
+                } else {
+                    for (dst, src) in acc.iter_mut().zip(data) {
+                        *dst ^= gf.mul(c, *src);
+                    }
+                }
+            }
+        }
+        rhs.push(acc);
+    }
+    for (k, &vol_idx) in missing.iter().enumerate() {
+        let mut rebuilt = vec![0u8; padded];
+        for e in 0..m {
+            let c = inv[k][e];
+            if c == 0 {
+                continue;
+            }
+            if c == 1 {
+                for (dst, src) in rebuilt.iter_mut().zip(&rhs[e]) {
+                    *dst ^= src;
+                }
+            } else {
+                for (dst, src) in rebuilt.iter_mut().zip(&rhs[e]) {
+                    *dst ^= gf.mul(c, *src);
+                }
+            }
+        }
+        rebuilt.truncate(sizes[vol_idx] as usize);
+        let out = dir.join(&names[vol_idx]);
+        fs::write(&out, &rebuilt)?;
+        println!("reconstructed missing volume {}", out.display());
+    }
+    Ok(())
 }

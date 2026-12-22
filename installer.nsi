@@ -8,6 +8,13 @@ InstallDir "$PROGRAMFILES64\RustRAR"
 InstallDirRegKey HKLM "Software\RustRAR" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
+SetShellVarContext all
+Icon "assets\rustrar.ico"
+UninstallIcon "assets\rustrar.ico"
+VIProductVersion "1.1.0.0"
+VIAddVersionKey "ProductName" "WinRAR"
+VIAddVersionKey "FileVersion" "1.1.0.0"
+VIAddVersionKey "CompanyName" "RustRAR"
 
 Page directory
 Page instfiles
@@ -24,9 +31,9 @@ Section "RustRAR" SecMain
   ; Add/Remove Programs
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayName" "RustRAR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "UninstallString" "$INSTDIR\Uninstall.exe"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayIcon" "$INSTDIR\rustrar.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayIcon" "$INSTDIR\rustrar.exe,0"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "Publisher" "RustRAR"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayVersion" "1.0.1"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR" "DisplayVersion" "1.1.0"
 
   ; Start Menu
   CreateDirectory "$SMPROGRAMS\RustRAR"
@@ -95,6 +102,28 @@ Section "RustRAR" SecMain
   WriteRegStr HKCR ".rar\OpenWithProgids" "RustRAR.Archive" ""
   WriteRegStr HKCR ".tar\OpenWithProgids" "RustRAR.Archive" ""
   WriteRegStr HKCR ".gz\OpenWithProgids" "RustRAR.Archive" ""
+  WriteRegStr HKCR ".tgz\OpenWithProgids" "RustRAR.Archive" ""
+  WriteRegStr HKCR "RustRAR.Archive\DefaultIcon" "" "$INSTDIR\rustrar.exe,0"
+  ; Default handler only where no user choice exists (UserChoice wins anyway)
+  ReadRegStr $0 HKCR ".zip" ""
+  StrCmp $0 "" 0 +2
+  WriteRegStr HKCR ".zip" "" "RustRAR.Archive"
+  ReadRegStr $0 HKCR ".rar" ""
+  StrCmp $0 "" 0 +2
+  WriteRegStr HKCR ".rar" "" "RustRAR.Archive"
+  ReadRegStr $0 HKCR ".7z" ""
+  StrCmp $0 "" 0 +2
+  WriteRegStr HKCR ".7z" "" "RustRAR.Archive"
+  ; verb symmetry: ExtractTo for rar/tar, Open/ExtractHere/ExtractTo tar
+  WriteRegStr HKCR "SystemFileAssociations\.rar\shell\RustRAR.ExtractTo" "" "Extract to folder"
+  WriteRegStr HKCR "SystemFileAssociations\.rar\shell\RustRAR.ExtractTo\command" "" '"$INSTDIR\rustrar.exe" extract-to "%1"'
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR.Open" "" "Open with RustRAR"
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR.Open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR.ExtractHere" "" "Extract Here"
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR.ExtractHere\command" "" '"$INSTDIR\rustrar.exe" extract-here "%1"'
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR.ExtractTo" "" "Extract to folder"
+  WriteRegStr HKCR "SystemFileAssociations\.tar\shell\RustRAR.ExtractTo\command" "" '"$INSTDIR\rustrar.exe" extract-to "%1"'
+  WriteRegStr HKCR "Directory\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
 SectionEnd
 
 Section "Uninstall"
@@ -111,6 +140,9 @@ Section "Uninstall"
   DeleteRegKey HKCR "*\shellex\ContextMenuHandlers\RustRAR"
   Delete "$INSTDIR\rustrar.exe"
   Delete "$INSTDIR\RustRARExt.dll"
+  IfFileExists "$INSTDIR\RustRARExt.dll" 0 +3
+  Rename /REBOOTOK "$INSTDIR\RustRARExt.dll" "$INSTDIR\RustRARExt.dll.old"
+  Delete /REBOOTOK "$INSTDIR\RustRARExt.dll.old"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
@@ -130,5 +162,16 @@ Section "Uninstall"
   DeleteRegKey HKCR "SystemFileAssociations\.rar\shell\RustRAR.ExtractHere"
   DeleteRegKey HKCR "*\shell\RustRAR.AddToZip"
   DeleteRegKey HKCR "Directory\shell\RustRAR.AddToZip"
+  DeleteRegKey HKCR "SystemFileAssociations\.rar\shell\RustRAR.ExtractTo"
+  DeleteRegKey HKCR "SystemFileAssociations\.tar\shell\RustRAR.Open"
+  DeleteRegKey HKCR "SystemFileAssociations\.tar\shell\RustRAR.ExtractHere"
+  DeleteRegKey HKCR "SystemFileAssociations\.tar\shell\RustRAR.ExtractTo"
+  DeleteRegKey HKCR "Directory\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegValue HKCR ".zip\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCR ".7z\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCR ".rar\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCR ".tar\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCR ".gz\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCR ".tgz\OpenWithProgids" "RustRAR.Archive"
   DeleteRegKey HKCR "RustRAR.Archive"
 SectionEnd
