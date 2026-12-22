@@ -834,7 +834,11 @@ impl PasswordGuard {
 impl Drop for PasswordGuard {
     fn drop(&mut self) {
         if !self.keep {
-            crate::set_password(self.previous.clone());
+            // Move (not clone) so no unwiped copy is left behind;
+            // set_password wipes the replaced store value.
+            crate::set_password(self.previous.take());
+        } else if let Some(mut old) = self.previous.take() {
+            crate::wipe_string(&mut old);
         }
     }
 }

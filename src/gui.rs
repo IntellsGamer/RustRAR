@@ -401,6 +401,12 @@ fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
         crate::set_password(previous_password);
     }
     for (k, v) in saved {
+        // The password never goes back into the environment, even if
+        // it was inherited there: children must not inherit it.
+        if k == "RUSTAR_PASSWORD" {
+            std::env::remove_var(k);
+            continue;
+        }
         match v {
             Some(v) => std::env::set_var(k, v),
             None => std::env::remove_var(k),
@@ -1500,7 +1506,7 @@ impl App {
         if !self.reuse_password {
             if let Some(bound) = &self.password_bound {
                 if bound != &path {
-                    self.password.clear();
+                    crate::wipe_string(&mut self.password);
                     self.password_bound = None;
                 }
             }
@@ -1548,7 +1554,7 @@ impl App {
         }
         self.cleanup_view_temps();
         if !self.reuse_password {
-            self.password.clear();
+            crate::wipe_string(&mut self.password);
             self.password_bound = None;
             crate::set_password(None);
         }

@@ -21,7 +21,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "1.5.0";
+pub const VERSION: &str = "1.6.0";
 
 fn main() -> ExitCode {
     #[cfg(unix)]
@@ -173,7 +173,7 @@ fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
 /// value is never written to the process environment.
 /// Overwrite a password buffer before it is dropped so the plaintext
 /// does not linger in freed heap memory.
-fn wipe_string(s: &mut String) {
+pub(crate) fn wipe_string(s: &mut String) {
     // SAFETY: writing zero bytes keeps the buffer valid UTF-8 (NUL is
     // a valid scalar) and length is unchanged.
     unsafe {
@@ -1364,6 +1364,14 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
         if &tail[i..i + 4] == b"PK\x05\x06" {
             let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
             if i + 22 + comment_len == tail.len() {
+                // Multi-disk markers: we only read single-disk ZIPs; a
+                // flipped disk byte must not list as a clean archive.
+                if u16::from_le_bytes([tail[i + 4], tail[i + 5]]) != 0
+                    || u16::from_le_bytes([tail[i + 6], tail[i + 7]]) != 0
+                    || tail[i + 8..i + 10] != tail[i + 10..i + 12]
+                {
+                    return None;
+                }
                 let eocd_abs = tail_start + i as u64;
                 let comment = tail[i + 22..].to_vec();
                 let total16 = u16::from_le_bytes([tail[i + 10], tail[i + 11]]);
@@ -1566,6 +1574,53 @@ fn validate_7z_header(path: &Path) -> io::Result<()> {
     f.read_exact(&mut next)?;
     if crc32(&next) != next_crc {
         return Err(bad("corrupt 7z archive (next header CRC mismatch)"));
+    }
+    // Nothing may follow the next header except our own sign/recovery
+    // trailers (stripped by effective_zip_len despite the name).
+    if end != effective_zip_len(path, len) {
+        return Err(bad("corrupt 7z archive (trailing data after header)"));
+    }
+    Ok(())
+}
+
+/// Verify packed-stream CRCs from the 7z header (streaming, no
+/// decompression): a flipped packed-data byte fails listing instead
+/// of listing cleanly. Streams without a defined CRC are skipped.
+fn validate_7z_packed(path: &Path, archive: &sevenz_rust::Archive) -> io::Result<()> {
+    if archive.pack_crcs.is_empty() {
+        return Ok(());
+    }
+    let mut f = File::open(path)?;
+    let mut pos = 32u64
+        .checked_add(archive.pack_pos)
+        .ok_or_else(|| bad("corrupt 7z archive (pack offset overflow)"))?;
+    for (i, &size) in archive.pack_sizes.iter().enumerate() {
+        if archive.pack_crcs_defined.contains(i) {
+            let expect = *archive
+                .pack_crcs
+                .get(i)
+                .ok_or_else(|| bad("corrupt 7z archive (pack CRC count)"))?;
+            f.seek(SeekFrom::Start(pos))?;
+            let mut crc = 0xFFFF_FFFFu32;
+            let mut left = size;
+            let mut buf = vec![0u8; 256 * 1024];
+            while left > 0 {
+                check_cancel()?;
+                let want = left.min(buf.len() as u64) as usize;
+                let n = f.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(bad("corrupt 7z archive (packed stream truncated)"));
+                }
+                crc = crc32_update(crc, &buf[..n]);
+                left -= n as u64;
+            }
+            if (crc ^ 0xFFFF_FFFF) as u64 != expect {
+                return Err(bad("corrupt 7z archive (packed stream CRC mismatch)"));
+            }
+        }
+        pos = pos
+            .checked_add(size)
+            .ok_or_else(|| bad("corrupt 7z archive (pack size overflow)"))?;
     }
     Ok(())
 }
@@ -1822,6 +1877,47 @@ fn dos_to_unix(time: u16, date: u16) -> i64 {
     days * 86400 + hh * 3600 + mm * 60 + ss
 }
 
+/// Parse a ZIP extra-field block exactly: no leftover bytes, ZIP64
+/// size matches the sentinel fields it must carry, WinZip AES extra
+/// is well-formed. Returns the AES actual method when present.
+fn validate_zip_extra(extra: &[u8], zip64_fields: usize) -> io::Result<Option<u16>> {
+    let mut aes_method = None;
+    let mut e = 0usize;
+    while e < extra.len() {
+        if e + 4 > extra.len() {
+            return Err(bad("corrupt ZIP: truncated extra field"));
+        }
+        let tag = u16le(extra, e);
+        let sz = u16le(extra, e + 2) as usize;
+        if e + 4 + sz > extra.len() {
+            return Err(bad("corrupt ZIP: extra field overruns entry"));
+        }
+        let body = &extra[e + 4..e + 4 + sz];
+        match tag {
+            0x0001 => {
+                // One u64 per sentinel field (local headers carry both
+                // sizes; some writers emit all three), optional u32 disk.
+                if sz < zip64_fields * 8 || sz > 28 || (sz % 8 != 0 && sz % 8 != 4) {
+                    return Err(bad("corrupt ZIP64 extra field size"));
+                }
+            }
+            0x9901 => {
+                if sz != 7
+                    || !(1..=2).contains(&u16le(body, 0))
+                    || &body[2..4] != b"AE"
+                    || !(1..=3).contains(&body[4])
+                {
+                    return Err(bad("corrupt ZIP AES extra field"));
+                }
+                aes_method = Some(u16le(body, 5));
+            }
+            _ => {}
+        }
+        e += 4 + sz;
+    }
+    Ok(aes_method)
+}
+
 fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
     let eocd = parse_zip_eocd(path)
         .ok_or_else(|| bad("zip end of central directory not found (corrupt or truncated ZIP)"))?;
@@ -1862,7 +1958,18 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
         let disk_start = u16::from_le_bytes([data[pos + 34], data[pos + 35]]);
+        let int_attrs = u16::from_le_bytes([data[pos + 36], data[pos + 37]]);
         let ext_attrs = u32::from_le_bytes(data[pos + 38..pos + 42].try_into().unwrap());
+        // Version bytes, reserved flag bits, multi-disk markers and
+        // internal attributes: a flipped byte here must fail listing.
+        if data[pos + 4] > 63
+            || u16::from_le_bytes([data[pos + 6], data[pos + 7]]) > 63
+            || flags & 0xD780 != 0
+            || (disk_start != 0 && disk_start != 0xFFFF)
+            || int_attrs & !1 != 0
+        {
+            return Err(bad("corrupt ZIP: bad central directory fields"));
+        }
         let mut local_off = u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as u64;
         let name_start = pos + 46;
         let rec_end = name_start + name_len + extra_len + comment_len;
@@ -1874,6 +1981,17 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         // ZIP64 extra: fields appear only for sentinel values, in the
         // order uncomp, comp, local offset, disk.
         let extra = &data[name_start + name_len..name_start + name_len + extra_len];
+        let zip64_fields = [uncomp, comp, local_off]
+            .iter()
+            .filter(|&&v| v == 0xFFFF_FFFF)
+            .count();
+        let aes_method = validate_zip_extra(extra, zip64_fields)?;
+        if name_bytes.is_empty() || name_bytes.contains(&0) {
+            return Err(bad("corrupt ZIP: empty or NUL entry name"));
+        }
+        if (method == 99) != aes_method.is_some() {
+            return Err(bad("corrupt ZIP: AES method/extra mismatch"));
+        }
         let mut e = 0usize;
         while e + 4 <= extra.len() {
             let tag = u16::from_le_bytes([extra[e], extra[e + 1]]);
@@ -1905,6 +2023,18 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             }
             e += 4 + sz;
         }
+        // Stored entries carry identical sizes (AES adds salt+verifier
+        // +tag = 28); directory entries carry no data.
+        let actual_method = aes_method.unwrap_or(method);
+        if actual_method == 0 {
+            let expect = if method == 99 { uncomp + 28 } else { uncomp };
+            if comp != expect {
+                return Err(bad("corrupt ZIP: stored entry size mismatch"));
+            }
+        }
+        if name.ends_with('/') && (uncomp != 0 || (comp != 0 && method != 99)) {
+            return Err(bad("corrupt ZIP: directory entry with data"));
+        }
         out.push(ZipCdRecord {
             uncomp,
             comp,
@@ -1930,9 +2060,13 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             )));
         }
     }
+    if pos != data.len() {
+        return Err(bad("corrupt ZIP: trailing bytes in central directory"));
+    }
     // Cross-check every local header against its central record: a
     // flipped signature/method/name/CRC/size byte must fail listing
     // instead of listing cleanly and only failing at extraction.
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
     for rec in &out {
         let mut hdr = [0u8; 30];
         f.seek(SeekFrom::Start(eocd.offset + rec.local_off))
@@ -1949,7 +2083,11 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         let luncomp = u32::from_le_bytes(hdr[22..26].try_into().unwrap()) as u64;
         let lname_len = u16le(&hdr, 26) as usize;
         let lextra_len = u16le(&hdr, 28) as usize;
-        if version_needed > 63 || lmethod != rec.method {
+        if version_needed > 63
+            || lmethod != rec.method
+            || lflags != rec.flags
+            || fmt_dos_time(u16le(&hdr, 10), u16le(&hdr, 12)) != rec.modified
+        {
             return Err(bad("corrupt ZIP: local/central header mismatch"));
         }
         // Bit 3 (data descriptor): local CRC/sizes may be zero.
@@ -1966,10 +2104,60 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         if lname != rec.name_bytes {
             return Err(bad("corrupt ZIP: local/central name mismatch"));
         }
-        let data_start = rec.local_off + 30 + lname_len as u64 + lextra_len as u64;
-        if data_start.checked_add(rec.comp).is_none_or(|end| end > eocd.cd_off) {
-            return Err(bad("corrupt ZIP: entry data overruns central directory"));
+        let mut lextra = vec![0u8; lextra_len];
+        f.read_exact(&mut lextra)
+            .map_err(|_| bad("corrupt ZIP: local header extra truncated"))?;
+        let local_zip64_fields = [luncomp, lcomp]
+            .iter()
+            .filter(|&&v| v == 0xFFFF_FFFF)
+            .count();
+        let local_aes = validate_zip_extra(&lextra, local_zip64_fields)?;
+        if (rec.method == 99) != local_aes.is_some() {
+            return Err(bad("corrupt ZIP: local AES method/extra mismatch"));
         }
+        let data_start = rec.local_off + 30 + lname_len as u64 + lextra_len as u64;
+        let data_end = match data_start.checked_add(rec.comp) {
+            Some(end) if end <= eocd.cd_off => end,
+            _ => return Err(bad("corrupt ZIP: entry data overruns central directory")),
+        };
+        // Data descriptor (flag bit 3) must repeat the CD CRC/sizes.
+        let mut rec_end = data_end;
+        if rec.flags & 0x08 != 0 {
+            let mut peek = [0u8; 24];
+            f.seek(SeekFrom::Start(eocd.offset + data_end))?;
+            let got = f.read(&mut peek)?;
+            let peek = &peek[..got];
+            let m32 = |b: &[u8]| {
+                b.len() >= 12
+                    && u32le(b, 0) == rec.crc
+                    && u32le(b, 4) as u64 == rec.comp
+                    && u32le(b, 8) as u64 == rec.uncomp
+            };
+            let m64 = |b: &[u8]| {
+                b.len() >= 20
+                    && u32le(b, 0) == rec.crc
+                    && u64::from_le_bytes(b[4..12].try_into().unwrap()) == rec.comp
+                    && u64::from_le_bytes(b[12..20].try_into().unwrap()) == rec.uncomp
+            };
+            let desc_len = if peek.starts_with(b"PK\x07\x08") {
+                if m64(&peek[4..]) { 24 } else if m32(&peek[4..]) { 16 } else { 0 }
+            } else if m64(peek) {
+                20
+            } else if m32(peek) {
+                12
+            } else {
+                0
+            };
+            if desc_len == 0 || data_end + desc_len as u64 > eocd.cd_off {
+                return Err(bad("corrupt ZIP: bad data descriptor"));
+            }
+            rec_end = data_end + desc_len as u64;
+        }
+        intervals.push((rec.local_off, rec_end));
+    }
+    intervals.sort_unstable();
+    if intervals.windows(2).any(|w| w[1].0 < w[0].1) {
+        return Err(bad("corrupt ZIP: overlapping entry records"));
     }
     Ok(out)
 }
@@ -2078,20 +2266,33 @@ fn list(path: &Path) -> io::Result<()> {
     }
     match detect(path)? {
         Format::Zip => {
-            let entries = zip_cd_entries(path)?;
+            let records = zip_cd_records(path)?;
             println!("{:>12} {:>12}  Name", "Size", "Packed");
             let mut files = 0;
-            for (size, packed, name, is_dir, ..) in &entries {
-                if !is_dir { files += 1; }
-                println!("{size:>12} {packed:>12}  {}", sanitize_display(name));
+            for rec in &records {
+                if !rec.is_dir { files += 1; }
+                println!("{:>12} {:>12}  {}", rec.uncomp, rec.comp, sanitize_display(&rec.name));
             }
             println!("{files} files");
+            // A corrupt archive must not list with rc 0: verify CRCs
+            // by streaming decompression (discarded). Encrypted
+            // entries without a password and unsupported methods are
+            // metadata-only, as in WinRAR.
+            for rec in &records {
+                if rec.is_dir || !matches!(rec.method, 0 | 8 | 12 | 14 | 93 | 95 | 99) {
+                    continue;
+                }
+                if rec.flags & 0x01 != 0 && !(rec.method == 99 && password().is_some()) {
+                    continue;
+                }
+                copy_zip_raw_entry(path, rec, io::sink())?;
+            }
         }
         Format::SevenZ => {
             validate_7z_header(path)?;
-            // Header-only listing: entries() does not decompress data.
             let reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
                 .map_err(io::Error::other)?;
+            validate_7z_packed(path, reader.archive())?;
             let mut count = 0;
             for entry in &reader.archive().files {
                 if is_sevenz_pad(entry.name()) {
@@ -2900,6 +3101,20 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         };
         if name.is_empty() {
             return;
+        }
+        // Never create an entry our own extraction would refuse
+        // (ADS colon a:b, Windows-illegal <>\"|?*, controls, trailing
+        // dot/space, reserved device names): warn and skip it loudly
+        // instead of archiving rc0 and failing at extract time.
+        for part in name.trim_end_matches('/').split('/') {
+            if let Err(e) = check_component(part) {
+                eprintln!(
+                    "warning: skipping {} ({}); rename it to archive it",
+                    sanitize_display(&name),
+                    e
+                );
+                return;
+            }
         }
         if !is_dir && link_target.is_none() && canonical_or_abs(&disk) == archive_abs {
             eprintln!("warning: excluding the output archive itself: {}", disk.display());
@@ -4549,6 +4764,7 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
             validate_7z_header(path)?;
             let reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
                 .map_err(io::Error::other)?;
+            validate_7z_packed(path, reader.archive())?;
             for (index, entry) in reader.archive().files.iter().enumerate() {
                 if is_sevenz_pad(entry.name()) {
                     continue; // -hp header padding, not a real entry
@@ -6918,104 +7134,208 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
-/// Append one new entry (store/deflate) at `offset`; returns
-/// (CD record, bytes written).
+/// Append one new entry at `offset`; returns (CD record, bytes
+/// written). Store/deflate/LZMA (method 14), optionally WinZip
+/// AES-256 (method 99) when a password is set, so update/freshen
+/// with --method=lzma2 and/or -p stays on the manual rewrite path
+/// that preserves duplicates and legacy names.
 fn append_zip_entry(
     out: &mut impl Write,
     entry: &CollectEntry,
     offset: u64,
 ) -> io::Result<(Vec<u8>, u64)> {
-    let store = compression_level() == 0 || method().as_deref() == Some("store");
+    let lzma = method().as_deref() == Some("lzma2");
+    let store = !lzma && (compression_level() == 0 || method().as_deref() == Some("store"));
+    let pw = password();
+    let encrypted = pw.is_some() && !entry.is_dir;
     let (dos_time, dos_date) = dos_datetime_unix(entry.mtime);
     let name = if entry.is_dir {
         format!("{}/", entry.name.trim_end_matches('/'))
     } else {
         entry.name.clone()
     };
+    if name.len() > 0xFFFF {
+        return Err(bad("entry name too long for ZIP (over 65535 bytes)"));
+    }
     // Compress to a temp file first so sizes/CRC precede the header.
-    let (crc, uncomp, comp, method_id, tmp_path) = if entry.is_dir {
-        (0u32, 0u64, 0u64, 0u16, None)
+    // For LZMA the temp holds the .lzma-alone stream; the ZIP form
+    // is a 9-byte prefix plus the raw stream after its 13-byte head.
+    let (crc, uncomp, comp, method_id, tmp_path, prefix) = if entry.is_dir {
+        (0u32, 0u64, 0u64, 0u16, None, Vec::new())
     } else {
         let (tmp, tmp_file) = unique_temp_file("rustrar-append", ".bin")?;
-        let mut counting = CountingWriter { inner: tmp_file, written: 0 };
-        let mut crc_reader = CrcReader {
-            inner: File::open(&entry.disk)?,
-            table: crc32_table(),
-            crc: 0xFFFF_FFFF,
-            read: 0,
-        };
-        if store {
-            copy_cancel(&mut crc_reader, &mut counting)?;
-        } else {
-            let mut enc = flate2::write::DeflateEncoder::new(
-                &mut counting,
-                flate2::Compression::new(compression_level().clamp(1, 9) as u32),
-            );
-            copy_cancel(&mut crc_reader, &mut enc)?;
-            enc.finish().map_err(io::Error::other)?;
+        let result = (|| -> io::Result<(u32, u64, u64, Vec<u8>)> {
+            let mut counting = CountingWriter { inner: tmp_file, written: 0 };
+            let mut crc_reader = CrcReader {
+                inner: File::open(&entry.disk)?,
+                table: crc32_table(),
+                crc: 0xFFFF_FFFF,
+                read: 0,
+            };
+            let mut prefix = Vec::new();
+            if lzma {
+                let level = compression_level().clamp(0, 9) as u32;
+                let options = xz2::stream::LzmaOptions::new_preset(level)
+                    .map_err(io::Error::other)?;
+                let stream = xz2::stream::Stream::new_lzma_encoder(&options)
+                    .map_err(io::Error::other)?;
+                let mut encoder = xz2::bufread::XzEncoder::new_stream(
+                    io::BufReader::new(&mut crc_reader),
+                    stream,
+                );
+                copy_cancel(&mut encoder, &mut counting)?;
+                drop(encoder);
+                counting.flush()?;
+                if counting.written < 13 {
+                    return Err(bad("LZMA encoder produced no stream"));
+                }
+                let mut head = [0u8; 5];
+                File::open(&tmp)?.read_exact(&mut head)?;
+                prefix.extend_from_slice(&[9, 4, 5, 0]);
+                prefix.extend_from_slice(&head);
+                // ZIP comp size = prefix + raw stream (alone - 13).
+                let comp = counting.written - 4;
+                return Ok((crc_reader.crc ^ 0xFFFF_FFFF, crc_reader.read, comp, prefix));
+            } else if store {
+                copy_cancel(&mut crc_reader, &mut counting)?;
+            } else {
+                let mut enc = flate2::write::DeflateEncoder::new(
+                    &mut counting,
+                    flate2::Compression::new(compression_level().clamp(1, 9) as u32),
+                );
+                copy_cancel(&mut crc_reader, &mut enc)?;
+                enc.finish().map_err(io::Error::other)?;
+            }
+            counting.flush()?;
+            Ok((
+                crc_reader.crc ^ 0xFFFF_FFFF,
+                crc_reader.read,
+                counting.written,
+                prefix,
+            ))
+        })();
+        match result {
+            Ok((crc, uncomp, comp, prefix)) => (
+                crc,
+                uncomp,
+                comp,
+                if lzma { 14 } else if store { 0 } else { 8 },
+                Some(tmp),
+                prefix,
+            ),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
-        counting.flush()?;
-        (
-            crc_reader.crc ^ 0xFFFF_FFFF,
-            crc_reader.read,
-            counting.written,
-            if store { 0 } else { 8 },
-            Some(tmp),
-        )
     };
-    let zip64 = uncomp >= 0xFFFF_FFFF || comp >= 0xFFFF_FFFF || offset >= 0xFFFF_FFFF;
-    let mut extra: Vec<u8> = Vec::new();
-    if zip64 {
-        extra.extend_from_slice(&0x0001u16.to_le_bytes());
-        extra.extend_from_slice(&24u16.to_le_bytes());
-        extra.extend_from_slice(&uncomp.to_le_bytes());
-        extra.extend_from_slice(&comp.to_le_bytes());
-        extra.extend_from_slice(&offset.to_le_bytes());
+    let stored_comp = if encrypted { comp + 28 } else { comp };
+    let stored_method = if encrypted { 99 } else { method_id };
+    let flags: u16 = if encrypted { 0x0801 } else { 0x0800 };
+    let stored_crc = if encrypted { 0 } else { crc };
+    let zip64 = uncomp >= 0xFFFF_FFFF || stored_comp >= 0xFFFF_FFFF || offset >= 0xFFFF_FFFF;
+    let version: u16 = if lzma {
+        63
+    } else if zip64 {
+        45
+    } else if encrypted {
+        51
+    } else if store {
+        10
+    } else {
+        20
+    };
+    let aes_extra = |extra: &mut Vec<u8>| {
+        if encrypted {
+            extra.extend_from_slice(&0x9901u16.to_le_bytes());
+            extra.extend_from_slice(&7u16.to_le_bytes());
+            extra.extend_from_slice(&2u16.to_le_bytes()); // AE-2
+            extra.extend_from_slice(b"AE");
+            extra.push(3); // AES-256
+            extra.extend_from_slice(&method_id.to_le_bytes());
+        }
+    };
+    // Local ZIP64 extra carries both sizes when either is sentinel.
+    let mut local_extra: Vec<u8> = Vec::new();
+    if uncomp >= 0xFFFF_FFFF || stored_comp >= 0xFFFF_FFFF {
+        local_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        local_extra.extend_from_slice(&16u16.to_le_bytes());
+        local_extra.extend_from_slice(&uncomp.to_le_bytes());
+        local_extra.extend_from_slice(&stored_comp.to_le_bytes());
     }
+    aes_extra(&mut local_extra);
+    // CD ZIP64 extra: one value per sentinel field, spec order.
+    let mut cd_extra: Vec<u8> = Vec::new();
+    let mut cd_vals: Vec<u8> = Vec::new();
+    if uncomp >= 0xFFFF_FFFF {
+        cd_vals.extend_from_slice(&uncomp.to_le_bytes());
+    }
+    if stored_comp >= 0xFFFF_FFFF {
+        cd_vals.extend_from_slice(&stored_comp.to_le_bytes());
+    }
+    if offset >= 0xFFFF_FFFF {
+        cd_vals.extend_from_slice(&offset.to_le_bytes());
+    }
+    if !cd_vals.is_empty() {
+        cd_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        cd_extra.extend_from_slice(&(cd_vals.len() as u16).to_le_bytes());
+        cd_extra.extend_from_slice(&cd_vals);
+    }
+    aes_extra(&mut cd_extra);
+    let clamp32 = |v: u64| v.min(0xFFFF_FFFF) as u32;
     let mut written: u64 = 0;
     let mut hdr = Vec::with_capacity(30);
     hdr.extend_from_slice(b"PK\x03\x04");
-    hdr.extend_from_slice(&(if zip64 { 45u16 } else { 20 }).to_le_bytes());
-    hdr.extend_from_slice(&0x0800u16.to_le_bytes());
-    hdr.extend_from_slice(&method_id.to_le_bytes());
+    hdr.extend_from_slice(&version.to_le_bytes());
+    hdr.extend_from_slice(&flags.to_le_bytes());
+    hdr.extend_from_slice(&stored_method.to_le_bytes());
     hdr.extend_from_slice(&dos_time.to_le_bytes());
     hdr.extend_from_slice(&dos_date.to_le_bytes());
-    hdr.extend_from_slice(&crc.to_le_bytes());
-    hdr.extend_from_slice(&(comp.min(0xFFFF_FFFF) as u32).to_le_bytes());
-    hdr.extend_from_slice(&(uncomp.min(0xFFFF_FFFF) as u32).to_le_bytes());
+    hdr.extend_from_slice(&stored_crc.to_le_bytes());
+    hdr.extend_from_slice(&clamp32(stored_comp).to_le_bytes());
+    hdr.extend_from_slice(&clamp32(uncomp).to_le_bytes());
     hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    hdr.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    hdr.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
     out.write_all(&hdr)?;
     out.write_all(name.as_bytes())?;
-    out.write_all(&extra)?;
-    written += 30 + name.len() as u64 + extra.len() as u64;
+    out.write_all(&local_extra)?;
+    written += 30 + name.len() as u64 + local_extra.len() as u64;
     if let Some(tmp) = &tmp_path {
         let mut f = File::open(tmp)?;
-        written += copy_cancel(&mut f, out)?;
+        if lzma {
+            f.seek(SeekFrom::Start(13))?;
+        }
+        if encrypted {
+            write_winzip_aes256(out, pw.as_deref().unwrap(), &prefix, &mut f)?;
+        } else {
+            out.write_all(&prefix)?;
+            copy_cancel(&mut f, out)?;
+        }
+        written += stored_comp;
         let _ = fs::remove_file(tmp);
     }
     // Central directory record.
     let ext_attrs: u32 = ((entry.mode & 0o7777) << 16) | if entry.is_dir { 0x10 } else { 0 };
     let mut cd = Vec::with_capacity(46);
     cd.extend_from_slice(b"PK\x01\x02");
-    cd.extend_from_slice(&((3u16 << 8) | if zip64 { 45 } else { 20 }).to_le_bytes());
-    cd.extend_from_slice(&(if zip64 { 45u16 } else { 20 }).to_le_bytes());
-    cd.extend_from_slice(&0x0800u16.to_le_bytes());
-    cd.extend_from_slice(&method_id.to_le_bytes());
+    cd.extend_from_slice(&((3u16 << 8) | version).to_le_bytes());
+    cd.extend_from_slice(&version.to_le_bytes());
+    cd.extend_from_slice(&flags.to_le_bytes());
+    cd.extend_from_slice(&stored_method.to_le_bytes());
     cd.extend_from_slice(&dos_time.to_le_bytes());
     cd.extend_from_slice(&dos_date.to_le_bytes());
-    cd.extend_from_slice(&crc.to_le_bytes());
-    cd.extend_from_slice(&(comp.min(0xFFFF_FFFF) as u32).to_le_bytes());
-    cd.extend_from_slice(&(uncomp.min(0xFFFF_FFFF) as u32).to_le_bytes());
+    cd.extend_from_slice(&stored_crc.to_le_bytes());
+    cd.extend_from_slice(&clamp32(stored_comp).to_le_bytes());
+    cd.extend_from_slice(&clamp32(uncomp).to_le_bytes());
     cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&(cd_extra.len() as u16).to_le_bytes());
     cd.extend_from_slice(&0u16.to_le_bytes()); // comment
     cd.extend_from_slice(&0u16.to_le_bytes()); // disk
     cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
     cd.extend_from_slice(&ext_attrs.to_le_bytes());
-    cd.extend_from_slice(&(offset.min(0xFFFF_FFFF) as u32).to_le_bytes());
+    cd.extend_from_slice(&clamp32(offset).to_le_bytes());
     cd.extend_from_slice(name.as_bytes());
-    cd.extend_from_slice(&extra);
+    cd.extend_from_slice(&cd_extra);
     Ok((cd, written))
 }
 
@@ -7192,13 +7512,12 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
         .iter()
         .map(|e| e.name.trim_end_matches('/').to_string())
         .collect();
-    if method().as_deref() == Some("lzma2") {
-        return Err(bad(
-            "updating a ZIP with method lzma2 is not supported (the zip crate cannot write LZMA); recreate the archive",
-        ));
-    }
-    let manual_ok = password().is_none()
-        && matches!(method().as_deref(), None | Some("store") | Some("deflate"));
+    // Manual append handles store/deflate/LZMA, with or without a
+    // password (WinZip AES-256), preserving duplicates/legacy names.
+    let manual_ok = matches!(
+        method().as_deref(),
+        None | Some("store") | Some("deflate") | Some("lzma2")
+    );
     if manual_ok {
         rewrite_zip_manual(
             path,
@@ -10164,6 +10483,74 @@ mod tests {
         let eocd = parse_zip_eocd(&z64_path).unwrap();
         assert_eq!(eocd.total, Some(65536));
         assert_eq!(zip_cd_records(&z64_path).unwrap().len(), 65536);
+
+        // Colon/ADS names are warned+skipped at create time, never
+        // archived into an entry extraction would refuse.
+        let colon = dir.join("a:b.txt");
+        let ok_file = dir.join("ok.txt");
+        fs::write(&colon, b"colon").unwrap();
+        fs::write(&ok_file, b"ok").unwrap();
+        let collected = collect_entries(
+            &dir.join("c.zip"),
+            &[
+                colon.to_string_lossy().into_owned(),
+                ok_file.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].name, "ok.txt");
+
+        // Update/freshen with --method=lzma2 (and password) appends
+        // method 14 / AES-99 entries via the manual rewrite.
+        let upd = dir.join("upd.zip");
+        let fa = dir.join("سلام.txt");
+        fs::write(&fa, "سلام دنیا".repeat(200)).unwrap();
+        create_zip_entries(
+            &upd,
+            &[CollectEntry {
+                disk: ok_file.clone(),
+                name: "ok.txt".into(),
+                is_dir: false,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+                link_target: None,
+            }],
+        )
+        .unwrap();
+        env::set_var("RUSTAR_METHOD", "lzma2");
+        env::set_var("RUSTAR_FORCE_ADD", "1");
+        update_zip(&upd, &[fa.to_string_lossy().into_owned()], false).unwrap();
+        let records = zip_cd_records(&upd).unwrap();
+        let rec = records.iter().find(|r| r.name == "سلام.txt").unwrap();
+        assert_eq!(rec.method, 14);
+        let mut out = Vec::new();
+        copy_zip_raw_entry(&upd, rec, &mut out).unwrap();
+        assert_eq!(out, "سلام دنیا".repeat(200).into_bytes());
+        set_password(Some("pw123".to_string()));
+        update_zip(&upd, &[fa.to_string_lossy().into_owned()], false).unwrap();
+        let records = zip_cd_records(&upd).unwrap();
+        let rec = records.iter().find(|r| r.name == "سلام.txt").unwrap();
+        assert_eq!(rec.method, 99);
+        let mut out = Vec::new();
+        copy_zip_raw_entry(&upd, rec, &mut out).unwrap();
+        assert_eq!(out, "سلام دنیا".repeat(200).into_bytes());
+        set_password(None);
+        env::remove_var("RUSTAR_METHOD");
+        env::remove_var("RUSTAR_FORCE_ADD");
+
+        // Corrupt archives must not list rc0: flipped data byte and
+        // flipped central-directory flag byte both fail.
+        let mut bytes = fs::read(&archive).unwrap();
+        bytes[38] ^= 0xFF; // first stored entry's data
+        let flip_path = dir.join("flip.zip");
+        fs::write(&flip_path, &bytes).unwrap();
+        assert!(list(&flip_path).is_err());
+        let mut bytes = fs::read(&archive).unwrap();
+        let cd = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bytes[cd + 9] ^= 0xFF; // central flags high byte
+        fs::write(&flip_path, &bytes).unwrap();
+        assert!(zip_cd_records(&flip_path).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

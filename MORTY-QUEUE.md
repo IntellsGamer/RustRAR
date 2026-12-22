@@ -5,3 +5,4 @@ v1.1 part2 branding/installer, Win32 UB/modal/HWND/menu collisions/drag alloc/le
 v1.2 part2 branding assets About banner, sign protect stacking, reserved ADS, -psecret omission, corrupt list, 7z header, lzma2.
 v1.3 Morty: queue untouched identity About banner sign protect ADS -p corrupt 7z lzma; new streaming repair rv rc hp password cancel duplicate browse settings menu volume selected unverified, password plaintext permissions audit.
 v1.4 Morty: identity About banner, create a:b rc0 warn, corrupt flip rc0, 7z header, password GUI migrate.
+v1.5 Morty identity blocker links About banner colon corrupt7z.
