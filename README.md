@@ -1,7 +1,7 @@
 # RustRAR
 
-Personal clean-room archiver in Rust. Behavior surface modeled on the
-WinRAR 7.30 evaluation copy analyzed with REA + Ghidra; all code original.
+Archive manager for ZIP, 7z, RAR, TAR and single-stream formats.
+Graphical shell and console commands follow the WinRAR/RAR conventions.
 
 ## Use
 - GUI: run `rustrar.exe`, or double-click an archive after installing.
@@ -80,4 +80,4 @@ uncompressed contents plus a combined digest.
   default CPU cores up to 8, `1` = sequential). Password/other
   methods and ZIP64-sized inputs fall back to the sequential writer.
 
-Version 0.8.0.
+Version 0.9.0.

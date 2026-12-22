@@ -1,4 +1,4 @@
-//! RustRAR: personal clean-room archiver.
+//! RustRAR archive manager.
 //! Behavior surface modeled on the WinRAR 7.30 evaluation copy analyzed
 //! with REA/Ghidra. All code here is original; archive formats are handled
 //! through public Rust crates implementing the open format specifications.
@@ -12,7 +12,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.8.0";
+pub const VERSION: &str = "0.9.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -26,41 +26,52 @@ fn main() -> ExitCode {
 }
 
 fn usage() {
-    println!(
-        "RustRAR {VERSION} - personal archiver\n\n\
-         Usage:\n  rustrar l <archive>            List contents\n  \
-         rustrar x <archive> [dest]     Extract with paths\n  \
-         rustrar e <archive> [dest]     Extract flat (no paths)\n  \
-         rustrar a <archive> <files...> Create archive (zip/7z/tar.*)\n  \
-         rustrar t <archive>            Test archive integrity\n  \
-         rustrar repair <broken.zip> [out.zip]  Rebuild ZIP (parity record if present)\n  \
-         rustrar protect <archive.zip> [percent] Add XOR parity recovery record\n  \
-         rustrar hash <archive>         SHA-256 of each entry's contents\n  \
-         rustrar convert <in> <out>     Convert archive format\n  \
-         rustrar comment <archive.zip> [text]   Get/set ZIP comment\n  \
-         rustrar d <archive.zip> <names...>     Delete entries from ZIP\n  \
-         rustrar rn <archive.zip> <old> <new>   Rename ZIP entry\n  \
-         rustrar u <archive.zip> <files...>     Update: add new/newer files\n  \
-         rustrar f <archive.zip> <files...>     Freshen: newer existing only\n  \
-         rustrar find <archive> <pattern>       Search entry names (* wildcard)\n  \
-         rustrar cat <archive> <entry>          Print entry to stdout\n  \
-         rustrar config [set <key> <value>]     Show/set saved settings\n  \
-         rustrar profile save|list|use|delete [name]  Named settings profiles\n  \
-         rustrar sign <archive.zip>             Add HMAC-SHA256 authenticity trailer (-p)\n  \
-         rustrar verify <archive.zip>           Verify authenticity trailer (-p)\n  \
-         rustrar estimate <files...>            Predict ZIP size by sampling\n  \
-         rustrar view <archive> <entry> [--open]  Extract entry to temp, print path\n  \
-         rustrar scan <archive>         Extract to temp and run scan_cmd per file (%f)\n  \
-         rustrar lock|unlock <archive.zip>      Lock/unlock ZIP against modification\n  \
-         rustrar split <file> <bytes> | join <file.part001>\n  \
-         rustrar sfx <out> <files...> | bench | info <archive>\n  \
-         rustrar --version | help\n\n\
-         Options: -p<password>  -0..-9 compression level (0 = store)  -f/--force overwrite\n  \
-         --method store|deflate|bzip2|xz|zstd|lzma2  --solid (7z)  -v<size> volumes (e.g. -v10M)\n  \
-         --threads N parallel ZIP compression (default: CPU cores, max 8; 1 = sequential)\n  \
-         -ep no paths  -ep1 strip base folder  -o+ overwrite  -o- skip existing  -or auto-rename\n\
-         Formats: ZIP, 7z, RAR/RAR5 (extract), TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, GZ, BZ2, XZ, ZST"
-    );
+    println!("RustRAR {VERSION}   Archive manager\n");
+    println!("Usage:     rustrar <command> -<switch 1> -<switch N> <archive> <files...>");
+    println!("                    <@listfiles...> <path_to_extract\\>\n");
+    println!("<Commands>");
+    for (c, d) in [
+        ("a", "Add files to archive"),
+        ("b", "Benchmark"),
+        ("c", "Add archive comment"),
+        ("d", "Delete files from archive"),
+        ("e", "Extract files without archived paths"),
+        ("f", "Freshen files in archive"),
+        ("i", "Find string in archives"),
+        ("k", "Lock archive"),
+        ("l[t,b]", "List archive contents [technical, bare]"),
+        ("p", "Print file to stdout"),
+        ("r", "Repair archive"),
+        ("rn", "Rename archived files"),
+        ("s", "Convert archive to SFX"),
+        ("t", "Test archive files"),
+        ("u", "Update files in archive"),
+        ("v[t,b]", "Verbosely list archive contents [technical, bare]"),
+        ("x", "Extract files with full path"),
+    ] {
+        println!("  {c:<14}{d}");
+    }
+    println!("\n<Switches>");
+    for (c, d) in [
+        ("-ep", "Exclude paths from names"),
+        ("-ep1", "Exclude base folder from names"),
+        ("-hp[password]", "Encrypt both file data and headers"),
+        ("-m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
+        ("-o[+|-]", "Set the overwrite mode"),
+        ("-or", "Rename extracted files automatically"),
+        ("-p[password]", "Set password"),
+        ("-r", "Recurse subdirectories"),
+        ("-s", "Create solid archive"),
+        ("-v<size>", "Create volumes with size=<size>"),
+        ("-y", "Assume Yes on all queries"),
+        ("-0..-9", "Compression level (0 = store)"),
+    ] {
+        println!("  {c:<14}{d}");
+    }
+    println!("\nAdditional commands: convert, protect, hash, split, join, estimate,");
+    println!("view, scan, sign, verify, config, profile, unlock, find, cat, info");
+    println!("Formats: ZIP, 7z, RAR/RAR5 (extract), TAR, TAR.GZ, TAR.BZ2, TAR.XZ,");
+    println!("TAR.ZST, GZ, BZ2, XZ, ZST");
 }
 
 pub fn password() -> Option<String> {
@@ -486,6 +497,25 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_VOLUME", parse_size(v)?.to_string());
         } else if a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
             env::set_var("RUSTAR_VOLUME", parse_size(&a[2..])?.to_string());
+        } else if a == "-r" || a == "-R" {
+            // recurse subdirectories: always on
+        } else if a == "-y" {
+            env::set_var("RUSTAR_FORCE", "1");
+        } else if a == "-s" {
+            env::set_var("RUSTAR_SOLID", "1");
+        } else if let Some(pw) = a.strip_prefix("-hp") {
+            if pw.is_empty() {
+                match it.next() {
+                    Some(pw) => env::set_var("RUSTAR_PASSWORD", pw),
+                    None => return Err(bad("-hp needs a password")),
+                }
+            } else {
+                env::set_var("RUSTAR_PASSWORD", pw);
+            }
+        } else if a.len() == 3 && a.starts_with("-m") && a[2..].chars().all(|c| c.is_ascii_digit()) {
+            // RAR -m0..-m5 -> level 0,1,3,5,7,9
+            let lvl = match &a[2..] { "0" => 0, "1" => 1, "2" => 3, "3" => 5, "4" => 7, _ => 9 };
+            env::set_var("RUSTAR_LEVEL", lvl.to_string());
         } else if a == "-ep" {
             env::set_var("RUSTAR_EP", "1");
         } else if a == "-ep1" {
@@ -524,7 +554,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
     };
     match args[0].as_str() {
-        "l" | "list" => { exact(1)?; list(Path::new(req(args, 1)?)) }
+        "l" | "list" | "v" | "vt" | "vb" | "lt" | "lb" => { exact(1)?; list(Path::new(req(args, 1)?)) }
         "x" | "extract" => { exact(2)?; extract(Path::new(req(args, 1)?), dest(args, 2), true) }
         "e" => { exact(2)?; extract(Path::new(req(args, 1)?), dest(args, 2), false) }
         "a" | "add" => {
@@ -554,14 +584,14 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             create_zip(&out, &args[1..])
         }
         "bench" | "b" => { exact(0)?; bench() }
-        "info" | "i" => { exact(1)?; info(Path::new(req(args, 1)?)) }
-        "sfx" => {
+        "info" => { exact(1)?; info(Path::new(req(args, 1)?)) }
+        "sfx" | "s" => {
             if args.len() < 3 { return Err(bad("sfx needs an output and at least one file")); }
             sfx(Path::new(req(args, 1)?), &args[2..])
         }
         "split" => { exact(2)?; split(Path::new(req(args, 1)?), req(args, 2)?.parse().map_err(|_| bad("split size in bytes"))?) }
         "join" => { exact(1)?; join(Path::new(req(args, 1)?)) }
-        "repair" => { exact(2)?; repair(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
+        "repair" | "r" => { exact(2)?; repair(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
         "protect" => {
             exact(2)?;
             let pct: u32 = match args.get(2) {
@@ -572,7 +602,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         "hash" => { exact(1)?; hash_archive(Path::new(req(args, 1)?)) }
         "convert" => { exact(2)?; convert(Path::new(req(args, 1)?), Path::new(req(args, 2)?)) }
-        "comment" => { exact(2)?; comment(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())) }
+        "comment" | "c" => { exact(2)?; comment(Path::new(req(args, 1)?), args.get(2).map(|s| s.as_str())) }
         "d" | "delete" => {
             if args.len() < 3 { return Err(bad("d needs an archive and at least one entry name")); }
             delete_entries(Path::new(&args[1]), &args[2..])
@@ -586,8 +616,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             if args.len() < 3 { return Err(bad("f needs an archive and at least one file")); }
             update_zip(Path::new(&args[1]), &args[2..], true)
         }
-        "find" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
-        "cat" => { exact(2)?; cat_entry(Path::new(req(args, 1)?), req(args, 2)?) }
+        "find" | "i" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
+        "cat" | "p" => { exact(2)?; cat_entry(Path::new(req(args, 1)?), req(args, 2)?) }
         "config" => config_cmd(args),
         "profile" => profile_cmd(args),
         "sign" => { exact(1)?; sign_archive(Path::new(req(args, 1)?)) }
@@ -598,7 +628,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         "view" => { exact(2)?; view_entry(Path::new(req(args, 1)?), req(args, 2)?, env::var("RUSTAR_OPEN").is_ok_and(|v| v == "1")).map(|_| ()) }
         "scan" => { exact(1)?; scan_archive(Path::new(req(args, 1)?)) }
-        "lock" => { exact(1)?; lock_archive(Path::new(req(args, 1)?), true) }
+        "lock" | "k" => { exact(1)?; lock_archive(Path::new(req(args, 1)?), true) }
         "unlock" => { exact(1)?; lock_archive(Path::new(req(args, 1)?), false) }
         other => Err(bad(&format!("unknown command {other}"))),
     }
@@ -1047,7 +1077,7 @@ fn with_archive<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::R
 
 /// Parse ZIP central directory directly: the zip crate indexes by name and
 /// hides duplicate entries, which must still list/count correctly.
-fn zip_cd_entries(path: &Path) -> io::Result<Vec<(u64, u64, String, bool)>> {
+fn zip_cd_entries(path: &Path) -> io::Result<Vec<(u64, u64, String, bool, u32, String)>> {
     let mut data = fs::read(path)?;
     let eff = effective_zip_len(path, data.len() as u64);
     data.truncate(eff as usize);
@@ -1096,7 +1126,10 @@ fn zip_cd_entries(path: &Path) -> io::Result<Vec<(u64, u64, String, bool)>> {
             }
         }
         let is_dir = name.ends_with('/');
-        out.push((uncomp, comp, name, is_dir));
+        let crc = u32::from_le_bytes(data[pos + 16..pos + 20].try_into().unwrap());
+        let dtime = u16::from_le_bytes([data[pos + 12], data[pos + 13]]);
+        let ddate = u16::from_le_bytes([data[pos + 14], data[pos + 15]]);
+        out.push((uncomp, comp, name, is_dir, crc, fmt_dos_time(dtime, ddate)));
         pos = name_start + name_len + extra_len + comment_len;
     }
     Ok(out)
@@ -1131,7 +1164,7 @@ fn list(path: &Path) -> io::Result<()> {
             let entries = zip_cd_entries(path)?;
             println!("{:>12} {:>12}  Name", "Size", "Packed");
             let mut files = 0;
-            for (size, packed, name, is_dir) in &entries {
+            for (size, packed, name, is_dir, ..) in &entries {
                 if !is_dir { files += 1; }
                 println!("{size:>12} {packed:>12}  {name}");
             }
@@ -2237,6 +2270,41 @@ pub struct EntryInfo {
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
+    pub packed: Option<u64>,
+    pub modified: String,
+    pub crc: Option<u32>,
+}
+
+impl EntryInfo {
+    pub fn basic(name: String, size: u64, is_dir: bool) -> Self {
+        Self { name, size, is_dir, packed: None, modified: String::new(), crc: None }
+    }
+}
+
+/// Format unix seconds as "YYYY-MM-DD HH:MM" (UTC), WinRAR column style.
+pub fn fmt_unix_time(secs: u64) -> String {
+    if secs == 0 { return String::new(); }
+    let days = (secs / 86400) as i64;
+    let tod = secs % 86400;
+    // civil-from-days (Howard Hinnant algorithm)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", tod / 3600, (tod % 3600) / 60)
+}
+
+fn fmt_dos_time(time: u16, date: u16) -> String {
+    if date == 0 { return String::new(); }
+    let (y, m, d) = (((date >> 9) & 0x7f) as u32 + 1980, (date >> 5) & 0xf, date & 0x1f);
+    let (hh, mm) = ((time >> 11) & 0x1f, (time >> 5) & 0x3f);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
 pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
@@ -2246,8 +2314,8 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
     let mut out = Vec::new();
     match detect(path)? {
         Format::Zip => {
-            for (size, _packed, name, is_dir) in zip_cd_entries(path)? {
-                out.push(EntryInfo { name, size, is_dir });
+            for (size, packed, name, is_dir, crc, modified) in zip_cd_entries(path)? {
+                out.push(EntryInfo { name, size, is_dir, packed: Some(packed), modified, crc: Some(crc) });
             }
         }
         Format::SevenZ => {
@@ -2260,6 +2328,11 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
                         name: entry.name().to_string(),
                         size: entry.size(),
                         is_dir: entry.is_directory(),
+                        packed: Some(entry.compressed_size),
+                        modified: if entry.has_last_modified_date {
+                            fmt_unix_time((entry.last_modified_date().to_raw() / 10_000_000).saturating_sub(11644473600))
+                        } else { String::new() },
+                        crc: None,
                     });
                     io::copy(r, &mut sink)?;
                     Ok(true)
@@ -2274,6 +2347,9 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
                     name: e.path()?.display().to_string(),
                     size: e.size(),
                     is_dir: e.header().entry_type().is_dir(),
+                    packed: None,
+                    modified: fmt_unix_time(e.header().mtime().unwrap_or(0)),
+                    crc: None,
                 });
             }
         }
@@ -2291,6 +2367,9 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
                     name: e.filename.to_string_lossy().replace('\\', "/"),
                     size: e.unpacked_size,
                     is_dir: e.is_directory(),
+                    packed: None,
+                    modified: fmt_dos_time((e.file_time & 0xffff) as u16, (e.file_time >> 16) as u16),
+                    crc: Some(e.file_crc),
                 });
             }
             if out.is_empty() {
@@ -2299,11 +2378,11 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
         }
         f => {
             let size = validate_stream(path, f)?;
-            out.push(EntryInfo {
-                name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            out.push(EntryInfo::basic(
+                path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
                 size,
-                is_dir: false,
-            });
+                false,
+            ));
         }
     }
     Ok(out)
@@ -2316,7 +2395,7 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
     match detect(path)? {
         Format::Zip => {
-            for (size, packed, name, _) in zip_cd_entries(path)? {
+            for (size, packed, name, ..) in zip_cd_entries(path)? {
                 out.push(format!("{size:>12} {packed:>12}  {name}"));
             }
         }
