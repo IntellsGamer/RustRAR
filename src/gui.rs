@@ -5,7 +5,8 @@
 // (columns 120-132, toolbar 180-199, status 280-288). Only logic is Rust.
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Original toolbar PNGs, 48x36 set (resource ids x003), extracted from
 /// WinRAR.exe. Mapping verified visually against the artwork:
@@ -61,6 +62,181 @@ const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0xE5, 0xF3, 0xFF);
 const ROW_ALT: egui::Color32 = egui::Color32::WHITE;
 const TEXT: egui::Color32 = egui::Color32::BLACK;
 const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(0x33, 0x33, 0x33);
+const DARK_CHROME: egui::Color32 = egui::Color32::from_rgb(0x2B, 0x2B, 0x2B);
+const DARK_BG: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x1E, 0x1E);
+const DARK_LINE: egui::Color32 = egui::Color32::from_rgb(0x45, 0x45, 0x45);
+const DARK_SELECT: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x4D, 0x7A);
+const DARK_HOVER: egui::Color32 = egui::Color32::from_rgb(0x33, 0x3A, 0x42);
+const DARK_TEXT: egui::Color32 = egui::Color32::from_rgb(0xF0, 0xF0, 0xF0);
+const DARK_TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(0xC8, 0xC8, 0xC8);
+
+/// Dictionary choices shared by Settings and the Add dialog. The core
+/// does not read RUSTAR_DICTIONARY yet, so the GUI persists the choice,
+/// exports it in the operation environment, and maps it to a level
+/// preset (larger dictionary = slower, stronger compression).
+const DICTIONARY_LABELS: [&str; 15] = [
+    "64 KB", "128 KB", "256 KB", "512 KB", "1 MB", "2 MB", "4 MB", "8 MB",
+    "16 MB", "32 MB", "64 MB", "128 MB", "256 MB", "512 MB", "1 GB",
+];
+const DICTIONARY_BYTES: [u64; 15] = [
+    64 << 10, 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20,
+    8 << 20, 16 << 20, 32 << 20, 64 << 20, 128 << 20, 256 << 20, 512 << 20,
+    1 << 30,
+];
+fn dictionary_level(index: usize) -> i64 {
+    match index {
+        0..=1 => 1,
+        2..=3 => 2,
+        4..=6 => 5,
+        7..=9 => 7,
+        _ => 9,
+    }
+}
+
+/// Selection identity: a real archive entry by its index (duplicates
+/// stay independently selectable), or a synthesized folder row by its
+/// path prefix (distinct from any explicit directory entry).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RowKey {
+    Entry(usize),
+    Folder(String),
+}
+#[derive(Clone)]
+struct Row {
+    info: EntryInfo,
+    synthetic: bool,
+}
+impl Row {
+    fn key(&self) -> RowKey {
+        if self.synthetic {
+            RowKey::Folder(self.info.name.clone())
+        } else {
+            RowKey::Entry(self.info.index)
+        }
+    }
+}
+
+/// GUI-only settings live in a key=value file beside the core config,
+/// mirroring the Win32 front end's win32-extra.txt.
+fn extra_path() -> PathBuf {
+    crate::config_path()
+        .parent()
+        .map(|p| p.join("gui-extra.txt"))
+        .unwrap_or_else(|| PathBuf::from("gui-extra.txt"))
+}
+fn load_extra() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(extra_path()) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+fn save_extra(map: &HashMap<String, String>) {
+    let path = extra_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    let mut text = String::new();
+    for k in keys {
+        text.push_str(&format!("{k}={}\n", map[k]));
+    }
+    let _ = std::fs::write(path, text);
+}
+fn extra_set(pairs: &[(&str, &str)]) {
+    let mut map = load_extra();
+    for (k, v) in pairs {
+        map.insert(k.to_string(), v.to_string());
+    }
+    save_extra(&map);
+}
+fn lines_path(name: &str) -> PathBuf {
+    crate::config_path()
+        .parent()
+        .map(|p| p.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+fn load_lines(name: &str) -> Vec<String> {
+    std::fs::read_to_string(lines_path(name))
+        .map(|t| {
+            t.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn save_lines(name: &str, lines: &[String]) {
+    let path = lines_path(name);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, lines.join("\n"));
+}
+fn log_line(text: &str) {
+    if load_extra().get("write_log").map(|v| v.as_str()) == Some("0") {
+        return;
+    }
+    let path = lines_path("rustrar.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{text}");
+    }
+}
+/// Display-only name transcoding for the Name encoding menu. Entry
+/// names arrive already decoded by the core (CP1256-first autodetect);
+/// choosing CP1252/CP1256 re-maps the legacy high characters through
+/// the other table so legacy names render as that encoding would.
+/// The stored entry name used for operations is never changed.
+fn transcode_display(name: &str, encoding: &str) -> String {
+    // (cp1252 char, cp1256 char) pairs for bytes 0x80..=0xFF where the
+    // two tables differ in a way that matters for display.
+    const PAIRS: &[(char, char)] = &[
+        ('\u{201a}', '\u{067e}'), ('\u{201e}', '\u{201a}'),
+        ('\u{2026}', '\u{0679}'), ('\u{2020}', '\u{201e}'),
+        ('\u{2021}', '\u{2026}'), ('\u{02c6}', '\u{2020}'),
+        ('\u{2030}', '\u{2021}'), ('\u{0160}', '\u{067e}'),
+        ('\u{2039}', '\u{0686}'), ('\u{0152}', '\u{0698}'),
+        ('\u{017d}', '\u{0688}'), ('\u{2018}', '\u{06af}'),
+        ('\u{2019}', '\u{200c}'), ('\u{201c}', '\u{200d}'),
+        ('\u{201d}', '\u{06ba}'), ('\u{2022}', '\u{00a0}'),
+        ('\u{2013}', '\u{060c}'), ('\u{2014}', '\u{00a2}'),
+        ('\u{02dc}', '\u{00a3}'), ('\u{2122}', '\u{00a4}'),
+        ('\u{0161}', '\u{00a5}'), ('\u{203a}', '\u{00a6}'),
+        ('\u{0153}', '\u{00a7}'), ('\u{017e}', '\u{00a8}'),
+        ('\u{0178}', '\u{00a9}'),
+    ];
+    match encoding {
+        "cp1252" => name
+            .chars()
+            .map(|c| {
+                PAIRS
+                    .iter()
+                    .find(|(_, fa)| *fa == c)
+                    .map(|(west, _)| *west)
+                    .unwrap_or(c)
+            })
+            .collect(),
+        "cp1256" => name
+            .chars()
+            .map(|c| {
+                PAIRS
+                    .iter()
+                    .find(|(west, _)| *west == c)
+                    .map(|(_, fa)| *fa)
+                    .unwrap_or(c)
+            })
+            .collect(),
+        _ => name.to_string(),
+    }
+}
 
 pub struct App {
     archive: Option<PathBuf>,
@@ -74,7 +250,7 @@ pub struct App {
     scan_cmd: String,
     current_dir: String,
     search: String,
-    selected: HashSet<String>,
+    selected: HashSet<RowKey>,
     profile: String,
     profile_name: String,
     show_settings: bool,
@@ -107,6 +283,56 @@ pub struct App {
     settings_dirty_since: Option<std::time::Instant>,
     wizard_confirm_overwrite: bool,
     add_confirm_overwrite: bool,
+    // Settings that used to be fake/disabled; all persisted in gui-extra.
+    reuse_password: bool,
+    dictionary: usize,
+    estimate_first: bool,
+    reuse_viewer: bool,
+    cascaded_menus: bool,
+    menu_icons: bool,
+    dark_theme: bool,
+    wipe_temp: bool,
+    priority: usize,
+    temp_folder: String,
+    viewer_program: String,
+    default_extract_folder: String,
+    flat_view: bool,
+    details_view: bool,
+    tree_mode: usize,
+    encoding: String,
+    favorites: Vec<String>,
+    recent: Vec<String>,
+    browse_dir: Option<PathBuf>,
+    view_temps: Vec<PathBuf>,
+    last_view_file: Option<PathBuf>,
+    password_bound: Option<PathBuf>,
+    // Dialog/window state for menu actions.
+    show_rename: bool,
+    rename_old: String,
+    rename_new: String,
+    rename_extra: usize,
+    rename_confirm_dup: bool,
+    pending_delete: Option<Vec<String>>,
+    delete_extra: usize,
+    show_comment: bool,
+    comment_text: String,
+    info_window: Option<(String, String)>,
+    show_favorites: bool,
+    show_themes: bool,
+    add_tab: usize,
+    add_estimate: String,
+    add_estimate_shown: bool,
+    add_volume: String,
+    add_encrypt_names: bool,
+    add_threads: String,
+    add_comment: String,
+    add_name_mask: String,
+    add_use_mask: bool,
+    add_time_latest: bool,
+    extract_display_explorer: bool,
+    extract_confirm_overwrite: bool,
+    extract_tab: usize,
+    extract_selected_only: bool,
 }
 
 /// A running background operation. The slot is held until the worker
@@ -126,6 +352,11 @@ enum JobOutcome {
     Open(PathBuf, String),
     /// Archive mutated in place: reload it.
     Refresh(PathBuf, String),
+    /// Entry streamed to a view temp file: track (dir, file) so the
+    /// temp can be wiped/removed later and reused by the viewer.
+    View(PathBuf, PathBuf, String),
+    /// Files extracted to a temp dir for clipboard copy.
+    Clipboard(PathBuf, Vec<String>, String),
 }
 
 /// Process-global env vars the crate operations read. Every operation
@@ -137,19 +368,38 @@ static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 type EnvSnapshot = Vec<(&'static str, Option<String>)>;
 
-fn with_env<T>(snapshot: &EnvSnapshot, work: impl FnOnce() -> T) -> T {
+/// One operation's environment plus its password. The password goes
+/// through the core in-memory store (crate::set_password), never the
+/// process environment; the previous store value is restored after
+/// the operation unless keep_password (reuse-password setting) is on.
+#[derive(Default)]
+struct OpEnv {
+    vars: EnvSnapshot,
+    password: Option<String>,
+    keep_password: bool,
+}
+
+fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let saved: Vec<(&str, Option<std::ffi::OsString>)> = snapshot
-        .iter()
-        .map(|(k, _)| (*k, std::env::var_os(k)))
-        .collect();
-    for (k, v) in snapshot {
+    let mut keys: Vec<&'static str> = env.vars.iter().map(|(k, _)| *k).collect();
+    keys.push("RUSTAR_PASSWORD");
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+        keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+    for (k, v) in &env.vars {
         match v {
             Some(v) => std::env::set_var(k, v),
             None => std::env::remove_var(k),
         }
     }
+    // The password must not ride the environment (child processes and
+    // /proc would expose it); scrub any inherited value for the run.
+    std::env::remove_var("RUSTAR_PASSWORD");
+    let previous_password = crate::password();
+    crate::set_password(env.password.clone());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    if !env.keep_password {
+        crate::set_password(previous_password);
+    }
     for (k, v) in saved {
         match v {
             Some(v) => std::env::set_var(k, v),
@@ -265,55 +515,590 @@ fn same_file(a: &PathBuf, b: &PathBuf) -> bool {
             && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
 }
 
-/// Extract only `names` from `archive` into `dest`, never writing
+fn unique_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{n}-{:x}", std::process::id(), nanos)
+}
+fn unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let extra = load_extra();
+    let base = extra
+        .get("temp_folder")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    for _ in 0..100 {
+        let dir = base.join(format!("rustrar-{prefix}-{}", unique_suffix()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("cannot create a unique temp folder".into())
+}
+fn unique_sibling_temp(target: &Path, tag: &str) -> PathBuf {
+    let parent = target
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    parent.join(format!(".rustrar-{tag}-{}.tmp", unique_suffix()))
+}
+fn unique_sibling_named(target: &Path, tag: &str) -> PathBuf {
+    let tmp = unique_sibling_temp(target, tag);
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.zip".to_string());
+    let parent = tmp
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = tmp
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".rustrar-tmp".to_string());
+    parent.join(format!("{stem}-{file_name}"))
+}
+fn unique_target(target: &Path) -> PathBuf {
+    if std::fs::symlink_metadata(target).is_err() {
+        return target.to_path_buf();
+    }
+    let parent = target.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = target
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1..10000 {
+        let candidate = parent.join(format!("{stem} ({n}){ext}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    target.to_path_buf()
+}
+/// Overwrite a file with zeros (same length) before deleting it, for
+/// the wipe-temp-files setting. Best effort on locked files.
+fn wipe_and_remove(path: &Path) {
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.is_file() && !is_reparse_point(&path.to_path_buf()) {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                let zeros = vec![0u8; 64 * 1024];
+                let mut left = md.len();
+                while left > 0 {
+                    let want = left.min(zeros.len() as u64) as usize;
+                    if f.write_all(&zeros[..want]).is_err() {
+                        break;
+                    }
+                    left -= want as u64;
+                }
+                let _ = f.sync_all();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+fn remove_temp_tree(dir: &Path, wipe: bool) {
+    if is_reparse_point(&dir.to_path_buf()) {
+        let _ = std::fs::remove_file(dir);
+        return;
+    }
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let p = entry.path();
+            if p.is_dir() && !is_reparse_point(&p) {
+                remove_temp_tree(&p, wipe);
+            } else if wipe {
+                wipe_and_remove(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+fn ensure_safe_parent(dest: &Path, target: &Path) -> Result<(), String> {
+    let dest_canon = std::fs::canonicalize(dest).map_err(|e| e.to_string())?;
+    let parent = target.parent().unwrap_or(dest);
+    let rel = parent
+        .strip_prefix(dest)
+        .map_err(|_| "extraction target escapes destination".to_string())?;
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if is_reparse_point(&cur) {
+                    return Err(format!("refusing to extract through link {}", cur.display()));
+                }
+                if !md.is_dir() {
+                    return Err(format!("{} is not a folder", cur.display()));
+                }
+            }
+            Err(_) => {
+                std::fs::create_dir(&cur).map_err(|e| e.to_string())?;
+                if is_reparse_point(&cur) {
+                    return Err(format!("refusing to extract through link {}", cur.display()));
+                }
+            }
+        }
+    }
+    let parent_canon = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    if !parent_canon.starts_with(&dest_canon) {
+        return Err("extraction target escapes destination".into());
+    }
+    Ok(())
+}
+/// Stream one entry by index to `target` via a sibling temp file and
+/// rename: duplicates are independently extractable, the entry never
+/// sits in RAM, and a failure/cancel never truncates an existing file.
+/// With keep_broken, a partial stream is renamed into place instead.
+fn stream_entry_to(
+    archive: &Path,
+    index: usize,
+    dest: &Path,
+    target: &Path,
+    keep_broken: bool,
+) -> Result<(), String> {
+    ensure_safe_parent(dest, target)?;
+    if let Ok(md) = std::fs::symlink_metadata(target) {
+        if is_reparse_point(&target.to_path_buf()) {
+            return Err(format!("refusing to write through link {}", target.display()));
+        }
+        if md.is_dir() {
+            return Err(format!("{} is a folder", target.display()));
+        }
+    }
+    let tmp = unique_sibling_temp(target, "extract");
+    let result = (|| -> Result<(), String> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        let mut out = std::io::BufWriter::new(file);
+        match crate::copy_entry_by_index(archive, index, &mut out) {
+            Ok(_) => {}
+            Err(e) => {
+                let _ = out.flush();
+                drop(out);
+                if keep_broken && !crate::cancel_requested() {
+                    if is_reparse_point(&target.to_path_buf()) {
+                        let _ = std::fs::remove_file(&tmp);
+                    } else {
+                        let _ = std::fs::rename(&tmp, target);
+                    }
+                    return Err(format!("{e} (broken file kept)"));
+                }
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        out.get_ref().sync_all().map_err(|e| e.to_string())?;
+        drop(out);
+        if is_reparse_point(&target.to_path_buf()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("refusing to write through link {}", target.display()));
+        }
+        std::fs::rename(&tmp, target).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+fn file_mtime_string(path: &Path) -> String {
+    let secs = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    crate::fmt_unix_time(secs)
+}
+
+/// Extract the given entries (by index, duplicates included) into
+/// `dest`, streaming each via sibling temp + rename, never writing
 /// through a symlink/junction ancestor or final component.
 fn extract_selected(
     archive: &PathBuf,
     dest: &PathBuf,
-    names: &[String],
+    entries: &[EntryInfo],
+    update_mode: usize,
+    overwrite: &str,
+    keep_broken: bool,
 ) -> Result<usize, String> {
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let dest_canon = std::fs::canonicalize(dest).map_err(|e| e.to_string())?;
     let mut done = 0usize;
-    for name in names {
-        let target = safe_extract_target(dest, name)
-            .ok_or_else(|| format!("{name}: unsafe path"))?;
-        if let Some(parent) = target.parent() {
-            // Refuse pre-existing symlink/junction ancestors.
-            let mut cur = dest.clone();
-            if let Ok(rel) = parent.strip_prefix(dest) {
-                for comp in rel.components() {
-                    cur.push(comp.as_os_str());
-                    if is_reparse_point(&cur) {
-                        return Err(format!("{name}: destination is a link"));
-                    }
-                }
+    let mut errors: Vec<String> = Vec::new();
+    let mut written: HashSet<PathBuf> = HashSet::new();
+    for entry in entries {
+        if crate::cancel_requested() {
+            return Err("Cancelled.".into());
+        }
+        let Some(mut target) = safe_extract_target(dest, &entry.name) else {
+            errors.push(format!("{}: unsafe path", entry.name));
+            continue;
+        };
+        let exists = std::fs::symlink_metadata(&target).is_ok();
+        let just_written = written.contains(&target);
+        if update_mode == 2 && !exists {
+            continue; // freshen: only existing files
+        }
+        if update_mode != 0 && exists && !just_written {
+            if is_reparse_point(&target) {
+                errors.push(format!("{}: destination is a link", entry.name));
+                continue;
             }
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            // Re-check after creation (junction ancestors included).
-            let mut cur = dest.clone();
-            if let Ok(rel) = parent.strip_prefix(dest) {
-                for comp in rel.components() {
-                    cur.push(comp.as_os_str());
-                    if is_reparse_point(&cur) {
-                        return Err(format!("{name}: destination is a link"));
-                    }
-                }
-            }
-            let parent_canon =
-                std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
-            if !parent_canon.starts_with(&dest_canon) {
-                return Err(format!("{name}: escapes destination"));
+            let existing = file_mtime_string(&target);
+            if !entry.modified.is_empty() && entry.modified <= existing {
+                continue;
             }
         }
-        if is_reparse_point(&target) {
-            return Err(format!("{name}: destination is a link"));
+        if exists && (update_mode == 0 || just_written) {
+            match overwrite {
+                "skip" => continue,
+                "rename" => target = unique_target(&target),
+                _ => {}
+            }
         }
-        let bytes = crate::read_entry_bytes(archive, name).map_err(|e| e.to_string())?;
-        std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
-        done += 1;
+        match stream_entry_to(archive, entry.index, dest, &target, keep_broken) {
+            Ok(()) => {
+                written.insert(target);
+                done += 1;
+            }
+            Err(e) => errors.push(format!("{}: {e}", entry.name)),
+        }
     }
-    Ok(done)
+    if errors.is_empty() {
+        Ok(done)
+    } else {
+        Err(format!(
+            "Extracted {done} files, {} error(s): {}",
+            errors.len(),
+            errors.join("; ")
+        ))
+    }
+}
+
+/// Stream one entry by index to a temp file for viewing/printing.
+/// Returns (temp dir to track for cleanup, file path).
+fn view_entry_by_index(
+    archive: &Path,
+    entry: &EntryInfo,
+    reuse_file: Option<&Path>,
+    open: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let base = entry
+        .name
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("entry")
+        .to_string();
+    if safe_extract_target(&PathBuf::from("."), &base).is_none() {
+        return Err(format!("unsafe entry name {base}"));
+    }
+    if open {
+        let ext = base.rsplit('.').next().unwrap_or("").to_lowercase();
+        if ["exe", "bat", "cmd", "com", "scr", "msi", "ps1", "vbs", "js", "sh", "appimage"]
+            .contains(&ext.as_str())
+        {
+            return Err(format!(
+                "refusing to auto-open executable entry {base}; extract it explicitly if you trust it"
+            ));
+        }
+    }
+    let (dir, out) = match reuse_file {
+        Some(prev) if prev.parent().map(|p| p.is_dir()).unwrap_or(false) => {
+            // Reuse viewer: same temp file path, replaced atomically,
+            // so the already-open viewer reloads the new content.
+            let dir = prev.parent().unwrap().to_path_buf();
+            let out = dir.join(&base);
+            (dir, out)
+        }
+        _ => {
+            let dir = unique_temp_dir("view")?;
+            let out = dir.join(&base);
+            (dir, out)
+        }
+    };
+    stream_entry_to(archive, entry.index, &dir, &out, false)?;
+    if open {
+        crate::open_with_system(&out).map_err(|e| e.to_string())?;
+    }
+    Ok((dir, out))
+}
+
+fn expand_name_mask(mask: &str) -> String {
+    // %Y/%M/%D from the current UTC date (days since epoch math).
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    mask.replace("%Y", &format!("{y:04}"))
+        .replace("%M", &format!("{m:02}"))
+        .replace("%D", &format!("{d:02}"))
+}
+
+fn set_archive_mtime_latest(out: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let latest = files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
+        .max()
+        .ok_or_else(|| "no input timestamps".to_string())?;
+    let secs = latest
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        extern "C" {
+            fn utimensat(
+                dirfd: i32,
+                path: *const std::ffi::c_char,
+                times: *const Timespec,
+                flags: i32,
+            ) -> i32;
+        }
+        let c_path = std::ffi::CString::new(out.as_os_str().as_encoded_bytes())
+            .map_err(|_| "bad archive path".to_string())?;
+        let times = [
+            Timespec { tv_sec: secs, tv_nsec: 0 },
+            Timespec { tv_sec: secs, tv_nsec: 0 },
+        ];
+        let rc = unsafe { utimensat(-100, c_path.as_ptr(), times.as_ptr(), 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = secs;
+        Err("setting archive time is not supported on this platform".into())
+    }
+}
+
+fn zip_comment_text(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    let tail = len.min(22 + 65536);
+    if file.seek(SeekFrom::Start(len - tail)).is_err() {
+        return String::new();
+    }
+    let mut data = Vec::with_capacity(tail as usize);
+    if file.take(tail).read_to_end(&mut data).is_err() || data.len() < 22 {
+        return String::new();
+    }
+    for i in (0..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            let clen = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
+            if i + 22 + clen <= data.len() {
+                return String::from_utf8_lossy(&data[i + 22..i + 22 + clen]).into_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Move a file, falling back to copy+remove across filesystems. The
+/// source is removed only after the copy is complete.
+fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let tmp = unique_sibling_temp(dst, "move");
+    let result = (|| -> Result<(), String> {
+        let mut input = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        std::io::copy(&mut input, &mut out).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+        out.sync_all().map_err(|e| e.to_string())?;
+        drop(out);
+        std::fs::rename(&tmp, dst).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return result;
+    }
+    std::fs::remove_file(src).map_err(|e| e.to_string())
+}
+fn volume_part_files(dir: &Path, file_name: &str) -> Vec<PathBuf> {
+    let mut parts: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_prefix(&format!("{file_name}.")) {
+                if rest.len() == 3 && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        parts.push((n, entry.path()));
+                    }
+                }
+            }
+        }
+    }
+    parts.sort();
+    parts.into_iter().map(|(_, p)| p).collect()
+}
+/// Create an archive without ever destroying an existing target (or
+/// volume set) on failure/cancel: build in a sibling temp (volumes:
+/// a sibling temp directory), then move into place with rollback.
+/// A target inside an input folder is first moved aside outside the
+/// input so it is neither included nor overwritten during the build;
+/// the temp build file itself is excluded by the core as the archive.
+fn create_archive_preserving(
+    out: &Path,
+    inputs: &[String],
+    input_files: &[PathBuf],
+    volume: bool,
+) -> Result<(), String> {
+    let parent = out
+        .parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    let file_name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.zip".to_string());
+    if volume {
+        let tmp_dir = parent.join(format!(".rustrar-vol-{}", unique_suffix()));
+        std::fs::create_dir(&tmp_dir).map_err(|e| e.to_string())?;
+        let build = tmp_dir.join(&file_name);
+        let result = crate::create_archive(&build, inputs).map_err(|e| e.to_string());
+        let result = result.and_then(|()| {
+            if crate::cancel_requested() {
+                return Err("Cancelled.".to_string());
+            }
+            let new_parts = volume_part_files(&tmp_dir, &file_name);
+            if new_parts.is_empty() {
+                return Err("volume creation produced no parts".into());
+            }
+            // Back up the existing target + old volume set, move the
+            // new parts in, roll back on any failure.
+            let backup_dir = parent.join(format!(".rustrar-backup-{}", unique_suffix()));
+            std::fs::create_dir(&backup_dir).map_err(|e| e.to_string())?;
+            let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut old_files = volume_part_files(&parent, &file_name);
+            if std::fs::symlink_metadata(out).is_ok() {
+                old_files.push(out.to_path_buf());
+            }
+            let mut move_result: Result<(), String> = Ok(());
+            for old in &old_files {
+                let name = old.file_name().unwrap_or_default().to_os_string();
+                let dst = backup_dir.join(&name);
+                match move_file(old, &dst) {
+                    Ok(()) => backed_up.push((dst, old.clone())),
+                    Err(e) => {
+                        move_result = Err(e);
+                        break;
+                    }
+                }
+            }
+            let mut placed: Vec<PathBuf> = Vec::new();
+            if move_result.is_ok() {
+                for part in &new_parts {
+                    if crate::cancel_requested() {
+                        move_result = Err("Cancelled.".into());
+                        break;
+                    }
+                    let name = part.file_name().unwrap_or_default().to_os_string();
+                    let dst = parent.join(&name);
+                    match move_file(part, &dst) {
+                        Ok(()) => placed.push(dst),
+                        Err(e) => {
+                            move_result = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Err(e) = move_result {
+                for p in &placed {
+                    let _ = std::fs::remove_file(p);
+                }
+                for (src, dst) in &backed_up {
+                    let _ = move_file(src, dst);
+                }
+                remove_temp_tree(&backup_dir, false);
+                return Err(e);
+            }
+            remove_temp_tree(&backup_dir, false);
+            Ok(())
+        });
+        remove_temp_tree(&tmp_dir, false);
+        return result;
+    }
+    let target_in_input = input_files.iter().any(|input| {
+        input.is_dir() && path_is_within(&out.to_path_buf(), input)
+    });
+    let mut backup: Option<(PathBuf, PathBuf)> = None;
+    if target_in_input && std::fs::symlink_metadata(out).is_ok() {
+        let backup_dir = unique_temp_dir("target-backup")?;
+        let backup_file = backup_dir.join(&file_name);
+        move_file(out, &backup_file)?;
+        backup = Some((backup_dir, backup_file));
+    }
+    let build_target = unique_sibling_named(out, "create");
+    let result = crate::create_archive(&build_target, inputs)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            if crate::cancel_requested() {
+                let _ = std::fs::remove_file(&build_target);
+                // SFX builds leave a .zip payload sibling on cancel.
+                let _ = std::fs::remove_file(build_target.with_extension("zip"));
+                return Err("Cancelled.".to_string());
+            }
+            move_file(&build_target, out)
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&build_target);
+        let _ = std::fs::remove_file(build_target.with_extension("zip"));
+        if let Some((backup_dir, backup_file)) = &backup {
+            if std::fs::symlink_metadata(out).is_err() {
+                let _ = move_file(backup_file, out);
+            }
+            remove_temp_tree(backup_dir, false);
+        }
+    } else if let Some((backup_dir, _)) = &backup {
+        remove_temp_tree(backup_dir, false);
+    }
+    result
 }
 
 fn path_is_within(path: &PathBuf, ancestor: &PathBuf) -> bool {
@@ -343,15 +1128,19 @@ fn path_is_within(path: &PathBuf, ancestor: &PathBuf) -> bool {
 impl Default for App {
     fn default() -> Self {
         let settings = crate::load_settings();
+        let extra = load_extra();
+        let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
+        let flag = |k: &str| get(k) == "1";
         // No env vars are set here: each operation applies an explicit
         // snapshot (see env_snapshot) and restores the previous values.
         Self {
             archive: None,
             entries: Vec::new(),
             status: "Ready".into(),
-            // Inherited env password is shown (masked) in the field,
+            // Inherited password (scrubbed from the environment into
+            // the core store at startup) is shown masked in the field,
             // never applied silently behind an empty field.
-            password: std::env::var("RUSTAR_PASSWORD").unwrap_or_default(),
+            password: crate::password().unwrap_or_default(),
             level: settings.level,
             method: settings.method.clone(),
             solid: settings.solid,
@@ -392,6 +1181,60 @@ impl Default for App {
             settings_dirty_since: None,
             wizard_confirm_overwrite: false,
             add_confirm_overwrite: false,
+            reuse_password: flag("reuse_password"),
+            dictionary: get("dictionary").parse().unwrap_or(9usize).min(14),
+            estimate_first: flag("estimate_first"),
+            reuse_viewer: flag("reuse_viewer"),
+            cascaded_menus: flag("cascaded_menus"),
+            menu_icons: flag("menu_icons"),
+            dark_theme: get("theme") == "dark",
+            wipe_temp: flag("wipe_temp"),
+            priority: get("priority").parse().unwrap_or(1usize).min(2),
+            temp_folder: get("temp_folder"),
+            viewer_program: get("viewer_program"),
+            default_extract_folder: get("default_extract_folder"),
+            flat_view: flag("flat_view"),
+            details_view: get("details_view") != "0",
+            tree_mode: get("tree_mode").parse().unwrap_or(0usize).min(2),
+            encoding: {
+                let e = get("name_encoding");
+                if e.is_empty() { "autodetect".into() } else { e }
+            },
+            favorites: load_lines("favorites.txt"),
+            recent: load_lines("recent.txt"),
+            browse_dir: None,
+            view_temps: Vec::new(),
+            last_view_file: None,
+            password_bound: None,
+            show_rename: false,
+            rename_old: String::new(),
+            rename_new: String::new(),
+            rename_extra: 0,
+            rename_confirm_dup: false,
+            pending_delete: None,
+            delete_extra: 0,
+            show_comment: false,
+            comment_text: String::new(),
+            info_window: None,
+            show_favorites: false,
+            show_themes: false,
+            add_tab: 0,
+            add_estimate: String::new(),
+            add_estimate_shown: false,
+            add_volume: String::new(),
+            add_encrypt_names: flag("encrypt_names"),
+            add_threads: get("threads"),
+            add_comment: String::new(),
+            add_name_mask: {
+                let m = get("name_mask");
+                if m.is_empty() { "backup-%Y-%M-%D".into() } else { m }
+            },
+            add_use_mask: flag("name_by_mask"),
+            add_time_latest: false,
+            extract_display_explorer: flag("display_explorer"),
+            extract_confirm_overwrite: false,
+            extract_tab: 0,
+            extract_selected_only: false,
         }
     }
 }
@@ -420,12 +1263,65 @@ impl App {
             solid: self.solid,
             overwrite_mode: self.overwrite_mode.clone(),
         });
+        let flag = |b: bool| if b { "1" } else { "0" };
+        extra_set(&[
+            ("reuse_password", flag(self.reuse_password)),
+            ("dictionary", &self.dictionary.to_string()),
+            (
+                "dictionary_bytes",
+                &DICTIONARY_BYTES[self.dictionary.min(14)].to_string(),
+            ),
+            ("estimate_first", flag(self.estimate_first)),
+            ("reuse_viewer", flag(self.reuse_viewer)),
+            ("cascaded_menus", flag(self.cascaded_menus)),
+            ("menu_icons", flag(self.menu_icons)),
+            ("theme", if self.dark_theme { "dark" } else { "default" }),
+            ("wipe_temp", flag(self.wipe_temp)),
+            ("priority", &self.priority.to_string()),
+            ("temp_folder", self.temp_folder.trim()),
+            ("viewer_program", self.viewer_program.trim()),
+            (
+                "default_extract_folder",
+                self.default_extract_folder.trim(),
+            ),
+            ("flat_view", flag(self.flat_view)),
+            ("details_view", flag(self.details_view)),
+            ("tree_mode", &self.tree_mode.to_string()),
+            ("name_encoding", &self.encoding),
+            ("encrypt_names", flag(self.add_encrypt_names)),
+            ("threads", self.add_threads.trim()),
+            ("name_mask", &self.add_name_mask),
+            ("name_by_mask", flag(self.add_use_mask)),
+            ("display_explorer", flag(self.extract_display_explorer)),
+        ]);
+    }
+    fn apply_priority(&mut self) {
+        // Low / Normal / High via setpriority on Unix. Raising
+        // priority usually needs privileges; report honestly.
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+            }
+            let nice = [10, 0, -5][self.priority.min(2)];
+            let rc = unsafe { setpriority(0, 0, nice) };
+            if rc != 0 && self.priority == 2 {
+                self.status =
+                    "High priority needs elevated privileges; keeping current priority".into();
+            }
+        }
+    }
+    fn cleanup_view_temps(&mut self) {
+        for dir in self.view_temps.drain(..) {
+            remove_temp_tree(&dir, self.wipe_temp);
+        }
+        self.last_view_file = None;
     }
 
     /// Env snapshot for one operation, taken from the current UI state.
     /// `extra` entries win over the defaults (e.g. RUSTAR_FORCE for an
     /// overwrite the user already confirmed).
-    fn env_snapshot(&self, extra: &[(&'static str, Option<String>)]) -> EnvSnapshot {
+    fn env_snapshot(&self, extra: &[(&'static str, Option<String>)]) -> OpEnv {
         let mut snap: EnvSnapshot = vec![
             ("RUSTAR_LEVEL", Some(self.level.to_string())),
             (
@@ -442,16 +1338,16 @@ impl App {
             ),
             ("RUSTAR_OVERWRITE", Some(self.overwrite_mode.clone())),
             (
-                "RUSTAR_PASSWORD",
-                if self.password.is_empty() {
-                    None
-                } else {
-                    Some(self.password.clone())
-                },
+                "RUSTAR_DICTIONARY",
+                Some(DICTIONARY_BYTES[self.dictionary.min(14)].to_string()),
             ),
+            ("RUSTAR_NAME_ENCODING", Some(self.encoding.clone())),
             ("RUSTAR_FORCE", None),
             ("RUSTAR_SFX", None),
             ("RUSTAR_KB", None),
+            ("RUSTAR_HP", None),
+            ("RUSTAR_VOLUME", None),
+            ("RUSTAR_THREADS", None),
         ];
         for (k, v) in extra {
             if let Some(slot) = snap.iter_mut().find(|(key, _)| key == k) {
@@ -460,7 +1356,15 @@ impl App {
                 snap.push((k, v.clone()));
             }
         }
-        snap
+        OpEnv {
+            vars: snap,
+            password: if self.password.is_empty() {
+                None
+            } else {
+                Some(self.password.clone())
+            },
+            keep_password: self.reuse_password && !self.password.is_empty(),
+        }
     }
 
     fn busy(&mut self) -> bool {
@@ -477,13 +1381,17 @@ impl App {
     fn spawn_job(
         &mut self,
         label: &str,
-        snapshot: EnvSnapshot,
+        snapshot: OpEnv,
         work: impl FnOnce() -> Result<JobOutcome, String> + Send + 'static,
     ) -> bool {
         if self.job.is_some() {
             self.status = "Another operation is running; wait for it to finish".into();
             return false;
         }
+        // Fresh operation: clear any stale cancel request before the
+        // worker starts; the Cancel button sets it mid-flight and the
+        // core copy loops poll it between chunks.
+        crate::reset_cancel();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("rustrar-job".into())
@@ -525,12 +1433,13 @@ impl App {
         };
         if let Some((result, cancelled)) = done {
             self.job = None;
+            crate::reset_cancel();
             if cancelled {
-                // The worker ran to completion (crate operations have no
-                // cooperative cancel); only its result is discarded. No
-                // second operation was allowed to race it meanwhile.
-                self.status =
-                    "Cancelled: operation finished in the background, result discarded".into();
+                // The worker was asked to stop mid-flight via
+                // crate::request_cancel(); its result is discarded and
+                // no second operation raced it meanwhile.
+                self.status = "Cancelled".into();
+                log_line("Cancelled");
             } else {
                 match result {
                     Ok(JobOutcome::Open(path, msg)) => {
@@ -543,8 +1452,28 @@ impl App {
                             self.open(path);
                         }
                     }
-                    Ok(JobOutcome::Status(msg)) => self.status = msg,
-                    Err(e) => self.status = e,
+                    Ok(JobOutcome::View(dir, file, msg)) => {
+                        if !self.view_temps.contains(&dir) {
+                            self.view_temps.push(dir);
+                        }
+                        self.last_view_file = Some(file);
+                        log_line(&msg);
+                        self.status = msg;
+                    }
+                    Ok(JobOutcome::Clipboard(dir, paths, msg)) => {
+                        ctx.copy_text(paths.join("\n"));
+                        self.view_temps.push(dir);
+                        log_line(&msg);
+                        self.status = msg;
+                    }
+                    Ok(JobOutcome::Status(msg)) => {
+                        log_line(&msg);
+                        self.status = msg;
+                    }
+                    Err(e) => {
+                        log_line(&e);
+                        self.status = e;
+                    }
                 }
             }
         }
@@ -558,11 +1487,36 @@ impl App {
     }
 
     fn open(&mut self, path: PathBuf) {
-        match crate::list_entry_infos(&path) {
+        // Reuse-password off: a password bound to a different archive
+        // is dropped before listing this one; an unbound password
+        // (typed before opening) binds to the first archive opened.
+        if !self.reuse_password {
+            if let Some(bound) = &self.password_bound {
+                if bound != &path {
+                    self.password.clear();
+                    self.password_bound = None;
+                }
+            }
+        }
+        if self.archive.as_ref() != Some(&path) {
+            self.cleanup_view_temps();
+        }
+        let snapshot = self.env_snapshot(&[]);
+        let listed = with_env(&snapshot, || crate::list_entry_infos(&path));
+        match listed {
             Ok(entries) => {
                 self.status = format!("{} entries", entries.len());
                 self.entries = entries;
                 self.address = path.display().to_string();
+                if !self.password.is_empty() && self.password_bound.is_none() {
+                    self.password_bound = Some(path.clone());
+                }
+                let key = path.display().to_string();
+                self.recent.retain(|r| r != &key);
+                self.recent.insert(0, key);
+                self.recent.truncate(12);
+                save_lines("recent.txt", &self.recent);
+                log_line(&format!("Opened {}", path.display()));
                 self.archive = Some(path);
                 self.current_dir.clear();
                 self.search.clear();
@@ -583,6 +1537,12 @@ impl App {
     fn close_archive(&mut self) {
         if self.busy() {
             return;
+        }
+        self.cleanup_view_temps();
+        if !self.reuse_password {
+            self.password.clear();
+            self.password_bound = None;
+            crate::set_password(None);
         }
         self.archive = None;
         self.entries.clear();
@@ -611,10 +1571,12 @@ impl App {
         if self.busy() {
             return;
         }
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Archives", &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"])
-            .pick_file()
-        {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Archives", &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"]);
+        if let Some(dir) = &self.browse_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(p) = dialog.pick_file() {
             self.open(p);
         }
     }
@@ -622,30 +1584,114 @@ impl App {
     /// Entries matching the current selection (a selected folder means
     /// everything under it, with a real path-boundary check so folder
     /// "a" never matches "abc/..."). Duplicate names collapse to one.
-    fn selected_entry_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        for e in &self.entries {
-            if e.is_dir || names.contains(&e.name) {
-                continue;
-            }
-            let hit = self.selected.iter().any(|sel| {
-                if sel.ends_with('/') {
-                    e.name.starts_with(sel.as_str())
-                } else if self
-                    .entries
-                    .iter()
-                    .any(|x| x.is_dir && x.name.trim_end_matches('/') == sel)
-                {
-                    e.name.starts_with(&format!("{sel}/"))
-                } else {
-                    &e.name == sel
+    /// Entry indices the selection expands to: a file row is exactly
+    /// its index (duplicates independent); a folder row (synthesized
+    /// or explicit) is every file under its prefix, each duplicate
+    /// counted separately.
+    fn selected_entry_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        for key in &self.selected {
+            match key {
+                RowKey::Entry(index) => {
+                    if let Some(e) = self.entries.iter().find(|e| e.index == *index) {
+                        if e.is_dir {
+                            let prefix = format!("{}/", e.name.trim_end_matches('/'));
+                            for x in &self.entries {
+                                if !x.is_dir
+                                    && x.name.starts_with(&prefix)
+                                    && seen.insert(x.index)
+                                {
+                                    indices.push(x.index);
+                                }
+                            }
+                        } else if seen.insert(e.index) {
+                            indices.push(e.index);
+                        }
+                    }
                 }
-            });
-            if hit {
-                names.push(e.name.clone());
+                RowKey::Folder(prefix) => {
+                    for x in &self.entries {
+                        if !x.is_dir && x.name.starts_with(prefix.as_str()) && seen.insert(x.index)
+                        {
+                            indices.push(x.index);
+                        }
+                    }
+                }
             }
         }
+        indices.sort_unstable();
+        indices
+    }
+    fn selected_entries(&self) -> Vec<EntryInfo> {
+        let indices: HashSet<usize> = self.selected_entry_indices().into_iter().collect();
+        self.entries
+            .iter()
+            .filter(|e| indices.contains(&e.index))
+            .cloned()
+            .collect()
+    }
+    /// Names behind the selected rows (for copy-names and the
+    /// name-based core delete/rename, which need a duplicate guard).
+    fn selected_row_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for key in &self.selected {
+            let name = match key {
+                RowKey::Entry(index) => self
+                    .entries
+                    .iter()
+                    .find(|e| e.index == *index)
+                    .map(|e| e.name.clone()),
+                RowKey::Folder(prefix) => Some(prefix.clone()),
+            };
+            if let Some(name) = name {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
         names
+    }
+    /// How many entries a name-based operation on `names` would affect
+    /// beyond the selected indices (unselected duplicates/subtree).
+    fn name_op_extra(&self, names: &[String]) -> usize {
+        let intended: HashSet<usize> = {
+            let mut set: HashSet<usize> =
+                self.selected_entry_indices().into_iter().collect();
+            // Directory entries under a selected folder are intended.
+            for key in &self.selected {
+                let prefix = match key {
+                    RowKey::Folder(p) => Some(p.clone()),
+                    RowKey::Entry(i) => self
+                        .entries
+                        .iter()
+                        .find(|e| e.index == *i && e.is_dir)
+                        .map(|e| format!("{}/", e.name.trim_end_matches('/'))),
+                };
+                if let Some(prefix) = prefix {
+                    for e in &self.entries {
+                        if e.name.starts_with(&prefix) {
+                            set.insert(e.index);
+                        }
+                    }
+                }
+                if let RowKey::Entry(i) = key {
+                    set.insert(*i);
+                }
+            }
+            set
+        };
+        self.entries
+            .iter()
+            .filter(|e| {
+                names.iter().any(|t| {
+                    let t = t.trim_end_matches('/');
+                    e.name.trim_end_matches('/') == t
+                        || e.name.starts_with(&format!("{t}/"))
+                }) && !intended.contains(&e.index)
+            })
+            .count()
     }
 
     fn extract_here(&mut self) {
@@ -670,28 +1716,58 @@ impl App {
         selected_only: bool,
         keep_broken: bool,
     ) -> bool {
-        let names = if selected_only {
-            self.selected_entry_names()
+        self.spawn_extract_opts(p, dest, selected_only, keep_broken, 0, false)
+    }
+    fn spawn_extract_opts(
+        &mut self,
+        p: PathBuf,
+        dest: PathBuf,
+        selected_only: bool,
+        keep_broken: bool,
+        update_mode: usize,
+        display_explorer: bool,
+    ) -> bool {
+        let entries = if selected_only {
+            self.selected_entries()
         } else {
             Vec::new()
         };
-        if selected_only && names.is_empty() {
+        if selected_only && entries.is_empty() {
             self.status = "Select entries to extract".into();
             return false;
         }
+        let overwrite = self.overwrite_mode.clone();
         let snapshot = self.env_snapshot(&[(
             "RUSTAR_KB",
             if keep_broken { Some("1".into()) } else { None },
         )]);
         self.spawn_job("Extracting", snapshot, move || {
-            if selected_only {
-                extract_selected(&p, &dest, &names)
-                    .map(|n| JobOutcome::Status(format!("Extracted {n} selected files")))
+            let result = if selected_only || update_mode != 0 || keep_broken {
+                let all: Vec<EntryInfo> = if selected_only {
+                    entries
+                } else {
+                    crate::list_entry_infos(&p)
+                        .map_err(|e| format!("Extract failed: {e}"))?
+                        .into_iter()
+                        .filter(|e| !e.is_dir)
+                        .collect()
+                };
+                extract_selected(&p, &dest, &all, update_mode, &overwrite, keep_broken)
+                    .map(|n| format!("Extracted {n} files to {}", dest.display()))
                     .map_err(|e| format!("Extract failed: {e}"))
             } else {
-                crate::extract(&p, dest, true)
-                    .map(|()| JobOutcome::Status("Extracted".into()))
+                crate::extract(&p, dest.clone(), true)
+                    .map(|()| format!("Extracted to {}", dest.display()))
                     .map_err(|e| format!("Extract failed: {e}"))
+            };
+            match result {
+                Ok(msg) => {
+                    if display_explorer {
+                        let _ = crate::open_with_system(&dest);
+                    }
+                    Ok(JobOutcome::Status(msg))
+                }
+                Err(e) => Err(e),
             }
         })
     }
@@ -721,35 +1797,100 @@ impl App {
         }
     }
 
-    fn view_selected(&mut self) {
+    fn first_selected_file(&self) -> Option<EntryInfo> {
+        self.selected_entries().into_iter().next()
+    }
+    fn view_entry(&mut self, entry: EntryInfo, open: bool, print: bool) {
         let Some(p) = self.archive.clone() else { return };
-        let Some(name) = self
-            .selected
-            .iter()
-            .find(|n| !n.ends_with('/'))
-            .cloned()
-            .or_else(|| self.selected_entry_names().into_iter().next())
-        else {
+        let reuse = if self.reuse_viewer {
+            self.last_view_file.clone()
+        } else {
+            None
+        };
+        let viewer = self.viewer_program.clone();
+        let snapshot = self.env_snapshot(&[]);
+        self.spawn_job(if print { "Printing" } else { "Viewing" }, snapshot, move || {
+            let (dir, out) = view_entry_by_index(&p, &entry, reuse.as_deref(), false)
+                .map_err(|e| format!("View failed: {e}"))?;
+            if print {
+                // lpr when available, else the system opener.
+                let printed = std::process::Command::new("lpr")
+                    .arg(&out)
+                    .env_remove("RUSTAR_PASSWORD")
+                    .spawn()
+                    .is_ok();
+                if !printed {
+                    crate::open_with_system(&out)
+                        .map_err(|e| format!("Print failed: {e}"))?;
+                }
+                Ok(JobOutcome::View(
+                    dir,
+                    out.clone(),
+                    format!("Printed {}", entry.name),
+                ))
+            } else if open && !viewer.trim().is_empty() {
+                std::process::Command::new(viewer.trim())
+                    .arg(&out)
+                    .env_remove("RUSTAR_PASSWORD")
+                    .spawn()
+                    .map_err(|e| format!("Cannot start viewer program: {e}"))?;
+                Ok(JobOutcome::View(
+                    dir,
+                    out.clone(),
+                    format!("Opened {}", out.display()),
+                ))
+            } else if open {
+                crate::open_with_system(&out).map_err(|e| format!("View failed: {e}"))?;
+                Ok(JobOutcome::View(
+                    dir,
+                    out.clone(),
+                    format!("Opened {}", out.display()),
+                ))
+            } else {
+                Ok(JobOutcome::View(
+                    dir,
+                    out.clone(),
+                    format!("Extracted {}", out.display()),
+                ))
+            }
+        });
+    }
+    fn view_selected(&mut self) {
+        let Some(entry) = self.first_selected_file() else {
             self.status = "Select a file to view".into();
             return;
         };
-        let snapshot = self.env_snapshot(&[]);
-        self.spawn_job("Viewing", snapshot, move || {
-            crate::view_entry(&p, &name, true)
-                .map(|out| JobOutcome::Status(format!("Opened {}", out.display())))
-                .map_err(|e| format!("View failed: {e}"))
-        });
+        self.view_entry(entry, true, false);
+    }
+    fn print_selected(&mut self) {
+        let Some(entry) = self.first_selected_file() else {
+            self.status = "Select a file to print".into();
+            return;
+        };
+        self.view_entry(entry, false, true);
     }
 
     fn delete_selected(&mut self) {
-        let Some(p) = self.archive.clone() else { return };
+        if self.archive.is_none() {
+            return;
+        }
         if self.selected.is_empty() {
             self.status = "Select entries to delete".into();
             return;
         }
-        let mut names: Vec<String> = self.selected.iter().cloned().collect();
-        names.sort();
-        names.dedup();
+        let names = self.selected_row_names();
+        // Core delete is name-based: unselected duplicates with the
+        // same name would be deleted too. Confirm honestly first.
+        let extra = self.name_op_extra(&names);
+        if extra > 0 {
+            self.delete_extra = extra;
+            self.pending_delete = Some(names);
+            return;
+        }
+        self.spawn_delete(names);
+    }
+    fn spawn_delete(&mut self, names: Vec<String>) {
+        let Some(p) = self.archive.clone() else { return };
         let snapshot = self.env_snapshot(&[]);
         self.spawn_job("Deleting", snapshot, move || {
             crate::delete_entries(&p, &names)
@@ -762,26 +1903,147 @@ impl App {
                 .map_err(|e| format!("Delete failed: {e}"))
         });
     }
+    fn rename_selected(&mut self) {
+        let Some(row_name) = self.selected_row_names().into_iter().next() else {
+            self.status = "Select an entry to rename".into();
+            return;
+        };
+        self.rename_old = row_name.trim_end_matches('/').to_string();
+        self.rename_new = self.rename_old.clone();
+        self.rename_extra = self.name_op_extra(&[row_name]);
+        self.rename_confirm_dup = false;
+        self.show_rename = true;
+    }
+    fn comment_selected(&mut self) {
+        let Some(p) = self.archive.clone() else { return };
+        self.comment_text = zip_comment_text(&p);
+        self.show_comment = true;
+    }
+    fn copy_files_clipboard(&mut self) {
+        let Some(p) = self.archive.clone() else { return };
+        let entries = self.selected_entries();
+        if entries.is_empty() {
+            self.status = "Select entries to copy".into();
+            return;
+        }
+        // Extract the selection (by index, duplicates get unique
+        // names) to a temp folder on the worker and put the file
+        // paths on the clipboard; the temp is tracked for cleanup.
+        let wipe = self.wipe_temp;
+        let snapshot = self.env_snapshot(&[]);
+        self.spawn_job("Copying files", snapshot, move || {
+            let dir = unique_temp_dir("clip")
+                .map_err(|e| format!("Cannot create temp folder: {e}"))?;
+            let mut paths: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            for entry in &entries {
+                if crate::cancel_requested() {
+                    remove_temp_tree(&dir, wipe);
+                    return Err("Cancelled.".into());
+                }
+                let Some(mut target) = safe_extract_target(&dir, &entry.name) else {
+                    errors.push(format!("{}: unsafe path", entry.name));
+                    continue;
+                };
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    target = unique_target(&target);
+                }
+                match stream_entry_to(&p, entry.index, &dir, &target, false) {
+                    Ok(()) => paths.push(target.display().to_string()),
+                    Err(e) => errors.push(format!("{}: {e}", entry.name)),
+                }
+            }
+            if paths.is_empty() {
+                remove_temp_tree(&dir, wipe);
+                return Err(format!("Nothing copied: {}", errors.join("; ")));
+            }
+            let msg = if errors.is_empty() {
+                format!("Copied {} files to clipboard", paths.len())
+            } else {
+                format!(
+                    "Copied {} files; errors: {}",
+                    paths.len(),
+                    errors.join("; ")
+                )
+            };
+            Ok(JobOutcome::Clipboard(dir, paths, msg))
+        });
+    }
+    fn paste_files(&mut self) {
+        // Read the clipboard through the platform tool when present.
+        let text = ["wl-paste", "xclip", "xsel", "pbpaste"]
+            .iter()
+            .find_map(|tool| {
+                let mut cmd = std::process::Command::new(tool);
+                match *tool {
+                    "xclip" => {
+                        cmd.args(["-selection", "clipboard", "-o"]);
+                    }
+                    "xsel" => {
+                        cmd.args(["--clipboard", "--output"]);
+                    }
+                    _ => {}
+                }
+                cmd.env_remove("RUSTAR_PASSWORD")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            });
+        let Some(text) = text else {
+            self.status =
+                "Cannot read clipboard (install wl-paste/xclip/xsel, or use Add)".into();
+            return;
+        };
+        let files: Vec<PathBuf> = text
+            .lines()
+            .map(|l| l.trim().trim_matches('"'))
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let l = l.strip_prefix("file://").unwrap_or(l);
+                PathBuf::from(l)
+            })
+            .filter(|p| p.exists())
+            .collect();
+        if files.is_empty() {
+            self.status = "Clipboard does not contain existing files".into();
+            return;
+        }
+        self.add_files_pending = files;
+        self.add_tab = 0;
+        self.add_estimate_shown = false;
+        self.show_add = true;
+    }
 
     fn add_files(&mut self) {
-        if let Some(files) = rfd::FileDialog::new().pick_files() {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = &self.browse_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(files) = dialog.pick_files() {
             // GETARC dialog: "Archive name and parameters"
             self.add_files_pending = files;
             if let Some(first) = self.add_files_pending.first() {
                 let stem = first.file_stem().unwrap_or_default().to_string_lossy();
                 self.add_name = format!("{stem}.zip");
             }
+            self.add_tab = 0;
+            self.add_estimate_shown = false;
+            self.add_estimate.clear();
             self.show_add = true;
         }
     }
 
     fn open_extract_dialog(&mut self) {
         // GETEXTRPATH dialog: "Extraction path and options"
-        if let Some(p) = &self.archive {
+        if !self.default_extract_folder.trim().is_empty() {
+            self.extract_dest = self.default_extract_folder.trim().to_string();
+        } else if let Some(p) = &self.archive {
             let parent = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             let stem = p.file_stem().unwrap_or_default().to_string_lossy();
             self.extract_dest = parent.join(stem.as_ref()).display().to_string();
         }
+        self.extract_confirm_overwrite = false;
         self.show_extract = true;
     }
 
@@ -797,6 +2059,269 @@ impl App {
                 human_size(file_size)
             );
         }
+    }
+
+    fn set_theme(&mut self, dark: bool) {
+        self.dark_theme = dark;
+        self.save_settings();
+        self.flush_settings();
+        self.status = if dark {
+            "Dark theme applied".into()
+        } else {
+            "Default theme applied".into()
+        };
+    }
+    fn set_encoding(&mut self, encoding: &str) {
+        self.encoding = encoding.to_string();
+        self.save_settings();
+        self.flush_settings();
+        self.status = format!("Name encoding: {encoding}");
+    }
+    fn add_favorite(&mut self) {
+        let Some(p) = &self.archive else { return };
+        let key = p.display().to_string();
+        if !self.favorites.contains(&key) {
+            self.favorites.push(key.clone());
+            save_lines("favorites.txt", &self.favorites);
+        }
+        self.status = format!("Added to favorites: {key}");
+    }
+    fn generate_report(&mut self) {
+        let Some(p) = self.archive.clone() else { return };
+        let Some(out) = rfd::FileDialog::new()
+            .add_filter("Text", &["txt"])
+            .set_file_name("report.txt")
+            .save_file()
+        else {
+            return;
+        };
+        let mut text = format!(
+            "RustRAR report\nArchive: {}\nEntries: {}\n\nIndex\tName\tSize\tPacked\tModified\tCRC\n",
+            p.display(),
+            self.entries.len()
+        );
+        for e in &self.entries {
+            text.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.index,
+                e.name,
+                e.size,
+                e.packed.map(|v| v.to_string()).unwrap_or_default(),
+                e.modified,
+                e.crc.map(|v| format!("{v:08X}")).unwrap_or_default()
+            ));
+        }
+        match std::fs::write(&out, text) {
+            Ok(()) => self.status = format!("Report written to {}", out.display()),
+            Err(e) => self.status = format!("Cannot write report: {e}"),
+        }
+    }
+    fn benchmark(&mut self) {
+        let snapshot = self.env_snapshot(&[]);
+        self.spawn_job("Benchmarking", snapshot, move || {
+            let dir = unique_temp_dir("bench")
+                .map_err(|e| format!("Benchmark failed: {e}"))?;
+            let file = dir.join("data.bin");
+            let mut data = Vec::with_capacity(4 * 1024 * 1024);
+            let mut state: u32 = 0x1234_5678;
+            while data.len() < 4 * 1024 * 1024 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                data.extend_from_slice(&state.to_le_bytes());
+            }
+            let write_result = std::fs::write(&file, &data);
+            let started = std::time::Instant::now();
+            let estimate = write_result
+                .map_err(|e| format!("Benchmark failed: {e}"))
+                .and_then(|()| {
+                    crate::estimate_size(&[file.display().to_string()])
+                        .map_err(|e| format!("Benchmark failed: {e}"))
+                });
+            let elapsed = started.elapsed();
+            remove_temp_tree(&dir, false);
+            let estimate = estimate?;
+            let (raw, est) = (estimate.raw, estimate.estimated);
+            let speed = raw as f64 / elapsed.as_secs_f64().max(0.001) / 1_048_576.0;
+            Ok(JobOutcome::Status(format!(
+                "Benchmark: {} raw, {} estimated in {:.2}s ({:.1} MB/s)",
+                human_size(raw),
+                human_size(est),
+                elapsed.as_secs_f64(),
+                speed
+            )))
+        });
+    }
+    fn convert_to_sfx(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let Some(p) = self.archive.clone() else { return };
+        let Some(out) = rfd::FileDialog::new()
+            .add_filter("Executable", &["exe"])
+            .set_file_name("archive.exe")
+            .save_file()
+        else {
+            return;
+        };
+        if same_file(&out, &p) {
+            self.status = "SFX destination is the archive itself".into();
+            return;
+        }
+        let snapshot = self.env_snapshot(&[("RUSTAR_FORCE", Some("1".into()))]);
+        self.spawn_job("Converting to SFX", snapshot, move || {
+            // Payload must be ZIP: convert first when needed, then
+            // append it to this executable and rename into place.
+            let is_zip = p
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false);
+            let payload_dir;
+            let payload = if is_zip {
+                p.clone()
+            } else {
+                payload_dir = unique_temp_dir("sfx")
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                let zip = payload_dir.join("payload.zip");
+                crate::convert(&p, &zip).map_err(|e| {
+                    remove_temp_tree(&payload_dir, false);
+                    format!("SFX failed: {e}")
+                })?;
+                zip
+            };
+            let tmp = unique_sibling_temp(&out, "sfx");
+            let result = (|| -> Result<(), String> {
+                if crate::cancel_requested() {
+                    return Err("Cancelled.".into());
+                }
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                let mut input = std::fs::File::open(&exe)
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                let mut output = std::fs::File::create(&tmp)
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                std::io::copy(&mut input, &mut output)
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                let mut payload_file = std::fs::File::open(&payload)
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                std::io::copy(&mut payload_file, &mut output)
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                output
+                    .sync_all()
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                drop(output);
+                if crate::cancel_requested() {
+                    return Err("Cancelled.".into());
+                }
+                std::fs::rename(&tmp, &out).map_err(|e| format!("SFX failed: {e}"))
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            if !is_zip {
+                if let Some(dir) = payload.parent() {
+                    remove_temp_tree(dir, false);
+                }
+            }
+            result.map(|()| JobOutcome::Status(format!("Created SFX {}", out.display())))
+        });
+    }
+    fn import_settings(&mut self) {
+        let Some(path) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        if !path.is_file() {
+            self.status = format!("Cannot import settings: {} is not a file", path.display());
+            return;
+        }
+        let settings = crate::load_settings_from(&path);
+        self.level = settings.level;
+        self.method = settings.method;
+        self.solid = settings.solid;
+        self.overwrite_mode = settings.overwrite_mode;
+        self.scan_cmd = settings.scan_cmd;
+        self.save_settings();
+        self.flush_settings();
+        self.status = format!("Settings imported from {}", path.display());
+    }
+    fn export_settings(&mut self) {
+        self.save_settings();
+        self.flush_settings();
+        let Some(out) = rfd::FileDialog::new()
+            .set_file_name("rustrar-settings.txt")
+            .save_file()
+        else {
+            return;
+        };
+        match crate::save_settings_to(&self.current_settings(), &out) {
+            Ok(()) => self.status = format!("Settings exported to {}", out.display()),
+            Err(e) => self.status = format!("Cannot export settings: {e}"),
+        }
+    }
+    fn current_settings(&self) -> crate::Settings {
+        crate::Settings {
+            level: self.level,
+            overwrite: self.overwrite_mode == "overwrite",
+            method: self.method.clone(),
+            solid: self.solid,
+            overwrite_mode: self.overwrite_mode.clone(),
+            scan_cmd: self.scan_cmd.clone(),
+            has_password: !self.password.is_empty(),
+        }
+    }
+    fn create_ini(&mut self) {
+        self.save_settings();
+        self.flush_settings();
+        let Some(out) = rfd::FileDialog::new()
+            .set_file_name("WinRAR.ini")
+            .save_file()
+        else {
+            return;
+        };
+        let text = format!(
+            "[RustRAR]\nLevel={}\nMethod={}\nSolid={}\nOverwriteMode={}\nDictionary={}\nDictionaryBytes={}\nTheme={}\nEncoding={}\nReusePassword={}\nEstimateFirst={}\nReuseViewer={}\nCascadedMenus={}\nMenuIcons={}\nWipeTemp={}\nPriority={}\n",
+            self.level,
+            self.method,
+            self.solid as u8,
+            self.overwrite_mode,
+            self.dictionary,
+            DICTIONARY_BYTES[self.dictionary.min(DICTIONARY_BYTES.len() - 1)],
+            if self.dark_theme { "dark" } else { "default" },
+            self.encoding,
+            self.reuse_password as u8,
+            self.estimate_first as u8,
+            self.reuse_viewer as u8,
+            self.cascaded_menus as u8,
+            self.menu_icons as u8,
+            self.wipe_temp as u8,
+            self.priority
+        );
+        match std::fs::write(&out, text) {
+            Ok(()) => self.status = format!("Created {}", out.display()),
+            Err(e) => self.status = format!("Cannot create WinRAR.ini: {e}"),
+        }
+    }
+    fn view_log(&mut self) {
+        let path = crate::config_path()
+            .parent()
+            .map(|d| d.join("rustrar.log"))
+            .unwrap_or_else(|| PathBuf::from("rustrar.log"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| "(log is empty)".to_string());
+        self.info_window = Some(("Log".into(), text));
+    }
+    fn clear_log(&mut self) {
+        let path = crate::config_path()
+            .parent()
+            .map(|d| d.join("rustrar.log"))
+            .unwrap_or_else(|| PathBuf::from("rustrar.log"));
+        match std::fs::write(&path, "") {
+            Ok(()) => self.status = "Log cleared".into(),
+            Err(e) => self.status = format!("Cannot clear log: {e}"),
+        }
+    }
+    fn show_text_window(&mut self, title: &str, text: &str) {
+        self.info_window = Some((title.into(), text.into()));
     }
 
     fn repair_dialog(&mut self) {
@@ -869,7 +2394,7 @@ impl App {
         }
         // profile_use also sets env vars in the crate; run it under the
         // env lock and restore, since operations use explicit snapshots.
-        let result = with_env(&EnvSnapshot::new(), || crate::profile_use(name));
+        let result = with_env(&OpEnv::default(), || crate::profile_use(name));
         match result {
             Ok(s) => {
                 self.level = s.level;
@@ -916,10 +2441,14 @@ impl App {
                     return;
                 }
             };
-            // Save dialog already confirmed any overwrite.
+            if self.estimate_first {
+                self.status = format!("Estimate: {}", self.estimate_text(&files));
+            }
+            // Save dialog already confirmed any overwrite; build via
+            // sibling temp + rename so cancel preserves the target.
             let snapshot = self.env_snapshot(&[("RUSTAR_FORCE", Some("1".into()))]);
             self.spawn_job("Creating archive", snapshot, move || {
-                crate::create_archive(&out, &inputs)
+                create_archive_preserving(&out, &inputs, &files, false)
                     .map(|()| {
                         JobOutcome::Open(
                             out.clone(),
@@ -931,21 +2460,34 @@ impl App {
         }
     }
 
-    fn visible_rows(&self) -> Vec<EntryInfo> {
+    fn visible_rows(&self) -> Vec<Row> {
+        // Duplicate entries stay as separate rows, selectable by
+        // entry index; synthesized folders get a distinct identity.
         if !self.search.is_empty() {
             let needle = self.search.to_lowercase();
-            let mut rows: Vec<EntryInfo> = self
+            let mut rows: Vec<Row> = self
                 .entries
                 .iter()
                 .filter(|e| e.name.to_lowercase().contains(&needle))
-                .cloned()
+                .map(|e| Row { info: e.clone(), synthetic: false })
                 .collect();
-            // Collapse exact duplicates: selection is name-based.
-            let mut seen: HashSet<(String, bool)> = HashSet::new();
-            rows.retain(|r| seen.insert((r.name.clone(), r.is_dir)));
             rows.sort_by(|a, b| {
-                b.is_dir.cmp(&a.is_dir)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                b.info.is_dir.cmp(&a.info.is_dir)
+                    .then_with(|| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()))
+                    .then_with(|| a.info.index.cmp(&b.info.index))
+            });
+            return rows;
+        }
+        if self.flat_view {
+            let mut rows: Vec<Row> = self
+                .entries
+                .iter()
+                .map(|e| Row { info: e.clone(), synthetic: false })
+                .collect();
+            rows.sort_by(|a, b| {
+                b.info.is_dir.cmp(&a.info.is_dir)
+                    .then_with(|| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()))
+                    .then_with(|| a.info.index.cmp(&b.info.index))
             });
             return rows;
         }
@@ -962,7 +2504,7 @@ impl App {
                 }
             }
         }
-        let mut rows: Vec<EntryInfo> = Vec::new();
+        let mut rows: Vec<Row> = Vec::new();
         let mut seen_dirs: HashSet<String> = HashSet::new();
         for e in &self.entries {
             let name = e.name.trim_end_matches('/');
@@ -977,59 +2519,47 @@ impl App {
                     let full = format!("{}{dir}/", self.current_dir);
                     if seen_dirs.insert(full.clone()) {
                         let (size, packed, any_packed) = folder_totals.get(&full).copied().unwrap_or((0, 0, false));
-                        let mut row = EntryInfo::basic(full, size, true);
+                        let mut info = EntryInfo::basic(full, size, true);
                         if any_packed {
-                            row.packed = Some(packed);
+                            info.packed = Some(packed);
                         }
-                        rows.push(row);
+                        rows.push(Row { info, synthetic: true });
                     }
                 }
-                None => rows.push(e.clone()),
+                // Explicit entries (including explicit directory
+                // entries and every duplicate) are their own rows.
+                None => rows.push(Row { info: e.clone(), synthetic: false }),
             }
         }
-        // Collapse exact duplicates (incl. explicit dir vs synthesized).
-        let mut seen: HashSet<(String, bool)> = HashSet::new();
-        rows.retain(|r| seen.insert((r.name.clone(), r.is_dir)));
         if self.sort_by_size {
             rows.sort_by(|a, b| {
-                b.is_dir.cmp(&a.is_dir).then_with(|| b.size.cmp(&a.size))
+                b.info.is_dir.cmp(&a.info.is_dir)
+                    .then_with(|| b.info.size.cmp(&a.info.size))
+                    .then_with(|| a.info.index.cmp(&b.info.index))
             });
         } else {
             rows.sort_by(|a, b| {
-                b.is_dir.cmp(&a.is_dir)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                b.info.is_dir.cmp(&a.info.is_dir)
+                    .then_with(|| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()))
+                    .then_with(|| a.synthetic.cmp(&b.synthetic))
+                    .then_with(|| a.info.index.cmp(&b.info.index))
             });
         }
         rows
     }
 
     fn selected_totals(&self) -> (usize, u64) {
-        // Dedupe by entry: selecting a folder AND a file inside it
-        // must not double-count the file.
-        let mut counted: HashSet<&str> = HashSet::new();
-        let mut total = 0u64;
-        for e in &self.entries {
-            if e.is_dir { continue; }
-            let hit = self.selected.iter().any(|name| {
-                if name.ends_with('/') {
-                    e.name.starts_with(name.as_str())
-                } else if self
-                    .entries
-                    .iter()
-                    .any(|x| x.is_dir && x.name.trim_end_matches('/') == name)
-                {
-                    // Folder selected without trailing slash: require a
-                    // path boundary so "a" does not match "abc/...".
-                    e.name.starts_with(&format!("{name}/"))
-                } else {
-                    &e.name == name
-                }
-            });
-            if hit && counted.insert(e.name.as_str()) {
-                total += e.size;
-            }
-        }
-        (counted.len(), total)
+        // Count distinct entry indices: selecting a folder AND a file
+        // inside it must not double-count, but duplicate entries each
+        // count when both are selected.
+        let indices: HashSet<usize> = self.selected_entry_indices().into_iter().collect();
+        let total: u64 = self
+            .entries
+            .iter()
+            .filter(|e| indices.contains(&e.index))
+            .map(|e| e.size)
+            .sum();
+        (indices.len(), total)
     }
 
     fn go_up(&mut self) {
@@ -1295,6 +2825,19 @@ impl App {
 /// WinRAR toolbar button: original 48x36 PNG artwork, label under it
 /// (string table 180-199), tooltip from strings 140-161, hot highlight
 /// #E5F3FF with #99D1FF border, disabled artwork grayed via tint.
+fn menu_item(ui: &mut egui::Ui, icons: bool, icon: Icon, label: &str) -> bool {
+    if !icons {
+        return ui.button(label).clicked();
+    }
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        draw_icon(ui.painter(), icon, rect, true);
+        clicked = ui.button(label).clicked();
+    });
+    clicked
+}
+
 fn toolbar_button(
     ui: &mut egui::Ui,
     tex: Option<egui::TextureHandle>,
@@ -1338,22 +2881,32 @@ fn toolbar_button(
     enabled && resp.clicked()
 }
 
-fn apply_light_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::light();
-    visuals.panel_fill = CHROME;
-    visuals.window_fill = CHROME;
-    visuals.extreme_bg_color = egui::Color32::WHITE;
-    visuals.faint_bg_color = ROW_ALT;
-    visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = SELECT_BG;
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    let chrome = if dark { DARK_CHROME } else { CHROME };
+    let line = if dark { DARK_LINE } else { CHROME_LINE };
+    visuals.panel_fill = chrome;
+    visuals.window_fill = chrome;
+    visuals.extreme_bg_color = if dark { DARK_BG } else { egui::Color32::WHITE };
+    visuals.faint_bg_color = if dark { DARK_BG } else { ROW_ALT };
+    visuals.override_text_color = Some(if dark { DARK_TEXT } else { TEXT });
+    visuals.selection.bg_fill = if dark { DARK_SELECT } else { SELECT_BG };
     visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-    visuals.widgets.noninteractive.bg_fill = CHROME;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, CHROME_LINE);
-    visuals.widgets.inactive.bg_fill = egui::Color32::WHITE;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, CHROME_LINE);
-    visuals.widgets.hovered.bg_fill = HOVER_BG;
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0xCC, 0xE4, 0xF7);
-    visuals.window_stroke = egui::Stroke::new(1.0, CHROME_LINE);
+    visuals.widgets.noninteractive.bg_fill = chrome;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, line);
+    visuals.widgets.inactive.bg_fill = if dark { DARK_BG } else { egui::Color32::WHITE };
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, line);
+    visuals.widgets.hovered.bg_fill = if dark { DARK_HOVER } else { HOVER_BG };
+    visuals.widgets.active.bg_fill = if dark {
+        DARK_SELECT
+    } else {
+        egui::Color32::from_rgb(0xCC, 0xE4, 0xF7)
+    };
+    visuals.window_stroke = egui::Stroke::new(1.0, line);
     visuals.window_rounding = egui::Rounding::ZERO;
     visuals.menu_rounding = egui::Rounding::ZERO;
     ctx.set_visuals(visuals);
@@ -1380,10 +2933,11 @@ impl eframe::App for App {
         // Quitting inside the 800 ms debounce window must not lose the
         // last settings change.
         self.flush_settings();
+        self.cleanup_view_temps();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        apply_light_theme(ctx);
+        apply_theme(ctx, self.dark_theme);
         self.poll_job(ctx);
 
         // window title like WinRAR: "<archive> - RustRAR"
@@ -1414,7 +2968,7 @@ impl eframe::App for App {
         }
         if ctrl_a {
             for row in self.visible_rows() {
-                self.selected.insert(row.name);
+                self.selected.insert(row.key());
             }
         }
 
@@ -1431,12 +2985,13 @@ impl eframe::App for App {
             }
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let chrome = if self.dark_theme { DARK_CHROME } else { CHROME };
         let has_archive = self.archive.is_some();
         let has_selection = !self.selected.is_empty();
 
         // ---------- menu bar: MAIN_MENU resource, exact captions/order ----------
         egui::TopBottomPanel::top("menubar")
-            .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(2.0, 1.0)))
+            .frame(egui::Frame::none().fill(chrome).inner_margin(egui::Margin::symmetric(2.0, 1.0)))
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
@@ -1456,20 +3011,60 @@ impl eframe::App for App {
                                 }
                             }
                         }
-                        ui.menu_button("Change drive\tCtrl+D", |ui| { ui.label("(drive list)"); });
+                        ui.menu_button("Change drive\tCtrl+D", |ui| {
+                            let mut places: Vec<PathBuf> = vec![PathBuf::from("/")];
+                            if let Some(home) = std::env::var_os("HOME") {
+                                places.push(PathBuf::from(home));
+                            }
+                            if let Ok(cwd) = std::env::current_dir() {
+                                places.push(cwd);
+                            }
+                            if let Some(dir) = self.browse_dir.clone() {
+                                places.push(dir);
+                            }
+                            places.sort();
+                            places.dedup();
+                            for place in places {
+                                if ui.button(place.display().to_string()).clicked() {
+                                    ui.close_menu();
+                                    self.address = place.display().to_string();
+                                    self.browse_dir = Some(place);
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Browse...").clicked() {
+                                ui.close_menu();
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.address = dir.display().to_string();
+                                    self.browse_dir = Some(dir);
+                                }
+                            }
+                        });
+                        ui.menu_button("Recent archives", |ui| {
+                            if self.recent.is_empty() {
+                                ui.label("(no recent archives)");
+                            }
+                            for path in self.recent.clone() {
+                                if ui.button(&path).clicked() {
+                                    ui.close_menu();
+                                    self.open(PathBuf::from(path));
+                                }
+                            }
+                        });
                         if ui.button("Set default password\tCtrl+P").clicked() { ui.close_menu(); self.show_settings = true; }
                         ui.separator();
-                        if ui.add_enabled(has_selection, egui::Button::new("Copy files to clipboard\tCtrl+C")).clicked() { ui.close_menu(); self.status = "Copy files to clipboard".into(); }
-                        if ui.button("Paste files from clipboard\tCtrl+V").clicked() { ui.close_menu(); self.status = "Paste files from clipboard".into(); }
+                        if ui.add_enabled(has_selection, egui::Button::new("Copy files to clipboard\tCtrl+C")).clicked() { ui.close_menu(); self.copy_files_clipboard(); }
+                        if ui.button("Paste files from clipboard\tCtrl+V").clicked() { ui.close_menu(); self.paste_files(); }
                         if ui.add_enabled(has_selection, egui::Button::new("Copy full names to clipboard")).clicked() {
                             ui.close_menu();
-                            let names: Vec<String> = self.selected.iter().cloned().collect();
+                            let names = self.selected_row_names();
                             ctx.copy_text(names.join("\n"));
+                            self.status = format!("Copied {} names", names.len());
                         }
                         ui.separator();
                         if ui.button("Select all\tCtrl+A").clicked() {
                             ui.close_menu();
-                            for row in self.visible_rows() { self.selected.insert(row.name); }
+                            for row in self.visible_rows() { self.selected.insert(row.key()); }
                         }
                         if ui.button("Select group\tNumpad +").clicked() { ui.close_menu(); self.show_find = true; }
                         if ui.button("Deselect group\tNumpad -").clicked() { ui.close_menu(); self.selected.clear(); }
@@ -1477,7 +3072,7 @@ impl eframe::App for App {
                             ui.close_menu();
                             let rows = self.visible_rows();
                             let old = std::mem::take(&mut self.selected);
-                            for row in rows { if !old.contains(&row.name) { self.selected.insert(row.name); } }
+                            for row in rows { let key = row.key(); if !old.contains(&key) { self.selected.insert(key); } }
                         }
                         ui.separator();
                         if ui.button("Exit").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
@@ -1489,11 +3084,11 @@ impl eframe::App for App {
                         ui.separator();
                         if ui.add_enabled(has_selection, egui::Button::new("View file\tAlt+V")).clicked() { ui.close_menu(); self.view_selected(); }
                         if ui.add_enabled(has_selection, egui::Button::new("Delete files\tDel")).clicked() { ui.close_menu(); self.delete_selected(); }
-                        if ui.add_enabled(has_selection, egui::Button::new("Rename file\tF2")).clicked() { ui.close_menu(); self.status = "Rename file".into(); }
-                        if ui.add_enabled(has_selection, egui::Button::new("Print file\tCtrl+I")).clicked() { ui.close_menu(); self.status = "Print file".into(); }
+                        if ui.add_enabled(has_selection, egui::Button::new("Rename file\tF2")).clicked() { ui.close_menu(); self.rename_selected(); }
+                        if ui.add_enabled(has_selection, egui::Button::new("Print file\tCtrl+I")).clicked() { ui.close_menu(); self.print_selected(); }
                         ui.separator();
                         if ui.add_enabled(has_archive, egui::Button::new("Extract without confirmation\tAlt+W")).clicked() { ui.close_menu(); self.extract_here(); }
-                        if ui.add_enabled(has_archive, egui::Button::new("Add archive comment\tAlt+M")).clicked() { ui.close_menu(); self.status = "Add archive comment".into(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Add archive comment\tAlt+M")).clicked() { ui.close_menu(); self.comment_selected(); }
                         if ui.add_enabled(has_archive, egui::Button::new("Protect archive from damage\tAlt+P")).clicked() {
                             ui.close_menu();
                             if let Some(p) = self.archive.clone() {
@@ -1525,55 +3120,132 @@ impl eframe::App for App {
                         if ui.button("Repair archive\tAlt+R").clicked() { ui.close_menu(); self.repair_dialog(); }
                         if ui.add_enabled(has_archive, egui::Button::new("Convert archive to SFX\tAlt+X")).clicked() {
                             ui.close_menu();
-                            if let Some(p) = self.archive.clone() {
-                                self.status = format!("Convert archive to SFX: {}", p.display());
-                            }
+                            self.convert_to_sfx();
                         }
                         ui.separator();
                         if ui.button("Find files\tF3").clicked() { ui.close_menu(); self.show_find = true; }
                         if ui.add_enabled(has_archive, egui::Button::new("Show information\tAlt+I")).clicked() { ui.close_menu(); self.show_info(); }
-                        if ui.add_enabled(has_archive, egui::Button::new("Generate report\tAlt+G")).clicked() { ui.close_menu(); self.show_info(); }
-                        if ui.button("Benchmark\tAlt+B").clicked() { ui.close_menu(); self.status = "Benchmark: use CLI command b".into(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Generate report\tAlt+G")).clicked() { ui.close_menu(); self.generate_report(); }
+                        if ui.button("Benchmark\tAlt+B").clicked() { ui.close_menu(); self.benchmark(); }
                     });
                     ui.menu_button("Favorites", |ui| {
-                        if ui.add_enabled(has_archive, egui::Button::new("Add to favorites...\tCtrl+F")).clicked() { ui.close_menu(); self.status = "Add to favorites".into(); }
-                        if ui.button("Organize favorites...").clicked() { ui.close_menu(); self.status = "Organize favorites".into(); }
+                        if ui.add_enabled(has_archive, egui::Button::new("Add to favorites...\tCtrl+F")).clicked() { ui.close_menu(); self.add_favorite(); }
+                        if ui.button("Organize favorites...").clicked() { ui.close_menu(); self.show_favorites = true; }
+                        if !self.favorites.is_empty() {
+                            ui.separator();
+                            for path in self.favorites.clone() {
+                                if ui.button(&path).clicked() {
+                                    ui.close_menu();
+                                    self.open(PathBuf::from(path));
+                                }
+                            }
+                        }
                     });
                     ui.menu_button("Options", |ui| {
                         if ui.button("Settings...\tCtrl+S").clicked() { ui.close_menu(); self.show_settings = true; }
                         ui.menu_button("Import and export", |ui| {
-                            if ui.button("Import settings from file").clicked() { ui.close_menu(); self.status = "Import settings from file".into(); }
-                            if ui.button("Export settings to file").clicked() { ui.close_menu(); self.status = "Export settings to file".into(); }
+                            if ui.button("Import settings from file").clicked() { ui.close_menu(); self.import_settings(); }
+                            if ui.button("Export settings to file").clicked() { ui.close_menu(); self.export_settings(); }
                             ui.separator();
-                            if ui.button("Create WinRAR.ini file").clicked() { ui.close_menu(); self.status = "Create WinRAR.ini file".into(); }
+                            if ui.button("Create WinRAR.ini file").clicked() { ui.close_menu(); self.create_ini(); }
                         });
-                        if ui.button("Clear history...").clicked() { ui.close_menu(); self.status = "Clear history".into(); }
+                        if ui.button("Clear history...").clicked() {
+                            ui.close_menu();
+                            self.recent.clear();
+                            save_lines("recent.txt", &self.recent);
+                            self.status = "History cleared".into();
+                        }
                         ui.separator();
                         ui.menu_button("File list", |ui| {
-                            if ui.button("Flat folders view\tCtrl+H").clicked() { ui.close_menu(); self.search = String::new(); self.current_dir.clear(); }
+                            if ui.selectable_label(self.flat_view, "Flat folders view\tCtrl+H").clicked() {
+                                ui.close_menu();
+                                self.flat_view = !self.flat_view;
+                                self.search.clear();
+                                self.current_dir.clear();
+                                self.selected.clear();
+                                self.save_settings();
+                                self.flush_settings();
+                            }
                             ui.separator();
-                            if ui.button("List view").clicked() { ui.close_menu(); }
-                            if ui.button("Details").clicked() { ui.close_menu(); }
+                            if ui.selectable_label(!self.details_view, "List view").clicked() {
+                                ui.close_menu();
+                                self.details_view = false;
+                                self.save_settings();
+                                self.flush_settings();
+                            }
+                            if ui.selectable_label(self.details_view, "Details").clicked() {
+                                ui.close_menu();
+                                self.details_view = true;
+                                self.save_settings();
+                                self.flush_settings();
+                            }
                         });
                         ui.menu_button("Folder tree", |ui| {
-                            if ui.button("Show disk folders\tCtrl+T").clicked() { ui.close_menu(); }
-                            if ui.button("Show archive folders\tCtrl+T").clicked() { ui.close_menu(); }
+                            if ui.selectable_label(self.tree_mode == 0, "Hide folder tree").clicked() {
+                                ui.close_menu();
+                                self.tree_mode = 0;
+                                self.save_settings();
+                                self.flush_settings();
+                            }
+                            if ui.selectable_label(self.tree_mode == 1, "Show disk folders\tCtrl+T").clicked() {
+                                ui.close_menu();
+                                self.tree_mode = 1;
+                                self.save_settings();
+                                self.flush_settings();
+                            }
+                            if ui.selectable_label(self.tree_mode == 2, "Show archive folders\tCtrl+T").clicked() {
+                                ui.close_menu();
+                                self.tree_mode = 2;
+                                self.save_settings();
+                                self.flush_settings();
+                            }
                         });
                         ui.menu_button("Themes", |ui| {
-                            if ui.button("Organize themes...").clicked() { ui.close_menu(); }
-                            if ui.button("Get more themes...").clicked() { ui.close_menu(); }
+                            if ui.button("Organize themes...").clicked() { ui.close_menu(); self.show_themes = true; }
+                            if ui.button("Get more themes...").clicked() {
+                                ui.close_menu();
+                                match crate::open_with_system(Path::new("https://www.win-rar.com/themes.html")) {
+                                    Ok(()) => self.status = "Opened themes page".into(),
+                                    Err(e) => self.status = format!("Cannot open themes page: {e}"),
+                                }
+                            }
                             ui.separator();
-                            if ui.button("Default theme").clicked() { ui.close_menu(); }
+                            if ui.selectable_label(!self.dark_theme, "Default theme").clicked() { ui.close_menu(); self.set_theme(false); }
+                            if ui.selectable_label(self.dark_theme, "Dark theme").clicked() { ui.close_menu(); self.set_theme(true); }
                         });
-                        ui.menu_button("Name encoding\tCtrl+E", |ui| { ui.label("Autodetect"); });
+                        ui.menu_button("Name encoding\tCtrl+E", |ui| {
+                            for (value, label) in [
+                                ("autodetect", "Autodetect"),
+                                ("utf-8", "UTF-8"),
+                                ("cp1252", "Windows-1252"),
+                                ("cp1256", "Windows-1256"),
+                            ] {
+                                if ui.selectable_label(self.encoding == value, label).clicked() {
+                                    ui.close_menu();
+                                    self.set_encoding(value);
+                                }
+                            }
+                        });
                         ui.separator();
-                        if ui.button("View log...\tCtrl+L").clicked() { ui.close_menu(); self.status = "View log".into(); }
-                        if ui.button("Clear log").clicked() { ui.close_menu(); self.status = "Ready".into(); }
+                        if ui.button("View log...\tCtrl+L").clicked() { ui.close_menu(); self.view_log(); }
+                        if ui.button("Clear log").clicked() { ui.close_menu(); self.clear_log(); }
                     });
                     ui.menu_button("Help", |ui| {
-                        if ui.button("Help topics").clicked() { ui.close_menu(); self.status = "Help topics".into(); }
+                        if ui.button("Help topics").clicked() {
+                            ui.close_menu();
+                            self.show_text_window(
+                                "Help topics",
+                                "Open an archive with File > Open archive, or drop it on the window.\n\nAdd creates a new archive from files. Extract To writes selected entries (or the whole archive) to a folder; duplicate entries are separate rows and extract by entry index.\n\nTest verifies the archive. View opens the selected file from a temp copy. Delete and Rename act by name in the core, so the app warns when unselected duplicates would also be affected.\n\nSettings cover password reuse, dictionary size, estimate-first, viewer reuse, theme, temp wiping, and process priority.",
+                            );
+                        }
                         ui.separator();
-                        if ui.button("WinRAR home page").clicked() { ui.close_menu(); self.status = "WinRAR home page".into(); }
+                        if ui.button("WinRAR home page").clicked() {
+                            ui.close_menu();
+                            match crate::open_with_system(Path::new("https://www.win-rar.com")) {
+                                Ok(()) => self.status = "Opened WinRAR home page".into(),
+                                Err(e) => self.status = format!("Cannot open home page: {e}"),
+                            }
+                        }
                         ui.separator();
                         if ui.button("About WinRAR...").clicked() { ui.close_menu(); self.show_about = true; }
                     });
@@ -1590,7 +3262,7 @@ impl eframe::App for App {
         let tex_wizard = self.texture(ctx, 119);
         let tex_info = self.texture(ctx, 109);
         egui::TopBottomPanel::top("toolbar")
-            .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(2.0, 2.0)))
+            .frame(egui::Frame::none().fill(chrome).inner_margin(egui::Margin::symmetric(2.0, 2.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1607,14 +3279,18 @@ impl eframe::App for App {
 
         // ---------- address bar ----------
         egui::TopBottomPanel::top("addressbar")
-            .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(6.0, 4.0)))
+            .frame(egui::Frame::none().fill(chrome).inner_margin(egui::Margin::symmetric(6.0, 4.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let up_enabled = !self.current_dir.is_empty();
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(28.0, 24.0), egui::Sense::click());
                     if up_enabled && resp.hovered() {
-                        ui.painter().rect_filled(rect, 3.0, HOVER_BG);
+                        ui.painter().rect_filled(
+                            rect,
+                            3.0,
+                            if self.dark_theme { DARK_HOVER } else { HOVER_BG },
+                        );
                     }
                     draw_icon(ui.painter(), Icon::Up, rect.shrink(3.0), up_enabled);
                     if up_enabled && resp.on_hover_text("Up one level").clicked() {
@@ -1649,7 +3325,7 @@ impl eframe::App for App {
         let rows = self.visible_rows();
         let (sel_count, sel_total) = self.selected_totals();
         egui::TopBottomPanel::bottom("statusbar")
-            .frame(egui::Frame::none().fill(CHROME).inner_margin(egui::Margin::symmetric(8.0, 4.0)))
+            .frame(egui::Frame::none().fill(chrome).inner_margin(egui::Margin::symmetric(8.0, 4.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     // String table 280-288: "Selected" / "%s bytes in %d files" / "Total"
@@ -1682,10 +3358,6 @@ impl eframe::App for App {
                     if let Some((label, secs, cancelling)) = job_info {
                         ui.spinner();
                         ui.label(format!("{label} ({secs:.0}s)"));
-                        // Honest cancel: crate operations cannot be
-                        // interrupted mid-flight, so the job slot stays
-                        // held (no concurrent operation can race it) and
-                        // only the result is discarded on completion.
                         if ui
                             .add_enabled(!cancelling, egui::Button::new("Cancel"))
                             .clicked()
@@ -1693,9 +3365,10 @@ impl eframe::App for App {
                             if let Some(job) = &mut self.job {
                                 job.cancel_requested = true;
                             }
-                            self.status =
-                                "Cancelling: waiting for the operation to finish safely"
-                                    .into();
+                            // Mid-flight cancel: core copy loops poll
+                            // this between chunks and abort.
+                            crate::request_cancel();
+                            self.status = "Cancelling...".into();
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1716,28 +3389,114 @@ impl eframe::App for App {
                 });
             });
 
+        // ---------- folder tree ----------
+        if self.tree_mode != 0 {
+            egui::SidePanel::left("folder_tree")
+                .resizable(true)
+                .default_width(180.0)
+                .frame(egui::Frame::none().fill(chrome).inner_margin(egui::Margin::symmetric(6.0, 6.0)))
+                .show(ctx, |ui| {
+                    if self.tree_mode == 1 {
+                        ui.label(egui::RichText::new("Disk folders").strong());
+                        let mut places: Vec<PathBuf> = vec![PathBuf::from("/")];
+                        if let Some(home) = std::env::var_os("HOME") {
+                            places.push(PathBuf::from(home));
+                        }
+                        if let Ok(cwd) = std::env::current_dir() {
+                            places.push(cwd);
+                        }
+                        if let Some(dir) = self.browse_dir.clone() {
+                            places.push(dir);
+                        }
+                        places.sort();
+                        places.dedup();
+                        for place in places {
+                            let selected = self.browse_dir.as_ref() == Some(&place);
+                            if ui
+                                .selectable_label(selected, place.display().to_string())
+                                .clicked()
+                            {
+                                self.address = place.display().to_string();
+                                self.browse_dir = Some(place);
+                            }
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("Archive folders").strong());
+                        let mut folders: Vec<String> = vec![String::new()];
+                        for e in &self.entries {
+                            let mut rest = e.name.as_str();
+                            let mut prefix = String::new();
+                            while let Some((dir, tail)) = rest.split_once('/') {
+                                if !tail.is_empty() || e.is_dir {
+                                    prefix.push_str(dir);
+                                    prefix.push('/');
+                                    if !folders.contains(&prefix) {
+                                        folders.push(prefix.clone());
+                                    }
+                                }
+                                rest = tail;
+                            }
+                        }
+                        folders.sort();
+                        for folder in folders {
+                            let label = if folder.is_empty() {
+                                "(root)".to_string()
+                            } else {
+                                folder.clone()
+                            };
+                            if ui
+                                .selectable_label(self.current_dir == folder, label)
+                                .clicked()
+                            {
+                                self.current_dir = folder;
+                                self.search.clear();
+                                self.selected.clear();
+                            }
+                        }
+                    }
+                });
+        }
+
         // ---------- file list ----------
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::WHITE))
+            .frame(egui::Frame::none().fill(if self.dark_theme {
+                DARK_BG
+            } else {
+                egui::Color32::WHITE
+            }))
             .show(ctx, |ui| {
                 if hovering {
                     ui.colored_label(
-                        SELECT_BG,
+                        if self.dark_theme { DARK_SELECT } else { SELECT_BG },
                         "Drop to open archive, or create a new one from these files",
                     );
                 }
                 let total_w = ui.available_width();
-                let (w_size, w_packed, w_type, w_mod, w_crc) =
-                    (92.0, 92.0, 110.0, 132.0, 84.0);
+                let (w_size, w_packed, w_type, w_mod, w_crc) = if self.details_view {
+                    (92.0, 92.0, 110.0, 132.0, 84.0)
+                } else {
+                    (92.0, 0.0, 0.0, 0.0, 0.0)
+                };
                 let w_name = (total_w - w_size - w_packed - w_type - w_mod - w_crc - 12.0).max(160.0);
 
                 // column header, WinRAR style
                 let (hdr, _) =
                     ui.allocate_exact_size(egui::vec2(total_w, 22.0), egui::Sense::hover());
-                ui.painter().rect_filled(hdr, 0.0, egui::Color32::from_rgb(0xF5, 0xF6, 0xF7));
+                ui.painter().rect_filled(
+                    hdr,
+                    0.0,
+                    if self.dark_theme {
+                        DARK_CHROME
+                    } else {
+                        egui::Color32::from_rgb(0xF5, 0xF6, 0xF7)
+                    },
+                );
                 ui.painter().line_segment(
                     [egui::pos2(hdr.min.x, hdr.max.y), egui::pos2(hdr.max.x, hdr.max.y)],
-                    egui::Stroke::new(1.0, CHROME_LINE),
+                    egui::Stroke::new(
+                        1.0,
+                        if self.dark_theme { DARK_LINE } else { CHROME_LINE },
+                    ),
                 );
                 let cols: [(&str, f32, bool); 6] = [
                     ("Name", w_name, false),
@@ -1749,11 +3508,17 @@ impl eframe::App for App {
                 ];
                 let mut x = hdr.min.x + 6.0;
                 for (i, (label, w, right)) in cols.iter().enumerate() {
+                    if *w <= 0.0 {
+                        continue;
+                    }
                     let cell = egui::Rect::from_min_size(egui::pos2(x, hdr.min.y), egui::vec2(*w, 22.0));
                     if i > 0 {
                         ui.painter().line_segment(
                             [egui::pos2(x - 3.0, hdr.min.y + 3.0), egui::pos2(x - 3.0, hdr.max.y - 3.0)],
-                            egui::Stroke::new(1.0, CHROME_LINE),
+                            egui::Stroke::new(
+                                1.0,
+                                if self.dark_theme { DARK_LINE } else { CHROME_LINE },
+                            ),
                         );
                     }
                     let (pos, align) = if *right {
@@ -1766,7 +3531,7 @@ impl eframe::App for App {
                         align,
                         label,
                         egui::FontId::proportional(12.0),
-                        TEXT_DIM,
+                        if self.dark_theme { DARK_TEXT_DIM } else { TEXT_DIM },
                     );
                     // click Name/Size header to sort
                     if i == 0 || i == 1 {
@@ -1782,16 +3547,15 @@ impl eframe::App for App {
                 if rows.is_empty() {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
+                        let dim = if self.dark_theme { DARK_TEXT_DIM } else { TEXT_DIM };
                         if self.archive.is_some() {
-                            ui.label(
-                                egui::RichText::new("No entries here").color(TEXT_DIM),
-                            );
+                            ui.label(egui::RichText::new("No entries here").color(dim));
                         } else {
                             ui.label(
                                 egui::RichText::new(
                                     "Open an archive, or drop files here to create one",
                                 )
-                                .color(TEXT_DIM),
+                                .color(dim),
                             );
                         }
                     });
@@ -1803,38 +3567,56 @@ impl eframe::App for App {
                     .show_rows(ui, 21.0, rows.len(), |ui, range| {
                     for idx in range {
                         let row = &rows[idx];
-                        let display = if self.search.is_empty() {
-                            row.name
+                        let info = &row.info;
+                        let raw_display = if self.search.is_empty() && !self.flat_view {
+                            info.name
                                 .strip_prefix(self.current_dir.as_str())
-                                .unwrap_or(&row.name)
+                                .unwrap_or(&info.name)
                                 .trim_end_matches('/')
                                 .to_string()
                         } else {
-                            row.name.trim_end_matches('/').to_string()
+                            info.name.trim_end_matches('/').to_string()
                         };
-                        let is_selected = self.selected.contains(&row.name);
+                        let display = transcode_display(&raw_display, &self.encoding);
+                        let is_selected = self.selected.contains(&row.key());
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(total_w, 21.0),
                             egui::Sense::click(),
                         );
                         let painter = ui.painter();
                         if is_selected {
-                            painter.rect_filled(rect, 0.0, SELECT_BG);
-                        } else if idx % 2 == 1 {
-                            painter.rect_filled(rect, 0.0, ROW_ALT);
+                            painter.rect_filled(
+                                rect,
+                                0.0,
+                                if self.dark_theme { DARK_SELECT } else { SELECT_BG },
+                            );
                         } else if resp.hovered() {
-                            painter.rect_filled(rect, 0.0, HOVER_BG);
+                            painter.rect_filled(
+                                rect,
+                                0.0,
+                                if self.dark_theme { DARK_HOVER } else { HOVER_BG },
+                            );
+                        } else if idx % 2 == 1 {
+                            painter.rect_filled(
+                                rect,
+                                0.0,
+                                if self.dark_theme { DARK_BG } else { ROW_ALT },
+                            );
                         }
-                        let fg = TEXT;
-let fg_dim = TEXT_DIM;
+                        let fg = if self.dark_theme { DARK_TEXT } else { TEXT };
+                        let fg_dim = if self.dark_theme {
+                            DARK_TEXT_DIM
+                        } else {
+                            TEXT_DIM
+                        };
                         // icon + name
                         let icon_rect = egui::Rect::from_min_size(
                             egui::pos2(rect.min.x + 6.0, rect.min.y + 2.0),
                             egui::vec2(17.0, 17.0),
                         );
-                        let icon = if row.is_dir {
+                        let icon = if info.is_dir {
                             Icon::Folder
-                        } else if is_archive_name(&row.name) {
+                        } else if is_archive_name(&info.name) {
                             Icon::Archive
                         } else {
                             Icon::File
@@ -1850,17 +3632,20 @@ let fg_dim = TEXT_DIM;
                         );
                         cx += w_name;
                         let cells: [(String, f32, bool); 5] = [
-                            (if row.is_dir && row.size == 0 {
+                            (if info.is_dir && info.size == 0 {
                                 String::new()
                             } else {
-                                format_number(row.size)
+                                format_number(info.size)
                             }, w_size, true),
-                            (row.packed.map(format_number).unwrap_or_else(|| "-".into()), w_packed, true),
-                            (type_of(row), w_type, false),
-                            (if row.modified.is_empty() { "-".into() } else { row.modified.clone() }, w_mod, false),
-                            (row.crc.map(|c| format!("{c:08X}")).unwrap_or_else(|| "-".into()), w_crc, false),
+                            (info.packed.map(format_number).unwrap_or_else(|| "-".into()), w_packed, true),
+                            (type_of(info), w_type, false),
+                            (if info.modified.is_empty() { "-".into() } else { info.modified.clone() }, w_mod, false),
+                            (info.crc.map(|c| format!("{c:08X}")).unwrap_or_else(|| "-".into()), w_crc, false),
                         ];
                         for (text, w, right) in &cells {
+                            if *w <= 0.0 {
+                                continue;
+                            }
                             let (pos, align) = if *right {
                                 (egui::pos2(cx + w - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER)
                             } else {
@@ -1872,54 +3657,58 @@ let fg_dim = TEXT_DIM;
 
                         if resp.clicked() {
                             let ctrl = ui.input(|i| i.modifiers.command);
+                            let key = row.key();
                             if ctrl {
-                                if !self.selected.remove(&row.name) {
-                                    self.selected.insert(row.name.clone());
+                                if !self.selected.remove(&key) {
+                                    self.selected.insert(key);
                                 }
                             } else {
                                 self.selected.clear();
-                                self.selected.insert(row.name.clone());
+                                self.selected.insert(key);
                             }
                         }
                         if resp.double_clicked() {
-                            if row.is_dir {
+                            if info.is_dir {
                                 navigate_to =
-                                    Some(format!("{}/", row.name.trim_end_matches('/')));
-                            } else if let Some(p) = self.archive.clone() {
-                                let name = row.name.clone();
-                                let snapshot = self.env_snapshot(&[]);
-                                self.spawn_job("Viewing", snapshot, move || {
-                                    crate::view_entry(&p, &name, true)
-                                        .map(|out| {
-                                            JobOutcome::Status(format!(
-                                                "Opened {}",
-                                                out.display()
-                                            ))
-                                        })
-                                        .map_err(|e| format!("View failed: {e}"))
-                                });
+                                    Some(format!("{}/", info.name.trim_end_matches('/')));
+                            } else {
+                                let entry = info.clone();
+                                self.view_entry(entry, true, false);
                             }
                         }
                         resp.context_menu(|ui| {
-                            if ui.button("Extract here").clicked() {
-                                ui.close_menu();
-                                // Context menu acts on the selection.
-                                self.extract_selected_here(true);
+                            let icons = self.menu_icons;
+                            if self.cascaded_menus {
+                                ui.menu_button("Extract", |ui| {
+                                    if menu_item(ui, icons, Icon::Extract, "Extract here") {
+                                        ui.close_menu();
+                                        self.extract_selected_here(true);
+                                    }
+                                    if menu_item(ui, icons, Icon::Extract, "Extract to folder...") {
+                                        ui.close_menu();
+                                        self.extract_selected_to(true);
+                                    }
+                                });
+                            } else {
+                                if menu_item(ui, icons, Icon::Extract, "Extract here") {
+                                    ui.close_menu();
+                                    self.extract_selected_here(true);
+                                }
+                                if menu_item(ui, icons, Icon::Extract, "Extract to folder...") {
+                                    ui.close_menu();
+                                    self.extract_selected_to(true);
+                                }
                             }
-                            if ui.button("Extract to folder...").clicked() {
-                                ui.close_menu();
-                                self.extract_selected_to(true);
-                            }
-                            if ui.button("View file").clicked() {
+                            if menu_item(ui, icons, Icon::View, "View file") {
                                 ui.close_menu();
                                 self.view_selected();
                             }
-                            if ui.button("Test archive").clicked() {
+                            if menu_item(ui, icons, Icon::Test, "Test archive") {
                                 ui.close_menu();
                                 self.test_archive();
                             }
                             ui.separator();
-                            if ui.button("Delete files").clicked() {
+                            if menu_item(ui, icons, Icon::Delete, "Delete files") {
                                 ui.close_menu();
                                 self.delete_selected();
                             }
@@ -1939,6 +3728,12 @@ let fg_dim = TEXT_DIM;
         self.wizard_window(ctx);
         self.add_window(ctx);
         self.extract_window(ctx);
+        self.rename_window(ctx);
+        self.delete_confirm_window(ctx);
+        self.comment_window(ctx);
+        self.info_window(ctx);
+        self.favorites_window(ctx);
+        self.themes_window(ctx);
     }
 }
 
@@ -2057,6 +3852,253 @@ impl App {
                     });
 
                 ui.separator();
+                // Tab-specific controls (every tab changes real state).
+                match self.settings_tab {
+                    0 => {
+                        if ui
+                            .checkbox(&mut self.reuse_password, "Reuse password for all archives")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        if ui
+                            .checkbox(&mut self.estimate_first, "Estimate size before creating")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                    }
+                    1 => {
+                        ui.horizontal(|ui| {
+                            ui.label("Dictionary size:");
+                            let before = self.dictionary;
+                            egui::ComboBox::from_id_salt("dictionary")
+                                .selected_text(
+                                    DICTIONARY_LABELS
+                                        [self.dictionary.min(DICTIONARY_LABELS.len() - 1)],
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (i, label) in DICTIONARY_LABELS.iter().enumerate() {
+                                        ui.selectable_value(&mut self.dictionary, i, *label);
+                                    }
+                                });
+                            if self.dictionary != before {
+                                // Core ignores RUSTAR_DICTIONARY for
+                                // now: persist/export it and apply
+                                // the matching level preset.
+                                self.level = dictionary_level(self.dictionary);
+                                self.save_settings();
+                            }
+                        });
+                        if ui
+                            .checkbox(&mut self.estimate_first, "Estimate size before creating")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                    }
+                    2 => {
+                        ui.horizontal(|ui| {
+                            ui.label("Temp folder:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.temp_folder)
+                                        .desired_width(300.0),
+                                )
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                            if ui.button("Browse...").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.temp_folder = dir.display().to_string();
+                                    self.save_settings();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Default extract folder:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.default_extract_folder,
+                                    )
+                                    .desired_width(300.0),
+                                )
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                            if ui.button("Browse...").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.default_extract_folder =
+                                        dir.display().to_string();
+                                    self.save_settings();
+                                }
+                            }
+                        });
+                    }
+                    3 => {
+                        if ui.checkbox(&mut self.flat_view, "Flat folders view").changed() {
+                            self.current_dir.clear();
+                            self.selected.clear();
+                            self.save_settings();
+                        }
+                        if ui.checkbox(&mut self.details_view, "Details view").changed() {
+                            self.save_settings();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Folder tree:");
+                            for (value, label) in
+                                [(0usize, "Hidden"), (1, "Disk folders"), (2, "Archive folders")]
+                            {
+                                if ui
+                                    .selectable_value(&mut self.tree_mode, value, label)
+                                    .changed()
+                                {
+                                    self.save_settings();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Name encoding:");
+                            for (value, label) in [
+                                ("autodetect", "Autodetect"),
+                                ("utf-8", "UTF-8"),
+                                ("cp1252", "Windows-1252"),
+                                ("cp1256", "Windows-1256"),
+                            ] {
+                                if ui
+                                    .selectable_label(self.encoding == value, label)
+                                    .clicked()
+                                {
+                                    self.set_encoding(value);
+                                }
+                            }
+                        });
+                    }
+                    4 => {
+                        if ui
+                            .checkbox(&mut self.reuse_viewer, "Reuse viewer window")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Viewer program:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.viewer_program)
+                                        .hint_text("(system default)")
+                                        .desired_width(300.0),
+                                )
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                            if ui.button("Browse...").clicked() {
+                                if let Some(file) = rfd::FileDialog::new().pick_file() {
+                                    self.viewer_program = file.display().to_string();
+                                    self.save_settings();
+                                }
+                            }
+                        });
+                    }
+                    5 => {
+                        if ui
+                            .checkbox(&mut self.cascaded_menus, "Cascaded context menus")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        if ui
+                            .checkbox(&mut self.menu_icons, "Context menu icons")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        if ui.button("Organize favorites...").clicked() {
+                            self.show_favorites = true;
+                        }
+                    }
+                    6 => {
+                        ui.horizontal(|ui| {
+                            ui.label("Theme:");
+                            if ui.selectable_label(!self.dark_theme, "Default").clicked() {
+                                self.set_theme(false);
+                            }
+                            if ui.selectable_label(self.dark_theme, "Dark").clicked() {
+                                self.set_theme(true);
+                            }
+                        });
+                        if ui
+                            .checkbox(&mut self.menu_icons, "Context menu icons")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        if ui
+                            .checkbox(&mut self.cascaded_menus, "Cascaded context menus")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                    }
+                    7 => {
+                        if ui
+                            .checkbox(
+                                &mut self.wipe_temp,
+                                "Wipe temp files before deleting",
+                            )
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        if ui
+                            .checkbox(&mut self.reuse_password, "Reuse password for all archives")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.label("Priority:");
+                            let before = self.priority;
+                            egui::ComboBox::from_id_salt("priority")
+                                .selected_text(match self.priority {
+                                    0 => "Low",
+                                    2 => "High",
+                                    _ => "Normal",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.priority, 0usize, "Low");
+                                    ui.selectable_value(&mut self.priority, 1usize, "Normal");
+                                    ui.selectable_value(&mut self.priority, 2usize, "High");
+                                });
+                            if self.priority != before {
+                                self.save_settings();
+                                self.flush_settings();
+                                self.apply_priority();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Clear history").clicked() {
+                                self.recent.clear();
+                                save_lines("recent.txt", &self.recent);
+                                self.status = "History cleared".into();
+                            }
+                            if ui.button("View log").clicked() {
+                                self.view_log();
+                            }
+                            if ui.button("Clear log").clicked() {
+                                self.clear_log();
+                            }
+                        });
+                    }
+                }
+
+                ui.separator();
                 ui.label(egui::RichText::new("Profiles").strong());
                 ui.horizontal(|ui| {
                     let profiles = crate::list_profiles();
@@ -2165,6 +4207,236 @@ impl App {
         }
     }
 
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        if !self.show_rename {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Rename file")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(format!("Old name: {}", self.rename_old));
+                ui.horizontal(|ui| {
+                    ui.label("New name:");
+                    ui.text_edit_singleline(&mut self.rename_new);
+                });
+                if self.rename_extra > 0 {
+                    ui.label(format!(
+                        "Warning: rename acts by name and will also rename {} unselected duplicate/subtree entries.",
+                        self.rename_extra
+                    ));
+                    ui.checkbox(
+                        &mut self.rename_confirm_dup,
+                        "Rename duplicates too",
+                    );
+                }
+                ui.horizontal(|ui| {
+                    let ready = !self.rename_new.trim().is_empty()
+                        && self.rename_new.trim() != self.rename_old
+                        && (self.rename_extra == 0 || self.rename_confirm_dup);
+                    if ui.add_enabled(ready, egui::Button::new("OK")).clicked() {
+                        if let Some(p) = self.archive.clone() {
+                            let old = self.rename_old.clone();
+                            let new = self.rename_new.trim().to_string();
+                            let snapshot = self.env_snapshot(&[]);
+                            self.spawn_job("Renaming", snapshot, move || {
+                                crate::rename_entry(&p, &old, &new)
+                                    .map(|()| {
+                                        JobOutcome::Refresh(
+                                            p.clone(),
+                                            format!("Renamed {old} to {new}"),
+                                        )
+                                    })
+                                    .map_err(|e| format!("Rename failed: {e}"))
+                            });
+                        }
+                        self.show_rename = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_rename = false;
+                    }
+                });
+            });
+        if !open {
+            self.show_rename = false;
+        }
+    }
+    fn delete_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(names) = self.pending_delete.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Delete files")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Delete acts by name: {} unselected duplicate/subtree entries with the same name will also be deleted.",
+                    self.delete_extra
+                ));
+                for name in &names {
+                    ui.label(name);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Delete all matching").clicked() {
+                        self.pending_delete = None;
+                        self.spawn_delete(names);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.pending_delete = None;
+                    }
+                });
+            });
+        if !open {
+            self.pending_delete = None;
+        }
+    }
+    fn comment_window(&mut self, ctx: &egui::Context) {
+        if !self.show_comment {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Archive comment")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.comment_text)
+                        .desired_width(460.0)
+                        .desired_rows(8),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        if let Some(p) = self.archive.clone() {
+                            let text = self.comment_text.clone();
+                            let snapshot = self.env_snapshot(&[]);
+                            self.spawn_job("Saving comment", snapshot, move || {
+                                crate::comment(&p, Some(&text))
+                                    .map(|()| {
+                                        JobOutcome::Refresh(
+                                            p.clone(),
+                                            "Comment saved".into(),
+                                        )
+                                    })
+                                    .map_err(|e| format!("Comment failed: {e}"))
+                            });
+                        }
+                        self.show_comment = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_comment = false;
+                    }
+                });
+            });
+        if !open {
+            self.show_comment = false;
+        }
+    }
+    fn info_window(&mut self, ctx: &egui::Context) {
+        let Some((title, text)) = self.info_window.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(title)
+            .open(&mut open)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        ui.label(&text);
+                    });
+                if ui.button("OK").clicked() {
+                    self.info_window = None;
+                }
+            });
+        if !open {
+            self.info_window = None;
+        }
+    }
+    fn favorites_window(&mut self, ctx: &egui::Context) {
+        if !self.show_favorites {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Organize favorites")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                if self.favorites.is_empty() {
+                    ui.label("No favorites yet. Use Favorites > Add to favorites.");
+                }
+                let mut remove: Option<usize> = None;
+                let mut open_path: Option<PathBuf> = None;
+                for (i, path) in self.favorites.clone().iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.button("Open").clicked() {
+                            open_path = Some(PathBuf::from(path));
+                        }
+                        ui.label(path);
+                        if ui.button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    self.favorites.remove(i);
+                    save_lines("favorites.txt", &self.favorites);
+                }
+                if let Some(path) = open_path {
+                    self.show_favorites = false;
+                    self.open(path);
+                }
+                if ui.button("Close").clicked() {
+                    self.show_favorites = false;
+                }
+            });
+        if !open {
+            self.show_favorites = false;
+        }
+    }
+    fn themes_window(&mut self, ctx: &egui::Context) {
+        if !self.show_themes {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Organize themes")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                if ui
+                    .selectable_label(!self.dark_theme, "Default theme")
+                    .clicked()
+                {
+                    self.set_theme(false);
+                }
+                if ui.selectable_label(self.dark_theme, "Dark theme").clicked() {
+                    self.set_theme(true);
+                }
+                ui.separator();
+                if ui.button("Get more themes...").clicked() {
+                    match crate::open_with_system(Path::new(
+                        "https://www.win-rar.com/themes.html",
+                    )) {
+                        Ok(()) => self.status = "Opened themes page".into(),
+                        Err(e) => self.status = format!("Cannot open themes page: {e}"),
+                    }
+                }
+                if ui.button("Close").clicked() {
+                    self.show_themes = false;
+                }
+            });
+        if !open {
+            self.show_themes = false;
+        }
+    }
     fn about_window(&mut self, ctx: &egui::Context) {
         if !self.show_about {
             return;
@@ -2196,13 +4468,22 @@ impl App {
                             self.show_about = false;
                         }
                         if ui.button("License").clicked() {
-                            self.status = "License".into();
+                            self.show_text_window(
+                                "License",
+                                "RustRAR is a clean-room archive tool. Use it under the license terms supplied with your copy; no warranty is provided.",
+                            );
                         }
                         if ui.button("Acknowledgments").clicked() {
-                            self.status = "Acknowledgments".into();
+                            self.show_text_window(
+                                "Acknowledgments",
+                                "Thanks to the Rust, egui/eframe, zip, sevenz-rust, tar, flate2, bzip2, xz2, and zstd projects whose libraries power this build.",
+                            );
                         }
                         if ui.button("Home page").clicked() {
-                            self.status = "WinRAR home page".into();
+                            match crate::open_with_system(Path::new("https://www.win-rar.com")) {
+                                Ok(()) => self.status = "Opened WinRAR home page".into(),
+                                Err(e) => self.status = format!("Cannot open home page: {e}"),
+                            }
                         }
                     });
                 });
@@ -2226,8 +4507,10 @@ impl App {
             .default_width(560.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for tab in ["General", "Advanced", "Options", "Files", "Backup", "Time", "Comment"] {
-                        let _ = ui.selectable_label(tab == "General", tab);
+                    for (i, tab) in ["General", "Advanced", "Options", "Files", "Backup", "Time", "Comment"].iter().enumerate() {
+                        if ui.selectable_label(self.add_tab == i, *tab).clicked() {
+                            self.add_tab = i;
+                        }
                     }
                 });
                 ui.separator();
@@ -2279,9 +4562,33 @@ impl App {
                             }
                         });
                     cols[0].label("Dictionary size");
-                    cols[0].label("32 MB");
+                    let before_dict = self.dictionary;
+                    egui::ComboBox::from_id_salt("add_dictionary")
+                        .selected_text(
+                            DICTIONARY_LABELS
+                                [self.dictionary.min(DICTIONARY_LABELS.len() - 1)],
+                        )
+                        .show_ui(&mut cols[0], |ui| {
+                            for (i, label) in DICTIONARY_LABELS.iter().enumerate() {
+                                ui.selectable_value(&mut self.dictionary, i, *label);
+                            }
+                        });
+                    if self.dictionary != before_dict {
+                        self.level = dictionary_level(self.dictionary);
+                        self.add_estimate_shown = false;
+                        self.save_settings();
+                    }
                     cols[0].label("Split to volumes, size");
-                    cols[0].label("(no splitting)");
+                    if cols[0]
+                        .add(
+                            egui::TextEdit::singleline(&mut self.add_volume)
+                                .hint_text("(no splitting) e.g. 10M")
+                                .desired_width(160.0),
+                        )
+                        .changed()
+                    {
+                        self.add_estimate_shown = false;
+                    }
                     cols[1].label("Update mode");
                     cols[1].label("Add and replace files");
                     cols[1].group(|ui| {
@@ -2297,11 +4604,132 @@ impl App {
                         self.show_settings = true;
                     }
                 });
+                // Tab-specific controls.
+                match self.add_tab {
+                    1 => {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("Threads:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.add_threads)
+                                        .hint_text("(auto)")
+                                        .desired_width(80.0),
+                                )
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                            if ui
+                                .checkbox(&mut self.add_encrypt_names, "Encrypt file names")
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                        });
+                        ui.label("Dictionary size and volume size are on the General tab.");
+                    }
+                    2 => {
+                        ui.separator();
+                        ui.checkbox(&mut self.add_delete_after, "Delete files after archiving");
+                        ui.checkbox(&mut self.add_sfx, "Create SFX archive");
+                        ui.checkbox(&mut self.solid, "Create solid archive");
+                        ui.checkbox(&mut self.add_recovery, "Add recovery record");
+                        ui.checkbox(&mut self.add_test_after, "Test archived files");
+                        ui.checkbox(&mut self.add_lock, "Lock archive");
+                    }
+                    3 => {
+                        ui.separator();
+                        ui.label(format!("{} file(s) to add", self.add_files_pending.len()));
+                        let mut remove: Option<usize> = None;
+                        for (i, file) in self.add_files_pending.clone().iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(file.display().to_string());
+                                if ui.button("Remove").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = remove {
+                            self.add_files_pending.remove(i);
+                            self.add_estimate_shown = false;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Add files...").clicked() {
+                                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                                    self.add_files_pending.extend(files);
+                                    self.add_estimate_shown = false;
+                                }
+                            }
+                            if ui.button("Add folder...").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.add_files_pending.push(dir);
+                                    self.add_estimate_shown = false;
+                                }
+                            }
+                            if ui.button("Remove all").clicked() {
+                                self.add_files_pending.clear();
+                                self.add_estimate_shown = false;
+                            }
+                        });
+                    }
+                    4 => {
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut self.add_use_mask, "Generate archive name by mask")
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Name mask:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.add_name_mask)
+                                        .desired_width(240.0),
+                                )
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                        });
+                        ui.label("Mask tokens: %Y year, %M month, %D day");
+                    }
+                    5 => {
+                        ui.separator();
+                        ui.checkbox(
+                            &mut self.add_time_latest,
+                            "Set archive time to latest input file",
+                        );
+                    }
+                    6 => {
+                        ui.separator();
+                        ui.label("Archive comment:");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.add_comment)
+                                .desired_width(520.0)
+                                .desired_rows(4),
+                        );
+                    }
+                    _ => {}
+                }
+                if !self.add_estimate.is_empty() {
+                    ui.label(format!("Estimate: {}", self.add_estimate));
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
                     // Effective output: format radio and SFX are honored,
                     // not silently ignored.
-                    let mut out = PathBuf::from(self.add_name.trim());
+                    let mut out = if self.add_use_mask {
+                        let stem = expand_name_mask(self.add_name_mask.trim());
+                        let ext = Path::new(self.add_name.trim())
+                            .extension()
+                            .map(|e| e.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "zip".into());
+                        PathBuf::from(format!("{stem}.{ext}"))
+                    } else {
+                        PathBuf::from(self.add_name.trim())
+                    };
                     if out.parent().map(|p| p.as_os_str().is_empty()).unwrap_or(true) {
                         if let Some(first) = self.add_files_pending.first() {
                             if let Some(parent) = first.parent() {
@@ -2321,9 +4749,25 @@ impl App {
                     } else if out.extension().map(|e| e != "rar").unwrap_or(true) {
                         out = out.with_extension("rar");
                     }
-                    let out_exists = out.symlink_metadata().is_ok();
+                    let volume = !self.add_volume.trim().is_empty();
+                    let out_exists = out.symlink_metadata().is_ok()
+                        || (volume
+                            && out
+                                .parent()
+                                .map(|d| {
+                                    volume_part_files(
+                                        d,
+                                        &out.file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy(),
+                                    )
+                                })
+                                .map(|v| !v.is_empty())
+                                .unwrap_or(false));
                     let ok_label = if out_exists && !self.add_confirm_overwrite {
                         "Overwrite existing archive?"
+                    } else if self.estimate_first && !self.add_estimate_shown {
+                        "Estimate, then create"
                     } else {
                         "OK"
                     };
@@ -2334,6 +4778,28 @@ impl App {
                                 "Archive exists; click again to overwrite".into();
                         } else if self.add_files_pending.is_empty() {
                             self.status = "No files to add".into();
+                        } else if self.estimate_first && !self.add_estimate_shown {
+                            // Estimate-first: show the estimate and
+                            // require a second click to create.
+                            self.add_estimate =
+                                self.estimate_text(&self.add_files_pending.clone());
+                            self.add_estimate_shown = true;
+                            self.status =
+                                format!("Estimate: {} - click OK to create", self.add_estimate);
+                        } else if volume
+                            && (self.add_recovery
+                                || self.add_lock
+                                || !self.add_comment.trim().is_empty())
+                        {
+                            self.status =
+                                "Recovery record, lock, and comment cannot be combined with volumes"
+                                    .into();
+                        } else if volume && crate::parse_size(self.add_volume.trim()).is_err() {
+                            self.status =
+                                "Bad volume size (use bytes or b/k/m/g/t suffix)".into();
+                        } else if self.add_encrypt_names && self.password.is_empty() {
+                            self.status =
+                                "Encrypt file names needs a password (Set password)".into();
                         } else {
                             let files = self.add_files_pending.clone();
                             match inputs_to_strings(&files) {
@@ -2345,6 +4811,8 @@ impl App {
                                         self.add_test_after,
                                         self.add_delete_after,
                                     );
+                                    let comment = self.add_comment.clone();
+                                    let time_latest = self.add_time_latest;
                                     let snapshot = self.env_snapshot(&[
                                         ("RUSTAR_FORCE", Some("1".into())),
                                         (
@@ -2355,16 +4823,64 @@ impl App {
                                                 None
                                             },
                                         ),
+                                        (
+                                            "RUSTAR_VOLUME",
+                                            if volume {
+                                                Some(self.add_volume.trim().to_string())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_HP",
+                                            if self.add_encrypt_names {
+                                                Some("1".into())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_THREADS",
+                                            if self.add_threads.trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(self.add_threads.trim().to_string())
+                                            },
+                                        ),
                                     ]);
+                                    self.save_settings();
+                                    self.flush_settings();
                                     let out_worker = out.clone();
                                     let spawned = self.spawn_job(
                                         "Creating archive",
                                         snapshot,
                                         move || {
-                                            crate::create_archive(&out_worker, &inputs)
+                                            create_archive_preserving(
+                                                &out_worker,
+                                                &inputs,
+                                                &files,
+                                                volume,
+                                            )
+                                            .map_err(|e| {
+                                                format!("Create failed: {e}")
+                                            })?;
+                                            if !comment.trim().is_empty() {
+                                                crate::comment(&out_worker, Some(&comment))
+                                                    .map_err(|e| {
+                                                        format!("Comment failed: {e}")
+                                                    })?;
+                                            }
+                                            if time_latest {
+                                                set_archive_mtime_latest(
+                                                    &out_worker,
+                                                    &files,
+                                                )
                                                 .map_err(|e| {
-                                                    format!("Create failed: {e}")
+                                                    format!(
+                                                        "Set archive time failed: {e}"
+                                                    )
                                                 })?;
+                                            }
                                             // Post-steps: failures are
                                             // reported and stop delete-after.
                                             if recovery {
@@ -2446,7 +4962,10 @@ impl App {
                         self.show_add = false;
                     }
                     if ui.button("Help").clicked() {
-                        self.status = "Help topics".into();
+                        self.show_text_window(
+                            "Archive name and parameters help",
+                            "General sets name, format, method, dictionary size, and split volume size. Advanced sets threads and encrypted names. Files lists inputs. Backup can generate the name by mask. Time can stamp the archive with the latest input time. Comment is stored in the archive.",
+                        );
                     }
                 });
             });
@@ -2468,8 +4987,10 @@ impl App {
             .default_width(620.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for tab in ["General", "Advanced", "Options"] {
-                        let _ = ui.selectable_label(tab == "General", tab);
+                    for (i, tab) in ["General", "Advanced", "Options"].iter().enumerate() {
+                        if ui.selectable_label(self.extract_tab == i, *tab).clicked() {
+                            self.extract_tab = i;
+                        }
                     }
                 });
                 ui.separator();
@@ -2493,10 +5014,8 @@ impl App {
                     cols[0].group(|ui| {
                         ui.label("Update mode");
                         ui.radio_value(&mut self.extract_update_mode, 0, "Extract and replace files");
-                        // Update/freshen are not implemented by the crate
-                        // extract path: show them disabled, never fake.
-                        ui.add_enabled(false, egui::RadioButton::new(self.extract_update_mode == 1, "Extract and update files"));
-                        ui.add_enabled(false, egui::RadioButton::new(self.extract_update_mode == 2, "Freshen existing files only"));
+                        ui.radio_value(&mut self.extract_update_mode, 1, "Extract and update files");
+                        ui.radio_value(&mut self.extract_update_mode, 2, "Freshen existing files only");
                     });
                     cols[0].group(|ui| {
                         ui.label("Overwrite mode");
@@ -2515,10 +5034,18 @@ impl App {
                     cols[0].group(|ui| {
                         ui.label("Miscellaneous");
                         ui.checkbox(&mut self.extract_keep_broken, "Keep broken files");
-                        let mut display_explorer = false;
-                        ui.add_enabled(
-                            false,
-                            egui::Checkbox::new(&mut display_explorer, "Display files in Explorer"),
+                        if ui
+                            .checkbox(
+                                &mut self.extract_display_explorer,
+                                "Display files in Explorer",
+                            )
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        ui.checkbox(
+                            &mut self.extract_selected_only,
+                            "Extract selected files only",
                         );
                     });
                     if cols[0].button("Save settings").clicked() {
@@ -2530,19 +5057,74 @@ impl App {
                         ui.label(&self.extract_dest);
                     });
                 });
+                if self.extract_tab == 1 {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Default extract folder:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(
+                                    &mut self.default_extract_folder,
+                                )
+                                .desired_width(320.0),
+                            )
+                            .changed()
+                        {
+                            self.save_settings();
+                        }
+                        if ui.button("Use as destination").clicked() {
+                            self.extract_dest = self.default_extract_folder.clone();
+                        }
+                    });
+                } else if self.extract_tab == 2 {
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.wipe_temp, "Wipe temp files before deleting")
+                        .changed()
+                    {
+                        self.save_settings();
+                    }
+                    if ui
+                        .checkbox(&mut self.reuse_viewer, "Reuse viewer window")
+                        .changed()
+                    {
+                        self.save_settings();
+                    }
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() {
+                    let ok_label = if self.extract_confirm_overwrite {
+                        "Overwrite existing files?"
+                    } else {
+                        "OK"
+                    };
+                    if ui.button(ok_label).clicked() {
                         if let Some(p) = self.archive.clone() {
                             let dest = PathBuf::from(self.extract_dest.trim());
                             if dest.as_os_str().is_empty() {
                                 self.status = "Enter a destination path".into();
-                            } else if self.spawn_extract(
+                            } else if self.overwrite_mode == "ask"
+                                && !self.extract_confirm_overwrite
+                                && self.entries.iter().any(|e| {
+                                    !e.is_dir
+                                        && safe_extract_target(&dest, &e.name)
+                                            .map(|t| t.symlink_metadata().is_ok())
+                                            .unwrap_or(false)
+                                })
+                            {
+                                self.extract_confirm_overwrite = true;
+                                self.status =
+                                    "Some files exist; click again to overwrite".into();
+                            } else if self.spawn_extract_opts(
                                 p,
                                 dest,
-                                false,
+                                self.extract_selected_only
+                                    || !self.selected.is_empty(),
                                 self.extract_keep_broken,
+                                self.extract_update_mode,
+                                self.extract_display_explorer,
                             ) {
+                                self.extract_confirm_overwrite = false;
                                 self.show_extract = false;
                             }
                         } else {
@@ -2550,10 +5132,14 @@ impl App {
                         }
                     }
                     if ui.button("Cancel").clicked() {
+                        self.extract_confirm_overwrite = false;
                         self.show_extract = false;
                     }
                     if ui.button("Help").clicked() {
-                        self.status = "Help topics".into();
+                        self.show_text_window(
+                            "Extraction help",
+                            "Choose a destination folder. Update mode extracts only newer files; Freshen only updates files that already exist. Overwrite mode controls existing files; Ask requires a second confirmation click.",
+                        );
                     }
                 });
             });
@@ -2679,6 +5265,7 @@ impl App {
                                     Ok(inputs) => {
                                         let out =
                                             PathBuf::from(self.wizard_out.trim());
+                                        let files = self.wizard_files.clone();
                                         let snapshot = self.env_snapshot(&[(
                                             "RUSTAR_FORCE",
                                             Some("1".into()),
@@ -2689,7 +5276,9 @@ impl App {
                                             "Creating archive",
                                             snapshot,
                                             move || {
-                                                crate::create_archive(&out, &inputs)
+                                                create_archive_preserving(
+                                                    &out, &inputs, &files, false,
+                                                )
                                                     .map(|()| {
                                                         JobOutcome::Open(
                                                             out.clone(),
@@ -2787,11 +5376,13 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
         "WinRAR",
         options,
         Box::new(move |cc| {
-            apply_light_theme(&cc.egui_ctx);
-            Ok(Box::new(match archive {
+            let mut app = match archive {
                 Some(p) => App::with_archive(p),
                 None => App::default(),
-            }))
+            };
+            apply_theme(&cc.egui_ctx, app.dark_theme);
+            app.apply_priority();
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| std::io::Error::other(e.to_string()))

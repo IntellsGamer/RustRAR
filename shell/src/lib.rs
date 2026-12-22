@@ -74,6 +74,24 @@ mod imp {
         Kind::AddToZip,
     ];
 
+    fn shell_setting(name: &str) -> bool {
+        // HKCU\Software\RustRAR\Shell DWORDs written by Settings.
+        unsafe {
+            let mut key = HKEY::default();
+            let sub: Vec<u16> = "Software\\RustRAR\\Shell\0".encode_utf16().collect();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut key).is_err() {
+                return true;
+            }
+            let val: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let mut data = 1u32;
+            let mut len = 4u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            let ok = RegQueryValueExW(key, PCWSTR(val.as_ptr()), None, Some(&mut ty), Some(&mut data as *mut u32 as *mut u8), Some(&mut len)).is_ok();
+            let _ = RegCloseKey(key);
+            !ok || data != 0
+        }
+    }
+
     fn alloc_pwstr(s: &str) -> Result<PWSTR> {
         let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
         unsafe {
@@ -140,7 +158,11 @@ mod imp {
             alloc_pwstr(self.kind.title())
         }
         fn GetIcon(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
-            alloc_pwstr(&format!("{},0", exe_path().display()))
+            if shell_setting("MenuIcons") {
+                alloc_pwstr(&format!("{},0", exe_path().display()))
+            } else {
+                alloc_pwstr("")
+            }
         }
         fn GetToolTip(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
             alloc_pwstr(self.kind.title())
@@ -149,6 +171,9 @@ mod imp {
             Ok(self.kind.canonical())
         }
         fn GetState(&self, array: Option<&IShellItemArray>, _slow: BOOL) -> Result<u32> {
+            if self.kind == Kind::Root && !shell_setting("CascadedMenus") {
+                return Ok(ECS_HIDDEN.0 as u32);
+            }
             if self.kind.archive_only() {
                 let paths = selection_paths(array);
                 if paths.is_empty() || !paths.iter().all(|p| is_archive(p)) {

@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, PWSTR};
@@ -40,7 +40,13 @@ use windows::Win32::Graphics::Gdi::{
     HBITMAP, HBRUSH, HDC, HFONT, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-use windows::Win32::System::Com::{CoTaskMemFree, CoUninitialize};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
@@ -71,9 +77,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus,
 };
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, SHBrowseForFolderW, SHGetFileInfoW,
-    SHGetPathFromIDListW, ShellExecuteW, BROWSEINFOW, DROPFILES, HDROP, SHFILEINFOW,
-    SHGFI_ICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
+    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog,
+    SHBrowseForFolderW, SHGetFileInfoW, SHGetPathFromIDListW, ShellExecuteW, BROWSEINFOW,
+    DROPFILES, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, HDROP,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateIconIndirect, CreateMenu, CreatePopupMenu, CreateWindowExW,
@@ -155,6 +163,10 @@ const LVM_GETHEADER: u32 = LVM_FIRST + 31;
 const LVM_HITTEST: u32 = LVM_FIRST + 18;
 const LVM_ENSUREVISIBLE: u32 = LVM_FIRST + 19;
 const LVM_SETITEMSTATE: u32 = LVM_FIRST + 43;
+const LVM_SETBKCOLOR: u32 = LVM_FIRST + 1;
+const LVM_SETTEXTCOLOR: u32 = LVM_FIRST + 36;
+const LVM_SETTEXTBKCOLOR: u32 = LVM_FIRST + 38;
+const CBN_SELCHANGE: u32 = 1;
 const LVNI_ALL: isize = 0x0000;
 const LVNI_SELECTED: isize = 0x0002;
 const LVNI_FOCUSED: isize = 0x0001;
@@ -338,6 +350,7 @@ mod cmd {
     pub const PROFILES: i32 = 1093;
     pub const UP: i32 = 1094;
     pub const EXTRACT_SELECTED: i32 = 1095;
+    pub const THEME_DARK: i32 = 1096;
     // Dynamic menu ids live in bounded ranges so a long favorites list
     // can never collide with drive/recent ids (or command ids above).
     pub const FAV_BASE: i32 = 3000; // + index, max 100
@@ -794,6 +807,416 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Password via the core in-memory store, never the environment.
+/// Restores the previous store on drop unless `keep` is set (reuse
+/// password + successful operation).
+struct PasswordGuard {
+    previous: Option<String>,
+    keep: bool,
+}
+impl PasswordGuard {
+    fn new(password: Option<String>) -> Self {
+        let previous = crate::password();
+        crate::set_password(password);
+        // Scrub any inherited env password so children/core fallback
+        // cannot resurrect it; the store is authoritative.
+        std::env::remove_var("RUSTAR_PASSWORD");
+        PasswordGuard { previous, keep: false }
+    }
+}
+impl Drop for PasswordGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            crate::set_password(self.previous.clone());
+        }
+    }
+}
+
+const DICTIONARY_LABELS: [&str; 15] = [
+    "64 KB", "128 KB", "256 KB", "512 KB", "1 MB", "2 MB", "4 MB", "8 MB",
+    "16 MB", "32 MB", "64 MB", "128 MB", "256 MB", "512 MB", "1 GB",
+];
+const DICTIONARY_BYTES: [u64; 15] = [
+    64 << 10, 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20,
+    8 << 20, 16 << 20, 32 << 20, 64 << 20, 128 << 20, 256 << 20, 512 << 20,
+    1 << 30,
+];
+fn dictionary_level(index: usize) -> i64 {
+    match index {
+        0..=1 => 1,
+        2..=3 => 2,
+        4..=6 => 5,
+        7..=9 => 7,
+        _ => 9,
+    }
+}
+fn dictionary_index() -> usize {
+    extra_get("dictionary")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9usize)
+        .min(DICTIONARY_LABELS.len() - 1)
+}
+fn extra_flag(key: &str) -> bool {
+    extra_get(key).as_deref() == Some("1")
+}
+fn dark_theme() -> bool {
+    extra_get("theme").as_deref() == Some("dark")
+}
+/// Display-only encoding transcoding (stored names never change).
+fn transcode_display(name: &str, encoding: &str) -> String {
+    const PAIRS: &[(char, char)] = &[
+        ('\u{201a}', '\u{067e}'), ('\u{201e}', '\u{201a}'),
+        ('\u{2026}', '\u{0679}'), ('\u{2020}', '\u{201e}'),
+        ('\u{2021}', '\u{2026}'), ('\u{02c6}', '\u{2020}'),
+        ('\u{2030}', '\u{2021}'), ('\u{0160}', '\u{067e}'),
+        ('\u{2039}', '\u{0686}'), ('\u{0152}', '\u{0698}'),
+        ('\u{017d}', '\u{0688}'), ('\u{2018}', '\u{06af}'),
+        ('\u{2019}', '\u{200c}'), ('\u{201c}', '\u{200d}'),
+        ('\u{201d}', '\u{06ba}'), ('\u{2022}', '\u{00a0}'),
+        ('\u{2013}', '\u{060c}'), ('\u{2014}', '\u{00a2}'),
+        ('\u{02dc}', '\u{00a3}'), ('\u{2122}', '\u{00a4}'),
+        ('\u{0161}', '\u{00a5}'), ('\u{203a}', '\u{00a6}'),
+        ('\u{0153}', '\u{00a7}'), ('\u{017e}', '\u{00a8}'),
+        ('\u{0178}', '\u{00a9}'),
+    ];
+    match encoding {
+        "cp1252" => name
+            .chars()
+            .map(|c| {
+                PAIRS
+                    .iter()
+                    .find(|(_, fa)| *fa == c)
+                    .map(|(west, _)| *west)
+                    .unwrap_or(c)
+            })
+            .collect(),
+        "cp1256" => name
+            .chars()
+            .map(|c| {
+                PAIRS
+                    .iter()
+                    .find(|(west, _)| *west == c)
+                    .map(|(_, fa)| *fa)
+                    .unwrap_or(c)
+            })
+            .collect(),
+        _ => name.to_string(),
+    }
+}
+fn unique_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{n}-{:x}", std::process::id(), nanos)
+}
+fn wipe_and_remove(path: &Path) {
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.is_file() && !is_reparse_point(path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                let zeros = vec![0u8; 64 * 1024];
+                let mut left = md.len();
+                while left > 0 {
+                    let want = left.min(zeros.len() as u64) as usize;
+                    if f.write_all(&zeros[..want]).is_err() {
+                        break;
+                    }
+                    left -= want as u64;
+                }
+                let _ = f.sync_all();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+fn remove_temp_tree(dir: &Path, wipe: bool) {
+    if is_reparse_point(dir) {
+        let _ = std::fs::remove_file(dir);
+        return;
+    }
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let p = entry.path();
+            if p.is_dir() && !is_reparse_point(&p) {
+                remove_temp_tree(&p, wipe);
+            } else if wipe {
+                wipe_and_remove(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+/// Stream one entry by index to target via sibling temp + rename.
+fn stream_entry_to(
+    archive: &Path,
+    index: usize,
+    dest: &Path,
+    target: &Path,
+    keep_broken: bool,
+) -> Result<(), String> {
+    ensure_safe_parent(dest, target).map_err(|e| e.to_string())?;
+    if let Ok(md) = std::fs::symlink_metadata(target) {
+        if is_reparse_point(target) {
+            return Err(format!(
+                "refusing to write through link {}",
+                target.display()
+            ));
+        }
+        if md.is_dir() {
+            return Err(format!("{} is a folder", target.display()));
+        }
+    }
+    let tmp = unique_sibling_temp(target, "extract");
+    let result = (|| -> Result<(), String> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        let mut out = std::io::BufWriter::new(file);
+        match crate::copy_entry_by_index(archive, index, &mut out) {
+            Ok(_) => {}
+            Err(e) => {
+                let _ = out.flush();
+                drop(out);
+                if keep_broken && !crate::cancel_requested() {
+                    if is_reparse_point(target) {
+                        let _ = std::fs::remove_file(&tmp);
+                    } else {
+                        let _ = std::fs::rename(&tmp, target);
+                    }
+                    return Err(format!("{e} (broken file kept)"));
+                }
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        out.get_ref().sync_all().map_err(|e| e.to_string())?;
+        drop(out);
+        if is_reparse_point(target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "refusing to write through link {}",
+                target.display()
+            ));
+        }
+        std::fs::rename(&tmp, target).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let tmp = unique_sibling_temp(dst, "move");
+    let result = (|| -> Result<(), String> {
+        let mut input = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        std::io::copy(&mut input, &mut out).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+        out.sync_all().map_err(|e| e.to_string())?;
+        drop(out);
+        std::fs::rename(&tmp, dst).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return result;
+    }
+    std::fs::remove_file(src).map_err(|e| e.to_string())
+}
+fn volume_part_files(dir: &Path, file_name: &str) -> Vec<PathBuf> {
+    let mut parts: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_prefix(&format!("{file_name}.")) {
+                if rest.len() == 3 && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        parts.push((n, entry.path()));
+                    }
+                }
+            }
+        }
+    }
+    parts.sort();
+    parts.into_iter().map(|(_, p)| p).collect()
+}
+/// Build in sibling temp (volumes: sibling temp dir), move into
+/// place with rollback; cancel/failure preserves existing target
+/// and old volumes. Target inside an input folder is moved aside
+/// outside the input first; the build temp is excluded by core.
+fn create_archive_preserving(
+    out: &Path,
+    inputs: &[String],
+    input_files: &[PathBuf],
+    volume: bool,
+) -> Result<(), String> {
+    let parent = out
+        .parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    let file_name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.zip".to_string());
+    if volume {
+        let tmp_dir = parent.join(format!(".rustrar-vol-{}", unique_suffix()));
+        std::fs::create_dir(&tmp_dir).map_err(|e| e.to_string())?;
+        let build = tmp_dir.join(&file_name);
+        let result = crate::create_archive(&build, inputs)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                if crate::cancel_requested() {
+                    return Err("Cancelled.".to_string());
+                }
+                let new_parts = volume_part_files(&tmp_dir, &file_name);
+                if new_parts.is_empty() {
+                    return Err("volume creation produced no parts".into());
+                }
+                let backup_dir =
+                    parent.join(format!(".rustrar-backup-{}", unique_suffix()));
+                std::fs::create_dir(&backup_dir).map_err(|e| e.to_string())?;
+                let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
+                let mut old_files = volume_part_files(&parent, &file_name);
+                if std::fs::symlink_metadata(out).is_ok() {
+                    old_files.push(out.to_path_buf());
+                }
+                let mut move_result: Result<(), String> = Ok(());
+                for old in &old_files {
+                    let name = old.file_name().unwrap_or_default().to_os_string();
+                    let dst = backup_dir.join(&name);
+                    match move_file(old, &dst) {
+                        Ok(()) => backed_up.push((dst, old.clone())),
+                        Err(e) => {
+                            move_result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                let mut placed: Vec<PathBuf> = Vec::new();
+                if move_result.is_ok() {
+                    for part in &new_parts {
+                        if crate::cancel_requested() {
+                            move_result = Err("Cancelled.".into());
+                            break;
+                        }
+                        let name =
+                            part.file_name().unwrap_or_default().to_os_string();
+                        let dst = parent.join(&name);
+                        match move_file(part, &dst) {
+                            Ok(()) => placed.push(dst),
+                            Err(e) => {
+                                move_result = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Err(e) = move_result {
+                    for p in &placed {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    for (src, dst) in &backed_up {
+                        let _ = move_file(src, dst);
+                    }
+                    remove_temp_tree(&backup_dir, false);
+                    return Err(e);
+                }
+                remove_temp_tree(&backup_dir, false);
+                Ok(())
+            });
+        remove_temp_tree(&tmp_dir, false);
+        return result;
+    }
+    let target_in_input = input_files
+        .iter()
+        .any(|input| input.is_dir() && path_is_within(out, input));
+    let mut backup: Option<(PathBuf, PathBuf)> = None;
+    if target_in_input && std::fs::symlink_metadata(out).is_ok() {
+        let backup_dir = unique_temp_dir("target-backup").map_err(|e| e.to_string())?;
+        let backup_file = backup_dir.join(&file_name);
+        move_file(out, &backup_file)?;
+        backup = Some((backup_dir, backup_file));
+    }
+    let build_target = unique_sibling_named(out, "create");
+    let result = crate::create_archive(&build_target, inputs)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            if crate::cancel_requested() {
+                let _ = std::fs::remove_file(&build_target);
+                let _ = std::fs::remove_file(build_target.with_extension("zip"));
+                return Err("Cancelled.".to_string());
+            }
+            move_file(&build_target, out)
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&build_target);
+        let _ = std::fs::remove_file(build_target.with_extension("zip"));
+        if let Some((backup_dir, backup_file)) = &backup {
+            if std::fs::symlink_metadata(out).is_err() {
+                let _ = move_file(backup_file, out);
+            }
+            remove_temp_tree(backup_dir, false);
+        }
+    } else if let Some((backup_dir, _)) = &backup {
+        remove_temp_tree(backup_dir, false);
+    }
+    result
+}
+/// Write the shell-integration values the shell extension reads.
+fn write_shell_registry_values() -> Result<(), String> {
+    let cascaded = if extra_flag("cascaded_menus") { "1" } else { "0" };
+    let icons = if extra_flag("menu_icons") { "1" } else { "0" };
+    for (name, value) in [("CascadedMenus", cascaded), ("MenuIcons", icons)] {
+        let status = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\RustRAR\Shell",
+                "/v",
+                name,
+                "/t",
+                "REG_DWORD",
+                "/d",
+                value,
+                "/f",
+            ])
+            .env_remove("RUSTAR_PASSWORD")
+            .status()
+            .map_err(|e| format!("reg.exe failed: {e}"))?;
+        if !status.success() {
+            return Err(format!("reg.exe failed writing {name}"));
+        }
+    }
+    Ok(())
+}
+fn apply_priority() -> Result<(), String> {
+    let priority: usize = extra_get("priority")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .min(2);
+    let class = match priority {
+        0 => BELOW_NORMAL_PRIORITY_CLASS,
+        2 => HIGH_PRIORITY_CLASS,
+        _ => NORMAL_PRIORITY_CLASS,
+    };
+    unsafe { SetPriorityClass(GetCurrentProcess(), class) }
+        .map_err(|e| format!("SetPriorityClass failed: {e}"))
+}
+
 // ---------------------------------------------------------------------------
 // Original WinRAR artwork (extracted PNG resources). Toolbar button ids:
 // 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit,
@@ -1183,8 +1606,58 @@ fn save_file_dialog(
     }
 }
 fn browse_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
+    // IFileOpenDialog with FOS_PICKFOLDERS: no 260-char MAX_PATH cap,
+    // so folders with paths over 260 chars are returned in full.
     let title_w = wide(title);
-    let mut display = vec![0u16; 260];
+    unsafe {
+        let dialog: Result<IFileOpenDialog, _> =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER);
+        if let Ok(dialog) = dialog {
+            let options = dialog.GetOptions().unwrap_or_default();
+            if dialog
+                .SetOptions(
+                    options
+                        | FOS_PICKFOLDERS
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_PATHMUSTEXIST
+                        | FOS_NOCHANGEDIR,
+                )
+                .is_ok()
+            {
+                let _ = dialog.SetTitle(pcw(&title_w));
+                match dialog.Show(valid_owner(owner)) {
+                    Ok(()) => {
+                        if let Ok(item) = dialog.GetResult() {
+                            if let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                                if !name.is_null() {
+                                    let mut len = 0usize;
+                                    while len < 32768 && *name.0.add(len) != 0 {
+                                        len += 1;
+                                    }
+                                    let slice =
+                                        std::slice::from_raw_parts(name.0, len);
+                                    let path = path_from_wide(slice);
+                                    CoTaskMemFree(Some(name.0 as *const c_void));
+                                    if !path.as_os_str().is_empty() {
+                                        return Some(path);
+                                    }
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                    Err(e) => {
+                        // User cancelled: do not fall back.
+                        if e.code().0 as u32 == 0x8007_04C7 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: legacy browse with long (32768) buffers.
+    let mut display = vec![0u16; 32768];
     let bi = BROWSEINFOW {
         hwndOwner: valid_owner(owner),
         pidlRoot: std::ptr::null_mut(),
@@ -1200,8 +1673,14 @@ fn browse_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
         if pidl.is_null() {
             return None;
         }
-        let mut path = [0u16; 260];
-        let ok = SHGetPathFromIDListW(pidl, &mut path);
+        let mut path = vec![0u16; 32768];
+        // The typed binding only accepts [u16; 260]; the underlying
+        // API writes a NUL-terminated path into the buffer given, so
+        // hand it the long buffer through the same pointer.
+        let ok = SHGetPathFromIDListW(
+            pidl,
+            &mut *(path.as_mut_ptr() as *mut [u16; 260]),
+        );
         CoTaskMemFree(Some(pidl as *const c_void));
         if ok.as_bool() {
             Some(path_from_wide(&path))
@@ -1412,6 +1891,9 @@ fn clipboard_get_text(owner: HWND) -> Option<String> {
 struct Row {
     info: crate::EntryInfo,
     display: String,
+    /// Synthesized folder row (distinct identity from any explicit
+    /// directory entry with the same name).
+    synthetic: bool,
 }
 
 struct App {
@@ -1458,6 +1940,9 @@ struct App {
     notify_suppress: usize,
     layout_depth: usize,
     closing: bool,
+    view_temp_dirs: Vec<PathBuf>,
+    last_view_file: Option<PathBuf>,
+    password_bound: Option<PathBuf>,
 }
 
 impl App {
@@ -1514,6 +1999,9 @@ impl App {
             notify_suppress: 0,
             layout_depth: 0,
             closing: false,
+            view_temp_dirs: Vec::new(),
+            last_view_file: None,
+            password_bound: None,
         }
     }
     fn has_archive(&self) -> bool {
@@ -1640,6 +2128,11 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
 
         (*app_ptr).hwnd = hwnd;
         DragAcceptFiles(hwnd, true);
+        apply_settings_env(&crate::load_settings());
+        if let Err(e) = apply_priority() {
+            log_line(&e);
+        }
+        (*app_ptr).apply_theme_colors();
         if let Some(path) = initial {
             open_archive(app_ptr, path);
         }
@@ -1893,6 +2386,7 @@ fn build_main_menu(app: &mut App) -> HMENU {
                 Item(THEMES_GET, "Get more themes..."),
                 Sep,
                 Item(THEME_DEFAULT, "Default theme"),
+                Item(THEME_DARK, "Dark theme"),
             ],
         ),
         Sub(
@@ -2438,12 +2932,19 @@ impl App {
     }
 
     fn visible_rows(&self) -> Vec<Row> {
+        // Duplicate entries stay as separate rows, selectable by
+        // entry index; synthesized folders are distinct rows.
+        let encoding = extra_get("name_encoding").unwrap_or_else(|| "autodetect".into());
         let mut rows: Vec<Row> = Vec::new();
         if self.flat {
             for e in &self.entries {
                 rows.push(Row {
-                    display: e.name.trim_end_matches('/').replace('/', "\\"),
+                    display: transcode_display(
+                        &e.name.trim_end_matches('/').replace('/', "\\"),
+                        &encoding,
+                    ),
                     info: e.clone(),
+                    synthetic: false,
                 });
             }
         } else {
@@ -2485,31 +2986,24 @@ impl App {
                                 info.packed = Some(packed);
                             }
                             rows.push(Row {
-                                display: dir.to_string(),
+                                display: transcode_display(dir, &encoding),
                                 info,
+                                synthetic: true,
                             });
                         }
                     }
                     None => {
-                        // Explicit dir entry already synthesized from its
-                        // contents above; don't show it twice.
-                        let full = format!("{}{}/", self.current_dir, rest);
-                        if !(e.is_dir && totals.contains_key(&full)) {
-                            rows.push(Row {
-                                display: rest.to_string(),
-                                info: e.clone(),
-                            });
-                        }
+                        // Explicit entries (including explicit dirs
+                        // and every duplicate) are their own rows,
+                        // even beside a synthesized folder row.
+                        rows.push(Row {
+                            display: transcode_display(rest, &encoding),
+                            info: e.clone(),
+                            synthetic: false,
+                        });
                     }
                 }
             }
-        }
-        // Collapse exact duplicate entries: selection/extract/delete
-        // are name-based, so showing the same name twice only creates
-        // rows that cannot be acted on independently.
-        {
-            let mut seen: HashSet<(String, bool)> = HashSet::new();
-            rows.retain(|r| seen.insert((r.info.name.clone(), r.info.is_dir)));
         }
         let col = self.sort_col;
         let asc = self.sort_asc;
@@ -2543,11 +3037,9 @@ impl App {
                     .to_lowercase()
                     .cmp(&b.display.to_lowercase()),
             };
-            if asc {
-                ord
-            } else {
-                ord.reverse()
-            }
+            let ord = if asc { ord } else { ord.reverse() };
+            ord.then_with(|| a.synthetic.cmp(&b.synthetic))
+                .then_with(|| a.info.index.cmp(&b.info.index))
         });
         rows
     }
@@ -2642,6 +3134,92 @@ impl App {
             );
         }
     }
+    /// File entry indices a row expands to (duplicates independent).
+    fn row_file_indices(&self, row: &Row) -> Vec<usize> {
+        if row.synthetic || row.info.is_dir {
+            let prefix = dir_prefix(&row.info.name);
+            self.entries
+                .iter()
+                .filter(|e| !e.is_dir && e.name.starts_with(&prefix))
+                .map(|e| e.index)
+                .collect()
+        } else {
+            vec![row.info.index]
+        }
+    }
+    fn selected_file_indices(&self) -> Vec<usize> {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut out: Vec<usize> = Vec::new();
+        for row in self.selected_rows() {
+            for index in self.row_file_indices(&row) {
+                if seen.insert(index) {
+                    out.push(index);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+    fn selected_entries(&self) -> Vec<crate::EntryInfo> {
+        let indices: HashSet<usize> = self.selected_file_indices().into_iter().collect();
+        self.entries
+            .iter()
+            .filter(|e| indices.contains(&e.index))
+            .cloned()
+            .collect()
+    }
+    /// Extra entries a name-based op on `names` would affect beyond
+    /// the selection (unselected duplicates/subtree).
+    fn name_op_extra(&self, names: &[String]) -> usize {
+        let mut intended: HashSet<usize> =
+            self.selected_file_indices().into_iter().collect();
+        for row in self.selected_rows() {
+            if row.synthetic || row.info.is_dir {
+                let prefix = dir_prefix(&row.info.name);
+                for e in &self.entries {
+                    if e.name.starts_with(&prefix) {
+                        intended.insert(e.index);
+                    }
+                }
+            }
+            if !row.synthetic {
+                intended.insert(row.info.index);
+            }
+        }
+        self.entries
+            .iter()
+            .filter(|e| {
+                names.iter().any(|t| {
+                    let t = t.trim_end_matches('/');
+                    e.name.trim_end_matches('/') == t
+                        || e.name.starts_with(&format!("{t}/"))
+                }) && !intended.contains(&e.index)
+            })
+            .count()
+    }
+    fn cleanup_view_temps(&mut self) {
+        let wipe = extra_flag("wipe_temp");
+        for dir in self.view_temp_dirs.drain(..) {
+            remove_temp_tree(&dir, wipe);
+        }
+        self.last_view_file = None;
+    }
+    fn apply_theme_colors(&mut self) {
+        let dark = dark_theme();
+        let bg: isize = if dark { 0x001E_1E1E } else { 0x00FF_FFFF };
+        let fg: isize = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
+        send(self.list, LVM_SETBKCOLOR, 0, bg);
+        send(self.list, LVM_SETTEXTBKCOLOR, 0, bg);
+        send(self.list, LVM_SETTEXTCOLOR, 0, fg);
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, true);
+            for child in [self.toolbar, self.address, self.list, self.tree, self.status] {
+                if !child.is_invalid() {
+                    let _ = InvalidateRect(child, None, true);
+                }
+            }
+        }
+    }
     fn totals(&self) -> (usize, u64, u64) {
         let files: Vec<&crate::EntryInfo> =
             self.entries.iter().filter(|e| !e.is_dir).collect();
@@ -2652,21 +3230,14 @@ impl App {
         )
     }
     fn selected_totals(&self) -> (usize, u64) {
-        let selected = self.selected_rows();
-        let mut counted: HashSet<&str> = HashSet::new();
-        let mut total = 0u64;
-        for e in &self.entries {
-            if e.is_dir {
-                continue;
-            }
-            let hit = selected
-                .iter()
-                .any(|r| entry_matches_row(e, &r.info.name, r.info.is_dir));
-            if hit && counted.insert(e.name.as_str()) {
-                total += e.size;
-            }
-        }
-        (counted.len(), total)
+        let indices: HashSet<usize> = self.selected_file_indices().into_iter().collect();
+        let total: u64 = self
+            .entries
+            .iter()
+            .filter(|e| indices.contains(&e.index))
+            .map(|e| e.size)
+            .sum();
+        (indices.len(), total)
     }
     fn update_status(&mut self) {
         if self.status.is_invalid() {
@@ -2747,7 +3318,8 @@ impl App {
                 (cmd::LIST_VIEW, !self.details),
                 (cmd::TREE_DISK, self.tree_mode == 1),
                 (cmd::TREE_ARCHIVE, self.tree_mode == 2),
-                (cmd::THEME_DEFAULT, true),
+                (cmd::THEME_DEFAULT, !dark_theme()),
+                (cmd::THEME_DARK, dark_theme()),
             ];
             for (id, checked) in checks {
                 unsafe {
@@ -3040,6 +3612,7 @@ unsafe fn main_wndproc_inner(
             }
             if !app.is_null() {
                 (*app).closing = true;
+                (*app).cleanup_view_temps();
             }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -3086,7 +3659,11 @@ unsafe fn main_wndproc_inner(
             let hdc = HDC(wparam.0 as *mut c_void);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let brush = CreateSolidBrush(COLORREF(GetSysColor(COLOR_BTNFACE)));
+            let brush = CreateSolidBrush(if dark_theme() {
+                COLORREF(0x002B_2B2B)
+            } else {
+                COLORREF(GetSysColor(COLOR_BTNFACE))
+            });
             let _ = FillRect(hdc, &rc, brush);
             let _ = DeleteObject(brush);
             LRESULT(1)
@@ -3114,12 +3691,25 @@ struct CreateStruct {
 
 fn show_context_menu(app: *mut App, pt: POINT) {
     use cmd::*;
-    use MenuItem::{Item, Sep};
+    use MenuItem::{Item, Sep, Sub};
     let has_archive = unsafe { (*app).has_archive() };
     let has_selection = unsafe { !(*app).selected_indices().is_empty() };
-    let items = vec![
-        Item(EXTRACT_TO, "Extract to a specified folder"),
-        Item(EXTRACT_HERE, "Extract here"),
+    // Cascaded menus setting groups extract actions in a submenu;
+    // menu icons are written to the shell registry values.
+    let mut items: Vec<MenuItem> = Vec::new();
+    if extra_flag("cascaded_menus") {
+        items.push(Sub(
+            "Extract",
+            vec![
+                Item(EXTRACT_TO, "Extract to a specified folder"),
+                Item(EXTRACT_HERE, "Extract here"),
+            ],
+        ));
+    } else {
+        items.push(Item(EXTRACT_TO, "Extract to a specified folder"));
+        items.push(Item(EXTRACT_HERE, "Extract here"));
+    }
+    items.extend([
         Item(VIEW, "View file"),
         Sep,
         Item(TEST, "Test archived files"),
@@ -3134,7 +3724,7 @@ fn show_context_menu(app: *mut App, pt: POINT) {
         Sep,
         Item(SELECT_ALL, "Select all"),
         Item(INVERT_SELECTION, "Invert selection"),
-    ];
+    ]);
     let menu = build_menu(&items);
     unsafe {
         for (id, enabled) in [
@@ -3832,6 +4422,8 @@ fn run_worker(
     )];
     spec.ok_text = "Working";
     spec.disabled_ids = vec![IDOK];
+    // Fresh operation: clear stale cancel before the worker starts.
+    crate::reset_cancel();
     let (_, result) = run_dialog_inner(
         owner,
         spec,
@@ -3840,6 +4432,7 @@ fn run_worker(
         None,
         Some(Box::new(work)),
     );
+    crate::reset_cancel();
     result
 }
 
@@ -4136,11 +4729,14 @@ unsafe fn dlg_wndproc_inner(
             LRESULT(0)
         }
         WM_ERASEBKGND => {
-            // Paint dialog background in the button-face color.
             let hdc = HDC(wparam.0 as *mut c_void);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let brush = CreateSolidBrush(COLORREF(GetSysColor(COLOR_BTNFACE)));
+            let brush = CreateSolidBrush(if dark_theme() {
+                COLORREF(0x002B_2B2B)
+            } else {
+                COLORREF(GetSysColor(COLOR_BTNFACE))
+            });
             FillRect(hdc, &rc, brush);
             let _ = DeleteObject(brush);
             LRESULT(1)
@@ -4148,10 +4744,23 @@ unsafe fn dlg_wndproc_inner(
         WM_CTLCOLORSTATIC | WM_CTLCOLORDLG | WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut c_void);
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-            // Return a cached-ish brush; leaking one small brush per paint
-            // is avoided by using the system color brush handle encoding.
-            LRESULT((COLOR_BTNFACE.0 + 1) as isize)
+            if dark_theme() {
+                SetTextColor(hdc, COLORREF(0x00F0_F0F0));
+                thread_local! {
+                    static DARK_BRUSH: std::cell::Cell<isize> =
+                        const { std::cell::Cell::new(0) };
+                }
+                let brush = DARK_BRUSH.with(|b| {
+                    if b.get() == 0 {
+                        b.set(CreateSolidBrush(COLORREF(0x002B_2B2B)).0 as isize);
+                    }
+                    b.get()
+                });
+                LRESULT(brush)
+            } else {
+                SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+                LRESULT((COLOR_BTNFACE.0 + 1) as isize)
+            }
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -4446,6 +5055,8 @@ unsafe fn dlg_request_cancel(state: *mut DlgState) {
     if let Some(cancel) = &(*state).worker_cancel {
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    // Mid-flight cancel: core copy loops poll this between chunks.
+    crate::request_cancel();
     let ctx = DlgCtx {
         hwnd: (*state).hwnd,
         controls: (*state).controls.clone(),
@@ -4511,7 +5122,11 @@ fn dlg_command(state: *mut DlgState, id: i32, notify: u32) {
                     .controls
                     .iter()
                     .any(|c| c.id == id && c.kind == CtlKind::Button);
-                if is_button || notify == LBN_DBLCLK || notify == EN_CHANGE {
+                if is_button
+                    || notify == LBN_DBLCLK
+                    || notify == EN_CHANGE
+                    || notify == CBN_SELCHANGE
+                {
                     if let Some(mut cb) = (*state).callback.take() {
                         let ctx = DlgCtx {
                             hwnd: (*state).hwnd,
@@ -4665,6 +5280,12 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             }
             cmd::THEME_DEFAULT => {
                 extra_set(&[("theme", "default")]);
+                (*app).apply_theme_colors();
+                (*app).update_enablement();
+            }
+            cmd::THEME_DARK => {
+                extra_set(&[("theme", "dark")]);
+                (*app).apply_theme_colors();
                 (*app).update_enablement();
             }
             cmd::ENCODING_AUTO => set_encoding(app, "auto"),
@@ -4725,11 +5346,12 @@ fn set_tree_mode(app: *mut App, mode: i32) {
 }
 fn set_encoding(app: *mut App, value: &str) {
     extra_set(&[("name_encoding", value)]);
+    std::env::set_var("RUSTAR_NAME_ENCODING", value);
     unsafe {
         (*app).update_enablement();
-        if let Some(p) = (*app).archive.clone() {
-            open_archive(app, p);
-        }
+        // Display transcoding applies on refresh; stored names and
+        // the open archive are untouched.
+        (*app).refresh_rows();
     }
 }
 fn tree_activate(app: *mut App) {
@@ -4757,6 +5379,19 @@ fn tree_activate(app: *mut App) {
 
 fn open_archive(app: *mut App, path: PathBuf) {
     unsafe {
+        // Reuse-password off: drop a password bound to another
+        // archive before listing this one.
+        if !extra_flag("reuse_password") {
+            if let Some(bound) = &(*app).password_bound {
+                if bound != &path {
+                    crate::set_password(None);
+                    (*app).password_bound = None;
+                }
+            }
+        }
+        if (*app).archive.as_ref() != Some(&path) {
+            (*app).cleanup_view_temps();
+        }
         // Listing can block on a large/slow archive: worker thread,
         // UI state applied afterwards on this thread.
         let slot = std::sync::Arc::new(std::sync::Mutex::new(
@@ -4785,6 +5420,9 @@ fn open_archive(app: *mut App, path: PathBuf) {
                     }
                 }
                 (*app).entries = entries;
+                if crate::password().is_some() && (*app).password_bound.is_none() {
+                    (*app).password_bound = Some(path.clone());
+                }
                 (*app).archive = Some(path.clone());
                 (*app).current_dir.clear();
                 // History (most recent first, deduplicated, capped).
@@ -4821,6 +5459,11 @@ fn open_archive(app: *mut App, path: PathBuf) {
 }
 fn close_archive(app: *mut App) {
     unsafe {
+        (*app).cleanup_view_temps();
+        if !extra_flag("reuse_password") {
+            crate::set_password(None);
+            (*app).password_bound = None;
+        }
         (*app).archive = None;
         (*app).entries.clear();
         (*app).current_dir.clear();
@@ -4978,9 +5621,9 @@ struct ExtractOpts {
     keep_broken: bool,
     display_explorer: bool,
     selected_only: bool,
-    /// Explicit entry names (file-mask extraction). When set, exactly
-    /// these entries are extracted; the view/selection is untouched.
-    selected_names: Option<Vec<String>>,
+    /// Explicit entry indices (file-mask extraction). When set,
+    /// exactly these entries are extracted, duplicates included.
+    selected_indices: Option<Vec<usize>>,
     /// Password for this extraction only; restored afterwards.
     password: Option<String>,
 }
@@ -5155,29 +5798,29 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
         let Some(archive) = require_archive(app) else { return false };
         // Which entries? Selected-only with an empty selection is an
         // error, never a silent whole-archive extraction.
-        let selected = (*app).selected_rows();
-        let use_selected = opts.selected_only || opts.selected_names.is_some();
-        if opts.selected_only && opts.selected_names.is_none() && selected.is_empty() {
+        let selected_indices: HashSet<usize> =
+            (*app).selected_file_indices().into_iter().collect();
+        let use_selected = opts.selected_only || opts.selected_indices.is_some();
+        if opts.selected_only
+            && opts.selected_indices.is_none()
+            && selected_indices.is_empty()
+        {
             err_box((*app).hwnd, "Select files to extract first.");
             return false;
         }
-        let mut seen_names: HashSet<String> = HashSet::new();
         let entries: Vec<crate::EntryInfo> = (*app)
             .entries
             .iter()
             .filter(|e| !e.is_dir)
             .filter(|e| {
-                if let Some(names) = &opts.selected_names {
-                    names.iter().any(|n| n == &e.name)
+                if let Some(indices) = &opts.selected_indices {
+                    indices.contains(&e.index)
                 } else if use_selected {
-                    selected
-                        .iter()
-                        .any(|r| entry_matches_row(e, &r.info.name, r.info.is_dir))
+                    selected_indices.contains(&e.index)
                 } else {
                     true
                 }
             })
-            .filter(|e| seen_names.insert(e.name.clone()))
             .cloned()
             .collect();
         if entries.is_empty() {
@@ -5233,10 +5876,11 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
                 ("RUSTAR_OVERWRITE", Some(overwrite.as_str())),
                 ("RUSTAR_EP", Some(if opts.keep_paths { "0" } else { "1" })),
             ]);
-            if let Some(pw) = &opts.password {
-                guard.set(&[("RUSTAR_PASSWORD", Some(pw.as_str()))]);
-            }
-            if !use_selected && opts.update_mode == 0 && !opts.keep_broken {
+            let mut password_guard = opts
+                .password
+                .as_ref()
+                .map(|pw| PasswordGuard::new(Some(pw.clone())));
+            let result = if !use_selected && opts.update_mode == 0 && !opts.keep_broken {
                 crate::extract(&archive, opts.dest.clone(), opts.keep_paths)
                     .map(|()| {
                         format!(
@@ -5248,7 +5892,13 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
                     .map_err(|e| format!("Extract failed: {e}"))
             } else {
                 extract_entries(&archive, &entries, &opts, &overwrite, cancel)
+            };
+            if result.is_ok() && extra_flag("reuse_password") {
+                if let Some(g) = &mut password_guard {
+                    g.keep = true;
+                }
             }
+            result
         });
         match outcome {
             Some(Ok(message)) => {
@@ -5278,26 +5928,24 @@ fn extract_entries(
     let mut done = 0usize;
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut written: HashSet<PathBuf> = HashSet::new();
     for entry in entries {
-        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst)
+            || crate::cancel_requested()
+        {
             return Err("Cancelled.".to_string());
-        }
-        if !seen.insert(entry.name.clone()) {
-            skipped += 1;
-            continue;
         }
         let Some(mut target) = safe_target(&opts.dest, &entry.name, opts.keep_paths) else {
             errors.push(format!("{}: unsafe path", entry.name));
             continue;
         };
         let target_exists = std::fs::symlink_metadata(&target).is_ok();
-        // Update / freshen modes compare modification times.
+        let just_written = written.contains(&target);
         if opts.update_mode == 2 && !target_exists {
             skipped += 1;
             continue;
         }
-        if opts.update_mode != 0 && target_exists {
+        if opts.update_mode != 0 && target_exists && !just_written {
             if is_reparse_point(&target) {
                 errors.push(format!("{}: refusing to write through link", entry.name));
                 continue;
@@ -5308,7 +5956,7 @@ fn extract_entries(
                 continue;
             }
         }
-        if target_exists && opts.update_mode == 0 {
+        if target_exists && (opts.update_mode == 0 || just_written) {
             match overwrite {
                 "skip" => {
                     skipped += 1;
@@ -5318,35 +5966,13 @@ fn extract_entries(
                 _ => {}
             }
         }
-        match crate::read_entry_bytes(archive, &entry.name) {
-            Ok(bytes) => match write_entry_file(&opts.dest, &target, &bytes) {
-                Ok(()) => done += 1,
-                Err(e) => errors.push(format!("{}: {e}", entry.name)),
-            },
-            Err(e) => {
-                // Keep broken files: the crate cannot hand back partial
-                // bytes, so the file is created empty and reported, never
-                // silently dropped. Still never through a link.
-                if opts.keep_broken {
-                    let kept = if std::fs::symlink_metadata(&target).is_ok() {
-                        if is_reparse_point(&target) {
-                            Err(io::Error::other("refusing to write through link"))
-                        } else {
-                            Ok(())
-                        }
-                    } else {
-                        write_entry_file(&opts.dest, &target, b"")
-                    };
-                    match kept {
-                        Ok(()) => {
-                            errors.push(format!("{}: {e} (broken file kept)", entry.name))
-                        }
-                        Err(ke) => errors.push(format!("{}: {e}; keep failed: {ke}", entry.name)),
-                    }
-                } else {
-                    errors.push(format!("{}: {e}", entry.name));
-                }
+        // Stream by entry index to sibling temp, then rename.
+        match stream_entry_to(archive, entry.index, &opts.dest, &target, opts.keep_broken) {
+            Ok(()) => {
+                written.insert(target);
+                done += 1;
             }
+            Err(e) => errors.push(format!("{}: {e}", entry.name)),
         }
     }
     if errors.is_empty() {
@@ -5389,7 +6015,7 @@ fn extract_here(app: *mut App) {
                 keep_broken: false,
                 display_explorer: false,
                 selected_only: !(*app).selected_indices().is_empty(),
-                selected_names: None,
+                selected_indices: None,
                 password: None,
             },
         );
@@ -5420,41 +6046,90 @@ fn do_test(app: *mut App) {
 /// view_entry on a worker with TMP/TEMP scoped by EnvGuard (restored
 /// afterwards instead of leaking into the process environment).
 fn view_entry_worker(
-    owner: HWND,
+    app: *mut App,
     archive: PathBuf,
-    entry_name: String,
+    entry: crate::EntryInfo,
     open: bool,
 ) -> Option<Result<PathBuf, String>> {
+    let owner = unsafe { (*app).hwnd };
     let slot = std::sync::Arc::new(std::sync::Mutex::new(
-        None::<Result<PathBuf, String>>,
+        None::<Result<(PathBuf, PathBuf), String>>,
     ));
     let slot_worker = slot.clone();
-    let temp = extra_get("temp_folder").filter(|t| !t.trim().is_empty());
+    let reuse = if extra_flag("reuse_viewer") {
+        unsafe { (*app).last_view_file.clone() }
+    } else {
+        None
+    };
     let outcome = run_worker(owner, "Opening file", move |_cancel| {
-        let mut guard = EnvGuard::new();
-        if let Some(temp) = &temp {
-            guard.set(&[("TMP", Some(temp.as_str())), ("TEMP", Some(temp.as_str()))]);
-        }
-        let result = crate::view_entry(&archive, &entry_name, open)
-            .map_err(|e| e.to_string());
+        let result = (|| -> Result<(PathBuf, PathBuf), String> {
+            let base = entry
+                .name
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("entry")
+                .to_string();
+            if !safe_component(&base) {
+                return Err(format!("unsafe entry name {base}"));
+            }
+            if open {
+                let ext = base.rsplit('.').next().unwrap_or("").to_lowercase();
+                if ["exe", "bat", "cmd", "com", "scr", "msi", "ps1", "vbs", "js"]
+                    .contains(&ext.as_str())
+                {
+                    return Err(format!(
+                        "refusing to auto-open executable entry {base}; extract it explicitly if you trust it"
+                    ));
+                }
+            }
+            let (dir, out) = match &reuse {
+                Some(prev) if prev.parent().map(|p| p.is_dir()).unwrap_or(false) => {
+                    let dir = prev.parent().unwrap().to_path_buf();
+                    let out = dir.join(&base);
+                    (dir, out)
+                }
+                _ => {
+                    let dir = unique_temp_dir("view").map_err(|e| e.to_string())?;
+                    let out = dir.join(&base);
+                    (dir, out)
+                }
+            };
+            stream_entry_to(&archive, entry.index, &dir, &out, false)?;
+            if open && !shell_open(owner, "open", &out) {
+                return Err(format!("cannot open {}", out.display()));
+            }
+            Ok((dir, out))
+        })();
         if let Ok(mut s) = slot_worker.lock() {
             *s = Some(result);
         }
         Ok(String::new())
     });
     let _ = outcome?;
-    slot.lock().ok().and_then(|mut s| s.take())
+    match slot.lock().ok().and_then(|mut s| s.take()) {
+        Some(Ok((dir, out))) => {
+            unsafe {
+                if !(*app).view_temp_dirs.contains(&dir) {
+                    (*app).view_temp_dirs.push(dir);
+                }
+                (*app).last_view_file = Some(out.clone());
+            }
+            Some(Ok(out))
+        }
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
+    }
 }
-fn selected_file(app: *mut App) -> Option<Row> {
+fn selected_file(app: *mut App) -> Option<crate::EntryInfo> {
     unsafe {
-        let rows = (*app).selected_rows();
-        if let Some(row) = rows.iter().find(|r| !r.info.is_dir) {
-            return Some(row.clone());
+        if let Some(entry) = (*app).selected_entries().into_iter().next() {
+            return Some(entry);
         }
         if let Some(i) = (*app).focused_index() {
-            if let Some(row) = (&(*app).rows).get(i) {
-                if !row.info.is_dir {
-                    return Some(row.clone());
+            if let Some(row) = (&(*app).rows).get(i).cloned() {
+                if !row.info.is_dir && !row.synthetic {
+                    return Some(row.info);
                 }
             }
         }
@@ -5465,19 +6140,18 @@ fn selected_file(app: *mut App) -> Option<Row> {
 fn do_view(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
-        let Some(row) = selected_file(app) else { return };
+        let Some(entry) = selected_file(app) else { return };
         let viewer = extra_get("viewer_program").unwrap_or_default();
         let internal = extra_get("internal_viewer").as_deref() != Some("0");
-        let owner = (*app).hwnd;
         if !internal && !viewer.is_empty() {
-            match view_entry_worker(owner, archive, row.info.name.clone(), false) {
+            match view_entry_worker(app, archive, entry.clone(), false) {
                 Some(Ok(out)) => {
                     if shell_execute_params(
                         (*app).hwnd,
                         &viewer,
                         &format!("\"{}\"", out.display()),
                     ) {
-                        log_line(&format!("Viewed {} -> {}", row.info.name, out.display()));
+                        log_line(&format!("Viewed {} -> {}", entry.name, out.display()));
                     } else {
                         err_box(
                             (*app).hwnd,
@@ -5490,9 +6164,9 @@ fn do_view(app: *mut App) {
             }
             return;
         }
-        match view_entry_worker(owner, archive, row.info.name.clone(), true) {
+        match view_entry_worker(app, archive, entry.clone(), true) {
             Some(Ok(out)) => {
-                log_line(&format!("Viewed {} -> {}", row.info.name, out.display()))
+                log_line(&format!("Viewed {} -> {}", entry.name, out.display()))
             }
             Some(Err(e)) => err_box((*app).hwnd, &format!("View failed: {e}")),
             None => {}
@@ -5524,10 +6198,18 @@ fn do_delete(app: *mut App) {
         } else {
             String::new()
         };
+        let extra = (*app).name_op_extra(&names);
+        let warning = if extra > 0 {
+            format!(
+                "\n\nWarning: delete acts by name and will also delete {extra} unselected duplicate/subtree entries."
+            )
+        } else {
+            String::new()
+        };
         if !confirm(
             (*app).hwnd,
             &format!(
-                "Delete {} entr{} from {}?\n\n{listing}{more}",
+                "Delete {} entr{} from {}?\n\n{listing}{more}{warning}",
                 rows.len(),
                 if rows.len() == 1 { "y" } else { "ies" },
                 archive.display()
@@ -5598,6 +6280,17 @@ fn do_rename(app: *mut App) {
             if new_name.is_empty() || new_name == row.info.name.trim_end_matches('/') {
                 return;
             }
+            let extra = (*app).name_op_extra(&[row.info.name.clone()]);
+            if extra > 0
+                && !confirm(
+                    (*app).hwnd,
+                    &format!(
+                        "Rename acts by name and will also rename {extra} unselected duplicate/subtree entries. Continue?"
+                    ),
+                )
+            {
+                return;
+            }
             let owner = (*app).hwnd;
             let archive_worker = archive.clone();
             let old_name = row.info.name.clone();
@@ -5621,17 +6314,15 @@ fn do_rename(app: *mut App) {
 fn do_print(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
-        let Some(row) = selected_file(app) else { return };
-        // Extract to a temp file, then ShellExecute "print".
-        let owner = (*app).hwnd;
-        match view_entry_worker(owner, archive, row.info.name.clone(), false) {
+        let Some(entry) = selected_file(app) else { return };
+        match view_entry_worker(app, archive, entry.clone(), false) {
             Some(Ok(out)) => {
                 if shell_open((*app).hwnd, "print", &out) {
-                    log_line(&format!("Printed {}", row.info.name));
+                    log_line(&format!("Printed {}", entry.name));
                 } else {
                     err_box(
                         (*app).hwnd,
-                        &format!("Cannot print {}: no print handler for this file type.", row.display),
+                        &format!("Cannot print {}: no print handler for this file type.", entry.name),
                     );
                 }
             }
@@ -5975,7 +6666,11 @@ fn apply_settings_env(s: &crate::Settings) {
     // values (dialog password, force, volume, ...) are layered with
     // EnvGuard and restored to these afterwards.
     let threads = extra_get("threads").filter(|t| !t.trim().is_empty());
+    let dictionary = DICTIONARY_BYTES[dictionary_index()].to_string();
+    let encoding = extra_get("name_encoding").unwrap_or_else(|| "auto".into());
     set_env(&[
+        ("RUSTAR_DICTIONARY", Some(&dictionary)),
+        ("RUSTAR_NAME_ENCODING", Some(&encoding)),
         ("RUSTAR_LEVEL", Some(&s.level.to_string())),
         (
             "RUSTAR_METHOD",
@@ -6243,18 +6938,7 @@ fn copy_files_to_clipboard(app: *mut App) {
                 return;
             }
         };
-        let mut seen: HashSet<String> = HashSet::new();
-        let entries: Vec<crate::EntryInfo> = (*app)
-            .entries
-            .iter()
-            .filter(|e| !e.is_dir)
-            .filter(|e| {
-                rows.iter()
-                    .any(|r| entry_matches_row(e, &r.info.name, r.info.is_dir))
-            })
-            .filter(|e| seen.insert(e.name.clone()))
-            .cloned()
-            .collect();
+        let entries: Vec<crate::EntryInfo> = (*app).selected_entries();
         let slot = std::sync::Arc::new(std::sync::Mutex::new(
             None::<(Vec<PathBuf>, Vec<String>)>,
         ));
@@ -6265,18 +6949,20 @@ fn copy_files_to_clipboard(app: *mut App) {
             let mut files: Vec<PathBuf> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             for e in &entries {
-                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst)
+                    || crate::cancel_requested()
+                {
                     return Err("Cancelled.".to_string());
                 }
-                let Some(target) = safe_target(&dir_worker, &e.name, true) else {
+                let Some(mut target) = safe_target(&dir_worker, &e.name, true) else {
                     errors.push(format!("{}: unsafe path", e.name));
                     continue;
                 };
-                match crate::read_entry_bytes(&archive, &e.name) {
-                    Ok(bytes) => match write_entry_file(&dir_worker, &target, &bytes) {
-                        Ok(()) => files.push(target),
-                        Err(err) => errors.push(format!("{}: {err}", e.name)),
-                    },
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    target = unique_target(&target);
+                }
+                match stream_entry_to(&archive, e.index, &dir_worker, &target, false) {
+                    Ok(()) => files.push(target),
                     Err(err) => errors.push(format!("{}: {err}", e.name)),
                 }
             }
@@ -6292,12 +6978,14 @@ fn copy_files_to_clipboard(app: *mut App) {
             return;
         };
         if files.is_empty() {
+            remove_temp_tree(&dir, extra_flag("wipe_temp"));
             err_box(
                 (*app).hwnd,
                 &format!("Nothing copied.\n{}", errors.join("\n")),
             );
             return;
         }
+        (*app).view_temp_dirs.push(dir.clone());
         if clipboard_set_files((*app).hwnd, &files) {
             log_line(&format!("Copied {} files to clipboard", files.len()));
             if !errors.is_empty() {
@@ -6718,17 +7406,30 @@ fn themes_dialog(app: *mut App) {
         spec.ok_text = "Close";
         spec.cancel_text = None;
         let mut lists = HashMap::new();
-        lists.insert(101, vec!["Default theme".to_string()]);
+        lists.insert(
+            101,
+            vec!["Default theme".to_string(), "Dark theme".to_string()],
+        );
         let mut initial = DlgResult::default();
-        initial.list_sel.insert(101, vec![0]);
+        initial
+            .list_sel
+            .insert(101, vec![if dark_theme() { 1 } else { 0 }]);
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             if id == 102 {
                 let _ = shell_open_url(ctx.hwnd, "https://www.win-rar.com/themes.html");
             }
             DlgAction::Stay
         });
-        let _ = run_dialog((*app).hwnd, spec, initial, lists, Some(callback));
-        extra_set(&[("theme", "default")]);
+        if let Some(result) = run_dialog((*app).hwnd, spec, initial, lists, Some(callback)) {
+            let dark = result
+                .list_sel
+                .get(&101)
+                .and_then(|v| v.first())
+                .map(|i| *i == 1)
+                .unwrap_or(false);
+            extra_set(&[("theme", if dark { "dark" } else { "default" })]);
+            (*app).apply_theme_colors();
+        }
         (*app).update_enablement();
     }
 }
@@ -6768,11 +7469,11 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             "General", "Advanced", "Options", "Files", "Backup", "Time", "Comment",
         ];
         spec.help_button = true;
-        // Unsupported options are disabled, not fake: dictionary size,
-        // checksum choice, Options tab, duplicate Backup checks, Time
-        // tab, and temp-folder archiving have no crate support.
+        // Dictionary size (107) is implemented: persisted, exported
+        // as RUSTAR_DICTIONARY, and mapped to a level preset.
+        // Remaining disabled options have no crate support.
         spec.disabled_ids = vec![
-            107, 207, 209, 210, 301, 302, 303, 304, 305, 306, 307, 308, 502, 503, 601,
+            207, 209, 210, 301, 302, 303, 304, 305, 306, 307, 308, 502, 503, 601,
             602, 603, 604,
         ];
         spec.controls = vec![
@@ -6877,7 +7578,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         initial.checked.insert(104, is_rar_name);
         initial.checked.insert(105, !is_rar_name);
         initial.combo.insert(106, level_index(settings.level));
-        initial.combo.insert(107, 9); // 32 MB
+        initial.combo.insert(107, dictionary_index());
         initial.combo.insert(108, 0);
         initial.combo.insert(109, 0);
         initial.checked.insert(112, settings.solid);
@@ -6930,6 +7631,11 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             // Nested dialogs/boxes owned by this dialog.
             let owner = ctx.hwnd;
             match id {
+                107 => {
+                    // Dictionary choice adjusts the level preset.
+                    let dict = ctx.combo_sel(107).min(14);
+                    ctx.set_combo(106, level_index(dictionary_level(dict)));
+                }
                 102 => {
                     let current = ctx.get(101);
                     let name = Path::new(&current)
@@ -7287,6 +7993,7 @@ fn create_from_add(
         // Persist only supported options (disabled fake controls are
         // not saved as if they worked).
         let flag = |id: i32| if result.is_checked(id) { "1" } else { "0" };
+        let dictionary = result.combo_sel(107).min(14);
         extra_set(&[
             ("encrypt_names", flag(208)),
             ("backup_changed", flag(501)),
@@ -7294,6 +8001,11 @@ fn create_from_add(
             ("name_mask", result.get(505)),
             ("threads", &threads),
             ("recovery_percent", result.get(203).trim()),
+            ("dictionary", &dictionary.to_string()),
+            (
+                "dictionary_bytes",
+                &DICTIONARY_BYTES[dictionary].to_string(),
+            ),
         ]);
         let input_strings = match inputs_to_strings(&inputs) {
             Ok(v) => v,
@@ -7306,6 +8018,24 @@ fn create_from_add(
             err_box(
                 (*app).hwnd,
                 "SFX archives cannot be split to volumes.",
+            );
+            return;
+        }
+        if volume.is_some()
+            && (result.is_checked(113)
+                || result.is_checked(115)
+                || !result.get(701).trim().is_empty())
+        {
+            err_box(
+                (*app).hwnd,
+                "Recovery record, lock, and comment cannot be combined with volumes.",
+            );
+            return;
+        }
+        if inputs.iter().any(|input| same_file(input, &target)) {
+            err_box(
+                (*app).hwnd,
+                "The archive target is one of the input files.",
             );
             return;
         }
@@ -7357,6 +8087,45 @@ fn create_from_add(
         ));
         let slot_worker = slot.clone();
         let owner = (*app).hwnd;
+        if extra_flag("estimate_first") {
+            let estimate_inputs = input_strings.clone();
+            let estimate_outcome =
+                run_worker(owner, "Estimating size", move |_cancel| {
+                    let mut guard = EnvGuard::new();
+                    guard.set(&[
+                        ("RUSTAR_LEVEL", Some(&level.to_string())),
+                        (
+                            "RUSTAR_DICTIONARY",
+                            Some(&DICTIONARY_BYTES[dictionary].to_string()),
+                        ),
+                    ]);
+                    crate::estimate_size(&estimate_inputs)
+                        .map(|est| {
+                            format!(
+                                "{} files, {} raw, estimated {}",
+                                est.files,
+                                human_size(est.raw),
+                                human_size(est.estimated)
+                            )
+                        })
+                        .map_err(|e| format!("Estimate failed: {e}"))
+                });
+            match estimate_outcome {
+                Some(Ok(text)) => {
+                    if !confirm(
+                        owner,
+                        &format!("Estimate: {text}\n\nCreate the archive?"),
+                    ) {
+                        return;
+                    }
+                }
+                Some(Err(e)) => {
+                    err_box(owner, &e);
+                    return;
+                }
+                None => return,
+            }
+        }
         let worker_outcome = run_worker(owner, "Creating archive", move |cancel| {
             let result = &result_worker;
             let inputs = &inputs_worker;
@@ -7365,9 +8134,9 @@ fn create_from_add(
             // threads/HP/EP/force restored on every exit; a dialog
             // password never replaces the session default afterwards.
             let mut guard = EnvGuard::new();
-            if let Some(pw) = &password {
-                guard.set(&[("RUSTAR_PASSWORD", Some(pw.as_str()))]);
-            }
+            let mut password_guard = password
+                .as_ref()
+                .map(|pw| PasswordGuard::new(Some(pw.clone())));
             let effective_solid = solid
                 && target
                     .extension()
@@ -7375,6 +8144,10 @@ fn create_from_add(
                     .unwrap_or(false);
             guard.set(&[
                 ("RUSTAR_LEVEL", Some(&level.to_string())),
+                (
+                    "RUSTAR_DICTIONARY",
+                    Some(&DICTIONARY_BYTES[dictionary].to_string()),
+                ),
                 ("RUSTAR_METHOD", Some(method)),
                 (
                     "RUSTAR_SOLID",
@@ -7400,6 +8173,7 @@ fn create_from_add(
                 .unwrap_or(false);
             let cancelled = |cancel: &std::sync::atomic::AtomicBool| {
                 cancel.load(std::sync::atomic::Ordering::SeqCst)
+                    || crate::cancel_requested()
             };
             let mut outcome: Result<PathBuf, String> = (|| {
                 if update_existing {
@@ -7487,16 +8261,22 @@ fn create_from_add(
                     let _ = std::fs::remove_file(&payload);
                     return build;
                 }
-                // Replace/new: build in a unique sibling temp and
-                // rename, so cancel/failure preserves any existing
-                // archive. Exceptions: volumes (sliced names) and a
-                // target inside an input (crate must exclude itself).
+                // Volumes build in a sibling temp directory and move
+                // into place with rollback; a target inside an input
+                // is moved aside first. Cancel/failure preserves the
+                // existing target and old volume set.
                 let target_in_input = inputs
                     .iter()
-                    .any(|input| path_is_within(target, input));
+                    .any(|input| input.is_dir() && path_is_within(target, input));
                 if volume.is_some() || target_in_input {
-                    crate::create_archive(target, &input_strings)
-                        .map_err(|e| format!("Create failed: {e}"))?;
+                    guard.set(&[("RUSTAR_FORCE", Some("1"))]);
+                    create_archive_preserving(
+                        target,
+                        &input_strings,
+                        inputs,
+                        volume.is_some(),
+                    )
+                    .map_err(|e| format!("Create failed: {e}"))?;
                     if cancelled(cancel) {
                         return Err("Cancelled.".to_string());
                     }
@@ -7587,6 +8367,11 @@ fn create_from_add(
                 (Ok(p), None) => Ok(p),
                 (Err(e), _) => Err(e),
             };
+            if outcome.is_ok() && extra_flag("reuse_password") {
+                if let Some(g) = &mut password_guard {
+                    g.keep = true;
+                }
+            }
             if let Ok(mut s) = slot_worker.lock() {
                 *s = Some(outcome);
             }
@@ -7846,21 +8631,18 @@ fn extract_dialog(app: *mut App) {
             "ask"
         }
         .to_string();
-        // File mask: compute matching entry names directly; never
-        // mutate the view or add to the existing selection.
+        // File mask: matching entry indices, duplicates included.
         let mask = result.get(207).trim().to_string();
         let selected_only = result.is_checked(115);
-        let selected_names = if mask.is_empty() {
+        let selected_indices = if mask.is_empty() {
             None
         } else {
-            let mut seen: HashSet<String> = HashSet::new();
             Some(
                 (*app)
                     .entries
                     .iter()
                     .filter(|e| !e.is_dir && wildcard_match(&mask, &e.name))
-                    .map(|e| e.name.clone())
-                    .filter(|n| seen.insert(n.clone()))
+                    .map(|e| e.index)
                     .collect::<Vec<_>>(),
             )
         };
@@ -7878,7 +8660,7 @@ fn extract_dialog(app: *mut App) {
                 keep_broken: result.is_checked(112),
                 display_explorer: result.is_checked(113),
                 selected_only,
-                selected_names,
+                selected_indices,
                 password: password_rc.borrow().clone(),
             },
         );
@@ -7977,13 +8759,17 @@ fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
     unsafe {
         if let Some(password) = password_prompt(owner, "Enter password", true) {
             if password.is_empty() {
-                set_env(&[("RUSTAR_PASSWORD", None)]);
+                crate::set_password(None);
+                std::env::remove_var("RUSTAR_PASSWORD");
+                (*app).password_bound = None;
                 let mut s = crate::load_settings();
                 s.has_password = false;
                 let _ = crate::save_settings(&s);
                 info_box(owner, "Default password cleared.");
             } else {
-                set_env(&[("RUSTAR_PASSWORD", Some(password.as_str()))]);
+                crate::set_password(Some(password.clone()));
+                std::env::remove_var("RUSTAR_PASSWORD");
+                (*app).password_bound = (*app).archive.clone();
                 if set_default {
                     let mut s = crate::load_settings();
                     s.has_password = true;
@@ -8111,10 +8897,7 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             "System",
         ];
         spec.help_button = true;
-        // Unsupported settings disabled, not fake: reuse-password
-        // toggle, dictionary, estimate-first, reuse viewer, cascaded
-        // menus, menu icons, theme choice, wipe temp, priority.
-        spec.disabled_ids = vec![1006, 1103, 1105, 1404, 1505, 1506, 1603, 1704, 1801];
+        // All settings are implemented and persisted.
         spec.controls = vec![
             // General (0)
             label(0, 8, 2, 160, "Default archive format"),
@@ -8175,7 +8958,7 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             combo(1601, 6, 8, 12, 180, &["Automatic (by DPI)", "24 x 18", "32 x 24", "48 x 36", "64 x 48", "128 x 96"]),
             check(1602, 6, 8, 34, 300, "Show button labels"),
             label(6, 8, 52, 200, "Theme"),
-            combo(1603, 6, 8, 62, 180, &["Default theme"]),
+            combo(1603, 6, 8, 62, 180, &["Default theme", "Dark theme"]),
             label(6, 8, 82, 200, "Name encoding"),
             combo(1604, 6, 8, 92, 180, &["Autodetect", "UTF-8", "Windows-1252", "Windows-1256"]),
             // Security (7)
@@ -8235,7 +9018,7 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         initial.checked.insert(1506, flag("menu_icons"));
         initial.combo.insert(1601, get("toolbar_size_set").parse().unwrap_or(0));
         initial.checked.insert(1602, get("toolbar_labels") != "0");
-        initial.combo.insert(1603, 0);
+        initial.combo.insert(1603, if get("theme") == "dark" { 1 } else { 0 });
         initial.combo.insert(1604, match get("name_encoding").as_str() {
             "utf8" => 1,
             "cp1252" => 2,
@@ -8259,6 +9042,13 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             let owner = ctx.hwnd;
             match id {
+                1103 => {
+                    // Dictionary choice adjusts the level preset.
+                    let dict = ctx.combo_sel(1103).min(14);
+                    let level = dictionary_level(dict);
+                    ctx.set(1101, &level.to_string());
+                    ctx.set_combo(1002, level_index(level));
+                }
                 1005 | 1705 => {
                     password_dialog(app_ptr, ctx.hwnd, true);
                 }
@@ -8370,7 +9160,42 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             ("encrypt_names", flag(1703)),
             ("write_log", flag(1802)),
             ("history_size", &history_size),
+            ("reuse_password", flag(1006)),
+            ("dictionary", &result.combo_sel(1103).min(14).to_string()),
+            (
+                "dictionary_bytes",
+                &DICTIONARY_BYTES[result.combo_sel(1103).min(14)].to_string(),
+            ),
+            ("estimate_first", flag(1105)),
+            ("reuse_viewer", flag(1404)),
+            ("cascaded_menus", flag(1505)),
+            ("menu_icons", flag(1506)),
+            (
+                "theme",
+                if result.combo_sel(1603) == 1 {
+                    "dark"
+                } else {
+                    "default"
+                },
+            ),
+            ("wipe_temp", flag(1704)),
+            ("priority", &result.combo_sel(1801).min(2).to_string()),
         ]);
+        if !result.is_checked(1006) {
+            if let Some(bound) = &(*app).password_bound {
+                if (*app).archive.as_ref() != Some(bound) {
+                    crate::set_password(None);
+                    (*app).password_bound = None;
+                }
+            }
+        }
+        if let Err(e) = write_shell_registry_values() {
+            err_box((*app).hwnd, &e);
+        }
+        if let Err(e) = apply_priority() {
+            err_box((*app).hwnd, &e);
+        }
+        apply_settings_env(&s);
         // Apply view settings immediately.
         (*app).flat = result.is_checked(1301);
         extra_set(&[("flat_view", if (*app).flat { "1" } else { "0" })]);
@@ -8392,6 +9217,8 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         (*app).build_toolbar();
         (*app).layout();
         (*app).refresh_rows();
+        (*app).apply_theme_colors();
+        (*app).update_enablement();
         // Shell integration / associations (HKCU, per-user).
         if result.is_checked(1501) {
             integrate_shell(app, &result);
@@ -8455,6 +9282,9 @@ fn integrate_shell(app: *mut App, result: &DlgResult) {
                         Err(e) => failures.push(format!(".{ext}: {e}")),
                     }
                 }
+            }
+            if let Err(e) = write_shell_registry_values() {
+                failures.push(e);
             }
             if failures.is_empty() {
                 Ok("Shell integration updated.".to_string())
