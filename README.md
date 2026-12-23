@@ -1,5 +1,17 @@
 # RustRAR
 
+> **⚠️ DISCLAIMER**: This repository is **NOT** intended to bypass, abuse, or violate GitHub Actions Terms of Service. The Windows remote-access workflow in this repository is designed **SOLELY** for legitimate development purposes including:
+>
+> - Interactive debugging and troubleshooting of Windows-specific build failures
+> - Compiling projects that require GUI interaction or manual intervention
+> - Testing complex Windows applications that cannot be fully automated
+> - Validating build scripts and configurations when remote desktop access is needed for diagnosis
+> - Quick prototyping and experimentation on Windows environments
+>
+> **You should stop the VM at any time when your work is finished using the `Cancel Workflow` button in the running Actions, or else there is a risky chance of your account suspension due to abuse of free GitHub compute.**
+>
+> This tool is meant to be used **responsibly** for development workflows where automated CI/CD pipelines alone are insufficient. The author does not condone or support any misuse of GitHub Actions resources.
+
 Archive manager for ZIP, 7z, RAR, TAR and single-stream formats.
 Graphical shell and console commands follow the familiar RAR-style
 conventions, under RustRAR's name throughout: window titles, About,
