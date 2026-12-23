@@ -51,10 +51,14 @@ fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
         px[3] = 255;
     }
     let (w, h) = img.dimensions();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        img.as_raw(),
-    ))
+    let pixels: Vec<egui::Color32> = img
+        .pixels()
+        .map(|px| egui::Color32::from_rgb(px[0], px[1], px[2]))
+        .collect();
+    Some(egui::ColorImage {
+        size: [w as usize, h as usize],
+        pixels,
+    })
 }
 
 use crate::EntryInfo;
