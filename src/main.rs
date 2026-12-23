@@ -290,6 +290,8 @@ fn usage() {
         ("tl", "Set archive time to latest file time"),
         ("tn<time>", "Process files newer than period (e.g. 10d, 2h30m)"),
         ("to<time>", "Process files older than period"),
+        ("ts[m,c,a][+,-,1]", "Save or restore file time [modification,creation,access]"),
+        ("tsp", "Preserve source file access time while archiving"),
         ("u", "Update files"),
         ("v<size>[u]", "Create volumes with size in [bBkKmMgGtT] units"),
         ("ver[n]", "Keep previous file versions (name;1, name;2, ...)"),
@@ -729,6 +731,90 @@ fn ver_cap() -> Option<Option<u32>> {
 
 fn ver_active() -> bool {
     ver_cap().is_some()
+}
+
+/// -ts[m,c,a][+,-,1] / -tsp: save or restore file times
+/// (modification, creation, access). Default: modification only,
+/// matching RAR. Naming a kind adds it (`-tsa` = m+a); `-ts` alone
+/// means all three; a trailing `-` removes the named kinds (`-ts-`
+/// = none, `-tsm-` = no modification time); `+`/`1` are the RAR
+/// precision markers (times here are stored at 1-second precision,
+/// so both are accepted and equivalent). `-tsp` preserves the
+/// source files' access time while archiving. Multiple -ts
+/// switches accumulate, later ones win per kind. RUSTAR_TS holds
+/// "m,c,a,p" as 0/1 digits once any -ts switch was given.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TsConfig {
+    m: bool,
+    c: bool,
+    a: bool,
+    preserve_atime: bool,
+    specified: bool,
+}
+
+impl Default for TsConfig {
+    fn default() -> Self {
+        TsConfig { m: true, c: false, a: false, preserve_atime: false, specified: false }
+    }
+}
+
+fn ts_config() -> TsConfig {
+    match env::var("RUSTAR_TS") {
+        Ok(v) => {
+            let mut it = v.split(',').map(|s| s == "1");
+            TsConfig {
+                m: it.next().unwrap_or(true),
+                c: it.next().unwrap_or(false),
+                a: it.next().unwrap_or(false),
+                preserve_atime: it.next().unwrap_or(false),
+                specified: true,
+            }
+        }
+        Err(_) => TsConfig::default(),
+    }
+}
+
+/// Apply one `-ts...` switch (the part after "-ts") to `cfg`.
+fn apply_ts_switch(cfg: &mut TsConfig, rest: &str) -> io::Result<()> {
+    cfg.specified = true;
+    let (kinds, sign) = match rest.chars().last() {
+        Some('+') => (&rest[..rest.len() - 1], true),
+        Some('-') => (&rest[..rest.len() - 1], false),
+        Some('1') => (&rest[..rest.len() - 1], true),
+        _ => (rest, true),
+    };
+    if kinds.is_empty() {
+        cfg.m = sign;
+        cfg.c = sign;
+        cfg.a = sign;
+        return Ok(());
+    }
+    for ch in kinds.chars() {
+        match ch {
+            'm' => cfg.m = sign,
+            'c' => cfg.c = sign,
+            'a' => cfg.a = sign,
+            // -tsp: preserve source access time; a trailing '-'
+            // (-tsp-) turns preservation back off.
+            'p' => cfg.preserve_atime = sign,
+            _ => {
+                return Err(bad(&format!(
+                    "bad -ts switch -ts{rest} (use -ts[m,c,a][+,-,1] or -tsp)"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn store_ts_config(cfg: &TsConfig) {
+    env::set_var(
+        "RUSTAR_TS",
+        format!(
+            "{},{},{},{}",
+            cfg.m as u8, cfg.c as u8, cfg.a as u8, cfg.preserve_atime as u8
+        ),
+    );
 }
 
 /// Split `name;3` into ("name", 3). A trailing `;` plus digits only;
@@ -1788,7 +1874,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
                     | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-id", "-ilog", "-ri", "-w", "-si", "-op"]
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
@@ -2009,6 +2095,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_ED", "1");
         } else if a == "-tl" {
             env::set_var("RUSTAR_TL", "1");
+        } else if let Some(rest) = a.strip_prefix("-ts") {
+            // -ts[m,c,a][+,-,1] / -tsp: accumulate across switches.
+            let mut cfg = ts_config();
+            apply_ts_switch(&mut cfg, rest)?;
+            store_ts_config(&cfg);
         } else if a == "-df" {
             env::set_var("RUSTAR_DF", "1");
         } else if a == "-cl" {
@@ -2264,6 +2355,23 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 | "sfx" | "s" | "x" | "extract" | "e" | "extract-here" | "extract-to"
         ) {
             return Err(bad("-ver only applies when archiving (a/m/u/f) or extracting (x/e)"));
+        }
+    }
+    if ts_config().specified {
+        if env::var("RUSTAR_SO").is_ok_and(|v| v == "1") {
+            return Err(bad("-ts cannot be combined with -so (stdout has no file times)"));
+        }
+        if !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+                | "sfx" | "s" | "x" | "extract" | "e" | "extract-here" | "extract-to"
+        ) {
+            return Err(bad("-ts only applies when archiving (a/m/u/f) or extracting (x/e)"));
+        }
+        if ts_config().preserve_atime
+            && matches!(args[0].as_str(), "x" | "extract" | "e" | "extract-here" | "extract-to")
+        {
+            return Err(bad("-tsp only applies when archiving (a/m/u/f)"));
         }
     }
     // Commands with attached parameters: rr[N], rv[N], i[par]=<str>,
@@ -2646,6 +2754,87 @@ fn set_mtime(path: &Path, unix_secs: i64) {
         let _ = f.set_modified(when);
     } else if let Ok(f) = File::open(path) {
         let _ = f.set_modified(when);
+    }
+}
+
+/// -ts on extraction: restore the enabled time kinds from the
+/// archive. Default restores modification only; -tsa also restores
+/// access, -tsc creation (Windows only, Unix cannot set it), and
+/// -tsm-/-ts- leaves the extracted file's current time alone.
+/// Kinds the archive did not store (0) are skipped.
+fn apply_entry_times(path: &Path, mtime: i64, ctime: i64, atime: i64) {
+    let ts = ts_config();
+    if ts.c && ctime > 0 {
+        set_creation_time(path, ctime);
+    }
+    let want_m = ts.m && mtime > 0;
+    let want_a = ts.a && atime > 0;
+    if !want_m && !want_a {
+        return;
+    }
+    let to_time = |secs: i64| {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
+    };
+    // set_times sets both kinds at once; preserve whichever kind is
+    // not being restored from the file's current metadata.
+    let current = fs::metadata(path).ok();
+    let mut times = std::fs::FileTimes::new();
+    if want_a {
+        times = times.set_accessed(to_time(atime));
+    } else if let Some(t) = current.as_ref().and_then(|m| m.accessed().ok()) {
+        times = times.set_accessed(t);
+    }
+    if want_m {
+        times = times.set_modified(to_time(mtime));
+    } else if let Some(t) = current.as_ref().and_then(|m| m.modified().ok()) {
+        times = times.set_modified(t);
+    }
+    if let Ok(f) = OpenOptions::new().write(true).open(path) {
+        let _ = f.set_times(times);
+    } else if let Ok(f) = File::open(path) {
+        let _ = f.set_times(times);
+    }
+}
+
+/// Set a file's creation time (-tsc restore). Windows only; other
+/// platforms have no creation-time setter, as in RAR for Unix.
+fn set_creation_time(path: &Path, unix_secs: i64) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        extern "system" {
+            fn SetFileTime(
+                file: isize,
+                creation: *const FileTime,
+                access: *const FileTime,
+                write: *const FileTime,
+            ) -> i32;
+        }
+        if unix_secs <= 0 {
+            return;
+        }
+        let raw = ((unix_secs as u64) + 11644473600) * 10_000_000;
+        let ft = FileTime { low: raw as u32, high: (raw >> 32) as u32 };
+        if let Ok(f) = OpenOptions::new().write(true).open(path) {
+            unsafe {
+                SetFileTime(
+                    f.as_raw_handle() as isize,
+                    &ft,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, unix_secs);
     }
 }
 
@@ -3364,6 +3553,9 @@ struct ZipCdRecord {
     crc: u32,
     modified: String,
     mtime: i64,
+    /// -tsc/-tsa times from the 0x5455 extra field, 0 = not stored.
+    ctime: i64,
+    atime: i64,
     local_off: u64,
     method: u16,
     mode: u32,
@@ -3514,11 +3706,17 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             return Err(bad("corrupt ZIP: AES method/extra mismatch"));
         }
         let mut e = 0usize;
+        let mut ts_times: (Option<i64>, Option<i64>, Option<i64>) = (None, None, None);
+        let mut ts_present = false;
         while e + 4 <= extra.len() {
             let tag = u16::from_le_bytes([extra[e], extra[e + 1]]);
             let sz = u16::from_le_bytes([extra[e + 2], extra[e + 3]]) as usize;
             if e + 4 + sz > extra.len() {
                 return Err(bad("corrupt ZIP: extra field overruns central directory entry"));
+            }
+            if tag == 0x5455 {
+                ts_present = true;
+                ts_times = parse_zip_ts_extra(&extra[e + 4..e + 4 + sz]);
             }
             if tag == 0x0001 {
                 let mut q = e + 4;
@@ -3564,7 +3762,16 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             name_bytes,
             crc,
             modified: fmt_dos_time(dtime, ddate),
-            mtime: dos_to_unix(dtime, ddate),
+            // The 0x5455 extra is authoritative when present: no
+            // mtime bit there means -tsm- omitted it (DOS holds the
+            // epoch placeholder), not a real 1980 mtime.
+            mtime: if ts_present {
+                ts_times.0.unwrap_or(0)
+            } else {
+                dos_to_unix(dtime, ddate)
+            },
+            ctime: ts_times.2.unwrap_or(0),
+            atime: ts_times.1.unwrap_or(0),
             local_off,
             method,
             mode: ext_attrs >> 16,
@@ -3588,6 +3795,9 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
     // flipped signature/method/name/CRC/size byte must fail listing
     // instead of listing cleanly and only failing at extraction.
     let mut intervals: Vec<(u64, u64)> = Vec::new();
+    // -tsc/-tsa times from local headers (central bodies from other
+    // tools carry only the mtime), merged into the records below.
+    let mut local_ts: Vec<(Option<i64>, Option<i64>, Option<i64>)> = Vec::new();
     for rec in &out {
         let mut hdr = [0u8; 30];
         f.seek(SeekFrom::Start(eocd.offset + rec.local_off))
@@ -3636,6 +3846,20 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         if (rec.method == 99) != local_aes.is_some() {
             return Err(bad("corrupt ZIP: local AES method/extra mismatch"));
         }
+        let mut ts = (None, None, None);
+        let mut e = 0usize;
+        while e + 4 <= lextra.len() {
+            let tag = u16le(&lextra, e);
+            let sz = u16le(&lextra, e + 2) as usize;
+            if e + 4 + sz > lextra.len() {
+                break;
+            }
+            if tag == 0x5455 {
+                ts = parse_zip_ts_extra(&lextra[e + 4..e + 4 + sz]);
+            }
+            e += 4 + sz;
+        }
+        local_ts.push(ts);
         let data_start = rec.local_off + 30 + lname_len as u64 + lextra_len as u64;
         let data_end = match data_start.checked_add(rec.comp) {
             Some(end) if end <= eocd.cd_off => end,
@@ -3679,6 +3903,14 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
     intervals.sort_unstable();
     if intervals.windows(2).any(|w| w[1].0 < w[0].1) {
         return Err(bad("corrupt ZIP: overlapping entry records"));
+    }
+    for (rec, ts) in out.iter_mut().zip(local_ts.iter()) {
+        if rec.atime == 0 {
+            rec.atime = ts.1.unwrap_or(0);
+        }
+        if rec.ctime == 0 {
+            rec.ctime = ts.2.unwrap_or(0);
+        }
     }
     Ok(out)
 }
@@ -4328,7 +4560,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
     fs::create_dir_all(&dest)
         .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
     let mut stats = Stats::default();
-    let mut dir_modes: Vec<(PathBuf, u32, i64)> = Vec::new();
+    let mut dir_modes: Vec<(PathBuf, u32, i64, i64, i64)> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
     match format {
         Format::Zip => {
@@ -4390,7 +4622,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                     if rec.is_dir {
                         fs::create_dir_all(&target)?;
                         if target != dest {
-                            dir_modes.push((target, rec.mode, rec.mtime));
+                            dir_modes.push((target, rec.mode, rec.mtime, rec.ctime, rec.atime));
                         }
                         return Ok(true);
                     }
@@ -4427,7 +4659,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                     }
                     drop(out);
                     apply_mode(&target, rec.mode);
-                    set_mtime(&target, rec.mtime);
+                    apply_entry_times(&target, rec.mtime, rec.ctime, rec.atime);
                     println!("{}", target.display());
                     Ok(true)
                 })();
@@ -4456,8 +4688,21 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                 let mode = if entry.has_windows_attributes {
                     entry.windows_attributes >> 16
                 } else { 0 };
+                let filetime_unix = |raw: u64| {
+                    ((raw / 10_000_000).saturating_sub(11644473600)) as i64
+                };
                 let mtime = if entry.has_last_modified_date {
-                    ((entry.last_modified_date().to_raw() / 10_000_000).saturating_sub(11644473600)) as i64
+                    filetime_unix(entry.last_modified_date().to_raw())
+                } else {
+                    0
+                };
+                let ctime = if entry.has_creation_date {
+                    filetime_unix(entry.creation_date().to_raw())
+                } else {
+                    0
+                };
+                let atime = if entry.has_access_date {
+                    filetime_unix(entry.access_date().to_raw())
                 } else {
                     0
                 };
@@ -4470,7 +4715,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                     if entry.is_directory() {
                         fs::create_dir_all(&target)?;
                         if target != *dest_ref {
-                            dir_modes_ref.push((target, mode, mtime));
+                            dir_modes_ref.push((target, mode, mtime, ctime, atime));
                         }
                         copy_cancel(r, &mut io::sink())?;
                     } else if mode & 0o170000 == 0o120000 {
@@ -4503,7 +4748,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                         }
                         drop(out);
                         apply_mode(&target, mode);
-                        set_mtime(&target, mtime);
+                        apply_entry_times(&target, mtime, ctime, atime);
                         println!("{}", target.display());
                     }
                     Ok(true)
@@ -4600,6 +4845,13 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                 }
                 let mode = e.header().mode().unwrap_or(0);
                 let mtime = e.header().mtime().unwrap_or(0) as i64;
+                let (ctime, atime) = match e.header().as_gnu() {
+                    Some(gnu) => (
+                        gnu.ctime().unwrap_or(0) as i64,
+                        gnu.atime().unwrap_or(0) as i64,
+                    ),
+                    None => (0, 0),
+                };
                 let result = (|| -> io::Result<bool> {
                     let target = target_for(&dest, &name, keep_paths, etype.is_dir())?;
                     if !etype.is_dir() && !claim_target(&mut seen_targets, &target, &name) {
@@ -4608,7 +4860,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                     if etype.is_dir() {
                         fs::create_dir_all(&target)?;
                         if target != dest {
-                            dir_modes.push((target, mode, mtime));
+                            dir_modes.push((target, mode, mtime, ctime, atime));
                         }
                     } else {
                         let Some(target) = resolve_target(&target)? else {
@@ -4632,7 +4884,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                         }
                         drop(out);
                         apply_mode(&target, mode);
-                        set_mtime(&target, mtime);
+                        apply_entry_times(&target, mtime, ctime, atime);
                         println!("{}", target.display());
                     }
                     Ok(true)
@@ -4682,10 +4934,10 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         }
     }
     // apply directory modes deepest-first so read-only dirs don't block children
-    dir_modes.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
-    for (p, mode, mtime) in dir_modes {
+    dir_modes.sort_by_key(|(p, _, _, _, _)| std::cmp::Reverse(p.components().count()));
+    for (p, mode, mtime, ctime, atime) in dir_modes {
         apply_mode(&p, mode);
-        set_mtime(&p, mtime);
+        apply_entry_times(&p, mtime, ctime, atime);
     }
     stats.finish("extract")
 }
@@ -4698,6 +4950,11 @@ struct CollectEntry {
     is_dir: bool,
     mode: u32,
     mtime: i64,
+    /// -tsc/-tsa: creation / last-access times (unix seconds, 0 =
+    /// unknown). Always collected; writers store them only when the
+    /// matching -ts kind is enabled.
+    ctime: i64,
+    atime: i64,
     link_target: Option<String>,
     /// -oh: archive name of the first entry with the same inode;
     /// this entry is stored as a hard link to it (TAR/RAR only).
@@ -4876,7 +5133,8 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         } else {
             (disk_mode(&disk), disk_mtime_unix(&disk))
         };
-        out.push(CollectEntry { disk, name, is_dir, mode, mtime, link_target, hard_link: None });
+        let (ctime, atime) = disk_ctime_atime(&disk, link_target.is_some());
+        out.push(CollectEntry { disk, name, is_dir, mode, mtime, ctime, atime, link_target, hard_link: None });
     }
 
     // Iterative walker (deep trees cannot overflow the stack). Loop
@@ -5064,7 +5322,41 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
     if let Some(latest) = out.iter().filter(|e| !e.is_dir).map(|e| e.mtime).max() {
         env::set_var("RUSTAR_TL_MTIME", latest.to_string());
     }
+    // -tsp: remember source access times; reading the files during
+    // archiving bumps them, restore_tsp_sources puts them back.
+    if ts_config().preserve_atime {
+        if let Ok(mut stash) = TSP_SOURCES.lock() {
+            for e in out.iter().filter(|e| !e.is_dir && e.link_target.is_none()) {
+                stash.push((e.disk.clone(), e.mtime, e.atime));
+            }
+        }
+    }
     Ok(out)
+}
+
+/// -tsp source (path, mtime, atime) collected for restoration.
+static TSP_SOURCES: std::sync::Mutex<Vec<(PathBuf, i64, i64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// -tsp: put back the source files' original access times after
+/// archiving read them. No-op when -tsp was not given.
+fn restore_tsp_sources() {
+    let Ok(mut stash) = TSP_SOURCES.lock() else { return };
+    for (path, mtime, atime) in stash.drain(..) {
+        if atime <= 0 {
+            continue;
+        }
+        let to_time = |secs: i64| {
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
+        };
+        let mut times = std::fs::FileTimes::new().set_accessed(to_time(atime));
+        if mtime > 0 {
+            times = times.set_modified(to_time(mtime));
+        }
+        if let Ok(f) = OpenOptions::new().write(true).open(&path) {
+            let _ = f.set_times(times);
+        }
+    }
 }
 
 fn check_create_target(archive: &Path) -> io::Result<()> {
@@ -5122,6 +5414,7 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     env::set_var("RUSTAR_POST_ACTIVE", "1");
     let built = create_archive_inner(archive, inputs);
     env::remove_var("RUSTAR_POST_ACTIVE");
+    restore_tsp_sources();
     built?;
     post_create(archive)?;
     // -tl: archive time = latest archived file time. With an SFX
@@ -5518,9 +5811,9 @@ fn zip_method() -> io::Result<zip::CompressionMethod> {
     }
 }
 
-fn zip_base_options() -> io::Result<zip::write::SimpleFileOptions> {
+fn zip_base_options() -> io::Result<zip::write::FullFileOptions<'static>> {
     let method = zip_method()?;
-    let options = zip::write::SimpleFileOptions::default().compression_method(method);
+    let options = zip::write::FullFileOptions::default().compression_method(method);
     // The zip crate rejects a level for Stored (and validates ranges for
     // others); only deflate takes our 0-9 level directly.
     Ok(if method == zip::CompressionMethod::Deflated {
@@ -5556,14 +5849,90 @@ fn dos_datetime_unix(unix: i64) -> (u16, u16) {
     (time as u16, date as u16)
 }
 
-/// ZIP writer options carrying the entry's mode and mtime. The
+/// DOS (time, date) for an entry being archived: the mtime, or the
+/// DOS epoch (1980-01-01) when -tsm- omits modification times.
+fn entry_dos_time(entry: &CollectEntry) -> (u16, u16) {
+    if ts_config().m {
+        dos_datetime_unix(entry.mtime)
+    } else {
+        (0, (1 << 5) | 1)
+    }
+}
+
+/// ZIP extended-timestamp extra field (0x5455) body for -tsc/-tsa:
+/// flags byte (bit0 mtime, bit1 atime, bit2 ctime) then one u32
+/// unix time per set bit. None when no creation/access time is
+/// being stored (the DOS time already carries the mtime).
+fn zip_ts_extra_body(entry: &CollectEntry) -> Option<Vec<u8>> {
+    let ts = ts_config();
+    let mut flags = 0u8;
+    let mut body = vec![0u8];
+    let mut push = |bit: u8, value: i64, body: &mut Vec<u8>| {
+        if value > 0 {
+            flags |= bit;
+            body.extend_from_slice(&(value.min(u32::MAX as i64) as u32).to_le_bytes());
+        }
+    };
+    // Values must follow flag-bit order: mtime, atime, ctime.
+    let mut values = Vec::new();
+    if ts.m {
+        push(0x01, entry.mtime, &mut values);
+    }
+    if ts.a {
+        push(0x02, entry.atime, &mut values);
+    }
+    if ts.c {
+        push(0x04, entry.ctime, &mut values);
+    }
+    if flags & 0x06 == 0 {
+        return None;
+    }
+    body[0] = flags;
+    body.extend_from_slice(&values);
+    Some(body)
+}
+
+/// Full 0x5455 extra field (tag + size + body) for manual writers.
+fn zip_ts_extra_field(entry: &CollectEntry) -> Vec<u8> {
+    match zip_ts_extra_body(entry) {
+        Some(body) => {
+            let mut out = Vec::with_capacity(body.len() + 4);
+            out.extend_from_slice(&0x5455u16.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Parse a 0x5455 extra body into (mtime, atime, ctime); kinds the
+/// flags omit, or that a short central-directory body does not
+/// carry, stay None.
+fn parse_zip_ts_extra(body: &[u8]) -> (Option<i64>, Option<i64>, Option<i64>) {
+    let Some(&flags) = body.first() else {
+        return (None, None, None);
+    };
+    let mut pos = 1usize;
+    let mut take = |bit: u8| -> Option<i64> {
+        if flags & bit == 0 {
+            return None;
+        }
+        let v = body.get(pos..pos + 4)?;
+        pos += 4;
+        Some(u32::from_le_bytes(v.try_into().unwrap()) as i64)
+    };
+    (take(0x01), take(0x02), take(0x04))
+}
+
+/// ZIP writer options carrying the entry's mode and times. The
 /// lifetime ties AES options to the caller's password String, so the
 /// password is never leaked to 'static to satisfy the zip crate.
 fn zip_entry_options<'a>(
-    base: zip::write::FileOptions<'a, ()>,
+    base: zip::write::FileOptions<'a, zip::write::ExtendedFileOptions>,
     entry: &CollectEntry,
-) -> zip::write::FileOptions<'a, ()> {
-    let (time, date) = dos_datetime_unix(entry.mtime);
+) -> zip::write::FileOptions<'a, zip::write::ExtendedFileOptions> {
+    let (time, date) = entry_dos_time(entry);
     // large_file (ZIP64 extra) when this entry alone can cross 4 GiB;
     // the crate adds the ZIP64 EOCD itself for counts/offsets.
     let large = !entry.is_dir
@@ -5575,10 +5944,15 @@ fn zip_entry_options<'a>(
             entry.mode & 0o7777
         })
         .large_file(large);
-    match zip::DateTime::try_from((date, time)) {
+    let mut options = match zip::DateTime::try_from((date, time)) {
         Ok(dt) => options.last_modified_time(dt),
         Err(_) => options,
+    };
+    // -tsc/-tsa: extended-timestamp extra field (local + central).
+    if let Some(body) = zip_ts_extra_body(entry) {
+        let _ = options.add_extra_data(0x5455, body.into_boxed_slice(), false);
     }
+    options
 }
 
 /// Parallel ZIP creation: entries are deflated on worker threads, then
@@ -5631,6 +6005,7 @@ fn create_zip_parallel(
         data: Vec<u8>, // compressed (deflate) or stored bytes
         dos_time: u16,
         dos_date: u16,
+        extra: Vec<u8>, // -tsc/-tsa extended-timestamp field
     }
 
     fn dos_datetime(unix: i64) -> (u16, u16) {
@@ -5654,7 +6029,7 @@ fn create_zip_parallel(
     }
 
     let prepare = |entry: &CollectEntry| -> io::Result<Prepared> {
-        let (dos_time, dos_date) = dos_datetime(entry.mtime);
+        let (dos_time, dos_date) = if ts_config().m { dos_datetime(entry.mtime) } else { (0, (1 << 5) | 1) };
         if entry.is_dir {
             return Ok(Prepared {
                 name: format!("{}/", entry.name.trim_end_matches('/')),
@@ -5665,6 +6040,7 @@ fn create_zip_parallel(
                 data: Vec::new(),
                 dos_time,
                 dos_date,
+                extra: zip_ts_extra_field(entry),
             });
         }
         let raw = fs::read(&entry.disk)?;
@@ -5688,6 +6064,7 @@ fn create_zip_parallel(
             data,
             dos_time,
             dos_date,
+            extra: zip_ts_extra_field(entry),
         })
     };
 
@@ -5727,11 +6104,12 @@ fn create_zip_parallel(
         hdr.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
         hdr.extend_from_slice(&(p.raw_size as u32).to_le_bytes());
         hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        hdr.extend_from_slice(&(p.extra.len() as u16).to_le_bytes());
         out.write_all(&hdr)?;
         out.write_all(name)?;
+        out.write_all(&p.extra)?;
         out.write_all(&p.data)?;
-        offset += 30 + name.len() as u64 + p.data.len() as u64;
+        offset += 30 + name.len() as u64 + p.extra.len() as u64 + p.data.len() as u64;
     }
     let cd_start = offset;
     for (local_offset, p) in &central {
@@ -5749,7 +6127,7 @@ fn create_zip_parallel(
         hdr.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
         hdr.extend_from_slice(&(p.raw_size as u32).to_le_bytes());
         hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        hdr.extend_from_slice(&0u16.to_le_bytes()); // extra
+        hdr.extend_from_slice(&(p.extra.len() as u16).to_le_bytes());
         hdr.extend_from_slice(&0u16.to_le_bytes()); // comment
         hdr.extend_from_slice(&0u16.to_le_bytes()); // disk
         hdr.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
@@ -5757,7 +6135,8 @@ fn create_zip_parallel(
         hdr.extend_from_slice(&(*local_offset as u32).to_le_bytes());
         out.write_all(&hdr)?;
         out.write_all(name)?;
-        offset += 46 + name.len() as u64;
+        out.write_all(&p.extra)?;
+        offset += 46 + name.len() as u64 + p.extra.len() as u64;
     }
     let mut eocd = Vec::with_capacity(22);
     eocd.extend_from_slice(b"PK\x05\x06");
@@ -6021,7 +6400,7 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     let mut offset: u64 = 0;
     for entry in entries {
         check_cancel()?;
-        let (dos_time, dos_date) = dos_datetime_unix(entry.mtime);
+        let (dos_time, dos_date) = entry_dos_time(entry);
         let name = if entry.is_dir {
             format!("{}/", entry.name.trim_end_matches('/'))
         } else {
@@ -6098,6 +6477,7 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             local_extra.extend_from_slice(&stored_comp.to_le_bytes());
         }
         aes_extra(&mut local_extra);
+        local_extra.extend_from_slice(&zip_ts_extra_field(entry));
         let clamp32 = |v: u64| v.min(0xFFFF_FFFF) as u32;
         let mut hdr = Vec::with_capacity(30);
         hdr.extend_from_slice(b"PK\x03\x04");
@@ -6153,6 +6533,7 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             cd_extra.extend_from_slice(&cd_zip64_vals);
         }
         aes_extra(&mut cd_extra);
+        cd_extra.extend_from_slice(&zip_ts_extra_field(entry));
         let mut cd = Vec::with_capacity(46 + name.len() + cd_extra.len());
         cd.extend_from_slice(b"PK\x01\x02");
         cd.extend_from_slice(&((3u16 << 8) | 63).to_le_bytes());
@@ -6284,7 +6665,7 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
     };
     for entry in entries {
         check_cancel()?;
-        let mut options = zip_entry_options(base_options, entry);
+        let mut options = zip_entry_options(base_options.clone(), entry);
         if !entry.is_dir && store_type_matches(&entry.name) {
             // -ms: store this type without compression.
             options = options
@@ -6357,11 +6738,22 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             entry.mode & 0o7777
         }) << 16)
             | if entry.is_dir { 0x10 } else { 0 };
-        if entry.mtime > 0 {
-            // Preserve the source/staged mtime, not the staging time.
-            e.has_last_modified_date = true;
-            e.last_modified_date =
-                (((entry.mtime as u64) + 11644473600) * 10_000_000).into();
+        // -ts: from_path stamps all three dates from the disk file;
+        // keep only the enabled kinds, with the collected (source/
+        // staged) values rather than the staging file's.
+        let ts = ts_config();
+        let filetime = |secs: i64| (((secs as u64) + 11644473600) * 10_000_000).into();
+        e.has_last_modified_date = ts.m && entry.mtime > 0;
+        if e.has_last_modified_date {
+            e.last_modified_date = filetime(entry.mtime);
+        }
+        e.has_creation_date = ts.c && entry.ctime > 0;
+        if e.has_creation_date {
+            e.creation_date = filetime(entry.ctime);
+        }
+        e.has_access_date = ts.a && entry.atime > 0;
+        if e.has_access_date {
+            e.access_date = filetime(entry.atime);
         }
         e
     };
@@ -6500,7 +6892,18 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
         // stamps the staging file's metadata on update rebuilds).
         let mut header = tar::Header::new_gnu();
         header.set_mode(entry.mode & 0o7777);
-        header.set_mtime(entry.mtime.max(0) as u64);
+        // -ts: GNU header carries atime/ctime beside the mtime;
+        // kinds not enabled are stored as 0 / omitted.
+        let ts = ts_config();
+        header.set_mtime(if ts.m { entry.mtime.max(0) as u64 } else { 0 });
+        if let Some(gnu) = header.as_gnu_mut() {
+            if ts.a && entry.atime > 0 {
+                gnu.set_atime(entry.atime as u64);
+            }
+            if ts.c && entry.ctime > 0 {
+                gnu.set_ctime(entry.ctime as u64);
+            }
+        }
         if entry.is_dir {
             header.set_entry_type(tar::EntryType::Directory);
             header.set_size(0);
@@ -6651,6 +7054,10 @@ pub struct EntryInfo {
     pub crc: Option<u32>,
     pub mode: u32,
     pub mtime: i64,
+    /// Creation / last-access times when the archive stores them
+    /// (-tsc/-tsa), unix seconds, 0 = not stored.
+    pub ctime: i64,
+    pub atime: i64,
     /// Symlink/hard-link target when the format stores it in the
     /// header (TAR, RAR5 redirection). ZIP/7z store it as entry
     /// content instead: mode carries the symlink type bits and
@@ -6674,6 +7081,8 @@ impl EntryInfo {
             crc: None,
             mode: 0,
             mtime: 0,
+            ctime: 0,
+            atime: 0,
             link_target: None,
             hard_link: false,
         }
@@ -6765,6 +7174,8 @@ fn list_entry_infos_inner(
                     crc: Some(r.crc),
                     mode: r.mode,
                     mtime: r.mtime,
+                    ctime: r.ctime,
+                    atime: r.atime,
                     link_target: None,
                     hard_link: false,
                 });
@@ -6805,8 +7216,21 @@ fn list_entry_infos_inner(
                 if is_sevenz_pad(entry.name()) {
                     continue; // -hp header padding, not a real entry
                 }
+                let filetime_unix = |raw: u64| {
+                    ((raw / 10_000_000).saturating_sub(11644473600)) as i64
+                };
                 let mtime = if entry.has_last_modified_date {
-                    ((entry.last_modified_date().to_raw() / 10_000_000).saturating_sub(11644473600)) as i64
+                    filetime_unix(entry.last_modified_date().to_raw())
+                } else {
+                    0
+                };
+                let ctime = if entry.has_creation_date {
+                    filetime_unix(entry.creation_date().to_raw())
+                } else {
+                    0
+                };
+                let atime = if entry.has_access_date {
+                    filetime_unix(entry.access_date().to_raw())
                 } else {
                     0
                 };
@@ -6826,6 +7250,8 @@ fn list_entry_infos_inner(
                         0
                     },
                     mtime,
+                    ctime,
+                    atime,
                     link_target: None,
                     hard_link: false,
                 });
@@ -6836,6 +7262,15 @@ fn list_entry_infos_inner(
             for (index, e) in ar.entries()?.enumerate() {
                 let e = e?;
                 let mtime = e.header().mtime().unwrap_or(0) as i64;
+                // -tsc/-tsa live in the GNU header's atime/ctime
+                // fields; other header flavors reuse those bytes.
+                let (ctime, atime) = match e.header().as_gnu() {
+                    Some(gnu) => (
+                        gnu.ctime().unwrap_or(0) as i64,
+                        gnu.atime().unwrap_or(0) as i64,
+                    ),
+                    None => (0, 0),
+                };
                 let etype = e.header().entry_type();
                 let perm = e.header().mode().unwrap_or(0) & 0o7777;
                 out.push(EntryInfo {
@@ -6857,6 +7292,8 @@ fn list_entry_infos_inner(
                         perm
                     },
                     mtime,
+                    ctime,
+                    atime,
                     link_target: e
                         .link_name_bytes()
                         .map(|b| decode_raw_name(&b)),
@@ -6867,11 +7304,13 @@ fn list_entry_infos_inner(
         Format::Rar => {
             rar_check_complete(path)?;
             let link_targets = rar5_link_targets(path);
+            let entry_times = rar5_entry_times(path);
             let archive = rar_open_listing(path)?;
             for (index, e) in archive.into_iter().enumerate() {
                 let e = e.map_err(io::Error::other)?;
                 let name = decode_raw_name(&os_bytes(e.filename.as_os_str())).replace('\\', "/");
                 let link = link_targets.get(&name).cloned();
+                let times = entry_times.get(&name).copied();
                 out.push(EntryInfo {
                     index,
                     hard_link: link.as_ref().is_some_and(|(_, hard)| *hard),
@@ -6883,7 +7322,17 @@ fn list_entry_infos_inner(
                     modified: fmt_dos_time((e.file_time & 0xffff) as u16, (e.file_time >> 16) as u16),
                     crc: Some(e.file_crc),
                     mode: rar_full_mode(e.file_attr),
-                    mtime: dos_to_unix((e.file_time & 0xffff) as u16, (e.file_time >> 16) as u16),
+                    // The time record is authoritative when present
+                    // (no mtime there = -tsm- omitted it).
+                    mtime: match times {
+                        Some((m, _, _)) => m,
+                        None => dos_to_unix(
+                            (e.file_time & 0xffff) as u16,
+                            (e.file_time >> 16) as u16,
+                        ),
+                    },
+                    ctime: times.map(|(_, c, _)| c).unwrap_or(0),
+                    atime: times.map(|(_, _, a)| a).unwrap_or(0),
                 });
             }
             if out.is_empty() {
@@ -7267,10 +7716,11 @@ fn rar_extract(
     dest: &Path,
     keep_paths: bool,
     stats: &mut Stats,
-    dir_modes: &mut Vec<(PathBuf, u32, i64)>,
+    dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<String>,
 ) -> io::Result<()> {
     let link_targets = rar5_link_targets(path);
+    let entry_times = rar5_entry_times(path);
     // Option so cancel/break paths that abandon the handle still
     // type-check: each iteration takes it, branches put the next back.
     let mut archive = Some(rar_open(path)?);
@@ -7296,16 +7746,26 @@ fn rar_extract(
         let unpacked_size = entry.unpacked_size;
         let mode = rar_mode(entry.file_attr);
         let full_mode = rar_full_mode(entry.file_attr);
-        let mtime = dos_to_unix(
-            (entry.file_time & 0xffff) as u16,
-            (entry.file_time >> 16) as u16,
-        );
+        // The RAR5 time record is authoritative when present
+        // (no mtime there = -tsm- omitted it); UnRAR only exposes
+        // the DOS mtime.
+        let (mtime, ctime, atime) = match entry_times.get(&name) {
+            Some(&(m, c, a)) => (m, c, a),
+            None => (
+                dos_to_unix(
+                    (entry.file_time & 0xffff) as u16,
+                    (entry.file_time >> 16) as u16,
+                ),
+                0,
+                0,
+            ),
+        };
         if is_dir {
             let result = (|| -> io::Result<()> {
                 let target = target_for(dest, &name, keep_paths, true)?;
                 fs::create_dir_all(&target)?;
                 if target != dest {
-                    dir_modes.push((target, mode, mtime));
+                    dir_modes.push((target, mode, mtime, ctime, atime));
                 }
                 Ok(())
             })();
@@ -7436,7 +7896,7 @@ fn rar_extract(
                         }
                         drop(out);
                         apply_mode(&target, mode);
-                        set_mtime(&target, mtime);
+                        apply_entry_times(&target, mtime, ctime, atime);
                         println!("{}", target.display());
                         Ok(true)
                     })();
@@ -7687,6 +8147,7 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     let (tmp, tmp_file) = unique_temp_file("rustrar-sfx-payload", ".zip")?;
     drop(tmp_file);
     let payload_result = create_zip_entries(&tmp, &entries);
+    restore_tsp_sources();
     if let Err(e) = payload_result {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -9337,7 +9798,7 @@ fn append_zip_entry(
         || (!lzma && (compression_level() == 0 || method().as_deref() == Some("store")));
     let pw = password();
     let encrypted = pw.is_some() && !entry.is_dir;
-    let (dos_time, dos_date) = dos_datetime_unix(entry.mtime);
+    let (dos_time, dos_date) = entry_dos_time(entry);
     let name = if entry.is_dir {
         format!("{}/", entry.name.trim_end_matches('/'))
     } else {
@@ -9453,6 +9914,7 @@ fn append_zip_entry(
         local_extra.extend_from_slice(&stored_comp.to_le_bytes());
     }
     aes_extra(&mut local_extra);
+    local_extra.extend_from_slice(&zip_ts_extra_field(entry));
     // CD ZIP64 extra: one value per sentinel field, spec order.
     let mut cd_extra: Vec<u8> = Vec::new();
     let mut cd_vals: Vec<u8> = Vec::new();
@@ -9471,6 +9933,7 @@ fn append_zip_entry(
         cd_extra.extend_from_slice(&cd_vals);
     }
     aes_extra(&mut cd_extra);
+    cd_extra.extend_from_slice(&zip_ts_extra_field(entry));
     let clamp32 = |v: u64| v.min(0xFFFF_FFFF) as u32;
     let mut written: u64 = 0;
     let mut hdr = Vec::with_capacity(30);
@@ -9654,6 +10117,30 @@ fn disk_mtime_unix(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+fn system_time_unix(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// (ctime, atime) of a disk path for -tsc/-tsa, unix seconds,
+/// 0 when the platform/filesystem does not report them. Symlinks
+/// report their own times, not the target's.
+fn disk_ctime_atime(path: &Path, link: bool) -> (i64, i64) {
+    let meta = if link {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    };
+    match meta {
+        Ok(m) => (
+            m.created().map(system_time_unix).unwrap_or(0),
+            m.accessed().map(system_time_unix).unwrap_or(0),
+        ),
+        Err(_) => (0, 0),
+    }
+}
+
 /// `u` update: add files that are new or newer than the archived copy.
 /// `f` freshen: only replace entries already in the archive when newer.
 pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Result<()> {
@@ -9835,7 +10322,7 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
                 zip.raw_copy_file(entry).map_err(io::Error::other)?;
             }
             for entry in &to_add {
-                let options = zip_entry_options(base_options, entry);
+                let options = zip_entry_options(base_options.clone(), entry);
                 if entry.is_dir {
                     let _ = zip.add_directory(&entry.name, options);
                 } else {
@@ -10808,7 +11295,7 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
                     fs::Permissions::from_mode(entry.mode & 0o7777),
                 );
             }
-            set_mtime(&target, entry.mtime);
+            apply_entry_times(&target, entry.mtime, entry.ctime, entry.atime);
             println!("{}", target.display());
             Ok(true)
         })();
@@ -10965,7 +11452,9 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     } else {
         None
     };
-    update_archive(archive, inputs, freshen_only || false)?;
+    let updated = update_archive(archive, inputs, freshen_only || false);
+    restore_tsp_sources();
+    updated?;
     if env::var("RUSTAR_POST_DONE").is_err() {
         post_create(archive)?;
     }
@@ -11149,6 +11638,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     is_dir: true,
                     mode: if old.mode == 0 { 0o755 } else { old.mode },
                     mtime: old.mtime,
+                    ctime: old.ctime,
+                    atime: old.atime,
                     link_target: None,
                     hard_link: None,
                 });
@@ -11175,6 +11666,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     is_dir: false,
                     mode: old.mode,
                     mtime: old.mtime,
+                    ctime: old.ctime,
+                    atime: old.atime,
                     link_target: Some(target),
                     hard_link: None,
                 });
@@ -11188,6 +11681,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     is_dir: false,
                     mode: if old.mode == 0 { 0o644 } else { old.mode },
                     mtime: old.mtime,
+                    ctime: old.ctime,
+                    atime: old.atime,
                     link_target: None,
                     // Kept hard links stay links; the post-pass
                     // below drops the link if its target vanished.
@@ -11203,6 +11698,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                 is_dir: entry.is_dir,
                 mode: entry.mode,
                 mtime: entry.mtime,
+                ctime: entry.ctime,
+                atime: entry.atime,
                 link_target: entry.link_target.clone(),
                 hard_link: entry.hard_link.clone(),
             });
@@ -11620,6 +12117,137 @@ fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
                         })();
                         if let (Some(name), Some(target)) = (&name, parsed) {
                             out.entry(name.clone()).or_insert(target);
+                        }
+                    }
+                }
+                ep = rec_end;
+            }
+        }
+        if htype == 5 || htype == 4 {
+            break;
+        }
+        let next = header_start + hsize + data_size;
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    out
+}
+
+
+/// -tsc/-tsa: entry name -> (mtime, ctime, atime) from RAR5
+/// extra-area time records (type 3), unix seconds, 0 = not stored.
+/// UnRAR's header API only exposes the DOS mtime, so the records
+/// are parsed directly, like the redirection records above.
+fn rar5_entry_times(path: &Path) -> HashMap<String, (i64, i64, i64)> {
+    let mut out = HashMap::new();
+    let Ok(mut f) = File::open(path) else { return out };
+    let mut sig = [0u8; 8];
+    if f.read_exact(&mut sig).is_err() || &sig != b"Rar!\x1a\x07\x01\x00" {
+        return out;
+    }
+    let mut pos: u64 = 8;
+    loop {
+        if f.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        // Header CRC (4) + size vint (<=10) + header (capped 1 MiB).
+        let mut prefix = [0u8; 14];
+        let Ok(n) = f.read(&mut prefix) else { break };
+        if n < 5 {
+            break;
+        }
+        let mut p = 4usize;
+        let Some(hsize) = read_vint(&prefix[..n], &mut p) else { break };
+        if hsize > 1024 * 1024 {
+            break;
+        }
+        let header_start = pos + p as u64;
+        let mut header = vec![0u8; hsize as usize];
+        if f.seek(SeekFrom::Start(header_start)).is_err()
+            || f.read_exact(&mut header).is_err()
+        {
+            break;
+        }
+        let mut hp = 0usize;
+        let (Some(htype), Some(hflags)) =
+            (read_vint(&header, &mut hp), read_vint(&header, &mut hp))
+        else {
+            break;
+        };
+        let mut extra_size = 0usize;
+        if hflags & 0x0001 != 0 {
+            match read_vint(&header, &mut hp) {
+                Some(v) => extra_size = v as usize,
+                None => break,
+            }
+        }
+        let mut data_size = 0u64;
+        if hflags & 0x0002 != 0 {
+            match read_vint(&header, &mut hp) {
+                Some(v) => data_size = v,
+                None => break,
+            }
+        }
+        if htype == 2 && extra_size > 0 && extra_size <= header.len() {
+            let extra = &header[header.len() - extra_size..];
+            // Entry name.
+            let name = (|| -> Option<String> {
+                let mut fp = hp;
+                let file_flags = read_vint(&header, &mut fp)?;
+                read_vint(&header, &mut fp)?;
+                read_vint(&header, &mut fp)?;
+                if file_flags & 0x0002 != 0 {
+                    fp += 4;
+                }
+                if file_flags & 0x0004 != 0 {
+                    fp += 4;
+                }
+                read_vint(&header, &mut fp)?;
+                read_vint(&header, &mut fp)?;
+                let name_len = read_vint(&header, &mut fp)? as usize;
+                let bytes = header.get(fp..fp + name_len)?;
+                Some(decode_raw_name(bytes).replace('\\', "/"))
+            })();
+            // Extra records: size vint, type vint, body.
+            let mut ep = 0usize;
+            while ep < extra.len() {
+                let Some(rec_size) = read_vint(extra, &mut ep) else { break };
+                let rec_start = ep;
+                let rec_end = rec_start.saturating_add(rec_size as usize);
+                if rec_end > extra.len() {
+                    break;
+                }
+                let mut rp = rec_start;
+                if let Some(rec_type) = read_vint(extra, &mut rp) {
+                    if rec_type == 3 {
+                        // Time record: flags (bit0 mtime, bit1 ctime,
+                        // bit2 atime, bit3 Unix format), then one
+                        // value per set bit in m/c/a order: u32 unix
+                        // seconds, or u64 FILETIME without bit3.
+                        let parsed = (|| -> Option<(i64, i64, i64)> {
+                            let flags = read_vint(extra, &mut rp)?;
+                            let unix = flags & 0x08 != 0;
+                            let mut take = |bit: u64| -> Option<i64> {
+                                if flags & bit == 0 {
+                                    return Some(0);
+                                }
+                                if unix {
+                                    let b = extra.get(rp..rp + 4)?;
+                                    rp += 4;
+                                    Some(u32::from_le_bytes(b.try_into().unwrap()) as i64)
+                                } else {
+                                    let b = extra.get(rp..rp + 8)?;
+                                    rp += 8;
+                                    let raw = u64::from_le_bytes(b.try_into().unwrap());
+                                    Some(((raw / 10_000_000).saturating_sub(11644473600)) as i64)
+                                }
+                            };
+                            Some((take(0x01)?, take(0x02)?, take(0x04)?))
+                        })();
+                        if let (Some(name), Some(times)) = (&name, parsed) {
+                            out.entry(name.clone()).or_insert(times);
                         }
                     }
                 }
@@ -12226,17 +12854,36 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 continue;
             }
             let mtime = entry.mtime.max(0) as u32;
-            // Extra area: time record (type 3), mtime in Unix format;
-            // symlink entries also get a redirection record (type 5).
-            let mut time_record = Vec::new();
-            write_vint(&mut time_record, 0x01 | 0x08); // mtime present, Unix time
-            time_record.extend_from_slice(&mtime.to_le_bytes());
+            // -ts: extra-area time record (type 3) in Unix format;
+            // flags bit0 mtime, bit1 ctime, bit2 atime, bit3 Unix
+            // time. Kinds not enabled are omitted entirely, and
+            // -tsm- also drops the body mtime field below.
+            let ts = ts_config();
             let mut extra = Vec::new();
-            let mut record = Vec::new();
-            write_vint(&mut record, 3); // record type: time
-            record.extend_from_slice(&time_record);
-            write_vint(&mut extra, record.len() as u64);
-            extra.extend_from_slice(&record);
+            let mut time_flags = 0x08u64;
+            let mut time_values: Vec<u32> = Vec::new();
+            if ts.m {
+                time_flags |= 0x01;
+                time_values.push(mtime);
+            }
+            if ts.c && entry.ctime > 0 {
+                time_flags |= 0x02;
+                time_values.push(entry.ctime.min(u32::MAX as i64) as u32);
+            }
+            if ts.a && entry.atime > 0 {
+                time_flags |= 0x04;
+                time_values.push(entry.atime.min(u32::MAX as i64) as u32);
+            }
+            if !time_values.is_empty() {
+                let mut record = Vec::new();
+                write_vint(&mut record, 3); // record type: time
+                write_vint(&mut record, time_flags);
+                for v in &time_values {
+                    record.extend_from_slice(&v.to_le_bytes());
+                }
+                write_vint(&mut extra, record.len() as u64);
+                extra.extend_from_slice(&record);
+            }
             let redirection = entry
                 .link_target
                 .as_ref()
@@ -12256,39 +12903,45 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             if entry.link_target.is_some() || entry.hard_link.is_some() {
                 let type_bits = if entry.link_target.is_some() { 0o120000 } else { 0o100000 };
                 let mut body = Vec::new();
-                write_vint(&mut body, 0x0002); // mtime present
+                write_vint(&mut body, if ts.m { 0x0002 } else { 0 });
                 write_vint(&mut body, 0); // unpacked size
                 write_vint(&mut body, (type_bits | (entry.mode & 0o7777)) as u64);
-                body.extend_from_slice(&mtime.to_le_bytes());
+                if ts.m {
+                    body.extend_from_slice(&mtime.to_le_bytes());
+                }
                 write_vint(&mut body, 0); // compression info: store
                 write_vint(&mut body, 1); // host OS: Unix
                 write_vint(&mut body, name.len() as u64);
                 body.extend_from_slice(name.as_bytes());
-                out.write_all(&rar5_block(2, 0x0001, Some(&extra), None, &body))?;
+                out.write_all(&rar5_block(2, if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), None, &body))?;
             } else if entry.is_dir {
                 let mut body = Vec::new();
-                write_vint(&mut body, 0x0001 | 0x0002); // directory + mtime present
+                write_vint(&mut body, if ts.m { 0x0001 | 0x0002 } else { 0x0001 });
                 write_vint(&mut body, 0); // unpacked size
                 write_vint(&mut body, (0o040000 | (entry.mode & 0o7777)) as u64);
-                body.extend_from_slice(&mtime.to_le_bytes());
+                if ts.m {
+                    body.extend_from_slice(&mtime.to_le_bytes());
+                }
                 write_vint(&mut body, 0); // compression info: store
                 write_vint(&mut body, 1); // host OS: Unix
                 write_vint(&mut body, name.len() as u64);
                 body.extend_from_slice(name.as_bytes());
-                out.write_all(&rar5_block(2, 0x0001, Some(&extra), None, &body))?;
+                out.write_all(&rar5_block(2, if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), None, &body))?;
             } else {
                 let (crc, size) = crc32_file(&entry.disk)?;
                 let mut body = Vec::new();
-                write_vint(&mut body, 0x0002 | 0x0004); // mtime + CRC present
+                write_vint(&mut body, if ts.m { 0x0002 | 0x0004 } else { 0x0004 });
                 write_vint(&mut body, size);
                 write_vint(&mut body, (0o100000 | (entry.mode & 0o7777)) as u64);
-                body.extend_from_slice(&mtime.to_le_bytes());
+                if ts.m {
+                    body.extend_from_slice(&mtime.to_le_bytes());
+                }
                 body.extend_from_slice(&crc.to_le_bytes());
                 write_vint(&mut body, 0); // compression info: store
                 write_vint(&mut body, 1); // host OS: Unix
                 write_vint(&mut body, name.len() as u64);
                 body.extend_from_slice(name.as_bytes());
-                let hflags = if size > 0 { 0x0001 | 0x0002 } else { 0x0001 };
+                let hflags = (if extra.is_empty() { 0 } else { 0x0001 }) | if size > 0 { 0x0002 } else { 0 };
                 out.write_all(&rar5_block(2, hflags, Some(&extra), Some(size), &body))?;
                 if size > 0 {
                     let mut f = File::open(&entry.disk)?;
@@ -13206,6 +13859,8 @@ mod tests {
             is_dir: false,
             mode: 0o644,
             mtime: 0,
+            ctime: 0,
+            atime: 0,
             link_target: None,
             hard_link: None,
         };
@@ -13263,6 +13918,8 @@ mod tests {
                 is_dir: false,
                 mode: 0o644,
                 mtime: 0,
+                ctime: 0,
+                atime: 0,
                 link_target: None,
                 hard_link: None,
             }],
@@ -13287,6 +13944,8 @@ mod tests {
                 is_dir: true,
                 mode: 0o755,
                 mtime: 0,
+                ctime: 0,
+                atime: 0,
                 link_target: None,
                 hard_link: None,
             })
@@ -13327,6 +13986,8 @@ mod tests {
                 is_dir: false,
                 mode: 0o644,
                 mtime: 1_700_000_000,
+                ctime: 0,
+                atime: 0,
                 link_target: None,
                 hard_link: None,
             }],
@@ -13444,6 +14105,34 @@ mod tests {
         assert_eq!(parse_version_suffix("سلام.txt;x"), None);
         assert_eq!(parse_version_suffix("سلام.txt"), None);
         assert_eq!(parse_version_suffix(";1"), None);
+
+        // -ts switch parsing: defaults, add/remove kinds, -tsp.
+        let mut ts = TsConfig::default();
+        assert!(ts.m && !ts.c && !ts.a && !ts.specified);
+        apply_ts_switch(&mut ts, "a").unwrap();
+        assert!(ts.m && ts.a && !ts.c);
+        apply_ts_switch(&mut ts, "m-").unwrap();
+        assert!(!ts.m && ts.a);
+        apply_ts_switch(&mut ts, "").unwrap();
+        assert!(ts.m && ts.c && ts.a);
+        apply_ts_switch(&mut ts, "-").unwrap();
+        assert!(!ts.m && !ts.c && !ts.a);
+        apply_ts_switch(&mut ts, "cap").unwrap();
+        assert!(ts.c && ts.a && ts.preserve_atime && !ts.m);
+        apply_ts_switch(&mut ts, "p-").unwrap();
+        assert!(!ts.preserve_atime);
+        apply_ts_switch(&mut ts, "m1").unwrap();
+        assert!(ts.m);
+        assert!(apply_ts_switch(&mut ts, "x").is_err());
+        assert!(apply_ts_switch(&mut ts, "m2").is_err());
+        // ZIP 0x5455 extra round-trip (m/a/c flag order).
+        let mut body = vec![0x07u8];
+        for v in [111u32, 222, 333] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(parse_zip_ts_extra(&body), (Some(111), Some(222), Some(333)));
+        assert_eq!(parse_zip_ts_extra(&[0x02]), (None, None, None));
+        assert_eq!(parse_zip_ts_extra(&[]), (None, None, None));
         let vfile = dir.join("نسخه.txt");
         fs::write(&vfile, "v3").unwrap();
         fs::write(dir.join("نسخه.txt;1"), "v2").unwrap();

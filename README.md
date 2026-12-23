@@ -122,6 +122,14 @@ uncompressed contents plus a combined digest.
   keeps all, `-ver3` keeps at most 3). Refused with `-as`, volumes,
   `-so`, `-o-`/`-or`, and `-y` force-recreate of an existing
   archive, where it could not be honored.
+- File times: `-ts[m,c,a][+,-,1]` selects which times are saved
+  when archiving and restored when extracting (modification,
+  creation, access; default modification only, `-ts` = all three,
+  `-ts-` = none, `-tsa` adds access, `-tsm-` omits modification).
+  ZIP stores creation/access in the extended-timestamp extra
+  field, TAR in the GNU header fields, 7z and RAR5 in their native
+  time records. `-tsp` preserves source files' access times while
+  archiving. Creation-time restore is Windows-only, as in RAR.
 - Archive name generation: `-ag[format]` appends the current UTC
   date/time to the archive name when creating (`-ag+format` prepends
   it, `*` in the name is replaced, `NN` picks the first unused
@@ -144,4 +152,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.1.0.
+Version 3.2.0.
