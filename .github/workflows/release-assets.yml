@@ -1,0 +1,31 @@
+name: release-assets
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+      tag:
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: art
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -R art
+          ver="${{ inputs.tag }}"; ver="${ver#v}"
+          setup=$(find art -name 'RustRAR-Setup.exe' | head -1)
+          portable=$(find art -name 'RustRAR-Portable.zip' | head -1)
+          cp "$setup" "RustRAR-$ver-Setup.exe"
+          cp "$portable" "RustRAR-$ver-Portable.zip"
+          gh release upload "${{ inputs.tag }}" "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip" --clobber --repo "$GITHUB_REPOSITORY"
