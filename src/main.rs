@@ -6245,11 +6245,14 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     let is_rar = ends_with_ci(&name, ".rar");
     let is_zip = is_zip_name(&name);
     let is_7z = ends_with_ci(&name, ".7z");
-    // -s solid is only honored by the 7z writer; never silently ignore
-    // an explicit -s for ZIP/RAR/TAR. (A saved solid setting only
+    // -s solid is honored by the 7z and RAR writers; never silently
+    // ignore an explicit -s for ZIP/TAR. (A saved solid setting only
     // applies where supported, as before.)
-    if env::var("RUSTAR_SOLID").is_ok_and(|v| v == "1") && !is_7z {
-        return Err(bad("-s solid archives are only supported for .7z creation"));
+    if env::var("RUSTAR_SOLID").is_ok_and(|v| v == "1") && !is_7z && !is_rar {
+        return Err(bad("-s solid archives are only supported for .7z and .rar creation"));
+    }
+    if env::var("RUSTAR_SOLID").is_ok_and(|v| v == "1") && is_rar && rar_method() == 0 {
+        return Err(bad("-s solid RAR needs a compression method (-m1..-m5), not store (-m0)"));
     }
     if env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
         if volume_size().is_some() {
@@ -14560,15 +14563,47 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     if entries.is_empty() {
         return Err(bad("nothing to archive"));
     }
+    // Solid (-s): compressed files share one dictionary chain.
+    // Grouping mirrors the 7z writer: -s=e one chain per extension
+    // (dirs first, files sorted by extension then name unless -ds),
+    // -s=<N> a fresh chain every N files, otherwise one chain.
+    // Stored entries (-ms, -m0, empty) break the chain: the decoder
+    // resets its dictionary on a non-solid file, so the next
+    // compressed file starts a new chain rather than referencing
+    // data the decoder no longer holds.
+    let solid_rar = solid() && rar_method() > 0;
+    let solid_par = env::var("RUSTAR_SOLID_PAR").unwrap_or_default();
+    let ext_of = |e: &CollectEntry| {
+        e.name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.rsplit_once('.'))
+            .map(|(_, x)| x.to_lowercase())
+            .unwrap_or_default()
+    };
+    let mut ordered: Vec<&CollectEntry> = entries.iter().collect();
+    if solid_rar && solid_par == "e" && !env::var("RUSTAR_DS").is_ok_and(|v| v == "1") {
+        let (mut dirs, mut files): (Vec<_>, Vec<_>) =
+            ordered.into_iter().partition(|e| e.is_dir);
+        files.sort_by(|a, b| ext_of(a).cmp(&ext_of(b)).then_with(|| a.name.cmp(&b.name)));
+        dirs.append(&mut files);
+        ordered = dirs;
+    }
     let (tmp, tmp_file) = sibling_temp_file(archive)?;
     let result = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
         out.write_all(b"Rar!\x1a\x07\x01\x00")?;
-        // Main header: type 1, no extra/data area, archive flags 0.
+        // Main header: type 1, no extra/data area; archive flag
+        // 0x0004 marks a solid archive.
         let mut main_body = Vec::new();
-        write_vint(&mut main_body, 0);
+        write_vint(&mut main_body, if solid_rar { 0x0004 } else { 0 });
         out.write_all(&rar5_block(1, 0, None, None, &main_body))?;
-        for entry in entries {
+        let mut solid_state = rar5_compress::EncoderState::new();
+        let mut chain_active = false;
+        let mut chain_files = 0usize;
+        let mut chain_ext: Option<String> = None;
+        for entry in ordered {
             check_cancel()?;
             let name = entry.name.trim_end_matches('/').replace('\\', "/");
             if name.is_empty() {
@@ -14652,20 +14687,48 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 let (crc, size) = crc32_file(&entry.disk)?;
                 // Compress to a spool file first: the header needs the
                 // packed size, and entries that do not shrink (or -ms
-                // store types) fall back to stored data.
+                // store types) fall back to stored data. In a solid
+                // chain there is no store fallback mid-chain (a stored
+                // file would reset the decoder dictionary); a stored
+                // entry instead breaks the chain for the next file.
                 let method = rar_method();
                 let mut spool: Option<(PathBuf, u64)> = None;
+                let mut file_solid = false;
                 if method > 0 && size > 0 && !store_type_matches(&name) {
+                    if solid_rar && chain_active {
+                        let boundary = (solid_par == "e"
+                            && chain_ext.as_deref() != Some(ext_of(entry).as_str()))
+                            || solid_par
+                                .parse::<usize>()
+                                .is_ok_and(|n| chain_files >= n.max(1));
+                        if boundary {
+                            solid_state.reset();
+                            chain_active = false;
+                            chain_files = 0;
+                            chain_ext = None;
+                        }
+                    }
+                    let chain_before = solid_rar && chain_active;
                     let (spool_path, spool_file) = sibling_temp_file(archive)?;
                     let mut spool_out = io::BufWriter::new(spool_file);
                     let mut source = open_source(&entry.disk)?;
                     let (_, window) = rar5_compress::dictionary_code(dictionary_size());
-                    let compressed = rar5_compress::compress_stream(
-                        &mut source,
-                        &mut spool_out,
-                        method,
-                        window,
-                    )
+                    let compressed = if solid_rar {
+                        rar5_compress::compress_stream_state(
+                            &mut source,
+                            &mut spool_out,
+                            method,
+                            window,
+                            &mut solid_state,
+                        )
+                    } else {
+                        rar5_compress::compress_stream(
+                            &mut source,
+                            &mut spool_out,
+                            method,
+                            window,
+                        )
+                    }
                     .and_then(|(unpacked, packed)| {
                         spool_out.flush()?;
                         if unpacked != size {
@@ -14677,21 +14740,45 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                         Ok(packed)
                     });
                     match compressed {
-                        Ok(packed) if packed < size => spool = Some((spool_path, packed)),
+                        Ok(packed) if packed < size || chain_before => {
+                            spool = Some((spool_path, packed));
+                            if solid_rar {
+                                file_solid = chain_before;
+                                chain_active = true;
+                                chain_files += 1;
+                                chain_ext = Some(ext_of(entry));
+                            }
+                        }
                         Ok(_) => {
                             let _ = fs::remove_file(&spool_path);
+                            if solid_rar {
+                                // Stored: decoder dictionary resets, so
+                                // encoder state must not carry over.
+                                solid_state.reset();
+                                chain_active = false;
+                                chain_files = 0;
+                                chain_ext = None;
+                            }
                         }
                         Err(e) => {
                             let _ = fs::remove_file(&spool_path);
                             return Err(e);
                         }
                     }
+                } else if solid_rar {
+                    solid_state.reset();
+                    chain_active = false;
+                    chain_files = 0;
+                    chain_ext = None;
                 }
                 let (comp_info, packed_size) = match &spool {
                     Some((_, packed)) => {
                         let (dict_code, _) =
                             rar5_compress::dictionary_code(dictionary_size());
-                        (rar5_compress::compression_info(method, dict_code), *packed)
+                        (
+                            rar5_compress::compression_info(method, dict_code, file_solid),
+                            *packed,
+                        )
                     }
                     None => (0, size),
                 };
@@ -14739,7 +14826,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         return Err(e);
     }
     fs::rename(&tmp, archive)?;
-    println!("created {} (RAR5, method -m{})", archive.display(), rar_method());
+    println!("created {} (RAR5, method -m{}{})", archive.display(), rar_method(), if solid_rar { ", solid" } else { "" });
     Ok(())
 }
 

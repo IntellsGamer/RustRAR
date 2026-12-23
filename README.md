@@ -29,7 +29,7 @@ version metadata all identify the product as RustRAR.
   Options: `-p<password>` (ZIP AES-256, 7z AES-256; tar refuses),
   `-0`..`-9` compression level (0 = store), `-f`/`--force` overwrite,
   `--method store|deflate|bzip2|xz|zstd|lzma2` where the format supports
-  it, `--solid` for 7z, `-v<size>` volume splitting (`out.zip.001`...,
+  it, `--solid`/`-s[=e|d|N]` for 7z and RAR, `-v<size>` volume splitting (`out.zip.001`...,
   reassembled transparently on list/test/extract; `.part1.rar` native),
   `-ep`/`-ep1` path modes, `-o+`/`-o-`/`-or` overwrite modes.
 - GUI: archive manager with folder navigation (double-click, Up,
@@ -62,8 +62,11 @@ version metadata all identify the product as RustRAR.
 
 Formats: ZIP (AES-256 password), 7z, RAR/RAR5 extraction via UnRAR 7.30,
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
-Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best; entries that
-do not shrink and `-ms` store types stay stored), TAR.GZ/BZ2/XZ/ZST.
+Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
+tokens, dictionary up to 16 MiB via `-md`, solid `-s`/`-s=e`/`-s=<N>`
+shared-dictionary chains; entries that do not shrink and `-ms` store
+types stay stored and break a solid chain; no compression filters),
+TAR.GZ/BZ2/XZ/ZST.
 Repair rebuilds broken ZIPs from
 local file headers even with a destroyed central directory.
 
