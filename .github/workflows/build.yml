@@ -4,6 +4,26 @@ on:
   push:
     branches: [main]
 jobs:
+  # Second-reader cross-check: independent readers (7-Zip with its
+  # RAR codec, libarchive, unar) must extract RustRAR archives
+  # byte-identical, and RustRAR must extract theirs. rarpar is not
+  # in apt, so the .rev independent-rebuild leg skips in CI and is
+  # covered by the spec-conformance unit test plus local runs.
+  crosscheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install independent readers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q 7zip 7zip-rar libarchive-tools unar
+      - name: Build release
+        run: cargo build --release
+      - name: Unit tests
+        run: cargo test --release
+      - name: Second-reader cross-check
+        run: bash tests/crosscheck.sh ./target/release/rustrar
   windows:
     runs-on: windows-latest
     steps:

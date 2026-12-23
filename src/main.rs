@@ -14792,7 +14792,10 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 write_vint(&mut body, 1); // host OS: Unix
                 write_vint(&mut body, name.len() as u64);
                 body.extend_from_slice(name.as_bytes());
-                out.write_all(&rar5_block(2, if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), None, &body))?;
+                // Data-size field always present, even when zero:
+                // libarchive rejects file blocks without it
+                // ("no data found in file/service block").
+                out.write_all(&rar5_block(2, 0x0002 | if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), Some(0), &body))?;
             } else if entry.is_dir {
                 let mut body = Vec::new();
                 write_vint(&mut body, if ts.m { 0x0001 | 0x0002 } else { 0x0001 });
@@ -14805,7 +14808,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 write_vint(&mut body, 1); // host OS: Unix
                 write_vint(&mut body, name.len() as u64);
                 body.extend_from_slice(name.as_bytes());
-                out.write_all(&rar5_block(2, if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), None, &body))?;
+                // Data-size field always present, even when zero:
+                // libarchive rejects file blocks without it.
+                out.write_all(&rar5_block(2, 0x0002 | if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), Some(0), &body))?;
             } else {
                 let (crc, size) = crc32_file(&entry.disk)?;
                 // Compress to a spool file first: the header needs the
@@ -14917,7 +14922,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 write_vint(&mut body, 1); // host OS: Unix
                 write_vint(&mut body, name.len() as u64);
                 body.extend_from_slice(name.as_bytes());
-                let hflags = (if extra.is_empty() { 0 } else { 0x0001 }) | if packed_size > 0 { 0x0002 } else { 0 };
+                // Data-size field always present, even for empty
+                // files: libarchive rejects file blocks without it.
+                let hflags = (if extra.is_empty() { 0 } else { 0x0001 }) | 0x0002;
                 out.write_all(&rar5_block(2, hflags, Some(&extra), Some(packed_size), &body))?;
                 if packed_size > 0 {
                     let data_path = spool.as_ref().map(|(p, _)| p.clone()).unwrap_or_else(|| entry.disk.clone());

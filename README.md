@@ -236,4 +236,14 @@ and branding
 text say RustRAR throughout. The vendored UnRAR source under
 `vendor/` keeps its own license and attribution.
 
+Interoperability is cross-checked against independent readers
+(7-Zip, libarchive, unar, rarpar) by `tests/crosscheck.sh`, which
+CI runs on Ubuntu: RustRAR RAR (compressed, solid, stored), ZIP
+and 7z archives with Persian names must extract byte-identical in
+those tools, their ZIP/7z archives must extract byte-identical in
+RustRAR, and rarpar must rebuild a deleted volume from RustRAR
+`.rev` files. Known limits: libarchive rejects the sevenz-rust
+writer's `.7z` output, and volume sets are byte-splits named
+`stem.rar.001` rather than native multi-volume `stem.partN.rar`.
+
 Version 7.0.0.
