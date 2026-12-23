@@ -4787,9 +4787,9 @@ fn sevenz_password() -> sevenz_rust::Password {
 /// leaking names for -hp. Appending pad entries with long, highly
 /// compressible names inflates the raw header (~13 KiB) while the
 /// encoded header stays tiny, so the encrypted form always wins.
-/// Pads are marked anti-item but written as streamed empty files:
-/// sevenz-rust's anti-item bitset writer is inverted/truncated and
-/// desyncs readers when directory entries precede empty-stream pads.
+/// Pads are marked anti-item but written as streamed empty files
+/// (the vendored writer's anti-item bitset is fixed; streamed pads
+/// stay the conservative shape every reader already handled).
 /// RustRAR recognizes pads by their exact name shape and hides them
 /// from listing, extraction, test, hash and entry access; other tools
 /// may show them as empty files. They are always appended after the
@@ -7927,9 +7927,8 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             pad.name = sevenz_pad_name(i, &suffix);
             pad.is_anti_item = true;
             pad.is_directory = false;
-            // Streamed (empty) rather than empty-stream: sevenz-rust's
-            // anti-item writer emits a truncated bitset when real
-            // directory entries precede anti pads, desyncing readers.
+            // Streamed (empty) rather than empty-stream anti-item:
+            // the shape every reader already handled for pads.
             pad.has_stream = true;
             pad.has_windows_attributes = true;
             pad.windows_attributes = 0;

@@ -38,6 +38,10 @@ strip = true
 
 [patch.crates-io]
 unrar_sys = { path = "vendor/unrar_sys" }
+# Vendored sevenz-rust 0.6.1 with writer header fixes (SubStreamsInfo
+# CRC section, PackInfo digests, anti-item bitset) so libarchive
+# accepts RustRAR-written .7z; see vendor/sevenz-rust.
+sevenz-rust = { path = "vendor/sevenz-rust" }
 
 [build-dependencies]
 winres = "0.1"

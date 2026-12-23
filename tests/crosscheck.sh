@@ -11,8 +11,6 @@
 # bsdtar needs a UTF-8 locale or it skips non-ASCII names.
 #
 # Known limits this script reports but does not fail on:
-# - libarchive rejects sevenz-rust-written .7z ("Malformed 7-Zip
-#   archive") although 7-Zip and unar read them byte-identical.
 # - RustRAR volume sets are byte-splits named stem.rar.001; rarpar
 #   only discovers stem.partN.rar sets, so the .rev leg renames
 #   copies to part naming to prove the .rev format itself.
@@ -68,26 +66,18 @@ check_tree() { # dir label
 "$BIN" a -m0 store.rar in >/dev/null || bad "rustrar create store.rar"
 "$BIN" a -m5 made.zip in >/dev/null || bad "rustrar create made.zip"
 "$BIN" a -m5 made.7z in >/dev/null || bad "rustrar create made.7z"
+"$BIN" a -s -m5 solid.7z in >/dev/null || bad "rustrar create solid.7z"
 
-for arc in comp.rar solid.rar store.rar made.zip made.7z; do
+for arc in comp.rar solid.rar store.rar made.zip made.7z solid.7z; do
   if command -v 7z >/dev/null; then
     rm -rf out7z; mkdir out7z
     7z x -y -oout7z "$arc" >/dev/null 2>&1 || bad "7z extract $arc (RAR needs 7zip-rar codec)"
     check_tree out7z "7z <- rustrar $arc"
   fi
   if command -v bsdtar >/dev/null; then
-    if [ "$arc" = made.7z ]; then
-      rm -rf outbsd; mkdir outbsd
-      if bsdtar -xf "$arc" -C outbsd 2>/dev/null; then
-        check_tree outbsd "bsdtar <- rustrar $arc"
-      else
-        note "WARN known limit: libarchive rejects sevenz-rust-written $arc"
-      fi
-    else
-      rm -rf outbsd; mkdir outbsd
-      bsdtar -xf "$arc" -C outbsd 2>/dev/null || bad "bsdtar extract $arc"
-      check_tree outbsd "bsdtar <- rustrar $arc"
-    fi
+    rm -rf outbsd; mkdir outbsd
+    bsdtar -xf "$arc" -C outbsd 2>/dev/null || bad "bsdtar extract $arc"
+    check_tree outbsd "bsdtar <- rustrar $arc"
   fi
   if command -v unar >/dev/null; then
     rm -rf outunar; mkdir outunar
