@@ -9,9 +9,11 @@ license = "MIT"
 name = "RustRARExt"
 crate-type = ["cdylib", "rlib"]
 
-# Version resource for the DLL (see build.rs); Windows only, so other
-# targets do not need to build winres at all.
-[target.'cfg(windows)'.build-dependencies]
+# Version resource for the DLL (see build.rs). Build-dependencies
+# are resolved for the host, so a cfg(windows) gate here breaks
+# cross-compiling to Windows from another host; build.rs itself
+# no-ops unless the target is Windows.
+[build-dependencies]
 winres = "0.1"
 
 [target.'cfg(windows)'.dependencies]
