@@ -1288,6 +1288,64 @@ fn old_volume_path(archive: &Path, part: u32) -> PathBuf {
     }
 }
 
+/// Native RAR volume naming: `name.rar` with -v creates
+/// `name.part1.rar`, `name.part2.rar`, ... (unpadded, as the
+/// format note names them; readers parse the number).
+fn rar_part_path(archive: &Path, part: u32) -> PathBuf {
+    let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let stem = archive_stem(&archive.file_name().unwrap_or_default().to_string_lossy());
+    dir.join(format!("{stem}.part{part}.rar"))
+}
+
+/// True when -v on this archive writes native RAR volumes
+/// (partN naming) rather than byte-split parts. -vn keeps the
+/// old byte-split naming/behaviour.
+fn native_rar_volumes(archive: &Path) -> bool {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    ends_with_ci(&name, ".rar") && !vn_active()
+}
+
+/// First volume file of a -v set for `archive`: part1 for native
+/// RAR, the archive name itself for -vn, `archive.001` otherwise.
+fn first_volume_path(archive: &Path) -> PathBuf {
+    if native_rar_volumes(archive) {
+        rar_part_path(archive, 1)
+    } else if vn_active() {
+        archive.to_path_buf()
+    } else {
+        PathBuf::from(format!("{}.001", archive.display()))
+    }
+}
+
+/// Numbers of existing native RAR parts (`stem.partN.rar`) beside
+/// `archive`, including stale/gapped parts from an older set.
+fn existing_rar_part_numbers(archive: &Path) -> Vec<u32> {
+    let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
+    let stem = archive_stem(&archive.file_name().unwrap_or_default().to_string_lossy());
+    let prefix = format!("{}.part", stem.to_lowercase());
+    let mut nums = Vec::new();
+    if let Ok(rd) = fs::read_dir(&scan) {
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            let lower = fname.to_lowercase();
+            if let Some(digits) = lower
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".rar"))
+            {
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(n) = digits.parse::<u32>() {
+                        nums.push(n);
+                    }
+                }
+            }
+        }
+    }
+    nums.sort_unstable();
+    nums.dedup();
+    nums
+}
+
 /// -ver[n]: file version control. When an archiving update replaces
 /// an entry, or extraction overwrites an existing file, the previous
 /// copy is kept as `name;1`, the one before as `name;2`, and so on.
@@ -6547,8 +6605,8 @@ fn post_create(archive: &Path) -> io::Result<()> {
     }
     if env::var("RUSTAR_TEST_AFTER").is_ok_and(|v| v == "1") {
         // With volumes the archive itself does not exist; test part 1.
-        let target = if volume_size().is_some() && !vn_active() {
-            PathBuf::from(format!("{}.001", archive.display()))
+        let target = if volume_size().is_some() {
+            first_volume_path(archive)
         } else {
             archive.to_path_buf()
         };
@@ -6569,8 +6627,8 @@ fn post_create(archive: &Path) -> io::Result<()> {
         // .exe is the finished file.
         let count: u32 = n.parse().unwrap_or(1);
         let exe = archive.with_extension("exe");
-        let target = if volume_size().is_some() && !vn_active() {
-            PathBuf::from(format!("{}.001", archive.display()))
+        let target = if volume_size().is_some() {
+            first_volume_path(archive)
         } else if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") && exe.is_file() {
             exe
         } else {
@@ -6669,8 +6727,9 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             }
         }
     }
-    // Volume splitting: build the whole archive to a temp sibling, then
-    // slice it into archive.001, archive.002, ...
+    // Volume splitting: build the whole archive to a temp sibling,
+    // then write native partN volumes for RAR, byte-split
+    // archive.001, archive.002, ... for other formats.
     if let Some(size) = volume_size() {
         if env::var("RUSTAR_VOLUME_ACTIVE").is_err() {
             if env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1") || false || as_active() {
@@ -6760,6 +6819,20 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
             existing[0]
         )));
     }
+    // Native RAR sets: stale partN files block the same way.
+    let native = native_rar_volumes(archive);
+    let existing_parts = if native {
+        existing_rar_part_numbers(archive)
+    } else {
+        Vec::new()
+    };
+    if !existing_parts.is_empty() && !user_force {
+        return Err(bad(&format!(
+            "volume parts already exist for {} (e.g. {}; use --force to overwrite the whole set)",
+            archive.display(),
+            rar_part_path(archive, existing_parts[0]).display()
+        )));
+    }
     // Unique temp archive beside the target, reserved with create_new.
     // Keep the real extension so format dispatch works.
     let (tmp, _placeholder) = {
@@ -6793,6 +6866,14 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    // Native RAR: validate the built archive can be volumed at
+    // this size before touching any previous set.
+    if native {
+        if let Err(e) = check_native_rar_volume_size(&tmp, size) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
     // Remove the whole previous set (including stale/gapped parts)
     // only now that the new archive built successfully.
     if user_force {
@@ -6803,9 +6884,22 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
         for p in &existing_old {
             let _ = fs::remove_file(p);
         }
-        if vn_active() {
+        for n in &existing_parts {
+            let _ = fs::remove_file(rar_part_path(archive, *n));
+        }
+        if vn_active() || native {
+            // The set replaces the plain archive name; leaving a
+            // stale name.rar beside partN parts would make .rev
+            // volume discovery ambiguous.
             let _ = fs::remove_file(archive);
         }
+    }
+    if native {
+        let result = write_native_rar_volumes(&tmp, archive, size);
+        let _ = fs::remove_file(&tmp);
+        let count = result?;
+        println!("created {count} volumes for {}", archive.display());
+        return Ok(());
     }
     let mut input = File::open(&tmp)?;
     let mut part = 1u32;
@@ -6861,6 +6955,403 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
     result?;
     println!("created {} volumes for {}", part - 1, archive.display());
     Ok(())
+}
+
+// ---- Native RAR5 multi-volume writing ----
+//
+// Clean-room from the published RAR5 header layout: every volume
+// is signature + main header (archive flag 0x0001 volume, plus
+// 0x0002 and a volume-number field on every volume after the
+// first; solid and other archive flags carried over) + file /
+// service blocks + end header (flag 0x0001 when more volumes
+// follow). A file whose data crosses a volume boundary repeats
+// its header in the next volume: header flag 0x0010 marks data
+// continuing in the next volume, 0x0008 marks data continuing
+// from the previous one, each part's data-size field holds only
+// that volume's portion, and every part but the last carries
+// the CRC32 of its packed portion in place of the unpacked-data
+// CRC (the last part keeps the unpacked CRC). Readers chain
+// stem.part1.rar, stem.part2.rar, ... by name.
+
+struct RarBlockInfo {
+    htype: u64,
+    hflags: u64,
+    extra: Vec<u8>,
+    data_size: u64,
+    body: Vec<u8>,
+    data_off: u64,
+}
+
+/// Parse the block headers of a built single RAR5 archive,
+/// seeking over data areas. Returns (main archive flags, blocks)
+/// with main/end headers excluded.
+fn parse_rar5_blocks(path: &Path) -> io::Result<(u64, Vec<RarBlockInfo>)> {
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let mut sig = [0u8; 8];
+    f.read_exact(&mut sig)?;
+    if &sig != b"Rar!\x1a\x07\x01\x00" {
+        return Err(bad("built archive is not RAR5; cannot write native volumes"));
+    }
+    let mut pos = 8u64;
+    let mut main_flags: Option<u64> = None;
+    let mut blocks = Vec::new();
+    while pos < file_len {
+        // Header: CRC32, size vint (<=3 bytes per spec), then
+        // header-size bytes. Read a bounded prefix first.
+        let mut prefix = [0u8; 7];
+        let want = ((file_len - pos).min(prefix.len() as u64)) as usize;
+        read_exact_at(&mut f, pos, &mut prefix[..want])?;
+        if want < 5 {
+            return Err(bad("truncated RAR5 header in built archive"));
+        }
+        let mut p = 4usize;
+        let hsize = read_vint(&prefix, &mut p)
+            .ok_or_else(|| bad("corrupt RAR5 header size in built archive"))?;
+        if hsize > 2 * 1024 * 1024 {
+            return Err(bad("RAR5 header too large in built archive"));
+        }
+        let header_start = pos + p as u64;
+        let header_end = header_start
+            .checked_add(hsize)
+            .filter(|&e| e <= file_len)
+            .ok_or_else(|| bad("truncated RAR5 header in built archive"))?;
+        let mut header = vec![0u8; hsize as usize];
+        read_exact_at(&mut f, header_start, &mut header)?;
+        // Header CRC covers the size field plus the header.
+        let stored_crc = u32::from_le_bytes(prefix[..4].try_into().unwrap());
+        let mut crc_input = prefix[4..p].to_vec();
+        crc_input.extend_from_slice(&header);
+        if crc32(&crc_input) != stored_crc {
+            return Err(bad("corrupt RAR5 header CRC in built archive"));
+        }
+        let mut hp = 0usize;
+        let htype = read_vint(&header, &mut hp)
+            .ok_or_else(|| bad("corrupt RAR5 header in built archive"))?;
+        let hflags = read_vint(&header, &mut hp)
+            .ok_or_else(|| bad("corrupt RAR5 header in built archive"))?;
+        let extra_size = if hflags & 0x0001 != 0 {
+            read_vint(&header, &mut hp)
+                .ok_or_else(|| bad("corrupt RAR5 header in built archive"))?
+        } else {
+            0
+        };
+        let data_size = if hflags & 0x0002 != 0 {
+            read_vint(&header, &mut hp)
+                .ok_or_else(|| bad("corrupt RAR5 header in built archive"))?
+        } else {
+            0
+        };
+        if extra_size as usize > header.len().saturating_sub(hp) {
+            return Err(bad("corrupt RAR5 extra area in built archive"));
+        }
+        let body_end = header.len() - extra_size as usize;
+        let body = header[hp..body_end].to_vec();
+        let extra = header[body_end..].to_vec();
+        let data_off = header_end;
+        let next = data_off
+            .checked_add(data_size)
+            .filter(|&e| e <= file_len)
+            .ok_or_else(|| bad("truncated RAR5 data area in built archive"))?;
+        match htype {
+            1 => {
+                if main_flags.is_some() || !blocks.is_empty() {
+                    return Err(bad("unexpected second main header in built archive"));
+                }
+                let mut bp = 0usize;
+                main_flags = Some(
+                    read_vint(&body, &mut bp)
+                        .ok_or_else(|| bad("corrupt RAR5 main header in built archive"))?,
+                );
+            }
+            2 | 3 => {
+                if main_flags.is_none() {
+                    return Err(bad("RAR5 file block before main header in built archive"));
+                }
+                blocks.push(RarBlockInfo {
+                    htype,
+                    hflags,
+                    extra,
+                    data_size,
+                    body,
+                    data_off,
+                });
+            }
+            5 => {
+                if next != file_len {
+                    return Err(bad("trailing data after RAR5 end header in built archive"));
+                }
+            }
+            _ => {
+                return Err(bad(&format!(
+                    "RAR5 header type {htype} cannot be written to native volumes"
+                )));
+            }
+        }
+        pos = next;
+    }
+    let main_flags = main_flags.ok_or_else(|| bad("no RAR5 main header in built archive"))?;
+    Ok((main_flags, blocks))
+}
+
+fn rar_main_volume_header(main_flags: u64, part: u32) -> Vec<u8> {
+    // Archive flags: volume always; volume-number field present
+    // on every volume after the first (1 for the second, ...).
+    // Other flags (solid, locked, ...) carry over. Any main extra
+    // area (locator offsets) is dropped: offsets would not hold
+    // per volume, and our writer emits none.
+    let mut flags = (main_flags & !0x0002) | 0x0001;
+    let mut body = Vec::new();
+    if part > 1 {
+        flags |= 0x0002;
+        write_vint(&mut body, flags);
+        write_vint(&mut body, (part - 1) as u64);
+    } else {
+        write_vint(&mut body, flags);
+    }
+    rar5_block(1, 0, None, None, &body)
+}
+
+fn rar_end_volume_header(more: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    write_vint(&mut body, if more { 1 } else { 0 });
+    rar5_block(5, 0, None, None, &body)
+}
+
+/// Rebuild a file/service header for one volume portion.
+/// `packed_crc` replaces the unpacked-data CRC field for every
+/// part but the last, per the format layout.
+fn rar_portion_header(
+    block: &RarBlockInfo,
+    hflags: u64,
+    portion: u64,
+    packed_crc: Option<u32>,
+) -> io::Result<Vec<u8>> {
+    let mut body = block.body.clone();
+    if let Some(crc) = packed_crc {
+        // Locate the data CRC field: file flags, unpacked size,
+        // attributes, optional mtime, then CRC32.
+        let mut p = 0usize;
+        let file_flags = read_vint(&body, &mut p)
+            .ok_or_else(|| bad("corrupt RAR5 file header in built archive"))?;
+        read_vint(&body, &mut p)
+            .ok_or_else(|| bad("corrupt RAR5 file header in built archive"))?;
+        read_vint(&body, &mut p)
+            .ok_or_else(|| bad("corrupt RAR5 file header in built archive"))?;
+        if file_flags & 0x0002 != 0 {
+            p += 4;
+        }
+        if file_flags & 0x0004 == 0 || p + 4 > body.len() {
+            return Err(bad(
+                "split RAR entry has no data CRC field; cannot write native volumes",
+            ));
+        }
+        body[p..p + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+    Ok(rar5_block(
+        block.htype,
+        hflags | 0x0002,
+        Some(&block.extra),
+        Some(portion),
+        &body,
+    ))
+}
+
+/// Smallest fresh-volume capacity a block needs: signature, main
+/// header, end header, its own header, and at least one data
+/// byte when it has data. Errors clearly when -v is too small,
+/// before any previous set is touched.
+fn check_native_rar_volume_size(tmp: &Path, size: u64) -> io::Result<()> {
+    let (main_flags, blocks) = parse_rar5_blocks(tmp)?;
+    // Volume numbers grow the main header by a vint; allow for a
+    // large part number so a late volume cannot overflow.
+    let overhead = 8
+        + rar_main_volume_header(main_flags, 10000).len() as u64
+        + rar_end_volume_header(true).len() as u64;
+    for block in &blocks {
+        if block.data_size > 0 {
+            // A split part needs a CRC field to hold the packed
+            // portion CRC; refuse before writing anything.
+            rar_portion_header(block, block.hflags | 0x0010, 1, Some(0))?;
+        }
+        let header = rar_portion_header(block, block.hflags | 0x0008 | 0x0010, block.data_size, None)?;
+        let need = overhead + header.len() as u64 + u64::from(block.data_size > 0);
+        if size < need {
+            return Err(bad(&format!(
+                "volume size {size} is too small for native RAR volumes (a single entry header needs at least {need} bytes per volume); use a larger -v size"
+            )));
+        }
+    }
+    if size <= overhead {
+        return Err(bad(&format!(
+            "volume size {size} is too small for native RAR volumes (needs more than {overhead} bytes per volume); use a larger -v size"
+        )));
+    }
+    Ok(())
+}
+
+/// CRC32 of `len` bytes of `f` starting at `off`, streamed.
+fn crc32_range(f: &mut File, off: u64, len: u64) -> io::Result<u32> {
+    let mut state = 0xFFFF_FFFFu32;
+    let mut pos = off;
+    let mut buf = vec![0u8; 256 * 1024];
+    while pos < off + len {
+        check_cancel()?;
+        let want = ((off + len - pos).min(buf.len() as u64)) as usize;
+        read_exact_at(f, pos, &mut buf[..want])?;
+        state = crc32_update(state, &buf[..want]);
+        pos += want as u64;
+    }
+    Ok(state ^ 0xFFFF_FFFF)
+}
+
+/// Copy `len` bytes of `src` starting at `off` to `out`, streamed.
+fn copy_range(src: &mut File, off: u64, len: u64, out: &mut impl Write) -> io::Result<()> {
+    let mut pos = off;
+    let mut buf = vec![0u8; 256 * 1024];
+    while pos < off + len {
+        check_cancel()?;
+        let want = ((off + len - pos).min(buf.len() as u64)) as usize;
+        read_exact_at(src, pos, &mut buf[..want])?;
+        out.write_all(&buf[..want])?;
+        pos += want as u64;
+    }
+    Ok(())
+}
+
+/// Write the built single RAR archive `tmp` as native volumes
+/// `stem.part1.rar`, `stem.part2.rar`, ... of at most `size`
+/// bytes each. Returns the volume count. On error, volumes
+/// created by this call are removed.
+fn write_native_rar_volumes(tmp: &Path, archive: &Path, size: u64) -> io::Result<u32> {
+    let (main_flags, blocks) = parse_rar5_blocks(tmp)?;
+    let mut src = File::open(tmp)?;
+    let end_len = rar_end_volume_header(true).len() as u64;
+    let mut created: Vec<PathBuf> = Vec::new();
+    let result = (|| -> io::Result<u32> {
+        let mut part = 1u32;
+        // Open one volume: pause hook, create_new (a planted
+        // symlink part is never followed), signature + main header.
+        let open_volume = |part: u32,
+                           created: &mut Vec<PathBuf>|
+         -> io::Result<(io::BufWriter<File>, PathBuf, u64)> {
+            if part > 10000 {
+                return Err(bad("too many volumes (>10000); use a larger -v size"));
+            }
+            if env::var("RUSTAR_VP").is_ok_and(|v| v == "1") && !force() {
+                eprint!("Insert disk for volume {part} and press Enter to continue (Ctrl+C to abort)... ");
+                let _ = io::stderr().flush();
+                let mut line = String::new();
+                if io::stdin().read_line(&mut line)? == 0 {
+                    return Err(bad("aborted at volume pause (EOF on stdin)"));
+                }
+            }
+            let path = rar_part_path(archive, part);
+            let file = create_new_file(&path)?;
+            created.push(path.clone());
+            let mut out = io::BufWriter::new(file);
+            out.write_all(b"Rar!\x1a\x07\x01\x00")?;
+            let main = rar_main_volume_header(main_flags, part);
+            out.write_all(&main)?;
+            Ok((out, path, 8 + main.len() as u64))
+        };
+        let (mut out, mut path, mut written) = open_volume(part, &mut created)?;
+        let mut fresh = true;
+        for block in &blocks {
+            check_cancel()?;
+            let mut done = 0u64; // data bytes already placed
+            let mut continued = false;
+            loop {
+                let left = block.data_size - done;
+                let base_flags = block.hflags | if continued { 0x0008 } else { 0 };
+                let remaining = size.saturating_sub(written + end_len);
+                let header = rar_portion_header(block, base_flags, left, None)?;
+                if (header.len() as u64) + left <= remaining {
+                    out.write_all(&header)?;
+                    copy_range(&mut src, block.data_off + done, left, &mut out)?;
+                    written += header.len() as u64 + left;
+                    fresh = false;
+                    break;
+                }
+                if left == 0 {
+                    // Header alone does not fit here; retry it in
+                    // the next volume (no data to split, and dir /
+                    // link headers carry no CRC field to replace).
+                    if fresh {
+                        return Err(bad(&format!(
+                            "volume size {size} is too small for native RAR volumes (an entry header does not fit); use a larger -v size"
+                        )));
+                    }
+                    out.write_all(&rar_end_volume_header(true))?;
+                    out.flush()?;
+                    println!("{} ({} bytes)", path.display(), written + end_len);
+                    part += 1;
+                    let (o, p, w) = open_volume(part, &mut created)?;
+                    out = o;
+                    path = p;
+                    written = w;
+                    fresh = true;
+                    continue;
+                }
+                // Split: fill this volume with a data portion.
+                // Portion size and header length (data-size vint)
+                // depend on each other; iterate to a fixed point.
+                let split_flags = base_flags | 0x0010;
+                let mut portion = remaining
+                    .saturating_sub(rar_portion_header(block, split_flags, left, Some(0))?.len() as u64);
+                for _ in 0..3 {
+                    let hlen =
+                        rar_portion_header(block, split_flags, portion, Some(0))?.len() as u64;
+                    portion = remaining.saturating_sub(hlen);
+                }
+                if portion == 0 {
+                    if fresh {
+                        return Err(bad(&format!(
+                            "volume size {size} is too small for native RAR volumes (an entry header does not fit); use a larger -v size"
+                        )));
+                    }
+                    // Close this volume and retry the block (or its
+                    // continuation) in the next one.
+                    out.write_all(&rar_end_volume_header(true))?;
+                    out.flush()?;
+                    println!("{} ({} bytes)", path.display(), written + end_len);
+                    part += 1;
+                    let (o, p, w) = open_volume(part, &mut created)?;
+                    out = o;
+                    path = p;
+                    written = w;
+                    fresh = true;
+                    continue;
+                }
+                let crc = crc32_range(&mut src, block.data_off + done, portion)?;
+                let header = rar_portion_header(block, split_flags, portion, Some(crc))?;
+                out.write_all(&header)?;
+                copy_range(&mut src, block.data_off + done, portion, &mut out)?;
+                written += header.len() as u64 + portion;
+                done += portion;
+                continued = true;
+                out.write_all(&rar_end_volume_header(true))?;
+                out.flush()?;
+                println!("{} ({} bytes)", path.display(), written + end_len);
+                part += 1;
+                let (o, p, w) = open_volume(part, &mut created)?;
+                out = o;
+                path = p;
+                written = w;
+                fresh = true;
+            }
+        }
+        out.write_all(&rar_end_volume_header(false))?;
+        out.flush()?;
+        println!("{} ({} bytes)", path.display(), written + end_len);
+        Ok(part)
+    })();
+    if result.is_err() {
+        for p in &created {
+            let _ = fs::remove_file(p);
+        }
+    }
+    result
 }
 
 pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
@@ -12892,6 +13383,8 @@ fn unarchived_entry(
     // Volumes: the set is listed via its first part.
     let list_path = if archive.is_file() {
         archive.to_path_buf()
+    } else if rar_part_path(archive, 1).is_file() {
+        rar_part_path(archive, 1)
     } else {
         PathBuf::from(format!("{}.001", archive.display()))
     };
@@ -16453,6 +16946,90 @@ mod tests {
             assert!(lw.write_all(&[0u8; 100]).is_err());
         }
         assert_eq!(bytes.len(), 4);
+    }
+
+    #[test]
+    fn native_rar_volumes_split_headers() {
+        // Synthetic solid RAR5: one stored 1000-byte file whose
+        // data must split across native volumes.
+        let dir = unique_temp_dir("rustrar-native-vol-test").unwrap();
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 37 % 251) as u8).collect();
+        let mut archive_bytes = Vec::new();
+        archive_bytes.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        let mut main_body = Vec::new();
+        write_vint(&mut main_body, 0x0004); // solid
+        archive_bytes.extend_from_slice(&rar5_block(1, 0, None, None, &main_body));
+        let name = "سلام.bin";
+        let mut body = Vec::new();
+        write_vint(&mut body, 0x0002 | 0x0004); // mtime + CRC present
+        write_vint(&mut body, data.len() as u64);
+        write_vint(&mut body, 0o100644);
+        body.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        body.extend_from_slice(&crc32(&data).to_le_bytes());
+        write_vint(&mut body, 0); // store
+        write_vint(&mut body, 1); // Unix
+        write_vint(&mut body, name.len() as u64);
+        body.extend_from_slice(name.as_bytes());
+        archive_bytes.extend_from_slice(&rar5_block(
+            2,
+            0x0002,
+            None,
+            Some(data.len() as u64),
+            &body,
+        ));
+        archive_bytes.extend_from_slice(&data);
+        archive_bytes.extend_from_slice(&rar_end_volume_header(false));
+        let tmp = dir.join("built.rar");
+        fs::write(&tmp, &archive_bytes).unwrap();
+        let target = dir.join("vol.rar");
+        // Too-small volume size refuses before writing anything.
+        assert!(check_native_rar_volume_size(&tmp, 64).is_err());
+        let count = write_native_rar_volumes(&tmp, &target, 300).unwrap();
+        assert!(count >= 4, "expected several volumes, got {count}");
+        let mut joined = Vec::new();
+        for part in 1..=count {
+            let path = rar_part_path(&target, part);
+            let bytes = fs::read(&path).unwrap();
+            assert!(bytes.len() <= 300, "part {part} over size limit");
+            assert_eq!(&bytes[..8], b"Rar!\x1a\x07\x01\x00");
+            // End header: more-volumes flag on all but the last.
+            let end = rar_end_volume_header(part < count);
+            assert_eq!(&bytes[bytes.len() - end.len()..], end.as_slice());
+            let (main_flags, blocks) = parse_rar5_blocks(&path).unwrap();
+            // Volume + solid flags; volume-number flag after part 1.
+            assert_eq!(main_flags & 0x0001, 0x0001, "part {part} volume flag");
+            assert_eq!(main_flags & 0x0004, 0x0004, "part {part} solid flag");
+            assert_eq!(main_flags & 0x0002 != 0, part > 1, "part {part} number flag");
+            assert_eq!(blocks.len(), 1, "part {part} one file portion");
+            let block = &blocks[0];
+            assert_eq!(block.hflags & 0x0008 != 0, part > 1, "part {part} continued-from");
+            assert_eq!(
+                block.hflags & 0x0010 != 0,
+                part < count,
+                "part {part} continues-in-next"
+            );
+            let portion = &bytes[block.data_off as usize
+                ..(block.data_off + block.data_size) as usize];
+            // CRC field: packed-portion CRC except on the last
+            // part, which keeps the unpacked-data CRC.
+            let mut p = 0usize;
+            let file_flags = read_vint(&block.body, &mut p).unwrap();
+            read_vint(&block.body, &mut p).unwrap();
+            read_vint(&block.body, &mut p).unwrap();
+            if file_flags & 0x0002 != 0 {
+                p += 4;
+            }
+            let stored_crc =
+                u32::from_le_bytes(block.body[p..p + 4].try_into().unwrap());
+            if part < count {
+                assert_eq!(stored_crc, crc32(portion), "part {part} packed CRC");
+            } else {
+                assert_eq!(stored_crc, crc32(&data), "last part unpacked CRC");
+            }
+            joined.extend_from_slice(portion);
+        }
+        assert_eq!(joined, data, "portions reassemble the packed data");
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

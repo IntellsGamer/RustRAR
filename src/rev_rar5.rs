@@ -301,7 +301,12 @@ fn volume_names(dir: &Path, stem: &str, data_count: usize) -> Vec<String> {
             }
         }
     }
+    // Width: unpadded part1/part10 sets (what RustRAR writes)
+    // must not be read as padded just because part10 has two
+    // digits. A surviving name whose digits are exactly its
+    // number proves unpadded; only a leading zero proves padding.
     let mut width = 1usize;
+    let mut unpadded = false;
     if let Ok(rd) = fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -310,11 +315,18 @@ fn volume_names(dir: &Path, stem: &str, data_count: usize) -> Vec<String> {
             if let Some(rest) = lower.strip_prefix(&prefix) {
                 if let Some(digits) = rest.strip_suffix(".rar") {
                     if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                        width = digits.len();
+                        if digits.len() > 1 && digits.starts_with('0') {
+                            width = digits.len();
+                        } else if digits.parse::<usize>().is_ok_and(|n| digits == n.to_string()) {
+                            unpadded = true;
+                        }
                     }
                 }
             }
         }
+    }
+    if unpadded {
+        width = 1;
     }
     (1..=data_count)
         .map(|n| format!("{stem}.part{n:0width$}.rar"))

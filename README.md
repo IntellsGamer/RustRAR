@@ -31,11 +31,14 @@ version metadata all identify the product as RustRAR.
   `--method store|deflate|bzip2|xz|zstd|lzma2` where the format supports
   it, `--solid`/`-s[=e|d|N]` for 7z and RAR (ZIP has no solid
   concept in its spec, TAR is uncompressed; each refuses with its
-  reason), `-v<size>` volume splitting (`out.zip.001`...,
-  recovery volumes: RAR sets get RAR5-format `.partN.rev` files,
-  other formats get RustRAR's own `.rev` parity; `rc` rebuilds
-  missing/damaged volumes from either,
-  reassembled transparently on list/test/extract; `.part1.rar` native),
+  reason), `-v<size>` volumes (RAR writes native multi-volume
+  `out.part1.rar`, `out.part2.rar`, ... with volume flags and
+  split-file continuation headers, chained by readers from
+  part1; other formats byte-split as `out.zip.001`... and are
+  reassembled transparently on list/test/extract; recovery
+  volumes: RAR sets get RAR5-format `.partN.rev` files, other
+  formats get RustRAR's own `.rev` parity; `rc` rebuilds
+  missing/damaged volumes from either),
   `-ep`/`-ep1` path modes, `-o+`/`-o-`/`-or` overwrite modes.
   Archive-bomb guard: decompression is capped on actual bytes at
   each ZIP entry's declared size (declared-small/actual-huge fails
@@ -186,8 +189,9 @@ uncompressed contents plus a combined digest.
 - Volume pause: `-vp` pauses before writing each volume (Enter to
   continue, EOF aborts, `-y` skips the pause); requires `-v<size>`.
 - Old volume naming: `-vn` names RAR volumes `name.rar`, `name.r00`,
-  `name.r01`, ... instead of `.001` parts; opening `name.rar`
-  reassembles the set, opening a `.rNN` part points at the first.
+  `name.r01`, ... as byte-split parts instead of native
+  `name.partN.rar` volumes; opening `name.rar` reassembles the
+  set, opening a `.rNN` part points at the first.
 - Done sound: `-isnd` plays the system sound when the operation
   finishes successfully (terminal bell on Unix).
 - Archive attribute: `-ao` adds only files with the Windows Archive
@@ -238,12 +242,15 @@ text say RustRAR throughout. The vendored UnRAR source under
 
 Interoperability is cross-checked against independent readers
 (7-Zip, libarchive, unar, rarpar) by `tests/crosscheck.sh`, which
-CI runs on Ubuntu: RustRAR RAR (compressed, solid, stored), ZIP
-and 7z archives with Persian names must extract byte-identical in
-those tools, their ZIP/7z archives must extract byte-identical in
-RustRAR, and rarpar must rebuild a deleted volume from RustRAR
-`.rev` files. Known limits: libarchive rejects the sevenz-rust
-writer's `.7z` output, and volume sets are byte-splits named
-`stem.rar.001` rather than native multi-volume `stem.partN.rar`.
+CI runs on Ubuntu: RustRAR RAR (compressed, solid, stored, and
+native multi-volume `stem.partN.rar`), ZIP and 7z archives with
+Persian names must extract byte-identical in those tools, their
+ZIP/7z archives must extract byte-identical in RustRAR, and
+rarpar must rebuild a deleted volume from RustRAR `.rev` files
+with no renaming. Known limits: libarchive rejects the
+sevenz-rust writer's `.7z` output, and bsdtar does not open
+sibling RAR volumes by itself (the cross-check feeds it the
+concatenated volume stream, which it extracts byte-identical;
+7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
 
 Version 7.0.0.
