@@ -1344,6 +1344,15 @@ impl App {
             ("RUSTAR_THREADS", None),
             ("RUSTAR_EP", None),
             ("RUSTAR_AG", None),
+            ("RUSTAR_XCL", None),
+            ("RUSTAR_INCL", None),
+            ("RUSTAR_SL", None),
+            ("RUSTAR_SM", None),
+            ("RUSTAR_TA", None),
+            ("RUSTAR_TB", None),
+            ("RUSTAR_AP", None),
+            ("RUSTAR_ED", None),
+            ("RUSTAR_TL", None),
         ];
         for (k, v) in extra {
             if let Some(slot) = snap.iter_mut().find(|(key, _)| key == k) {

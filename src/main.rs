@@ -83,6 +83,8 @@ fn usage() {
     for (c, d) in [
         ("-", "Stop switches scanning"),
         ("ag[format]", "Generate archive name using the current date and time"),
+        ("ap<path>", "Set path inside archive"),
+        ("ed", "Do not add empty directories"),
         ("ep", "Exclude paths from names"),
         ("ep1", "Exclude base directory from names"),
         ("ep2", "Expand paths to full"),
@@ -92,6 +94,7 @@ fn usage() {
         ("m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
         ("md<size>", "Set dictionary size"),
         ("mt<threads>", "Set the number of threads"),
+        ("n<mask>", "Include only files matching mask (@file = list)"),
         ("o[+|-]", "Set the overwrite mode"),
         ("or", "Rename files automatically"),
         ("p[password]", "Set password"),
@@ -99,9 +102,17 @@ fn usage() {
         ("rr[N]", "Add data recovery record"),
         ("s[=<par>]", "Create solid archive"),
         ("sfx[name]", "Create SFX archive"),
+        ("sl<size>", "Process files with size less than specified"),
+        ("sm<size>", "Process files with size more than specified"),
         ("t", "Test files after archiving"),
+        ("ta<date>", "Process files modified after date (YYYYMMDD[HHMM[SS]])"),
+        ("tb<date>", "Process files modified before date"),
+        ("tl", "Set archive time to latest file time"),
+        ("tn<time>", "Process files newer than period (e.g. 10d, 2h30m)"),
+        ("to<time>", "Process files older than period"),
         ("u", "Update files"),
         ("v<size>[u]", "Create volumes with size in [bBkKmMgGtT] units"),
+        ("x<mask>", "Exclude files matching mask (@file = list)"),
         ("y", "Assume Yes on all queries"),
         ("z[file]", "Read archive comment from file"),
     ] {
@@ -317,6 +328,205 @@ pub fn files_only() -> bool {
 /// entries to their original absolute locations).
 pub fn path_mode() -> u8 {
     env::var("RUSTAR_EP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+// ---- file-selection switches (-x/-n/-sl/-sm/-ta/-tb/-tn/-to/-ap/-ed/-tl) ----
+// Passed through the environment like the other switches so the GUI
+// layers can clear them in their env snapshots; CLI-only in effect
+// (run() refuses them for non-archiving commands instead of ignoring).
+
+fn env_masks(key: &str) -> Vec<String> {
+    env::var(key)
+        .map(|v| v.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// -x<mask> / -x@listfile: masks from the switch or a list file
+/// (one per line, blank lines and ;-comments ignored).
+fn read_mask_list(mask: &str, switch: &str) -> io::Result<Vec<String>> {
+    match mask.strip_prefix('@') {
+        Some(file) => {
+            let text = fs::read_to_string(file)
+                .map_err(|e| bad(&format!("{switch}@{file}: {e}")))?;
+            let masks: Vec<String> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with(';'))
+                .map(str::to_string)
+                .collect();
+            if masks.is_empty() {
+                return Err(bad(&format!("{switch}@{file}: no masks in list file")));
+            }
+            Ok(masks)
+        }
+        None => Ok(vec![mask.to_string()]),
+    }
+}
+
+fn append_env_masks(key: &str, masks: &[String]) {
+    let mut all = env_masks(key);
+    all.extend(masks.iter().cloned());
+    env::set_var(key, all.join("\n"));
+}
+
+fn env_u64(key: &str) -> Option<u64> {
+    env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
+fn env_i64(key: &str) -> Option<i64> {
+    env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
+/// Any selection switch active? (For the non-archiving guard.)
+fn selection_switches_active() -> bool {
+    [
+        "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL", "RUSTAR_SM", "RUSTAR_TA",
+        "RUSTAR_TB", "RUSTAR_AP", "RUSTAR_ED", "RUSTAR_TL",
+    ]
+    .iter()
+    .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Mask match against the archive name or its base name; a mask
+/// naming a folder matches everything under it.
+fn selection_mask_matches(mask: &str, name: &str) -> bool {
+    let m = mask.replace('\\', "/");
+    let m = m.trim_end_matches('/');
+    let n = name.trim_end_matches('/');
+    let base = n.rsplit('/').next().unwrap_or(n);
+    name_matches(m, n)
+        || name_matches(m, base)
+        || n.to_lowercase().starts_with(&format!("{}/", m.to_lowercase()))
+}
+
+/// Does this collected entry pass the selection switches? Directories
+/// are only subject to -x (children are judged on their own), so
+/// -n*.txt still descends into folders.
+fn selection_accepts(name: &str, is_dir: bool, disk: &Path, link: bool) -> bool {
+    if env_masks("RUSTAR_XCL").iter().any(|m| selection_mask_matches(m, name)) {
+        return false;
+    }
+    if is_dir {
+        return true;
+    }
+    let incl = env_masks("RUSTAR_INCL");
+    if !incl.is_empty() && !incl.iter().any(|m| selection_mask_matches(m, name)) {
+        return false;
+    }
+    if let Some(sl) = env_u64("RUSTAR_SL") {
+        let size = fs::metadata(disk).map(|m| m.len()).unwrap_or(0);
+        if size >= sl {
+            return false;
+        }
+    }
+    if let Some(sm) = env_u64("RUSTAR_SM") {
+        let size = fs::metadata(disk).map(|m| m.len()).unwrap_or(0);
+        if size <= sm {
+            return false;
+        }
+    }
+    let mtime = if link {
+        fs::symlink_metadata(disk)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    } else {
+        disk_mtime_unix(disk)
+    };
+    if let Some(ta) = env_i64("RUSTAR_TA") {
+        if mtime <= ta {
+            return false;
+        }
+    }
+    if let Some(tb) = env_i64("RUSTAR_TB") {
+        if mtime >= tb {
+            return false;
+        }
+    }
+    true
+}
+
+/// Size for -sl/-sm: like parse_size but 0 is allowed.
+fn parse_filter_size(s: &str) -> io::Result<u64> {
+    if s.trim() == "0" {
+        return Ok(0);
+    }
+    parse_size(s)
+}
+
+/// Days from civil date (Howard Hinnant's algorithm), inverse of
+/// the date half of civil_parts.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// -ta/-tb date: YYYYMMDD, YYYYMMDDHHMM or YYYYMMDDHHMMSS (UTC).
+fn parse_rar_date(s: &str) -> io::Result<i64> {
+    let bad_date = || bad(&format!("bad date {s} (use YYYYMMDD[HHMM[SS]])"));
+    if !matches!(s.len(), 8 | 12 | 14) || !s.chars().all(|c| c.is_ascii_digit()) {
+        return Err(bad_date());
+    }
+    let num = |a: usize, b: usize| s[a..b].parse::<i64>().map_err(|_| bad_date());
+    let (y, mo, d) = (num(0, 4)?, num(4, 6)?, num(6, 8)?);
+    let (h, mi, sec) = if s.len() >= 12 {
+        (num(8, 10)?, num(10, 12)?, if s.len() == 14 { num(12, 14)? } else { 0 })
+    } else {
+        (0, 0, 0)
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 59 {
+        return Err(bad_date());
+    }
+    let days = days_from_civil(y, mo as u32, d as u32);
+    // Round-trip rejects overflow dates like Feb 31.
+    let (ry, rmo, rd, _, _, _) = civil_parts(days * 86_400);
+    if (ry, rmo as i64, rd as i64) != (y, mo, d) {
+        return Err(bad_date());
+    }
+    Ok(days * 86_400 + h * 3600 + mi * 60 + sec)
+}
+
+/// -tn/-to period: compound units, e.g. 10d, 2h30m, 45s, 1w; a bare
+/// number is days (RAR treats a bare -tn value as days).
+fn parse_rar_period(s: &str) -> io::Result<i64> {
+    let bad_period = || bad(&format!("bad period {s} (use e.g. 10d, 2h30m, 1w)"));
+    if s.is_empty() {
+        return Err(bad_period());
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        let days: i64 = s.parse().map_err(|_| bad_period())?;
+        return days.checked_mul(86_400).ok_or_else(bad_period);
+    }
+    let mut total: i64 = 0;
+    let mut num = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let mult = match c {
+            'w' | 'W' => 7 * 86_400,
+            'd' | 'D' => 86_400,
+            'h' | 'H' => 3600,
+            'm' | 'M' => 60,
+            's' | 'S' => 1,
+            _ => return Err(bad_period()),
+        };
+        let n: i64 = num.parse().map_err(|_| bad_period())?;
+        total = total.checked_add(n.checked_mul(mult).ok_or_else(bad_period)?).ok_or_else(bad_period)?;
+        num.clear();
+    }
+    if !num.is_empty() {
+        return Err(bad_period());
+    }
+    Ok(total)
 }
 
 /// Civil date/time parts (UTC) for unix seconds.
@@ -894,8 +1104,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 "-p" | "-f" | "--force" | "--method" | "--threads" | "--open" | "--solid"
                     | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
-                    | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag"]
+                    | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
@@ -1073,6 +1283,62 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-ed" {
+            env::set_var("RUSTAR_ED", "1");
+        } else if a == "-tl" {
+            env::set_var("RUSTAR_TL", "1");
+        } else if let Some(mask) = a.strip_prefix("-x").filter(|m| !m.is_empty()) {
+            // -x<mask> exclude; -x@file reads masks, one per line.
+            let masks = read_mask_list(mask, "-x")?;
+            append_env_masks("RUSTAR_XCL", &masks);
+        } else if let Some(mask) = a.strip_prefix("-n").filter(|m| !m.is_empty()) {
+            let masks = read_mask_list(mask, "-n")?;
+            append_env_masks("RUSTAR_INCL", &masks);
+        } else if let Some(size) = a.strip_prefix("-sl") {
+            if size.is_empty() {
+                return Err(bad("-sl needs a size, e.g. -sl10k"));
+            }
+            env::set_var("RUSTAR_SL", parse_filter_size(size)?.to_string());
+        } else if let Some(size) = a.strip_prefix("-sm") {
+            if size.is_empty() {
+                return Err(bad("-sm needs a size, e.g. -sm10k"));
+            }
+            env::set_var("RUSTAR_SM", parse_filter_size(size)?.to_string());
+        } else if let Some(date) = a.strip_prefix("-ta") {
+            if date.is_empty() {
+                return Err(bad("-ta needs a date, e.g. -ta20260101"));
+            }
+            env::set_var("RUSTAR_TA", parse_rar_date(date)?.to_string());
+        } else if let Some(date) = a.strip_prefix("-tb") {
+            if date.is_empty() {
+                return Err(bad("-tb needs a date, e.g. -tb20260101"));
+            }
+            env::set_var("RUSTAR_TB", parse_rar_date(date)?.to_string());
+        } else if let Some(period) = a.strip_prefix("-tn") {
+            if period.is_empty() {
+                return Err(bad("-tn needs a period, e.g. -tn10d"));
+            }
+            let threshold = now_unix() - parse_rar_period(period)?;
+            env::set_var("RUSTAR_TA", threshold.to_string());
+        } else if let Some(period) = a.strip_prefix("-to") {
+            if period.is_empty() {
+                return Err(bad("-to needs a period, e.g. -to10d"));
+            }
+            let threshold = now_unix() - parse_rar_period(period)?;
+            env::set_var("RUSTAR_TB", threshold.to_string());
+        } else if let Some(path) = a.strip_prefix("-ap") {
+            // -ap<path>: archive-internal destination path.
+            let path = path.trim_matches(|c| c == '/' || c == '\\');
+            if path.is_empty() {
+                return Err(bad("-ap needs a path, e.g. -apbackup/2026"));
+            }
+            for part in path.split(['/', '\\']) {
+                if part == ".." || part == "." {
+                    return Err(bad("-ap path must be relative without . or .."));
+                }
+                check_component(part).map_err(|e| bad(&format!("bad -ap path: {e}")))?;
+            }
+            env::set_var("RUSTAR_AP", path.replace('\\', "/"));
         } else if a == "-o" || a == "-o+" {
             env::set_var("RUSTAR_OVERWRITE", "overwrite");
         } else if a == "-o-" {
@@ -1158,6 +1424,19 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         return Err(bad(&format!(
             "unknown command {cmd0} (to convert an archive to SFX use: s <archive>)"
         )));
+    }
+    // Selection switches only affect archiving; refuse them elsewhere
+    // instead of silently ignoring an explicit filter.
+    if selection_switches_active()
+        && !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+                | "sfx" | "s"
+        )
+    {
+        return Err(bad(
+            "-x/-n/-sl/-sm/-ta/-tb/-tn/-to/-ap/-ed/-tl only apply when archiving (a/m/u/f)",
+        ));
     }
     match args[0].as_str() {
         "l" | "list" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Normal) }
@@ -3500,6 +3779,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         if is_dir && files_only() {
             return; // mf: files only, no directory entries
         }
+        if !selection_accepts(&name, is_dir, &disk, link_target.is_some()) {
+            return; // -x/-n/-sl/-sm/-ta/-tb/-tn/-to filtered it out
+        }
         // -ep: store base names only. -ep1: strip the base folder.
         // -ep2/-ep3: store the full disk path.
         let name = match path_mode() {
@@ -3516,6 +3798,11 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                     full
                 }
             }
+            _ => name,
+        };
+        // -ap<path>: store everything under this archive-internal path.
+        let name = match env::var("RUSTAR_AP") {
+            Ok(ap) if !ap.is_empty() => format!("{}/{name}", ap.trim_end_matches('/')),
             _ => name,
         };
         if name.is_empty() {
@@ -3694,8 +3981,23 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             return Err(bad(&format!("not a regular file: {input}")));
         }
     }
+    // -ed: drop directory entries with no file/link descendants.
+    if env::var("RUSTAR_ED").is_ok_and(|v| v == "1") {
+        let file_names: Vec<String> =
+            out.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect();
+        out.retain(|e| {
+            !e.is_dir
+                || file_names
+                    .iter()
+                    .any(|n| n.starts_with(&format!("{}/", e.name.trim_end_matches('/'))))
+        });
+    }
     if out.is_empty() {
         return Err(bad("nothing to archive"));
+    }
+    // -tl: remember the latest archived file time for create/update.
+    if let Some(latest) = out.iter().filter(|e| !e.is_dir).map(|e| e.mtime).max() {
+        env::set_var("RUSTAR_TL_MTIME", latest.to_string());
     }
     Ok(out)
 }
@@ -3751,6 +4053,19 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     env::remove_var("RUSTAR_POST_ACTIVE");
     built?;
     post_create(archive)?;
+    // -tl: archive time = latest archived file time. With an SFX
+    // .exe target the payload zip was converted; stamp the .exe too.
+    if env::var("RUSTAR_TL").is_ok_and(|v| v == "1") {
+        if let Some(latest) = env_i64("RUSTAR_TL_MTIME") {
+            if archive.exists() {
+                set_mtime(archive, latest);
+            }
+            let exe = archive.with_extension("exe");
+            if sfx_exe_target && exe.exists() {
+                set_mtime(&exe, latest);
+            }
+        }
+    }
     env::set_var("RUSTAR_POST_DONE", "1");
     Ok(())
 }
@@ -9041,6 +9356,13 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     if env::var("RUSTAR_POST_DONE").is_err() {
         post_create(archive)?;
     }
+    if env::var("RUSTAR_TL").is_ok_and(|v| v == "1") {
+        if let Some(latest) = env_i64("RUSTAR_TL_MTIME") {
+            if archive.exists() {
+                set_mtime(archive, latest);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -10852,6 +11174,23 @@ mod tests {
         assert_eq!(expand_ag_format("YYYY{year}-A", 1797988025, 1), "2026year-3");
         assert_eq!(expand_ag_format("YYYYMMDD-NN", 1797988025, 7), "20261223-07");
         assert_eq!(expand_name_mask_at("backup-%Y-%M-%D-%H%N", 1797988025), "backup-2026-12-23-0107");
+        // Selection switches: date/period/size parsing + mask match.
+        assert_eq!(parse_rar_date("20261223").unwrap(), 1797984000);
+        assert_eq!(parse_rar_date("20261223010705").unwrap(), 1797988025);
+        assert!(parse_rar_date("20260231").is_err());
+        assert!(parse_rar_date("20261301").is_err());
+        assert_eq!(parse_rar_period("10d").unwrap(), 864_000);
+        assert_eq!(parse_rar_period("2h30m").unwrap(), 9_000);
+        assert_eq!(parse_rar_period("1w").unwrap(), 604_800);
+        assert_eq!(parse_rar_period("3").unwrap(), 259_200);
+        assert!(parse_rar_period("10x").is_err());
+        assert_eq!(parse_filter_size("0").unwrap(), 0);
+        assert_eq!(parse_filter_size("10k").unwrap(), 10_240);
+        assert!(selection_mask_matches("*.tmp", "درخت/فایل.tmp"));
+        assert!(selection_mask_matches("*.tmp", "a.tmp"));
+        assert!(!selection_mask_matches("*.tmp", "a.txt"));
+        assert!(selection_mask_matches("زیرپوشه", "زیرپوشه/فایل.bin"));
+        assert!(selection_mask_matches("سلام*", "درخت/سلام دنیا.txt"));
         // -ep2/-ep3 stored names and -ep3 restore targets.
         let full = full_path_name(Path::new("/tmp/سلام/فایل.txt"), 3);
         assert!(full.ends_with("tmp/سلام/فایل.txt"), "{full}");
