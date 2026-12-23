@@ -35,7 +35,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
     DeleteObject, FillRect, GetDC, GetSysColor, InvalidateRect, ReleaseDC, ScreenToClient,
-    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, UpdateWindow, BITMAPINFO,
+    SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, UpdateWindow, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE, COLOR_WINDOWTEXT, DIB_RGB_COLORS, HALFTONE,
     HBITMAP, HBRUSH, HDC, HFONT, TRANSPARENT,
 };
@@ -95,7 +95,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWLP_USERDATA, HICON, HMENU, ICONINFO,
     IDC_ARROW, MESSAGEBOX_STYLE, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, SW_SHOW, TRACK_POPUP_MENU_FLAGS,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOWNORMAL, SW_SHOW, TRACK_POPUP_MENU_FLAGS,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SIZE,
     WM_SYSKEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES,
@@ -124,6 +124,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_CTLCOLORDLG: u32 = 0x0136;
 const WM_CTLCOLORBTN: u32 = 0x0135;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORLISTBOX: u32 = 0x0134;
+const WM_CTLCOLORSCROLLBAR: u32 = 0x0137;
 const DM_SETDEFID: u32 = WM_USER + 1;
 const STM_SETIMAGE: u32 = 0x0172;
 const BM_SETIMAGE: u32 = 0x00F7;
@@ -571,8 +574,8 @@ fn du_y(v: i32, dpi: u32) -> i32 {
     (v * 2 * dpi as i32) / 96
 }
 fn make_font(dpi: u32) -> HFONT {
-    // Segoe UI 10pt, softer/larger than classic 9pt.
-    let height = -(((10 * dpi as i32) + 36) / 72).max(1);
+    // Segoe UI 9pt = MS Shell Dlg 2 8pt metrics the layouts use.
+    let height = -(((9 * dpi as i32) + 36) / 72).max(1);
     let face = wide("Segoe UI");
     unsafe {
         CreateFontW(
@@ -871,8 +874,63 @@ fn extra_flag(key: &str) -> bool {
     extra_get(key).as_deref() == Some("1")
 }
 fn dark_theme() -> bool {
-    extra_get("theme").as_deref() == Some("dark")
+    match extra_get("theme").as_deref() {
+        Some("dark") => true,
+        Some("light") => false,
+        // Default: follow Windows AppsUseLightTheme.
+        _ => {
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn RegGetValueW(
+                    key: isize,
+                    subkey: *const u16,
+                    value: *const u16,
+                    flags: u32,
+                    ty: *mut u32,
+                    data: *mut u8,
+                    len: *mut u32,
+                ) -> i32;
+            }
+            let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+            let val = wide("AppsUseLightTheme");
+            let mut data: u32 = 1;
+            let mut len: u32 = 4;
+            let rc = unsafe {
+                RegGetValueW(
+                    0x8000_0001u32 as i32 as isize, // HKEY_CURRENT_USER
+                    sub.as_ptr(),
+                    val.as_ptr(),
+                    0x0000_0010, // RRF_RT_REG_DWORD
+                    std::ptr::null_mut(),
+                    &mut data as *mut u32 as *mut u8,
+                    &mut len,
+                )
+            };
+            rc == 0 && data == 0
+        }
+    }
 }
+/// Cached solid brush for a COLORREF (0x00BBGGRR).
+fn solid_brush(color: u32) -> isize {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(u32, isize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((_, b)) = c.iter().find(|(col, _)| *col == color) {
+            return *b;
+        }
+        let b = unsafe { CreateSolidBrush(COLORREF(color)).0 as isize };
+        c.push((color, b));
+        b
+    })
+}
+/// Dark: dialog #272727, list #202020, control face #333333.
+/// Light: system COLOR_BTNFACE dialog, white list/edit.
+const DARK_DLG: u32 = 0x0027_2727;
+const DARK_LIST: u32 = 0x0020_2020;
+const DARK_CTL: u32 = 0x0033_3333;
 /// Display-only encoding transcoding (stored names never change).
 fn transcode_display(name: &str, encoding: &str) -> String {
     const PAIRS: &[(char, char)] = &[
@@ -2249,6 +2307,19 @@ fn create_child(
         if !hwnd.is_invalid() && !font.is_invalid() {
             set_font(hwnd, font);
         }
+        if !hwnd.is_invalid() && dark_theme() {
+            // Dark scrollbars/borders for edit/combo/list/tab controls.
+            #[link(name = "uxtheme")]
+            extern "system" {
+                fn SetWindowTheme(
+                    hwnd: HWND,
+                    sub_app: *const u16,
+                    sub_id: *const u16,
+                ) -> i32;
+            }
+            let theme = wide("DarkMode_Explorer");
+            let _ = SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+        }
         hwnd
     }
 }
@@ -2534,6 +2605,7 @@ const TOOLBAR_BUTTONS: &[(u32, i32, &str)] = &[
     (108, cmd::FIND, "Find"),
     (119, cmd::WIZARD, "Wizard"),
     (109, cmd::INFO, "Info"),
+    (113, cmd::REPAIR, "Repair"),
 ];
 
 impl App {
@@ -2613,6 +2685,18 @@ impl App {
                 let mut buttons: Vec<TBBUTTON> = Vec::new();
                 let mut labels: Vec<Vec<u16>> = Vec::new();
                 for (i, (_, id, label)) in TOOLBAR_BUTTONS.iter().enumerate() {
+                    if *id == cmd::REPAIR {
+                        // Gap before Repair.
+                        buttons.push(TBBUTTON {
+                            iBitmap: 24,
+                            idCommand: 0,
+                            fsState: 0,
+                            fsStyle: 0x01, // BTNS_SEP
+                            bReserved: [0; 6],
+                            dwData: 0,
+                            iString: 0,
+                        });
+                    }
                     labels.push(wide(label));
                     let str_idx = send(self.toolbar, WM_USER + 77, 0, labels[i].as_ptr() as isize);
                     buttons.push(TBBUTTON {
@@ -2726,7 +2810,7 @@ impl App {
         self.up_btn = create_child_str(
             hwnd,
             "BUTTON",
-            "Up one level",
+            "↑",
             WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON,
             WINDOW_EX_STYLE::default(),
             cmd::UP,
@@ -2902,11 +2986,11 @@ impl App {
             let (_, ih) = toolbar_icon_px(size_set);
             let show_labels = extra_get("toolbar_labels").as_deref() != Some("0");
             let toolbar_h = ih + scale(if show_labels { 28 } else { 12 }, dpi);
-            let addr_h = scale(24, dpi);
+            let addr_h = scale(28, dpi);
             let status_h = scale(22, dpi);
             let _ = MoveWindow(self.toolbar, 0, 0, w, toolbar_h, true);
             send(self.toolbar, TB_AUTOSIZE, 0, 0);
-            let up_w = scale(92, dpi);
+            let up_w = scale(28, dpi);
             let _ = MoveWindow(self.up_btn, 0, toolbar_h, up_w, addr_h, true);
             let _ = MoveWindow(
                 self.address,
@@ -2938,9 +3022,9 @@ impl App {
                 true,
             );
             let _ = MoveWindow(self.status, 0, h - status_h, w, status_h, true);
-            // Status parts: Selected | Total | ratio
-            let parts: [i32; 3] = [w * 42 / 100, w * 78 / 100, -1];
-            send(self.status, SB_SETPARTS, 3, parts.as_ptr() as isize);
+            // Status: left icon area + right-aligned total text.
+            let parts: [i32; 2] = [scale(120, dpi), -1];
+            send(self.status, SB_SETPARTS, 2, parts.as_ptr() as isize);
             self.update_status();
         }
     }
@@ -3115,11 +3199,17 @@ impl App {
 
     fn update_title(&mut self) {
         let title = match &self.archive {
-            Some(p) => format!(
-                "{} - RustRAR",
-                p.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            None => "RustRAR".to_string(),
+            Some(p) => p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            None => self
+                .last_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "RustRAR".to_string()),
         };
         set_text(self.hwnd, &title);
     }
@@ -3220,7 +3310,7 @@ impl App {
     }
     fn apply_theme_colors(&mut self) {
         let dark = dark_theme();
-        let bg: isize = if dark { 0x001E_1E1E } else { 0x00FF_FFFF };
+        let bg: isize = if dark { DARK_LIST as isize } else { 0x00FF_FFFF };
         let fg: isize = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
         send(self.list, LVM_SETBKCOLOR, 0, bg);
         send(self.list, LVM_SETTEXTBKCOLOR, 0, bg);
@@ -3258,32 +3348,29 @@ impl App {
             return;
         }
         let (sel_files, sel_bytes) = self.selected_totals();
-        let (total_files, total_bytes, packed_bytes) = self.totals();
-        let parts = [
+        let (total_files, total_bytes, _packed_bytes) = self.totals();
+        let folders = self.entries.iter().filter(|e| e.is_dir).count();
+        let text = if sel_files > 0 {
             format!(
-                "Selected: {} bytes in {} files",
+                "Selected {} bytes in {} files",
                 thousands(sel_bytes),
                 sel_files
-            ),
+            )
+        } else {
             format!(
-                "Total: {} bytes in {} files",
+                "Total {} folders and {} bytes in {} files",
+                folders,
                 thousands(total_bytes),
                 total_files
-            ),
-            if total_bytes > 0 && packed_bytes > 0 {
-                format!(
-                    "{} / {}",
-                    thousands(packed_bytes),
-                    thousands(total_bytes)
-                )
-            } else {
-                String::new()
-            },
-        ];
-        for (i, part) in parts.iter().enumerate() {
-            let w = wide(part);
-            send(self.status, SB_SETTEXTW, i, w.as_ptr() as isize);
-        }
+            )
+        };
+        // SBT_OWNERDRAW-free right align: tab prefix is not honored by
+        // status bar; use leading spaces via part width is fragile, so
+        // set text with SB_SETTEXTW on last part (right part stretches).
+        let empty = wide("");
+        send(self.status, SB_SETTEXTW, 0, empty.as_ptr() as isize);
+        let w = wide(&text);
+        send(self.status, SB_SETTEXTW, 1, w.as_ptr() as isize);
     }
     fn update_enablement(&mut self) {
         let has_archive = self.has_archive();
@@ -3674,9 +3761,9 @@ unsafe fn main_wndproc_inner(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let brush = CreateSolidBrush(if dark_theme() {
-                COLORREF(0x002B_2B2B)
+                COLORREF(DARK_DLG)
             } else {
-                COLORREF(0x00F0_ECEC) // soft Mac-like chrome ECECF0
+                COLORREF(GetSysColor(COLOR_BTNFACE))
             });
             let _ = FillRect(hdc, &rc, brush);
             let _ = DeleteObject(brush);
@@ -4134,6 +4221,8 @@ fn handle_dropped(app: *mut App, files: Vec<PathBuf>) {
 #[derive(Clone, PartialEq)]
 enum CtlKind {
     Label,
+    CenterLabel,
+    Progress,
     Group,
     Edit { password: bool, multiline: bool, readonly: bool },
     Check,
@@ -4169,7 +4258,7 @@ fn ctl(id: i32, tab: usize, kind: CtlKind, x: i32, y: i32, w: i32, h: i32, text:
 }
 const ALWAYS: usize = usize::MAX;
 fn label(tab: usize, x: i32, y: i32, w: i32, text: &str) -> Ctl {
-    ctl(0, tab, CtlKind::Label, x, y, w, 9, text)
+    ctl(0, tab, CtlKind::Label, x, y, w, 8, text)
 }
 fn group(tab: usize, x: i32, y: i32, w: i32, h: i32, text: &str) -> Ctl {
     ctl(0, tab, CtlKind::Group, x, y, w, h, text)
@@ -4191,10 +4280,10 @@ fn edit(id: i32, tab: usize, x: i32, y: i32, w: i32) -> Ctl {
     )
 }
 fn check(id: i32, tab: usize, x: i32, y: i32, w: i32, text: &str) -> Ctl {
-    ctl(id, tab, CtlKind::Check, x, y, w, 11, text)
+    ctl(id, tab, CtlKind::Check, x, y, w, 12, text)
 }
 fn radio(id: i32, tab: usize, x: i32, y: i32, w: i32, text: &str, first: bool) -> Ctl {
-    ctl(id, tab, CtlKind::Radio { first }, x, y, w, 11, text)
+    ctl(id, tab, CtlKind::Radio { first }, x, y, w, 12, text)
 }
 fn button(id: i32, tab: usize, x: i32, y: i32, w: i32, text: &str) -> Ctl {
     ctl(id, tab, CtlKind::Button, x, y, w, 14, text)
@@ -4224,6 +4313,10 @@ struct DlgSpec {
     ok_text: &'static str,
     cancel_text: Option<&'static str>,
     help_button: bool,
+    /// Full-width OK/Cancel/Help row (64 DU each) instead of right-aligned.
+    wide_buttons: bool,
+    /// No automatic OK/Cancel row; spec controls carry all buttons.
+    no_buttons: bool,
     /// Checked when OK is pressed; returning false keeps the dialog
     /// open (the validator shows its own message).
     validate: Option<Box<dyn FnMut(&DlgCtx) -> bool>>,
@@ -4242,6 +4335,8 @@ impl DlgSpec {
             ok_text: "OK",
             cancel_text: Some("Cancel"),
             help_button: false,
+            wide_buttons: false,
+            no_buttons: false,
             validate: None,
         }
     }
@@ -4398,6 +4493,9 @@ struct DlgState {
     worker_result:
         std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     worker_done: bool,
+    worker_tid: std::sync::Arc<std::sync::Mutex<u32>>,
+    worker_paused: bool,
+    worker_start: std::time::Instant,
 }
 
 fn run_dialog(
@@ -4423,19 +4521,33 @@ fn run_worker(
         + Send
         + 'static,
 ) -> Option<Result<String, String>> {
-    let mut spec = DlgSpec::new(label, 300, 90);
-    spec.controls = vec![ctl(
-        9003,
-        ALWAYS,
-        CtlKind::Label,
-        8,
-        12,
-        284,
-        24,
-        &format!("{label}..."),
-    )];
-    spec.ok_text = "Working";
-    spec.disabled_ids = vec![IDOK];
+    // Progress resource layout 202x149 DU.
+    let mut spec = DlgSpec::new(label, 202, 149);
+    spec.no_buttons = true;
+    spec.controls = vec![
+        group(ALWAYS, 6, 3, 190, 46, ""),
+        ctl(9003, ALWAYS, CtlKind::Label, 10, 9, 182, 8, label),
+        ctl(9004, ALWAYS, CtlKind::Label, 10, 17, 182, 8, "working"),
+        ctl(9005, ALWAYS, CtlKind::Label, 10, 26, 153, 8, ""),
+        ctl(9006, ALWAYS, CtlKind::Label, 166, 26, 25, 8, ""),
+        ctl(9007, ALWAYS, CtlKind::Progress, 10, 36, 182, 8, ""),
+        group(ALWAYS, 6, 51, 190, 60, ""),
+        label(ALWAYS, 10, 57, 130, "Elapsed time"),
+        ctl(9008, ALWAYS, CtlKind::Label, 142, 57, 50, 8, "00:00:00"),
+        label(ALWAYS, 10, 66, 130, "Time left"),
+        ctl(9009, ALWAYS, CtlKind::Label, 142, 66, 50, 8, "--:--:--"),
+        ctl(0, ALWAYS, CtlKind::Etched, 7, 76, 189, 1, ""),
+        label(ALWAYS, 10, 79, 153, "Compression ratio"),
+        ctl(9010, ALWAYS, CtlKind::Label, 166, 79, 25, 8, "--%"),
+        label(ALWAYS, 10, 88, 153, "Processed"),
+        ctl(9011, ALWAYS, CtlKind::Label, 166, 88, 25, 8, "--%"),
+        ctl(9012, ALWAYS, CtlKind::Progress, 10, 98, 182, 8, ""),
+        button(9013, ALWAYS, 6, 115, 94, "&Background"),
+        button(9014, ALWAYS, 102, 115, 94, "&Pause"),
+        button(IDCANCEL, ALWAYS, 6, 131, 94, "Cancel"),
+        button(9015, ALWAYS, 102, 131, 46, "&Mode..."),
+        button(9001, ALWAYS, 150, 131, 46, "Help"),
+    ];
     // Fresh operation: clear stale cancel before the worker starts.
     crate::reset_cancel();
     let (_, result) = run_dialog_inner(
@@ -4496,6 +4608,9 @@ fn run_dialog_inner(
             }),
             worker_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             worker_done: false,
+            worker_tid: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            worker_paused: false,
+            worker_start: std::time::Instant::now(),
         });
         let state_ptr = Box::into_raw(state);
         let class_w = wide(DLG_CLASS);
@@ -4579,10 +4694,29 @@ fn run_dialog_inner(
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
                 });
             let result_slot = (*state_ptr).worker_result.clone();
+            let tid_slot = (*state_ptr).worker_tid.clone();
             let dialog_hwnd = hwnd.0 as usize;
+            // Elapsed timer + marquee bars (no core progress data yet).
+            #[link(name = "user32")]
+            extern "system" {
+                fn SetTimer(hwnd: HWND, id: usize, ms: u32, proc: usize) -> usize;
+            }
+            let _ = SetTimer(hwnd, 77, 250, 0);
+            for bar in [9007, 9012] {
+                if let Some(h) = (*state_ptr).controls.get(&bar) {
+                    send(*h, 0x040A, 1, 30); // PBM_SETMARQUEE on
+                }
+            }
             let spawned = std::thread::Builder::new()
                 .name("rustrar-worker".into())
                 .spawn(move || {
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn GetCurrentThreadId() -> u32;
+                    }
+                    if let Ok(mut t) = tid_slot.lock() {
+                        *t = unsafe { GetCurrentThreadId() };
+                    }
                     let _ = OleInitialize(None);
                     let result = std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| work(&cancel)),
@@ -4719,6 +4853,23 @@ unsafe fn dlg_wndproc_inner(
             }
             LRESULT(0)
         }
+        0x0113 => {
+            // WM_TIMER: elapsed clock on progress dialog.
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
+            if !state.is_null() && (*state).worker_cancel.is_some() {
+                let secs = (*state).worker_start.elapsed().as_secs();
+                let text = format!(
+                    "{:02}:{:02}:{:02}",
+                    secs / 3600,
+                    (secs / 60) % 60,
+                    secs % 60
+                );
+                if let Some(h) = (*state).controls.get(&9008) {
+                    set_text(*h, &text);
+                }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
             if !state.is_null() {
@@ -4747,7 +4898,7 @@ unsafe fn dlg_wndproc_inner(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let brush = CreateSolidBrush(if dark_theme() {
-                COLORREF(0x002B_2B2B)
+                COLORREF(DARK_DLG)
             } else {
                 COLORREF(GetSysColor(COLOR_BTNFACE))
             });
@@ -4755,25 +4906,27 @@ unsafe fn dlg_wndproc_inner(
             let _ = DeleteObject(brush);
             LRESULT(1)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORDLG | WM_CTLCOLORBTN => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
+        | WM_CTLCOLORLISTBOX | WM_CTLCOLORSCROLLBAR => {
             let hdc = HDC(wparam.0 as *mut c_void);
-            SetBkMode(hdc, TRANSPARENT);
             if dark_theme() {
                 SetTextColor(hdc, COLORREF(0x00F0_F0F0));
-                thread_local! {
-                    static DARK_BRUSH: std::cell::Cell<isize> =
-                        const { std::cell::Cell::new(0) };
+                // Edit/combo/listbox face #333333; static/btn/tab page
+                // sits on dialog #272727.
+                let face = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
+                SetBkColor(hdc, COLORREF(if face { DARK_CTL } else { DARK_DLG }));
+                if !face {
+                    SetBkMode(hdc, TRANSPARENT);
                 }
-                let brush = DARK_BRUSH.with(|b| {
-                    if b.get() == 0 {
-                        b.set(CreateSolidBrush(COLORREF(0x002B_2B2B)).0 as isize);
-                    }
-                    b.get()
-                });
-                LRESULT(brush)
+                LRESULT(solid_brush(if face { DARK_CTL } else { DARK_DLG }))
             } else {
+                SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                LRESULT((COLOR_BTNFACE.0 + 1) as isize)
+                if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+                    LRESULT(solid_brush(0x00FF_FFFF))
+                } else {
+                    LRESULT((COLOR_BTNFACE.0 + 1) as isize)
+                }
             }
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -4821,7 +4974,10 @@ fn dlg_create_controls(state: *mut DlgState) {
         let controls = (*state).spec.controls.clone();
         for c in &controls {
             let class: &str = match &c.kind {
-                CtlKind::Label | CtlKind::Bitmap(_) | CtlKind::Etched => "STATIC",
+                CtlKind::Label | CtlKind::CenterLabel | CtlKind::Bitmap(_) | CtlKind::Etched => {
+                    "STATIC"
+                }
+                CtlKind::Progress => "msctls_progress32",
                 CtlKind::Group | CtlKind::Check | CtlKind::Radio { .. } | CtlKind::Button => {
                     "BUTTON"
                 }
@@ -4833,6 +4989,8 @@ fn dlg_create_controls(state: *mut DlgState) {
             let mut ex = WINDOW_EX_STYLE::default();
             match &c.kind {
                 CtlKind::Label => style |= SS_LEFT,
+                CtlKind::CenterLabel => style |= SS_CENTER,
+                CtlKind::Progress => style |= 0x0001 | 0x0008, // PBS_SMOOTH|PBS_MARQUEE
                 CtlKind::Etched => style |= SS_ETCHEDHORZ,
                 CtlKind::Bitmap(_) => style |= SS_BITMAP | SS_CENTERIMAGE,
                 CtlKind::Group => style |= BS_GROUPBOX,
@@ -4932,12 +5090,15 @@ fn dlg_create_controls(state: *mut DlgState) {
             }
             (*state).control_tabs.push((child, c.tab));
         }
-        // OK / Cancel / Help row at the bottom right.
+        // OK / Cancel / Help row: right-aligned 50 DU, or full-width
+        // 64 DU at x=5/78/151 when wide_buttons (password dialog).
         let total_w = (*state).spec.w_du;
         let btn_y = (*state).spec.h_du - 20;
-        let mut bx = total_w - 8;
-        if (*state).spec.help_button {
-            bx -= 52;
+        let wide_btn = (*state).spec.wide_buttons;
+        let btn_w = if wide_btn { 64 } else { 50 };
+        let mut bx = if wide_btn { 151 + 64 } else { total_w - 8 };
+        if !(*state).spec.no_buttons && (*state).spec.help_button {
+            bx -= if wide_btn { 64 } else { 52 };
             let help = create_child_str(
                 hwnd,
                 "BUTTON",
@@ -4951,53 +5112,55 @@ fn dlg_create_controls(state: *mut DlgState) {
                 help,
                 du_x(bx, dpi),
                 du_y(btn_y, dpi),
-                du_x(50, dpi),
+                du_x(btn_w, dpi),
                 du_y(14, dpi),
                 true,
             );
             (*state).controls.insert(9001, help);
         }
-        if let Some(cancel) = (*state).spec.cancel_text {
-            bx -= 52;
-            let btn = create_child_str(
+        if !(*state).spec.no_buttons {
+            if let Some(cancel) = (*state).spec.cancel_text {
+                bx -= if wide_btn { 73 } else { 52 };
+                let btn = create_child_str(
+                    hwnd,
+                    "BUTTON",
+                    cancel,
+                    WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON,
+                    WINDOW_EX_STYLE::default(),
+                    IDCANCEL,
+                    font,
+                );
+                let _ = MoveWindow(
+                    btn,
+                    du_x(bx, dpi),
+                    du_y(btn_y, dpi),
+                    du_x(btn_w, dpi),
+                    du_y(14, dpi),
+                    true,
+                );
+                (*state).controls.insert(IDCANCEL, btn);
+            }
+            bx -= if wide_btn { 73 } else { 52 };
+            let ok = create_child_str(
                 hwnd,
                 "BUTTON",
-                cancel,
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON,
+                (*state).spec.ok_text,
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON,
                 WINDOW_EX_STYLE::default(),
-                IDCANCEL,
+                IDOK,
                 font,
             );
             let _ = MoveWindow(
-                btn,
+                ok,
                 du_x(bx, dpi),
                 du_y(btn_y, dpi),
-                du_x(50, dpi),
+                du_x(btn_w, dpi),
                 du_y(14, dpi),
                 true,
             );
-            (*state).controls.insert(IDCANCEL, btn);
+            (*state).controls.insert(IDOK, ok);
+            send(hwnd, DM_SETDEFID, IDOK as usize, 0);
         }
-        bx -= 52;
-        let ok = create_child_str(
-            hwnd,
-            "BUTTON",
-            (*state).spec.ok_text,
-            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON,
-            WINDOW_EX_STYLE::default(),
-            IDOK,
-            font,
-        );
-        let _ = MoveWindow(
-            ok,
-            du_x(bx, dpi),
-            du_y(btn_y, dpi),
-            du_x(50, dpi),
-            du_y(14, dpi),
-            true,
-        );
-        (*state).controls.insert(IDOK, ok);
-        send(hwnd, DM_SETDEFID, IDOK as usize, 0);
         for id in (*state).spec.disabled_ids.clone() {
             if let Some(h) = (*state).controls.get(&id) {
                 let _ = EnableWindow(*h, false);
@@ -5126,6 +5289,54 @@ fn dlg_command(state: *mut DlgState, id: i32, notify: u32) {
                     std::panic::AssertUnwindSafe(|| help_dialog((*state).hwnd)),
                 );
                 (*state).in_callback = false;
+            }
+            9013 if (*state).worker_cancel.is_some() => {
+                // Background: minimize progress + owner, work continues.
+                let _ = ShowWindow((*state).hwnd, SW_MINIMIZE);
+                if !(*state).owner.is_invalid() {
+                    let _ = ShowWindow((*state).owner, SW_MINIMIZE);
+                }
+            }
+            9014 if (*state).worker_cancel.is_some() => {
+                // Pause/Resume worker thread.
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
+                    fn SuspendThread(h: isize) -> u32;
+                    fn ResumeThread(h: isize) -> u32;
+                    fn CloseHandle(h: isize) -> i32;
+                }
+                let tid = (*state).worker_tid.lock().map(|t| *t).unwrap_or(0);
+                if tid != 0 {
+                    let h = OpenThread(0x0002, 0, tid); // THREAD_SUSPEND_RESUME
+                    if h != 0 {
+                        if (*state).worker_paused {
+                            ResumeThread(h);
+                            (*state).worker_paused = false;
+                        } else {
+                            SuspendThread(h);
+                            (*state).worker_paused = true;
+                        }
+                        CloseHandle(h);
+                        let ctx = DlgCtx {
+                            hwnd: (*state).hwnd,
+                            controls: (*state).controls.clone(),
+                        };
+                        ctx.set(9014, if (*state).worker_paused { "&Resume" } else { "&Pause" });
+                        ctx.set(9004, if (*state).worker_paused { "paused" } else { "working" });
+                    }
+                }
+            }
+            9015 if (*state).worker_cancel.is_some() => {
+                // Mode...: compression settings dialog.
+                let app = main_app();
+                if !app.is_null() {
+                    (*state).in_callback = true;
+                    let _ = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| settings_dialog(app, 1)),
+                    );
+                    (*state).in_callback = false;
+                }
             }
             _ => {
                 // Buttons and listbox double-clicks / selection changes go
@@ -7632,7 +7843,8 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         let settings = crate::load_settings();
         let extra = load_kv(&extra_path());
         let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
-        let mut spec = DlgSpec::new("Archive name and parameters", 288, 200);
+        // 288x200 tab page + tab strip + OK/Cancel/Help row.
+        let mut spec = DlgSpec::new("Archive name and parameters", 288, 246);
         spec.tabs = vec![
             "General", "Advanced", "Options", "Files", "Backup", "Time", "Comment",
         ];
@@ -7644,32 +7856,33 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         // folder, NTFS streams, wait-for-other-copy, background.
         spec.disabled_ids = vec![209, 210, 304, 305, 307, 308];
         spec.controls = vec![
-            // General
-            label(0, 8, 2, 200, "Archive name"),
-            edit(101, 0, 8, 12, 196),
-            button(102, 0, 208, 11, 44, "Browse..."),
-            button(103, 0, 208, 28, 44, "Profiles..."),
-            group(0, 8, 28, 88, 32, "Archive format"),
-            radio(104, 0, 14, 40, 36, "RAR", true),
-            radio(105, 0, 54, 40, 36, "ZIP", false),
-            label(0, 104, 28, 96, "Compression method"),
-            combo(106, 0, 104, 38, 96, LEVEL_NAMES),
-            label(0, 8, 64, 88, "Dictionary size"),
-            combo(107, 0, 8, 74, 88, &["64 KB", "128 KB", "256 KB", "512 KB", "1 MB", "2 MB", "4 MB", "8 MB", "16 MB", "32 MB", "64 MB", "128 MB", "256 MB", "512 MB", "1 GB"]),
-            label(0, 104, 64, 96, "Split to volumes, size"),
-            combo(108, 0, 104, 74, 96, &["(no splitting)", "10 MB", "100 MB", "700 MB", "1 GB", "4 GB"]),
-            label(0, 208, 46, 64, "Update mode"),
-            combo(109, 0, 208, 56, 64, &["Add and replace files", "Add and update files", "Freshen existing files only", "Synchronize archive contents"]),
-            group(0, 8, 92, 192, 48, "Archiving options"),
-            check(110, 0, 14, 104, 120, "Delete files after archiving"),
-            check(111, 0, 14, 116, 120, "Create SFX archive"),
-            check(112, 0, 14, 128, 120, "Create solid archive"),
-            check(113, 0, 140, 104, 56, "Add recovery record"),
-            check(114, 0, 140, 116, 56, "Test archived files"),
-            check(115, 0, 140, 128, 56, "Lock archive"),
-            button(116, 0, 208, 92, 64, "Set password..."),
-            button(117, 0, 208, 110, 64, "Estimate"),
-            ctl(118, 0, CtlKind::Edit { password: false, multiline: false, readonly: true }, 8, 144, 264, 13, ""),
+            // General: resource coordinates, 288x200 page.
+            label(0, 10, 9, 170, "&Archive name"),
+            edit(101, 0, 10, 20, 269),
+            button(102, 0, 229, 4, 50, "&Browse..."),
+            label(0, 10, 38, 112, "Default Profile"),
+            button(103, 0, 10, 47, 112, "Pro&files..."),
+            group(0, 10, 70, 112, 29, "Archive format"),
+            radio(104, 0, 21, 80, 35, "&RAR", true),
+            radio(105, 0, 83, 80, 32, "&ZIP", false),
+            label(0, 10, 105, 112, "&Compression method"),
+            combo(106, 0, 10, 115, 112, LEVEL_NAMES),
+            label(0, 10, 134, 112, "D&ictionary size"),
+            combo(107, 0, 10, 144, 80, &["64", "128", "256", "512", "1", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1"]),
+            combo(121, 0, 92, 144, 30, &["KB", "MB", "GB"]),
+            label(0, 10, 163, 112, "Split to &volumes, size"),
+            combo(108, 0, 10, 173, 80, &["", "10", "100", "700", "1", "4"]),
+            combo(122, 0, 92, 173, 30, &["MB", "GB", "KB"]),
+            label(0, 133, 38, 146, "&Update mode"),
+            combo(109, 0, 133, 47, 146, &["Add and replace files", "Add and update files", "Freshen existing files only", "Synchronize archive contents"]),
+            group(0, 133, 70, 146, 88, "Archiving options"),
+            check(110, 0, 140, 81, 134, "&Delete files after archiving"),
+            check(111, 0, 140, 93, 134, "Create SF&X archive"),
+            check(112, 0, 140, 105, 134, "Create &solid archive"),
+            check(113, 0, 140, 117, 134, "Add r&ecovery record"),
+            check(114, 0, 140, 129, 134, "&Test archived files"),
+            check(115, 0, 140, 141, 134, "&Lock archive"),
+            button(116, 0, 133, 172, 146, "Set &password..."),
             // Advanced
             label(1, 8, 2, 130, "Compression algorithm"),
             combo(201, 1, 8, 12, 130, METHOD_NAMES),
@@ -7748,6 +7961,15 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         initial.combo.insert(107, dictionary_index());
         initial.combo.insert(108, 0);
         initial.combo.insert(109, 0);
+        initial.combo.insert(
+            121,
+            match dictionary_index() {
+                0..=3 => 0,
+                14 => 2,
+                _ => 1,
+            },
+        );
+        initial.combo.insert(122, 0);
         initial.checked.insert(112, settings.solid);
         initial.combo.insert(201, method_index(&settings.method));
         initial.text.insert(202, get("threads"));
@@ -7835,40 +8057,6 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                 116 => {
                     if let Some(pw) = password_prompt(owner, "Enter password", true) {
                         *password_cb.borrow_mut() = if pw.is_empty() { None } else { Some(pw) };
-                        ctx.set(118, if password_cb.borrow().is_some() {
-                            "Password set for this archive."
-                        } else {
-                            "Password cleared."
-                        });
-                    }
-                }
-                117 => {
-                    let inputs = match inputs_to_strings(&files_cb.borrow()) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            err_box(owner, &e);
-                            return DlgAction::Stay;
-                        }
-                    };
-                    let level = LEVEL_VALUES[ctx.combo_sel(106).min(5)];
-                    let outcome = run_worker(owner, "Estimating size", move |_cancel| {
-                        let mut guard = EnvGuard::new();
-                        guard.set(&[("RUSTAR_LEVEL", Some(&level.to_string()))]);
-                        crate::estimate_size(&inputs)
-                            .map(|est| {
-                                format!(
-                                    "{} files, {} raw, estimated ZIP {}",
-                                    est.files,
-                                    human_size(est.raw),
-                                    human_size(est.estimated)
-                                )
-                            })
-                            .map_err(|e| format!("Estimate failed: {e}"))
-                    });
-                    match outcome {
-                        Some(Ok(text)) => ctx.set(118, &text),
-                        Some(Err(e)) => err_box(owner, &e),
-                        None => {}
                     }
                 }
                 402 => {
@@ -8974,9 +9162,34 @@ fn extract_dialog(app: *mut App) {
 // Password dialog
 // ---------------------------------------------------------------------------
 fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<String> {
-    let mut spec = DlgSpec::new(title, 280, if confirm_needed { 150 } else { 120 });
+    // Resource layout 220x213 DU; extraction variant shrinks.
+    let mut spec = DlgSpec::new(title, 220, if confirm_needed { 213 } else { 180 });
+    spec.help_button = true;
+    spec.wide_buttons = true;
     spec.controls = vec![
-        label(ALWAYS, 8, 8, 264, "Enter password:"),
+        ctl(
+            0,
+            ALWAYS,
+            CtlKind::CenterLabel,
+            2,
+            8,
+            217,
+            8,
+            if confirm_needed {
+                "Archiving with password"
+            } else {
+                "Enter password for extraction"
+            },
+        ),
+        group(
+            ALWAYS,
+            5,
+            38,
+            210,
+            if confirm_needed { 148 } else { 115 },
+            "",
+        ),
+        label(ALWAYS, 12, 49, 196, "&Enter password"),
         ctl(
             101,
             ALWAYS,
@@ -8985,15 +9198,16 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
                 multiline: false,
                 readonly: false,
             },
-            8,
-            20,
-            264,
-            13,
+            12,
+            60,
+            196,
+            12,
             "",
         ),
     ];
     if confirm_needed {
-        spec.controls.push(label(ALWAYS, 8, 40, 264, "Reenter password for verification:"));
+        spec.controls
+            .push(label(ALWAYS, 12, 78, 196, "&Reenter password for verification"));
         spec.controls.push(ctl(
             102,
             ALWAYS,
@@ -9002,19 +9216,30 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
                 multiline: false,
                 readonly: false,
             },
-            8,
-            52,
-            264,
-            13,
+            12,
+            89,
+            196,
+            12,
             "",
         ));
-        spec.controls.push(check(103, ALWAYS, 8, 72, 264, "Encrypt file names"));
-        spec.controls.push(check(104, ALWAYS, 8, 86, 264, "Show password"));
+        spec.controls.push(check(104, ALWAYS, 12, 110, 196, "&Show password"));
+        spec.controls.push(check(103, ALWAYS, 12, 123, 196, "Encrypt file &names"));
+        spec.controls.push(check(105, ALWAYS, 12, 136, 196, "&ZIP legacy encryption"));
+        spec.controls.push(check(106, ALWAYS, 12, 148, 196, "Use for &all archives"));
+        spec.controls.push(button(107, ALWAYS, 12, 163, 196, "&Organize passwords..."));
     } else {
-        spec.controls.push(check(104, ALWAYS, 8, 40, 264, "Show password"));
+        spec.controls.push(check(104, ALWAYS, 12, 82, 196, "&Show password"));
+        spec.controls.push(check(103, ALWAYS, 12, 95, 196, "Encrypt file &names"));
+        spec.controls.push(button(107, ALWAYS, 12, 120, 196, "&Organize passwords..."));
     }
     // Show-password toggles ES_PASSWORD via EM_SETPASSWORDCHAR.
     let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
+        if id == 107 {
+            let app = main_app();
+            if !app.is_null() {
+                passwords_dialog(app);
+            }
+        }
         if id == 104 {
             let show = ctx.checked(104);
             for edit_id in [101, 102] {
@@ -9036,7 +9261,11 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
             ok
         }));
     }
-    let result = run_dialog(owner, spec, DlgResult::default(), HashMap::new(), Some(callback))?;
+    let mut initial = DlgResult::default();
+    initial
+        .checked
+        .insert(103, extra_get("encrypt_names").as_deref() == Some("1"));
+    let result = run_dialog(owner, spec, initial, HashMap::new(), Some(callback))?;
     let password = result.get(101).to_string();
     if confirm_needed {
         extra_set(&[(
