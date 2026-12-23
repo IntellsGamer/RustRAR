@@ -170,6 +170,9 @@ uncompressed contents plus a combined digest.
   reassembles the set, opening a `.rNN` part points at the first.
 - Done sound: `-isnd` plays the system sound when the operation
   finishes successfully (terminal bell on Unix).
+- Archive attribute: `-ao` adds only files with the Windows Archive
+  attribute set; `-ac` clears it on archived sources after success.
+  Windows only, refused loudly elsewhere.
 
 ## License and assets
 
@@ -187,4 +190,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.8.0.
+Version 3.9.0.

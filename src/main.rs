@@ -268,7 +268,9 @@ fn usage() {
     println!("<Switches>");
     for (c, d) in [
         ("-", "Stop switches scanning"),
+        ("ac", "Clear Archive attribute after archiving or extracting"),
         ("ad", "Append archive name to destination path"),
+        ("ao", "Add files with Archive attribute set"),
         ("ag[format]", "Generate archive name using the current date and time"),
         ("ai", "Ignore file attributes"),
         ("ap<path>", "Set path inside archive"),
@@ -789,7 +791,7 @@ fn selection_switches_active() -> bool {
 fn archiving_switches_active() -> bool {
     [
         "RUSTAR_DF", "RUSTAR_DELETE_MODE", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS",
-        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN", "RUSTAR_VP", "RUSTAR_VN",
+        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN", "RUSTAR_VP", "RUSTAR_VN", "RUSTAR_AC", "RUSTAR_AO",
     ]
         .iter()
         .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
@@ -932,6 +934,42 @@ fn en_active() -> bool {
 fn vn_active() -> bool {
     env::var("RUSTAR_VN").is_ok_and(|v| v == "1")
 }
+
+fn ac_active() -> bool { env::var("RUSTAR_AC").is_ok_and(|v| v == "1") }
+fn ao_active() -> bool { env::var("RUSTAR_AO").is_ok_and(|v| v == "1") }
+
+#[cfg(windows)]
+fn archive_bit(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" { fn GetFileAttributesW(name: *const u16) -> u32; }
+        let attrs = GetFileAttributesW(wide.as_ptr());
+        attrs != u32::MAX && attrs & 0x20 != 0
+    }
+}
+#[cfg(not(windows))]
+fn archive_bit(_path: &Path) -> bool { false }
+
+#[cfg(windows)]
+fn clear_archive_bit(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileAttributesW(name: *const u16) -> u32;
+            fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+        }
+        let attrs = GetFileAttributesW(wide.as_ptr());
+        if attrs != u32::MAX && attrs & 0x20 != 0 {
+            SetFileAttributesW(wide.as_ptr(), attrs & !0x20);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn clear_archive_bit(_path: &Path) {}
 
 /// Old volume naming (-vn): part 1 is `name.rar`, then `name.r00`,
 /// `name.r01`, ... (part n>1 -> .r{n-2:02}).
@@ -2100,7 +2138,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -2322,6 +2360,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-ac" {
+            env::set_var("RUSTAR_AC", "1");
+        } else if a == "-ao" {
+            env::set_var("RUSTAR_AO", "1");
         } else if a == "-isnd" {
             env::set_var("RUSTAR_ISND", "1");
         } else if a == "-vn" {
@@ -5375,6 +5417,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         if is_dir && files_only() {
             return; // mf: files only, no directory entries
         }
+        if ao_active() && !is_dir && link_target.is_none() && !archive_bit(&disk) {
+            return; // -ao: only files with Archive attribute set
+        }
         if !selection_accepts(&name, is_dir, &disk, link_target.is_some()) {
             return; // -x/-n/-sl/-sm/-ta/-tb/-tn/-to filtered it out
         }
@@ -5818,6 +5863,10 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         if is_zip && method().as_deref() == Some("lzma2") {
             return Err(bad("-ms cannot be combined with --method=lzma2 (manual LZMA writer has no per-entry store)"));
         }
+    }
+    #[cfg(not(windows))]
+    if ac_active() || ao_active() {
+        return Err(bad("-ac/-ao use the Windows Archive attribute and are not available on this platform"));
     }
     if env::var("RUSTAR_VP").is_ok_and(|v| v == "1") && volume_size().is_none() {
         return Err(bad("-vp (pause before each volume) requires volumes (-v<size>)"));
@@ -11999,7 +12048,7 @@ fn archive_maybe_delete(
     inputs: &[String],
     op: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if !env::var("RUSTAR_DF").is_ok_and(|v| v == "1") && delete_mode().is_none() {
+    if !env::var("RUSTAR_DF").is_ok_and(|v| v == "1") && delete_mode().is_none() && !ac_active() {
         return op();
     }
     let collected = collect_entries(archive, inputs)?;
@@ -12010,6 +12059,12 @@ fn archive_maybe_delete(
             missing.display(),
             archive.display()
         )));
+    }
+    if ac_active() && delete_mode().is_none() && !env::var("RUSTAR_DF").is_ok_and(|v| v == "1") {
+        for e in &collected {
+            if !e.is_dir { clear_archive_bit(&e.disk); }
+        }
+        return Ok(());
     }
     let deleted = delete_collected_sources(archive, &collected);
     let how = match delete_mode().as_deref() {
