@@ -5,6 +5,7 @@
 
 mod passwords;
 mod rar5_compress;
+mod rev_rar5;
 pub use passwords::{
     master_from_env_or_stdin, passwords_cmd, vault_add, vault_change_master, vault_delete,
     vault_exists, vault_get, vault_list, vault_path,
@@ -6352,7 +6353,15 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     // ignore an explicit -s for ZIP/TAR. (A saved solid setting only
     // applies where supported, as before.)
     if env::var("RUSTAR_SOLID").is_ok_and(|v| v == "1") && !is_7z && !is_rar {
-        return Err(bad("-s solid archives are only supported for .7z and .rar creation"));
+        // Documented per format: ZIP entries are independently
+        // compressed by spec (no solid block concept a standard
+        // reader would honor); TAR is an uncompressed container.
+        let why = if is_zip {
+            "-s solid is not a ZIP format feature: ZIP entries are independently compressed, use .7z or .rar for solid"
+        } else {
+            "-s solid archives are only supported for .7z and .rar creation (TAR is an uncompressed container)"
+        };
+        return Err(bad(why));
     }
     if env::var("RUSTAR_SOLID").is_ok_and(|v| v == "1") && is_rar && rar_method() == 0 {
         return Err(bad("-s solid RAR needs a compression method (-m1..-m5), not store (-m0)"));
@@ -15279,6 +15288,11 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     if padded == 0 {
         return Err(bad("cannot create recovery volumes for an empty archive"));
     }
+    // RAR sets get RAR5-compatible .rev files (published format);
+    // other formats keep RustRAR's own RUSTAR-REV1 below.
+    if rev_rar5::is_rar_set(&volumes) {
+        return rev_rar5::create(&dir, &stem, &volumes, &sizes, count);
+    }
     for r in 0..count as usize {
         let out = rev_path(&dir, &stem, r);
         if fs::symlink_metadata(&out).is_ok() && !force() {
@@ -15376,6 +15390,10 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
     } else {
         archive_stem(&file_name)
     };
+    // RAR5-compatible .rev files first (stem.partN.rev).
+    if let Some(result) = rev_rar5::try_rc(&dir, &stem) {
+        return result;
+    }
     // Collect .rev files for this stem.
     let mut revs: Vec<RevInfo> = Vec::new();
     for r in 0..100 {

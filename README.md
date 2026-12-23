@@ -29,7 +29,12 @@ version metadata all identify the product as RustRAR.
   Options: `-p<password>` (ZIP AES-256, 7z AES-256; tar refuses),
   `-0`..`-9` compression level (0 = store), `-f`/`--force` overwrite,
   `--method store|deflate|bzip2|xz|zstd|lzma2` where the format supports
-  it, `--solid`/`-s[=e|d|N]` for 7z and RAR, `-v<size>` volume splitting (`out.zip.001`...,
+  it, `--solid`/`-s[=e|d|N]` for 7z and RAR (ZIP has no solid
+  concept in its spec, TAR is uncompressed; each refuses with its
+  reason), `-v<size>` volume splitting (`out.zip.001`...,
+  recovery volumes: RAR sets get RAR5-format `.partN.rev` files,
+  other formats get RustRAR's own `.rev` parity; `rc` rebuilds
+  missing/damaged volumes from either,
   reassembled transparently on list/test/extract; `.part1.rar` native),
   `-ep`/`-ep1` path modes, `-o+`/`-o-`/`-or` overwrite modes.
   Archive-bomb guard: decompression is capped on actual bytes at
@@ -228,4 +233,4 @@ and branding
 text say RustRAR throughout. The vendored UnRAR source under
 `vendor/` keeps its own license and attribution.
 
-Version 6.0.0.
+Version 7.0.0.

@@ -1,0 +1,551 @@
+//! RAR5 recovery volumes (.rev), clean-room from the published format
+//! description at fileformats.org/data/archive/rar/rar5/ :
+//! mark "Rar!\x1aRev", header CRC32, header size, version 1,
+//! DataCount/RecCount/RecNum u16 LE, data-area CRC32, then per volume
+//! size u64 + CRC32. Data area is L = largest volume size rounded up
+//! to even, holding 16-bit LE words: word c of recovery volume r is
+//! sum_j word_c(volume j, zero-padded) * inv((r+DataCount) xor j)
+//! in GF(2^16) with polynomial 0x1100B. Naming: stem.partN.rev.
+//! Non-RAR sets keep RustRAR's own RUSTAR-REV1 format in main.rs;
+//! this module only handles .rar volume sets, matching the original.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::{
+    bad, check_cancel, crc32, crc32_update, file_crc32, force, prepare_output_file,
+    read_exact_at, sibling_temp_file,
+};
+
+const MARK: &[u8; 8] = b"Rar!\x1aRev";
+
+fn gf_mul(mut a: u16, mut b: u16) -> u16 {
+    let mut r: u32 = 0;
+    let mut aa = a as u32;
+    while b != 0 {
+        if b & 1 != 0 {
+            r ^= aa;
+        }
+        aa <<= 1;
+        if aa & 0x1_0000 != 0 {
+            aa ^= 0x1_100b;
+        }
+        b >>= 1;
+        let _ = &mut a;
+    }
+    r as u16
+}
+
+fn gf_inv(a: u16) -> u16 {
+    // a^(2^16-2) by square-and-multiply; a != 0 for all coefficients
+    // because RecNum >= DataCount > j, so RecNum xor j != 0.
+    let mut result: u16 = 1;
+    let mut base = a;
+    let mut exp: u32 = 65534;
+    while exp != 0 {
+        if exp & 1 != 0 {
+            result = gf_mul(result, base);
+        }
+        base = gf_mul(base, base);
+        exp >>= 1;
+    }
+    result
+}
+
+fn coeff(rec_num: usize, j: usize) -> u16 {
+    gf_inv((rec_num ^ j) as u16)
+}
+
+pub fn is_rar_set(volumes: &[PathBuf]) -> bool {
+    // stem.partN.rar, stem.rar, and RustRAR split naming stem.rar.001.
+    !volumes.is_empty()
+        && volumes.iter().all(|v| {
+            v.file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy().to_lowercase();
+                    n.ends_with(".rar")
+                        || n.rsplit_once(".rar.").is_some_and(|(_, d)| {
+                            !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+                .unwrap_or(false)
+        })
+}
+
+fn rev_name(dir: &Path, stem: &str, r: usize) -> PathBuf {
+    dir.join(format!("{stem}.part{}.rev", r + 1))
+}
+
+pub fn create(
+    dir: &Path,
+    stem: &str,
+    volumes: &[PathBuf],
+    sizes: &[u64],
+    count: u32,
+) -> io::Result<()> {
+    let data_count = volumes.len();
+    if data_count > u16::MAX as usize || count as usize + data_count > u16::MAX as usize {
+        return Err(bad("too many volumes for RAR5 recovery volumes (>65535 total)"));
+    }
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    let area = largest + (largest & 1);
+    for r in 0..count as usize {
+        let out = rev_name(dir, stem, r);
+        if fs::symlink_metadata(&out).is_ok() && !force() {
+            return Err(bad(&format!("{} already exists (use -y to overwrite)", out.display())));
+        }
+    }
+    let mut vol_crcs = Vec::new();
+    for v in volumes {
+        vol_crcs.push(file_crc32(v)?);
+    }
+    let anchor = rev_name(dir, stem, 0);
+    let (tmp_path, tmp_file) = sibling_temp_file(&anchor)?;
+    drop(tmp_file);
+    let mut tmp = OpenOptions::new().read(true).write(true).open(&tmp_path)?;
+    let result = (|| -> io::Result<()> {
+        let mut vol_files: Vec<File> =
+            volumes.iter().map(File::open).collect::<io::Result<Vec<_>>>()?;
+        let mut chunk = vec![0u8; 256 * 1024];
+        let mut parity = vec![0u8; 256 * 1024];
+        for r in 0..count as usize {
+            check_cancel()?;
+            let rec_num = data_count + r;
+            tmp.set_len(0)?;
+            tmp.seek(SeekFrom::Start(0))?;
+            let mut crc_state = 0xFFFF_FFFFu32;
+            let mut offset = 0u64;
+            while offset < area {
+                check_cancel()?;
+                let want = ((area - offset).min(parity.len() as u64)) as usize;
+                parity[..want].fill(0);
+                for (j, vf) in vol_files.iter_mut().enumerate() {
+                    if offset >= sizes[j] {
+                        continue;
+                    }
+                    let n = ((sizes[j] - offset).min(want as u64)) as usize;
+                    chunk[..want].fill(0);
+                    read_exact_at(vf, offset, &mut chunk[..n])?;
+                    // Odd tail byte pairs with a zero high byte: chunk
+                    // beyond n is zero from the fill when n is odd and
+                    // want > n; when want == n odd cannot happen
+                    // because area is even and chunks are even except
+                    // possibly the last, which ends at even area.
+                    let c = coeff(rec_num, j);
+                    let words = want / 2;
+                    for w in 0..words {
+                        let word = u16::from_le_bytes([chunk[2 * w], chunk[2 * w + 1]]);
+                        if word != 0 {
+                            let cur =
+                                u16::from_le_bytes([parity[2 * w], parity[2 * w + 1]]);
+                            let v = cur ^ gf_mul(c, word);
+                            parity[2 * w..2 * w + 2].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+                crc_state = crc32_update(crc_state, &parity[..want]);
+                tmp.write_all(&parity[..want])?;
+                offset += want as u64;
+            }
+            tmp.flush()?;
+            let header_size = 11 + 12 * data_count;
+            let mut header = Vec::with_capacity(header_size);
+            header.push(1u8);
+            header.extend_from_slice(&(data_count as u16).to_le_bytes());
+            header.extend_from_slice(&(count as u16).to_le_bytes());
+            header.extend_from_slice(&(rec_num as u16).to_le_bytes());
+            header.extend_from_slice(&(crc_state ^ 0xFFFF_FFFF).to_le_bytes());
+            for (i, &size) in sizes.iter().enumerate() {
+                header.extend_from_slice(&size.to_le_bytes());
+                header.extend_from_slice(&vol_crcs[i].to_le_bytes());
+            }
+            debug_assert_eq!(header.len(), header_size);
+            let mut crc_input = Vec::with_capacity(4 + header.len());
+            crc_input.extend_from_slice(&(header_size as u32).to_le_bytes());
+            crc_input.extend_from_slice(&header);
+            let out = rev_name(dir, stem, r);
+            let mut f = prepare_output_file(&out)?;
+            f.write_all(MARK)?;
+            f.write_all(&crc32(&crc_input).to_le_bytes())?;
+            f.write_all(&(header_size as u32).to_le_bytes())?;
+            f.write_all(&header)?;
+            tmp.seek(SeekFrom::Start(0))?;
+            crate::copy_cancel(&mut Read::by_ref(&mut tmp).take(area), &mut f)?;
+            f.flush()?;
+            println!("created recovery volume {}", out.display());
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp_path);
+    result?;
+    println!(
+        "{count} recovery volume(s) for {data_count} volume(s); rc can rebuild up to {count} missing volume(s)"
+    );
+    Ok(())
+}
+
+struct RarRev {
+    rec_num: usize,
+    data_count: usize,
+    #[allow(dead_code)]
+    rec_count: usize,
+    sizes: Vec<u64>,
+    vol_crcs: Vec<u32>,
+    area: u64,
+    path: PathBuf,
+    data_off: u64,
+}
+
+fn parse(path: &Path) -> Option<RarRev> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 16 {
+        return None;
+    }
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head).ok()?;
+    if &head[..8] != MARK {
+        return None;
+    }
+    let header_crc = u32::from_le_bytes(head[8..12].try_into().ok()?);
+    let header_size = u32::from_le_bytes(head[12..16].try_into().ok()?) as usize;
+    if header_size < 11 || (header_size - 11) % 12 != 0 || header_size > 12 * 65535 + 11 {
+        return None;
+    }
+    let data_count = (header_size - 11) / 12;
+    if data_count == 0 || 16 + header_size as u64 > file_len {
+        return None;
+    }
+    let mut header = vec![0u8; header_size];
+    file.read_exact(&mut header).ok()?;
+    let mut crc_input = Vec::with_capacity(4 + header_size);
+    crc_input.extend_from_slice(&head[12..16]);
+    crc_input.extend_from_slice(&header);
+    if crc32(&crc_input) != header_crc || header[0] != 1 {
+        return None;
+    }
+    let dc = u16::from_le_bytes(header[1..3].try_into().ok()?) as usize;
+    let rec_count = u16::from_le_bytes(header[3..5].try_into().ok()?) as usize;
+    let rec_num = u16::from_le_bytes(header[5..7].try_into().ok()?) as usize;
+    let data_crc = u32::from_le_bytes(header[7..11].try_into().ok()?);
+    if dc != data_count || rec_count == 0 || rec_num < dc || rec_num >= dc + rec_count {
+        return None;
+    }
+    let mut sizes = Vec::new();
+    let mut vol_crcs = Vec::new();
+    for i in 0..data_count {
+        let off = 11 + 12 * i;
+        sizes.push(u64::from_le_bytes(header[off..off + 8].try_into().ok()?));
+        vol_crcs.push(u32::from_le_bytes(header[off + 8..off + 12].try_into().ok()?));
+    }
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    let area = largest + (largest & 1);
+    let data_off = 16 + header_size as u64;
+    if file_len - data_off != area {
+        return None;
+    }
+    // Data-area CRC, streamed.
+    let mut state = 0xFFFF_FFFFu32;
+    let mut pos = data_off;
+    let mut buf = vec![0u8; 256 * 1024];
+    while pos < file_len {
+        if crate::cancel_requested() {
+            return None;
+        }
+        let want = ((file_len - pos).min(buf.len() as u64)) as usize;
+        read_exact_at(&mut file, pos, &mut buf[..want]).ok()?;
+        state = crc32_update(state, &buf[..want]);
+        pos += want as u64;
+    }
+    if state ^ 0xFFFF_FFFF != data_crc {
+        return None;
+    }
+    Some(RarRev {
+        rec_num,
+        data_count,
+        rec_count,
+        sizes,
+        vol_crcs,
+        area,
+        path: path.to_path_buf(),
+        data_off,
+    })
+}
+
+/// Volume file names for a set: stem.partN.rar with width inferred
+/// from surviving parts, else stem.rar for a one-volume set when
+/// that name is in play, else unpadded part names.
+fn volume_names(dir: &Path, stem: &str, data_count: usize) -> Vec<String> {
+    if data_count == 1 {
+        let single = format!("{stem}.rar");
+        let part = format!("{stem}.part1.rar");
+        if dir.join(&single).exists() || !dir.join(&part).exists() {
+            return vec![single];
+        }
+        return vec![part];
+    }
+    // RustRAR split naming stem.rar.001 takes precedence when present.
+    let scan_dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    if let Ok(rd) = fs::read_dir(scan_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            if let Some(rest) = lower.strip_prefix(&format!("{}.rar.", stem.to_lowercase())) {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    let width = rest.len();
+                    return (1..=data_count)
+                        .map(|n| format!("{stem}.rar.{n:0width$}"))
+                        .collect();
+                }
+            }
+        }
+    }
+    let mut width = 1usize;
+    if let Ok(rd) = fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            let prefix = format!("{}.part", stem.to_lowercase());
+            if let Some(rest) = lower.strip_prefix(&prefix) {
+                if let Some(digits) = rest.strip_suffix(".rar") {
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        width = digits.len();
+                    }
+                }
+            }
+        }
+    }
+    (1..=data_count)
+        .map(|n| format!("{stem}.part{n:0width$}.rar"))
+        .collect()
+}
+
+/// rc for RAR5 .rev files. Returns None when no RAR5 recovery volume
+/// for this stem exists, so the caller falls back to RUSTAR-REV1.
+pub fn try_rc(dir: &Path, stem: &str) -> Option<io::Result<()>> {
+    let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
+    let mut revs: Vec<RarRev> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&scan) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            if lower.starts_with(&format!("{}.part", stem.to_lowercase()))
+                && lower.ends_with(".rev")
+            {
+                if let Some(info) = parse(&e.path()) {
+                    revs.push(info);
+                }
+            }
+        }
+    }
+    if revs.is_empty() {
+        return None;
+    }
+    Some(reconstruct(dir, stem, revs))
+}
+
+fn reconstruct(dir: &Path, stem: &str, mut revs: Vec<RarRev>) -> io::Result<()> {
+    revs.sort_by_key(|r| r.rec_num);
+    let first = &revs[0];
+    let (data_count, sizes, vol_crcs, area) =
+        (first.data_count, first.sizes.clone(), first.vol_crcs.clone(), first.area);
+    if revs.iter().any(|r| {
+        r.data_count != data_count || r.sizes != sizes || r.vol_crcs != vol_crcs || r.area != area
+    }) {
+        return Err(bad("recovery volumes do not belong to the same volume set"));
+    }
+    let names = volume_names(dir, stem, data_count);
+    let mut present: Vec<Option<PathBuf>> = Vec::new();
+    let mut missing: Vec<usize> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let p = dir.join(name);
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(bad(&format!("volume {} is a symlink; refusing to follow it", p.display())));
+            }
+            Ok(m) if m.is_file() => {
+                let bad_size = m.len() != sizes[i];
+                let bad_crc = !bad_size
+                    && file_crc32(&p).map(|got| got != vol_crcs[i]).unwrap_or(true);
+                if bad_size || bad_crc {
+                    println!(
+                        "volume {} is damaged ({}); rebuilding it from recovery volumes",
+                        p.display(),
+                        if bad_size { "wrong size" } else { "CRC mismatch" }
+                    );
+                    present.push(None);
+                    missing.push(i);
+                } else {
+                    present.push(Some(p));
+                }
+            }
+            Ok(_) => return Err(bad(&format!("volume {} is not a regular file", p.display()))),
+            Err(_) => {
+                present.push(None);
+                missing.push(i);
+            }
+        }
+    }
+    if missing.is_empty() {
+        println!("all {data_count} volume(s) present; nothing to reconstruct");
+        return Ok(());
+    }
+    if missing.len() > revs.len() {
+        return Err(bad(&format!(
+            "{} volume(s) missing but only {} recovery volume(s) available; cannot reconstruct",
+            missing.len(),
+            revs.len()
+        )));
+    }
+    // Solve A x = rhs over GF(2^16), A[e][k] = coeff(rec_num_e, missing_k).
+    let m = missing.len();
+    let used = &revs[..m];
+    let mut a: Vec<Vec<u16>> = used
+        .iter()
+        .map(|rev| missing.iter().map(|&j| coeff(rev.rec_num, j)).collect())
+        .collect();
+    let mut inv: Vec<Vec<u16>> = (0..m)
+        .map(|i| (0..m).map(|j| if i == j { 1 } else { 0 }).collect())
+        .collect();
+    for col in 0..m {
+        let pivot = (col..m)
+            .find(|&row| a[row][col] != 0)
+            .ok_or_else(|| bad("recovery volumes are not independent; cannot reconstruct"))?;
+        a.swap(col, pivot);
+        inv.swap(col, pivot);
+        let d = gf_inv(a[col][col]);
+        for j in 0..m {
+            a[col][j] = gf_mul(a[col][j], d);
+            inv[col][j] = gf_mul(inv[col][j], d);
+        }
+        for row in 0..m {
+            if row != col && a[row][col] != 0 {
+                let factor = a[row][col];
+                for j in 0..m {
+                    a[row][j] ^= gf_mul(factor, a[col][j]);
+                    inv[row][j] ^= gf_mul(factor, inv[col][j]);
+                }
+            }
+        }
+    }
+    let mut present_files: Vec<Option<File>> = present
+        .iter()
+        .map(|p| p.as_ref().map(File::open).transpose())
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut rev_files: Vec<File> =
+        used.iter().map(|rev| File::open(&rev.path)).collect::<io::Result<Vec<_>>>()?;
+    let mut out_temps: Vec<(PathBuf, File, PathBuf)> = Vec::new();
+    for &vol_idx in &missing {
+        let out = dir.join(&names[vol_idx]);
+        let (tmp, f) = sibling_temp_file(&out)?;
+        out_temps.push((tmp, f, out));
+    }
+    let result = (|| -> io::Result<()> {
+        let mut chunk = vec![0u8; 256 * 1024];
+        let mut rhs: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; 256 * 1024]).collect();
+        let mut rebuilt = vec![0u8; 256 * 1024];
+        let mut offset = 0u64;
+        while offset < area {
+            check_cancel()?;
+            let want = ((area - offset).min(chunk.len() as u64)) as usize;
+            for e in 0..m {
+                read_exact_at(&mut rev_files[e], used[e].data_off + offset, &mut rhs[e][..want])?;
+                for (j, pf) in present_files.iter_mut().enumerate() {
+                    if let Some(pf) = pf {
+                        if offset >= sizes[j] {
+                            continue;
+                        }
+                        let n = ((sizes[j] - offset).min(want as u64)) as usize;
+                        chunk[..want].fill(0);
+                        read_exact_at(pf, offset, &mut chunk[..n])?;
+                        let c = coeff(used[e].rec_num, j);
+                        for w in 0..want / 2 {
+                            let word = u16::from_le_bytes([chunk[2 * w], chunk[2 * w + 1]]);
+                            if word != 0 {
+                                let cur = u16::from_le_bytes([rhs[e][2 * w], rhs[e][2 * w + 1]]);
+                                let v = cur ^ gf_mul(c, word);
+                                rhs[e][2 * w..2 * w + 2].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, &vol_idx) in missing.iter().enumerate() {
+                if offset >= sizes[vol_idx] {
+                    continue;
+                }
+                let n = ((sizes[vol_idx] - offset).min(want as u64)) as usize;
+                rebuilt[..want].fill(0);
+                for e in 0..m {
+                    let c = inv[k][e];
+                    if c == 0 {
+                        continue;
+                    }
+                    for w in 0..want / 2 {
+                        let word = u16::from_le_bytes([rhs[e][2 * w], rhs[e][2 * w + 1]]);
+                        if word != 0 {
+                            let cur = u16::from_le_bytes([rebuilt[2 * w], rebuilt[2 * w + 1]]);
+                            let v = cur ^ gf_mul(c, word);
+                            rebuilt[2 * w..2 * w + 2].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+                out_temps[k].1.write_all(&rebuilt[..n])?;
+            }
+            offset += want as u64;
+        }
+        for (_, f, _) in &mut out_temps {
+            f.flush()?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for (tmp, _, _) in &out_temps {
+            let _ = fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
+    drop(out_temps.iter_mut().map(|(_, f, _)| f).collect::<Vec<_>>());
+    // Verify rebuilt CRCs before replacing anything.
+    for (k, &vol_idx) in missing.iter().enumerate() {
+        let got = file_crc32(&out_temps[k].0)?;
+        if got != vol_crcs[vol_idx] {
+            for (tmp, _, _) in &out_temps {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(bad(&format!(
+                "rebuilt volume {} failed its CRC check; not replacing the original",
+                names[vol_idx]
+            )));
+        }
+    }
+    for (tmp, _f, out) in &out_temps {
+        if fs::symlink_metadata(out).is_ok() {
+            fs::remove_file(out)?;
+        }
+        fs::rename(tmp, out)?;
+        println!("rebuilt volume {}", out.display());
+    }
+    println!("reconstructed {} volume(s) from recovery volumes", missing.len());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gf16_inverse_roundtrip() {
+        for a in [1u16, 2, 3, 0x1234, 0x8000, 0xffff, 0x00ff] {
+            assert_eq!(gf_mul(a, gf_inv(a)), 1, "a={a:#x}");
+        }
+        // Coefficient denominators never zero for valid rec_num/j.
+        for rec_num in 1..64usize {
+            for j in 0..rec_num {
+                assert_ne!(rec_num ^ j, 0);
+                assert_eq!(gf_mul(coeff(rec_num, j), (rec_num ^ j) as u16), 1);
+            }
+        }
+    }
+}

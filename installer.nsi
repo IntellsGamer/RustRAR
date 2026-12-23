@@ -11,7 +11,7 @@
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "6.0.0"
+  !define VERSION "7.0.0"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"
@@ -117,6 +117,7 @@ Var PrevDefault
 
 Section "RustRAR" SecMain
   SetShellVarContext all
+  SetRegView 64
   SetOutPath "$INSTDIR"
   SetOverwrite on
 
@@ -221,6 +222,7 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext all
+  SetRegView 64
 
   ; Files first, with the same locked-file handling as install: if
   ; the exe/DLL cannot be deleted or renamed aside, abort before
