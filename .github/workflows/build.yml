@@ -170,9 +170,36 @@ jobs:
           if (Test-Path 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell\RustRAR.Open') {
             throw 'uninstall left context menu verb'
           }
+      # GUI evidence: reinstall, launch the real GUI on the runner
+      # desktop, screenshot it, dump context-menu registration.
+      - name: GUI screenshot and hostile checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Process .\RustRAR-Setup.exe -ArgumentList '/S' -Wait
+          $dir = (Get-ItemProperty 'HKLM:\Software\RustRAR').InstallDir
+          New-Item -ItemType Directory -Force gui-evidence | Out-Null
+          'سلام GUI test' | Out-File -Encoding utf8 gui-evidence\سلام.txt
+          & (Join-Path $dir 'rustrar.exe') a -m5 gui-evidence\test.rar gui-evidence\سلام.txt
+          $proc = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList 'gui-evidence\test.rar' -PassThru
+          Start-Sleep -Seconds 8
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+          $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $bmp.Save("$PWD\gui-evidence\gui-main.png")
+          $gfx.Dispose(); $bmp.Dispose()
+          if ($proc.HasExited) { throw "GUI exited early: $($proc.ExitCode)" }
+          Get-ChildItem 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell' |
+            Select-Object -ExpandProperty PSChildName |
+            Out-File gui-evidence\context-menu-verbs.txt
+          Stop-Process -Id $proc.Id -Force
+          Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
       - uses: actions/upload-artifact@v4
         with:
           name: RustRAR-windows
           path: |
             RustRAR-Portable.zip
             RustRAR-Setup.exe
+            gui-evidence/
