@@ -280,6 +280,7 @@ fn usage() {
         ("cl", "Convert file names to lower case"),
         ("cu", "Convert file names to upper case"),
         ("df", "Delete files after archiving"),
+        ("dh", "Open shared files"),
         ("dr", "Delete files to Recycle Bin after archiving"),
         ("ds", "Disable name sort while adding to a solid archive"),
         ("dw", "Wipe files after archiving"),
@@ -791,7 +792,7 @@ fn selection_switches_active() -> bool {
 fn archiving_switches_active() -> bool {
     [
         "RUSTAR_DF", "RUSTAR_DELETE_MODE", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS",
-        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN", "RUSTAR_VP", "RUSTAR_VN", "RUSTAR_AC", "RUSTAR_AO",
+        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN", "RUSTAR_VP", "RUSTAR_VN", "RUSTAR_AC", "RUSTAR_AO", "RUSTAR_DH",
     ]
         .iter()
         .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
@@ -933,6 +934,20 @@ fn en_active() -> bool {
 
 fn vn_active() -> bool {
     env::var("RUSTAR_VN").is_ok_and(|v| v == "1")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dh_active() -> bool { env::var("RUSTAR_DH").is_ok_and(|v| v == "1") }
+
+fn open_source(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    if dh_active() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | WRITE | DELETE: archive files other
+        // processes hold open.
+        return fs::OpenOptions::new().read(true).share_mode(0x7).open(path);
+    }
+    File::open(path)
 }
 
 fn ac_active() -> bool { env::var("RUSTAR_AC").is_ok_and(|v| v == "1") }
@@ -1325,7 +1340,7 @@ fn archive_dest_name(archive: &Path) -> String {
 fn entry_source(entry: &CollectEntry) -> io::Result<Box<dyn Read>> {
     match &entry.link_target {
         Some(target) => Ok(Box::new(io::Cursor::new(target.clone().into_bytes()))),
-        None => Ok(Box::new(File::open(&entry.disk)?)),
+        None => Ok(Box::new(open_source(&entry.disk)?)),
     }
 }
 
@@ -2138,7 +2153,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -2360,6 +2375,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-dh" {
+            env::set_var("RUSTAR_DH", "1");
         } else if a == "-ac" {
             env::set_var("RUSTAR_AC", "1");
         } else if a == "-ao" {
@@ -7113,7 +7130,7 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
             zip.write_all(target.as_bytes())?;
         } else {
             zip.start_file(&entry.name, options).map_err(io::Error::other)?;
-            let mut f = File::open(&entry.disk)?;
+            let mut f = open_source(&entry.disk)?;
             copy_cancel(&mut f, &mut zip)?;
         }
     }
@@ -7350,7 +7367,7 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
             header.set_link_name(target)?;
             builder.append_data(&mut header, &entry.name, io::empty())?;
         } else {
-            let mut f = File::open(&entry.disk)?;
+            let mut f = open_source(&entry.disk)?;
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(f.metadata()?.len());
             builder.append_data(&mut header, &entry.name, &mut f)?;
@@ -13636,7 +13653,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 let hflags = (if extra.is_empty() { 0 } else { 0x0001 }) | if size > 0 { 0x0002 } else { 0 };
                 out.write_all(&rar5_block(2, hflags, Some(&extra), Some(size), &body))?;
                 if size > 0 {
-                    let mut f = File::open(&entry.disk)?;
+                    let mut f = open_source(&entry.disk)?;
                     let copied = copy_cancel(&mut f, &mut out)?;
                     if copied != size {
                         return Err(bad(&format!("{} changed size while archiving", entry.disk.display())));

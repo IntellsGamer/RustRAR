@@ -173,6 +173,8 @@ uncompressed contents plus a combined digest.
 - Archive attribute: `-ao` adds only files with the Windows Archive
   attribute set; `-ac` clears it on archived sources after success.
   Windows only, refused loudly elsewhere.
+- Shared files: `-dh` opens source files with full sharing
+  (read/write/delete) on Windows so locked-open files can archive.
 
 ## License and assets
 
@@ -190,4 +192,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.9.0.
+Version 4.0.0.
