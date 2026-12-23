@@ -69,8 +69,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $exe = (Resolve-Path .\target\release\rustrar.exe).Path
           function Run([string[]]$a) {
-            & $exe @a
-            if ($LASTEXITCODE -ne 0) { throw "rustrar $($a -join ' ') failed: $LASTEXITCODE" }
+            $p = Start-Process $exe -ArgumentList $a -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "rustrar $($a -join ' ') failed: $($p.ExitCode)" }
           }
           $work = Join-Path $env:RUNNER_TEMP 'rr-smoke'
           New-Item -ItemType Directory -Force $work | Out-Null
@@ -96,7 +96,8 @@ jobs:
             'base' | Set-Content stream.txt
             Set-Content stream.txt -Stream alt -Value 'stream-data'
             Run @('a', '-os', 'streams.zip', 'stream.txt')
-            $listing = & $exe l streams.zip | Out-String
+            Start-Process $exe -ArgumentList @('l','streams.zip') -Wait -NoNewWindow -RedirectStandardOutput listing.txt
+            $listing = Get-Content listing.txt -Raw
             if ($listing -notmatch 'stream\.txt:alt') { throw "-os stream entry missing: $listing" }
             Run @('x', '-os', 'streams.zip', 'out-streams\')
             $restored = Get-ChildItem -Recurse out-streams -Filter stream.txt | Select-Object -First 1
@@ -111,13 +112,13 @@ jobs:
             Run @('a', '-pmwork', 'enc.zip', $fa)
             Run @('x', '-pmwork', 'enc.zip', 'out-enc\')
             $env:RUSTAR_MASTER_PASSWORD = 'wrong'
-            & $exe passwords list
-            if ($LASTEXITCODE -eq 0) { throw 'wrong master password accepted' }
+            $p = Start-Process $exe -ArgumentList @('passwords','list') -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -eq 0) { throw 'wrong master password accepted' }
             $env:RUSTAR_MASTER_PASSWORD = 'master-test'
             # SFX stub run: silent extract to scripted path
             Run @('a', '-sfx', '--sfx-title=Smoke', '--sfx-path=sfxout', '--sfx-silent', 'setup.exe', 'plain.txt')
-            & .\setup.exe
-            if ($LASTEXITCODE -ne 0) { throw "SFX stub failed: $LASTEXITCODE" }
+            $p = Start-Process .\setup.exe -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "SFX stub failed: $($p.ExitCode)" }
             if (-not (Get-ChildItem -Recurse sfxout -Filter plain.txt)) { throw 'SFX extract missing plain.txt' }
           } finally { Pop-Location }
           # Shell DLL loads and exports the COM entry points
@@ -170,8 +171,10 @@ jobs:
           if (-not (Test-Path 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell\RustRAR.Open')) {
             throw 'context menu verb RustRAR.Open missing'
           }
-          & (Join-Path $dir 'rustrar.exe') --version
-          if ($LASTEXITCODE -ne 0) { throw 'installed rustrar.exe --version failed' }
+          $p = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw 'installed rustrar.exe --version failed' }
+          if (-not (Test-Path (Join-Path $dir 'mesa\opengl32.dll'))) { throw 'mesa fallback missing' }
+          if (Test-Path (Join-Path $dir 'opengl32.dll')) { throw 'mesa dll beside exe forces software GL' }
           Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
           Start-Sleep -Seconds 2
           if (Test-Path (Join-Path $dir 'rustrar.exe')) { throw 'uninstall left rustrar.exe' }
