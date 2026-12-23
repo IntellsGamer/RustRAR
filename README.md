@@ -29,7 +29,12 @@ version metadata all identify the product as RustRAR.
   Options: `-p<password>` (ZIP AES-256, 7z AES-256; tar refuses),
   `-0`..`-9` compression level (0 = store), `-f`/`--force` overwrite,
   `--method store|deflate|bzip2|xz|zstd|lzma2` where the format supports
-  it, `--solid` for 7z, `-v<size>` volume splitting (`out.zip.001`...,
+  it, `--solid` for 7z only (ZIP has no solid concept in its spec,
+  TAR is uncompressed, RAR solid encoding is not implemented; each
+  refuses with its reason), `-v<size>` volume splitting (`out.zip.001`...,
+  recovery volumes: RAR sets get RAR5-format `.partN.rev` files,
+  other formats get RustRAR's own `.rev` parity; `rc` rebuilds
+  missing/damaged volumes from either,
   reassembled transparently on list/test/extract; `.part1.rar` native),
   `-ep`/`-ep1` path modes, `-o+`/`-o-`/`-or` overwrite modes.
 - GUI: archive manager with folder navigation (double-click, Up,
