@@ -242,6 +242,7 @@ fn usage() {
     println!("<Switches>");
     for (c, d) in [
         ("-", "Stop switches scanning"),
+        ("ad", "Append archive name to destination path"),
         ("ag[format]", "Generate archive name using the current date and time"),
         ("ap<path>", "Set path inside archive"),
         ("c-", "Disable comments show"),
@@ -265,6 +266,7 @@ fn usage() {
         ("mt<threads>", "Set the number of threads"),
         ("n<mask>", "Include only files matching mask (@file = list)"),
         ("o[+|-]", "Set the overwrite mode"),
+        ("oh", "Save hard links as links instead of files (TAR/RAR)"),
         ("ol[a|-]", "Process symbolic links as links [absolute paths|skip links]"),
         ("op<path>", "Set output path for extracted files"),
         ("or", "Rename files automatically"),
@@ -687,6 +689,192 @@ fn finish_link_extract(
     create_symlink(link, &target)?;
     println!("{}", target.display());
     Ok(true)
+}
+
+/// -oh: save hard links as links instead of duplicate file data.
+/// Archiving only; extraction always recreates hard-link entries
+/// (TAR/RAR) unless -ol- skips links.
+fn oh_active() -> bool {
+    env::var("RUSTAR_OH").is_ok_and(|v| v == "1")
+}
+
+/// Identity of a multiply-linked regular file, for -oh: two paths
+/// with the same identity are hard links to one inode. None for
+/// singly-linked files (nothing to deduplicate) and on platforms
+/// without a stable file identity here.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(path).ok()?;
+        if !m.is_file() || m.nlink() < 2 {
+            return None;
+        }
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        #[derive(Default)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: [u32; 2],
+            last_access_time: [u32; 2],
+            last_write_time: [u32; 2],
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        extern "system" {
+            fn GetFileInformationByHandle(
+                file: isize,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let f = File::open(path).ok()?;
+        if !f.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut info = ByHandleFileInformation::default();
+        let ok = unsafe {
+            GetFileInformationByHandle(f.as_raw_handle() as isize, &mut info)
+        };
+        if ok == 0 || info.number_of_links < 2 {
+            return None;
+        }
+        let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+        Some((info.volume_serial_number as u64, index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Create an extracted hard link at `target` pointing at the already
+/// extracted entry `link` (an archive-internal name, resolved under
+/// the same destination/flattening as other entries). The link name
+/// must be a safe relative path and the source must already exist
+/// as a regular file inside the destination: a hard link can never
+/// reach outside it, not even with -ola. The safety checks run
+/// before resolve_target, so a refused link never deletes an
+/// existing file under -o+. Ok(false) = skipped (unsafe link name,
+/// -ol-, -o- existing file, or source not extracted yet — callers
+/// retry deferred links after the remaining entries).
+fn finish_hard_link_extract(
+    dest: &Path,
+    target: &Path,
+    link: &str,
+    name: &str,
+    keep_paths: bool,
+) -> io::Result<bool> {
+    if ol_mode().as_deref() == Some("skip") {
+        println!("skipping link {name}");
+        return Ok(false);
+    }
+    if !link_target_safe(link) {
+        println!("skipping unsafe hard link {name} -> {link}");
+        return Ok(false);
+    }
+    let source = target_for(dest, link, keep_paths, false)?;
+    match fs::symlink_metadata(&source) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
+        _ => return Ok(false), // source not extracted (yet)
+    }
+    ensure_no_symlink_escape(dest, &source)?;
+    let Some(target) = resolve_target(target)? else {
+        return Ok(false);
+    };
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    ensure_no_symlink_escape(dest, &target)?;
+    fs::hard_link(&source, &target)?;
+    println!("{}", target.display());
+    Ok(true)
+}
+
+/// Is the hard-link source entry already extracted as a regular
+/// file? Callers defer the link (without claiming its target)
+/// when it is not, and retry after the remaining entries.
+fn hard_link_source_ready(dest: &Path, link: &str, keep_paths: bool) -> bool {
+    if !link_target_safe(link) {
+        return true; // refused outright, never deferred
+    }
+    match target_for(dest, link, keep_paths, false) {
+        Ok(source) => fs::symlink_metadata(&source)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()),
+        Err(_) => true,
+    }
+}
+
+/// Retry hard links deferred because their source entry had not
+/// been extracted yet. A source that never landed is a failure,
+/// never a silent skip.
+fn retry_deferred_hard_links(
+    dest: &Path,
+    keep_paths: bool,
+    deferred: Vec<(String, String)>,
+    seen_targets: &mut HashSet<String>,
+    stats: &mut Stats,
+) {
+    for (name, link) in deferred {
+        let result = (|| -> io::Result<bool> {
+            let target = target_for(dest, &name, keep_paths, false)?;
+            if !claim_target(seen_targets, &target, &name) {
+                return Ok(false);
+            }
+            if !hard_link_source_ready(dest, &link, keep_paths) {
+                return Err(bad(&format!(
+                    "hard link source {link} was not extracted"
+                )));
+            }
+            finish_hard_link_extract(dest, &target, &link, &name, keep_paths)
+        })();
+        match result {
+            Ok(true) => stats.ok += 1,
+            Ok(false) => stats.skipped += 1,
+            Err(err) => stats.fail(&name, &err),
+        }
+    }
+}
+
+/// -ad: destination subfolder name from the archive file name
+/// (backup.tar.gz -> backup, vol.part1.rar -> vol).
+fn archive_dest_name(archive: &Path) -> String {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let lower = name.to_lowercase();
+    for ext in [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz",
+        ".tzst", ".tar", ".zip", ".jar", ".epub", ".docx", ".apk", ".7z", ".rar",
+        ".gz", ".bz2", ".xz", ".zst", ".exe",
+    ] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            let stem = &name[..name.len() - ext.len()];
+            // vol.part1 -> vol; backup.001 -> backup
+            if let Some(idx) = ascii_ci_rfind(stem, ".part") {
+                let rest = &stem[idx + 5..];
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    return stem[..idx].to_string();
+                }
+            }
+            return stem.to_string();
+        }
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty() && ext.len() >= 2 && ext.chars().all(|c| c.is_ascii_digit()) {
+            return stem.to_string();
+        }
+    }
+    name
 }
 
 /// Entry content source for writers that store content bytes: a link
@@ -1507,7 +1695,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-id", "-ilog", "-ri", "-w", "-si", "-op"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -1805,6 +1993,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad(&format!("-w work directory {path} is not a directory")));
             }
             env::set_var("RUSTAR_WORKDIR", path);
+        } else if a == "-oh" {
+            env::set_var("RUSTAR_OH", "1");
+        } else if a == "-ad" {
+            env::set_var("RUSTAR_AD", "1");
         } else if a == "-ol" {
             env::set_var("RUSTAR_OL", "link");
         } else if a == "-ola" {
@@ -1913,6 +2105,25 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         )
     {
         return Err(bad("-ol/-ola/-ol- only apply when archiving (a/m/u/f) or extracting (x/e)"));
+    }
+    if oh_active()
+        && !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+                | "sfx" | "s"
+        )
+    {
+        return Err(bad(
+            "-oh only applies when archiving (a/m/u/f); hard-link entries are recreated on extraction by default (-ol- skips them)",
+        ));
+    }
+    if env::var("RUSTAR_AD").is_ok_and(|v| v == "1") {
+        if env::var("RUSTAR_SO").is_ok_and(|v| v == "1") {
+            return Err(bad("-ad cannot be combined with -so (stdout has no destination path)"));
+        }
+        if !matches!(args[0].as_str(), "x" | "extract" | "e" | "extract-here" | "extract-to") {
+            return Err(bad("-ad only applies when extracting (x/e)"));
+        }
     }
     // Commands with attached parameters: rr[N], rv[N], i[par]=<str>,
     // s<module> (convert to SFX). Exact commands win in the match below.
@@ -4164,6 +4375,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         f if is_tar(f) => {
             let mut ar = tar::Archive::new(tar_reader(path, f)?);
             let entries = ar.entries()?;
+            let mut deferred_hard_links: Vec<(String, String)> = Vec::new();
             for entry in entries {
                 check_cancel()?;
                 let mut e = match entry {
@@ -4173,9 +4385,30 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                 let name = decode_raw_name(&e.path_bytes());
                 let etype = e.header().entry_type();
                 if etype.is_hard_link() {
-                    // Hard links are -oh territory; never created here.
-                    println!("skipping link {name}");
-                    stats.skipped += 1;
+                    let link = e
+                        .link_name_bytes()
+                        .map(|b| decode_raw_name(&b))
+                        .unwrap_or_default();
+                    if ol_mode().as_deref() != Some("skip")
+                        && !hard_link_source_ready(&dest, &link, keep_paths)
+                    {
+                        // Source entry may come later in the archive:
+                        // retry once after the remaining entries.
+                        deferred_hard_links.push((name.clone(), link));
+                        continue;
+                    }
+                    let result = (|| -> io::Result<bool> {
+                        let target = target_for(&dest, &name, keep_paths, false)?;
+                        if !claim_target(&mut seen_targets, &target, &name) {
+                            return Ok(false);
+                        }
+                        finish_hard_link_extract(&dest, &target, &link, &name, keep_paths)
+                    })();
+                    match result {
+                        Ok(true) => stats.ok += 1,
+                        Ok(false) => stats.skipped += 1,
+                        Err(err) => stats.fail(&name, &err),
+                    }
                     continue;
                 }
                 if etype.is_symlink() {
@@ -4252,6 +4485,13 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                     Err(err) => stats.fail(&name, &err),
                 }
             }
+            retry_deferred_hard_links(
+                &dest,
+                keep_paths,
+                deferred_hard_links,
+                &mut seen_targets,
+                &mut stats,
+            );
         }
         Format::Rar => {
             rar_extract(path, &dest, keep_paths, &mut stats, &mut dir_modes, &mut seen_targets)?;
@@ -4301,6 +4541,9 @@ struct CollectEntry {
     mode: u32,
     mtime: i64,
     link_target: Option<String>,
+    /// -oh: archive name of the first entry with the same inode;
+    /// this entry is stored as a hard link to it (TAR/RAR only).
+    hard_link: Option<String>,
 }
 
 /// Sanitize an input path into a safe relative archive name:
@@ -4475,7 +4718,7 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         } else {
             (disk_mode(&disk), disk_mtime_unix(&disk))
         };
-        out.push(CollectEntry { disk, name, is_dir, mode, mtime, link_target });
+        out.push(CollectEntry { disk, name, is_dir, mode, mtime, link_target, hard_link: None });
     }
 
     // Iterative walker (deep trees cannot overflow the stack). Loop
@@ -4637,6 +4880,26 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
     if out.is_empty() {
         return Err(bad("nothing to archive"));
     }
+    // -oh: later entries sharing an inode with an earlier regular
+    // file become hard-link entries naming that first entry.
+    if oh_active() {
+        let mut first_by_identity: HashMap<(u64, u64), String> = HashMap::new();
+        for entry in out.iter_mut() {
+            if entry.is_dir || entry.link_target.is_some() {
+                continue;
+            }
+            if let Some(id) = file_identity(&entry.disk) {
+                match first_by_identity.get(&id) {
+                    Some(first) if *first != entry.name => {
+                        entry.hard_link = Some(first.clone());
+                    }
+                    _ => {
+                        first_by_identity.entry(id).or_insert_with(|| entry.name.clone());
+                    }
+                }
+            }
+        }
+    }
     // -tl: remember the latest archived file time for create/update.
     if let Some(latest) = out.iter().filter(|e| !e.is_dir).map(|e| e.mtime).max() {
         env::set_var("RUSTAR_TL_MTIME", latest.to_string());
@@ -4793,6 +5056,13 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         if is_zip && method().as_deref() == Some("lzma2") {
             return Err(bad("-ms cannot be combined with --method=lzma2 (manual LZMA writer has no per-entry store)"));
         }
+    }
+    if oh_active() && !is_rar && !is_tar_name(&name) {
+        // ZIP/7z have no hard-link entry type; storing copies would
+        // silently ignore -oh, so refuse instead.
+        return Err(bad(
+            "-oh hard links are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
+        ));
     }
     if env::var("RUSTAR_TK").is_ok_and(|v| v == "1")
         && env::var("RUSTAR_TL").is_ok_and(|v| v == "1")
@@ -6062,6 +6332,11 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
             header.set_size(0);
             header.set_link_name(target)?;
             builder.append_data(&mut header, &entry.name, io::empty())?;
+        } else if let Some(target) = &entry.hard_link {
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_link_name(target)?;
+            builder.append_data(&mut header, &entry.name, io::empty())?;
         } else {
             let mut f = File::open(&entry.disk)?;
             header.set_entry_type(tar::EntryType::Regular);
@@ -6203,6 +6478,10 @@ pub struct EntryInfo {
     /// content instead: mode carries the symlink type bits and
     /// link_target stays None until the content is read.
     pub link_target: Option<String>,
+    /// True when link_target names another archive entry this entry
+    /// is a hard link to (TAR typeflag 1, RAR5 redirection type 4),
+    /// as opposed to a symlink target path.
+    pub hard_link: bool,
 }
 
 impl EntryInfo {
@@ -6218,6 +6497,7 @@ impl EntryInfo {
             mode: 0,
             mtime: 0,
             link_target: None,
+            hard_link: false,
         }
     }
 }
@@ -6308,6 +6588,7 @@ fn list_entry_infos_inner(
                     mode: r.mode,
                     mtime: r.mtime,
                     link_target: None,
+                    hard_link: false,
                 });
             }
         }
@@ -6368,6 +6649,7 @@ fn list_entry_infos_inner(
                     },
                     mtime,
                     link_target: None,
+                    hard_link: false,
                 });
             }
         }
@@ -6400,6 +6682,7 @@ fn list_entry_infos_inner(
                     link_target: e
                         .link_name_bytes()
                         .map(|b| decode_raw_name(&b)),
+                    hard_link: etype.is_hard_link(),
                 });
             }
         }
@@ -6410,9 +6693,11 @@ fn list_entry_infos_inner(
             for (index, e) in archive.into_iter().enumerate() {
                 let e = e.map_err(io::Error::other)?;
                 let name = decode_raw_name(&os_bytes(e.filename.as_os_str())).replace('\\', "/");
+                let link = link_targets.get(&name).cloned();
                 out.push(EntryInfo {
                     index,
-                    link_target: link_targets.get(&name).cloned(),
+                    hard_link: link.as_ref().is_some_and(|(_, hard)| *hard),
+                    link_target: link.map(|(target, _)| target),
                     name,
                     size: e.unpacked_size,
                     is_dir: e.is_directory(),
@@ -6434,6 +6719,20 @@ fn list_entry_infos_inner(
                 size,
                 false,
             ));
+        }
+    }
+    // Hard-link entries store no data; report the target entry's
+    // size so listing/selection/-df verification see the real size.
+    let sizes: HashMap<String, u64> = out
+        .iter()
+        .filter(|e| !e.hard_link)
+        .map(|e| (e.name.trim_end_matches('/').to_string(), e.size))
+        .collect();
+    for e in out.iter_mut().filter(|e| e.hard_link && e.size == 0) {
+        if let Some(target) = &e.link_target {
+            if let Some(size) = sizes.get(target.trim_end_matches('/')) {
+                e.size = *size;
+            }
         }
     }
     Ok((out, corrupt_msg))
@@ -6800,6 +7099,7 @@ fn rar_extract(
     let mut index = 0usize;
     let mut seen_any = false;
     let mut cancel_err: Option<io::Error> = None;
+    let mut deferred_hard_links: Vec<(String, String)> = Vec::new();
     'entries: loop {
         check_cancel()?;
         let header = match archive.take().expect("archive handle").read_header() {
@@ -6839,12 +7139,39 @@ fn rar_extract(
                 Ok(a) => archive = Some(a),
                 Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
             }
+        } else if link_targets.get(&name).is_some_and(|(_, hard)| *hard) {
+            // Hard-link entry (RAR5 redirection type 4): recreate
+            // the link to the already-extracted source entry; the
+            // stored data area is empty, so just skip it.
+            let link = link_targets.get(&name).map(|(t, _)| t.clone()).unwrap_or_default();
+            match header.skip() {
+                Ok(a) => archive = Some(a),
+                Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
+            }
+            if ol_mode().as_deref() != Some("skip")
+                && !hard_link_source_ready(dest, &link, keep_paths)
+            {
+                deferred_hard_links.push((name.clone(), link));
+            } else {
+                let result = (|| -> io::Result<bool> {
+                    let target = target_for(dest, &name, keep_paths, false)?;
+                    if !claim_target(seen_targets, &target, &name) {
+                        return Ok(false);
+                    }
+                    finish_hard_link_extract(dest, &target, &link, &name, keep_paths)
+                })();
+                match result {
+                    Ok(true) => stats.ok += 1,
+                    Ok(false) => stats.skipped += 1,
+                    Err(e) => stats.fail(&name, &e),
+                }
+            }
         } else if full_mode & 0o170000 == 0o120000 {
             // Symlink entry: target from the RAR5 redirection record,
             // or the stored bytes (small, hard-capped; a huge stored
             // "symlink" is never loaded into RAM).
             const SYMLINK_CAP: u64 = 64 * 1024;
-            let known_link = link_targets.get(&name).cloned();
+            let known_link = link_targets.get(&name).map(|(t, _)| t.clone());
             let stored: io::Result<Option<Vec<u8>>> = if known_link.is_some() {
                 match header.skip() {
                     Ok(a) => { archive = Some(a); Ok(None) }
@@ -6970,6 +7297,7 @@ fn rar_extract(
     if !seen_any && stats.failed == 0 {
         return Err(bad("no entries found (corrupt or empty RAR archive)"));
     }
+    retry_deferred_hard_links(dest, keep_paths, deferred_hard_links, seen_targets, stats);
     if let Err(e) = rar_check_complete(path) {
         stats.fail("archive", &e);
     }
@@ -9589,37 +9917,79 @@ pub fn copy_entry_by_index(
             copy_zip_raw_entry(path, rec, out)
         }
         f if is_tar(f) => {
-            let mut ar = tar::Archive::new(tar_reader(path, f)?);
-            for (i, e) in ar.entries()?.enumerate() {
-                let mut e = e?;
-                if i == index {
-                    if e.header().entry_type().is_dir() {
-                        return Err(bad("entry is a directory"));
+            // Hard-link entries store no data: resolve to the target
+            // entry (chains included, bounded) and stream that.
+            let mut want_index = Some(index);
+            let mut want_name: Option<String> = None;
+            for _ in 0..16 {
+                let mut ar = tar::Archive::new(tar_reader(path, f)?);
+                let mut resolved = false;
+                for (i, e) in ar.entries()?.enumerate() {
+                    let mut e = e?;
+                    let name = decode_raw_name(&e.path_bytes());
+                    let mine = want_index == Some(i)
+                        || want_name.as_deref() == Some(name.trim_end_matches('/'));
+                    if mine {
+                        if e.header().entry_type().is_dir() {
+                            return Err(bad("entry is a directory"));
+                        }
+                        if e.header().entry_type().is_hard_link() {
+                            want_name = e
+                                .link_name_bytes()
+                                .map(|b| decode_raw_name(&b).trim_end_matches('/').to_string());
+                            want_index = None;
+                            resolved = true;
+                            break;
+                        }
+                        return copy_cancel(&mut e, out);
                     }
-                    return copy_cancel(&mut e, out);
+                    check_cancel()?;
                 }
-                check_cancel()?;
+                if !resolved {
+                    break;
+                }
             }
             Err(bad(&format!("entry index {index} out of range")))
         }
         Format::Rar => {
-            let mut archive = rar_open(path)?;
-            let mut i = 0usize;
-            loop {
-                let header = match archive.read_header().map_err(io::Error::other)? {
-                    Some(h) => h,
-                    None => break,
-                };
-                if i == index {
-                    if header.entry().is_directory() {
-                        return Err(bad("entry is a directory"));
+            // Hard-link entries store no data: resolve to the target
+            // entry (chains included, bounded) and stream that.
+            let link_targets = rar5_link_targets(path);
+            let mut want_index = Some(index);
+            let mut want_name: Option<String> = None;
+            for _ in 0..16 {
+                let mut archive = rar_open(path)?;
+                let mut i = 0usize;
+                let mut resolved = false;
+                loop {
+                    let header = match archive.read_header().map_err(io::Error::other)? {
+                        Some(h) => h,
+                        None => break,
+                    };
+                    let name = decode_raw_name(&os_bytes(header.entry().filename.as_os_str()))
+                        .replace('\\', "/");
+                    let mine = want_index == Some(i)
+                        || want_name.as_deref() == Some(name.trim_end_matches('/'));
+                    if mine {
+                        if header.entry().is_directory() {
+                            return Err(bad("entry is a directory"));
+                        }
+                        if let Some((target, true)) = link_targets.get(&name) {
+                            want_name = Some(target.trim_end_matches('/').to_string());
+                            want_index = None;
+                            resolved = true;
+                            break;
+                        }
+                        let (n, _next) = rar_stream_entry(header, out)?;
+                        return Ok(n);
                     }
-                    let (n, _next) = rar_stream_entry(header, out)?;
-                    return Ok(n);
+                    archive = header.skip().map_err(io::Error::other)?;
+                    i += 1;
+                    check_cancel()?;
                 }
-                archive = header.skip().map_err(io::Error::other)?;
-                i += 1;
-                check_cancel()?;
+                if !resolved {
+                    break;
+                }
             }
             Err(bad(&format!("entry index {index} out of range")))
         }
@@ -9992,7 +10362,11 @@ fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
         if !op.is_empty() {
             // -op<path>: the output directory comes from the switch,
             // so every operand is an entry filter, never a destination.
-            return extract_filtered(archive, PathBuf::from(op), keep_paths, &rest);
+            let mut dest = PathBuf::from(op);
+            if env::var("RUSTAR_AD").is_ok_and(|v| v == "1") {
+                dest.push(archive_dest_name(archive));
+            }
+            return extract_filtered(archive, dest, keep_paths, &rest);
         }
     }
     let (dest_dir, filters): (PathBuf, Vec<String>) = match rest.len() {
@@ -10011,6 +10385,11 @@ fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
             }
         }
         _ => (PathBuf::from(&rest[0]), rest[1..].to_vec()),
+    };
+    let dest_dir = if env::var("RUSTAR_AD").is_ok_and(|v| v == "1") {
+        dest_dir.join(archive_dest_name(archive))
+    } else {
+        dest_dir
     };
     extract_filtered(archive, dest_dir, keep_paths, &filters)
 }
@@ -10081,7 +10460,16 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
         .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
     let mut stats = Stats::default();
     let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut deferred_hard_links: Vec<(String, String)> = Vec::new();
     for entry in selected {
+        if entry.hard_link && ol_mode().as_deref() != Some("skip") {
+            if let Some(link) = &entry.link_target {
+                if !hard_link_source_ready(&dest, link, keep_paths) {
+                    deferred_hard_links.push((entry.name.clone(), link.clone()));
+                    continue;
+                }
+            }
+        }
         let result = (|| -> io::Result<bool> {
             let target = target_for(&dest, &entry.name, keep_paths, entry.is_dir)?;
             if entry.is_dir {
@@ -10091,10 +10479,9 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
             if !claim_target(&mut seen_targets, &target, &entry.name) {
                 return Ok(false);
             }
-            if entry.link_target.is_some() && entry.mode & 0o170000 != 0o120000 {
-                // TAR hard link: -oh territory, never created here.
-                println!("skipping link {}", entry.name);
-                return Ok(false);
+            if entry.hard_link {
+                let link = entry.link_target.clone().unwrap_or_default();
+                return finish_hard_link_extract(&dest, &target, &link, &entry.name, keep_paths);
             }
             if entry.mode & 0o170000 == 0o120000 {
                 // Symlink entry: RAR extracts by default, other
@@ -10174,6 +10561,7 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
             Err(e) => stats.fail(&entry.name, &e),
         }
     }
+    retry_deferred_hard_links(&dest, keep_paths, deferred_hard_links, &mut seen_targets, &mut stats);
     stats.finish("extract")
 }
 
@@ -10202,6 +10590,7 @@ fn unarchived_entry(
         let ok = match archived {
             Some(info) => {
                 (entry.link_target.is_some()
+                    || entry.hard_link.is_some()
                     || fs::metadata(&entry.disk).map(|m| m.len()).unwrap_or(u64::MAX)
                         == info.size)
                     && (!check_mtime || info.mtime + 2 >= entry.mtime)
@@ -10353,6 +10742,11 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
         return Err(bad("cannot update a volume set in place; reassemble it first"));
     }
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if oh_active() && !ends_with_ci(&name, ".rar") && !is_tar_name(&name) {
+        return Err(bad(
+            "-oh hard links are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
+        ));
+    }
     if is_zip_name(&name) {
         return update_zip(archive, inputs, freshen_only);
     }
@@ -10413,6 +10807,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     mode: if old.mode == 0 { 0o755 } else { old.mode },
                     mtime: old.mtime,
                     link_target: None,
+                    hard_link: None,
                 });
             } else if old.mode & 0o170000 == 0o120000 {
                 // Symlink entry: header target (TAR/RAR5) or entry
@@ -10438,6 +10833,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     mode: old.mode,
                     mtime: old.mtime,
                     link_target: Some(target),
+                    hard_link: None,
                 });
             } else {
                 let mut f = create_new_file(&staged)?;
@@ -10450,6 +10846,9 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     mode: if old.mode == 0 { 0o644 } else { old.mode },
                     mtime: old.mtime,
                     link_target: None,
+                    // Kept hard links stay links; the post-pass
+                    // below drops the link if its target vanished.
+                    hard_link: if old.hard_link { old.link_target.clone() } else { None },
                 });
             }
         }
@@ -10462,7 +10861,24 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                 mode: entry.mode,
                 mtime: entry.mtime,
                 link_target: entry.link_target.clone(),
+                hard_link: entry.hard_link.clone(),
             });
+        }
+        // A hard link whose target is not in the rebuilt archive
+        // (replaced/filtered away) is stored as a regular copy:
+        // its staged/incoming disk file still holds the content.
+        let merged_names: HashSet<String> = merged
+            .iter()
+            .map(|e| e.name.trim_end_matches('/').to_string())
+            .collect();
+        for entry in merged.iter_mut() {
+            if let Some(target) = &entry.hard_link {
+                if target.trim_end_matches('/') == entry.name.trim_end_matches('/')
+                    || !merged_names.contains(target.trim_end_matches('/'))
+                {
+                    entry.hard_link = None;
+                }
+            }
         }
         let (tmp_archive, tmp_file) = sibling_temp_file(archive)?;
         drop(tmp_file);
@@ -10765,9 +11181,11 @@ fn rar5_headers(data: &[u8]) -> Vec<Rar5Header> {
     out
 }
 
-/// Map of RAR5 symlink entry name -> target, from redirection extra
-/// records (type 5). Reads only headers, seeking over data areas.
-fn rar5_link_targets(path: &Path) -> HashMap<String, String> {
+/// Map of RAR5 link entry name -> (target, is_hard_link), from
+/// redirection extra records (type 5; redirection type 4 = hard
+/// link, 1/2/3 = symlink/junction). Reads only headers, seeking
+/// over data areas.
+fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
     let mut out = HashMap::new();
     let Ok(mut f) = File::open(path) else { return out };
     let mut sig = [0u8; 8];
@@ -10850,12 +11268,12 @@ fn rar5_link_targets(path: &Path) -> HashMap<String, String> {
                 if let Some(rec_type) = read_vint(extra, &mut rp) {
                     if rec_type == 5 {
                         // Redirection: type, flags, name length, name.
-                        let parsed = (|| -> Option<String> {
-                            let _redir_type = read_vint(extra, &mut rp)?;
+                        let parsed = (|| -> Option<(String, bool)> {
+                            let redir_type = read_vint(extra, &mut rp)?;
                             let _redir_flags = read_vint(extra, &mut rp)?;
                             let name_len = read_vint(extra, &mut rp)? as usize;
                             let bytes = extra.get(rp..rp + name_len)?;
-                            Some(decode_raw_name(bytes))
+                            Some((decode_raw_name(bytes), redir_type == 4))
                         })();
                         if let (Some(name), Some(target)) = (&name, parsed) {
                             out.entry(name.clone()).or_insert(target);
@@ -11476,10 +11894,15 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             record.extend_from_slice(&time_record);
             write_vint(&mut extra, record.len() as u64);
             extra.extend_from_slice(&record);
-            if let Some(target) = &entry.link_target {
+            let redirection = entry
+                .link_target
+                .as_ref()
+                .map(|t| (t, 1u64)) // Unix symlink
+                .or_else(|| entry.hard_link.as_ref().map(|t| (t, 4u64))); // hard link
+            if let Some((target, redir_type)) = redirection {
                 let mut redir = Vec::new();
                 write_vint(&mut redir, 5); // record type: redirection
-                write_vint(&mut redir, 1); // Unix symlink
+                write_vint(&mut redir, redir_type);
                 write_vint(&mut redir, 0); // flags
                 write_vint(&mut redir, target.len() as u64);
                 redir.extend_from_slice(target.as_bytes());
@@ -11487,11 +11910,12 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 extra.extend_from_slice(&redir);
             }
 
-            if entry.link_target.is_some() {
+            if entry.link_target.is_some() || entry.hard_link.is_some() {
+                let type_bits = if entry.link_target.is_some() { 0o120000 } else { 0o100000 };
                 let mut body = Vec::new();
                 write_vint(&mut body, 0x0002); // mtime present
                 write_vint(&mut body, 0); // unpacked size
-                write_vint(&mut body, (0o120000 | (entry.mode & 0o7777)) as u64);
+                write_vint(&mut body, (type_bits | (entry.mode & 0o7777)) as u64);
                 body.extend_from_slice(&mtime.to_le_bytes());
                 write_vint(&mut body, 0); // compression info: store
                 write_vint(&mut body, 1); // host OS: Unix
@@ -12440,6 +12864,7 @@ mod tests {
             mode: 0o644,
             mtime: 0,
             link_target: None,
+            hard_link: None,
         };
         create_rar5(&rar_path, &[mk(f1), mk(f2)]).unwrap();
         let infos = list_entry_infos(&rar_path).unwrap();
@@ -12496,6 +12921,7 @@ mod tests {
                 mode: 0o644,
                 mtime: 0,
                 link_target: None,
+                hard_link: None,
             }],
         )
         .unwrap();
@@ -12519,6 +12945,7 @@ mod tests {
                 mode: 0o755,
                 mtime: 0,
                 link_target: None,
+                hard_link: None,
             })
             .collect();
         let z64_path = dir.join("many.zip");
@@ -12558,6 +12985,7 @@ mod tests {
                 mode: 0o644,
                 mtime: 1_700_000_000,
                 link_target: None,
+                hard_link: None,
             }],
         )
         .unwrap();
@@ -12638,6 +13066,33 @@ mod tests {
             .is_err());
         }
         env::remove_var("RUSTAR_OL");
+
+        // -oh collect: second path to one inode becomes a hard-link
+        // entry naming the first; without -oh both store as files.
+        #[cfg(unix)]
+        {
+            let first = dir.join("اصل.txt");
+            fs::write(&first, "داده مشترک").unwrap();
+            let second = dir.join("پیوند سخت.txt");
+            fs::hard_link(&first, &second).unwrap();
+            let inputs = vec![
+                first.to_string_lossy().into_owned(),
+                second.to_string_lossy().into_owned(),
+            ];
+            let collected = collect_entries(&dir.join("h.tar"), &inputs).unwrap();
+            assert!(collected.iter().all(|e| e.hard_link.is_none()));
+            env::set_var("RUSTAR_OH", "1");
+            let collected = collect_entries(&dir.join("h.tar"), &inputs).unwrap();
+            assert_eq!(collected[0].hard_link, None);
+            assert_eq!(collected[1].hard_link.as_deref(), Some("اصل.txt"));
+            env::remove_var("RUSTAR_OH");
+        }
+        // -ad destination naming.
+        assert_eq!(archive_dest_name(Path::new("backup.tar.gz")), "backup");
+        assert_eq!(archive_dest_name(Path::new("پشتیبان.rar")), "پشتیبان");
+        assert_eq!(archive_dest_name(Path::new("vol.part1.rar")), "vol");
+        assert_eq!(archive_dest_name(Path::new("data.zip.001")), "data.zip");
+        assert_eq!(archive_dest_name(Path::new("archive")), "archive");
         let _ = fs::remove_dir_all(&dir);
     }
 }
