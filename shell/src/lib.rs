@@ -35,6 +35,10 @@ mod imp {
     pub const CLSID_STR: &str = "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}";
 
     static MODULE: AtomicUsize = AtomicUsize::new(0);
+    /// Live COM objects + LockServer count. DllCanUnloadNow must not
+    /// return S_OK while Explorer still holds our objects, or it
+    /// unloads the DLL under them and Explorer crashes.
+    static OBJECTS: AtomicUsize = AtomicUsize::new(0);
 
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
@@ -153,6 +157,18 @@ mod imp {
         kind: Kind,
     }
 
+    impl Command {
+        fn new(kind: Kind) -> Self {
+            OBJECTS.fetch_add(1, Ordering::SeqCst);
+            Self { kind }
+        }
+    }
+    impl Drop for Command {
+        fn drop(&mut self) {
+            OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     impl IExplorerCommand_Impl for Command_Impl {
         fn GetTitle(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
             alloc_pwstr(self.kind.title())
@@ -232,7 +248,7 @@ mod imp {
             if self.kind != Kind::Root {
                 return Err(Error::from_hresult(E_NOTIMPL));
             }
-            let enumerator: IEnumExplorerCommand = Enumerator { index: Cell::new(0) }.into();
+            let enumerator: IEnumExplorerCommand = Enumerator::new(0).into();
             Ok(enumerator)
         }
     }
@@ -240,6 +256,18 @@ mod imp {
     #[implement(IEnumExplorerCommand)]
     struct Enumerator {
         index: Cell<usize>,
+    }
+
+    impl Enumerator {
+        fn new(index: usize) -> Self {
+            OBJECTS.fetch_add(1, Ordering::SeqCst);
+            Self { index: Cell::new(index) }
+        }
+    }
+    impl Drop for Enumerator {
+        fn drop(&mut self) {
+            OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl IEnumExplorerCommand_Impl for Enumerator_Impl {
@@ -256,7 +284,7 @@ mod imp {
                     break;
                 }
                 self.index.set(i + 1);
-                let cmd: IExplorerCommand = Command { kind: SUBCOMMANDS[i] }.into();
+                let cmd: IExplorerCommand = Command::new(SUBCOMMANDS[i]).into();
                 unsafe {
                     *pelt.add(fetched as usize) = Some(cmd);
                 }
@@ -283,13 +311,25 @@ mod imp {
             Ok(())
         }
         fn Clone(&self) -> Result<IEnumExplorerCommand> {
-            let e: IEnumExplorerCommand = Enumerator { index: Cell::new(self.index.get()) }.into();
+            let e: IEnumExplorerCommand = Enumerator::new(self.index.get()).into();
             Ok(e)
         }
     }
 
     #[implement(IClassFactory)]
     struct Factory;
+
+    impl Factory {
+        fn new() -> Self {
+            OBJECTS.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+    impl Drop for Factory {
+        fn drop(&mut self) {
+            OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     impl IClassFactory_Impl for Factory_Impl {
         fn CreateInstance(
@@ -301,10 +341,15 @@ mod imp {
             if punkouter.is_some() {
                 return Err(Error::from_hresult(HRESULT(0x80040110u32 as i32))); // CLASS_E_NOAGGREGATION
             }
-            let cmd: IExplorerCommand = Command { kind: Kind::Root }.into();
+            let cmd: IExplorerCommand = Command::new(Kind::Root).into();
             unsafe { cmd.query(riid, ppvobject).ok() }
         }
-        fn LockServer(&self, _flock: BOOL) -> Result<()> {
+        fn LockServer(&self, flock: BOOL) -> Result<()> {
+            if flock.as_bool() {
+                OBJECTS.fetch_add(1, Ordering::SeqCst);
+            } else {
+                OBJECTS.fetch_sub(1, Ordering::SeqCst);
+            }
             Ok(())
         }
     }
@@ -446,14 +491,18 @@ mod imp {
             if rclsid.is_null() || *rclsid != CLSID_RUSTRAR {
                 return HRESULT(0x80040111u32 as i32); // CLASS_E_CLASSNOTAVAILABLE
             }
-            let factory: IClassFactory = Factory.into();
+            let factory: IClassFactory = Factory::new().into();
             factory.query(riid, ppv)
         }
     }
 
     #[no_mangle]
     pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-        S_OK
+        if OBJECTS.load(Ordering::SeqCst) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
     }
 
     #[no_mangle]

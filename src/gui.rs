@@ -286,6 +286,7 @@ pub struct App {
     profile_name: String,
     show_settings: bool,
     show_about: bool,
+    message: Option<(String, String)>,
     show_find: bool,
     wizard: bool,
     wizard_step: usize,
@@ -1187,6 +1188,7 @@ impl Default for App {
             profile_name: String::new(),
             show_settings: false,
             show_about: false,
+            message: None,
             show_find: false,
             wizard: false,
             wizard_step: 0,
@@ -1577,10 +1579,12 @@ impl App {
                     }
                     Ok(JobOutcome::Status(msg)) => {
                         log_line(&msg);
+                        self.message = Some(("RustRAR".into(), msg.clone()));
                         self.status = msg;
                     }
                     Err(e) => {
                         log_line(&e);
+                        self.message = Some(("RustRAR".into(), e.clone()));
                         self.status = e;
                     }
                 }
@@ -2165,13 +2169,15 @@ impl App {
         if let Some(p) = self.archive.clone() {
             let total: u64 = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
             let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            self.status = format!(
-                "{}: {} files, {} unpacked, {} on disk",
+            let text = format!(
+                "Archive: {}\nFiles: {}\nUnpacked size: {}\nArchive size: {}",
                 p.display(),
                 self.entries.iter().filter(|e| !e.is_dir).count(),
                 human_size(total),
                 human_size(file_size)
             );
+            self.status = text.replace('\n', "  ");
+            self.message = Some(("Archive information".into(), text));
         }
     }
 
@@ -3835,6 +3841,7 @@ impl eframe::App for App {
         self.settings_window(ctx);
         self.find_window(ctx);
         self.about_window(ctx);
+        self.message_window(ctx);
         self.wizard_window(ctx);
         self.add_window(ctx);
         self.extract_window(ctx);
@@ -4664,6 +4671,23 @@ impl App {
             });
         if !open {
             self.show_passwords = false;
+        }
+    }
+    fn message_window(&mut self, ctx: &egui::Context) {
+        let Some((title, text)) = self.message.clone() else { return };
+        let mut open = true;
+        egui::Window::new(title)
+            .open(&mut open)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(text);
+                if ui.button("OK").clicked() {
+                    self.message = None;
+                }
+            });
+        if !open {
+            self.message = None;
         }
     }
     fn about_window(&mut self, ctx: &egui::Context) {
