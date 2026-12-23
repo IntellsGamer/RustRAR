@@ -8220,6 +8220,11 @@ fn create_from_add(
                 ("RUSTAR_AP", None),
                 ("RUSTAR_ED", None),
                 ("RUSTAR_TL", None),
+                ("RUSTAR_DF", None),
+                ("RUSTAR_CASE", None),
+                ("RUSTAR_TK", None),
+                ("RUSTAR_MS", None),
+                ("RUSTAR_CFG_OFF", None),
                 ("RUSTAR_SFX", None),
                 ("RUSTAR_FORCE", Some(if force { "1" } else { "0" })),
             ]);

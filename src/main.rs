@@ -84,6 +84,10 @@ fn usage() {
         ("-", "Stop switches scanning"),
         ("ag[format]", "Generate archive name using the current date and time"),
         ("ap<path>", "Set path inside archive"),
+        ("cfg-", "Ignore configuration file"),
+        ("cl", "Convert file names to lower case"),
+        ("cu", "Convert file names to upper case"),
+        ("df", "Delete files after archiving"),
         ("ed", "Do not add empty directories"),
         ("ep", "Exclude paths from names"),
         ("ep1", "Exclude base directory from names"),
@@ -93,6 +97,7 @@ fn usage() {
         ("kb", "Keep broken extracted files"),
         ("m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
         ("md<size>", "Set dictionary size"),
+        ("ms<list>", "Specify file types to store (e.g. -ms*.jpg;*.png)"),
         ("mt<threads>", "Set the number of threads"),
         ("n<mask>", "Include only files matching mask (@file = list)"),
         ("o[+|-]", "Set the overwrite mode"),
@@ -105,6 +110,7 @@ fn usage() {
         ("sl<size>", "Process files with size less than specified"),
         ("sm<size>", "Process files with size more than specified"),
         ("t", "Test files after archiving"),
+        ("tk", "Keep original archive time"),
         ("ta<date>", "Process files modified after date (YYYYMMDD[HHMM[SS]])"),
         ("tb<date>", "Process files modified before date"),
         ("tl", "Set archive time to latest file time"),
@@ -385,6 +391,38 @@ fn selection_switches_active() -> bool {
     ]
     .iter()
     .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Archiving-only switches (-df/-cl/-cu/-tk/-ms) active?
+fn archiving_switches_active() -> bool {
+    ["RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS"]
+        .iter()
+        .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// -cl/-cu: convert a stored entry name's case (Unicode-aware, so
+/// Persian names pass through unchanged).
+fn apply_name_case(name: String) -> String {
+    match env::var("RUSTAR_CASE").as_deref() {
+        Ok("lower") => name.to_lowercase(),
+        Ok("upper") => name.to_uppercase(),
+        _ => name,
+    }
+}
+
+/// -ms<list>: file types stored without compression. The list is
+/// semicolon-separated masks (-ms*.jpg;*.png); a bare extension
+/// (-msjpg;png) means *.jpg. Matches the entry name or base name.
+fn store_type_matches(name: &str) -> bool {
+    let Ok(list) = env::var("RUSTAR_MS") else { return false };
+    list.split(';').map(str::trim).filter(|m| !m.is_empty()).any(|m| {
+        let mask = if m.contains(['*', '?', '.', '/', '\\']) {
+            m.to_string()
+        } else {
+            format!("*.{m}")
+        };
+        selection_mask_matches(&mask, name)
+    })
 }
 
 /// Mask match against the archive name or its base name; a mask
@@ -865,6 +903,10 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load_settings() -> Settings {
+    // -cfg-: ignore the configuration file for this operation.
+    if env::var("RUSTAR_CFG_OFF").is_ok_and(|v| v == "1") {
+        return Settings::default();
+    }
     load_settings_from(&config_path())
 }
 
@@ -1135,7 +1177,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to"]
+                    | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-"
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
@@ -1275,6 +1318,12 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             } else {
                 set_password(Some(pw.to_string()));
             }
+        } else if let Some(list) = a.strip_prefix("-ms") {
+            // Before -m<level>: -ms<list> types to store uncompressed.
+            if list.is_empty() || list.split(';').all(|m| m.trim().is_empty()) {
+                return Err(bad("-ms needs a type list, e.g. -ms*.jpg;*.png"));
+            }
+            env::set_var("RUSTAR_MS", list);
         } else if let Some(size) = a.strip_prefix("-md") {
             // RAR -md<size>: dictionary size, 64 KiB..1 GiB.
             if size.is_empty() {
@@ -1317,6 +1366,16 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_ED", "1");
         } else if a == "-tl" {
             env::set_var("RUSTAR_TL", "1");
+        } else if a == "-df" {
+            env::set_var("RUSTAR_DF", "1");
+        } else if a == "-cl" {
+            env::set_var("RUSTAR_CASE", "lower");
+        } else if a == "-cu" {
+            env::set_var("RUSTAR_CASE", "upper");
+        } else if a == "-tk" {
+            env::set_var("RUSTAR_TK", "1");
+        } else if a == "-cfg-" {
+            env::set_var("RUSTAR_CFG_OFF", "1");
         } else if let Some(mask) = a.strip_prefix("-x").filter(|m| !m.is_empty()) {
             // -x<mask> exclude; -x@file reads masks, one per line.
             let masks = read_mask_list(mask, "-x")?;
@@ -1478,6 +1537,17 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             "-x/-n/-sl/-sm/-ta/-tb/-tn/-to apply when archiving (a/m/u/f), extracting (x/e), testing (t) or listing (l/v/lb/vb/lt/vt/la/va); -ap/-ed/-tl only when archiving",
         ));
     }
+    // -df/-cl/-cu/-tk/-ms only make sense when archiving; refuse
+    // them elsewhere instead of silently ignoring the switch.
+    if archiving_switches_active()
+        && !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+                | "sfx" | "s"
+        )
+    {
+        return Err(bad("-df/-cl/-cu/-tk/-ms only apply when archiving (a/m/u/f)"));
+    }
     match args[0].as_str() {
         "l" | "list" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Normal) }
         "v" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Verbose) }
@@ -1494,7 +1564,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad("a needs an archive and at least one file"));
             }
             env::set_var("RUSTAR_CLI_ADD", "1");
-            create_archive(&ag_archive_path(Path::new(&args[1])), &expand_listfiles(&args[2..])?)
+            let archive = ag_archive_path(Path::new(&args[1]));
+            let inputs = expand_listfiles(&args[2..])?;
+            archive_maybe_delete(&archive, &inputs, || create_archive(&archive, &inputs))
         }
         "m" | "mf" => {
             if args.len() < 3 {
@@ -1564,11 +1636,15 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "rn" | "rename" => { exact(3)?; rename_entry(Path::new(req(args, 1)?), req(args, 2)?, req(args, 3)?) }
         "u" | "update" => {
             if args.len() < 3 { return Err(bad("u needs an archive and at least one file")); }
-            update_cmd(&ag_archive_path(Path::new(&args[1])), &expand_listfiles(&args[2..])?, false)
+            let archive = ag_archive_path(Path::new(&args[1]));
+            let inputs = expand_listfiles(&args[2..])?;
+            archive_maybe_delete(&archive, &inputs, || update_cmd(&archive, &inputs, false))
         }
         "f" | "freshen" => {
             if args.len() < 3 { return Err(bad("f needs an archive and at least one file")); }
-            update_cmd(&ag_archive_path(Path::new(&args[1])), &expand_listfiles(&args[2..])?, true)
+            let archive = ag_archive_path(Path::new(&args[1]));
+            let inputs = expand_listfiles(&args[2..])?;
+            archive_maybe_delete(&archive, &inputs, || update_cmd(&archive, &inputs, true))
         }
         "find" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
         "i" => {
@@ -3840,6 +3916,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             }
             _ => name,
         };
+        // -cl/-cu: convert the stored name's case (the -ap prefix
+        // below is kept as given).
+        let name = apply_name_case(name);
         // -ap<path>: store everything under this archive-internal path.
         let name = match env::var("RUSTAR_AP") {
             Ok(ap) if !ap.is_empty() => format!("{}/{name}", ap.trim_end_matches('/')),
@@ -4088,6 +4167,12 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
         archive
     };
     validate_create_switches(archive)?;
+    // -tk: remember the existing archive's time, restore it after.
+    let tk_mtime = if env::var("RUSTAR_TK").is_ok_and(|v| v == "1") && archive.is_file() {
+        Some(disk_mtime_unix(archive))
+    } else {
+        None
+    };
     env::set_var("RUSTAR_POST_ACTIVE", "1");
     let built = create_archive_inner(archive, inputs);
     env::remove_var("RUSTAR_POST_ACTIVE");
@@ -4104,6 +4189,11 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
             if sfx_exe_target && exe.exists() {
                 set_mtime(&exe, latest);
             }
+        }
+    }
+    if let Some(mtime) = tk_mtime {
+        if archive.exists() {
+            set_mtime(archive, mtime);
         }
     }
     env::set_var("RUSTAR_POST_DONE", "1");
@@ -4169,6 +4259,22 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         if !is_zip && !is_rar {
             return Err(bad("-rr recovery record is only supported for ZIP and RAR archives"));
         }
+    }
+    if env::var("RUSTAR_MS").is_ok_and(|v| !v.is_empty()) {
+        // Per-entry store types need a per-entry method choice: ZIP
+        // has it, RAR creation is store-only already. 7z/TAR would
+        // silently compress the listed types, so refuse loudly.
+        if !is_zip && !is_rar {
+            return Err(bad("-ms store types are only supported for ZIP (and store-only RAR) archives"));
+        }
+        if is_zip && method().as_deref() == Some("lzma2") {
+            return Err(bad("-ms cannot be combined with --method=lzma2 (manual LZMA writer has no per-entry store)"));
+        }
+    }
+    if env::var("RUSTAR_TK").is_ok_and(|v| v == "1")
+        && env::var("RUSTAR_TL").is_ok_and(|v| v == "1")
+    {
+        return Err(bad("-tk (keep archive time) and -tl (latest file time) conflict"));
     }
     if comment_requested() {
         if volume_size().is_some() {
@@ -4509,7 +4615,10 @@ fn create_zip_parallel(
 ) -> io::Result<bool> {
     let level = compression_level();
     let method_ok = matches!(method().as_deref(), None | Some("deflate") | Some("store"));
-    if workers <= 1 || password().is_some() || !method_ok || entries.len() < 2 {
+    if workers <= 1 || password().is_some() || !method_ok || entries.len() < 2
+        || env::var("RUSTAR_MS").is_ok_and(|v| !v.is_empty())
+    {
+        // -ms needs per-entry methods; sequential writer handles it.
         return Ok(false);
     }
     // ZIP64 territory: sequential writer handles it; parallel writer
@@ -5149,7 +5258,13 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
     };
     for entry in entries {
         check_cancel()?;
-        let options = zip_entry_options(base_options, entry);
+        let mut options = zip_entry_options(base_options, entry);
+        if !entry.is_dir && store_type_matches(&entry.name) {
+            // -ms: store this type without compression.
+            options = options
+                .compression_method(zip::CompressionMethod::Stored)
+                .compression_level(None);
+        }
         if entry.is_dir {
             zip.add_directory(&entry.name, options).map_err(io::Error::other)?;
         } else {
@@ -8100,8 +8215,11 @@ fn append_zip_entry(
     entry: &CollectEntry,
     offset: u64,
 ) -> io::Result<(Vec<u8>, u64)> {
-    let lzma = method().as_deref() == Some("lzma2");
-    let store = !lzma && (compression_level() == 0 || method().as_deref() == Some("store"));
+    // -ms types are stored even under an LZMA update.
+    let ms_store = !entry.is_dir && store_type_matches(&entry.name);
+    let lzma = method().as_deref() == Some("lzma2") && !ms_store;
+    let store = ms_store
+        || (!lzma && (compression_level() == 0 || method().as_deref() == Some("store")));
     let pw = password();
     let encrypted = pw.is_some() && !entry.is_dir;
     let (dos_time, dos_date) = dos_datetime_unix(entry.mtime);
@@ -9373,6 +9491,92 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
 
 /// m/mf: archive, then delete the sources — only after the archive was
 /// created/updated successfully. mf stores files only and keeps folders.
+/// Verify every collected file is in the archive (name + size, and
+/// with check_mtime also not older than the source, so a freshen
+/// skip of a newer same-size file never counts as archived).
+/// Returns the first unarchived entry's disk path.
+fn unarchived_entry(
+    archive: &Path,
+    collected: &[CollectEntry],
+    check_mtime: bool,
+) -> io::Result<Option<PathBuf>> {
+    // Volumes: the set is listed via its first part.
+    let list_path = if archive.is_file() {
+        archive.to_path_buf()
+    } else {
+        PathBuf::from(format!("{}.001", archive.display()))
+    };
+    let infos = list_entry_infos(&list_path)?;
+    for entry in collected.iter().filter(|e| !e.is_dir) {
+        let archived = infos
+            .iter()
+            .find(|i| i.name.trim_end_matches('/') == entry.name.trim_end_matches('/'));
+        let ok = match archived {
+            Some(info) => {
+                (entry.link_target.is_some()
+                    || fs::metadata(&entry.disk).map(|m| m.len()).unwrap_or(u64::MAX)
+                        == info.size)
+                    && (!check_mtime || info.mtime + 2 >= entry.mtime)
+            }
+            None => false,
+        };
+        if !ok {
+            return Ok(Some(entry.disk.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Delete collected sources (files, then now-empty folders deepest
+/// first). Only called after verification; the archive itself is
+/// never a collected entry and is guarded again here.
+fn delete_collected_sources(archive: &Path, collected: &[CollectEntry]) -> usize {
+    let archive_abs = canonical_or_abs(archive);
+    let mut deleted = 0usize;
+    for entry in collected.iter().filter(|e| !e.is_dir) {
+        if canonical_or_abs(&entry.disk) == archive_abs {
+            continue;
+        }
+        match fs::remove_file(&entry.disk) {
+            Ok(()) => deleted += 1,
+            Err(e) => eprintln!("warning: could not delete {}: {e}", entry.disk.display()),
+        }
+    }
+    let mut dirs: Vec<&CollectEntry> = collected.iter().filter(|e| e.is_dir).collect();
+    dirs.sort_by_key(|e| std::cmp::Reverse(e.disk.components().count()));
+    for entry in dirs {
+        if fs::remove_dir(&entry.disk).is_err() && entry.disk.is_dir() {
+            eprintln!("warning: folder kept (not empty): {}", entry.disk.display());
+        }
+    }
+    deleted
+}
+
+/// -df: run an archiving operation, then delete the sources that
+/// verifiably landed in the archive. Without -df, just run it.
+/// Nothing is deleted if archiving or verification fails.
+fn archive_maybe_delete(
+    archive: &Path,
+    inputs: &[String],
+    op: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if !env::var("RUSTAR_DF").is_ok_and(|v| v == "1") {
+        return op();
+    }
+    let collected = collect_entries(archive, inputs)?;
+    op()?;
+    if let Some(missing) = unarchived_entry(archive, &collected, true)? {
+        return Err(bad(&format!(
+            "{} was not archived into {}; source files kept",
+            missing.display(),
+            archive.display()
+        )));
+    }
+    let deleted = delete_collected_sources(archive, &collected);
+    println!("deleted {deleted} archived files (-df)");
+    Ok(())
+}
+
 fn move_cmd(archive: &Path, inputs: &[String], mf: bool) -> io::Result<()> {
     let prev_files_only = env::var("RUSTAR_FILES_ONLY").ok();
     let prev_cli_add = env::var("RUSTAR_CLI_ADD").ok();
@@ -9405,45 +9609,14 @@ fn move_cmd(archive: &Path, inputs: &[String], mf: bool) -> io::Result<()> {
     // Verify every collected file is actually in the archive (name
     // and size) before deleting anything: an up-to-date skip or a
     // name collision must never delete an unarchived source.
-    let infos = list_entry_infos(archive)?;
-    for entry in collected.iter().filter(|e| !e.is_dir) {
-        let archived = infos
-            .iter()
-            .find(|i| i.name.trim_end_matches('/') == entry.name.trim_end_matches('/'));
-        let ok = match archived {
-            Some(info) => {
-                entry.link_target.is_some()
-                    || fs::metadata(&entry.disk).map(|m| m.len()).unwrap_or(u64::MAX)
-                        == info.size
-            }
-            None => false,
-        };
-        if !ok {
-            return Err(bad(&format!(
-                "{} was not archived into {}; source files kept",
-                entry.disk.display(),
-                archive.display()
-            )));
-        }
+    if let Some(missing) = unarchived_entry(archive, &collected, false)? {
+        return Err(bad(&format!(
+            "{} was not archived into {}; source files kept",
+            missing.display(),
+            archive.display()
+        )));
     }
-    let mut deleted = 0usize;
-    for entry in collected.iter().filter(|e| !e.is_dir) {
-        match fs::remove_file(&entry.disk) {
-            Ok(()) => deleted += 1,
-            Err(e) => eprintln!("warning: could not delete {}: {e}", entry.disk.display()),
-        }
-    }
-    if !mf {
-        // Remove archived folders deepest-first, only when now empty
-        // (anything not archived, e.g. under -r-, keeps its folder).
-        let mut dirs: Vec<&CollectEntry> = collected.iter().filter(|e| e.is_dir).collect();
-        dirs.sort_by_key(|e| std::cmp::Reverse(e.disk.components().count()));
-        for entry in dirs {
-            if fs::remove_dir(&entry.disk).is_err() && entry.disk.is_dir() {
-                eprintln!("warning: folder kept (not empty): {}", entry.disk.display());
-            }
-        }
-    }
+    let deleted = delete_collected_sources(archive, &collected);
     println!("moved {deleted} files to {}", archive.display());
     Ok(())
 }
@@ -9452,6 +9625,12 @@ fn move_cmd(archive: &Path, inputs: &[String], mf: bool) -> io::Result<()> {
 fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Result<()> {
     env::remove_var("RUSTAR_POST_DONE");
     validate_create_switches(archive)?;
+    // -tk: keep the original archive time across the update.
+    let tk_mtime = if env::var("RUSTAR_TK").is_ok_and(|v| v == "1") && archive.is_file() {
+        Some(disk_mtime_unix(archive))
+    } else {
+        None
+    };
     update_archive(archive, inputs, freshen_only)?;
     if env::var("RUSTAR_POST_DONE").is_err() {
         post_create(archive)?;
@@ -9461,6 +9640,11 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
             if archive.exists() {
                 set_mtime(archive, latest);
             }
+        }
+    }
+    if let Some(mtime) = tk_mtime {
+        if archive.exists() {
+            set_mtime(archive, mtime);
         }
     }
     Ok(())
@@ -11332,6 +11516,23 @@ mod tests {
             );
         }
         assert!(absolute_target(dest, "C_/../evil.txt").is_err());
+        // -cl/-cu name case (Persian unchanged) and -ms store types.
+        env::set_var("RUSTAR_CASE", "lower");
+        assert_eq!(apply_name_case("درخت/SALAM.TXT".into()), "درخت/salam.txt");
+        env::set_var("RUSTAR_CASE", "upper");
+        assert_eq!(apply_name_case("درخت/salam.txt".into()), "درخت/SALAM.TXT");
+        env::remove_var("RUSTAR_CASE");
+        assert_eq!(apply_name_case("Salam.txt".into()), "Salam.txt");
+        env::set_var("RUSTAR_MS", "*.jpg;png");
+        assert!(store_type_matches("درخت/عکس.JPG"));
+        assert!(store_type_matches("a/b.png"));
+        assert!(!store_type_matches("a/b.txt"));
+        env::remove_var("RUSTAR_MS");
+        assert!(!store_type_matches("a/b.jpg"));
+        // -cfg- makes load_settings ignore the config file.
+        env::set_var("RUSTAR_CFG_OFF", "1");
+        assert_eq!(load_settings().level, Settings::default().level);
+        env::remove_var("RUSTAR_CFG_OFF");
         // Cooperative cancel: copy_cancel aborts, reset restores.
         reset_cancel();
         assert!(!cancel_requested());
