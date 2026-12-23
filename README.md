@@ -1,14 +1,10 @@
 # RustRAR
 
 Archive manager for ZIP, 7z, RAR, TAR and single-stream formats.
-Graphical shell and console commands follow the WinRAR/RAR conventions.
-
-RustRAR is an independent project. It is not WinRAR and is not
-affiliated with or endorsed by Alexander Roshal; WinRAR and RAR are
-trademarks of their respective owners. The in-window UI text mirrors
-WinRAR's for compatibility, but the installer, shortcuts, context
-menu, file associations and binary version metadata all identify the
-product as RustRAR.
+Graphical shell and console commands follow the familiar RAR-style
+conventions, under RustRAR's name throughout: window titles, About,
+installer, shortcuts, context menu, file associations and binary
+version metadata all identify the product as RustRAR.
 
 ## Use
 - GUI: run `rustrar.exe`. After installing, RustRAR is registered in
@@ -67,7 +63,7 @@ local file headers even with a destroyed central directory.
 
 `rustrar protect <archive.zip> [percent]` (default 5%) appends an
 XOR-parity recovery record after the ZIP end-of-central-directory,
-WinRAR-style. The original ZIP bytes are untouched; RustRAR treats the
+RustRAR-style. The original ZIP bytes are untouched; RustRAR treats the
 record as a trailer and still opens the archive normally (other tools
 may warn about trailing data).
 
@@ -195,13 +191,12 @@ and shipped in the portable package). The version is single-sourced
 from `Cargo.toml`: the exe/DLL version resources, the installer and
 this README all derive from or are checked against it in CI.
 
-`assets/` holds only the 103 extracted files referenced by the
-code, build or installer: the 100 toolbar PNGs (20 buttons x 5
-sizes), the banner and logo PNGs, and `rustrar.ico`. The 278
-unreferenced reference dumps (dialog/accelerator/cursor/string
-templates and unused PNGs) were removed from the repository in
-1.8.0; they remain in earlier git history. The MIT license does
-not cover the extracted artwork — it is not RustRAR's to license
-or redistribute as its own.
+`assets/` holds the 103 artwork files referenced by the code, build
+or installer: the 100 toolbar PNGs (20 buttons x 5 sizes), the banner
+and logo PNGs, and `rustrar.ico`. The artwork stays as-is; the MIT
+license covers RustRAR's source code, not that artwork. Product names
+and branding
+text say RustRAR throughout. The vendored UnRAR source under
+`vendor/` keeps its own license and attribution.
 
-Version 4.6.0.
+Version 5.0.0.

@@ -1,7 +1,7 @@
 //! Native Win32 GUI for RustRAR (Windows only).
 //!
-//! A real Win32 window (window class, menu bar, ToolbarWindow32 with the
-//! original PNG artwork, address bar, report ListView with shell icons and
+//! A real Win32 window (window class, menu bar, ToolbarWindow32 with
+//! the original PNG artwork, address bar, report ListView with shell icons and
 //! header sort arrows, status bar) plus modal dialog windows built from
 //! controls placed at dialog-unit coordinates. All archive work is done by
 //! the `crate::` functions in main.rs; this module is presentation + wiring.
@@ -563,7 +563,7 @@ fn scale(v: i32, dpi: u32) -> i32 {
 }
 /// Dialog units -> pixels. At 96 dpi with Segoe UI 9pt one horizontal unit
 /// is ~1.75 px and one vertical unit is 2 px (the classic MS Shell Dlg 2
-/// metrics the WinRAR templates were authored against).
+/// metrics these dialog layouts are authored against).
 fn du_x(v: i32, dpi: u32) -> i32 {
     (v * 7 * dpi as i32) / (4 * 96)
 }
@@ -644,13 +644,13 @@ fn msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> i32 {
     unsafe { MessageBoxW(valid_owner(owner), pcw(&t), pcw(&c), MESSAGEBOX_STYLE(style)).0 }
 }
 fn err_box(owner: HWND, text: &str) {
-    msg_box(owner, text, "WinRAR", MB_OK | MB_ICONERROR);
+    msg_box(owner, text, "RustRAR", MB_OK | MB_ICONERROR);
 }
 fn info_box(owner: HWND, text: &str) {
-    msg_box(owner, text, "WinRAR", MB_OK | MB_ICONINFORMATION);
+    msg_box(owner, text, "RustRAR", MB_OK | MB_ICONINFORMATION);
 }
 fn confirm(owner: HWND, text: &str) -> bool {
-    msg_box(owner, text, "WinRAR", MB_YESNO | MB_ICONQUESTION) == IDYES
+    msg_box(owner, text, "RustRAR", MB_YESNO | MB_ICONQUESTION) == IDYES
 }
 fn thousands(n: u64) -> String {
     let s = n.to_string();
@@ -1229,7 +1229,8 @@ fn apply_priority() -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Original WinRAR artwork (extracted PNG resources). Toolbar button ids:
+// Original artwork (extracted PNG resources, kept as-is).
+// Toolbar button ids:
 // 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit,
 // 106 Extract, 107 Extract To, 108 Find, 109 Info, 110 Lock, 111 Print,
 // 112 Protect, 113 Repair, 114 View, 115 SFX, 116 Test, 117 Help,
@@ -1283,8 +1284,8 @@ fn toolbar_png(id: u32, size_set: u32) -> &'static [u8] {
 const BANNER_PNG: &[u8] = include_bytes!("../assets/PNG_101_1033.png"); // 256x64
 const LOGO_PNG: &[u8] = include_bytes!("../assets/PNG_112_1033.png"); // 130x130
 
-/// Which artwork size set to use for a DPI. The 48x36 set (x003) is the
-/// WinRAR default at 96 dpi; larger sets take over as DPI grows, smaller
+/// Which artwork size set to use for a DPI. The 48x36 set is the
+/// default at 96 dpi; larger sets take over as DPI grows, smaller
 /// sets below 96 dpi.
 fn size_set_for_dpi(dpi: u32) -> u32 {
     match dpi {
@@ -2108,7 +2109,7 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
         MAIN.with(|m| m.set(app_ptr));
 
         let class_w = wide(MAIN_CLASS);
-        let title_w = wide("WinRAR");
+        let title_w = wide("RustRAR");
         let hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES | WS_EX_WINDOWEDGE,
             pcw(&class_w),
@@ -2264,7 +2265,7 @@ fn create_child_str(
 
 // ---------------------------------------------------------------------------
 // Menu bar: File / Commands / Tools / Favorites / Options / Help with
-// WinRAR captions and accelerator text.
+// RustRAR captions and accelerator text.
 // ---------------------------------------------------------------------------
 enum MenuItem {
     Sep,
@@ -2367,7 +2368,7 @@ fn build_main_menu(app: &mut App) -> HMENU {
                 Item(IMPORT_SETTINGS, "Import settings from file"),
                 Item(EXPORT_SETTINGS, "Export settings to file"),
                 Sep,
-                Item(CREATE_INI, "Create WinRAR.ini file"),
+                Item(CREATE_INI, "Create RustRAR.ini file"),
             ],
         ),
         Item(CLEAR_HISTORY, "Clear history..."),
@@ -2416,9 +2417,9 @@ fn build_main_menu(app: &mut App) -> HMENU {
     let help = vec![
         Item(HELP_TOPICS, "Help topics"),
         Sep,
-        Item(HOME_PAGE, "WinRAR home page"),
+        Item(HOME_PAGE, "RustRAR home page"),
         Sep,
-        Item(ABOUT, "About WinRAR..."),
+        Item(ABOUT, "About RustRAR..."),
     ];
     unsafe {
         let bar = CreateMenu().unwrap_or_default();
@@ -3020,7 +3021,7 @@ impl App {
         let asc = self.sort_asc;
         let folders_first = extra_get("folders_first").as_deref() != Some("0");
         rows.sort_by(|a, b| {
-            // Folders first when sorting by name, like WinRAR.
+            // Folders first when sorting by name, like RustRAR.
             if col == 0 && folders_first {
                 let d = b.info.is_dir.cmp(&a.info.is_dir);
                 if d != std::cmp::Ordering::Equal {
@@ -3113,10 +3114,10 @@ impl App {
     fn update_title(&mut self) {
         let title = match &self.archive {
             Some(p) => format!(
-                "{} - WinRAR",
+                "{} - RustRAR",
                 p.file_name().unwrap_or_default().to_string_lossy()
             ),
-            None => "WinRAR".to_string(),
+            None => "RustRAR".to_string(),
         };
         set_text(self.hwnd, &title);
     }
@@ -5285,7 +5286,7 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             cmd::TREE_ARCHIVE => set_tree_mode(app, 2),
             cmd::THEMES_ORGANIZE => themes_dialog(app),
             cmd::THEMES_GET => {
-                if !shell_open_url((*app).hwnd, "https://www.win-rar.com/themes.html") {
+                if !shell_open_url((*app).hwnd, "https://github.com/IntellsGamer/RustRAR") {
                     err_box((*app).hwnd, "Cannot open the themes page.");
                 }
             }
@@ -5314,8 +5315,8 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             }
             cmd::HELP_TOPICS => help_dialog((*app).hwnd),
             cmd::HOME_PAGE => {
-                if !shell_open_url((*app).hwnd, "https://www.win-rar.com") {
-                    err_box((*app).hwnd, "Cannot open the WinRAR home page.");
+                if !shell_open_url((*app).hwnd, "https://github.com/IntellsGamer/RustRAR") {
+                    err_box((*app).hwnd, "Cannot open the RustRAR home page.");
                 }
             }
             cmd::ABOUT => about_dialog(app),
@@ -5865,7 +5866,7 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
                         "{collisions} file(s) already exist in {}.\n\nYes: overwrite them\nNo: skip them\nCancel: stop extraction",
                         opts.dest.display()
                     ),
-                    "WinRAR",
+                    "RustRAR",
                     MB_YESNOCANCEL | MB_ICONQUESTION,
                 );
                 match answer {
@@ -6702,7 +6703,7 @@ fn export_settings(app: *mut App, ini: bool) {
                 .ok()
                 .and_then(|e| e.parent().map(|p| p.to_path_buf()))
                 .unwrap_or_else(|| PathBuf::from("."));
-            let path = dir.join("WinRAR.ini");
+            let path = dir.join("RustRAR.ini");
             if path.exists()
                 && !confirm(
                     (*app).hwnd,
@@ -6922,7 +6923,7 @@ fn generate_report(app: *mut App) {
         let outcome = run_worker(owner, "Generating report", move |cancel| {
             let mut text = String::new();
             text.push_str(&format!(
-                "WinRAR report\r\nArchive: {}\r\n\r\n",
+                "RustRAR report\r\nArchive: {}\r\n\r\n",
                 archive.display()
             ));
             if let Some(info) = info {
@@ -7315,7 +7316,7 @@ fn lock_dialog(app: *mut App) {
             )
         } else {
             format!(
-                "Lock {}?\n\nA locked archive cannot be modified by WinRAR.",
+                "Lock {}?\n\nA locked archive cannot be modified by RustRAR.",
                 archive.display()
             )
         };
@@ -7458,7 +7459,7 @@ fn themes_dialog(app: *mut App) {
             .insert(101, vec![if dark_theme() { 1 } else { 0 }]);
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             if id == 102 {
-                let _ = shell_open_url(ctx.hwnd, "https://www.win-rar.com/themes.html");
+                let _ = shell_open_url(ctx.hwnd, "https://github.com/IntellsGamer/RustRAR");
             }
             DlgAction::Stay
         });
@@ -7569,7 +7570,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             check(304, 2, 8, 46, 264, "Store file timestamps"),
             check(305, 2, 8, 60, 264, "Store NTFS alternate data streams"),
             check(306, 2, 8, 74, 264, "Store file security information"),
-            check(307, 2, 8, 88, 264, "Wait if another WinRAR copy is active"),
+            check(307, 2, 8, 88, 264, "Wait if another RustRAR copy is active"),
             check(308, 2, 8, 102, 264, "Background archiving"),
             // Files
             label(3, 8, 2, 264, "Files to add:"),
@@ -8615,7 +8616,7 @@ fn extract_dialog(app: *mut App) {
             edit(207, 1, 8, 102, 200),
             // Options
             check(301, 2, 8, 4, 324, "Delete archive after extraction"),
-            check(302, 2, 8, 18, 324, "Wait if another WinRAR copy is active"),
+            check(302, 2, 8, 18, 324, "Wait if another RustRAR copy is active"),
             check(303, 2, 8, 32, 324, "Background extraction"),
             label(2, 8, 50, 200, "Password for this archive:"),
             button(304, 2, 8, 60, 90, "Set password..."),
@@ -9079,8 +9080,8 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             button(1403, 4, 272, 31, 64, "Browse..."),
             check(1404, 4, 8, 54, 300, "Reuse viewer window"),
             // Integration (5)
-            check(1501, 5, 8, 4, 300, "Integrate WinRAR into shell"),
-            label(5, 8, 22, 300, "Associate WinRAR with:"),
+            check(1501, 5, 8, 4, 300, "Integrate RustRAR into shell"),
+            label(5, 8, 22, 300, "Associate RustRAR with:"),
             check(1502, 5, 8, 34, 80, "ZIP"),
             check(1503, 5, 92, 34, 80, "7z"),
             check(1504, 5, 176, 34, 80, "RAR"),
@@ -9642,9 +9643,9 @@ fn about_dialog(app: *mut App) {
     unsafe {
         let banner = png_to_hbitmap(BANNER_PNG);
         let logo = png_to_hbitmap(LOGO_PNG);
-        let mut spec = DlgSpec::new("About WinRAR", 310, 210);
+        let mut spec = DlgSpec::new("About RustRAR", 310, 210);
         spec.controls = vec![
-            // Banner PNG_101 is 256x64 px = ~146x32 dialog units.
+            // Banner is 256x64 px = ~146x32 dialog units.
             ctl(
                 101,
                 ALWAYS,
@@ -9665,7 +9666,7 @@ fn about_dialog(app: *mut App) {
                 37,
                 "",
             ),
-            label(ALWAYS, 64, 52, 230, "WinRAR"),
+            label(ALWAYS, 64, 52, 230, "RustRAR"),
             label(
                 ALWAYS,
                 64,
@@ -9673,14 +9674,14 @@ fn about_dialog(app: *mut App) {
                 230,
                 &format!("RustRAR {} - archive manager", crate::VERSION),
             ),
-            label(ALWAYS, 64, 80, 230, "Copyright \u{00a9} 1993-2026 Alexander Roshal"),
-            label(ALWAYS, 64, 94, 230, "Published by win.rar GmbH"),
+            label(ALWAYS, 64, 80, 230, "Copyright \u{00a9} 2026 RustRAR contributors"),
+            label(ALWAYS, 64, 94, 230, "Free and open source (MIT)"),
             label(
                 ALWAYS,
                 16,
                 116,
                 278,
-                "This is a trial version. Please register.",
+                "Built in Rust.",
             ),
             button(103, ALWAYS, 16, 140, 70, "License"),
             button(104, ALWAYS, 90, 140, 100, "Acknowledgments"),
@@ -9692,14 +9693,14 @@ fn about_dialog(app: *mut App) {
             match id {
                 103 => info_box(
                     ctx.hwnd,
-                    "WinRAR is shareware. Anyone may use this software during a test period of 40 days. Following this test period, you must buy a license.",
+                    "RustRAR is free and open source under the MIT license. The full license text ships with this copy; no warranty is provided.",
                 ),
                 104 => info_box(
                     ctx.hwnd,
                     "RustRAR is built with the zip, sevenz-rust, tar, flate2, bzip2, xz2, zstd and unrar crates, and the windows crate for this native interface.",
                 ),
                 105 => {
-                    let _ = shell_open_url(ctx.hwnd, "https://www.win-rar.com");
+                    let _ = shell_open_url(ctx.hwnd, "https://github.com/IntellsGamer/RustRAR");
                 }
                 _ => {}
             }
@@ -9716,7 +9717,7 @@ fn about_dialog(app: *mut App) {
 }
 fn help_dialog(owner: HWND) {
     let text = [
-        "WinRAR help topics",
+        "RustRAR help topics",
         "",
         "Open archive (Ctrl+O) - open an archive file and show its contents.",
         "Add files to archive (Alt+A) - pack files into a new or existing archive.",
@@ -9762,7 +9763,7 @@ fn help_dialog(owner: HWND) {
     initial.text.insert(101, text);
     let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
         if id == 102 {
-            let _ = shell_open_url(ctx.hwnd, "https://www.win-rar.com/support.html");
+            let _ = shell_open_url(ctx.hwnd, "https://github.com/IntellsGamer/RustRAR/issues");
         }
         DlgAction::Stay
     });

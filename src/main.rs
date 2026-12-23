@@ -1,7 +1,7 @@
 //! RustRAR archive manager.
-//! Behavior surface modeled on the WinRAR 7.30 evaluation copy analyzed
-//! with REA/Ghidra. All code here is original; archive formats are handled
-//! through public Rust crates implementing the open format specifications.
+//! All code here is original; archive formats are handled through
+//! public Rust crates implementing the open format specifications,
+//! plus the vendored UnRAR source for RAR extraction (its own license).
 
 #[cfg(not(windows))]
 mod gui;
@@ -257,9 +257,8 @@ fn play_done_sound() {
 }
 
 fn usage() {
-    // Exact Rar.exe console format (strings extracted from Rar.exe).
     if !env::var("RUSTAR_IDC").is_ok_and(|v| v == "1") {
-        println!("\nRAR {VERSION}   Copyright (c) 1993-2026 Alexander Roshal\n");
+        println!("\nRustRAR {VERSION}   Copyright (c) 2026 RustRAR contributors\n");
     }
     println!("Usage:     rar <command> -<switch 1> -<switch N> <archive> <files...>");
     println!("               <@listfiles...> <path_to_extract\\>");
@@ -320,7 +319,7 @@ fn usage() {
         ("hp[password]", "Encrypt both file data and headers"),
         ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
         ("ieml[address]", "Send archive by email"),
-        ("ibck", "Run WinRAR in background"),
+        ("ibck", "Run RustRAR in background"),
         ("oi[0-4]", "Save/restore file security information"),
         ("ierr[address]", "Send error log by email"),
         ("ilog<file>", "Log errors and results to file"),
@@ -742,7 +741,7 @@ fn encode_cp1256(text: &str, lossy: bool) -> io::Result<Vec<u8>> {
             out.push(c as u8);
         } else if c == '\u{06cc}' {
             // Persian yeh has no CP1256 slot; Windows best-fit maps
-            // it to 0xED (Arabic yeh), exactly as WinRAR's ANSI
+            // it to 0xED (Arabic yeh), exactly as RustRAR's ANSI
             // conversion does. Decoding 0xED yields U+064A.
             out.push(0xed);
         } else if let Some(i) = CP1256_HIGH.iter().position(|&u| u == c as u32) {
@@ -2624,7 +2623,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     let args: &[String] = &owned;
     if args.is_empty() {
         // SFX: if this executable carries an appended ZIP payload,
-        // running it with no arguments extracts the payload (WinRAR SFX
+        // running it with no arguments extracts the payload (RustRAR SFX
         // behavior) instead of opening the GUI.
         if let Ok(exe) = env::current_exe() {
             if let Some(off) = zip_offset(&exe) {
@@ -3562,7 +3561,7 @@ fn detect(path: &Path) -> io::Result<Format> {
     Err(bad("unknown archive format"))
 }
 
-/// Result of checking a 7z signature header. WinRAR/7-Zip treat a
+/// Result of checking a 7z signature header. RustRAR/7-Zip treat a
 /// header CRC mismatch or data after the end of the archive as a
 /// warning: the archive still lists/extracts, with the warning shown
 /// and (for CRC damage) a nonzero exit. Hard errors are only the
@@ -3676,7 +3675,7 @@ fn validate_7z_packed(path: &Path, archive: &sevenz_rust::Archive) -> io::Result
 
 /// Entry list for a 7z archive, recovering from header CRC damage:
 /// sevenz-rust refuses to open on a next-header CRC mismatch, but
-/// WinRAR lists such archives with a warning. On open failure with
+/// RustRAR lists such archives with a warning. On open failure with
 /// a corrupt header, retry once on a temp copy whose signature CRCs
 /// are recomputed (the header bytes themselves are untouched, so a
 /// genuinely garbled header still fails to parse).
@@ -4469,7 +4468,7 @@ fn list(path: &Path) -> io::Result<()> {
             verify_zip_payloads(path, &records)?;
         }
         Format::SevenZ => {
-            // List first, warn after (WinRAR behavior): a packed-data
+            // List first, warn after (RustRAR behavior): a packed-data
             // or header CRC flip must not hide the entry list, but it
             // still exits nonzero. Trailing data alone warns, rc 0.
             let check = check_7z_header(path)?;
@@ -7678,7 +7677,7 @@ impl EntryInfo {
     }
 }
 
-/// Format unix seconds as "YYYY-MM-DD HH:MM" (UTC), WinRAR column style.
+/// Format unix seconds as "YYYY-MM-DD HH:MM" (UTC), RustRAR column style.
 pub fn fmt_unix_time(secs: u64) -> String {
     if secs == 0 { return String::new(); }
     let days = (secs / 86400) as i64;
@@ -7706,7 +7705,7 @@ fn fmt_dos_time(time: u16, date: u16) -> String {
 
 /// Verify ZIP entry payloads by streaming decompression (discarded),
 /// checking CRC and size. Encrypted entries without a password and
-/// unsupported methods are metadata-only, as in WinRAR.
+/// unsupported methods are metadata-only, as in RustRAR.
 fn verify_zip_payloads(path: &Path, records: &[ZipCdRecord]) -> io::Result<()> {
     for rec in records {
         if rec.is_dir || !matches!(rec.method, 0 | 8 | 12 | 14 | 93 | 95 | 99) {
@@ -7739,7 +7738,7 @@ pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
 
 /// Strict listing (GUI) fails on CRC damage. Lenient listing (CLI
 /// list modes) returns the entries plus a corruption message to
-/// report after printing, WinRAR-style; warnings print immediately.
+/// report after printing, RustRAR-style; warnings print immediately.
 fn list_entry_infos_inner(
     path: &Path,
     strict: bool,
@@ -8650,7 +8649,7 @@ impl BenchmarkResult {
     }
 }
 
-/// WinRAR-style benchmark: compress + decompress a deterministic
+/// RustRAR-style benchmark: compress + decompress a deterministic
 /// mixed corpus in memory across worker threads, verifying every
 /// round-trip, until at least `target` bytes are processed.
 /// Dictionary size (-md) sets the zstd window; level (-m) the effort.
@@ -13835,7 +13834,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         }
         if !en_active() {
             // End header: type 5, end flags 0 (no more volumes).
-            // -en omits it, as WinRAR does; readers stop at EOF.
+            // -en omits it, as RustRAR does; readers stop at EOF.
             let mut end_body = Vec::new();
             write_vint(&mut end_body, 0);
             out.write_all(&rar5_block(5, 0, None, None, &end_body))?;

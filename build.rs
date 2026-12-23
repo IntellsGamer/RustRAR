@@ -9,9 +9,8 @@ fn main() {
     // windres (GNU) as available; failure is fatal on Windows so the
     // shipped exe never silently lacks its icon/version.
     //
-    // Metadata identifies this binary as RustRAR. The in-app UI text
-    // intentionally mirrors WinRAR's for compatibility, but the file
-    // properties must not claim to be WinRAR or Alexander Roshal's work.
+    // Metadata identifies this binary as RustRAR, matching the in-app
+    // name and artwork throughout.
     // Version comes from Cargo.toml (CARGO_PKG_VERSION), never hardcoded
     // here, so it cannot drift from the package/installer version.
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION set by Cargo");

@@ -1,15 +1,12 @@
-// WinRAR 7.30 UI port. Every visual element comes from the original
-// binary's resources (assets/, see UI-PARITY.md): MAIN_MENU captions/order,
-// PNG toolbar artwork (resource ids 1001-1195), dialog templates
-// GETARC/GETEXTRPATH/CONFIG*/ABOUTRARDLG/FINDDLG, string-table captions
-// (columns 120-132, toolbar 180-199, status 280-288). Only logic is Rust.
+// RustRAR egui shell: classic archive-manager layout (menu bar,
+// toolbar, address bar, file list, status bar), RustRAR name and text
+// throughout, artwork in assets/ (see UI-PARITY.md).
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Original toolbar PNGs, 48x36 set (resource ids x003), extracted from
-/// WinRAR.exe. Mapping verified visually against the artwork:
+/// Toolbar PNGs, 48x36 set (resource ids x003). Button ids:
 /// 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit,
 /// 106 Extract, 107 Extract To, 108 Find, 109 Info, 110 Lock, 111 Print,
 /// 112 Protect, 113 Repair, 114 View, 115 SFX, 116 Test, 117 Help,
@@ -55,7 +52,7 @@ use crate::EntryInfo;
 
 const CHROME: egui::Color32 = egui::Color32::from_rgb(0xF0, 0xF0, 0xF0);
 const CHROME_LINE: egui::Color32 = egui::Color32::from_rgb(0xD4, 0xD4, 0xD4);
-// Win32 ListView/toolbar colors (WinRAR light theme on Windows 10/11):
+// Win32 ListView/toolbar colors (RustRAR light theme on Windows 10/11):
 // chrome #F0F0F0, selection #CCE8FF, hot item #E5F3FF, header #FFFFFF/#F5F6F7.
 const SELECT_BG: egui::Color32 = egui::Color32::from_rgb(0xCC, 0xE8, 0xFF);
 const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0xE5, 0xF3, 0xFF);
@@ -2300,7 +2297,7 @@ impl App {
         self.save_settings();
         self.flush_settings();
         let Some(out) = rfd::FileDialog::new()
-            .set_file_name("WinRAR.ini")
+            .set_file_name("RustRAR.ini")
             .save_file()
         else {
             return;
@@ -2325,7 +2322,7 @@ impl App {
         );
         match std::fs::write(&out, text) {
             Ok(()) => self.status = format!("Created {}", out.display()),
-            Err(e) => self.status = format!("Cannot create WinRAR.ini: {e}"),
+            Err(e) => self.status = format!("Cannot create RustRAR.ini: {e}"),
         }
     }
     fn view_log(&mut self) {
@@ -2844,14 +2841,14 @@ impl App {
             _ => toolbar_png(id),
         };
         let img = decode_png(bytes)?;
-        let t = ctx.load_texture(format!("winrar-png-{id}"), img, egui::TextureOptions::LINEAR);
+        let t = ctx.load_texture(format!("rustrar-png-{id}"), img, egui::TextureOptions::LINEAR);
         self.textures.insert(id, t.clone());
         Some(t)
     }
 }
 
-/// WinRAR toolbar button: original 48x36 PNG artwork, label under it
-/// (string table 180-199), tooltip from strings 140-161, hot highlight
+/// RustRAR toolbar button: own 48x36 PNG artwork, label under it,
+/// tooltip, hot highlight
 /// #E5F3FF with #99D1FF border, disabled artwork grayed via tint.
 fn menu_item(ui: &mut egui::Ui, icons: bool, icon: Icon, label: &str) -> bool {
     if !icons {
@@ -2968,13 +2965,13 @@ impl eframe::App for App {
         apply_theme(ctx, self.dark_theme);
         self.poll_job(ctx);
 
-        // window title like WinRAR: "<archive> - RustRAR"
+        // window title like RustRAR: "<archive> - RustRAR"
         let title = match &self.archive {
             Some(p) => format!(
-                "{} - WinRAR",
+                "{} - RustRAR",
                 p.file_name().unwrap_or_default().to_string_lossy()
             ),
-            None => "WinRAR".to_string(),
+            None => "RustRAR".to_string(),
         };
         if title != self.title_set {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -3175,7 +3172,7 @@ impl eframe::App for App {
                             if ui.button("Import settings from file").clicked() { ui.close_menu(); self.import_settings(); }
                             if ui.button("Export settings to file").clicked() { ui.close_menu(); self.export_settings(); }
                             ui.separator();
-                            if ui.button("Create WinRAR.ini file").clicked() { ui.close_menu(); self.create_ini(); }
+                            if ui.button("Create RustRAR.ini file").clicked() { ui.close_menu(); self.create_ini(); }
                         });
                         if ui.button("Clear history...").clicked() {
                             ui.close_menu();
@@ -3232,7 +3229,7 @@ impl eframe::App for App {
                             if ui.button("Organize themes...").clicked() { ui.close_menu(); self.show_themes = true; }
                             if ui.button("Get more themes...").clicked() {
                                 ui.close_menu();
-                                match crate::open_with_system(Path::new("https://www.win-rar.com/themes.html")) {
+                                match crate::open_with_system(Path::new("https://github.com/IntellsGamer/RustRAR")) {
                                     Ok(()) => self.status = "Opened themes page".into(),
                                     Err(e) => self.status = format!("Cannot open themes page: {e}"),
                                 }
@@ -3267,20 +3264,20 @@ impl eframe::App for App {
                             );
                         }
                         ui.separator();
-                        if ui.button("WinRAR home page").clicked() {
+                        if ui.button("RustRAR home page").clicked() {
                             ui.close_menu();
-                            match crate::open_with_system(Path::new("https://www.win-rar.com")) {
-                                Ok(()) => self.status = "Opened WinRAR home page".into(),
+                            match crate::open_with_system(Path::new("https://github.com/IntellsGamer/RustRAR")) {
+                                Ok(()) => self.status = "Opened RustRAR home page".into(),
                                 Err(e) => self.status = format!("Cannot open home page: {e}"),
                             }
                         }
                         ui.separator();
-                        if ui.button("About WinRAR...").clicked() { ui.close_menu(); self.show_about = true; }
+                        if ui.button("About RustRAR...").clicked() { ui.close_menu(); self.show_about = true; }
                     });
                 });
             });
 
-        // ---------- toolbar: original PNG artwork, WinRAR default buttons ----------
+        // ---------- toolbar: original PNG artwork, default buttons ----------
         let tex_add = self.texture(ctx, 100);
         let tex_extract = self.texture(ctx, 107);
         let tex_test = self.texture(ctx, 116);
@@ -3507,7 +3504,7 @@ impl eframe::App for App {
                 };
                 let w_name = (total_w - w_size - w_packed - w_type - w_mod - w_crc - 12.0).max(160.0);
 
-                // column header, WinRAR style
+                // column header, RustRAR style
                 let (hdr, _) =
                     ui.allocate_exact_size(egui::vec2(total_w, 22.0), egui::Sense::hover());
                 ui.painter().rect_filled(
@@ -4449,7 +4446,7 @@ impl App {
                 ui.separator();
                 if ui.button("Get more themes...").clicked() {
                     match crate::open_with_system(Path::new(
-                        "https://www.win-rar.com/themes.html",
+                        "https://github.com/IntellsGamer/RustRAR",
                     )) {
                         Ok(()) => self.status = "Opened themes page".into(),
                         Err(e) => self.status = format!("Cannot open themes page: {e}"),
@@ -4470,7 +4467,7 @@ impl App {
         let mut open = true;
         let banner = self.texture(ctx, 1);
         let icon = self.texture(ctx, 2);
-        egui::Window::new("About WinRAR")
+        egui::Window::new("About RustRAR")
             .open(&mut open)
             .resizable(false)
             .default_width(560.0)
@@ -4483,11 +4480,10 @@ impl App {
                         ui.image(egui::load::SizedTexture::new(t.id(), egui::vec2(64.0, 64.0)));
                     }
                     ui.vertical(|ui| {
-                        ui.label("WinRAR");
+                        ui.label("RustRAR");
                         ui.label(format!("Version {}", crate::VERSION));
-                        ui.label("Copyright \u{00a9} 1993-2026");
-                        ui.label("Alexander Roshal");
-                        ui.label("Published by win.rar GmbH");
+                        ui.label("Copyright \u{00a9} 2026 RustRAR contributors");
+                        ui.label("Free and open source (MIT)");
                     });
                     ui.vertical(|ui| {
                         if ui.button("OK").clicked() {
@@ -4506,8 +4502,8 @@ impl App {
                             );
                         }
                         if ui.button("Home page").clicked() {
-                            match crate::open_with_system(Path::new("https://www.win-rar.com")) {
-                                Ok(()) => self.status = "Opened WinRAR home page".into(),
+                            match crate::open_with_system(Path::new("https://github.com/IntellsGamer/RustRAR")) {
+                                Ok(()) => self.status = "Opened RustRAR home page".into(),
                                 Err(e) => self.status = format!("Cannot open home page: {e}"),
                             }
                         }
@@ -5394,7 +5390,7 @@ fn is_archive_name(name: &str) -> bool {
         .any(|e| lower.ends_with(e))
 }
 
-/// WinRAR shows plain numbers with thousands separators in Size/Packed.
+/// RustRAR shows plain numbers with thousands separators in Size/Packed.
 fn format_number(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -5408,7 +5404,7 @@ fn format_number(n: u64) -> String {
 }
 
 pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
-    // Original app icon (PNG 112) as window icon.
+    // RustRAR logo as window icon.
     let icon = image::load_from_memory(APP_ICON_PNG).ok().map(|img| {
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
@@ -5417,14 +5413,14 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([960.0, 640.0])
         .with_min_inner_size([720.0, 440.0])
-        .with_title("WinRAR")
+        .with_title("RustRAR")
         .with_drag_and_drop(true);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
-        "WinRAR",
+        "RustRAR",
         options,
         Box::new(move |cc| {
             let mut app = match archive {

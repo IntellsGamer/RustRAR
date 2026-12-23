@@ -20,6 +20,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Note: this license covers the RustRAR source code. It does not cover the
-extracted reference material under assets/ (see README.md), which is not
-RustRAR's to license.
+Note: this license covers the RustRAR source code. It does not cover
+the artwork under assets/ (see README.md). The vendored UnRAR source
+under vendor/ is covered by its own license, included with that source.

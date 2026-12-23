@@ -1,9 +1,10 @@
-# UI parity map — WinRAR 7.30 binary -> RustRAR 1.0.0
+# UI parity map — classic archive-manager layout -> RustRAR
 
-Rule: everything is WinRAR, only logic/function implementation is Rust.
-All assets extracted from `WinRAR.exe` PE resources with a written parser
-(pefile + custom MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
-Personal use only.
+Rule: layout and artwork match the classic original, only logic and
+function implementation is Rust, and all product names/branding text
+say RustRAR. Artwork stays as extracted; assets were extracted from
+PE resources with a written parser (pefile + custom
+MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
 
 ## Extracted resources (originally 379 files; assets/ now holds only the 103 referenced files, unreferenced dumps removed in 1.8.0)
 
@@ -25,7 +26,7 @@ Personal use only.
 |---|---|---|
 | Menu bar | MAIN_MENU resource | Exact popups File/Commands/Tools/Favorites/Options/Help, exact captions, order, accelerators, separators, submenus (Change drive, Import and export, File list, Folder tree, Themes, Name encoding). Unimplemented items shown disabled-or-status, never removed. |
 | Toolbar | PNG ids 1003/1073/1163/1143/1043/1083/1193/1133... (48x36 set) | Original artwork embedded via include_bytes, decoded PNG -> egui texture. Default buttons Add/Extract To/Test/View/Delete/Find/Wizard/Info. Labels string table 180-199, tooltips 140-161. Button 64x58, icon 48x36, label 12px, hot #E5F3FF/#99D1FF, disabled gray tint. Icon id mapping verified visually: 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit, 106 Extract, 107 Extract To, 108 Find, 109 Info, 110 Lock, 111 Print, 112 Protect, 113 Repair, 114 View, 115 SFX, 116 Test, 117 Help, 118 VirusScan, 119 Wizard. |
-| App/window icon | PNG 112 (130x130) | eframe viewport icon. Title "WinRAR" / "<archive> - WinRAR". |
+| App/window icon | PNG 112 (130x130) | eframe viewport icon. Title "RustRAR" / "<archive> - RustRAR". |
 | Address bar | main window layout, string 170 "Up one level" | Up button + path field, backslash archive path. |
 | File list columns | strings 120-132, FILELISTCOLUMNS dialog | Name/Size/Packed/Type/Modified/CRC32 in template order, thousands separators, right-aligned Size/Packed, header #F5F6F7, row 21px, selection #CCE8FF black text (Win32 ListView), white rows. |
 | Status bar | strings 280-288 | "Selected: %s bytes in %d files" / "Total: %s bytes in %d files", right packed/total numbers. |
@@ -33,9 +34,9 @@ Personal use only.
 | Extract dialog | GETEXTRPATH 340x230 du + ADV/OPT tabs | "Extraction path and options", Destination path label verbatim, Display/New folder, Update mode radios, Overwrite mode radios (Ask/Overwrite/Skip/Rename verbatim), Miscellaneous (Keep broken files / Display files in Explorer), Save settings, OK/Cancel/Help. |
 | Settings | CONFIGINTERFACE/COMPRESSION/PATHS/LIST/VIEWER/INTEGRATION/SECURITY/SYSTEM templates | Tab strip General/Compression/Paths/File list/Viewer/Integration/Interface/Security/System in template order; existing settings controls under it. |
 | Find | FINDDLG 218x74 du | Title "Find", "Find:" label, Find/Cancel. |
-| About | ABOUTRARDLG 310x210 du | Title "About WinRAR", banner PNG 101 (256x64), icon, "WinRAR", Copyright, Alexander Roshal, Published by win.rar GmbH, OK/License/Acknowledgments/Home page buttons. |
+| About | ABOUTRARDLG 310x210 du | Title "About RustRAR", banner PNG 101 (256x64), icon, "RustRAR", version, Copyright 2026 RustRAR contributors, MIT note, OK/License/Acknowledgments/Home page buttons. Home page is the RustRAR repository. |
 | Font | dialog templates "MS Shell Dlg 2" 8pt | 12px proportional (Segoe UI 9pt equivalent at 96dpi), square corners (Win32), chrome #F0F0F0. |
-| CLI usage | Rar.exe strings | "RAR <version> Copyright (c) 1993-2026 Alexander Roshal", "Usage: rar <command> -<switch 1> -<switch N> <archive> <files...>", <Commands> a/c/ch/cw/d/e/f/i/k/l/m/p/r/rc/rn/rr/rv/s/t/u/v/x verbatim descriptions, <Switches> verbatim. |
+| CLI usage | console strings | "RustRAR <version> Copyright (c) 2026 RustRAR contributors", "Usage: rar <command> -<switch 1> -<switch N> <archive> <files...>", <Commands> a/c/ch/cw/d/e/f/i/k/l/m/p/r/rc/rn/rr/rv/s/t/u/v/x descriptions, <Switches>. |
 
 ## Remaining deltas (honest)
 
@@ -49,7 +50,7 @@ Personal use only.
 - Add/Extract secondary tabs (Advanced/Options/Files/...) are tab strips;
   their template controls are extracted but not all rendered.
 - File-list row icons are drawn folder/file glyphs, not shell icons;
-  WinRAR uses Explorer shell icons there, which are not in WinRAR.exe.
+  RustRAR uses Explorer shell icons there, which are not in RustRAR.exe.
 - Menu items with no logic yet (Change drive list, Print, Rename, themes,
   favorites organize, import/export) are present with exact captions and
   report status; they do not fake success.
@@ -59,4 +60,4 @@ Personal use only.
   visual confirmation needs the Windows build on a real desktop.
 
 ## 1.1.0 native Win32
-Windows GUI is native Win32 (src/win32.rs): real menu/ToolbarWindow32/ListView/status bar, Segoe UI 9pt, shell icons, dialog-unit dialogs all tabs working, HiDPI PNG size sets. egui remains non-Windows fallback only. Wine+Xvfb screenshot-verified main window, Extract dialog, Add dialog (screenshots in workspace winrar-rust/screenshots). RAR5 store writer creates real .rar. CLI ch/cw/m/rc/rr/rv/la/va/lb/lt/vb/vt/s/i and switches -mt/-kb/-z/-t/-u/-rr/-sfx/-y/-r/@list/-v units implemented; -hp refuses false header-encryption guarantees.
+Windows GUI is native Win32 (src/win32.rs): real menu/ToolbarWindow32/ListView/status bar, Segoe UI 9pt, shell icons, dialog-unit dialogs all tabs working, HiDPI PNG size sets. egui remains non-Windows fallback only. Wine+Xvfb screenshot-verified main window, Extract dialog, Add dialog (screenshots in workspace rustrar-rust/screenshots). RAR5 store writer creates real .rar. CLI ch/cw/m/rc/rr/rv/la/va/lb/lt/vb/vt/s/i and switches -mt/-kb/-z/-t/-u/-rr/-sfx/-y/-r/@list/-v units implemented; -hp refuses false header-encryption guarantees.

@@ -3,17 +3,15 @@
 ; entry, uninstaller.
 ;
 ; Identity: everything this installer writes (version resource,
-; Publisher, ProgId, shortcuts, context menu) says RustRAR. The app's
-; in-window UI text mirrors WinRAR's for compatibility, but installer
-; and binary metadata must never claim to be WinRAR or Alexander
-; Roshal's work.
+; Publisher, ProgId, shortcuts, context menu) says RustRAR, matching
+; the app's in-window name and artwork.
 ;
 ; Version: CI passes /DVERSION=<version from Cargo.toml>; the fallback
 ; below is only for building the installer by hand. Keep it in sync
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "4.6.0"
+  !define VERSION "5.0.0"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"

@@ -5,7 +5,7 @@ fn main() {
         return;
     }
     // Version resource for RustRARExt.dll, mirroring the main exe's
-    // build.rs: metadata says RustRAR (never WinRAR/Roshal) and the
+    // build.rs: metadata says RustRAR throughout and the
     // version comes from this crate's Cargo.toml, not a hardcoded copy.
     // Failure is fatal on Windows so the DLL never ships versionless.
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION set by Cargo");

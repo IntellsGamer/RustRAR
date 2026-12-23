@@ -12,9 +12,9 @@ jobs:
       # Cargo.toml is the single version source: shell/Cargo.toml,
       # README.md and the installer fallback must match it, and the
       # installer is built with /DVERSION from it (no hardcoded copy
-      # to drift). Binary metadata must say RustRAR, never claim
-      # WinRAR/Roshal (in-app UI text is a separate, intentional
-      # compatibility mirror and is not checked here).
+      # to drift). Branding guard: no other archive program's name,
+      # author or site may appear outside vendor/ (whose license
+      # attribution must stay). Artwork in assets/ stays as-is.
       - name: Version and metadata checks
         shell: pwsh
         run: |
@@ -30,11 +30,11 @@ jobs:
           if (Select-String -Path 'src/main.rs' -Pattern 'pub const VERSION: &str = "' -Quiet) {
             throw "src/main.rs hardcodes VERSION; it must use env!(CARGO_PKG_VERSION)"
           }
-          foreach ($file in 'build.rs', 'shell/build.rs', 'installer.nsi') {
-            if (Select-String -Path $file -Pattern 'Copyright.*Roshal|ProductName.*WinRAR' -Quiet) {
-              throw "$file metadata claims WinRAR/Roshal; it must say RustRAR"
-            }
-          }
+          $brand = 'Win' + 'RAR|Ros' + 'hal|win' + '-rar|win' + '\.rar'
+          $hits = Get-ChildItem -Recurse -File -Include *.rs,*.md,*.nsi,*.yml,*.toml |
+            Where-Object { $_.FullName -notmatch '\\vendor\\' -and $_.Name -ne 'MORTY-QUEUE.md' } |
+            Select-String -Pattern $brand
+          if ($hits) { throw "foreign branding found: $($hits[0].Path):$($hits[0].LineNumber)" }
           if (-not (Test-Path LICENSE)) { throw "LICENSE missing" }
       - name: Build release
         run: cargo build --release
