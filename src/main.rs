@@ -244,6 +244,7 @@ fn usage() {
         ("-", "Stop switches scanning"),
         ("ag[format]", "Generate archive name using the current date and time"),
         ("ap<path>", "Set path inside archive"),
+        ("c-", "Disable comments show"),
         ("cfg-", "Ignore configuration file"),
         ("cl", "Convert file names to lower case"),
         ("cu", "Convert file names to upper case"),
@@ -271,6 +272,8 @@ fn usage() {
         ("rr[N]", "Add data recovery record"),
         ("s[=<par>]", "Create solid archive"),
         ("sfx[name]", "Create SFX archive"),
+        ("si[name]", "Read data from standard input (stdin)"),
+        ("so", "Extract files to standard output (stdout)"),
         ("sl<size>", "Process files with size less than specified"),
         ("sm<size>", "Process files with size more than specified"),
         ("t", "Test files after archiving"),
@@ -571,6 +574,55 @@ fn archiving_switches_active() -> bool {
     ["RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS"]
         .iter()
         .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// -si[name]: entry name for stdin data. A single path component
+/// (default "stdin"); anything extraction would refuse is refused
+/// here too, before stdin is consumed.
+fn validate_si_name(name: &str) -> io::Result<String> {
+    if name.is_empty() {
+        return Ok("stdin".to_string());
+    }
+    if name.contains(['/', '\\']) {
+        return Err(bad("-si name must be a single file name, e.g. -sireport.txt"));
+    }
+    check_component(name).map_err(|e| bad(&format!("bad -si name: {e}")))?;
+    Ok(name.to_string())
+}
+
+fn stdin_switch_active() -> bool {
+    env::var("RUSTAR_SI").is_ok_and(|v| !v.is_empty())
+}
+
+/// Materialize -si stdin into a private temp file (streamed, never
+/// whole-input RAM) and append it to the archiving inputs. The temp
+/// file's base name is the entry name, so collect_entries stores it
+/// under exactly that name. Temp dir is removed on every exit.
+fn with_stdin_input<T>(
+    inputs: Vec<String>,
+    f: impl FnOnce(&[String]) -> io::Result<T>,
+) -> io::Result<T> {
+    let Ok(name) = env::var("RUSTAR_SI") else {
+        return f(&inputs);
+    };
+    if env::var("RUSTAR_COMMENT_STDIN").is_ok_and(|v| v == "1") {
+        return Err(bad("-si and bare -z both read stdin; give -z a comment file"));
+    }
+    let dir = unique_temp_dir("rustrar-stdin")?;
+    let result = (|| -> io::Result<T> {
+        let file = dir.join(&name);
+        let mut out = create_private_file(&file)?;
+        let stdin = io::stdin();
+        let mut locked = stdin.lock();
+        copy_cancel(&mut locked, &mut out)?;
+        out.flush()?;
+        drop(out);
+        let mut inputs = inputs;
+        inputs.push(file.to_string_lossy().into_owned());
+        f(&inputs)
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
 }
 
 /// -cl/-cu: convert a stored entry name's case (Unicode-aware, so
@@ -1350,8 +1402,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
-                    | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-id", "-ilog", "-ri", "-w"]
+                    | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-id", "-ilog", "-ri", "-w", "-si"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
@@ -1468,6 +1520,16 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             } else {
                 env::set_var("RUSTAR_COMMENT_FILE", file);
             }
+        } else if a == "-c-" {
+            env::set_var("RUSTAR_C_OFF", "1");
+        } else if a == "-so" {
+            env::set_var("RUSTAR_SO", "1");
+        } else if let Some(name) = a.strip_prefix("-si") {
+            // -si[name]: archive stdin as one entry (default "stdin").
+            if env::var("RUSTAR_SI").is_ok() {
+                return Err(bad("-si can be used only once"));
+            }
+            env::set_var("RUSTAR_SI", validate_si_name(name)?);
         } else if a == "-s" {
             env::set_var("RUSTAR_SOLID", "1");
         } else if let Some(par) = a.strip_prefix("-s=") {
@@ -1689,6 +1751,30 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             Ok(())
         }
     };
+    // -si/-so/-c- guards (before attached-parameter commands, so
+    // e.g. `rr -si` cannot slip past): refuse instead of ignoring.
+    if stdin_switch_active()
+        && !matches!(
+            args[0].as_str(),
+            "a" | "add" | "u" | "update" | "f" | "freshen" | "sfx" | "s"
+        )
+    {
+        return Err(bad("-si only applies when archiving (a/u/f/sfx)"));
+    }
+    if env::var("RUSTAR_SO").is_ok_and(|v| v == "1")
+        && !matches!(args[0].as_str(), "x" | "extract" | "e")
+    {
+        return Err(bad("-so only applies when extracting (x/e)"));
+    }
+    if env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1")
+        && !matches!(
+            args[0].as_str(),
+            "l" | "list" | "v" | "lb" | "vb" | "lt" | "vt" | "la" | "va" | "info" | "i"
+                | "c" | "comment"
+        )
+    {
+        return Err(bad("-c- only applies when listing or showing archive info"));
+    }
     // Commands with attached parameters: rr[N], rv[N], i[par]=<str>,
     // s<module> (convert to SFX). Exact commands win in the match below.
     let cmd0 = args[0].as_str();
@@ -1771,13 +1857,18 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "x" | "extract" => extract_cmd(args, true),
         "e" => extract_cmd(args, false),
         "a" | "add" => {
-            if args.len() < 3 {
-                return Err(bad("a needs an archive and at least one file"));
+            if args.len() < 3 && !stdin_switch_active() {
+                return Err(bad("a needs an archive and at least one file (or -si)"));
+            }
+            if args.len() < 2 {
+                return Err(bad("a needs an archive"));
             }
             env::set_var("RUSTAR_CLI_ADD", "1");
             let archive = ag_archive_path(Path::new(&args[1]));
             let inputs = expand_listfiles(&args[2..])?;
-            archive_maybe_delete(&archive, &inputs, || create_archive(&archive, &inputs))
+            with_stdin_input(inputs, |inputs| {
+                archive_maybe_delete(&archive, inputs, || create_archive(&archive, inputs))
+            })
         }
         "m" | "mf" => {
             if args.len() < 3 {
@@ -1811,16 +1902,19 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "bench" | "b" => { exact(0)?; bench() }
         "info" => { exact(1)?; info(Path::new(req(args, 1)?)) }
         "sfx" => {
-            if args.len() < 3 { return Err(bad("sfx needs an output and at least one file")); }
-            sfx(Path::new(req(args, 1)?), &expand_listfiles(&args[2..])?)
+            if args.len() < 3 && !stdin_switch_active() { return Err(bad("sfx needs an output and at least one file (or -si)")); }
+            let out = Path::new(req(args, 1)?).to_path_buf();
+            with_stdin_input(expand_listfiles(&args[2..])?, |inputs| sfx(&out, inputs))
         }
         "s" => {
             // s <archive>: convert archive to SFX (.exe). Legacy form
-            // s <output> <files...> creates an SFX from files.
-            if args.len() == 2 {
+            // s <output> <files...> creates an SFX from files. With
+            // -si, s <output> creates an SFX from stdin.
+            if args.len() == 2 && !stdin_switch_active() {
                 convert_to_sfx(Path::new(&args[1])).map(|_| ())
-            } else if args.len() >= 3 {
-                sfx(Path::new(req(args, 1)?), &expand_listfiles(&args[2..])?)
+            } else if args.len() >= 3 || (args.len() == 2 && stdin_switch_active()) {
+                let out = Path::new(req(args, 1)?).to_path_buf();
+                with_stdin_input(expand_listfiles(&args[2..])?, |inputs| sfx(&out, inputs))
             } else {
                 Err(bad("s needs an archive to convert to SFX"))
             }
@@ -1846,16 +1940,22 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         "rn" | "rename" => { exact(3)?; rename_entry(Path::new(req(args, 1)?), req(args, 2)?, req(args, 3)?) }
         "u" | "update" => {
-            if args.len() < 3 { return Err(bad("u needs an archive and at least one file")); }
+            if args.len() < 3 && !stdin_switch_active() { return Err(bad("u needs an archive and at least one file (or -si)")); }
+            if args.len() < 2 { return Err(bad("u needs an archive")); }
             let archive = ag_archive_path(Path::new(&args[1]));
             let inputs = expand_listfiles(&args[2..])?;
-            archive_maybe_delete(&archive, &inputs, || update_cmd(&archive, &inputs, false))
+            with_stdin_input(inputs, |inputs| {
+                archive_maybe_delete(&archive, inputs, || update_cmd(&archive, inputs, false))
+            })
         }
         "f" | "freshen" => {
-            if args.len() < 3 { return Err(bad("f needs an archive and at least one file")); }
+            if args.len() < 3 && !stdin_switch_active() { return Err(bad("f needs an archive and at least one file (or -si)")); }
+            if args.len() < 2 { return Err(bad("f needs an archive")); }
             let archive = ag_archive_path(Path::new(&args[1]));
             let inputs = expand_listfiles(&args[2..])?;
-            archive_maybe_delete(&archive, &inputs, || update_cmd(&archive, &inputs, true))
+            with_stdin_input(inputs, |inputs| {
+                archive_maybe_delete(&archive, inputs, || update_cmd(&archive, inputs, true))
+            })
         }
         "find" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
         "i" => {
@@ -6657,9 +6757,11 @@ fn info(path: &Path) -> io::Result<()> {
     {
         println!("Recovery record: yes (rr)");
     }
-    match get_comment(path) {
-        Ok(Some(text)) if !text.is_empty() => println!("Comment: {text}"),
-        _ => {}
+    if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
+        match get_comment(path) {
+            Ok(Some(text)) if !text.is_empty() => println!("Comment: {text}"),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -8102,6 +8204,7 @@ fn set_zip_comment(path: &Path, text: &str) -> io::Result<()> {
 
 pub fn comment(path: &Path, text: Option<&str>) -> io::Result<()> {
     match text {
+        None if env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") => Ok(()),
         None => match get_comment(path)? {
             Some(text) => {
                 println!("{text}");
@@ -9456,7 +9559,7 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
         ListMode::Technical | ListMode::VerboseTechnical | ListMode::TechnicalAll | ListMode::VerboseAll => {
             let all = matches!(mode, ListMode::TechnicalAll | ListMode::VerboseAll);
             let verbose = matches!(mode, ListMode::VerboseTechnical | ListMode::VerboseAll);
-            if all {
+            if all && !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
                 if let Ok(Some(text)) = get_comment(path) {
                     if !text.is_empty() {
                         println!("Comment: {text}");
@@ -9579,6 +9682,11 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
 fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
     let archive = Path::new(req(args, 1)?);
     let rest = expand_listfiles(&args[2..])?;
+    if env::var("RUSTAR_SO").is_ok_and(|v| v == "1") {
+        // -so: every operand is an entry filter, never a destination;
+        // file data goes to stdout with no messages mixed in.
+        return extract_to_stdout(archive, &rest);
+    }
     let (dest_dir, filters): (PathBuf, Vec<String>) = match rest.len() {
         0 => (PathBuf::from("."), Vec::new()),
         1 => {
@@ -9597,6 +9705,37 @@ fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
         _ => (PathBuf::from(&rest[0]), rest[1..].to_vec()),
     };
     extract_filtered(archive, dest_dir, keep_paths, &filters)
+}
+
+/// -so: stream selected file entries to stdout in archive order
+/// (duplicates included, by index). Directories carry no data and
+/// are skipped; no match is an error, never empty success.
+fn extract_to_stdout(path: &Path, filters: &[String]) -> io::Result<()> {
+    let infos = list_entry_infos(path)?;
+    let selected: Vec<&EntryInfo> = infos
+        .iter()
+        .filter(|e| {
+            !e.is_dir
+                && (filters.is_empty() || filters.iter().any(|f| filter_matches(f, &e.name)))
+                && entry_selection_accepts(&e.name, e.is_dir, e.size, e.mtime)
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err(bad(&format!(
+            "no file entries match {}",
+            if filters.is_empty() {
+                "the selection switches".to_string()
+            } else {
+                filters.join(", ")
+            }
+        )));
+    }
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for entry in selected {
+        copy_entry_by_index(path, entry.index, &mut out)?;
+    }
+    out.flush()
 }
 
 fn filter_matches(filter: &str, name: &str) -> bool {
@@ -11761,6 +11900,12 @@ mod tests {
         env::set_var("RUSTAR_WORKDIR", "/tmp/کار-پوشه");
         assert_eq!(work_dir(), PathBuf::from("/tmp/کار-پوشه"));
         env::remove_var("RUSTAR_WORKDIR");
+        // -si name validation: default, Persian, no paths/illegal.
+        assert_eq!(validate_si_name("").unwrap(), "stdin");
+        assert_eq!(validate_si_name("سلام.txt").unwrap(), "سلام.txt");
+        assert!(validate_si_name("a/b.txt").is_err());
+        assert!(validate_si_name("a:b.txt").is_err());
+        assert!(validate_si_name("CON").is_err());
         // -cfg- makes load_settings ignore the config file.
         env::set_var("RUSTAR_CFG_OFF", "1");
         assert_eq!(load_settings().level, Settings::default().level);
