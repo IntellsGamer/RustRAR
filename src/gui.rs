@@ -61,6 +61,27 @@ fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
     })
 }
 
+/// Disabled artwork: grayscale faded toward white, transparent pixels
+/// stay white. No grey rectangle, icon shape remains readable.
+fn decode_png_disabled(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let pixels: Vec<egui::Color32> = img
+        .pixels()
+        .map(|px| {
+            let a = px[3] as u32;
+            let gray = (px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000;
+            let faded = (gray * 45 + 255 * 55) / 100;
+            let v = ((faded * a + 255 * (255 - a)) / 255) as u8;
+            egui::Color32::from_rgb(v, v, v)
+        })
+        .collect();
+    Some(egui::ColorImage {
+        size: [w as usize, h as usize],
+        pixels,
+    })
+}
+
 use crate::EntryInfo;
 
 const CHROME: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEC, 0xF0);
@@ -2893,6 +2914,21 @@ impl App {
         self.textures.insert(id, t.clone());
         Some(t)
     }
+
+    fn texture_disabled(&mut self, ctx: &egui::Context, id: u32) -> Option<egui::TextureHandle> {
+        let key = id + 10000;
+        if let Some(t) = self.textures.get(&key) {
+            return Some(t.clone());
+        }
+        let img = decode_png_disabled(toolbar_png(id))?;
+        let t = ctx.load_texture(
+            format!("rustrar-png-disabled-{id}"),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        self.textures.insert(key, t.clone());
+        Some(t)
+    }
 }
 
 /// RustRAR toolbar button: own 48x36 PNG artwork, label under it,
@@ -2913,7 +2949,7 @@ fn menu_item(ui: &mut egui::Ui, icons: bool, icon: Icon, label: &str) -> bool {
 
 fn toolbar_button(
     ui: &mut egui::Ui,
-    tex: Option<egui::TextureHandle>,
+    tex: (Option<egui::TextureHandle>, Option<egui::TextureHandle>),
     label: &str,
     enabled: bool,
     hover: &str,
@@ -2937,17 +2973,13 @@ fn toolbar_button(
         egui::pos2(rect.center().x, rect.min.y + 27.0),
         egui::vec2(46.0, 35.0),
     );
+    let tex = if enabled { tex.0 } else { tex.1.or(tex.0) };
     if let Some(t) = tex {
-        let tint = if enabled {
-            egui::Color32::WHITE
-        } else {
-            egui::Color32::from_rgba_unmultiplied(0xC8, 0xC8, 0xC8, 0x90)
-        };
         painter.image(
             t.id(),
             icon_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            tint,
+            egui::Color32::WHITE,
         );
     }
     let color = if enabled { TEXT } else { egui::Color32::from_rgb(0x6D, 0x6D, 0x6D) };
@@ -3333,14 +3365,14 @@ impl eframe::App for App {
             });
 
         // ---------- toolbar: original PNG artwork, default buttons ----------
-        let tex_add = self.texture(ctx, 100);
-        let tex_extract = self.texture(ctx, 107);
-        let tex_test = self.texture(ctx, 116);
-        let tex_view = self.texture(ctx, 114);
-        let tex_delete = self.texture(ctx, 104);
-        let tex_find = self.texture(ctx, 108);
-        let tex_wizard = self.texture(ctx, 119);
-        let tex_info = self.texture(ctx, 109);
+        let tex_add = (self.texture(ctx, 100), self.texture_disabled(ctx, 100));
+        let tex_extract = (self.texture(ctx, 107), self.texture_disabled(ctx, 107));
+        let tex_test = (self.texture(ctx, 116), self.texture_disabled(ctx, 116));
+        let tex_view = (self.texture(ctx, 114), self.texture_disabled(ctx, 114));
+        let tex_delete = (self.texture(ctx, 104), self.texture_disabled(ctx, 104));
+        let tex_find = (self.texture(ctx, 108), self.texture_disabled(ctx, 108));
+        let tex_wizard = (self.texture(ctx, 119), self.texture_disabled(ctx, 119));
+        let tex_info = (self.texture(ctx, 109), self.texture_disabled(ctx, 109));
         egui::TopBottomPanel::top("toolbar")
             .frame(egui::Frame::none().fill(chrome).inner_margin(egui::Margin::symmetric(2.0, 2.0)))
             .show(ctx, |ui| {
