@@ -5639,7 +5639,13 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    // wgpu renderer: Direct3D 12 on Windows with WARP software
+    // fallback, so no OpenGL / GPU driver is required.
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
     eframe::run_native(
         "RustRAR",
         options,

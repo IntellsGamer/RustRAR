@@ -11,16 +11,10 @@ pub use passwords::{
     vault_exists, vault_get, vault_list, vault_path,
 };
 
-#[cfg(not(windows))]
 mod gui;
 #[cfg(windows)]
+#[allow(dead_code)]
 mod win32;
-#[cfg(windows)]
-mod gui {
-    pub fn run(initial: Option<std::path::PathBuf>) -> std::io::Result<()> {
-        crate::win32::run(initial)
-    }
-}
 
 use std::collections::{HashMap, HashSet};
 use std::env;
