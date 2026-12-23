@@ -399,10 +399,22 @@ fn selection_mask_matches(mask: &str, name: &str) -> bool {
         || n.to_lowercase().starts_with(&format!("{}/", m.to_lowercase()))
 }
 
-/// Does this collected entry pass the selection switches? Directories
+/// Extract/test-side selection switches active? (-ap/-ed/-tl stay
+/// archiving-only.)
+fn extract_selection_active() -> bool {
+    [
+        "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL", "RUSTAR_SM", "RUSTAR_TA",
+        "RUSTAR_TB",
+    ]
+    .iter()
+    .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Core selection predicate over entry metadata, shared by archiving
+/// (disk files) and extraction/testing (archive entries). Directories
 /// are only subject to -x (children are judged on their own), so
 /// -n*.txt still descends into folders.
-fn selection_accepts(name: &str, is_dir: bool, disk: &Path, link: bool) -> bool {
+fn entry_selection_accepts(name: &str, is_dir: bool, size: u64, mtime: i64) -> bool {
     if env_masks("RUSTAR_XCL").iter().any(|m| selection_mask_matches(m, name)) {
         return false;
     }
@@ -414,27 +426,15 @@ fn selection_accepts(name: &str, is_dir: bool, disk: &Path, link: bool) -> bool 
         return false;
     }
     if let Some(sl) = env_u64("RUSTAR_SL") {
-        let size = fs::metadata(disk).map(|m| m.len()).unwrap_or(0);
         if size >= sl {
             return false;
         }
     }
     if let Some(sm) = env_u64("RUSTAR_SM") {
-        let size = fs::metadata(disk).map(|m| m.len()).unwrap_or(0);
         if size <= sm {
             return false;
         }
     }
-    let mtime = if link {
-        fs::symlink_metadata(disk)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
-    } else {
-        disk_mtime_unix(disk)
-    };
     if let Some(ta) = env_i64("RUSTAR_TA") {
         if mtime <= ta {
             return false;
@@ -446,6 +446,22 @@ fn selection_accepts(name: &str, is_dir: bool, disk: &Path, link: bool) -> bool 
         }
     }
     true
+}
+
+/// Does this collected disk entry pass the selection switches?
+fn selection_accepts(name: &str, is_dir: bool, disk: &Path, link: bool) -> bool {
+    let size = fs::metadata(disk).map(|m| m.len()).unwrap_or(0);
+    let mtime = if link {
+        fs::symlink_metadata(disk)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    } else {
+        disk_mtime_unix(disk)
+    };
+    entry_selection_accepts(name, is_dir, size, mtime)
 }
 
 /// Size for -sl/-sm: like parse_size but 0 is allowed.
@@ -1425,17 +1441,23 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             "unknown command {cmd0} (to convert an archive to SFX use: s <archive>)"
         )));
     }
-    // Selection switches only affect archiving; refuse them elsewhere
-    // instead of silently ignoring an explicit filter.
+    // Selection switches: -x/-n/-sl/-sm/-ta/-tb/-tn/-to also filter
+    // extraction and testing; -ap/-ed/-tl are archiving-only. Refuse
+    // them elsewhere instead of silently ignoring an explicit filter.
     if selection_switches_active()
         && !matches!(
             args[0].as_str(),
             "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
                 | "sfx" | "s"
         )
+        && !(extract_selection_active()
+            && !["RUSTAR_AP", "RUSTAR_ED", "RUSTAR_TL"]
+                .iter()
+                .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
+            && matches!(args[0].as_str(), "x" | "extract" | "e" | "t" | "test"))
     {
         return Err(bad(
-            "-x/-n/-sl/-sm/-ta/-tb/-tn/-to/-ap/-ed/-tl only apply when archiving (a/m/u/f)",
+            "-x/-n/-sl/-sm/-ta/-tb/-tn/-to apply when archiving (a/m/u/f), extracting (x/e) or testing (t); -ap/-ed/-tl only when archiving",
         ));
     }
     match args[0].as_str() {
@@ -5332,6 +5354,29 @@ pub fn test(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return with_archive(path, test);
     }
+    if extract_selection_active() {
+        // Test only entries passing -x/-n/-sl/-sm/-ta/-tb/-tn/-to,
+        // streaming each by index (CRC verified by the copy paths).
+        let infos = list_entry_infos(path)?;
+        let mut stats = Stats::default();
+        let mut files = 0usize;
+        for e in infos.iter().filter(|e| {
+            !e.is_dir && entry_selection_accepts(&e.name, e.is_dir, e.size, e.mtime)
+        }) {
+            files += 1;
+            match copy_entry_by_index(path, e.index, &mut io::sink()) {
+                Ok(_) => stats.ok += 1,
+                Err(err) => stats.fail(&e.name, &err),
+            }
+        }
+        if files == 0 {
+            return Err(bad("no entries match the selection switches"));
+        }
+        stats.finish("test")?;
+        println!("{}: OK ({files} files)", path.display());
+        let _ = io::stdout().flush();
+        return Ok(());
+    }
     match detect(path)? {
         Format::Zip => {
             // Test every central-directory record, duplicates included.
@@ -9190,16 +9235,26 @@ fn filter_matches(filter: &str, name: &str) -> bool {
 /// Extract only entries matching `filters` (glob/substring, folder
 /// prefix matches its contents). Empty filters = full extract.
 fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[String]) -> io::Result<()> {
-    if filters.is_empty() {
+    if filters.is_empty() && !extract_selection_active() {
         return extract(path, dest, keep_paths);
     }
     let infos = list_entry_infos(path)?;
     let selected: Vec<&EntryInfo> = infos
         .iter()
-        .filter(|e| filters.iter().any(|f| filter_matches(f, &e.name)))
+        .filter(|e| {
+            (filters.is_empty() || filters.iter().any(|f| filter_matches(f, &e.name)))
+                && entry_selection_accepts(&e.name, e.is_dir, e.size, e.mtime)
+        })
         .collect();
     if selected.is_empty() {
-        return Err(bad(&format!("no entries match {}", filters.join(", "))));
+        return Err(bad(&format!(
+            "no entries match {}",
+            if filters.is_empty() {
+                "the selection switches".to_string()
+            } else {
+                filters.join(", ")
+            }
+        )));
     }
     fs::create_dir_all(&dest)
         .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
@@ -9244,7 +9299,7 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
                 Err(_) => {}
             }
             let mut out = create_new_file(&target)?;
-            let copied = copy_entry_to_writer(path, &entry.name, &mut out);
+            let copied = copy_entry_by_index(path, entry.index, &mut out);
             drop(out);
             if let Err(e) = copied {
                 let _ = fs::remove_file(&target);
@@ -11191,6 +11246,15 @@ mod tests {
         assert!(!selection_mask_matches("*.tmp", "a.txt"));
         assert!(selection_mask_matches("زیرپوشه", "زیرپوشه/فایل.bin"));
         assert!(selection_mask_matches("سلام*", "درخت/سلام دنیا.txt"));
+        // Extract-side selection predicate over entry metadata.
+        env::set_var("RUSTAR_XCL", "*.tmp");
+        env::set_var("RUSTAR_SM", "100");
+        assert!(!entry_selection_accepts("درخت/فایل.tmp", false, 5000, 0));
+        assert!(!entry_selection_accepts("درخت/سلام.txt", false, 50, 0));
+        assert!(entry_selection_accepts("درخت/سلام.txt", false, 5000, 0));
+        assert!(entry_selection_accepts("درخت/", true, 0, 0));
+        env::remove_var("RUSTAR_XCL");
+        env::remove_var("RUSTAR_SM");
         // -ep2/-ep3 stored names and -ep3 restore targets.
         let full = full_path_name(Path::new("/tmp/سلام/فایل.txt"), 3);
         assert!(full.ends_with("tmp/سلام/فایل.txt"), "{full}");
