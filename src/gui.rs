@@ -1381,6 +1381,7 @@ impl App {
             ("RUSTAR_SC_G", None),
             ("RUSTAR_SC_L", None),
             ("RUSTAR_SC_C", None),
+            ("RUSTAR_EN", None),
             ("RUSTAR_UPDATE", None),
         ];
         for (k, v) in extra {

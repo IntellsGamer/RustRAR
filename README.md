@@ -159,6 +159,10 @@ uncompressed contents plus a combined digest.
   it, `*` in the name is replaced, `NN` picks the first unused
   number; default format `YYYYMMDDHHMMSS`). The Backup tab's name
   mask (%Y %M %D %H %N %S) is applied by both GUIs.
+- No end block: `-en` omits the RAR end-of-archive block when
+  archiving or updating (readers stop at EOF on a block boundary).
+  RAR only; refused with volumes, `-rr`, and `-z`, where trailing
+  records depend on the end block.
 
 ## License and assets
 
@@ -176,4 +180,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.4.0.
+Version 3.5.0.

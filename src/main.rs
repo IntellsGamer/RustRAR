@@ -265,6 +265,7 @@ fn usage() {
         ("ds", "Disable name sort while adding to a solid archive"),
         ("dw", "Wipe files after archiving"),
         ("ed", "Do not add empty directories"),
+        ("en", "Do not add end of archive block (RAR)"),
         ("ep", "Exclude paths from names"),
         ("ep1", "Exclude base directory from names"),
         ("ep2", "Expand paths to full"),
@@ -768,7 +769,7 @@ fn selection_switches_active() -> bool {
 fn archiving_switches_active() -> bool {
     [
         "RUSTAR_DF", "RUSTAR_DELETE_MODE", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS",
-        "RUSTAR_AS", "RUSTAR_DS",
+        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN",
     ]
         .iter()
         .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
@@ -902,6 +903,10 @@ fn ai_active() -> bool {
 
 fn oh_active() -> bool {
     env::var("RUSTAR_OH").is_ok_and(|v| v == "1")
+}
+
+fn en_active() -> bool {
+    env::var("RUSTAR_EN").is_ok_and(|v| v == "1")
 }
 
 /// -ver[n]: file version control. When an archiving update replaces
@@ -2061,7 +2066,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -2283,6 +2288,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-en" {
+            env::set_var("RUSTAR_EN", "1");
         } else if a == "-ed" {
             env::set_var("RUSTAR_ED", "1");
         } else if a == "-tl" {
@@ -2522,6 +2529,14 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         return Err(bad(
             "-oh only applies when archiving (a/m/u/f); hard-link entries are recreated on extraction by default (-ol- skips them)",
         ));
+    }
+    if en_active()
+        && !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+        )
+    {
+        return Err(bad("-en only applies when archiving a RAR archive (a/m/u/f)"));
     }
     if env::var("RUSTAR_AD").is_ok_and(|v| v == "1") {
         if env::var("RUSTAR_SO").is_ok_and(|v| v == "1") {
@@ -5710,6 +5725,20 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
             return Err(bad("-ms cannot be combined with --method=lzma2 (manual LZMA writer has no per-entry store)"));
         }
     }
+    if en_active() {
+        if !is_rar {
+            return Err(bad("-en (no end of archive block) is only supported for RAR archives"));
+        }
+        if volume_size().is_some() {
+            return Err(bad("-en cannot be combined with volumes (-v)"));
+        }
+        if env::var("RUSTAR_RR").is_ok_and(|v| v != "0") {
+            return Err(bad("-en cannot be combined with -rr (the recovery record follows the end block)"));
+        }
+        if comment_requested() {
+            return Err(bad("-en cannot be combined with -z (the comment service header is placed before the end block)"));
+        }
+    }
     if oh_active() && !is_rar && !is_tar_name(&name) {
         // ZIP/7z have no hard-link entry type; storing copies would
         // silently ignore -oh, so refuse instead.
@@ -7614,10 +7643,11 @@ fn zip_entry<'a>(z: &'a mut zip::ZipArchive<OffsetFile>, i: usize) -> io::Result
 // ---- RAR ----
 
 
-/// Walk RAR block headers to verify the end-of-archive block exists.
-/// UnRAR silently stops at EOF, so a truncated archive that lost only
-/// trailing entries (e.g. empty dirs / recovery record) would otherwise
-/// report success. Skipped for multi-volume parts and encrypted headers.
+/// Walk RAR block headers to verify the archive ends cleanly: either
+/// an end-of-archive block, or EOF exactly on a block boundary (the
+/// -en form, which omits the end block). A truncation inside a block
+/// or its data still fails. Skipped for multi-volume parts and
+/// encrypted headers.
 fn rar_check_complete(path: &Path) -> io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let multipart = name.contains(".part") || {
@@ -7649,10 +7679,15 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
     if magic_len >= 8 && &magic == b"Rar!\x1a\x07\x01\x00" {
         // RAR5
         let mut pos = 8u64;
+        let mut seen_block = false;
         loop {
             if pos >= file_len {
+                if seen_block && pos == file_len {
+                    return Ok(()); // -en: EOF on a block boundary
+                }
                 return Err(bad("truncated RAR archive (missing end block)"));
             }
+            seen_block = true;
             // Header: CRC32 + size vint + header bytes (bounded).
             let mut prefix = [0u8; 14];
             let want = ((file_len - pos).min(14)) as usize;
@@ -7695,10 +7730,15 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
     } else if magic_len >= 7 && &magic[..7] == b"Rar!\x1a\x07\x00" {
         // RAR4
         let mut pos = 7u64;
+        let mut seen_block = false;
         loop {
+            if pos == file_len && seen_block {
+                return Ok(()); // -en form
+            }
             if pos + 7 > file_len {
                 return Err(bad("truncated RAR archive (missing end block)"));
             }
+            seen_block = true;
             let mut head = [0u8; 11];
             let want = ((file_len - pos).min(11)) as usize;
             read_at(&mut file, pos, &mut head[..want])?;
@@ -11924,6 +11964,14 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
             "-oh hard links are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
         ));
     }
+    if en_active() && !ends_with_ci(&name, ".rar") {
+        return Err(bad("-en (no end of archive block) is only supported for RAR archives"));
+    }
+    if en_active()
+        && (env::var("RUSTAR_RR").is_ok_and(|v| v != "0") || comment_requested())
+    {
+        return Err(bad("-en cannot be combined with -rr or -z"));
+    }
     if is_zip_name(&name) {
         return update_zip(archive, inputs, freshen_only);
     }
@@ -11971,7 +12019,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     } else {
         0
     };
-    if incoming.is_empty() && stale_count == 0 {
+    if incoming.is_empty() && stale_count == 0 && !en_active() {
         println!("{} is already up to date", archive.display());
         return Ok(());
     }
@@ -13389,10 +13437,13 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 }
             }
         }
-        // End header: type 5, end flags 0 (no more volumes).
-        let mut end_body = Vec::new();
-        write_vint(&mut end_body, 0);
-        out.write_all(&rar5_block(5, 0, None, None, &end_body))?;
+        if !en_active() {
+            // End header: type 5, end flags 0 (no more volumes).
+            // -en omits it, as WinRAR does; readers stop at EOF.
+            let mut end_body = Vec::new();
+            write_vint(&mut end_body, 0);
+            out.write_all(&rar5_block(5, 0, None, None, &end_body))?;
+        }
         out.flush()
     })();
     if let Err(e) = result {
@@ -14301,12 +14352,24 @@ mod tests {
             link_target: None,
             hard_link: None,
         };
-        create_rar5(&rar_path, &[mk(f1), mk(f2)]).unwrap();
+        create_rar5(&rar_path, &[mk(f1.clone()), mk(f2)]).unwrap();
         let infos = list_entry_infos(&rar_path).unwrap();
         assert_eq!(infos.len(), 2);
         let mut out = Vec::new();
         copy_entry_by_index(&rar_path, infos[1].index, &mut out).unwrap();
         assert_eq!(out, b"second-duplicate");
+
+        // -en: no end block, still lists/tests clean at EOF boundary,
+        // and is exactly the end-block size smaller.
+        env::set_var("RUSTAR_EN", "1");
+        let en_path = dir.join("en.rar");
+        create_rar5(&en_path, &[mk(f1.clone())]).unwrap();
+        env::remove_var("RUSTAR_EN");
+        assert!(rar_check_complete(&en_path).is_ok());
+        assert_eq!(list_entry_infos(&en_path).unwrap().len(), 1);
+        let plain_path = dir.join("plain.rar");
+        create_rar5(&plain_path, &[mk(f1)]).unwrap();
+        assert!(fs::metadata(&en_path).unwrap().len() < fs::metadata(&plain_path).unwrap().len());
 
         // Single-stream format: index 0 is the one entry.
         let gz_path = dir.join("one.txt.gz");
