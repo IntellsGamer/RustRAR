@@ -5673,8 +5673,9 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
     }
 }
 
-/// Relaunch self with mesa\ first on PATH so opengl32.dll resolves to
-/// Mesa. Returns true when the child was spawned.
+/// Relaunch self from a staging folder with Mesa DLLs beside the exe
+/// copy, so opengl32.dll resolves to Mesa. PATH does not work: the
+/// loader finds System32 opengl32 first. Returns true when spawned.
 fn relaunch_with_mesa(archive: &Option<PathBuf>) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let Some(dir) = exe.parent() else { return false };
@@ -5682,11 +5683,24 @@ fn relaunch_with_mesa(archive: &Option<PathBuf>) -> bool {
     if !mesa.join("opengl32.dll").exists() {
         return false;
     }
-    let path = std::env::var("PATH").unwrap_or_default();
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.env("RUSTRAR_MESA", "1")
-        .env("GALLIUM_DRIVER", "llvmpipe")
-        .env("PATH", format!("{};{}", mesa.display(), path));
+    let stage = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustRAR-mesa");
+    if std::fs::create_dir_all(&stage).is_err() {
+        return false;
+    }
+    let staged_exe = stage.join("rustrar.exe");
+    if std::fs::copy(&exe, &staged_exe).is_err() {
+        return false;
+    }
+    for dll in ["opengl32.dll", "libgallium_wgl.dll", "libglapi.dll"] {
+        if std::fs::copy(mesa.join(dll), stage.join(dll)).is_err() {
+            return false;
+        }
+    }
+    let mut cmd = std::process::Command::new(&staged_exe);
+    cmd.env("RUSTRAR_MESA", "1").env("GALLIUM_DRIVER", "llvmpipe");
     if let Some(a) = archive {
         cmd.arg(a);
     }
