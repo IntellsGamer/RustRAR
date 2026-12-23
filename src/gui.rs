@@ -3875,6 +3875,7 @@ impl App {
                     }
                 });
                 ui.separator();
+                if self.settings_tab == 0 {
                 egui::Grid::new("settings_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -3969,8 +3970,8 @@ impl App {
                         ui.end_row();
                     });
 
-                ui.separator();
-                // Tab-specific controls (every tab changes real state).
+                }
+                // Tab pages replace each other, never append below.
                 match self.settings_tab {
                     0 => {
                         if ui
@@ -4766,6 +4767,7 @@ impl App {
                     }
                 });
                 ui.separator();
+                if self.add_tab == 0 {
                 ui.horizontal(|ui| {
                     ui.label("Archive name");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4856,7 +4858,8 @@ impl App {
                         self.show_settings = true;
                     }
                 });
-                // Tab-specific controls.
+                }
+                // Tab-specific controls replace General, never append.
                 match self.add_tab {
                     1 => {
                         ui.separator();
@@ -5318,6 +5321,7 @@ impl App {
                     }
                 });
                 ui.separator();
+                if self.extract_tab == 0 {
                 ui.label("Destination path (will be created if does not exist)");
                 ui.horizontal(|ui| {
                     ui.add(
@@ -5381,8 +5385,8 @@ impl App {
                         ui.label(&self.extract_dest);
                     });
                 });
+                }
                 if self.extract_tab == 1 {
-                    ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Default extract folder:");
                         if ui
@@ -5401,7 +5405,6 @@ impl App {
                         }
                     });
                 } else if self.extract_tab == 2 {
-                    ui.separator();
                     if ui
                         .checkbox(&mut self.wipe_temp, "Wipe temp files before deleting")
                         .changed()
