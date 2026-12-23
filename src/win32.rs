@@ -5904,6 +5904,8 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
                         "1"
                     }),
                 ),
+                ("RUSTAR_OL", None),
+                ("RUSTAR_OP", None),
             ]);
             let mut password_guard = opts
                 .password
@@ -8235,6 +8237,8 @@ fn create_from_add(
                 ("RUSTAR_SI", None),
                 ("RUSTAR_SO", None),
                 ("RUSTAR_C_OFF", None),
+                ("RUSTAR_OL", None),
+                ("RUSTAR_OP", None),
                 ("RUSTAR_SFX", None),
                 ("RUSTAR_FORCE", Some(if force { "1" } else { "0" })),
             ]);

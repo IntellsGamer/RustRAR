@@ -265,6 +265,8 @@ fn usage() {
         ("mt<threads>", "Set the number of threads"),
         ("n<mask>", "Include only files matching mask (@file = list)"),
         ("o[+|-]", "Set the overwrite mode"),
+        ("ol[a|-]", "Process symbolic links as links [absolute paths|skip links]"),
+        ("op<path>", "Set output path for extracted files"),
         ("or", "Rename files automatically"),
         ("p[password]", "Set password"),
         ("r[-]", "Recurse subdirectories [-r- disables]"),
@@ -592,6 +594,108 @@ fn validate_si_name(name: &str) -> io::Result<String> {
 
 fn stdin_switch_active() -> bool {
     env::var("RUSTAR_SI").is_ok_and(|v| !v.is_empty())
+}
+
+/// -ol / -ola / -ol-: symbolic-link handling. Archiving: -ol/-ola
+/// store links as links in every format (default: only RAR/TAR,
+/// ZIP/7z follow them); -ol- skips links instead of following them.
+/// Extracting: -ol creates link entries whose target is relative
+/// and stays inside the destination (default: only RAR does this,
+/// ZIP/7z/TAR link entries are skipped); -ola creates them exactly
+/// as written, absolute targets included; -ol- skips every link.
+fn ol_mode() -> Option<String> {
+    env::var("RUSTAR_OL").ok().filter(|v| !v.is_empty())
+}
+
+/// May link entries be created on extraction? `default` is the
+/// no-switch behavior of the format being extracted.
+fn extract_links_allowed(default: bool) -> bool {
+    match ol_mode().as_deref() {
+        Some("skip") => false,
+        Some("link") | Some("abs") => true,
+        _ => default,
+    }
+}
+
+/// A link target that cannot point outside the destination: relative,
+/// no `..` component, no drive/UNC prefix. (Stricter than necessary
+/// for `a/../b`, matching the existing RAR extraction rule.)
+fn link_target_safe(link: &str) -> bool {
+    if link.is_empty() || link.starts_with(['/', '\\']) {
+        return false;
+    }
+    let bytes = link.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return false; // Windows drive-absolute target
+    }
+    !link.split(['/', '\\']).any(|c| c == "..")
+}
+
+/// May this link target be created as written? -ola is the explicit
+/// opt-in for absolute/escaping targets; every other mode (including
+/// the RAR default) requires a safe relative target.
+fn link_target_allowed(link: &str) -> bool {
+    ol_mode().as_deref() == Some("abs") || link_target_safe(link)
+}
+
+/// Create a symbolic link at `target` pointing to `link` (as written).
+/// Windows needs the file/dir distinction (and usually a privilege);
+/// other non-Unix platforms get a plain file holding the target text,
+/// matching the existing RAR fallback.
+fn create_symlink(link: &str, target: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(link, target)
+    }
+    #[cfg(windows)]
+    {
+        let resolved = target
+            .parent()
+            .map(|p| p.join(link))
+            .unwrap_or_else(|| PathBuf::from(link));
+        if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(link, target)
+        } else {
+            std::os::windows::fs::symlink_file(link, target)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut out = create_new_file(target)?;
+        out.write_all(link.as_bytes())
+    }
+}
+
+/// Create an extracted symlink at `target` (already claimed against
+/// duplicates). The target-safety check runs before resolve_target,
+/// so an unsafe link never deletes an existing file under -o+.
+/// Ok(false) = skipped (unsafe target or -o- existing file).
+fn finish_link_extract(
+    dest: &Path,
+    target: &Path,
+    link: &str,
+    name: &str,
+) -> io::Result<bool> {
+    if !link_target_allowed(link) {
+        println!("skipping unsafe symlink {name} -> {link}");
+        return Ok(false);
+    }
+    let Some(target) = resolve_target(target)? else {
+        return Ok(false);
+    };
+    ensure_no_symlink_escape(dest, &target)?;
+    create_symlink(link, &target)?;
+    println!("{}", target.display());
+    Ok(true)
+}
+
+/// Entry content source for writers that store content bytes: a link
+/// entry's content is its target path, never the followed file.
+fn entry_source(entry: &CollectEntry) -> io::Result<Box<dyn Read>> {
+    match &entry.link_target {
+        Some(target) => Ok(Box::new(io::Cursor::new(target.clone().into_bytes()))),
+        None => Ok(Box::new(File::open(&entry.disk)?)),
+    }
 }
 
 /// Materialize -si stdin into a private temp file (streamed, never
@@ -1403,7 +1507,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-id", "-ilog", "-ri", "-w", "-si"]
+                    | "-ol" | "-ola" | "-ol-"
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-id", "-ilog", "-ri", "-w", "-si", "-op"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
@@ -1700,6 +1805,22 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad(&format!("-w work directory {path} is not a directory")));
             }
             env::set_var("RUSTAR_WORKDIR", path);
+        } else if a == "-ol" {
+            env::set_var("RUSTAR_OL", "link");
+        } else if a == "-ola" {
+            env::set_var("RUSTAR_OL", "abs");
+        } else if a == "-ol-" {
+            env::set_var("RUSTAR_OL", "skip");
+        } else if let Some(path) = a.strip_prefix("-op") {
+            // -op<path>: output directory for extracted files. The
+            // extraction operands then are entry filters only.
+            if path.is_empty() {
+                return Err(bad("-op needs a path, e.g. -opdest"));
+            }
+            if Path::new(path).is_file() {
+                return Err(bad(&format!("-op output path {path} is a file, not a directory")));
+            }
+            env::set_var("RUSTAR_OP", path);
         } else if a == "-o" || a == "-o+" {
             env::set_var("RUSTAR_OVERWRITE", "overwrite");
         } else if a == "-o-" {
@@ -1774,6 +1895,24 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         )
     {
         return Err(bad("-c- only applies when listing or showing archive info"));
+    }
+    // -op/-ol guards: refuse instead of silently ignoring.
+    if env::var("RUSTAR_OP").is_ok_and(|v| !v.is_empty()) {
+        if env::var("RUSTAR_SO").is_ok_and(|v| v == "1") {
+            return Err(bad("-op cannot be combined with -so (stdout has no output path)"));
+        }
+        if !matches!(args[0].as_str(), "x" | "extract" | "e") {
+            return Err(bad("-op only applies when extracting (x/e)"));
+        }
+    }
+    if ol_mode().is_some()
+        && !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+                | "sfx" | "s" | "x" | "extract" | "e" | "extract-here" | "extract-to"
+        )
+    {
+        return Err(bad("-ol/-ola/-ol- only apply when archiving (a/m/u/f) or extracting (x/e)"));
     }
     // Commands with attached parameters: rr[N], rv[N], i[par]=<str>,
     // s<module> (convert to SFX). Exact commands win in the match below.
@@ -3842,7 +3981,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                     }
                 }
             }
-            for rec in &records {
+            for (rec_index, rec) in records.iter().enumerate() {
                 check_cancel()?;
                 let name = rec.name.clone();
                 if !rec.is_dir {
@@ -3856,9 +3995,25 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                 let encrypted = rec.flags & 0x01 != 0 || rec.method == 99;
                 let result = (|| -> io::Result<bool> {
                     let ftype = rec.mode & 0o170000;
-                    if ftype == 0o120000
-                        || (ftype != 0 && ftype != 0o100000 && ftype != 0o040000)
-                    {
+                    if ftype == 0o120000 {
+                        // ZIP symlink: target is the entry content.
+                        // Default/-ol- skip it; -ol creates safe
+                        // relative links, -ola any target as written.
+                        if !extract_links_allowed(false) {
+                            println!("skipping link {name}");
+                            return Ok(false);
+                        }
+                        if rec.uncomp > 64 * 1024 {
+                            println!("skipping oversized symlink {name} ({} bytes)", rec.uncomp);
+                            return Ok(false);
+                        }
+                        let mut bytes = Vec::new();
+                        copy_entry_by_index(path, rec_index, &mut bytes)?;
+                        let link = String::from_utf8_lossy(&bytes).into_owned();
+                        let target = target_for(&dest, &name, keep_paths, false)?;
+                        return finish_link_extract(&dest, &target, &link, &name);
+                    }
+                    if ftype != 0 && ftype != 0o100000 && ftype != 0o040000 {
                         println!("skipping special file {name}");
                         return Ok(false);
                     }
@@ -3930,7 +4085,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                 check_cancel()?;
                 let name = entry.name().to_string();
                 let mode = if entry.has_windows_attributes {
-                    (entry.windows_attributes >> 16) & 0o7777
+                    entry.windows_attributes >> 16
                 } else { 0 };
                 let mtime = if entry.has_last_modified_date {
                     ((entry.last_modified_date().to_raw() / 10_000_000).saturating_sub(11644473600)) as i64
@@ -3949,6 +4104,22 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                             dir_modes_ref.push((target, mode, mtime));
                         }
                         copy_cancel(r, &mut io::sink())?;
+                    } else if mode & 0o170000 == 0o120000 {
+                        // 7z symlink: target is the entry content.
+                        if !extract_links_allowed(false) {
+                            println!("skipping link {name}");
+                            copy_cancel(r, &mut io::sink())?;
+                            return Ok(false);
+                        }
+                        if entry.size() > 64 * 1024 {
+                            println!("skipping oversized symlink {name} ({} bytes)", entry.size());
+                            copy_cancel(r, &mut io::sink())?;
+                            return Ok(false);
+                        }
+                        let mut bytes = Vec::new();
+                        copy_cancel(r, &mut bytes)?;
+                        let link = String::from_utf8_lossy(&bytes).into_owned();
+                        return finish_link_extract(dest_ref, &target, &link, &name);
                     } else {
                         let Some(target) = resolve_target(&target)? else {
                             copy_cancel(r, &mut io::sink())?;
@@ -4001,9 +4172,34 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                 };
                 let name = decode_raw_name(&e.path_bytes());
                 let etype = e.header().entry_type();
-                if etype.is_symlink() || etype.is_hard_link() {
+                if etype.is_hard_link() {
+                    // Hard links are -oh territory; never created here.
                     println!("skipping link {name}");
                     stats.skipped += 1;
+                    continue;
+                }
+                if etype.is_symlink() {
+                    if !extract_links_allowed(false) {
+                        println!("skipping link {name}");
+                        stats.skipped += 1;
+                        continue;
+                    }
+                    let link = e
+                        .link_name_bytes()
+                        .map(|b| decode_raw_name(&b))
+                        .unwrap_or_default();
+                    let result = (|| -> io::Result<bool> {
+                        let target = target_for(&dest, &name, keep_paths, false)?;
+                        if !claim_target(&mut seen_targets, &target, &name) {
+                            return Ok(false);
+                        }
+                        finish_link_extract(&dest, &target, &link, &name)
+                    })();
+                    match result {
+                        Ok(true) => stats.ok += 1,
+                        Ok(false) => stats.skipped += 1,
+                        Err(err) => stats.fail(&name, &err),
+                    }
                     continue;
                 }
                 if !etype.is_file() && !etype.is_dir() {
@@ -4187,7 +4383,13 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
     let archive_abs = canonical_or_abs(archive);
     let archive_file_name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // RAR5 and TAR store symlinks as links; ZIP/7z follow them.
-    let preserve_links = ends_with_ci(&archive_file_name, ".rar") || is_tar_name(&archive_file_name);
+    // -ol/-ola store links as links in every format; -ol- skips
+    // links entirely instead of following them.
+    let skip_links = ol_mode().as_deref() == Some("skip");
+    let preserve_links = !skip_links
+        && (matches!(ol_mode().as_deref(), Some("link") | Some("abs"))
+            || ends_with_ci(&archive_file_name, ".rar")
+            || is_tar_name(&archive_file_name));
     let mut out: Vec<CollectEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -4267,7 +4469,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            (0o777, mtime)
+            // Full symlink mode: ZIP/7z encode the type in the mode
+            // bits; TAR/RAR mask to permissions and add their own.
+            (0o120777, mtime)
         } else {
             (disk_mode(&disk), disk_mtime_unix(&disk))
         };
@@ -4306,6 +4510,10 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                 };
                 let meta = fs::symlink_metadata(&child)?;
                 if meta.file_type().is_symlink() {
+                    if ol_mode().as_deref() == Some("skip") {
+                        eprintln!("warning: skipping symlink (-ol-): {}", child.display());
+                        continue;
+                    }
                     if preserve_links {
                         let target = fs::read_link(&child)
                             .map(|t| t.to_string_lossy().into_owned())
@@ -4369,6 +4577,10 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         let meta = fs::symlink_metadata(p)
             .map_err(|_| bad(&format!("input not found: {input}")))?;
         let name = archive_name_for(p, input);
+        if meta.file_type().is_symlink() && skip_links {
+            eprintln!("warning: skipping symlink (-ol-): {input}");
+            continue;
+        }
         if meta.file_type().is_symlink() && preserve_links {
             let target = fs::read_link(p)
                 .map(|t| t.to_string_lossy().into_owned())
@@ -4908,7 +5120,13 @@ fn zip_entry_options<'a>(
     // the crate adds the ZIP64 EOCD itself for counts/offsets.
     let large = !entry.is_dir
         && fs::metadata(&entry.disk).map(|m| m.len() >= 0xFFFF_FFFF).unwrap_or(false);
-    let options = base.unix_permissions(entry.mode & 0o7777).large_file(large);
+    let options = base
+        .unix_permissions(if entry.link_target.is_some() {
+            0o120777
+        } else {
+            entry.mode & 0o7777
+        })
+        .large_file(large);
     match zip::DateTime::try_from((date, time)) {
         Ok(dt) => options.last_modified_time(dt),
         Err(_) => options,
@@ -4928,8 +5146,10 @@ fn create_zip_parallel(
     let method_ok = matches!(method().as_deref(), None | Some("deflate") | Some("store"));
     if workers <= 1 || password().is_some() || !method_ok || entries.len() < 2
         || env::var("RUSTAR_MS").is_ok_and(|v| !v.is_empty())
+        || entries.iter().any(|e| e.link_target.is_some())
     {
-        // -ms needs per-entry methods; sequential writer handles it.
+        // -ms needs per-entry methods and link entries store their
+        // target as content; the sequential writer handles both.
         return Ok(false);
     }
     // ZIP64 territory: sequential writer handles it; parallel writer
@@ -5369,7 +5589,7 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 let stream = xz2::stream::Stream::new_lzma_encoder(&options)
                     .map_err(io::Error::other)?;
                 let raw = CrcReader {
-                    inner: File::open(&entry.disk)?,
+                    inner: entry_source(entry)?,
                     table: crc32_table(),
                     crc: 0xFFFF_FFFF,
                     read: 0,
@@ -5550,6 +5770,53 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     Ok(())
 }
 
+/// The zip crate masks unix_permissions to 0o777 and stamps regular
+/// file type bits, so it cannot write a symlink entry. After it
+/// finishes, patch the central-directory external attributes of the
+/// link entries to the full symlink mode (content is already the
+/// target path). Local headers carry no mode, so nothing else moves.
+fn patch_zip_link_modes(archive: &Path, entries: &[&CollectEntry]) -> io::Result<()> {
+    let links: HashSet<&[u8]> = entries
+        .iter()
+        .filter(|e| e.link_target.is_some())
+        .map(|e| e.name.as_bytes())
+        .collect();
+    if links.is_empty() {
+        return Ok(());
+    }
+    let eocd = parse_zip_eocd(archive)
+        .ok_or_else(|| bad("cannot patch ZIP link modes: no end of central directory"))?;
+    let mut f = OpenOptions::new().read(true).write(true).open(archive)?;
+    let mut pos = eocd.offset + eocd.cd_off;
+    let cd_end = pos + eocd.cd_size;
+    let mut patched = 0usize;
+    while pos + 46 <= cd_end {
+        let mut hdr = [0u8; 46];
+        read_exact_at(&mut f, pos, &mut hdr)?;
+        if &hdr[0..4] != b"PK\x01\x02" {
+            return Err(bad("cannot patch ZIP link modes: bad central directory"));
+        }
+        let name_len = u16::from_le_bytes([hdr[28], hdr[29]]) as u64;
+        let extra_len = u16::from_le_bytes([hdr[30], hdr[31]]) as u64;
+        let comment_len = u16::from_le_bytes([hdr[32], hdr[33]]) as u64;
+        let mut name = vec![0u8; name_len as usize];
+        read_exact_at(&mut f, pos + 46, &mut name)?;
+        if links.contains(name.as_slice()) {
+            f.seek(SeekFrom::Start(pos + 38))?;
+            f.write_all(&(0o120777u32 << 16).to_le_bytes())?;
+            patched += 1;
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    if patched != links.len() {
+        return Err(bad(&format!(
+            "cannot patch ZIP link modes: {patched} of {} link entries found",
+            links.len()
+        )));
+    }
+    f.flush()
+}
+
 fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     // LZMA streams through the manual writer (ZIP64 + WinZip AES-256
     // included); the zip crate cannot write LZMA entries.
@@ -5578,6 +5845,12 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
         }
         if entry.is_dir {
             zip.add_directory(&entry.name, options).map_err(io::Error::other)?;
+        } else if let Some(target) = &entry.link_target {
+            // ZIP symlink: target path as content; the symlink mode
+            // bits are patched into the central directory afterwards
+            // (the crate masks unix_permissions to 0o777).
+            zip.start_file(&entry.name, options).map_err(io::Error::other)?;
+            zip.write_all(target.as_bytes())?;
         } else {
             zip.start_file(&entry.name, options).map_err(io::Error::other)?;
             let mut f = File::open(&entry.disk)?;
@@ -5585,6 +5858,7 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
         }
     }
     zip.finish().map_err(io::Error::other)?;
+    patch_zip_link_modes(archive, &entries.iter().collect::<Vec<_>>())?;
     println!("created {}", archive.display());
     Ok(())
 }
@@ -5627,7 +5901,14 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         e.is_directory = entry.is_dir;
         e.has_stream = !entry.is_dir;
         e.has_windows_attributes = true;
-        e.windows_attributes = ((entry.mode & 0o7777) << 16) | if entry.is_dir { 0x10 } else { 0 };
+        // Link entries carry the full symlink mode in the high bits
+        // and the target path as content (see entry_source).
+        e.windows_attributes = ((if entry.link_target.is_some() {
+            0o120777
+        } else {
+            entry.mode & 0o7777
+        }) << 16)
+            | if entry.is_dir { 0x10 } else { 0 };
         if entry.mtime > 0 {
             // Preserve the source/staged mtime, not the staging time.
             e.has_last_modified_date = true;
@@ -5651,7 +5932,7 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             let block_entries: Vec<_> = files.iter().map(|e| make_entry(e)).collect();
             let mut readers = Vec::new();
             for entry in &files {
-                readers.push(sevenz_rust::SourceReader::new(File::open(&entry.disk)?));
+                readers.push(sevenz_rust::SourceReader::new(entry_source(entry)?));
             }
             writer
                 .push_archive_entries(block_entries, sevenz_rust::SeqReader::new(readers))
@@ -5664,7 +5945,7 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             if entry.is_dir {
                 writer.push_archive_entry::<&[u8]>(e, None).map_err(io::Error::other)?;
             } else {
-                writer.push_archive_entry(e, Some(File::open(&entry.disk)?)).map_err(io::Error::other)?;
+                writer.push_archive_entry(e, Some(entry_source(entry)?)).map_err(io::Error::other)?;
             }
         }
     }
@@ -5917,6 +6198,11 @@ pub struct EntryInfo {
     pub crc: Option<u32>,
     pub mode: u32,
     pub mtime: i64,
+    /// Symlink/hard-link target when the format stores it in the
+    /// header (TAR, RAR5 redirection). ZIP/7z store it as entry
+    /// content instead: mode carries the symlink type bits and
+    /// link_target stays None until the content is read.
+    pub link_target: Option<String>,
 }
 
 impl EntryInfo {
@@ -5931,6 +6217,7 @@ impl EntryInfo {
             crc: None,
             mode: 0,
             mtime: 0,
+            link_target: None,
         }
     }
 }
@@ -6020,6 +6307,7 @@ fn list_entry_infos_inner(
                     crc: Some(r.crc),
                     mode: r.mode,
                     mtime: r.mtime,
+                    link_target: None,
                 });
             }
         }
@@ -6071,12 +6359,15 @@ fn list_entry_infos_inner(
                     packed: Some(entry.compressed_size),
                     modified: if mtime > 0 { fmt_unix_time(mtime as u64) } else { String::new() },
                     crc: None,
+                    // Full mode incl. type bits (symlink detection);
+                    // permission-only consumers mask with 0o7777.
                     mode: if entry.has_windows_attributes {
-                        (entry.windows_attributes >> 16) & 0o7777
+                        entry.windows_attributes >> 16
                     } else {
                         0
                     },
                     mtime,
+                    link_target: None,
                 });
             }
         }
@@ -6085,33 +6376,50 @@ fn list_entry_infos_inner(
             for (index, e) in ar.entries()?.enumerate() {
                 let e = e?;
                 let mtime = e.header().mtime().unwrap_or(0) as i64;
+                let etype = e.header().entry_type();
+                let perm = e.header().mode().unwrap_or(0) & 0o7777;
                 out.push(EntryInfo {
                     index,
                     name: decode_raw_name(&e.path_bytes()),
                     size: e.size(),
-                    is_dir: e.header().entry_type().is_dir(),
+                    is_dir: etype.is_dir(),
                     packed: None,
                     modified: fmt_unix_time(mtime.max(0) as u64),
                     crc: None,
-                    mode: e.header().mode().unwrap_or(0),
+                    // Type bits for links so filtered extraction can
+                    // tell a symlink (mode 0o120000) from a hard link
+                    // (regular type + header link target).
+                    mode: if etype.is_symlink() {
+                        0o120000 | perm
+                    } else if etype.is_hard_link() {
+                        0o100000 | perm
+                    } else {
+                        perm
+                    },
                     mtime,
+                    link_target: e
+                        .link_name_bytes()
+                        .map(|b| decode_raw_name(&b)),
                 });
             }
         }
         Format::Rar => {
             rar_check_complete(path)?;
+            let link_targets = rar5_link_targets(path);
             let archive = rar_open_listing(path)?;
             for (index, e) in archive.into_iter().enumerate() {
                 let e = e.map_err(io::Error::other)?;
+                let name = decode_raw_name(&os_bytes(e.filename.as_os_str())).replace('\\', "/");
                 out.push(EntryInfo {
                     index,
-                    name: decode_raw_name(&os_bytes(e.filename.as_os_str())).replace('\\', "/"),
+                    link_target: link_targets.get(&name).cloned(),
+                    name,
                     size: e.unpacked_size,
                     is_dir: e.is_directory(),
                     packed: None,
                     modified: fmt_dos_time((e.file_time & 0xffff) as u16, (e.file_time >> 16) as u16),
                     crc: Some(e.file_crc),
-                    mode: rar_mode(e.file_attr),
+                    mode: rar_full_mode(e.file_attr),
                     mtime: dos_to_unix((e.file_time & 0xffff) as u16, (e.file_time >> 16) as u16),
                 });
             }
@@ -6564,30 +6872,17 @@ fn rar_extract(
                             }
                             (None, None) => return Ok(false), // oversized, warned
                         };
+                        // RAR links extract by default; -ol- skips
+                        // them, -ola allows absolute targets.
+                        if !extract_links_allowed(true) {
+                            println!("skipping link {name}");
+                            return Ok(false);
+                        }
                         let target = target_for(dest, &name, keep_paths, false)?;
                         if !claim_target(seen_targets, &target, &name) {
                             return Ok(false);
                         }
-                        let Some(target) = resolve_target(&target)? else {
-                            return Ok(false);
-                        };
-                        ensure_no_symlink_escape(dest, &target)?;
-                        if link.is_empty()
-                            || Path::new(&link).is_absolute()
-                            || link.split(['/', '\\']).any(|c| c == "..")
-                        {
-                            println!("skipping unsafe symlink {name} -> {link}");
-                            return Ok(false);
-                        }
-                        #[cfg(unix)]
-                        std::os::unix::fs::symlink(&link, &target)?;
-                        #[cfg(not(unix))]
-                        {
-                            let mut out = create_new_file(&target)?;
-                            out.write_all(link.as_bytes())?;
-                        }
-                        println!("{}", target.display());
-                        Ok(true)
+                        finish_link_extract(dest, &target, &link, &name)
                     })();
                     match result {
                         Ok(true) => stats.ok += 1,
@@ -8555,7 +8850,7 @@ fn append_zip_entry(
         let result = (|| -> io::Result<(u32, u64, u64, Vec<u8>)> {
             let mut counting = CountingWriter { inner: tmp_file, written: 0 };
             let mut crc_reader = CrcReader {
-                inner: File::open(&entry.disk)?,
+                inner: entry_source(entry)?,
                 table: crc32_table(),
                 crc: 0xFFFF_FFFF,
                 read: 0,
@@ -8703,7 +8998,12 @@ fn append_zip_entry(
         let _ = fs::remove_file(tmp);
     }
     // Central directory record.
-    let ext_attrs: u32 = ((entry.mode & 0o7777) << 16) | if entry.is_dir { 0x10 } else { 0 };
+    let ext_attrs: u32 = ((if entry.link_target.is_some() {
+        0o120777
+    } else {
+        entry.mode & 0o7777
+    }) << 16)
+        | if entry.is_dir { 0x10 } else { 0 };
     let mut cd = Vec::with_capacity(46);
     cd.extend_from_slice(b"PK\x01\x02");
     cd.extend_from_slice(&((3u16 << 8) | version).to_le_bytes());
@@ -8958,7 +9258,7 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
                     let _ = zip.add_directory(&entry.name, options);
                 } else {
                     zip.start_file(&entry.name, options).map_err(io::Error::other)?;
-                    let mut f = File::open(&entry.disk)?;
+                    let mut f = entry_source(entry)?;
                     copy_cancel(&mut f, &mut zip)?;
                 }
             }
@@ -8966,6 +9266,7 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
                 zip.set_comment(String::from_utf8_lossy(&comment).into_owned());
             }
             zip.finish().map_err(io::Error::other)?;
+            patch_zip_link_modes(&tmp, &to_add)?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -9687,6 +9988,13 @@ fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
         // file data goes to stdout with no messages mixed in.
         return extract_to_stdout(archive, &rest);
     }
+    if let Ok(op) = env::var("RUSTAR_OP") {
+        if !op.is_empty() {
+            // -op<path>: the output directory comes from the switch,
+            // so every operand is an entry filter, never a destination.
+            return extract_filtered(archive, PathBuf::from(op), keep_paths, &rest);
+        }
+    }
     let (dest_dir, filters): (PathBuf, Vec<String>) = match rest.len() {
         0 => (PathBuf::from("."), Vec::new()),
         1 => {
@@ -9782,6 +10090,36 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
             }
             if !claim_target(&mut seen_targets, &target, &entry.name) {
                 return Ok(false);
+            }
+            if entry.link_target.is_some() && entry.mode & 0o170000 != 0o120000 {
+                // TAR hard link: -oh territory, never created here.
+                println!("skipping link {}", entry.name);
+                return Ok(false);
+            }
+            if entry.mode & 0o170000 == 0o120000 {
+                // Symlink entry: RAR extracts by default, other
+                // formats need -ol; -ol- skips, -ola allows absolute.
+                let default = matches!(detect(path)?, Format::Rar);
+                if !extract_links_allowed(default) {
+                    println!("skipping link {}", entry.name);
+                    return Ok(false);
+                }
+                let link = match &entry.link_target {
+                    Some(t) => t.clone(),
+                    None => {
+                        if entry.size > 64 * 1024 {
+                            println!(
+                                "skipping oversized symlink {} ({} bytes)",
+                                entry.name, entry.size
+                            );
+                            return Ok(false);
+                        }
+                        let mut bytes = Vec::new();
+                        copy_entry_by_index(path, entry.index, &mut bytes)?;
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
+                };
+                return finish_link_extract(&dest, &target, &link, &entry.name);
             }
             let Some(target) = resolve_target(&target)? else {
                 return Ok(false);
@@ -10077,9 +10415,15 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     link_target: None,
                 });
             } else if old.mode & 0o170000 == 0o120000 {
-                // Symlink entry: target is the entry content.
-                let target_bytes = read_entry_bytes(archive, &old.name)?;
-                let target = String::from_utf8_lossy(&target_bytes).into_owned();
+                // Symlink entry: header target (TAR/RAR5) or entry
+                // content (ZIP/7z, older RAR).
+                let target = match &old.link_target {
+                    Some(t) => t.clone(),
+                    None => {
+                        let target_bytes = read_entry_bytes(archive, &old.name)?;
+                        String::from_utf8_lossy(&target_bytes).into_owned()
+                    }
+                };
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&target, &staged)?;
                 #[cfg(not(unix))]
@@ -12250,6 +12594,50 @@ mod tests {
         bytes[cd + 9] ^= 0xFF; // central flags high byte
         fs::write(&flip_path, &bytes).unwrap();
         assert!(zip_cd_records(&flip_path).is_err());
+
+        // -ol link-target safety: relative inside targets only,
+        // unless -ola explicitly allows absolute/escaping ones.
+        assert!(link_target_safe("سلام.txt"));
+        assert!(link_target_safe("زیرپوشه/فایل.bin"));
+        assert!(!link_target_safe("/etc/passwd"));
+        assert!(!link_target_safe("../outside"));
+        assert!(!link_target_safe("a/../../outside"));
+        assert!(!link_target_safe("C:\\Windows"));
+        assert!(!link_target_safe(""));
+        env::remove_var("RUSTAR_OL");
+        assert!(!link_target_allowed("/etc/passwd"));
+        assert!(extract_links_allowed(true));
+        assert!(!extract_links_allowed(false));
+        env::set_var("RUSTAR_OL", "abs");
+        assert!(link_target_allowed("/etc/passwd"));
+        env::set_var("RUSTAR_OL", "skip");
+        assert!(!extract_links_allowed(true));
+
+        // -ol collect: ZIP preserves the symlink as a link entry;
+        // -ol- skips it instead of following it.
+        #[cfg(unix)]
+        {
+            let real = dir.join("واقعی.txt");
+            fs::write(&real, "داده").unwrap();
+            let link = dir.join("پیوند.txt");
+            std::os::unix::fs::symlink("واقعی.txt", &link).unwrap();
+            env::set_var("RUSTAR_OL", "link");
+            let collected = collect_entries(
+                &dir.join("links.zip"),
+                &[link.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+            assert_eq!(collected.len(), 1);
+            assert_eq!(collected[0].link_target.as_deref(), Some("واقعی.txt"));
+            assert_eq!(collected[0].mode, 0o120777);
+            env::set_var("RUSTAR_OL", "skip");
+            assert!(collect_entries(
+                &dir.join("links.zip"),
+                &[link.to_string_lossy().into_owned()],
+            )
+            .is_err());
+        }
+        env::remove_var("RUSTAR_OL");
         let _ = fs::remove_dir_all(&dir);
     }
 }
