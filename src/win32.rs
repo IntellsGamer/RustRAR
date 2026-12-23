@@ -5853,7 +5853,7 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
             let collisions = entries
                 .iter()
                 .filter(|e| {
-                    entry_target(&opts.dest, &e.name, opts)
+                    entry_target(&opts.dest, &e.name, &opts)
                         .map(|t| std::fs::symlink_metadata(&t).is_ok())
                         .unwrap_or(false)
                 })
