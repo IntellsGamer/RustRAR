@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! RustRAR archive manager.
 //! All code here is original; archive formats are handled through
 //! public Rust crates implementing the open format specifications,
@@ -191,6 +192,13 @@ fn write_ilog(args: &[String], result: &io::Result<()>) {
 }
 
 fn main() -> ExitCode {
+    // GUI subsystem: no console window on double-click. CLI use from a
+    // terminal reattaches to the parent console so output still shows.
+    #[cfg(windows)]
+    unsafe {
+        extern "system" { fn AttachConsole(process_id: u32) -> i32; }
+        AttachConsole(u32::MAX); // ATTACH_PARENT_PROCESS
+    }
     #[cfg(unix)]
     unsafe {
         extern "C" { fn signal(signum: i32, handler: usize) -> usize; }

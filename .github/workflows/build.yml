@@ -146,7 +146,8 @@ jobs:
           New-Item -ItemType Directory portable | Out-Null
           Copy-Item target\release\rustrar.exe portable\
           Copy-Item target\release\RustRARExt.dll portable\
-          Copy-Item target\release\opengl32.dll,target\release\libgallium_wgl.dll,target\release\libglapi.dll portable\
+          New-Item -ItemType Directory portable\mesa | Out-Null
+          Copy-Item target\release\opengl32.dll,target\release\libgallium_wgl.dll,target\release\libglapi.dll portable\mesa\
           Copy-Item README.md portable\
           Copy-Item LICENSE portable\
           Compress-Archive portable\* RustRAR-Portable.zip

@@ -5657,12 +5657,40 @@ fn format_number(n: u64) -> String {
 }
 
 pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
-    // OpenGL (glow) preferred; wgpu/D3D12 only as fallback for PCs
-    // without OpenGL 2.0 (RDP, old VMs, missing GPU drivers).
+    // Native OpenGL (glow) preferred. Mesa software OpenGL only when
+    // native OpenGL fails (RDP, old VMs, missing GPU drivers): its DLLs
+    // live in mesa\ beside the exe, never beside the exe itself, so a
+    // PC with a real GPU never loads them. wgpu is the last fallback.
     match run_with(eframe::Renderer::Glow, archive.clone()) {
         Ok(()) => Ok(()),
-        Err(_) => run_with(eframe::Renderer::Wgpu, archive),
+        Err(e) => {
+            if std::env::var_os("RUSTRAR_MESA").is_none() && relaunch_with_mesa(&archive) {
+                return Ok(());
+            }
+            eprintln!("rustrar: OpenGL failed ({e}), trying wgpu");
+            run_with(eframe::Renderer::Wgpu, archive)
+        }
     }
+}
+
+/// Relaunch self with mesa\ first on PATH so opengl32.dll resolves to
+/// Mesa. Returns true when the child was spawned.
+fn relaunch_with_mesa(archive: &Option<PathBuf>) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(dir) = exe.parent() else { return false };
+    let mesa = dir.join("mesa");
+    if !mesa.join("opengl32.dll").exists() {
+        return false;
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.env("RUSTRAR_MESA", "1")
+        .env("GALLIUM_DRIVER", "llvmpipe")
+        .env("PATH", format!("{};{}", mesa.display(), path));
+    if let Some(a) = archive {
+        cmd.arg(a);
+    }
+    cmd.spawn().is_ok()
 }
 
 fn run_with(renderer: eframe::Renderer, archive: Option<PathBuf>) -> std::io::Result<()> {
