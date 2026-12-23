@@ -316,6 +316,13 @@ pub struct App {
     info_window: Option<(String, String)>,
     show_favorites: bool,
     show_themes: bool,
+    show_passwords: bool,
+    vault_master: String,
+    vault_names: Vec<String>,
+    vault_unlocked: bool,
+    vault_new_name: String,
+    vault_new_password: String,
+    vault_new_master: String,
     add_tab: usize,
     add_estimate: String,
     add_estimate_shown: bool,
@@ -1207,6 +1214,13 @@ impl Default for App {
             info_window: None,
             show_favorites: false,
             show_themes: false,
+            show_passwords: false,
+            vault_master: String::new(),
+            vault_names: Vec::new(),
+            vault_unlocked: false,
+            vault_new_name: String::new(),
+            vault_new_password: String::new(),
+            vault_new_master: String::new(),
             add_tab: 0,
             add_estimate: String::new(),
             add_estimate_shown: false,
@@ -1858,15 +1872,18 @@ impl App {
             let (dir, out) = view_entry_by_index(&p, &entry, reuse.as_deref(), false)
                 .map_err(|e| format!("View failed: {e}"))?;
             if print {
-                // lpr when available, else the system opener.
-                let printed = std::process::Command::new("lpr")
+                // Real print via lpr, waited on. No opener fallback:
+                // opening a viewer is not printing, and claiming
+                // "Printed" for it would be fake success.
+                let status = std::process::Command::new("lpr")
                     .arg(&out)
                     .env_remove("RUSTAR_PASSWORD")
-                    .spawn()
-                    .is_ok();
-                if !printed {
-                    crate::open_with_system(&out)
-                        .map_err(|e| format!("Print failed: {e}"))?;
+                    .status()
+                    .map_err(|e| {
+                        format!("Print failed: cannot run lpr ({e}); install a print spooler or use View and print from there")
+                    })?;
+                if !status.success() {
+                    return Err(format!("Print failed: lpr exited with {status}"));
                 }
                 Ok(JobOutcome::View(
                     dir,
@@ -3168,6 +3185,7 @@ impl eframe::App for App {
                     });
                     ui.menu_button("Options", |ui| {
                         if ui.button("Settings...\tCtrl+S").clicked() { ui.close_menu(); self.show_settings = true; }
+                        if ui.button("Password manager...").clicked() { ui.close_menu(); self.show_passwords = true; }
                         ui.menu_button("Import and export", |ui| {
                             if ui.button("Import settings from file").clicked() { ui.close_menu(); self.import_settings(); }
                             if ui.button("Export settings to file").clicked() { ui.close_menu(); self.export_settings(); }
@@ -3227,13 +3245,6 @@ impl eframe::App for App {
                         });
                         ui.menu_button("Themes", |ui| {
                             if ui.button("Organize themes...").clicked() { ui.close_menu(); self.show_themes = true; }
-                            if ui.button("Get more themes...").clicked() {
-                                ui.close_menu();
-                                match crate::open_with_system(Path::new("https://github.com/IntellsGamer/RustRAR")) {
-                                    Ok(()) => self.status = "Opened themes page".into(),
-                                    Err(e) => self.status = format!("Cannot open themes page: {e}"),
-                                }
-                            }
                             ui.separator();
                             if ui.selectable_label(!self.dark_theme, "Default theme").clicked() { ui.close_menu(); self.set_theme(false); }
                             if ui.selectable_label(self.dark_theme, "Dark theme").clicked() { ui.close_menu(); self.set_theme(true); }
@@ -3757,6 +3768,7 @@ impl eframe::App for App {
         self.info_window(ctx);
         self.favorites_window(ctx);
         self.themes_window(ctx);
+        self.passwords_window(ctx);
     }
 }
 
@@ -4443,21 +4455,139 @@ impl App {
                 if ui.selectable_label(self.dark_theme, "Dark theme").clicked() {
                     self.set_theme(true);
                 }
-                ui.separator();
-                if ui.button("Get more themes...").clicked() {
-                    match crate::open_with_system(Path::new(
-                        "https://github.com/IntellsGamer/RustRAR",
-                    )) {
-                        Ok(()) => self.status = "Opened themes page".into(),
-                        Err(e) => self.status = format!("Cannot open themes page: {e}"),
-                    }
-                }
+                ui.label("Built-in themes only; there is no theme download page.");
                 if ui.button("Close").clicked() {
                     self.show_themes = false;
                 }
             });
         if !open {
             self.show_themes = false;
+        }
+    }
+    fn passwords_window(&mut self, ctx: &egui::Context) {
+        if !self.show_passwords {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Password manager")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                if !crate::vault_exists() && !self.vault_unlocked {
+                    ui.label("No vault yet. Enter a master password and add your first saved password to create it.");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Master password:");
+                    ui.add(egui::TextEdit::singleline(&mut self.vault_master).password(true));
+                    if ui.button("Unlock").clicked() {
+                        match crate::vault_list(&self.vault_master) {
+                            Ok(names) => {
+                                self.vault_names = names;
+                                self.vault_unlocked = true;
+                                self.status = "Password vault unlocked".into();
+                            }
+                            Err(e) => {
+                                self.vault_unlocked = false;
+                                self.vault_names.clear();
+                                self.status = format!("{e}");
+                            }
+                        }
+                    }
+                    if self.vault_unlocked && ui.button("Lock").clicked() {
+                        self.vault_unlocked = false;
+                        self.vault_names.clear();
+                        self.vault_master.clear();
+                    }
+                });
+                if self.vault_unlocked {
+                    ui.separator();
+                    if self.vault_names.is_empty() {
+                        ui.label("No saved passwords yet.");
+                    }
+                    let mut use_name: Option<String> = None;
+                    let mut delete_name: Option<String> = None;
+                    for name in self.vault_names.clone() {
+                        ui.horizontal(|ui| {
+                            if ui.button("Use").clicked() {
+                                use_name = Some(name.clone());
+                            }
+                            ui.label(&name);
+                            if ui.button("Delete").clicked() {
+                                delete_name = Some(name.clone());
+                            }
+                        });
+                    }
+                    if let Some(name) = use_name {
+                        match crate::vault_get(&self.vault_master, &name) {
+                            Ok(pw) => {
+                                self.password = pw;
+                                self.status = format!("Saved password {name:?} set for this archive");
+                            }
+                            Err(e) => self.status = format!("{e}"),
+                        }
+                    }
+                    if let Some(name) = delete_name {
+                        match crate::vault_delete(&self.vault_master, &name) {
+                            Ok(()) => {
+                                self.vault_names.retain(|n| n != &name);
+                                self.status = format!("Deleted saved password {name:?}");
+                            }
+                            Err(e) => self.status = format!("{e}"),
+                        }
+                    }
+                }
+                ui.separator();
+                ui.label("Add / replace saved password:");
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.text_edit_singleline(&mut self.vault_new_name);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Password:");
+                    ui.add(egui::TextEdit::singleline(&mut self.vault_new_password).password(true));
+                });
+                if ui.button("Save password").clicked() {
+                    match crate::vault_add(
+                        &self.vault_master,
+                        self.vault_new_name.trim(),
+                        &self.vault_new_password,
+                    ) {
+                        Ok(()) => {
+                            self.vault_unlocked = true;
+                            self.vault_names =
+                                crate::vault_list(&self.vault_master).unwrap_or_default();
+                            self.vault_new_password.clear();
+                            self.status = "Saved password stored in vault".into();
+                        }
+                        Err(e) => self.status = format!("{e}"),
+                    }
+                }
+                if self.vault_unlocked {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("New master:");
+                        ui.add(egui::TextEdit::singleline(&mut self.vault_new_master).password(true));
+                        if ui.button("Change master").clicked() {
+                            match crate::vault_change_master(
+                                &self.vault_master,
+                                &self.vault_new_master,
+                            ) {
+                                Ok(()) => {
+                                    self.vault_master = std::mem::take(&mut self.vault_new_master);
+                                    self.status = "Master password changed".into();
+                                }
+                                Err(e) => self.status = format!("{e}"),
+                            }
+                        }
+                    });
+                }
+                if ui.button("Close").clicked() {
+                    self.show_passwords = false;
+                }
+            });
+        if !open {
+            self.show_passwords = false;
         }
     }
     fn about_window(&mut self, ctx: &egui::Context) {

@@ -336,7 +336,6 @@ mod cmd {
     pub const TREE_DISK: i32 = 1079;
     pub const TREE_ARCHIVE: i32 = 1080;
     pub const THEMES_ORGANIZE: i32 = 1081;
-    pub const THEMES_GET: i32 = 1082;
     pub const THEME_DEFAULT: i32 = 1083;
     pub const ENCODING_AUTO: i32 = 1084;
     pub const ENCODING_UTF8: i32 = 1085;
@@ -351,6 +350,7 @@ mod cmd {
     pub const UP: i32 = 1094;
     pub const EXTRACT_SELECTED: i32 = 1095;
     pub const THEME_DARK: i32 = 1096;
+    pub const PASSWORDS: i32 = 1097;
     // Dynamic menu ids live in bounded ranges so a long favorites list
     // can never collide with drive/recent ids (or command ids above).
     pub const FAV_BASE: i32 = 3000; // + index, max 100
@@ -2362,6 +2362,7 @@ fn build_main_menu(app: &mut App) -> HMENU {
     ];
     let options = vec![
         Item(SETTINGS, "Settings...\tCtrl+S"),
+        Item(PASSWORDS, "Password manager..."),
         Sub(
             "Import and export",
             vec![
@@ -2395,7 +2396,6 @@ fn build_main_menu(app: &mut App) -> HMENU {
             "Themes",
             vec![
                 Item(THEMES_ORGANIZE, "Organize themes..."),
-                Item(THEMES_GET, "Get more themes..."),
                 Sep,
                 Item(THEME_DEFAULT, "Default theme"),
                 Item(THEME_DARK, "Dark theme"),
@@ -5267,6 +5267,7 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             cmd::FAV_ADD => favorites_add(app),
             cmd::FAV_ORGANIZE => favorites_organize(app),
             cmd::SETTINGS => settings_dialog(app, 0),
+            cmd::PASSWORDS => passwords_dialog(app),
             cmd::IMPORT_SETTINGS => import_settings(app),
             cmd::EXPORT_SETTINGS => export_settings(app, false),
             cmd::CREATE_INI => export_settings(app, true),
@@ -5285,11 +5286,6 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             cmd::TREE_DISK => set_tree_mode(app, 1),
             cmd::TREE_ARCHIVE => set_tree_mode(app, 2),
             cmd::THEMES_ORGANIZE => themes_dialog(app),
-            cmd::THEMES_GET => {
-                if !shell_open_url((*app).hwnd, "https://github.com/IntellsGamer/RustRAR") {
-                    err_box((*app).hwnd, "Cannot open the themes page.");
-                }
-            }
             cmd::THEME_DEFAULT => {
                 extra_set(&[("theme", "default")]);
                 (*app).apply_theme_colors();
@@ -5640,6 +5636,8 @@ struct ExtractOpts {
     selected_indices: Option<Vec<usize>>,
     /// Password for this extraction only; restored afterwards.
     password: Option<String>,
+    /// RUSTAR_TS value "m,c,a" for timestamp restoration.
+    ts: String,
 }
 fn safe_component(part: &str) -> bool {
     if part.is_empty() || part == "." || part == ".." {
@@ -5913,7 +5911,7 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
             ("RUSTAR_AI", None),
             ("RUSTAR_DS", None),
             ("RUSTAR_VER", None),
-            ("RUSTAR_TS", None),
+            ("RUSTAR_TS", Some(opts.ts.as_str())),
             ("RUSTAR_DELETE_MODE", None),
             ("RUSTAR_SC_G", None),
             ("RUSTAR_SC_L", None),
@@ -6085,6 +6083,7 @@ fn extract_here(app: *mut App) {
                 display_explorer: false,
                 selected_only: !(*app).selected_indices().is_empty(),
                 selected_indices: None,
+                ts: "1,0,0".into(),
                 password: None,
             },
         );
@@ -6603,6 +6602,126 @@ fn favorites_add(app: *mut App) {
             ),
             Err(e) => err_box((*app).hwnd, &format!("Cannot save favorites: {e}")),
         }
+    }
+}
+fn passwords_dialog(app: *mut App) {
+    unsafe {
+        let pw_edit = |id: i32, x: i32, y: i32, w: i32| {
+            ctl(
+                id,
+                ALWAYS,
+                CtlKind::Edit { password: true, multiline: false, readonly: false },
+                x,
+                y,
+                w,
+                13,
+                "",
+            )
+        };
+        let mut spec = DlgSpec::new("Password manager", 360, 250);
+        spec.controls = vec![
+            label(ALWAYS, 8, 8, 90, "Master password:"),
+            pw_edit(101, 100, 6, 160),
+            button(102, ALWAYS, 266, 5, 60, "Unlock"),
+            label(ALWAYS, 8, 26, 324, "Saved passwords (names only):"),
+            ctl(103, ALWAYS, CtlKind::ListBox { multi: false }, 8, 38, 324, 70, ""),
+            button(104, ALWAYS, 8, 112, 70, "Use"),
+            button(105, ALWAYS, 82, 112, 70, "Delete"),
+            label(ALWAYS, 8, 136, 90, "New name:"),
+            edit(106, ALWAYS, 100, 134, 160),
+            label(ALWAYS, 8, 154, 90, "Password:"),
+            pw_edit(107, 100, 152, 160),
+            button(108, ALWAYS, 266, 143, 66, "Save"),
+            label(ALWAYS, 8, 176, 90, "New master:"),
+            pw_edit(109, 100, 174, 160),
+            button(110, ALWAYS, 266, 173, 86, "Change master"),
+            label(
+                ALWAYS,
+                8,
+                198,
+                324,
+                if crate::vault_exists() {
+                    "Unlock with the master password. Use sets the saved password for this archive."
+                } else {
+                    "No vault yet: enter a master password, a name and a password, then Save to create it."
+                },
+            ),
+        ];
+        spec.ok_text = "Close";
+        spec.cancel_text = None;
+        let names = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let names_cb = names.clone();
+        let app_ptr = app;
+        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
+            let owner = ctx.hwnd;
+            let master = ctx.get(101);
+            match id {
+                102 => match crate::vault_list(&master) {
+                    Ok(list) => {
+                        ctx.list_items(103, &list);
+                        *names_cb.borrow_mut() = list;
+                        info_box(owner, "Password vault unlocked.");
+                    }
+                    Err(e) => err_box(owner, &format!("{e}")),
+                },
+                104 => {
+                    if let Some(&sel) = ctx.list_sel(103).first() {
+                        if let Some(name) = names_cb.borrow().get(sel).cloned() {
+                            match crate::vault_get(&master, &name) {
+                                Ok(pw) => {
+                                    crate::set_password(Some(pw));
+                                    std::env::remove_var("RUSTAR_PASSWORD");
+                                    (*app_ptr).password_bound = (*app_ptr).archive.clone();
+                                    info_box(
+                                        owner,
+                                        &format!("Saved password {name:?} set for this archive."),
+                                    );
+                                }
+                                Err(e) => err_box(owner, &format!("{e}")),
+                            }
+                        }
+                    }
+                }
+                105 => {
+                    if let Some(&sel) = ctx.list_sel(103).first() {
+                        if let Some(name) = names_cb.borrow().get(sel).cloned() {
+                            match crate::vault_delete(&master, &name) {
+                                Ok(()) => {
+                                    let list = crate::vault_list(&master).unwrap_or_default();
+                                    ctx.list_items(103, &list);
+                                    *names_cb.borrow_mut() = list;
+                                }
+                                Err(e) => err_box(owner, &format!("{e}")),
+                            }
+                        }
+                    }
+                }
+                108 => {
+                    let name = ctx.get(106);
+                    match crate::vault_add(&master, name.trim(), &ctx.get(107)) {
+                        Ok(()) => {
+                            ctx.set(107, "");
+                            let list = crate::vault_list(&master).unwrap_or_default();
+                            ctx.list_items(103, &list);
+                            *names_cb.borrow_mut() = list;
+                            info_box(owner, "Saved password stored in vault.");
+                        }
+                        Err(e) => err_box(owner, &format!("{e}")),
+                    }
+                }
+                110 => match crate::vault_change_master(&master, &ctx.get(109)) {
+                    Ok(()) => {
+                        ctx.set(101, &ctx.get(109));
+                        ctx.set(109, "");
+                        info_box(owner, "Master password changed.");
+                    }
+                    Err(e) => err_box(owner, &format!("{e}")),
+                },
+                _ => {}
+            }
+            DlgAction::Stay
+        });
+        let _ = run_dialog((*app).hwnd, spec, DlgResult::default(), HashMap::new(), Some(callback));
     }
 }
 fn favorites_organize(app: *mut App) {
@@ -7444,7 +7563,7 @@ fn themes_dialog(app: *mut App) {
         spec.controls = vec![
             label(ALWAYS, 8, 8, 284, "Themes:"),
             ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 284, 100, ""),
-            button(102, ALWAYS, 8, 126, 110, "Get more themes..."),
+            label(ALWAYS, 8, 126, 284, "Built-in themes only; no theme download page."),
         ];
         spec.ok_text = "Close";
         spec.cancel_text = None;
@@ -7457,13 +7576,7 @@ fn themes_dialog(app: *mut App) {
         initial
             .list_sel
             .insert(101, vec![if dark_theme() { 1 } else { 0 }]);
-        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
-            if id == 102 {
-                let _ = shell_open_url(ctx.hwnd, "https://github.com/IntellsGamer/RustRAR");
-            }
-            DlgAction::Stay
-        });
-        if let Some(result) = run_dialog((*app).hwnd, spec, initial, lists, Some(callback)) {
+        if let Some(result) = run_dialog((*app).hwnd, spec, initial, lists, None) {
             let dark = result
                 .list_sel
                 .get(&101)
@@ -7512,13 +7625,12 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             "General", "Advanced", "Options", "Files", "Backup", "Time", "Comment",
         ];
         spec.help_button = true;
-        // Dictionary size (107) is implemented: persisted, exported
-        // as RUSTAR_DICTIONARY, and mapped to a level preset.
-        // Remaining disabled options have no crate support.
-        spec.disabled_ids = vec![
-            209, 210, 301, 302, 303, 304, 305, 306, 307, 308, 502, 503, 601,
-            602, 603, 604,
-        ];
+        // Dictionary size (107) is implemented. Options-tab and
+        // Time-tab controls are wired to the same env switches the
+        // CLI uses (-ao/-ac/-dh/-oi/-ts/-tl/-tk). Still disabled,
+        // with the reason in the label: BLAKE2 checksum, temporary
+        // folder, NTFS streams, wait-for-other-copy, background.
+        spec.disabled_ids = vec![209, 210, 304, 305, 307, 308];
         spec.controls = vec![
             // General
             label(0, 8, 2, 200, "Archive name"),
@@ -7561,17 +7673,17 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             radio(207, 1, 14, 98, 140, "Store full paths", false),
             check(208, 1, 178, 66, 94, "Encrypt file names"),
             label(1, 178, 84, 94, "Checksum"),
-            combo(209, 1, 178, 94, 94, &["CRC32", "BLAKE2"]),
-            check(210, 1, 8, 122, 264, "Use temporary folder for archiving"),
+            combo(209, 1, 178, 94, 94, &["CRC32", "BLAKE2 (not supported)"]),
+            check(210, 1, 8, 122, 264, "Use temporary folder for archiving (not supported)"),
             // Options
             check(301, 2, 8, 4, 264, "Add only files with Archive attribute set"),
             check(302, 2, 8, 18, 264, "Clear Archive attribute after archiving"),
             check(303, 2, 8, 32, 264, "Open shared files"),
-            check(304, 2, 8, 46, 264, "Store file timestamps"),
-            check(305, 2, 8, 60, 264, "Store NTFS alternate data streams"),
+            check(304, 2, 8, 46, 264, "Store file timestamps (always; see Time tab)"),
+            check(305, 2, 8, 60, 264, "Store NTFS alternate data streams (CLI -os)"),
             check(306, 2, 8, 74, 264, "Store file security information"),
-            check(307, 2, 8, 88, 264, "Wait if another RustRAR copy is active"),
-            check(308, 2, 8, 102, 264, "Background archiving"),
+            check(307, 2, 8, 88, 264, "Wait if another RustRAR copy is active (not supported)"),
+            check(308, 2, 8, 102, 264, "Background archiving (CLI -ibck only)"),
             // Files
             label(3, 8, 2, 264, "Files to add:"),
             ctl(401, 3, CtlKind::ListBox { multi: true }, 8, 12, 264, 104, ""),
@@ -7657,6 +7769,9 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         ] {
             initial.checked.insert(id, get(key) == "1" || matches!(id, 304 | 601));
         }
+        initial.checked.insert(502, get("clear_archive_attr") == "1");
+        initial.checked.insert(503, get("open_shared") == "1");
+        initial.combo.insert(604, get("archive_time").parse().unwrap_or(0));
         initial.text.insert(505, {
             let m = get("name_mask");
             if m.is_empty() { "backup-%Y-%M-%D".into() } else { m }
@@ -8063,6 +8178,14 @@ fn create_from_add(
         let dictionary = result.combo_sel(107).min(14);
         extra_set(&[
             ("encrypt_names", flag(208)),
+            ("add_archive_attr", flag(301)),
+            ("clear_archive_attr", if result.is_checked(302) || result.is_checked(502) { "1" } else { "0" }),
+            ("open_shared", if result.is_checked(303) || result.is_checked(503) { "1" } else { "0" }),
+            ("store_security", flag(306)),
+            ("time_modified", flag(601)),
+            ("time_created", flag(602)),
+            ("time_accessed", flag(603)),
+            ("archive_time", &result.combo_sel(604).to_string()),
             ("backup_changed", flag(501)),
             ("name_by_mask", flag(504)),
             ("name_mask", result.get(505)),
@@ -8216,6 +8339,12 @@ fn create_from_add(
                     .extension()
                     .map(|e| e.to_string_lossy().eq_ignore_ascii_case("7z"))
                     .unwrap_or(false);
+            let ts_value = format!(
+                "{},{},{}",
+                if result.is_checked(601) { 1 } else { 0 },
+                if result.is_checked(602) { 1 } else { 0 },
+                if result.is_checked(603) { 1 } else { 0 }
+            );
             guard.set(&[
                 ("RUSTAR_LEVEL", Some(&level.to_string())),
                 (
@@ -8246,10 +8375,10 @@ fn create_from_add(
                 ("RUSTAR_TB", None),
                 ("RUSTAR_AP", None),
                 ("RUSTAR_ED", None),
-                ("RUSTAR_TL", None),
+                ("RUSTAR_TL", Some(if result.combo_sel(604) == 1 { "1" } else { "0" })),
                 ("RUSTAR_DF", None),
                 ("RUSTAR_CASE", None),
-                ("RUSTAR_TK", None),
+                ("RUSTAR_TK", Some(if result.combo_sel(604) == 2 { "1" } else { "0" })),
                 ("RUSTAR_MS", None),
                 ("RUSTAR_CFG_OFF", None),
                 ("RUSTAR_QUIET", None),
@@ -8270,7 +8399,7 @@ fn create_from_add(
             ("RUSTAR_AI", None),
             ("RUSTAR_DS", None),
             ("RUSTAR_VER", None),
-            ("RUSTAR_TS", None),
+            ("RUSTAR_TS", Some(ts_value.as_str())),
             ("RUSTAR_DELETE_MODE", None),
             ("RUSTAR_SC_G", None),
             ("RUSTAR_SC_L", None),
@@ -8279,14 +8408,14 @@ fn create_from_add(
             ("RUSTAR_VP", None),
             ("RUSTAR_VN", None),
             ("RUSTAR_ISND", None),
-            ("RUSTAR_AC", None),
-            ("RUSTAR_AO", None),
-            ("RUSTAR_DH", None),
+            ("RUSTAR_AC", Some(if result.is_checked(302) || result.is_checked(502) { "1" } else { "0" })),
+            ("RUSTAR_AO", Some(if result.is_checked(301) { "1" } else { "0" })),
+            ("RUSTAR_DH", Some(if result.is_checked(303) || result.is_checked(503) { "1" } else { "0" })),
             ("RUSTAR_OC", None),
             ("RUSTAR_IEML", None),
             ("RUSTAR_SE", None),
             ("RUSTAR_IERR", None),
-            ("RUSTAR_OI", None),
+            ("RUSTAR_OI", Some(if result.is_checked(306) { "1" } else { "0" })),
             ("RUSTAR_UPDATE", None),
                 ("RUSTAR_SFX", None),
                 ("RUSTAR_FORCE", Some(if force { "1" } else { "0" })),
@@ -8580,9 +8709,9 @@ fn extract_dialog(app: *mut App) {
         let mut spec = DlgSpec::new("Extraction path and options", 340, 230);
         spec.tabs = vec!["General", "Advanced", "Options"];
         spec.help_button = true;
-        // Unsupported: timestamp setting, wait/background extraction.
-        // Disabled, not fake. Relative/absolute path modes work.
-        spec.disabled_ids = vec![204, 205, 206, 302, 303];
+        // Timestamp setting wired to -ts. Wait/background stay
+        // disabled with the reason in the label.
+        spec.disabled_ids = vec![302, 303];
         spec.controls = vec![
             // General
             label(0, 8, 2, 324, "Destination path (will be created if does not exist)"),
@@ -8616,8 +8745,8 @@ fn extract_dialog(app: *mut App) {
             edit(207, 1, 8, 102, 200),
             // Options
             check(301, 2, 8, 4, 324, "Delete archive after extraction"),
-            check(302, 2, 8, 18, 324, "Wait if another RustRAR copy is active"),
-            check(303, 2, 8, 32, 324, "Background extraction"),
+            check(302, 2, 8, 18, 324, "Wait if another RustRAR copy is active (not supported)"),
+            check(303, 2, 8, 32, 324, "Background extraction (CLI -ibck only)"),
             label(2, 8, 50, 200, "Password for this archive:"),
             button(304, 2, 8, 60, 90, "Set password..."),
         ];
@@ -8796,6 +8925,12 @@ fn extract_dialog(app: *mut App) {
                 selected_only,
                 selected_indices,
                 password: password_rc.borrow().clone(),
+                ts: format!(
+                    "{},{},{}",
+                    if result.is_checked(204) { 1 } else { 0 },
+                    if result.is_checked(205) { 1 } else { 0 },
+                    if result.is_checked(206) { 1 } else { 0 }
+                ),
             },
         );
         // Delete archive only after a successful extraction.
