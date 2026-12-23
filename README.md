@@ -32,6 +32,11 @@ version metadata all identify the product as RustRAR.
   it, `--solid` for 7z, `-v<size>` volume splitting (`out.zip.001`...,
   reassembled transparently on list/test/extract; `.part1.rar` native),
   `-ep`/`-ep1` path modes, `-o+`/`-o-`/`-or` overwrite modes.
+  Archive-bomb guard: decompression is capped on actual bytes at
+  each ZIP entry's declared size (declared-small/actual-huge fails
+  closed instead of filling disk/RAM); set
+  `RUSTAR_MAX_TOTAL_BYTES=<n>` to also cap an archive's total
+  declared unpacked size.
 - GUI: archive manager with folder navigation (double-click, Up,
   breadcrumb), search filter, selection totals, drag-and-drop
   open/create, Ctrl+O/Ctrl+E, password field, compression level

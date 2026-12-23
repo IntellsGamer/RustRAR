@@ -460,6 +460,82 @@ fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
     Ok(total)
 }
 
+/// copy_cancel with a hard cap on ACTUAL bytes: a stream that
+/// decompresses past `limit` (declared size / quota) fails closed
+/// after writing at most `limit` bytes, instead of filling the
+/// disk/RAM first and being caught by a size check afterwards.
+fn copy_cancel_limited<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    limit: u64,
+    what: &str,
+) -> io::Result<u64> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        check_cancel()?;
+        let want = ((limit - total).min(buf.len() as u64 - 1) + 1) as usize;
+        let n = match reader.read(&mut buf[..want]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && !cancel_requested() => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        if total + n as u64 > limit {
+            let keep = (limit - total) as usize;
+            if keep > 0 {
+                writer.write_all(&buf[..keep])?;
+            }
+            return Err(bad(&format!(
+                "{what}: decompressed data exceeds declared/quota limit of {limit} bytes (possible archive bomb)"
+            )));
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    check_cancel()?;
+    Ok(total)
+}
+
+/// Writer wrapper enforcing the same actual-bytes cap for paths
+/// that stream through a `dyn Write` (in-memory entry reads).
+struct LimitWriter<'a> {
+    inner: &'a mut dyn Write,
+    limit: u64,
+    written: u64,
+    what: String,
+}
+impl Write for LimitWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.written + buf.len() as u64 > self.limit {
+            let keep = (self.limit - self.written) as usize;
+            if keep > 0 {
+                self.inner.write_all(&buf[..keep])?;
+                self.written += keep as u64;
+            }
+            return Err(bad(&format!(
+                "{}: decompressed data exceeds declared/quota limit of {} bytes (possible archive bomb)",
+                self.what, self.limit
+            )));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Optional total actual-bytes quota for extraction-like work,
+/// RUSTAR_MAX_TOTAL_BYTES. Enforced per entry against declared
+/// sizes in zip_cd_records and on actual bytes while copying.
+fn max_total_bytes() -> Option<u64> {
+    env::var("RUSTAR_MAX_TOTAL_BYTES").ok()?.parse().ok()
+}
+
 /// Set (or clear, with None/empty) the in-memory password. This is the
 /// only supported way to provide a password programmatically; the
 /// value is never written to the process environment.
@@ -3652,7 +3728,7 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
                                     let cd_size = u64::from_le_bytes(tail[rec + 40..rec + 48].try_into().unwrap());
                                     let cd_off = u64::from_le_bytes(tail[rec + 48..rec + 56].try_into().unwrap());
                                     // CD ends where the ZIP64 record begins.
-                                    let offset = rec_abs.checked_sub(cd_off + cd_size)?;
+                                    let offset = rec_abs.checked_sub(cd_off.checked_add(cd_size)?)?;
                                     return Some(ZipEocd {
                                         offset,
                                         total: Some(total),
@@ -4344,11 +4420,18 @@ fn validate_zip_extra(extra: &[u8], zip64_fields: usize) -> io::Result<Option<u1
 fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
     let eocd = parse_zip_eocd(path)
         .ok_or_else(|| bad("zip end of central directory not found (corrupt or truncated ZIP)"))?;
-    if eocd.cd_size > 1024 * 1024 * 1024 {
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if eocd.cd_size > 1024 * 1024 * 1024 || eocd.cd_size > file_len {
         return Err(bad("corrupt ZIP: central directory implausibly large"));
     }
     if eocd.total.is_some_and(|t| t > 5_000_000) {
         return Err(bad("corrupt ZIP: implausible entry count"));
+    }
+    // Each CD record is at least 46 bytes + 1 name byte: a count
+    // that cannot fit the declared CD is a lie, reject before
+    // allocating/parsing millions of records.
+    if eocd.total.is_some_and(|t| t > eocd.cd_size / 47 + 1) {
+        return Err(bad("corrupt ZIP: entry count cannot fit central directory"));
     }
     // Read only the central directory, not the whole archive.
     let mut f = File::open(path)?;
@@ -4506,6 +4589,23 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
     }
     if pos != data.len() {
         return Err(bad("corrupt ZIP: trailing bytes in central directory"));
+    }
+    // Declared unpacked total: overflow is corrupt, and an
+    // operator quota (RUSTAR_MAX_TOTAL_BYTES) fails closed here
+    // before any decompression; actual bytes are capped per entry
+    // while copying, so declared-vs-actual lies cannot bypass it.
+    let mut declared_total: u64 = 0;
+    for rec in &out {
+        declared_total = declared_total
+            .checked_add(rec.uncomp)
+            .ok_or_else(|| bad("corrupt ZIP: declared unpacked total overflows"))?;
+    }
+    if let Some(quota) = max_total_bytes() {
+        if declared_total > quota {
+            return Err(bad(&format!(
+                "archive unpacked total {declared_total} bytes exceeds quota {quota} bytes (RUSTAR_MAX_TOTAL_BYTES)"
+            )));
+        }
     }
     // Cross-check every local header against its central record: a
     // flipped signature/method/name/CRC/size byte must fail listing
@@ -5232,9 +5332,9 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
     let mut crc_out = CrcWriter::new(out);
     let copied_result = (|| -> io::Result<u64> {
         Ok(match method {
-        0 => copy_cancel(&mut { limited }, &mut crc_out)?,
-        8 => copy_cancel(&mut flate2::read::DeflateDecoder::new(limited), &mut crc_out)?,
-        12 => copy_cancel(&mut bzip2::read::BzDecoder::new(limited), &mut crc_out)?,
+        0 => copy_cancel_limited(&mut { limited }, &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?,
+        8 => copy_cancel_limited(&mut flate2::read::DeflateDecoder::new(limited), &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?,
+        12 => copy_cancel_limited(&mut bzip2::read::BzDecoder::new(limited), &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?,
         14 => {
             // ZIP LZMA: version(2) + props-size(2)=5 + props(5) +
             // raw LZMA1 stream. Rebuild the .lzma-alone header
@@ -5250,16 +5350,16 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
             alone.extend_from_slice(&prefix[4..9]);
             alone.extend_from_slice(&[0xFF; 8]);
             let chained = io::Cursor::new(alone).chain(limited);
-            let stream = xz2::stream::Stream::new_lzma_decoder(u64::MAX)
+            let stream = xz2::stream::Stream::new_lzma_decoder(256 * 1024 * 1024)
                 .map_err(io::Error::other)?;
             let mut decoder =
                 xz2::bufread::XzDecoder::new_stream(io::BufReader::new(chained), stream);
-            copy_cancel(&mut decoder, &mut crc_out)?
+            copy_cancel_limited(&mut decoder, &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?
         }
-        95 => copy_cancel(&mut xz2::read::XzDecoder::new_multi_decoder(limited), &mut crc_out)?,
+        95 => copy_cancel_limited(&mut xz2::read::XzDecoder::new_multi_decoder(limited), &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?,
         93 => {
             let mut d = zstd::Decoder::new(limited)?;
-            copy_cancel(&mut d, &mut crc_out)?
+            copy_cancel_limited(&mut d, &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?
         }
         _ => return Err(bad(&format!("unsupported ZIP method {}", method))),
         })
@@ -5349,7 +5449,10 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                             return Ok(false);
                         }
                         let mut bytes = Vec::new();
-                        copy_entry_by_index(path, rec_index, &mut bytes)?;
+                        {
+                            let mut lw = LimitWriter { inner: &mut bytes, limit: 64 * 1024, written: 0, what: format!("symlink {name}") };
+                            copy_entry_by_index(path, rec_index, &mut lw)?;
+                        }
                         let link = String::from_utf8_lossy(&bytes).into_owned();
                         let target = target_for(&dest, &name, keep_paths, false)?;
                         return finish_link_extract(&dest, &target, &link, &name);
@@ -5383,7 +5486,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                             Err(bad("encrypted duplicate entry cannot be extracted (first occurrence is hidden by the ZIP index)"))
                         } else if let (Some(z), Some(&i)) = (z.as_mut(), crate_index.get(&name)) {
                             match zip_entry(z, i) {
-                                Ok(mut e) => copy_cancel(&mut e, &mut out).map(|_| ()),
+                                Ok(mut e) => copy_cancel_limited(&mut e, &mut out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name)).map(|_| ()),
                                 Err(e) => Err(e),
                             }
                         } else {
@@ -5471,7 +5574,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                             return Ok(false);
                         }
                         let mut bytes = Vec::new();
-                        copy_cancel(r, &mut bytes)?;
+                        copy_cancel_limited(r, &mut bytes, 64 * 1024, &format!("symlink {name}"))?;
                         let link = String::from_utf8_lossy(&bytes).into_owned();
                         return finish_link_extract(dest_ref, &target, &link, &name);
                     } else {
@@ -9038,7 +9141,7 @@ fn info(path: &Path) -> io::Result<()> {
     let meta = fs::metadata(path)?;
     let files = entries.iter().filter(|e| !e.is_dir).count();
     let dirs = entries.len() - files;
-    let unpacked: u64 = entries.iter().map(|e| e.size).sum();
+    let unpacked: u64 = entries.iter().fold(0u64, |a, e| a.saturating_add(e.size));
     println!("File: {}", path.display());
     println!("Size: {} bytes", meta.len());
     println!("Format: {format:?}");
@@ -12016,7 +12119,7 @@ pub fn copy_entry_by_index(
                     if ename == rec.name {
                         if seen == occurrence {
                             let mut e = zip_entry(&mut z, i)?;
-                            return copy_cancel(&mut e, out);
+                            return copy_cancel_limited(&mut e, out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name));
                         }
                         seen += 1;
                     }
@@ -12214,7 +12317,15 @@ pub fn read_entry_bytes(path: &Path, entry_name: &str) -> io::Result<Vec<u8>> {
         }
     }
     let mut bytes = Vec::new();
-    copy_entry_to_writer(path, entry_name, &mut bytes)?;
+    {
+        let mut lw = LimitWriter {
+            inner: &mut bytes,
+            limit: 256 * 1024 * 1024,
+            written: 0,
+            what: format!("entry {entry_name}"),
+        };
+        copy_entry_to_writer(path, entry_name, &mut lw)?;
+    }
     Ok(bytes)
 }
 
@@ -12689,7 +12800,10 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
                             return Ok(false);
                         }
                         let mut bytes = Vec::new();
-                        copy_entry_by_index(path, entry.index, &mut bytes)?;
+                        {
+                            let mut lw = LimitWriter { inner: &mut bytes, limit: 64 * 1024, written: 0, what: format!("symlink {}", entry.name) };
+                            copy_entry_by_index(path, entry.index, &mut lw)?;
+                        }
                         String::from_utf8_lossy(&bytes).into_owned()
                     }
                 };
@@ -16208,4 +16322,25 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn zip64_bomb_actual_bytes_capped() {
+        // Declared-small/actual-huge stream: cap stops at limit.
+        let mut out: Vec<u8> = Vec::new();
+        let mut src = io::Cursor::new(vec![0u8; 1_000_000]);
+        let err = copy_cancel_limited(&mut src, &mut out, 10, "entry bomb.bin").unwrap_err();
+        assert!(err.to_string().contains("exceeds declared/quota limit"), "{err}");
+        assert_eq!(out.len(), 10);
+        // Exact limit passes.
+        let mut out: Vec<u8> = Vec::new();
+        let mut src = io::Cursor::new(vec![7u8; 10]);
+        assert_eq!(copy_cancel_limited(&mut src, &mut out, 10, "entry ok").unwrap(), 10);
+        // LimitWriter caps in-memory reads the same way.
+        let mut bytes: Vec<u8> = Vec::new();
+        {
+            let mut lw = LimitWriter { inner: &mut bytes, limit: 4, written: 0, what: "entry x".into() };
+            assert!(lw.write_all(&[0u8; 100]).is_err());
+        }
+        assert_eq!(bytes.len(), 4);
+    }
+
 }
