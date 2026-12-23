@@ -56,7 +56,9 @@ version metadata all identify the product as RustRAR.
 
 Formats: ZIP (AES-256 password), 7z, RAR/RAR5 extraction via UnRAR 7.30,
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
-Create: ZIP, 7z, TAR.GZ/BZ2/XZ/ZST. Repair rebuilds broken ZIPs from
+Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best; entries that
+do not shrink and `-ms` store types stay stored), TAR.GZ/BZ2/XZ/ZST.
+Repair rebuilds broken ZIPs from
 local file headers even with a destroyed central directory.
 
 ## Recovery record
