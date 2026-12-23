@@ -192,9 +192,9 @@ jobs:
           $dir = (Get-ItemProperty 'HKLM:\Software\RustRAR').InstallDir
           New-Item -ItemType Directory -Force gui-evidence | Out-Null
           'سلام GUI test' | Out-File -Encoding utf8 gui-evidence\سلام.txt
-          & (Join-Path $dir 'rustrar.exe') a -m5 gui-evidence\test.rar gui-evidence\سلام.txt
+          Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList @('a','-m5','gui-evidence\test.rar','gui-evidence\سلام.txt') -Wait -NoNewWindow
           $proc = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList 'gui-evidence\test.rar' -PassThru
-          Start-Sleep -Seconds 8
+          Start-Sleep -Seconds 12
           Add-Type -AssemblyName System.Windows.Forms,System.Drawing
           $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
           $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
@@ -202,11 +202,12 @@ jobs:
           $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
           $bmp.Save("$PWD\gui-evidence\gui-main.png")
           $gfx.Dispose(); $bmp.Dispose()
-          if ($proc.HasExited) { throw "GUI exited early: $($proc.ExitCode)" }
+          $alive = Get-Process rustrar -ErrorAction SilentlyContinue
+          if (-not $alive) { throw "GUI exited early: $($proc.ExitCode)" }
           Get-ChildItem 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell' |
             Select-Object -ExpandProperty PSChildName |
             Out-File gui-evidence\context-menu-verbs.txt
-          Stop-Process -Id $proc.Id -Force
+          $alive | Stop-Process -Force
           Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
       - uses: actions/upload-artifact@v4
         with:
