@@ -12,10 +12,19 @@ pub use passwords::{
     vault_exists, vault_get, vault_list, vault_path,
 };
 
+#[cfg(not(windows))]
 mod gui;
 #[cfg(windows)]
-#[allow(dead_code)]
 mod win32;
+
+#[cfg(windows)]
+fn run_gui(initial: Option<PathBuf>) -> io::Result<()> {
+    win32::run(initial)
+}
+#[cfg(not(windows))]
+fn run_gui(initial: Option<PathBuf>) -> io::Result<()> {
+    gui::run(initial)
+}
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -2991,10 +3000,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 }
             }
         }
-        return gui::run(None);
+        return run_gui(None);
     }
     if args.len() == 1 && Path::new(&args[0]).is_file() {
-        return gui::run(Some(PathBuf::from(&args[0])));
+        return run_gui(Some(PathBuf::from(&args[0])));
     }
     // exact-arg-count validation helper
     let exact = |n: usize| -> io::Result<()> {

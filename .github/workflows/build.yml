@@ -135,20 +135,12 @@ jobs:
           foreach ($name in 'DllGetClassObject','DllCanUnloadNow','DllRegisterServer','DllUnregisterServer') {
             if ([Native]::GetProcAddress($h, $name) -eq [IntPtr]::Zero) { throw "missing export $name" }
           }
-      - name: Mesa software OpenGL (no-GPU fallback)
-        shell: pwsh
-        run: |
-          Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z -OutFile mesa.7z
-          & "C:\Program Files\7-Zip\7z.exe" x mesa.7z -omesa x64\opengl32.dll x64\libgallium_wgl.dll x64\libglapi.dll -y | Out-Null
-          Copy-Item mesa\x64\opengl32.dll,mesa\x64\libgallium_wgl.dll,mesa\x64\libglapi.dll target\release\
       - name: Portable package
         shell: pwsh
         run: |
           New-Item -ItemType Directory portable | Out-Null
           Copy-Item target\release\rustrar.exe portable\
           Copy-Item target\release\RustRARExt.dll portable\
-          New-Item -ItemType Directory portable\mesa | Out-Null
-          Copy-Item target\release\opengl32.dll,target\release\libgallium_wgl.dll,target\release\libglapi.dll portable\mesa\
           Copy-Item README.md portable\
           Copy-Item LICENSE portable\
           Compress-Archive portable\* RustRAR-Portable.zip
@@ -173,8 +165,7 @@ jobs:
           }
           $p = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList '--version' -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw 'installed rustrar.exe --version failed' }
-          if (-not (Test-Path (Join-Path $dir 'mesa\opengl32.dll'))) { throw 'mesa fallback missing' }
-          if (Test-Path (Join-Path $dir 'opengl32.dll')) { throw 'mesa dll beside exe forces software GL' }
+          if (Test-Path (Join-Path $dir 'mesa')) { throw 'mesa folder should not be installed' }
           Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
           Start-Sleep -Seconds 2
           if (Test-Path (Join-Path $dir 'rustrar.exe')) { throw 'uninstall left rustrar.exe' }

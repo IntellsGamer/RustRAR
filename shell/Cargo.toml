@@ -1,6 +1,6 @@
 [package]
 name = "rustrar-shell"
-version = "9.9.1"
+version = "10.0.0"
 edition = "2021"
 description = "RustRAR Explorer cascading context menu (IExplorerCommand)"
 license = "MIT"
