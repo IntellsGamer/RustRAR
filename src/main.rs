@@ -202,6 +202,12 @@ fn main() -> ExitCode {
         .map(|a| decode_raw_name(&os_bytes(&a)))
         .collect();
     let result = run(&args);
+    if let Err(e) = &result {
+        if let Some(a) = args.iter().find(|a| a.starts_with("-ierr")) {
+            let addr = a[5..].trim_start_matches('=');
+            let _ = send_error_email(addr, &e.to_string());
+        }
+    }
     if result.is_ok() && args.iter().any(|a| a == "-isnd") {
         play_done_sound();
     }
@@ -293,6 +299,7 @@ fn usage() {
         ("hp[password]", "Encrypt both file data and headers"),
         ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
         ("ieml[address]", "Send archive by email"),
+        ("ierr[address]", "Send error log by email"),
         ("ilog<file>", "Log errors and results to file"),
         ("inul", "Disable all messages"),
         ("isnd", "Play sound when operation is finished"),
@@ -2183,7 +2190,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
                     | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ri", "-w", "-si", "-op", "-sc", "-se"]
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
@@ -2404,6 +2411,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-ierr" || a.starts_with("-ierr") {
+            env::set_var("RUSTAR_IERR", a[5..].trim_start_matches('='));
         } else if a.starts_with("-se") && a.len() > 3 {
             env::set_var("RUSTAR_SE", &a[3..]);
         } else if a == "-ieml" || a.starts_with("-ieml") {
@@ -6050,6 +6059,33 @@ fn post_create(archive: &Path) -> io::Result<()> {
         send_archive_email(archive, &addr)?;
     }
     Ok(())
+}
+
+fn send_error_email(addr: &str, error: &str) -> io::Result<()> {
+    let enc = |s: &str| s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect::<String>();
+    let url = format!("mailto:{}?subject={}&body={}", enc(addr), enc("RustRAR error log"), enc(error));
+    #[cfg(not(windows))]
+    {
+        let status = std::process::Command::new("xdg-open").arg(&url).status();
+        match status { Ok(s) if s.success() => Ok(()), _ => Err(bad("could not open mail client for -ierr")) }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = std::ffi::OsStr::new(&url).encode_wide().chain([0]).collect();
+        let open: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain([0]).collect();
+        unsafe {
+            #[link(name = "shell32")]
+            extern "system" { fn ShellExecuteW(hwnd: *mut u8, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize; }
+            if ShellExecuteW(std::ptr::null_mut(), open.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1) <= 32 {
+                return Err(bad("could not open mail client for -ierr"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn send_archive_email(archive: &Path, addr: &str) -> io::Result<()> {
