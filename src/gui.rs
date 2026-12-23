@@ -2132,9 +2132,33 @@ impl App {
             return;
         }
         self.add_files_pending = files;
+        self.reset_add_options();
+        if let Some(first) = self.add_files_pending.first() {
+            let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+            self.add_name = format!("{stem}.rar");
+        }
+        self.show_add = true;
+    }
+
+    fn reset_add_options(&mut self) {
+        // Per-archive options reset every Add open; only saved
+        // profiles/defaults persist, password never carries over.
+        self.add_format_zip = false;
+        self.add_delete_after = false;
+        self.add_sfx = false;
+        self.add_recovery = false;
+        self.add_lock = false;
+        self.add_test_after = false;
+        self.add_encrypt_names = false;
+        self.add_volume.clear();
+        self.add_threads.clear();
+        self.add_comment.clear();
+        self.password.clear();
+        self.set_password_confirm.clear();
         self.add_tab = 0;
         self.add_estimate_shown = false;
-        self.show_add = true;
+        self.add_estimate.clear();
+        self.add_confirm_overwrite = false;
     }
 
     fn add_files(&mut self) {
@@ -2145,13 +2169,11 @@ impl App {
         if let Some(files) = dialog.pick_files() {
             // GETARC dialog: "Archive name and parameters"
             self.add_files_pending = files;
+            self.reset_add_options();
             if let Some(first) = self.add_files_pending.first() {
                 let stem = first.file_stem().unwrap_or_default().to_string_lossy();
-                self.add_name = format!("{stem}.zip");
+                self.add_name = format!("{stem}.rar");
             }
-            self.add_tab = 0;
-            self.add_estimate_shown = false;
-            self.add_estimate.clear();
             self.show_add = true;
         }
     }
@@ -3067,6 +3089,28 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme(ctx, self.dark_theme);
         self.poll_job(ctx);
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Esc dismisses topmost popup, like WinRAR dialogs.
+            if self.show_set_password {
+                self.show_set_password = false;
+            } else if self.message.is_some() {
+                self.message = None;
+            } else if self.show_add {
+                self.show_add = false;
+            } else if self.show_extract {
+                self.show_extract = false;
+            } else if self.show_settings {
+                self.show_settings = false;
+            } else if self.show_find {
+                self.show_find = false;
+            } else if self.show_about {
+                self.show_about = false;
+            } else if self.wizard {
+                self.wizard = false;
+            } else if self.show_passwords {
+                self.show_passwords = false;
+            }
+        }
 
         // window title like RustRAR: "<archive> - RustRAR"
         let title = match &self.archive {
@@ -4830,11 +4874,17 @@ impl App {
                     self.show_settings = true;
                 }
                 ui.columns(2, |cols| {
+                    let mut format_changed = false;
                     cols[0].group(|ui| {
                         ui.label("Archive format");
-                        ui.radio_value(&mut self.add_format_zip, false, "RAR");
-                        ui.radio_value(&mut self.add_format_zip, true, "ZIP");
+                        format_changed |= ui.radio_value(&mut self.add_format_zip, false, "RAR").changed();
+                        format_changed |= ui.radio_value(&mut self.add_format_zip, true, "ZIP").changed();
                     });
+                    if format_changed {
+                        let ext = if self.add_format_zip { "zip" } else { "rar" };
+                        let p = PathBuf::from(self.add_name.trim());
+                        self.add_name = p.with_extension(ext).display().to_string();
+                    }
                     cols[0].label("Compression method");
                     egui::ComboBox::from_id_salt("add_method")
                         .selected_text(match self.level {
