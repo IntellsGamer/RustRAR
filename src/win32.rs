@@ -4516,17 +4516,17 @@ fn run_dialog(
 /// its result is then discarded. Returns None when cancelled.
 fn run_worker(
     owner: HWND,
-    label: &str,
+    title: &str,
     work: impl FnOnce(&std::sync::atomic::AtomicBool) -> Result<String, String>
         + Send
         + 'static,
 ) -> Option<Result<String, String>> {
     // Progress resource layout 202x149 DU.
-    let mut spec = DlgSpec::new(label, 202, 149);
+    let mut spec = DlgSpec::new(title, 202, 149);
     spec.no_buttons = true;
     spec.controls = vec![
         group(ALWAYS, 6, 3, 190, 46, ""),
-        ctl(9003, ALWAYS, CtlKind::Label, 10, 9, 182, 8, label),
+        ctl(9003, ALWAYS, CtlKind::Label, 10, 9, 182, 8, title),
         ctl(9004, ALWAYS, CtlKind::Label, 10, 17, 182, 8, "working"),
         ctl(9005, ALWAYS, CtlKind::Label, 10, 26, 153, 8, ""),
         ctl(9006, ALWAYS, CtlKind::Label, 166, 26, 25, 8, ""),
