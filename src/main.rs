@@ -335,6 +335,8 @@ fn usage() {
         ("o[+|-]", "Set the overwrite mode"),
         ("oc", "Set NTFS Compressed attribute"),
         ("oh", "Save hard links as links instead of files (TAR/RAR)"),
+        ("os", "Save NTFS alternate data streams (Windows, ZIP/RAR)"),
+        ("ow", "Save/restore file owner and group (Unix uid/gid, ZIP/TAR)"),
         ("ol[a|-]", "Process symbolic links as links [absolute paths|skip links]"),
         ("op<path>", "Set output path for extracted files"),
         ("or", "Rename files automatically"),
@@ -347,6 +349,12 @@ fn usage() {
         ("se<ext>", "Specify file extension to be archived"),
         ("sc<chr>[obj]", "Specify character set [U-UTF16,F-UTF8,A-ANSI] for [g-log,l-list,c-comment]"),
         ("sfx[name]", "Create SFX archive"),
+        ("--sfx-title=<t>", "SFX dialog title (stored in the SFX script)"),
+        ("--sfx-text=<t>", "SFX dialog text (\\n for line breaks)"),
+        ("--sfx-path=<dir>", "SFX default extraction path"),
+        ("--sfx-setup=<cmd>", "Run command after SFX extraction"),
+        ("--sfx-silent", "SFX extracts without messages"),
+        ("--sfx-overwrite=<m>", "SFX overwrite mode: ask|overwrite|skip"),
         ("si[name]", "Read data from standard input (stdin)"),
         ("so", "Extract files to standard output (stdout)"),
         ("sl<size>", "Process files with size less than specified"),
@@ -985,6 +993,146 @@ fn open_source(path: &Path) -> io::Result<File> {
 }
 
 fn oc_active() -> bool { env::var("RUSTAR_OC").is_ok_and(|v| v == "1") }
+
+/// -os: save NTFS alternate data streams. Archiving stores each
+/// named stream as its own entry `file:stream` (the classic form);
+/// extracting with -os writes those entries back as streams of the
+/// base file. Windows/NTFS only: other platforms refuse loudly
+/// (there is no stream to save or restore there), and without -os
+/// stream entries keep being refused as unsafe ADS names.
+fn os_active() -> bool { env::var("RUSTAR_OS").is_ok_and(|v| v == "1") }
+
+/// -ow: save/restore file owner and group. Unix uid/gid are stored
+/// in the TAR header uid/gid fields and the ZIP Info-ZIP Unix
+/// UID/GID extra field (0x7875), and restored with chown on
+/// extraction (which needs privilege for other users' ids; a
+/// failure is reported, never faked). Windows owner SIDs have no
+/// uid/gid form, so -ow refuses loudly there instead of storing
+/// nothing and claiming success.
+fn ow_active() -> bool { env::var("RUSTAR_OW").is_ok_and(|v| v == "1") }
+
+/// Owner/group of a disk path (0,0 when unknown / not Unix).
+fn disk_owner(path: &Path) -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path)
+            .map(|m| (m.uid(), m.gid()))
+            .unwrap_or((0, 0))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        (0, 0)
+    }
+}
+
+/// Restore owner/group on an extracted path. Ok(false) = nothing
+/// stored. A chown failure is an error the caller reports.
+fn apply_owner(path: &Path, uid: Option<u32>, gid: Option<u32>) -> io::Result<bool> {
+    if uid.is_none() && gid.is_none() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains NUL"))?;
+        unsafe {
+            extern "C" {
+                fn lchown(path: *const u8, owner: u32, group: u32) -> i32;
+            }
+            // u32::MAX is (uid_t)-1: leave that side unchanged.
+            if lchown(c_path.as_ptr() as *const u8, uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX)) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(bad("-ow owner/group restore is not available on this platform"))
+    }
+}
+
+/// Named NTFS streams of a file (excluding the unnamed :$DATA main
+/// stream), as (stream name, disk path `file:stream`). Windows
+/// only; empty elsewhere (callers refuse -os there first).
+#[cfg(windows)]
+fn ntfs_streams(path: &Path) -> Vec<(String, PathBuf)> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct FindStreamData {
+        size: i64,
+        name: [u16; 296],
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut out = Vec::new();
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn FindFirstStreamW(
+                name: *const u16,
+                level: u32,
+                data: *mut FindStreamData,
+                flags: u32,
+            ) -> *mut u8;
+            fn FindNextStreamW(handle: *mut u8, data: *mut FindStreamData) -> i32;
+            fn FindClose(handle: *mut u8) -> i32;
+        }
+        let mut data = FindStreamData { size: 0, name: [0; 296] };
+        // FindStreamInfoStandard = 0.
+        let handle = FindFirstStreamW(wide.as_ptr(), 0, &mut data, 0);
+        if handle as isize == -1 {
+            return out;
+        }
+        loop {
+            let len = data.name.iter().position(|&c| c == 0).unwrap_or(296);
+            // Names come back as ":stream:$DATA" (main: "::$DATA").
+            let raw = String::from_utf16_lossy(&data.name[..len]);
+            let stream = raw
+                .strip_prefix(':')
+                .and_then(|r| r.strip_suffix(":$DATA"))
+                .unwrap_or("")
+                .to_string();
+            if !stream.is_empty() {
+                let mut disk = path.as_os_str().to_os_string();
+                disk.push(format!(":{stream}"));
+                out.push((stream, PathBuf::from(disk)));
+            }
+            if FindNextStreamW(handle, &mut data) == 0 {
+                break;
+            }
+        }
+        FindClose(handle);
+    }
+    out
+}
+#[cfg(not(windows))]
+fn ntfs_streams(_path: &Path) -> Vec<(String, PathBuf)> {
+    Vec::new()
+}
+
+/// Is `name` a stream entry (`dir/file:stream`) that -os may
+/// extract? Exactly one colon, in the final component, with a
+/// non-empty base and stream, and no other unsafe characters.
+/// Drive forms (`C:file`, `C:/file`) never qualify.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stream_entry_parts(name: &str) -> Option<(&str, &str)> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let (file, stream) = base.split_once(':')?;
+    if file.is_empty()
+        || stream.is_empty()
+        || stream.contains(':')
+        || file.len() == 1
+        || stream.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+        || stream.ends_with(['.', ' '])
+    {
+        return None;
+    }
+    Some((file, stream))
+}
 
 #[cfg(windows)]
 fn set_ntfs_compressed(path: &Path) {
@@ -2213,8 +2361,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se"]
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-os" | "-ow" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc"
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se", "--sfx-"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
@@ -2604,6 +2752,33 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad(&format!("-w work directory {path} is not a directory")));
             }
             env::set_var("RUSTAR_WORKDIR", path);
+        } else if a == "-os" {
+            env::set_var("RUSTAR_OS", "1");
+        } else if a == "-ow" {
+            env::set_var("RUSTAR_OW", "1");
+        } else if a == "--sfx-silent" {
+            env::set_var("RUSTAR_SFX_SILENT", "1");
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-title=") {
+            env::set_var("RUSTAR_SFX_TITLE", v);
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-text=") {
+            env::set_var("RUSTAR_SFX_TEXT", v.replace("\\n", "\n"));
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-path=") {
+            if v.is_empty() { return Err(bad("--sfx-path needs a directory")); }
+            env::set_var("RUSTAR_SFX_PATH", v);
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-setup=") {
+            if v.is_empty() { return Err(bad("--sfx-setup needs a command")); }
+            env::set_var("RUSTAR_SFX_SETUP", v);
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-overwrite=") {
+            if !matches!(v, "ask" | "overwrite" | "skip") {
+                return Err(bad("--sfx-overwrite must be ask, overwrite or skip"));
+            }
+            env::set_var("RUSTAR_SFX_OVERWRITE", v);
+            env::set_var("RUSTAR_SFX", "1");
         } else if a == "-oh" {
             env::set_var("RUSTAR_OH", "1");
         } else if a == "-ad" {
@@ -2657,8 +2832,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         if let Ok(exe) = env::current_exe() {
             if let Some(off) = zip_offset(&exe) {
                 if off > 0 {
-                    let dest = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                    return extract(&exe, dest, true);
+                    return run_sfx_stub(&exe);
                 }
             }
         }
@@ -4027,7 +4201,57 @@ struct ZipCdRecord {
     method: u16,
     mode: u32,
     flags: u16,
+    /// -ow owner/group from the 0x7875 extra field.
+    uid: Option<u32>,
+    gid: Option<u32>,
     raw_cd: Vec<u8>,
+}
+
+/// Parse the Info-ZIP Unix UID/GID extra field (0x7875) body:
+/// version byte, uid size + uid (LE), gid size + gid (LE).
+fn parse_zip_owner_extra(body: &[u8]) -> (Option<u32>, Option<u32>) {
+    let mut pos = 1usize; // version
+    let take = |pos: &mut usize| -> Option<u32> {
+        let size = *body.get(*pos)? as usize;
+        *pos += 1;
+        if size == 0 || size > 4 || *pos + size > body.len() {
+            return None;
+        }
+        let mut v = 0u32;
+        for i in 0..size {
+            v |= (body[*pos + i] as u32) << (8 * i);
+        }
+        *pos += size;
+        Some(v)
+    };
+    (take(&mut pos), take(&mut pos))
+}
+
+/// 0x7875 extra body for -ow, None when -ow is off.
+fn zip_owner_extra_body(entry: &CollectEntry) -> Option<Vec<u8>> {
+    if !ow_active() {
+        return None;
+    }
+    let mut body = vec![1u8]; // version
+    for v in [entry.uid, entry.gid] {
+        body.push(4);
+        body.extend_from_slice(&v.to_le_bytes());
+    }
+    Some(body)
+}
+
+/// Full 0x7875 extra field (tag + size + body) for manual writers.
+fn zip_owner_extra_field(entry: &CollectEntry) -> Vec<u8> {
+    match zip_owner_extra_body(entry) {
+        Some(body) => {
+            let mut out = Vec::with_capacity(body.len() + 4);
+            out.extend_from_slice(&0x7875u16.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        }
+        None => Vec::new(),
+    }
 }
 
 fn dos_to_unix(time: u16, date: u16) -> i64 {
@@ -4175,6 +4399,7 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         let mut e = 0usize;
         let mut ts_times: (Option<i64>, Option<i64>, Option<i64>) = (None, None, None);
         let mut ts_present = false;
+        let mut owner: (Option<u32>, Option<u32>) = (None, None);
         while e + 4 <= extra.len() {
             let tag = u16::from_le_bytes([extra[e], extra[e + 1]]);
             let sz = u16::from_le_bytes([extra[e + 2], extra[e + 3]]) as usize;
@@ -4184,6 +4409,9 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             if tag == 0x5455 {
                 ts_present = true;
                 ts_times = parse_zip_ts_extra(&extra[e + 4..e + 4 + sz]);
+            }
+            if tag == 0x7875 {
+                owner = parse_zip_owner_extra(&extra[e + 4..e + 4 + sz]);
             }
             if tag == 0x0001 {
                 let mut q = e + 4;
@@ -4243,6 +4471,8 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             method,
             mode: ext_attrs >> 16,
             flags,
+            uid: owner.0,
+            gid: owner.1,
             raw_cd: data[pos..rec_end].to_vec(),
         });
         pos = rec_end;
@@ -4581,6 +4811,21 @@ fn check_component(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Component check that also accepts a final `file:stream` NTFS
+/// stream component, but only under -os on Windows (where writing
+/// that path really writes the stream). Everywhere else the colon
+/// stays refused, exactly as before.
+fn check_component_maybe_stream(part: &str, is_final: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    if is_final && os_active() {
+        if let Some((file, _stream)) = stream_entry_parts(part) {
+            return check_component(file);
+        }
+    }
+    let _ = is_final;
+    check_component(part)
+}
+
 /// Join an archive entry name onto dest, rejecting traversal, absolute
 /// paths, drive letters, ADS colons and reserved device names.
 /// Backslashes are treated as separators too.
@@ -4598,12 +4843,13 @@ fn safe_join(dest: &Path, name: &str) -> io::Result<PathBuf> {
     };
     let mut out = dest.to_path_buf();
     let mut any = false;
-    for part in normalized.split('/') {
-        if part.is_empty() || part == "." { continue; }
-        if part == ".." {
+    let parts: Vec<&str> = normalized.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || *part == "." { continue; }
+        if *part == ".." {
             return Err(bad(&format!("unsafe path in archive: {name}")));
         }
-        check_component(part)?;
+        check_component_maybe_stream(part, i + 1 == parts.len())?;
         out.push(part);
         any = true;
     }
@@ -4673,7 +4919,7 @@ fn flat_target(dest: &Path, name: &str) -> io::Result<PathBuf> {
     if base.is_empty() || base == "." || base == ".." {
         return Err(bad(&format!("unsafe path in archive: {name}")));
     }
-    check_component(base)?;
+    check_component_maybe_stream(base, true)?;
     let out = dest.join(base);
     ensure_no_symlink_escape(dest, &out)?;
     Ok(out)
@@ -5019,6 +5265,14 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
 
 
 pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
+    #[cfg(not(windows))]
+    if os_active() {
+        return Err(bad("-os restores NTFS alternate data streams and is not available on this platform"));
+    }
+    #[cfg(not(unix))]
+    if ow_active() {
+        return Err(bad("-ow restores the Unix owner/group (uid/gid) and is not available on this platform"));
+    }
     check_volume_path(path)?;
     if volume_parts(path).is_some() {
         return with_archive(path, |p| extract(p, dest.clone(), keep_paths));
@@ -5423,6 +5677,10 @@ struct CollectEntry {
     ctime: i64,
     atime: i64,
     link_target: Option<String>,
+    /// -ow: owner/group uid/gid (0 = unknown / not Unix). Writers
+    /// store them only when -ow is given.
+    uid: u32,
+    gid: u32,
     /// -oh: archive name of the first entry with the same inode;
     /// this entry is stored as a hard link to it (TAR/RAR only).
     hard_link: Option<String>,
@@ -5611,7 +5869,8 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             (disk_mode(&disk), disk_mtime_unix(&disk))
         };
         let (ctime, atime) = disk_ctime_atime(&disk, link_target.is_some());
-        out.push(CollectEntry { disk, name, is_dir, mode, mtime, ctime, atime, link_target, hard_link: None });
+        let (uid, gid) = disk_owner(&disk);
+        out.push(CollectEntry { disk, name, is_dir, mode, mtime, ctime, atime, link_target, uid, gid, hard_link: None });
     }
 
     // Iterative walker (deep trees cannot overflow the stack). Loop
@@ -5792,6 +6051,50 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                         first_by_identity.entry(id).or_insert_with(|| entry.name.clone());
                     }
                 }
+            }
+        }
+    }
+    // -os: each named NTFS stream becomes its own `file:stream`
+    // entry right after its base file. Windows only (validated
+    // before creation); ntfs_streams is empty elsewhere.
+    if os_active() {
+        let bases: Vec<CollectEntry> = out
+            .iter()
+            .filter(|e| !e.is_dir && e.link_target.is_none() && e.hard_link.is_none())
+            .map(|e| CollectEntry {
+                disk: e.disk.clone(),
+                name: e.name.clone(),
+                is_dir: false,
+                mode: e.mode,
+                mtime: e.mtime,
+                ctime: e.ctime,
+                atime: e.atime,
+                link_target: None,
+                uid: e.uid,
+                gid: e.gid,
+                hard_link: None,
+            })
+            .collect();
+        for base in bases {
+            for (stream, disk) in ntfs_streams(&base.disk) {
+                let name = format!("{}:{stream}", base.name);
+                if !seen.insert(name.to_lowercase()) {
+                    eprintln!("warning: duplicate stream skipped: {name}");
+                    continue;
+                }
+                out.push(CollectEntry {
+                    disk,
+                    name,
+                    is_dir: false,
+                    mode: base.mode,
+                    mtime: base.mtime,
+                    ctime: base.ctime,
+                    atime: base.atime,
+                    link_target: None,
+                    uid: base.uid,
+                    gid: base.gid,
+                    hard_link: None,
+                });
             }
         }
     }
@@ -6022,6 +6325,22 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         return Err(bad(
             "-oh hard links are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
         ));
+    }
+    if os_active() {
+        #[cfg(not(windows))]
+        return Err(bad("-os saves NTFS alternate data streams and is not available on this platform"));
+        #[cfg(windows)]
+        if !is_zip && !is_rar {
+            return Err(bad("-os NTFS streams are only supported for ZIP and RAR archives"));
+        }
+    }
+    if ow_active() {
+        #[cfg(not(unix))]
+        return Err(bad("-ow saves the Unix owner/group (uid/gid) and is not available on this platform"));
+        #[cfg(unix)]
+        if !is_zip && !is_tar_name(&name) {
+            return Err(bad("-ow owner/group is only supported for ZIP and TAR archives (7z/RAR have no uid/gid field in this writer)"));
+        }
     }
     if env::var("RUSTAR_TK").is_ok_and(|v| v == "1")
         && env::var("RUSTAR_TL").is_ok_and(|v| v == "1")
@@ -6582,6 +6901,10 @@ fn zip_entry_options<'a>(
     if let Some(body) = zip_ts_extra_body(entry) {
         let _ = options.add_extra_data(0x5455, body.into_boxed_slice(), false);
     }
+    // -ow: Info-ZIP Unix UID/GID extra field (local + central).
+    if let Some(body) = zip_owner_extra_body(entry) {
+        let _ = options.add_extra_data(0x7875, body.into_boxed_slice(), false);
+    }
     options
 }
 
@@ -6670,7 +6993,7 @@ fn create_zip_parallel(
                 data: Vec::new(),
                 dos_time,
                 dos_date,
-                extra: zip_ts_extra_field(entry),
+                extra: [zip_ts_extra_field(entry), zip_owner_extra_field(entry)].concat(),
             });
         }
         let raw = fs::read(&entry.disk)?;
@@ -6694,7 +7017,7 @@ fn create_zip_parallel(
             data,
             dos_time,
             dos_date,
-            extra: zip_ts_extra_field(entry),
+            extra: [zip_ts_extra_field(entry), zip_owner_extra_field(entry)].concat(),
         })
     };
 
@@ -7108,6 +7431,7 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         }
         aes_extra(&mut local_extra);
         local_extra.extend_from_slice(&zip_ts_extra_field(entry));
+        local_extra.extend_from_slice(&zip_owner_extra_field(entry));
         let clamp32 = |v: u64| v.min(0xFFFF_FFFF) as u32;
         let mut hdr = Vec::with_capacity(30);
         hdr.extend_from_slice(b"PK\x03\x04");
@@ -7164,6 +7488,7 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         }
         aes_extra(&mut cd_extra);
         cd_extra.extend_from_slice(&zip_ts_extra_field(entry));
+        cd_extra.extend_from_slice(&zip_owner_extra_field(entry));
         let mut cd = Vec::with_capacity(46 + name.len() + cd_extra.len());
         cd.extend_from_slice(b"PK\x01\x02");
         cd.extend_from_slice(&((3u16 << 8) | 63).to_le_bytes());
@@ -7560,6 +7885,12 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
         // stamps the staging file's metadata on update rebuilds).
         let mut header = tar::Header::new_gnu();
         header.set_mode(entry.mode & 0o7777);
+        // -ow: owner/group in the header uid/gid fields. Without
+        // -ow they stay 0 (root), as before.
+        if ow_active() {
+            header.set_uid(entry.uid as u64);
+            header.set_gid(entry.gid as u64);
+        }
         // -ts: GNU header carries atime/ctime beside the mtime;
         // kinds not enabled are stored as 0 / omitted.
         let ts = ts_config();
@@ -7731,6 +8062,10 @@ pub struct EntryInfo {
     /// content instead: mode carries the symlink type bits and
     /// link_target stays None until the content is read.
     pub link_target: Option<String>,
+    /// -ow: stored owner/group uid/gid when the format carries them
+    /// (TAR header, ZIP 0x7875 extra); None = not stored.
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
     /// True when link_target names another archive entry this entry
     /// is a hard link to (TAR typeflag 1, RAR5 redirection type 4),
     /// as opposed to a symlink target path.
@@ -7752,6 +8087,8 @@ impl EntryInfo {
             ctime: 0,
             atime: 0,
             link_target: None,
+            uid: None,
+            gid: None,
             hard_link: false,
         }
     }
@@ -7845,6 +8182,8 @@ fn list_entry_infos_inner(
                     ctime: r.ctime,
                     atime: r.atime,
                     link_target: None,
+                    uid: r.uid,
+                    gid: r.gid,
                     hard_link: false,
                 });
             }
@@ -7921,6 +8260,8 @@ fn list_entry_infos_inner(
                     ctime,
                     atime,
                     link_target: None,
+                    uid: None,
+                    gid: None,
                     hard_link: false,
                 });
             }
@@ -7965,6 +8306,8 @@ fn list_entry_infos_inner(
                     link_target: e
                         .link_name_bytes()
                         .map(|b| decode_raw_name(&b)),
+                    uid: e.header().uid().ok().map(|v| v as u32),
+                    gid: e.header().gid().ok().map(|v| v as u32),
                     hard_link: etype.is_hard_link(),
                 });
             }
@@ -8001,6 +8344,8 @@ fn list_entry_infos_inner(
                     },
                     ctime: times.map(|(_, c, _)| c).unwrap_or(0),
                     atime: times.map(|(_, _, a)| a).unwrap_or(0),
+                    uid: None,
+                    gid: None,
                 });
             }
             if out.is_empty() {
@@ -8811,6 +9156,194 @@ fn bench() -> io::Result<()> {
     Ok(())
 }
 
+/// SFX options, stored as a script in the ZIP payload comment
+/// (the classic SFX script form):
+///   ;RustRAR SFX script
+///   Title=<dialog title>
+///   Text=<dialog text, \n for line breaks>
+///   Path=<default extraction path>
+///   Setup=<command run after extraction>
+///   Silent=1
+///   Overwrite=ask|overwrite|skip
+/// The stub (this executable run with no arguments) reads the
+/// script from its own payload comment and honors it. What the
+/// stub cannot do: a graphical dialog (title/text print to the
+/// console instead), license/icon/shortcut script commands, and
+/// TempMode; Silent= suppresses the title/text/setup/final
+/// messages, per-file extraction lines still print. Unknown
+/// script lines are ignored on read and never written by us.
+#[derive(Default, Clone, Debug, PartialEq)]
+struct SfxOptions {
+    title: Option<String>,
+    text: Option<String>,
+    path: Option<String>,
+    setup: Option<String>,
+    silent: bool,
+    overwrite: Option<String>,
+}
+
+impl SfxOptions {
+    fn any(&self) -> bool {
+        self.title.is_some()
+            || self.text.is_some()
+            || self.path.is_some()
+            || self.setup.is_some()
+            || self.silent
+            || self.overwrite.is_some()
+    }
+    fn from_env() -> SfxOptions {
+        let get = |k: &str| env::var(k).ok().filter(|v| !v.is_empty());
+        SfxOptions {
+            title: get("RUSTAR_SFX_TITLE"),
+            text: get("RUSTAR_SFX_TEXT"),
+            path: get("RUSTAR_SFX_PATH"),
+            setup: get("RUSTAR_SFX_SETUP"),
+            silent: env::var("RUSTAR_SFX_SILENT").is_ok_and(|v| v == "1"),
+            overwrite: get("RUSTAR_SFX_OVERWRITE"),
+        }
+    }
+    fn script_lines(&self) -> Vec<String> {
+        let mut lines = vec![";RustRAR SFX script".to_string()];
+        if let Some(v) = &self.title {
+            lines.push(format!("Title={}", v.replace(['\n', '\r'], " ")));
+        }
+        if let Some(v) = &self.text {
+            lines.push(format!("Text={}", v.replace('\r', "").replace('\n', "\\n")));
+        }
+        if let Some(v) = &self.path {
+            lines.push(format!("Path={}", v.replace(['\n', '\r'], " ")));
+        }
+        if let Some(v) = &self.setup {
+            lines.push(format!("Setup={}", v.replace(['\n', '\r'], " ")));
+        }
+        if self.silent {
+            lines.push("Silent=1".to_string());
+        }
+        if let Some(v) = &self.overwrite {
+            lines.push(format!("Overwrite={v}"));
+        }
+        lines
+    }
+    fn parse(comment: &str) -> SfxOptions {
+        let mut opts = SfxOptions::default();
+        for line in comment.lines() {
+            let line = line.trim();
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let value = value.trim().to_string();
+            match key.trim() {
+                "Title" => opts.title = Some(value),
+                "Text" => opts.text = Some(value.replace("\\n", "\n")),
+                "Path" => opts.path = Some(value),
+                "Setup" => opts.setup = Some(value),
+                "Silent" => opts.silent = value == "1" || value.eq_ignore_ascii_case("true"),
+                "Overwrite" => {
+                    let v = value.to_lowercase();
+                    if matches!(v.as_str(), "ask" | "overwrite" | "skip") {
+                        opts.overwrite = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        opts
+    }
+}
+
+/// Merge the env SFX options into a ZIP payload's comment,
+/// preserving any existing comment text and the lock marker.
+/// No options in env = comment untouched.
+fn apply_sfx_options_to_zip(zip_path: &Path) -> io::Result<()> {
+    let opts = SfxOptions::from_env();
+    if !opts.any() {
+        return Ok(());
+    }
+    let current = {
+        let z = open_zip(zip_path)?;
+        String::from_utf8_lossy(z.comment()).into_owned()
+    };
+    // Drop any previous script block, keep the rest verbatim.
+    let kept: Vec<&str> = current
+        .lines()
+        .filter(|l| {
+            let l = l.trim();
+            l != ";RustRAR SFX script"
+                && !["Title=", "Text=", "Path=", "Setup=", "Silent=", "Overwrite="]
+                    .iter()
+                    .any(|k| l.starts_with(k))
+        })
+        .collect();
+    let mut lines: Vec<String> = kept.iter().map(|s| s.to_string()).collect();
+    lines.extend(opts.script_lines());
+    set_zip_comment(zip_path, &lines.join("\n"))
+}
+
+/// Run this executable as an SFX stub: read the script from the
+/// payload comment, extract to Path= (or cwd), honor Silent= and
+/// Overwrite=, then run Setup= in the destination.
+fn run_sfx_stub(exe: &Path) -> io::Result<()> {
+    let comment = parse_zip_eocd(exe)
+        .map(|e| decode_raw_name(&e.comment))
+        .unwrap_or_default();
+    let opts = SfxOptions::parse(&comment);
+    if !opts.silent {
+        if let Some(title) = &opts.title {
+            println!("{title}");
+        }
+        if let Some(text) = &opts.text {
+            println!("{text}");
+        }
+    }
+    let dest = match &opts.path {
+        Some(p) => {
+            let p = PathBuf::from(p);
+            if p.is_absolute() {
+                p
+            } else {
+                env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+            }
+        }
+        None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    // Overwrite mode maps onto the extraction overwrite switch;
+    // "ask" keeps the default (existing files are skipped with a
+    // warning by resolve_target, never silently replaced).
+    match opts.overwrite.as_deref() {
+        Some("overwrite") => {
+            env::set_var("RUSTAR_FORCE", "1");
+            env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        }
+        Some("skip") => env::set_var("RUSTAR_OVERWRITE", "skip"),
+        _ => {}
+    }
+    extract(exe, dest.clone(), true)?;
+    if let Some(setup) = &opts.setup {
+        if !opts.silent {
+            println!("Running setup: {setup}");
+        }
+        let mut parts = setup.split_whitespace();
+        let program = parts.next().unwrap_or_default();
+        if program.is_empty() {
+            return Err(bad("SFX Setup command is empty"));
+        }
+        // A relative program name resolves inside the destination
+        // first (the classic Setup=app.exe form).
+        let in_dest = dest.join(program);
+        let program_path = if in_dest.is_file() { in_dest } else { PathBuf::from(program) };
+        let status = std::process::Command::new(&program_path)
+            .args(parts)
+            .current_dir(&dest)
+            .status()
+            .map_err(|e| bad(&format!("SFX Setup {setup}: {e}")))?;
+        if !status.success() {
+            return Err(bad(&format!("SFX Setup {setup} exited with {status}")));
+        }
+    }
+    if !opts.silent {
+        println!("Extracted to {}", dest.display());
+    }
+    Ok(())
+}
+
 /// Create a self-extracting archive: copy of this executable + appended ZIP.
 /// `rustrar l/x` on the result works via EOCD scanning for the payload.
 fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
@@ -8825,7 +9358,8 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     let entries = collect_entries(out, inputs)?;
     let (tmp, tmp_file) = unique_temp_file("rustrar-sfx-payload", ".zip")?;
     drop(tmp_file);
-    let payload_result = create_zip_entries(&tmp, &entries);
+    let payload_result = create_zip_entries(&tmp, &entries)
+        .and_then(|()| apply_sfx_options_to_zip(&tmp));
     restore_tsp_sources();
     if let Err(e) = payload_result {
         let _ = fs::remove_file(&tmp);
@@ -10725,6 +11259,7 @@ fn append_zip_entry(
     }
     aes_extra(&mut local_extra);
     local_extra.extend_from_slice(&zip_ts_extra_field(entry));
+        local_extra.extend_from_slice(&zip_owner_extra_field(entry));
     // CD ZIP64 extra: one value per sentinel field, spec order.
     let mut cd_extra: Vec<u8> = Vec::new();
     let mut cd_vals: Vec<u8> = Vec::new();
@@ -10744,6 +11279,7 @@ fn append_zip_entry(
     }
     aes_extra(&mut cd_extra);
     cd_extra.extend_from_slice(&zip_ts_extra_field(entry));
+        cd_extra.extend_from_slice(&zip_owner_extra_field(entry));
     let clamp32 = |v: u64| v.min(0xFFFF_FFFF) as u32;
     let mut written: u64 = 0;
     let mut hdr = Vec::with_capacity(30);
@@ -11953,6 +12489,31 @@ fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[St
     if oc_active() {
         return Err(bad("-oc sets the NTFS Compressed attribute and is not available on this platform"));
     }
+    #[cfg(not(windows))]
+    if os_active() {
+        return Err(bad("-os restores NTFS alternate data streams and is not available on this platform"));
+    }
+    #[cfg(not(unix))]
+    if ow_active() {
+        return Err(bad("-ow restores the Unix owner/group (uid/gid) and is not available on this platform"));
+    }
+    // -ow: stored owner/group per entry, applied after extraction
+    // (like -oi modes). Entries without stored ids are left alone;
+    // a chown failure (usually missing privilege) is reported.
+    let ow_infos: Vec<(String, Option<u32>, Option<u32>)> = if ow_active() {
+        list_entry_infos(archive)
+            .map(|infos| {
+                infos
+                    .iter()
+                    .filter(|e| e.uid.is_some() || e.gid.is_some())
+                    .filter(|e| filters.is_empty() || filters.iter().any(|f| filter_matches(f, &e.name)))
+                    .map(|e| (e.name.clone(), e.uid, e.gid))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let oi_infos: Vec<(String, u32)> = if env::var("RUSTAR_OI").is_ok() {
         list_entry_infos(archive).map(|infos| infos.iter().filter(|e| !e.is_dir && e.mode != 0).map(|e| (e.name.clone(), e.mode)).collect()).unwrap_or_default()
     } else { Vec::new() };
@@ -11975,6 +12536,28 @@ fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[St
             let p = dest.join(rel);
             if p.is_file() { set_ntfs_compressed(&p); }
         }
+    }
+    let mut ow_failures: Vec<String> = Vec::new();
+    for (name, uid, gid) in &ow_infos {
+        let rel = if keep_paths {
+            name.trim_end_matches('/').to_string()
+        } else {
+            name.trim_end_matches('/').rsplit('/').next().unwrap_or(name).to_string()
+        };
+        let p = dest.join(rel);
+        if p.exists() {
+            if let Err(e) = apply_owner(&p, *uid, *gid) {
+                ow_failures.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    if !ow_failures.is_empty() {
+        return Err(bad(&format!(
+            "-ow could not restore owner/group for {} entr{} ({}); files were extracted",
+            ow_failures.len(),
+            if ow_failures.len() == 1 { "y" } else { "ies" },
+            ow_failures.join("; ")
+        )));
     }
     Ok(())
 }
@@ -12726,6 +13309,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     ctime: old.ctime,
                     atime: old.atime,
                     link_target: None,
+                    uid: old.uid.unwrap_or(0),
+                    gid: old.gid.unwrap_or(0),
                     hard_link: None,
                 });
             } else if old.mode & 0o170000 == 0o120000 {
@@ -12754,6 +13339,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     ctime: old.ctime,
                     atime: old.atime,
                     link_target: Some(target),
+                    uid: old.uid.unwrap_or(0),
+                    gid: old.gid.unwrap_or(0),
                     hard_link: None,
                 });
             } else {
@@ -12771,6 +13358,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                     link_target: None,
                     // Kept hard links stay links; the post-pass
                     // below drops the link if its target vanished.
+                    uid: old.uid.unwrap_or(0),
+                    gid: old.gid.unwrap_or(0),
                     hard_link: if old.hard_link && merged_name == &old.name { old.link_target.clone() } else { None },
                 });
             }
@@ -12786,6 +13375,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                 ctime: entry.ctime,
                 atime: entry.atime,
                 link_target: entry.link_target.clone(),
+                uid: entry.uid,
+                gid: entry.gid,
                 hard_link: entry.hard_link.clone(),
             });
         }
@@ -13707,6 +14298,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     {
         return Err(bad("refusing to overwrite the running executable"));
     }
+    apply_sfx_options_to_zip(archive)?;
     let payload_len = effective_zip_len(archive, fs::metadata(archive)?.len());
     let (tmp, tmp_file) = sibling_temp_file(&out)?;
     let result = (|| -> io::Result<()> {
@@ -15145,6 +15737,8 @@ mod tests {
             ctime: 0,
             atime: 0,
             link_target: None,
+            uid: 0,
+            gid: 0,
             hard_link: None,
         };
         create_rar5(&rar_path, &[mk(f1.clone()), mk(f2)]).unwrap();
@@ -15216,6 +15810,8 @@ mod tests {
                 ctime: 0,
                 atime: 0,
                 link_target: None,
+                uid: 0,
+                gid: 0,
                 hard_link: None,
             }],
         )
@@ -15242,6 +15838,8 @@ mod tests {
                 ctime: 0,
                 atime: 0,
                 link_target: None,
+                uid: 0,
+                gid: 0,
                 hard_link: None,
             })
             .collect();
@@ -15284,6 +15882,8 @@ mod tests {
                 ctime: 0,
                 atime: 0,
                 link_target: None,
+                uid: 0,
+                gid: 0,
                 hard_link: None,
             }],
         )
@@ -15542,6 +16142,50 @@ mod tests {
         assert!(decode_sc(&[0xff, 0xfe, 0x41], 'C', "t").is_err());
         for k in ["RUSTAR_SC_G", "RUSTAR_SC_L", "RUSTAR_SC_C"] {
             env::remove_var(k);
+        }
+        // -os/-ow/SFX options: script + owner extra + stream names.
+        let sfx_opts = SfxOptions {
+            title: Some("سلام Setup".into()),
+            text: Some("line1\nline2".into()),
+            path: Some("out dir".into()),
+            setup: Some("app.exe /quiet".into()),
+            silent: true,
+            overwrite: Some("skip".into()),
+        };
+        let script = sfx_opts.script_lines().join("\n");
+        assert_eq!(SfxOptions::parse(&script), sfx_opts);
+        assert_eq!(parse_zip_owner_extra(&[1, 4, 0xe8, 0x03, 0, 0, 4, 0xd0, 0x07, 0, 0]), (Some(1000), Some(2000)));
+        assert_eq!(stream_entry_parts("dir/file.txt:meta"), Some(("file.txt", "meta")));
+        assert_eq!(stream_entry_parts("C:file"), None);
+        assert_eq!(stream_entry_parts("file:"), None);
+        assert_eq!(stream_entry_parts("a:b:c"), None);
+        // -ow round-trip: ZIP 0x7875 + TAR uid/gid carry the owner,
+        // Persian name included; extraction restores (self-chown).
+        #[cfg(unix)]
+        {
+            let ow_file = dir.join("مالک.txt");
+            fs::write(&ow_file, "owner\n").unwrap();
+            let (my_uid, my_gid) = disk_owner(&ow_file);
+            env::set_var("RUSTAR_OW", "1");
+            let ow_zip = dir.join("ow.zip");
+            create_archive(&ow_zip, &[ow_file.to_string_lossy().into_owned()]).unwrap();
+            let infos = list_entry_infos(&ow_zip).unwrap();
+            assert_eq!((infos[0].uid, infos[0].gid), (Some(my_uid), Some(my_gid)));
+            let ow_tar = dir.join("ow.tar");
+            create_archive(&ow_tar, &[ow_file.to_string_lossy().into_owned()]).unwrap();
+            let infos = list_entry_infos(&ow_tar).unwrap();
+            assert_eq!((infos[0].uid, infos[0].gid), (Some(my_uid), Some(my_gid)));
+            let ow_out = dir.join("ow-out");
+            finish_extract(&ow_zip, ow_out.clone(), true, &[]).unwrap();
+            assert!(ow_out.join("مالک.txt").is_file());
+            env::remove_var("RUSTAR_OW");
+            // -os refuses loudly off Windows.
+            #[cfg(not(windows))]
+            {
+                env::set_var("RUSTAR_OS", "1");
+                assert!(create_archive(&dir.join("os.zip"), &[ow_file.to_string_lossy().into_owned()]).is_err());
+                env::remove_var("RUSTAR_OS");
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }

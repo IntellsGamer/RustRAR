@@ -269,6 +269,10 @@ pub struct App {
     add_format_zip: bool,
     add_delete_after: bool,
     add_sfx: bool,
+    add_sfx_title: String,
+    add_sfx_path: String,
+    add_sfx_setup: String,
+    add_sfx_silent: bool,
     add_recovery: bool,
     add_test_after: bool,
     add_lock: bool,
@@ -1159,6 +1163,10 @@ impl Default for App {
             add_format_zip: true,
             add_delete_after: false,
             add_sfx: false,
+            add_sfx_title: String::new(),
+            add_sfx_path: String::new(),
+            add_sfx_setup: String::new(),
+            add_sfx_silent: false,
             add_recovery: false,
             add_test_after: false,
             add_lock: false,
@@ -1392,6 +1400,14 @@ impl App {
             ("RUSTAR_SE", None),
             ("RUSTAR_IERR", None),
             ("RUSTAR_OI", None),
+            ("RUSTAR_OS", None),
+            ("RUSTAR_OW", None),
+            ("RUSTAR_SFX_TITLE", None),
+            ("RUSTAR_SFX_TEXT", None),
+            ("RUSTAR_SFX_PATH", None),
+            ("RUSTAR_SFX_SETUP", None),
+            ("RUSTAR_SFX_SILENT", None),
+            ("RUSTAR_SFX_OVERWRITE", None),
             ("RUSTAR_UPDATE", None),
         ];
         for (k, v) in extra {
@@ -4678,6 +4694,21 @@ impl App {
                         ui.separator();
                         ui.checkbox(&mut self.add_delete_after, "Delete files after archiving");
                         ui.checkbox(&mut self.add_sfx, "Create SFX archive");
+                        if self.add_sfx {
+                            ui.horizontal(|ui| {
+                                ui.label("SFX title:");
+                                ui.add(egui::TextEdit::singleline(&mut self.add_sfx_title).desired_width(220.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("SFX extract path:");
+                                ui.add(egui::TextEdit::singleline(&mut self.add_sfx_path).hint_text("(current folder)").desired_width(220.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("SFX run after:");
+                                ui.add(egui::TextEdit::singleline(&mut self.add_sfx_setup).hint_text("e.g. setup.exe").desired_width(220.0));
+                            });
+                            ui.checkbox(&mut self.add_sfx_silent, "SFX silent mode");
+                        }
                         ui.checkbox(&mut self.solid, "Create solid archive");
                         ui.checkbox(&mut self.add_recovery, "Add recovery record");
                         ui.checkbox(&mut self.add_test_after, "Test archived files");
@@ -4863,6 +4894,38 @@ impl App {
                                         (
                                             "RUSTAR_SFX",
                                             if self.add_sfx {
+                                                Some("1".into())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_TITLE",
+                                            if self.add_sfx && !self.add_sfx_title.trim().is_empty() {
+                                                Some(self.add_sfx_title.trim().to_string())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_PATH",
+                                            if self.add_sfx && !self.add_sfx_path.trim().is_empty() {
+                                                Some(self.add_sfx_path.trim().to_string())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_SETUP",
+                                            if self.add_sfx && !self.add_sfx_setup.trim().is_empty() {
+                                                Some(self.add_sfx_setup.trim().to_string())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_SILENT",
+                                            if self.add_sfx && self.add_sfx_silent {
                                                 Some("1".into())
                                             } else {
                                                 None
