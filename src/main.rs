@@ -399,9 +399,9 @@ fn selection_mask_matches(mask: &str, name: &str) -> bool {
         || n.to_lowercase().starts_with(&format!("{}/", m.to_lowercase()))
 }
 
-/// Extract/test-side selection switches active? (-ap/-ed/-tl stay
-/// archiving-only.)
-fn extract_selection_active() -> bool {
+/// Entry-side selection switches active? These filter archiving,
+/// extraction, testing and listing. (-ap/-ed/-tl stay archiving-only.)
+fn entry_selection_active() -> bool {
     [
         "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL", "RUSTAR_SM", "RUSTAR_TA",
         "RUSTAR_TB",
@@ -446,6 +446,20 @@ fn entry_selection_accepts(name: &str, is_dir: bool, size: u64, mtime: i64) -> b
         }
     }
     true
+}
+
+/// Filter listed entries by the selection switches (list modes).
+/// Directories follow the same rule as extraction: only -x can
+/// drop them, so -n*.txt still shows the folders it descends into
+/// in the modes that show folders at all.
+fn filter_entries_by_selection(entries: Vec<EntryInfo>) -> Vec<EntryInfo> {
+    if !entry_selection_active() {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|e| entry_selection_accepts(&e.name, e.is_dir, e.size, e.mtime))
+        .collect()
 }
 
 /// Does this collected disk entry pass the selection switches?
@@ -1442,22 +1456,26 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         )));
     }
     // Selection switches: -x/-n/-sl/-sm/-ta/-tb/-tn/-to also filter
-    // extraction and testing; -ap/-ed/-tl are archiving-only. Refuse
-    // them elsewhere instead of silently ignoring an explicit filter.
+    // extraction, testing and listing; -ap/-ed/-tl are archiving-only.
+    // Refuse them elsewhere instead of silently ignoring a filter.
     if selection_switches_active()
         && !matches!(
             args[0].as_str(),
             "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
                 | "sfx" | "s"
         )
-        && !(extract_selection_active()
+        && !(entry_selection_active()
             && !["RUSTAR_AP", "RUSTAR_ED", "RUSTAR_TL"]
                 .iter()
                 .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
-            && matches!(args[0].as_str(), "x" | "extract" | "e" | "t" | "test"))
+            && matches!(
+                args[0].as_str(),
+                "x" | "extract" | "e" | "t" | "test" | "l" | "list" | "v" | "lb" | "vb"
+                    | "lt" | "vt" | "la" | "va"
+            ))
     {
         return Err(bad(
-            "-x/-n/-sl/-sm/-ta/-tb/-tn/-to apply when archiving (a/m/u/f), extracting (x/e) or testing (t); -ap/-ed/-tl only when archiving",
+            "-x/-n/-sl/-sm/-ta/-tb/-tn/-to apply when archiving (a/m/u/f), extracting (x/e), testing (t) or listing (l/v/lb/vb/lt/vt/la/va); -ap/-ed/-tl only when archiving",
         ));
     }
     match args[0].as_str() {
@@ -5354,7 +5372,7 @@ pub fn test(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return with_archive(path, test);
     }
-    if extract_selection_active() {
+    if entry_selection_active() {
         // Test only entries passing -x/-n/-sl/-sm/-ta/-tb/-tn/-to,
         // streaming each by index (CRC verified by the copy paths).
         let infos = list_entry_infos(path)?;
@@ -9055,10 +9073,16 @@ enum ListMode {
 }
 
 fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
-    if mode == ListMode::Normal {
+    if mode == ListMode::Normal && !entry_selection_active() {
         return list(path);
     }
+    // Filtered listing of a volume set: reassemble first so the
+    // ZIP payload verification below sees a single file.
+    if entry_selection_active() && volume_parts(path).is_some() {
+        return with_archive(path, |p| list_mode(p, mode));
+    }
     let (entries, corrupt_msg) = list_entry_infos_inner(path, false)?;
+    let entries = filter_entries_by_selection(entries);
     let files: Vec<&EntryInfo> = entries.iter().filter(|e| !e.is_dir).collect();
     match mode {
         ListMode::Bare => {
@@ -9146,10 +9170,31 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
             }
             println!("{shown} entries, {total} bytes unpacked");
         }
-        ListMode::Normal => unreachable!(),
+        ListMode::Normal => {
+            // Only reached with selection switches active (the
+            // unfiltered path is list()); same columns, filtered
+            // rows, totals over what is shown.
+            println!("{:>12} {:>12}  Name", "Size", "Packed");
+            for e in &entries {
+                println!(
+                    "{:>12} {:>12}  {}{}",
+                    e.size,
+                    e.packed.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                    sanitize_display(e.name.trim_end_matches('/')),
+                    if e.is_dir { "/" } else { "" }
+                );
+            }
+            println!("{} files", files.len());
+        }
     }
     if let Some(msg) = corrupt_msg {
         return Err(bad(&msg));
+    }
+    // Filtered normal listing keeps list()'s ZIP payload CRC
+    // verification over the whole archive, excluded entries
+    // included: filtering the display must not hide corruption.
+    if mode == ListMode::Normal && matches!(detect(path)?, Format::Zip) {
+        verify_zip_payloads(path, &zip_cd_records(path)?)?;
     }
     Ok(())
 }
@@ -9235,7 +9280,7 @@ fn filter_matches(filter: &str, name: &str) -> bool {
 /// Extract only entries matching `filters` (glob/substring, folder
 /// prefix matches its contents). Empty filters = full extract.
 fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[String]) -> io::Result<()> {
-    if filters.is_empty() && !extract_selection_active() {
+    if filters.is_empty() && !entry_selection_active() {
         return extract(path, dest, keep_paths);
     }
     let infos = list_entry_infos(path)?;
@@ -11253,8 +11298,23 @@ mod tests {
         assert!(!entry_selection_accepts("درخت/سلام.txt", false, 50, 0));
         assert!(entry_selection_accepts("درخت/سلام.txt", false, 5000, 0));
         assert!(entry_selection_accepts("درخت/", true, 0, 0));
+        // List-side filtering keeps folders (only -x drops them),
+        // drops the .tmp and the too-small file.
+        let listed = filter_entries_by_selection(vec![
+            EntryInfo::basic("درخت/".into(), 0, true),
+            EntryInfo::basic("درخت/سلام.txt".into(), 5000, false),
+            EntryInfo::basic("درخت/فایل.tmp".into(), 5000, false),
+            EntryInfo::basic("درخت/کوچک.txt".into(), 50, false),
+        ]);
+        let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["درخت/", "درخت/سلام.txt"]);
         env::remove_var("RUSTAR_XCL");
         env::remove_var("RUSTAR_SM");
+        // No switches: listing filter is a pass-through.
+        assert_eq!(
+            filter_entries_by_selection(vec![EntryInfo::basic("a.tmp".into(), 1, false)]).len(),
+            1
+        );
         // -ep2/-ep3 stored names and -ep3 restore targets.
         let full = full_path_name(Path::new("/tmp/سلام/فایل.txt"), 3);
         assert!(full.ends_with("tmp/سلام/فایل.txt"), "{full}");

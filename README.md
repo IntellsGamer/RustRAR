@@ -109,6 +109,13 @@ uncompressed contents plus a combined digest.
   locations (explicit opt-in; `..` still refused). The Add dialog's
   "Store full paths" and the Extract dialog's "Extract absolute
   paths" (with a trust confirmation) drive the same core.
+- File-selection switches: `-x<mask>`/`-n<mask>` (incl. `@listfile`),
+  `-sl`/`-sm` size and `-ta`/`-tb`/`-tn`/`-to` time filters apply
+  when archiving, extracting, testing and listing
+  (`l`/`v`/`lb`/`vb`/`lt`/`vt`/`la`/`va` show only matching
+  entries, totals over what is shown; filtered `l` still
+  CRC-verifies the whole ZIP). `-ap<path>`, `-ed` and `-tl` are
+  archiving-only and refused elsewhere instead of ignored.
 - Archive name generation: `-ag[format]` appends the current UTC
   date/time to the archive name when creating (`-ag+format` prepends
   it, `*` in the name is replaced, `NN` picks the first unused
@@ -131,4 +138,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 2.3.0.
+Version 2.4.0.
