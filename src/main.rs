@@ -87,6 +87,7 @@ fn usage() {
         ("hp[password]", "Encrypt both file data and headers"),
         ("kb", "Keep broken extracted files"),
         ("m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
+        ("md<size>", "Set dictionary size"),
         ("mt<threads>", "Set the number of threads"),
         ("o[+|-]", "Set the overwrite mode"),
         ("or", "Rename files automatically"),
@@ -663,7 +664,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-rr", "-sfx", "-z", "-hp", "-s="]
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-rr", "-sfx", "-z", "-hp", "-s="]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
@@ -803,6 +804,16 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             } else {
                 set_password(Some(pw.to_string()));
             }
+        } else if let Some(size) = a.strip_prefix("-md") {
+            // RAR -md<size>: dictionary size, 64 KiB..1 GiB.
+            if size.is_empty() {
+                return Err(bad("-md needs a size, e.g. -md32m"));
+            }
+            let bytes = parse_size(size)?;
+            if !(64 * 1024..=1024 * 1024 * 1024).contains(&bytes) {
+                return Err(bad("-md dictionary must be 64k..1g"));
+            }
+            env::set_var("RUSTAR_DICT", bytes.to_string());
         } else if a.starts_with("-m") {
             // RAR -m0..-m5 -> level 0,1,3,5,7,9; anything else is an error.
             let rest = &a[2..];
@@ -5614,15 +5625,108 @@ fn info(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn bench() -> io::Result<()> {
-    let data: Vec<u8> = (0..32 * 1024 * 1024u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+/// Dictionary size from -md<size> (RAR switch), default 32 MiB.
+pub fn dictionary_size() -> u64 {
+    env::var("RUSTAR_DICT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| (64 * 1024..=1024 * 1024 * 1024).contains(&n))
+        .unwrap_or(32 * 1024 * 1024)
+}
+
+pub struct BenchmarkResult {
+    pub processed: u64,
+    pub compressed: u64,
+    pub secs: f64,
+    pub threads: usize,
+    pub dictionary: u64,
+}
+
+impl BenchmarkResult {
+    pub fn kb_per_sec(&self) -> f64 {
+        self.processed as f64 / self.secs.max(0.001) / 1024.0
+    }
+}
+
+/// WinRAR-style benchmark: compress + decompress a deterministic
+/// mixed corpus in memory across worker threads, verifying every
+/// round-trip, until at least `target` bytes are processed.
+/// Dictionary size (-md) sets the zstd window; level (-m) the effort.
+pub fn run_benchmark(target: u64) -> io::Result<BenchmarkResult> {
+    // 8 MiB corpus: repeated Persian/English text with xorshift
+    // variation, so it compresses like real documents, not noise.
+    let mut corpus = Vec::with_capacity(8 * 1024 * 1024);
+    let seed_text = "سلام دنیا، این یک آزمون فشرده‌سازی است. The quick brown fox jumps over the lazy dog. 0123456789\n";
+    let mut state: u32 = 0x9e37_79b9;
+    while corpus.len() < 8 * 1024 * 1024 {
+        corpus.extend_from_slice(seed_text.as_bytes());
+        for _ in 0..64 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            corpus.extend_from_slice(&state.to_le_bytes());
+        }
+    }
+    corpus.truncate(8 * 1024 * 1024);
+    let corpus = std::sync::Arc::new(corpus);
+    let workers = threads();
+    let dict = dictionary_size();
+    let window_log = (63 - dict.leading_zeros()).clamp(10, 30);
+    let level = compression_level().clamp(1, 19) as i32;
+    let per_worker = target.div_ceil(workers as u64).max(corpus.len() as u64);
     let start = std::time::Instant::now();
-    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
-    enc.write_all(&data)?;
-    let compressed = enc.finish()?;
-    let secs = start.elapsed().as_secs_f64();
-    println!("Benchmark: 32 MiB deflate-9 -> {} bytes in {:.2}s ({:.1} MiB/s)",
-        compressed.len(), secs, 32.0 / secs);
+    let handles: Vec<_> = (0..workers)
+        .map(|_| {
+            let corpus = corpus.clone();
+            std::thread::spawn(move || -> io::Result<(u64, u64)> {
+                let (mut processed, mut compressed) = (0u64, 0u64);
+                while processed < per_worker {
+                    check_cancel()?;
+                    let mut enc = zstd::bulk::Compressor::new(level)?;
+                    enc.window_log(window_log)?;
+                    let packed = enc.compress(&corpus)?;
+                    let back = zstd::bulk::decompress(&packed, corpus.len())?;
+                    if back != *corpus {
+                        return Err(bad("benchmark round-trip verification failed"));
+                    }
+                    processed += corpus.len() as u64;
+                    compressed += packed.len() as u64;
+                }
+                Ok((processed, compressed))
+            })
+        })
+        .collect();
+    let (mut processed, mut compressed) = (0u64, 0u64);
+    for h in handles {
+        let (p, c) = h.join().map_err(|_| bad("benchmark worker panicked"))??;
+        processed += p;
+        compressed += c;
+    }
+    Ok(BenchmarkResult {
+        processed,
+        compressed,
+        secs: start.elapsed().as_secs_f64(),
+        threads: workers,
+        dictionary: dict,
+    })
+}
+
+fn bench() -> io::Result<()> {
+    println!("Benchmarking...");
+    let r = run_benchmark(128 * 1024 * 1024)?;
+    println!(
+        "Dictionary: {} KiB, threads: {}",
+        r.dictionary / 1024,
+        r.threads
+    );
+    println!(
+        "Processed: {} bytes -> {} bytes ({:.1}%) in {:.2}s",
+        r.processed,
+        r.compressed,
+        r.compressed as f64 * 100.0 / r.processed as f64,
+        r.secs
+    );
+    println!("Result: {:.0} KB/s", r.kb_per_sec());
     Ok(())
 }
 
@@ -10399,6 +10503,13 @@ mod tests {
         // 7z split-volume names parse as a volume set.
         let (prefix, num, _w, suffix, base) = parse_volume_name("test.7z.001").unwrap();
         assert_eq!((prefix.as_str(), num, suffix.as_str(), base.as_str()), ("test.7z.", 1, "", "test.7z"));
+        // Benchmark round-trips and reports a positive result.
+        reset_cancel();
+        let bench = run_benchmark(8 * 1024 * 1024).unwrap();
+        assert!(bench.processed >= 8 * 1024 * 1024);
+        assert!(bench.compressed < bench.processed);
+        assert!(bench.kb_per_sec() > 0.0);
+        assert_eq!(dictionary_size(), 32 * 1024 * 1024);
         // Cooperative cancel: copy_cancel aborts, reset restores.
         reset_cancel();
         assert!(!cancel_requested());

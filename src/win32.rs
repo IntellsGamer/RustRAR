@@ -7023,45 +7023,19 @@ fn paste_files(app: *mut App) {
 
 fn benchmark_dialog(app: *mut App) {
     unsafe {
-        // Benchmark the real compression path on a worker, in a unique
-        // temp dir (never a predictable path recursively deleted).
+        // Benchmark the real compression path in memory on a worker;
+        // cancellation is honored between passes via check_cancel.
         let owner = (*app).hwnd;
-        let outcome = run_worker(owner, "Benchmark", move |cancel| {
-            let dir = unique_temp_dir("bench")
-                .map_err(|e| format!("Benchmark failed: {e}"))?;
-            let file = dir.join("benchmark.bin");
-            let cleanup = |dir: &Path, file: &Path| {
-                // Only our own file/dir, and only if not swapped for a link.
-                if !is_reparse_point(file) {
-                    let _ = std::fs::remove_file(file);
-                }
-                if !is_reparse_point(dir) {
-                    let _ = std::fs::remove_dir(dir);
-                }
-            };
-            let data: Vec<u8> = (0..32 * 1024 * 1024u32)
-                .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
-                .collect();
-            if let Err(e) = std::fs::write(&file, &data) {
-                cleanup(&dir, &file);
-                return Err(format!("Benchmark failed: {e}"));
-            }
-            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                cleanup(&dir, &file);
-                return Err("Cancelled.".to_string());
-            }
-            let inputs = inputs_to_strings(std::slice::from_ref(&file))?;
-            let start = std::time::Instant::now();
-            let result = crate::estimate_size(&inputs);
-            let secs = start.elapsed().as_secs_f64().max(0.001);
-            cleanup(&dir, &file);
-            match result {
-                Ok(est) => Ok(format!(
-                    "Benchmark\r\n\r\nData: {} bytes\r\nEstimated packed: {} bytes\r\nTime: {:.2} s\r\nSpeed: {:.1} MiB/s",
-                    thousands(est.raw),
-                    thousands(est.estimated),
-                    secs,
-                    est.raw as f64 / secs / 1048576.0
+        let outcome = run_worker(owner, "Benchmark", move |_cancel| {
+            match crate::run_benchmark(128 * 1024 * 1024) {
+                Ok(r) => Ok(format!(
+                    "Benchmark\r\n\r\nDictionary: {} KiB\r\nThreads: {}\r\nProcessed: {} bytes\r\nPacked: {} bytes\r\nTime: {:.2} s\r\nResult: {:.0} KB/s",
+                    thousands(r.dictionary / 1024),
+                    r.threads,
+                    thousands(r.processed),
+                    thousands(r.compressed),
+                    r.secs,
+                    r.kb_per_sec()
                 )),
                 Err(e) => Err(format!("Benchmark failed: {e}")),
             }

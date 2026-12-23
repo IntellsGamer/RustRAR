@@ -119,4 +119,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 1.9.0.
+Version 2.0.0.

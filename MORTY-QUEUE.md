@@ -8,3 +8,4 @@ v1.4 Morty: identity About banner, create a:b rc0 warn, corrupt flip rc0, 7z hea
 v1.5 Morty identity blocker links About banner colon corrupt7z.
 v1.6 Morty harness regression 7z stricter CRC list header warning test, identity decision.
 v1.7 Morty VERSION 1.6 prints, 7z split flips, identity.
+v1.8 Morty VERSION const behind, identity embedded decision.

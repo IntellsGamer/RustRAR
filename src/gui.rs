@@ -2134,36 +2134,15 @@ impl App {
     fn benchmark(&mut self) {
         let snapshot = self.env_snapshot(&[]);
         self.spawn_job("Benchmarking", snapshot, move || {
-            let dir = unique_temp_dir("bench")
+            let r = crate::run_benchmark(128 * 1024 * 1024)
                 .map_err(|e| format!("Benchmark failed: {e}"))?;
-            let file = dir.join("data.bin");
-            let mut data = Vec::with_capacity(4 * 1024 * 1024);
-            let mut state: u32 = 0x1234_5678;
-            while data.len() < 4 * 1024 * 1024 {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                data.extend_from_slice(&state.to_le_bytes());
-            }
-            let write_result = std::fs::write(&file, &data);
-            let started = std::time::Instant::now();
-            let estimate = write_result
-                .map_err(|e| format!("Benchmark failed: {e}"))
-                .and_then(|()| {
-                    crate::estimate_size(&[file.display().to_string()])
-                        .map_err(|e| format!("Benchmark failed: {e}"))
-                });
-            let elapsed = started.elapsed();
-            remove_temp_tree(&dir, false);
-            let estimate = estimate?;
-            let (raw, est) = (estimate.raw, estimate.estimated);
-            let speed = raw as f64 / elapsed.as_secs_f64().max(0.001) / 1_048_576.0;
             Ok(JobOutcome::Status(format!(
-                "Benchmark: {} raw, {} estimated in {:.2}s ({:.1} MB/s)",
-                human_size(raw),
-                human_size(est),
-                elapsed.as_secs_f64(),
-                speed
+                "Benchmark: {} processed, {} packed in {:.2}s (Result: {:.0} KB/s, {} threads)",
+                human_size(r.processed),
+                human_size(r.compressed),
+                r.secs,
+                r.kb_per_sec(),
+                r.threads
             )))
         });
     }
