@@ -571,8 +571,8 @@ fn du_y(v: i32, dpi: u32) -> i32 {
     (v * 2 * dpi as i32) / 96
 }
 fn make_font(dpi: u32) -> HFONT {
-    // Segoe UI 9pt: -12 at 96 dpi, scaled linearly.
-    let height = -(((9 * dpi as i32) + 36) / 72).max(1);
+    // Segoe UI 10pt, softer/larger than classic 9pt.
+    let height = -(((10 * dpi as i32) + 36) / 72).max(1);
     let face = wide("Segoe UI");
     unsafe {
         CreateFontW(
@@ -1339,11 +1339,13 @@ fn png_to_hbitmap(png: &[u8]) -> Option<(HBITMAP, i32, i32)> {
         for (i, px) in rgba.pixels().enumerate() {
             let a = px[3] as u32;
             let o = i * 4;
-            // BGRA, premultiplied (what AlphaBlend and 32bpp imagelists want)
-            dst[o] = ((px[2] as u32 * a) / 255) as u8;
-            dst[o + 1] = ((px[1] as u32 * a) / 255) as u8;
-            dst[o + 2] = ((px[0] as u32 * a) / 255) as u8;
-            dst[o + 3] = px[3];
+            // Composite over soft chrome (ECECF0): transparent artwork
+            // pixels carry black RGB and imagelist masking rendered
+            // them as black squares. Opaque soft background fixes it.
+            dst[o] = ((px[2] as u32 * a + 0xF0 * (255 - a)) / 255) as u8;
+            dst[o + 1] = ((px[1] as u32 * a + 0xEC * (255 - a)) / 255) as u8;
+            dst[o + 2] = ((px[0] as u32 * a + 0xEC * (255 - a)) / 255) as u8;
+            dst[o + 3] = 255;
         }
         Some((bmp, w, h))
     }
@@ -2583,8 +2585,8 @@ impl App {
                 let _ = ImageList_Destroy(old_imagelist);
             }
             // Button: icon plus label underneath (no TBSTYLE_LIST).
-            let bw = iw + scale(18, self.dpi);
-            let bh = ih + scale(24, self.dpi);
+            let bw = iw + scale(30, self.dpi);
+            let bh = ih + scale(34, self.dpi);
             send(
                 self.toolbar,
                 TB_SETBUTTONSIZE,
@@ -3674,7 +3676,7 @@ unsafe fn main_wndproc_inner(
             let brush = CreateSolidBrush(if dark_theme() {
                 COLORREF(0x002B_2B2B)
             } else {
-                COLORREF(GetSysColor(COLOR_BTNFACE))
+                COLORREF(0x00F0_ECEC) // soft Mac-like chrome ECECF0
             });
             let _ = FillRect(hdc, &rc, brush);
             let _ = DeleteObject(brush);
