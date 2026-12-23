@@ -3090,7 +3090,7 @@ impl eframe::App for App {
         apply_theme(ctx, self.dark_theme);
         self.poll_job(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            // Esc dismisses topmost popup, like WinRAR dialogs.
+            // Esc dismisses topmost popup dialog.
             if self.show_set_password {
                 self.show_set_password = false;
             } else if self.message.is_some() {
