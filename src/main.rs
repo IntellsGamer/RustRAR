@@ -3,6 +3,7 @@
 //! public Rust crates implementing the open format specifications,
 //! plus the vendored UnRAR source for RAR extraction (its own license).
 
+mod rar5_compress;
 #[cfg(not(windows))]
 mod gui;
 #[cfg(windows)]
@@ -262,7 +263,7 @@ fn usage() {
     }
     println!("Usage:     rar <command> -<switch 1> -<switch N> <archive> <files...>");
     println!("               <@listfiles...> <path_to_extract\\>");
-    println!("               RAR5 store creation (.rar, no compression/encryption);");
+    println!("               RAR5 creation (.rar, methods -m0 store to -m5 best, no encryption);");
     println!("               -hp header encryption is honored for .7z only");
     println!("<Commands>");
     for (c, d) in [
@@ -5919,7 +5920,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         }
         if is_rar {
             return Err(bad(
-                "-hp header encryption is not supported for RAR creation (store-only writer, no encryption); use .7z with -hp for encrypted names+data",
+                "-hp header encryption is not supported for RAR creation (no encryption); use .7z with -hp for encrypted names+data",
             ));
         }
         if !is_7z {
@@ -5928,7 +5929,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     }
     if password().is_some() && is_rar {
         return Err(bad(
-            "password encryption is not supported for RAR creation (store-only writer); use .zip/.7z with -p, or .7z with -hp",
+            "password encryption is not supported for RAR creation; use .zip/.7z with -p, or .7z with -hp",
         ));
     }
     if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
@@ -5949,10 +5950,10 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     }
     if env::var("RUSTAR_MS").is_ok_and(|v| !v.is_empty()) {
         // Per-entry store types need a per-entry method choice: ZIP
-        // has it, RAR creation is store-only already. 7z/TAR would
+        // has it, RAR creation honors it per entry. 7z/TAR would
         // silently compress the listed types, so refuse loudly.
         if !is_zip && !is_rar {
-            return Err(bad("-ms store types are only supported for ZIP (and store-only RAR) archives"));
+            return Err(bad("-ms store types are only supported for ZIP and RAR archives"));
         }
         if is_zip && method().as_deref() == Some("lzma2") {
             return Err(bad("-ms cannot be combined with --method=lzma2 (manual LZMA writer has no per-entry store)"));
@@ -6166,12 +6167,9 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
         if let Some(m) = env::var("RUSTAR_METHOD").ok().filter(|m| !m.is_empty() && m != "default") {
             if m != "store" {
                 return Err(bad(&format!(
-                    "method {m} is not supported for RAR creation (store only, -m0); use .zip or .7z for compression"
+                    "method {m} is not a RAR method; RAR compression is chosen with -m0 (store) to -m5 (best)"
                 )));
             }
-        }
-        if env::var("RUSTAR_LEVEL").ok().and_then(|v| v.parse::<i64>().ok()).is_some_and(|l| l > 0) {
-            eprintln!("note: RAR creation is store-only (no compression); ignoring compression level");
         }
     }
     // Volume splitting: build the whole archive to a temp sibling, then
@@ -12377,7 +12375,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
         return Err(bad("update/freshen supports ZIP, RAR, 7z and TAR archives"));
     }
     if is_rar && password().is_some() {
-        return Err(bad("updating a RAR archive with a password would drop encryption (store-only writer); refused"));
+        return Err(bad("updating a RAR archive with a password would drop encryption; refused"));
     }
     let existing = list_entry_infos(archive)?;
     let collected = collect_entries(archive, inputs)?;
@@ -13674,13 +13672,32 @@ fn find_content(path: &Path, pattern: &str, par: &str) -> io::Result<()> {
     Ok(())
 }
 
-// ---- RAR5 store writer (clean-room, from the public format layout) ----
+// ---- RAR5 writer (clean-room, from the public format layout) ----
 //
-// Signature, main header, one file header per entry (stored data,
-// compression method 0), end header. Names are UTF-8 with '/' separators.
-// Each file header carries unpacked size, Unix attributes, mtime and
-// data CRC32, plus an extra-area time record. No compression and no
-// encryption: those are refused clearly by the caller, never faked.
+// Signature, main header, one file header per entry, end header.
+// Names are UTF-8 with '/' separators. Each file header carries
+// unpacked size, Unix attributes, mtime and data CRC32, plus an
+// extra-area time record. File data is stored (method 0) or
+// compressed with the rar5_compress encoder (methods 1-5); entries
+// that do not shrink, and -ms store types, stay stored. No
+// encryption: refused clearly by the caller, never faked.
+
+/// RAR method from the compression level: -m0..-m5 arrive as levels
+/// 0,1,3,5,7,9, mapping back to methods 0-5. A saved "store" method
+/// forces method 0.
+fn rar_method() -> u64 {
+    if method().as_deref() == Some("store") {
+        return 0;
+    }
+    match compression_level() {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 2,
+        4 | 5 => 3,
+        6 | 7 => 4,
+        _ => 5,
+    }
+}
 
 fn crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
@@ -13809,6 +13826,51 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 out.write_all(&rar5_block(2, if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), None, &body))?;
             } else {
                 let (crc, size) = crc32_file(&entry.disk)?;
+                // Compress to a spool file first: the header needs the
+                // packed size, and entries that do not shrink (or -ms
+                // store types) fall back to stored data.
+                let method = rar_method();
+                let mut spool: Option<(PathBuf, u64)> = None;
+                if method > 0 && size > 0 && !store_type_matches(&name) {
+                    let (spool_path, spool_file) = sibling_temp_file(archive)?;
+                    let mut spool_out = io::BufWriter::new(spool_file);
+                    let mut source = open_source(&entry.disk)?;
+                    let (_, window) = rar5_compress::dictionary_code(dictionary_size());
+                    let compressed = rar5_compress::compress_stream(
+                        &mut source,
+                        &mut spool_out,
+                        method,
+                        window,
+                    )
+                    .and_then(|(unpacked, packed)| {
+                        spool_out.flush()?;
+                        if unpacked != size {
+                            return Err(bad(&format!(
+                                "{} changed size while archiving",
+                                entry.disk.display()
+                            )));
+                        }
+                        Ok(packed)
+                    });
+                    match compressed {
+                        Ok(packed) if packed < size => spool = Some((spool_path, packed)),
+                        Ok(_) => {
+                            let _ = fs::remove_file(&spool_path);
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&spool_path);
+                            return Err(e);
+                        }
+                    }
+                }
+                let (comp_info, packed_size) = match &spool {
+                    Some((_, packed)) => {
+                        let (dict_code, _) =
+                            rar5_compress::dictionary_code(dictionary_size());
+                        (rar5_compress::compression_info(method, dict_code), *packed)
+                    }
+                    None => (0, size),
+                };
                 let mut body = Vec::new();
                 write_vint(&mut body, if ts.m { 0x0002 | 0x0004 } else { 0x0004 });
                 write_vint(&mut body, size);
@@ -13817,18 +13879,25 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                     body.extend_from_slice(&mtime.to_le_bytes());
                 }
                 body.extend_from_slice(&crc.to_le_bytes());
-                write_vint(&mut body, 0); // compression info: store
+                write_vint(&mut body, comp_info);
                 write_vint(&mut body, 1); // host OS: Unix
                 write_vint(&mut body, name.len() as u64);
                 body.extend_from_slice(name.as_bytes());
-                let hflags = (if extra.is_empty() { 0 } else { 0x0001 }) | if size > 0 { 0x0002 } else { 0 };
-                out.write_all(&rar5_block(2, hflags, Some(&extra), Some(size), &body))?;
-                if size > 0 {
-                    let mut f = open_source(&entry.disk)?;
+                let hflags = (if extra.is_empty() { 0 } else { 0x0001 }) | if packed_size > 0 { 0x0002 } else { 0 };
+                out.write_all(&rar5_block(2, hflags, Some(&extra), Some(packed_size), &body))?;
+                if packed_size > 0 {
+                    let data_path = spool.as_ref().map(|(p, _)| p.clone()).unwrap_or_else(|| entry.disk.clone());
+                    let mut f = open_source(&data_path)?;
                     let copied = copy_cancel(&mut f, &mut out)?;
-                    if copied != size {
+                    if copied != packed_size {
+                        if let Some((p, _)) = &spool {
+                            let _ = fs::remove_file(p);
+                        }
                         return Err(bad(&format!("{} changed size while archiving", entry.disk.display())));
                     }
+                }
+                if let Some((p, _)) = &spool {
+                    let _ = fs::remove_file(p);
                 }
             }
         }
@@ -13846,7 +13915,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         return Err(e);
     }
     fs::rename(&tmp, archive)?;
-    println!("created {} (RAR5 store, no compression)", archive.display());
+    println!("created {} (RAR5, method -m{})", archive.display(), rar_method());
     Ok(())
 }
 
