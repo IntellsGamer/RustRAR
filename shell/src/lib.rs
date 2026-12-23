@@ -205,7 +205,22 @@ mod imp {
             }
             let exe = exe_path();
             let spawn = |args: &[String]| {
-                let _ = std::process::Command::new(&exe).args(args).spawn();
+                // Fully detached: no inherited Explorer handles/console,
+                // own process group. Inheriting Explorer's handles and
+                // job/console state can take Explorer down with us.
+                use std::os::windows::process::CommandExt;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+                let _ = std::process::Command::new(&exe)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(
+                        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+                    )
+                    .spawn();
             };
             match self.kind {
                 Kind::AddToZip => {

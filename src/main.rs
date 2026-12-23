@@ -6443,19 +6443,9 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
                 "-hp cannot encrypt ZIP file names (ZIP AES encrypts data only, names stay visible); use -p<password> for data-only ZIP encryption, or .7z with -hp for encrypted names+data",
             ));
         }
-        if is_rar {
-            return Err(bad(
-                "-hp header encryption is not supported for RAR creation (no encryption); use .7z with -hp for encrypted names+data",
-            ));
+        if !is_7z && !is_rar {
+            return Err(bad("-hp header encryption is only supported for .7z and .rar archives"));
         }
-        if !is_7z {
-            return Err(bad("-hp header encryption is only supported for .7z archives"));
-        }
-    }
-    if password().is_some() && is_rar {
-        return Err(bad(
-            "password encryption is not supported for RAR creation; use .zip/.7z with -p, or .7z with -hp",
-        ));
     }
     if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
         if !is_zip {
@@ -15176,6 +15166,100 @@ fn crc32_file(path: &Path) -> io::Result<(u32, u64)> {
     Ok((crc ^ 0xFFFF_FFFF, size))
 }
 
+/// RAR5 encryption keys: PBKDF2-HMAC-SHA256, 2^kdf iterations for
+/// AES key, +16 rounds hash key, +32 password check (folded).
+fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 12]) {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let pw = password.as_bytes();
+    let mut msg = salt.to_vec();
+    msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = {
+        let mut m = Hmac::<Sha256>::new_from_slice(pw).unwrap();
+        m.update(&msg);
+        m.finalize().into_bytes()
+    };
+    let mut t = u;
+    let total = (1u32 << kdf) + 32;
+    let mut key = [0u8; 32];
+    for i in 2..=total {
+        let mut m = Hmac::<Sha256>::new_from_slice(pw).unwrap();
+        m.update(&u);
+        u = m.finalize().into_bytes();
+        for j in 0..32 {
+            t[j] ^= u[j];
+        }
+        if i == (1u32 << kdf) {
+            key.copy_from_slice(&t);
+        }
+    }
+    let mut check = [0u8; 12];
+    for i in 0..8 {
+        check[i] = t[i] ^ t[i + 8] ^ t[i + 16] ^ t[i + 24];
+    }
+    use sha2::Digest;
+    let digest = Sha256::digest(&check[..8]);
+    check[8..].copy_from_slice(&digest[..4]);
+    (key, check)
+}
+
+fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    let cipher = aes::Aes256::new_from_slice(key).unwrap();
+    let mut out = Vec::with_capacity(data.len().div_ceil(16) * 16);
+    let mut prev = *iv;
+    for chunk in data.chunks(16) {
+        let mut block = [0u8; 16];
+        block[..chunk.len()].copy_from_slice(chunk);
+        for i in 0..16 {
+            block[i] ^= prev[i];
+        }
+        let mut ga = aes::cipher::generic_array::GenericArray::clone_from_slice(&block);
+        cipher.encrypt_block(&mut ga);
+        prev.copy_from_slice(&ga);
+        out.extend_from_slice(&ga);
+    }
+    if data.is_empty() {
+        // Empty data still needs one padded block? No: packed size 0
+        // stays 0 in RAR5 encrypted empty files.
+    }
+    out
+}
+
+struct Rar5Crypto {
+    key: [u8; 32],
+    check: [u8; 12],
+    salt: [u8; 16],
+    headers: bool,
+}
+
+impl Rar5Crypto {
+    fn write_header<W: Write>(&self, out: &mut W, block: &[u8]) -> io::Result<()> {
+        if self.headers {
+            let mut iv = [0u8; 16];
+            getrandom::fill(&mut iv).map_err(io::Error::other)?;
+            out.write_all(&iv)?;
+            out.write_all(&aes256_cbc_encrypt(&self.key, &iv, block))
+        } else {
+            out.write_all(block)
+        }
+    }
+    fn extra_record(&self, iv: &[u8; 16]) -> Vec<u8> {
+        let mut record = Vec::new();
+        write_vint(&mut record, 1); // encryption
+        write_vint(&mut record, 0); // version AES-256
+        write_vint(&mut record, 1); // password check present
+        record.push(15); // kdf count
+        record.extend_from_slice(&self.salt);
+        record.extend_from_slice(iv);
+        record.extend_from_slice(&self.check);
+        let mut extra = Vec::new();
+        write_vint(&mut extra, record.len() as u64);
+        extra.extend_from_slice(&record);
+        extra
+    }
+}
+
 fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     if entries.is_empty() {
         return Err(bad("nothing to archive"));
@@ -15211,11 +15295,37 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
         out.write_all(b"Rar!\x1a\x07\x01\x00")?;
+        let crypto = match password() {
+            Some(pw) => {
+                let mut salt = [0u8; 16];
+                getrandom::fill(&mut salt).map_err(io::Error::other)?;
+                let (key, check) = rar5_keys(&pw, &salt, 15);
+                Some(Rar5Crypto { key, check, salt, headers: header_encrypt() })
+            }
+            None => None,
+        };
+        if let Some(c) = &crypto {
+            if c.headers {
+                let mut body = Vec::new();
+                write_vint(&mut body, 0);
+                write_vint(&mut body, 1);
+                body.push(15);
+                body.extend_from_slice(&c.salt);
+                body.extend_from_slice(&c.check);
+                out.write_all(&rar5_block(4, 0, None, None, &body))?;
+            }
+        }
+        let write_hdr = |out: &mut io::BufWriter<File>, block: &[u8]| -> io::Result<()> {
+            match &crypto {
+                Some(c) => c.write_header(out, block),
+                None => out.write_all(block),
+            }
+        };
         // Main header: type 1, no extra/data area; archive flag
         // 0x0004 marks a solid archive.
         let mut main_body = Vec::new();
         write_vint(&mut main_body, if solid_rar { 0x0004 } else { 0 });
-        out.write_all(&rar5_block(1, 0, None, None, &main_body))?;
+        write_hdr(&mut out, &rar5_block(1, 0, None, None, &main_body))?;
         let mut solid_state = rar5_compress::EncoderState::new();
         let mut chain_active = false;
         let mut chain_files = 0usize;
@@ -15289,7 +15399,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 // Data-size field always present, even when zero:
                 // libarchive rejects file blocks without it
                 // ("no data found in file/service block").
-                out.write_all(&rar5_block(2, 0x0002 | if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), Some(0), &body))?;
+                write_hdr(&mut out, &rar5_block(2, 0x0002 | if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), Some(0), &body))?;
             } else if entry.is_dir {
                 let mut body = Vec::new();
                 write_vint(&mut body, if ts.m { 0x0001 | 0x0002 } else { 0x0001 });
@@ -15304,7 +15414,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 body.extend_from_slice(name.as_bytes());
                 // Data-size field always present, even when zero:
                 // libarchive rejects file blocks without it.
-                out.write_all(&rar5_block(2, 0x0002 | if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), Some(0), &body))?;
+                write_hdr(&mut out, &rar5_block(2, 0x0002 | if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), Some(0), &body))?;
             } else {
                 let (crc, size) = crc32_file(&entry.disk)?;
                 // Compress to a spool file first: the header needs the
@@ -15393,6 +15503,18 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                     chain_files = 0;
                     chain_ext = None;
                 }
+                let file_iv = if crypto.is_some() {
+                    let mut iv = [0u8; 16];
+                    getrandom::fill(&mut iv).map_err(io::Error::other)?;
+                    Some(iv)
+                } else {
+                    None
+                };
+                if let (Some(c), Some(iv)) = (&crypto, &file_iv) {
+                    let mut with_enc = c.extra_record(iv);
+                    with_enc.extend_from_slice(&extra);
+                    extra = with_enc;
+                }
                 let (comp_info, packed_size) = match &spool {
                     Some((_, packed)) => {
                         let (dict_code, _) =
@@ -15419,11 +15541,23 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 // Data-size field always present, even for empty
                 // files: libarchive rejects file blocks without it.
                 let hflags = (if extra.is_empty() { 0 } else { 0x0001 }) | 0x0002;
-                out.write_all(&rar5_block(2, hflags, Some(&extra), Some(packed_size), &body))?;
+                let stored_size = if crypto.is_some() {
+                    packed_size.div_ceil(16) * 16
+                } else {
+                    packed_size
+                };
+                write_hdr(&mut out, &rar5_block(2, hflags, Some(&extra), Some(stored_size), &body))?;
                 if packed_size > 0 {
                     let data_path = spool.as_ref().map(|(p, _)| p.clone()).unwrap_or_else(|| entry.disk.clone());
                     let mut f = open_source(&data_path)?;
-                    let copied = copy_cancel(&mut f, &mut out)?;
+                    let copied = if let (Some(c), Some(iv)) = (&crypto, &file_iv) {
+                        let mut plain = Vec::new();
+                        let n = f.read_to_end(&mut plain)? as u64;
+                        out.write_all(&aes256_cbc_encrypt(&c.key, iv, &plain))?;
+                        n
+                    } else {
+                        copy_cancel(&mut f, &mut out)?
+                    };
                     if copied != packed_size {
                         if let Some((p, _)) = &spool {
                             let _ = fs::remove_file(p);
@@ -15441,7 +15575,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             // -en omits it, as RustRAR does; readers stop at EOF.
             let mut end_body = Vec::new();
             write_vint(&mut end_body, 0);
-            out.write_all(&rar5_block(5, 0, None, None, &end_body))?;
+            write_hdr(&mut out, &rar5_block(5, 0, None, None, &end_body))?;
         }
         out.flush()
     })();
