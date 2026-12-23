@@ -40,7 +40,16 @@ const ABOUT_BANNER: &[u8] = include_bytes!("../assets/PNG_101_1033.png");
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/PNG_112_1033.png");
 
 fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let mut img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    // Artwork transparent pixels carry black RGB; composite over the
+    // soft white chrome so icons never render as black squares.
+    for px in img.pixels_mut() {
+        let a = px[3] as u32;
+        for c in 0..3 {
+            px[c] = ((px[c] as u32 * a + 0xF7 * (255 - a)) / 255) as u8;
+        }
+        px[3] = 255;
+    }
     let (w, h) = img.dimensions();
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [w as usize, h as usize],
@@ -50,12 +59,12 @@ fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
 
 use crate::EntryInfo;
 
-const CHROME: egui::Color32 = egui::Color32::from_rgb(0xF0, 0xF0, 0xF0);
-const CHROME_LINE: egui::Color32 = egui::Color32::from_rgb(0xD4, 0xD4, 0xD4);
-// Win32 ListView/toolbar colors (RustRAR light theme on Windows 10/11):
-// chrome #F0F0F0, selection #CCE8FF, hot item #E5F3FF, header #FFFFFF/#F5F6F7.
-const SELECT_BG: egui::Color32 = egui::Color32::from_rgb(0xCC, 0xE8, 0xFF);
-const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0xE5, 0xF3, 0xFF);
+const CHROME: egui::Color32 = egui::Color32::from_rgb(0xF7, 0xF7, 0xF8);
+const CHROME_LINE: egui::Color32 = egui::Color32::from_rgb(0xE3, 0xE3, 0xE6);
+// Soft light theme (Ilya's preferred Mac-like look): near-white chrome,
+// gentle selection/hover blues, no harsh grey or square corners.
+const SELECT_BG: egui::Color32 = egui::Color32::from_rgb(0xD6, 0xE9, 0xFF);
+const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xF3, 0xFE);
 const ROW_ALT: egui::Color32 = egui::Color32::WHITE;
 const TEXT: egui::Color32 = egui::Color32::BLACK;
 const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(0x33, 0x33, 0x33);
@@ -2909,8 +2918,7 @@ fn toolbar_button(
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let painter = ui.painter();
     if enabled && resp.hovered() {
-        painter.rect_filled(rect, 0.0, HOVER_BG);
-        painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x99, 0xD1, 0xFF)));
+        painter.rect_filled(rect.shrink(2.0), 8.0, HOVER_BG);
     }
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.center().x, rect.min.y + 20.0),
@@ -2967,8 +2975,13 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
         egui::Color32::from_rgb(0xCC, 0xE4, 0xF7)
     };
     visuals.window_stroke = egui::Stroke::new(1.0_f32, line);
-    visuals.window_rounding = egui::Rounding::ZERO;
-    visuals.menu_rounding = egui::Rounding::ZERO;
+    visuals.window_rounding = egui::Rounding::same(10.0);
+    visuals.menu_rounding = egui::Rounding::same(8.0);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.open.rounding = egui::Rounding::same(6.0);
     ctx.set_visuals(visuals);
     let mut style = (*ctx.style()).clone();
     style.text_styles.insert(
@@ -5618,6 +5631,21 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
         "RustRAR",
         options,
         Box::new(move |cc| {
+            // Segoe UI from Windows itself when present, softer than
+            // egui's bundled font.
+            if let Ok(font) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.font_data.insert(
+                    "segoe".to_owned(),
+                    egui::FontData::from_owned(font).into(),
+                );
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "segoe".to_owned());
+                cc.egui_ctx.set_fonts(fonts);
+            }
             let mut app = match archive {
                 Some(p) => App::with_archive(p),
                 None => App::default(),
