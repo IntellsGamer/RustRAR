@@ -179,6 +179,8 @@ uncompressed contents plus a combined digest.
   files (Windows only, refused loudly elsewhere).
 - Email: `-ieml[address]` opens the default mail client addressed
   with the archive name/path after archiving (attach the file).
+- Extension filter: `-se<ext>` archives only files with that
+  extension (`-setxt;md` for several).
 
 ## License and assets
 
@@ -196,4 +198,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 4.2.0.
+Version 4.3.0.

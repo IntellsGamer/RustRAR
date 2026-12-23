@@ -313,6 +313,7 @@ fn usage() {
         ("ri<p>[:<s>]", "Set priority (0-lowest..1-normal..15-highest) and sleep ms"),
         ("rr[N]", "Add data recovery record"),
         ("s[=<par>]", "Create solid archive"),
+        ("se<ext>", "Specify file extension to be archived"),
         ("sc<chr>[obj]", "Specify character set [U-UTF16,F-UTF8,A-ANSI] for [g-log,l-list,c-comment]"),
         ("sfx[name]", "Create SFX archive"),
         ("si[name]", "Read data from standard input (stdin)"),
@@ -2182,7 +2183,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
                     | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ri", "-w", "-si", "-op", "-sc"]
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ri", "-w", "-si", "-op", "-sc", "-se"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
@@ -2403,6 +2404,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a.starts_with("-se") && a.len() > 3 {
+            env::set_var("RUSTAR_SE", &a[3..]);
         } else if a == "-ieml" || a.starts_with("-ieml") {
             let addr = a[5..].trim_start_matches('=').to_string();
             env::set_var("RUSTAR_IEML", addr);
@@ -5466,6 +5469,13 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         }
         if is_dir && files_only() {
             return; // mf: files only, no directory entries
+        }
+        if let Ok(exts) = env::var("RUSTAR_SE") {
+            if !is_dir {
+                let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+                let ok = exts.split([';', ',']).any(|e| e.trim().trim_start_matches('.').to_lowercase() == ext);
+                if !ok { return; }
+            }
         }
         if ao_active() && !is_dir && link_target.is_none() && !archive_bit(&disk) {
             return; // -ao: only files with Archive attribute set
