@@ -302,6 +302,7 @@ fn usage() {
         ("mt<threads>", "Set the number of threads"),
         ("n<mask>", "Include only files matching mask (@file = list)"),
         ("o[+|-]", "Set the overwrite mode"),
+        ("oc", "Set NTFS Compressed attribute"),
         ("oh", "Save hard links as links instead of files (TAR/RAR)"),
         ("ol[a|-]", "Process symbolic links as links [absolute paths|skip links]"),
         ("op<path>", "Set output path for extracted files"),
@@ -949,6 +950,32 @@ fn open_source(path: &Path) -> io::Result<File> {
     }
     File::open(path)
 }
+
+fn oc_active() -> bool { env::var("RUSTAR_OC").is_ok_and(|v| v == "1") }
+
+#[cfg(windows)]
+fn set_ntfs_compressed(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut u8, disp: u32, flags: u32, tmpl: *mut u8) -> *mut u8;
+            fn DeviceIoControl(h: *mut u8, code: u32, inp: *const u8, in_len: u32, out: *mut u8, out_len: u32, ret: *mut u32, ov: *mut u8) -> i32;
+            fn CloseHandle(h: *mut u8) -> i32;
+        }
+        // GENERIC_READ|WRITE, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS
+        let h = CreateFileW(wide.as_ptr(), 0xC0000000, 0x7, std::ptr::null_mut(), 3, 0x02000000, std::ptr::null_mut());
+        if h as isize != -1 {
+            let level: u16 = 1; // COMPRESSION_FORMAT_DEFAULT
+            let mut ret = 0u32;
+            DeviceIoControl(h, 0x9C040, &level as *const u16 as *const u8, 2, std::ptr::null_mut(), 0, &mut ret, std::ptr::null_mut());
+            CloseHandle(h);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn set_ntfs_compressed(_path: &Path) {}
 
 fn ac_active() -> bool { env::var("RUSTAR_AC").is_ok_and(|v| v == "1") }
 fn ao_active() -> bool { env::var("RUSTAR_AO").is_ok_and(|v| v == "1") }
@@ -2153,7 +2180,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -2375,6 +2402,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-oc" {
+            env::set_var("RUSTAR_OC", "1");
         } else if a == "-dh" {
             env::set_var("RUSTAR_DH", "1");
         } else if a == "-ac" {
@@ -11569,7 +11598,7 @@ fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
             if env::var("RUSTAR_AD").is_ok_and(|v| v == "1") {
                 dest.push(archive_dest_name(archive));
             }
-            return extract_filtered(archive, dest, keep_paths, &rest);
+            return finish_extract(archive, dest, keep_paths, &rest);
         }
     }
     let (dest_dir, filters): (PathBuf, Vec<String>) = match rest.len() {
@@ -11594,7 +11623,26 @@ fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
     } else {
         dest_dir
     };
-    extract_filtered(archive, dest_dir, keep_paths, &filters)
+    finish_extract(archive, dest_dir, keep_paths, &filters)
+}
+
+fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[String]) -> io::Result<()> {
+    #[cfg(not(windows))]
+    if oc_active() {
+        return Err(bad("-oc sets the NTFS Compressed attribute and is not available on this platform"));
+    }
+    let names: Vec<String> = if oc_active() {
+        list_entry_infos(archive).map(|infos| infos.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect()).unwrap_or_default()
+    } else { Vec::new() };
+    extract_filtered(archive, dest.clone(), keep_paths, filters)?;
+    if oc_active() {
+        for name in names {
+            let rel = if keep_paths { name.clone() } else { name.rsplit('/').next().unwrap_or(&name).to_string() };
+            let p = dest.join(rel);
+            if p.is_file() { set_ntfs_compressed(&p); }
+        }
+    }
+    Ok(())
 }
 
 /// -so: stream selected file entries to stdout in archive order

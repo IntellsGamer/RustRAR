@@ -175,6 +175,8 @@ uncompressed contents plus a combined digest.
   Windows only, refused loudly elsewhere.
 - Shared files: `-dh` opens source files with full sharing
   (read/write/delete) on Windows so locked-open files can archive.
+- NTFS compression: `-oc` sets the Compressed attribute on extracted
+  files (Windows only, refused loudly elsewhere).
 
 ## License and assets
 
@@ -192,4 +194,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 4.0.0.
+Version 4.1.0.
