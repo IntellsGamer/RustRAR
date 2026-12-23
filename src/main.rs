@@ -202,6 +202,9 @@ fn main() -> ExitCode {
         .map(|a| decode_raw_name(&os_bytes(&a)))
         .collect();
     let result = run(&args);
+    if result.is_ok() && args.iter().any(|a| a == "-isnd") {
+        play_done_sound();
+    }
     write_ilog(&args, &result);
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -209,6 +212,20 @@ fn main() -> ExitCode {
             eprintln!("rustrar: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn play_done_sound() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "user32")]
+        extern "system" { fn MessageBeep(u_type: u32) -> i32; }
+        MessageBeep(0);
+    }
+    #[cfg(not(windows))]
+    {
+        eprint!("\x07");
+        let _ = io::stderr().flush();
     }
 }
 
@@ -274,6 +291,7 @@ fn usage() {
         ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
         ("ilog<file>", "Log errors and results to file"),
         ("inul", "Disable all messages"),
+        ("isnd", "Play sound when operation is finished"),
         ("kb", "Keep broken extracted files"),
         ("m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
         ("md<size>", "Set dictionary size"),
@@ -2082,7 +2100,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -2304,6 +2322,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-isnd" {
+            env::set_var("RUSTAR_ISND", "1");
         } else if a == "-vn" {
             env::set_var("RUSTAR_VN", "1");
         } else if a == "-vp" {
