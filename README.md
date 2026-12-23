@@ -116,6 +116,12 @@ uncompressed contents plus a combined digest.
   entries, totals over what is shown; filtered `l` still
   CRC-verifies the whole ZIP). `-ap<path>`, `-ed` and `-tl` are
   archiving-only and refused elsewhere instead of ignored.
+- File version control: `-ver[n]` keeps previous versions as
+  `name;1`, `name;2`, ... when an archiving update replaces an
+  entry or extraction overwrites an existing file (bare `-ver`
+  keeps all, `-ver3` keeps at most 3). Refused with `-as`, volumes,
+  `-so`, `-o-`/`-or`, and `-y` force-recreate of an existing
+  archive, where it could not be honored.
 - Archive name generation: `-ag[format]` appends the current UTC
   date/time to the archive name when creating (`-ag+format` prepends
   it, `*` in the name is replaced, `NN` picks the first unused
@@ -138,4 +144,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.0.0.
+Version 3.1.0.

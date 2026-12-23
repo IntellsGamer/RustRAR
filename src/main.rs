@@ -292,6 +292,7 @@ fn usage() {
         ("to<time>", "Process files older than period"),
         ("u", "Update files"),
         ("v<size>[u]", "Create volumes with size in [bBkKmMgGtT] units"),
+        ("ver[n]", "Keep previous file versions (name;1, name;2, ...)"),
         ("w<path>", "Assign work directory for temporary files"),
         ("x<mask>", "Exclude files matching mask (@file = list)"),
         ("y", "Assume Yes on all queries"),
@@ -711,6 +712,82 @@ fn ai_active() -> bool {
 
 fn oh_active() -> bool {
     env::var("RUSTAR_OH").is_ok_and(|v| v == "1")
+}
+
+/// -ver[n]: file version control. When an archiving update replaces
+/// an entry, or extraction overwrites an existing file, the previous
+/// copy is kept as `name;1`, the one before as `name;2`, and so on.
+/// Bare -ver keeps every version; -ver<n> keeps at most n.
+/// RUSTAR_VER holds "0" for unlimited or the cap. None = switch off.
+fn ver_cap() -> Option<Option<u32>> {
+    match env::var("RUSTAR_VER") {
+        Ok(v) if v == "0" => Some(None),
+        Ok(v) => v.parse::<u32>().ok().filter(|&n| n > 0).map(Some),
+        Err(_) => None,
+    }
+}
+
+fn ver_active() -> bool {
+    ver_cap().is_some()
+}
+
+/// Split `name;3` into ("name", 3). A trailing `;` plus digits only;
+/// `name;0` and `name;x` are ordinary names, not versions.
+fn parse_version_suffix(name: &str) -> Option<(&str, u32)> {
+    let (base, num) = name.rsplit_once(';')?;
+    if base.is_empty() || num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let k: u32 = num.parse().ok()?;
+    (k > 0).then_some((base, k))
+}
+
+fn version_name(name: &str, k: u32) -> String {
+    format!("{name};{k}")
+}
+
+/// Rotate an existing extracted file into the version chain before
+/// it is overwritten: `name` -> `name;1`, old `name;1` -> `name;2`,
+/// ... Versions past the cap are deleted. A version slot occupied
+/// by a directory is an error before anything is touched.
+fn rotate_disk_versions(target: &Path, cap: Option<u32>) -> io::Result<()> {
+    let mut existing: Vec<u32> = Vec::new();
+    for k in 1..=9999u32 {
+        let cand = PathBuf::from(version_name(&target.to_string_lossy(), k));
+        match fs::symlink_metadata(&cand) {
+            Ok(m) if m.is_dir() => {
+                return Err(bad(&format!(
+                    "cannot keep previous version: {} is a directory",
+                    cand.display()
+                )));
+            }
+            Ok(_) => existing.push(k),
+            Err(_) => {
+                // Stop scanning after a long gap past the last hit,
+                // so an ordinary overwrite does not stat 9999 names.
+                if existing.last().is_none_or(|&last| k > last + 64) && k > 64 {
+                    break;
+                }
+            }
+        }
+    }
+    // Highest first, so a shift never clobbers a version not yet moved.
+    for &k in existing.iter().rev() {
+        let from = PathBuf::from(version_name(&target.to_string_lossy(), k));
+        if cap.is_some_and(|n| k >= n) {
+            fs::remove_file(&from)?;
+        } else {
+            let to = PathBuf::from(version_name(&target.to_string_lossy(), k + 1));
+            if fs::symlink_metadata(&to).is_ok() {
+                fs::remove_file(&to)?;
+            }
+            fs::rename(&from, &to)?;
+        }
+    }
+    let first = PathBuf::from(version_name(&target.to_string_lossy(), 1));
+    fs::rename(target, &first)?;
+    println!("kept previous version {}", first.display());
+    Ok(())
 }
 
 /// Identity of a multiply-linked regular file, for -oh: two paths
@@ -1710,10 +1787,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-id", "-ilog", "-ri", "-w", "-si", "-op"]
                 .iter()
                 .any(|p| a.starts_with(p))
+                || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
                 || (a.starts_with("-m") && a.len() == 3 && a[2..].chars().all(|c| c.is_ascii_digit()))
                 || (a.starts_with("-p") && a.len() > 2);
@@ -1802,6 +1880,22 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_AS", "1");
         } else if a == "-ds" {
             env::set_var("RUSTAR_DS", "1");
+        } else if let Some(n) = a
+            .strip_prefix("-ver")
+            .filter(|n| n.chars().all(|c| c.is_ascii_digit()))
+        {
+            // -ver[n]: keep previous file versions. Bare = unlimited.
+            if n.is_empty() {
+                env::set_var("RUSTAR_VER", "0");
+            } else {
+                let cap: u32 = n
+                    .parse()
+                    .map_err(|_| bad("-ver needs a version count, e.g. -ver3"))?;
+                if cap == 0 || cap > 9999 {
+                    return Err(bad("-ver version count must be 1-9999"));
+                }
+                env::set_var("RUSTAR_VER", cap.to_string());
+            }
         } else if let Some(n) = a.strip_prefix("-mt") {
             if n.is_empty() {
                 return Err(bad("-mt needs an attached thread count, e.g. -mt4"));
@@ -2154,6 +2248,23 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         )
     {
         return Err(bad("-ai only applies when archiving (a/m/u/f) or extracting (x/e)"));
+    }
+    if ver_active() {
+        if env::var("RUSTAR_SO").is_ok_and(|v| v == "1") {
+            return Err(bad("-ver cannot be combined with -so (stdout overwrites nothing)"));
+        }
+        if as_active() {
+            return Err(bad(
+                "-ver cannot be combined with -as (synchronize removes stale entries; versioning them would keep what -as deletes)",
+            ));
+        }
+        if !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+                | "sfx" | "s" | "x" | "extract" | "e" | "extract-here" | "extract-to"
+        ) {
+            return Err(bad("-ver only applies when archiving (a/m/u/f) or extracting (x/e)"));
+        }
     }
     // Commands with attached parameters: rr[N], rv[N], i[par]=<str>,
     // s<module> (convert to SFX). Exact commands win in the match below.
@@ -4026,9 +4137,20 @@ fn resolve_target(target: &Path) -> io::Result<Option<PathBuf>> {
     match fs::symlink_metadata(target) {
         Err(_) => Ok(Some(target.to_path_buf())),
         Ok(m) if m.is_dir() => Err(bad(&format!("{} is a directory", target.display()))),
+        Ok(_) if ver_active() && overwrite_mode() != OverwriteMode::Overwrite => Err(bad(
+            "-ver keeps previous versions instead of overwriting; it cannot be combined with -o- (skip) or -or (rename)",
+        )),
         Ok(_) => match overwrite_mode() {
             OverwriteMode::Overwrite => {
-                fs::remove_file(target)?;
+                // -ver: keep the previous copy as name;1 instead of
+                // deleting it. Rotation happens here, before the new
+                // data is written; if extraction then fails, the old
+                // copy still survives in the version chain.
+                if let Some(cap) = ver_cap() {
+                    rotate_disk_versions(target, cap)?;
+                } else {
+                    fs::remove_file(target)?;
+                }
                 Ok(Some(target.to_path_buf()))
             }
             OverwriteMode::Skip => {
@@ -5107,6 +5229,16 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     {
         return Err(bad("-tk (keep archive time) and -tl (latest file time) conflict"));
     }
+    if ver_active() && volume_size().is_some() {
+        return Err(bad(
+            "-ver cannot be combined with volumes (-v); a fresh volume set replaces no entries",
+        ));
+    }
+    if ver_active() && as_active() {
+        return Err(bad(
+            "-ver cannot be combined with -as (synchronize removes stale entries; versioning them would keep what -as deletes)",
+        ));
+    }
     if comment_requested() {
         if volume_size().is_some() {
             return Err(bad("-z archive comment cannot be combined with volumes (-v)"));
@@ -5223,6 +5355,14 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // (-y/--force still overwrites from scratch, as before.)
     let update_mode = env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1");
     let cli_add = env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1");
+    if ver_active() && archive.is_file() && force() {
+        // -y/--force recreates the archive from scratch; every old
+        // entry (and its version chain) would vanish, silently
+        // defeating -ver. Refuse instead of pretending to keep them.
+        return Err(bad(
+            "-ver cannot be combined with -y/--force on an existing archive (force recreates it and drops all previous versions); drop -y to update in place",
+        ));
+    }
     if archive.is_file() && !force() && (update_mode || cli_add || false || as_active()) {
         // Plain `a`/`m` always add/replace the given files, even when
         // their mtime is older than the archived copy; only `u`/`-u`
@@ -9582,17 +9722,77 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
         .map(|e| e.name.trim_end_matches('/').to_string())
         .collect();
     replace.extend(stale.iter().cloned());
+    // -ver: replaced file entries are kept as name;1, name;2, ...
+    // instead of dropped. Only file entries version (directories
+    // have no previous content to keep). Duplicate copies of a
+    // replaced name take consecutive version slots, and the existing
+    // chain shifts past them; versions past the cap are dropped.
+    let ver = ver_cap();
+    let replaced_files: HashSet<String> = if ver.is_some() {
+        to_add
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.name.trim_end_matches('/').to_string())
+            .filter(|n| records.iter().any(|r| !r.is_dir && r.name.trim_end_matches('/') == n))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut dup_count: HashMap<String, u32> = HashMap::new();
+    for r in &records {
+        let key = r.name.trim_end_matches('/');
+        if !r.is_dir && replaced_files.contains(key) {
+            *dup_count.entry(key.to_string()).or_insert(0) += 1;
+        }
+    }
     // Manual append handles store/deflate/LZMA, with or without a
     // password (WinZip AES-256), preserving duplicates/legacy names.
     let manual_ok = matches!(
         method().as_deref(),
         None | Some("store") | Some("deflate") | Some("lzma2")
     );
+    if ver.is_some() && !manual_ok {
+        // The zip-crate rewrite cannot rename kept entries, so it
+        // cannot rotate versions; refuse instead of dropping them.
+        return Err(bad(
+            "-ver with this method cannot rotate previous versions in a ZIP update; use store/deflate/lzma2 (password is fine)",
+        ));
+    }
     if manual_ok {
+        let mut seen_replaced: HashMap<String, u32> = HashMap::new();
+        let mut seen_versions: HashSet<String> = HashSet::new();
         rewrite_zip_manual(
             path,
             |rec| {
-                if replace.contains(rec.name.trim_end_matches('/')) {
+                let key = rec.name.trim_end_matches('/');
+                if let Some(cap) = ver {
+                    if !rec.is_dir && replaced_files.contains(key) {
+                        let idx = {
+                            let slot = seen_replaced.entry(key.to_string()).or_insert(0);
+                            *slot += 1;
+                            *slot
+                        };
+                        if cap.is_some_and(|n| idx > n) {
+                            return ZipKeep::Drop;
+                        }
+                        return ZipKeep::Rename(version_name(key, idx));
+                    }
+                    if !rec.is_dir {
+                        if let Some((base, k)) = parse_version_suffix(key) {
+                            if replaced_files.contains(base) {
+                                let shift = dup_count.get(base).copied().unwrap_or(1);
+                                let new_k = k + shift;
+                                if cap.is_some_and(|n| new_k > n)
+                                    || !seen_versions.insert(version_name(base, new_k))
+                                {
+                                    return ZipKeep::Drop;
+                                }
+                                return ZipKeep::Rename(version_name(base, new_k));
+                            }
+                        }
+                    }
+                }
+                if replace.contains(key) {
                     ZipKeep::Drop
                 } else {
                     ZipKeep::Keep
@@ -10859,25 +11059,93 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
         println!("synchronized: removed {stale_count} stale entries from {}", archive.display());
     }
     // First duplicate wins among surviving entries.
+    // -ver: a replaced file entry survives renamed to name;1 (its
+    // duplicates take consecutive slots), and the existing version
+    // chain shifts past them; versions past the cap are dropped.
+    // Each kept entry carries the name it gets in the rebuilt
+    // archive, which differs from its current name only here.
+    let ver = ver_cap();
+    let replaced_files: HashSet<String> = if ver.is_some() {
+        incoming
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.name.trim_end_matches('/').to_string())
+            .filter(|n| {
+                existing
+                    .iter()
+                    .any(|e| !e.is_dir && e.name.trim_end_matches('/') == n)
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut dup_count: HashMap<String, u32> = HashMap::new();
+    for e in &existing {
+        let key = e.name.trim_end_matches('/');
+        if !e.is_dir && replaced_files.contains(key) {
+            *dup_count.entry(key.to_string()).or_insert(0) += 1;
+        }
+    }
     let mut kept_seen: HashSet<String> = HashSet::new();
-    let kept: Vec<&EntryInfo> = existing
-        .iter()
-        .filter(|e| !incoming_names.contains(e.name.trim_end_matches('/')))
-        .filter(|e| !as_active() || collected_names.contains(e.name.trim_end_matches('/')))
-        .filter(|e| kept_seen.insert(e.name.trim_end_matches('/').to_string()))
-        .collect();
+    let mut seen_replaced: HashMap<String, u32> = HashMap::new();
+    let mut kept: Vec<(&EntryInfo, String)> = Vec::new();
+    for e in &existing {
+        let key = e.name.trim_end_matches('/');
+        if as_active() && !collected_names.contains(key) {
+            continue;
+        }
+        if let Some(cap) = ver {
+            if !e.is_dir && replaced_files.contains(key) {
+                let idx = {
+                    let slot = seen_replaced.entry(key.to_string()).or_insert(0);
+                    *slot += 1;
+                    *slot
+                };
+                if cap.is_some_and(|n| idx > n) {
+                    continue;
+                }
+                let new_name = version_name(key, idx);
+                if kept_seen.insert(new_name.clone()) {
+                    kept.push((e, new_name));
+                }
+                continue;
+            }
+            if !e.is_dir {
+                if let Some((base, k)) = parse_version_suffix(key) {
+                    if replaced_files.contains(base) {
+                        let shift = dup_count.get(base).copied().unwrap_or(1);
+                        let new_k = k + shift;
+                        if cap.is_some_and(|n| new_k > n) {
+                            continue;
+                        }
+                        let new_name = version_name(base, new_k);
+                        if kept_seen.insert(new_name.clone()) {
+                            kept.push((e, new_name));
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if incoming_names.contains(key) {
+            continue;
+        }
+        if kept_seen.insert(key.to_string()) {
+            kept.push((e, e.name.clone()));
+        }
+    }
     // Stage surviving entries on disk (streamed), preserving
     // mode/mtime/link target, then rebuild beside the original.
     let tmp_dir = unique_temp_dir("rustrar-update")?;
     let result = (|| -> io::Result<usize> {
         let mut merged: Vec<CollectEntry> = Vec::new();
-        for (i, old) in kept.iter().enumerate() {
+        for (i, (old, merged_name)) in kept.iter().enumerate() {
             let staged = tmp_dir.join(format!("entry-{i}"));
             if old.is_dir {
                 fs::create_dir(&staged)?;
                 merged.push(CollectEntry {
                     disk: staged,
-                    name: old.name.trim_end_matches('/').to_string(),
+                    name: merged_name.trim_end_matches('/').to_string(),
                     is_dir: true,
                     mode: if old.mode == 0 { 0o755 } else { old.mode },
                     mtime: old.mtime,
@@ -10903,7 +11171,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                 }
                 merged.push(CollectEntry {
                     disk: staged,
-                    name: old.name.clone(),
+                    name: merged_name.clone(),
                     is_dir: false,
                     mode: old.mode,
                     mtime: old.mtime,
@@ -10916,14 +11184,14 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                 drop(f);
                 merged.push(CollectEntry {
                     disk: staged,
-                    name: old.name.clone(),
+                    name: merged_name.clone(),
                     is_dir: false,
                     mode: if old.mode == 0 { 0o644 } else { old.mode },
                     mtime: old.mtime,
                     link_target: None,
                     // Kept hard links stay links; the post-pass
                     // below drops the link if its target vanished.
-                    hard_link: if old.hard_link { old.link_target.clone() } else { None },
+                    hard_link: if old.hard_link && merged_name == &old.name { old.link_target.clone() } else { None },
                 });
             }
         }
@@ -13168,6 +13436,29 @@ mod tests {
         assert_eq!(archive_dest_name(Path::new("vol.part1.rar")), "vol");
         assert_eq!(archive_dest_name(Path::new("data.zip.001")), "data.zip");
         assert_eq!(archive_dest_name(Path::new("archive")), "archive");
+
+        // -ver version suffixes and disk rotation (Persian names).
+        assert_eq!(parse_version_suffix("سلام.txt;1"), Some(("سلام.txt", 1)));
+        assert_eq!(parse_version_suffix("a;b;12"), Some(("a;b", 12)));
+        assert_eq!(parse_version_suffix("سلام.txt;0"), None);
+        assert_eq!(parse_version_suffix("سلام.txt;x"), None);
+        assert_eq!(parse_version_suffix("سلام.txt"), None);
+        assert_eq!(parse_version_suffix(";1"), None);
+        let vfile = dir.join("نسخه.txt");
+        fs::write(&vfile, "v3").unwrap();
+        fs::write(dir.join("نسخه.txt;1"), "v2").unwrap();
+        fs::write(dir.join("نسخه.txt;2"), "v1").unwrap();
+        rotate_disk_versions(&vfile, Some(2)).unwrap();
+        assert!(!vfile.exists());
+        assert_eq!(fs::read_to_string(dir.join("نسخه.txt;1")).unwrap(), "v3");
+        assert_eq!(fs::read_to_string(dir.join("نسخه.txt;2")).unwrap(), "v2");
+        assert!(!dir.join("نسخه.txt;3").exists(), "cap drops oldest");
+        // Unlimited keeps the whole chain.
+        fs::write(&vfile, "v4").unwrap();
+        rotate_disk_versions(&vfile, None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("نسخه.txt;1")).unwrap(), "v4");
+        assert_eq!(fs::read_to_string(dir.join("نسخه.txt;2")).unwrap(), "v3");
+        assert_eq!(fs::read_to_string(dir.join("نسخه.txt;3")).unwrap(), "v2");
         let _ = fs::remove_dir_all(&dir);
     }
 }
