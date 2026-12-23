@@ -548,4 +548,118 @@ mod tests {
             }
         }
     }
+
+    // Spec conformance against the published RAR5 recovery-volume
+    // layout (fileformats.org/data/archive/rar/rar5/), checked
+    // field by field with parity words recomputed here from the
+    // spec formula, not via create()'s chunking code. This is the
+    // stand-in when no independent .rev reader is at hand; the
+    // cross-check script additionally rebuilds with rarpar when
+    // that tool is present.
+    #[test]
+    fn rev_header_and_parity_match_published_spec() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustrar-rev-spec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // Odd largest size exercises the even-rounded data area.
+        let vols: Vec<Vec<u8>> = vec![
+            (0..101u32).map(|i| (i * 7 + 1) as u8).collect(),
+            (0..64u32).map(|i| (i * 13 + 5) as u8).collect(),
+            vec![0xAB; 33],
+        ];
+        let mut paths = Vec::new();
+        let mut sizes = Vec::new();
+        for (i, v) in vols.iter().enumerate() {
+            let p = dir.join(format!("set.part{}.rar", i + 1));
+            fs::write(&p, v).unwrap();
+            sizes.push(v.len() as u64);
+            paths.push(p);
+        }
+        create(&dir, "set", &paths, &sizes, 2).unwrap();
+        for r in 0..2usize {
+            let bytes = fs::read(dir.join(format!("set.part{}.rev", r + 1))).unwrap();
+            let data_count = 3usize;
+            let header_size = 11 + 12 * data_count;
+            let area = 102usize; // largest 101 rounded up to even
+            assert_eq!(bytes.len(), 16 + header_size + area, "rev {r} length");
+            assert_eq!(&bytes[..8], b"Rar!\x1aRev", "mark");
+            let header_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            assert_eq!(
+                u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize,
+                header_size,
+                "header size field"
+            );
+            let header = &bytes[16..16 + header_size];
+            let mut crc_input = bytes[12..16].to_vec();
+            crc_input.extend_from_slice(header);
+            assert_eq!(crc32(&crc_input), header_crc, "header CRC covers size+header");
+            assert_eq!(header[0], 1, "version");
+            assert_eq!(u16::from_le_bytes(header[1..3].try_into().unwrap()), 3, "DataCount");
+            assert_eq!(u16::from_le_bytes(header[3..5].try_into().unwrap()), 2, "RecCount");
+            assert_eq!(
+                u16::from_le_bytes(header[5..7].try_into().unwrap()) as usize,
+                data_count + r,
+                "RecNum"
+            );
+            let data = &bytes[16 + header_size..];
+            assert_eq!(
+                u32::from_le_bytes(header[7..11].try_into().unwrap()),
+                crc32(data),
+                "data-area CRC"
+            );
+            for (i, v) in vols.iter().enumerate() {
+                let off = 11 + 12 * i;
+                assert_eq!(
+                    u64::from_le_bytes(header[off..off + 8].try_into().unwrap()),
+                    v.len() as u64,
+                    "volume {i} size"
+                );
+                assert_eq!(
+                    u32::from_le_bytes(header[off + 8..off + 12].try_into().unwrap()),
+                    crc32(v),
+                    "volume {i} CRC"
+                );
+            }
+            // Parity: word c = sum_j word_c(vol j zero-padded) *
+            // inv((RecNum) xor j) in GF(2^16), poly 0x1100B.
+            let rec_num = data_count + r;
+            for c in 0..area / 2 {
+                let mut expect: u16 = 0;
+                for (j, v) in vols.iter().enumerate() {
+                    let lo = v.get(2 * c).copied().unwrap_or(0);
+                    let hi = v.get(2 * c + 1).copied().unwrap_or(0);
+                    let word = u16::from_le_bytes([lo, hi]);
+                    expect ^= gf_mul(coeff(rec_num, j), word);
+                }
+                let got = u16::from_le_bytes([data[2 * c], data[2 * c + 1]]);
+                assert_eq!(got, expect, "rev {r} parity word {c}");
+            }
+            // parse() accepts the spec-shaped file, rejects tampering.
+            let rev_path = dir.join(format!("set.part{}.rev", r + 1));
+            assert!(parse(&rev_path).is_some(), "parse accepts rev {r}");
+            let mut bad = bytes.clone();
+            bad[20] ^= 0xFF; // inside header
+            fs::write(&rev_path, &bad).unwrap();
+            assert!(parse(&rev_path).is_none(), "parse rejects header tamper");
+            let mut bad = bytes.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 0xFF; // inside data area
+            fs::write(&rev_path, &bad).unwrap();
+            assert!(parse(&rev_path).is_none(), "parse rejects data tamper");
+            fs::write(&rev_path, &bytes).unwrap();
+        }
+        // Rebuild two missing volumes from the two recovery volumes.
+        fs::remove_file(dir.join("set.part1.rar")).unwrap();
+        fs::remove_file(dir.join("set.part3.rar")).unwrap();
+        try_rc(&dir, "set").unwrap().unwrap();
+        assert_eq!(fs::read(dir.join("set.part1.rar")).unwrap(), vols[0]);
+        assert_eq!(fs::read(dir.join("set.part3.rar")).unwrap(), vols[2]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
