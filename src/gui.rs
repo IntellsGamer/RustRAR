@@ -287,6 +287,8 @@ pub struct App {
     show_settings: bool,
     show_about: bool,
     message: Option<(String, String)>,
+    show_set_password: bool,
+    set_password_confirm: String,
     show_find: bool,
     wizard: bool,
     wizard_step: usize,
@@ -1189,6 +1191,8 @@ impl Default for App {
             show_settings: false,
             show_about: false,
             message: None,
+            show_set_password: false,
+            set_password_confirm: String::new(),
             show_find: false,
             wizard: false,
             wizard_step: 0,
@@ -3175,7 +3179,7 @@ impl eframe::App for App {
                                 }
                             }
                         });
-                        if ui.button("Set default password\tCtrl+P").clicked() { ui.close_menu(); self.show_settings = true; }
+                        if ui.button("Set default password\tCtrl+P").clicked() { ui.close_menu(); self.show_set_password = true; }
                         ui.separator();
                         if ui.add_enabled(has_selection, egui::Button::new("Copy files to clipboard\tCtrl+C")).clicked() { ui.close_menu(); self.copy_files_clipboard(); }
                         if ui.button("Paste files from clipboard\tCtrl+V").clicked() { ui.close_menu(); self.paste_files(); }
@@ -3842,6 +3846,7 @@ impl eframe::App for App {
         self.find_window(ctx);
         self.about_window(ctx);
         self.message_window(ctx);
+        self.set_password_window(ctx);
         self.wizard_window(ctx);
         self.add_window(ctx);
         self.extract_window(ctx);
@@ -4674,6 +4679,39 @@ impl App {
             self.show_passwords = false;
         }
     }
+    fn set_password_window(&mut self, ctx: &egui::Context) {
+        if !self.show_set_password {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Set password")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.label("Password:");
+                ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(300.0));
+                ui.label("Re-enter password:");
+                ui.add(egui::TextEdit::singleline(&mut self.set_password_confirm).password(true).desired_width(300.0));
+                ui.checkbox(&mut self.add_encrypt_names, "Encrypt file names");
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        if self.password != self.set_password_confirm {
+                            self.message = Some(("Set password".into(), "Passwords do not match".into()));
+                        } else {
+                            self.save_settings();
+                            self.show_set_password = false;
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_set_password = false;
+                    }
+                });
+            });
+        if !open {
+            self.show_set_password = false;
+        }
+    }
     fn message_window(&mut self, ctx: &egui::Context) {
         let Some((title, text)) = self.message.clone() else { return };
         let mut open = true;
@@ -4855,7 +4893,7 @@ impl App {
                         ui.checkbox(&mut self.add_lock, "Lock archive");
                     });
                     if cols[1].button("Set password...").clicked() {
-                        self.show_settings = true;
+                        self.show_set_password = true;
                     }
                 });
                 }
