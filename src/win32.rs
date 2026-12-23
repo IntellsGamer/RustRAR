@@ -8225,6 +8225,13 @@ fn create_from_add(
                 ("RUSTAR_TK", None),
                 ("RUSTAR_MS", None),
                 ("RUSTAR_CFG_OFF", None),
+                ("RUSTAR_QUIET", None),
+                ("RUSTAR_INUL", None),
+                ("RUSTAR_IDC", None),
+                ("RUSTAR_ILOG", None),
+                ("RUSTAR_WORKDIR", None),
+                ("RUSTAR_RI", None),
+                ("RUSTAR_RI_SLEEP", None),
                 ("RUSTAR_SFX", None),
                 ("RUSTAR_FORCE", Some(if force { "1" } else { "0" })),
             ]);

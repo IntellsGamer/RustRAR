@@ -23,6 +23,162 @@ use std::process::ExitCode;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// ---- message control: -idq / -inul / -idc ----
+//
+// -idq (quiet): only error messages. -inul: no messages at all,
+// errors included (the exit code still reports failure). -idc drops
+// the copyright banner from usage; -idd/-idp disable the done /
+// percentage messages, which this CLI never emits. The macros below
+// shadow println!/eprintln! for the whole of this file so every CLI
+// message site honors the switches; data written straight to stdout
+// (the p/cat command) is not a message and is never suppressed.
+pub fn quiet_level() -> u8 {
+    if env::var("RUSTAR_INUL").is_ok_and(|v| v == "1") {
+        2
+    } else if env::var("RUSTAR_QUIET").is_ok_and(|v| v == "1") {
+        1
+    } else {
+        0
+    }
+}
+
+macro_rules! println {
+    () => {
+        if quiet_level() == 0 {
+            std::println!()
+        }
+    };
+    ($($arg:tt)*) => {
+        if quiet_level() == 0 {
+            std::println!($($arg)*)
+        }
+    };
+}
+
+macro_rules! eprintln {
+    () => {
+        if quiet_level() == 0 {
+            std::eprintln!()
+        }
+    };
+    ($($arg:tt)*) => {{
+        let msg = format!($($arg)*);
+        // Quiet keeps errors, drops warnings/notes; -inul drops all.
+        if quiet_level() == 0
+            || (quiet_level() == 1
+                && (msg.starts_with("error") || msg.starts_with("rustrar:")))
+        {
+            std::eprintln!("{msg}");
+        }
+    }};
+}
+
+/// Validate -id<flags>: any of c (copyright), d (done), p
+/// (percentage), q (quiet), at least one, no repeats needed.
+fn parse_id_flags(flags: &str) -> io::Result<()> {
+    if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'c' | 'd' | 'p' | 'q')) {
+        return Err(bad("-id needs flags from c,d,p,q, e.g. -idq"));
+    }
+    Ok(())
+}
+
+/// Parse -ri<priority>[:<sleep-ms>]: priority 0 (lowest) .. 15
+/// (highest), 1 is the normal default; sleep is milliseconds to
+/// pause between copy chunks.
+fn parse_priority(spec: &str) -> io::Result<(u32, u64)> {
+    let (prio, sleep) = match spec.split_once(':') {
+        Some((p, s)) => (p, s),
+        None => (spec, "0"),
+    };
+    let prio: u32 = prio
+        .parse()
+        .map_err(|_| bad("-ri needs a priority 0-15, e.g. -ri0 or -ri3:10"))?;
+    if prio > 15 {
+        return Err(bad("-ri priority must be 0-15"));
+    }
+    let sleep: u64 = sleep
+        .parse()
+        .map_err(|_| bad("-ri sleep must be milliseconds, e.g. -ri1:10"))?;
+    if sleep > 1000 {
+        return Err(bad("-ri sleep must be 0-1000 ms"));
+    }
+    Ok((prio, sleep))
+}
+
+/// Apply -ri to this process. Best-effort: raising priority may be
+/// refused by the OS, which is not an archiving failure.
+fn apply_priority() {
+    let Ok(spec) = env::var("RUSTAR_RI") else { return };
+    let Ok((prio, _)) = parse_priority(&spec) else { return };
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // RAR scale: 0 lowest, 1 normal, 15 highest.
+        let nice = match prio {
+            0 => 19,
+            1 => 0,
+            p => -((p - 1) as i32).min(14),
+        };
+        setpriority(0, 0, nice);
+    }
+    #[cfg(windows)]
+    unsafe {
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetPriorityClass(process: isize, class: u32) -> i32;
+        }
+        let class = match prio {
+            0 => 0x0000_0040,      // IDLE
+            1 => 0x0000_0020,      // NORMAL
+            2..=7 => 0x0000_8000,  // ABOVE_NORMAL
+            8..=14 => 0x0000_0080, // HIGH
+            _ => 0x0000_0100,      // REALTIME
+        };
+        SetPriorityClass(GetCurrentProcess(), class);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = prio;
+}
+
+/// Work directory for temporary files: -w<path> when given (created
+/// and validated at switch parse time), else the system temp dir.
+pub fn work_dir() -> PathBuf {
+    match env::var("RUSTAR_WORKDIR") {
+        Ok(p) if !p.is_empty() => PathBuf::from(p),
+        _ => env::temp_dir(),
+    }
+}
+
+/// Append one result line to the -ilog<file> log, if requested.
+/// Log failures never fail the operation itself.
+fn write_ilog(args: &[String], result: &io::Result<()>) {
+    let Ok(path) = env::var("RUSTAR_ILOG") else { return };
+    if path.is_empty() {
+        return;
+    }
+    let status = match result {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("error: {e}"),
+    };
+    // Never log a password switch value.
+    let shown: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if (a.starts_with("-p") || a.starts_with("-hp")) && a.len() > 2 {
+                format!("{}***", &a[..2])
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    let line = format!("{} rustrar {} -> {status}\n", now_unix(), shown.join(" "));
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(unix)]
     unsafe {
@@ -36,7 +192,9 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|a| decode_raw_name(&os_bytes(&a)))
         .collect();
-    match run(&args) {
+    let result = run(&args);
+    write_ilog(&args, &result);
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rustrar: {e}");
@@ -47,7 +205,9 @@ fn main() -> ExitCode {
 
 fn usage() {
     // Exact Rar.exe console format (strings extracted from Rar.exe).
-    println!("\nRAR {VERSION}   Copyright (c) 1993-2026 Alexander Roshal\n");
+    if !env::var("RUSTAR_IDC").is_ok_and(|v| v == "1") {
+        println!("\nRAR {VERSION}   Copyright (c) 1993-2026 Alexander Roshal\n");
+    }
     println!("Usage:     rar <command> -<switch 1> -<switch N> <archive> <files...>");
     println!("               <@listfiles...> <path_to_extract\\>");
     println!("               RAR5 store creation (.rar, no compression/encryption);");
@@ -94,6 +254,9 @@ fn usage() {
         ("ep2", "Expand paths to full"),
         ("ep3", "Expand paths to full including the drive letter"),
         ("hp[password]", "Encrypt both file data and headers"),
+        ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
+        ("ilog<file>", "Log errors and results to file"),
+        ("inul", "Disable all messages"),
         ("kb", "Keep broken extracted files"),
         ("m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
         ("md<size>", "Set dictionary size"),
@@ -104,6 +267,7 @@ fn usage() {
         ("or", "Rename files automatically"),
         ("p[password]", "Set password"),
         ("r[-]", "Recurse subdirectories [-r- disables]"),
+        ("ri<p>[:<s>]", "Set priority (0-lowest..1-normal..15-highest) and sleep ms"),
         ("rr[N]", "Add data recovery record"),
         ("s[=<par>]", "Create solid archive"),
         ("sfx[name]", "Create SFX archive"),
@@ -118,6 +282,7 @@ fn usage() {
         ("to<time>", "Process files older than period"),
         ("u", "Update files"),
         ("v<size>[u]", "Create volumes with size in [bBkKmMgGtT] units"),
+        ("w<path>", "Assign work directory for temporary files"),
         ("x<mask>", "Exclude files matching mask (@file = list)"),
         ("y", "Assume Yes on all queries"),
         ("z[file]", "Read archive comment from file"),
@@ -184,6 +349,14 @@ fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
         }
         writer.write_all(&buf[..n])?;
         total += n as u64;
+        // -ri<p>:<sleep>: throttle between chunks.
+        if let Ok(ms) = env::var("RUSTAR_RI_SLEEP") {
+            if let Ok(ms) = ms.parse::<u64>() {
+                if ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+        }
     }
     check_cancel()?;
     Ok(total)
@@ -1177,8 +1350,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
-                    | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to"]
+                    | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul"
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-id", "-ilog", "-ri", "-w"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
@@ -1428,6 +1601,43 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 check_component(part).map_err(|e| bad(&format!("bad -ap path: {e}")))?;
             }
             env::set_var("RUSTAR_AP", path.replace('\\', "/"));
+        } else if a == "-inul" {
+            env::set_var("RUSTAR_INUL", "1");
+        } else if let Some(flags) = a.strip_prefix("-id") {
+            parse_id_flags(flags)?;
+            if flags.contains('c') {
+                env::set_var("RUSTAR_IDC", "1");
+            }
+            if flags.contains('q') {
+                env::set_var("RUSTAR_QUIET", "1");
+            }
+            // d/p: done/percentage messages are never emitted.
+        } else if let Some(file) = a.strip_prefix("-ilog") {
+            let file = file.strip_prefix('=').unwrap_or(file);
+            if file.is_empty() {
+                return Err(bad("-ilog needs a file, e.g. -ilogrustrar.log"));
+            }
+            env::set_var("RUSTAR_ILOG", file);
+        } else if let Some(spec) = a.strip_prefix("-ri") {
+            if spec.is_empty() {
+                return Err(bad("-ri needs a priority, e.g. -ri0 or -ri3:10"));
+            }
+            let (prio, sleep) = parse_priority(spec)?;
+            env::set_var("RUSTAR_RI", format!("{prio}:{sleep}"));
+            env::set_var("RUSTAR_RI_SLEEP", sleep.to_string());
+        } else if let Some(path) = a.strip_prefix("-w") {
+            // -w<path>: work directory for temporary files. Created
+            // if missing; a file at that path is an error, never a
+            // silent fall-back to the system temp dir.
+            if path.is_empty() {
+                return Err(bad("-w needs a path, e.g. -w/tmp/work"));
+            }
+            fs::create_dir_all(path)
+                .map_err(|e| bad(&format!("-w work directory {path}: {e}")))?;
+            if !Path::new(path).is_dir() {
+                return Err(bad(&format!("-w work directory {path} is not a directory")));
+            }
+            env::set_var("RUSTAR_WORKDIR", path);
         } else if a == "-o" || a == "-o+" {
             env::set_var("RUSTAR_OVERWRITE", "overwrite");
         } else if a == "-o-" {
@@ -1452,6 +1662,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             owned.push(a.clone());
         }
     }
+    apply_priority();
     let args: &[String] = &owned;
     if args.is_empty() {
         // SFX: if this executable carries an appended ZIP payload,
@@ -1772,7 +1983,7 @@ fn sibling_temp_file(anchor: &Path) -> io::Result<(PathBuf, File)> {
 /// symlink at the path is never followed.
 fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
     for _ in 0..100 {
-        let cand = env::temp_dir().join(format!("{prefix}-{}", unique_suffix()));
+        let cand = work_dir().join(format!("{prefix}-{}", unique_suffix()));
         match fs::create_dir(&cand) {
             Ok(()) => {
                 // Owner-only: staged plaintext (view/convert/RAR entry
@@ -1793,7 +2004,7 @@ fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
 
 fn unique_temp_file(prefix: &str, suffix: &str) -> io::Result<(PathBuf, File)> {
     for _ in 0..100 {
-        let cand = env::temp_dir().join(format!("{prefix}-{}{suffix}", unique_suffix()));
+        let cand = work_dir().join(format!("{prefix}-{}{suffix}", unique_suffix()));
         match create_private_file(&cand) {
             Ok(f) => return Ok((cand, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -11529,6 +11740,27 @@ mod tests {
         assert!(!store_type_matches("a/b.txt"));
         env::remove_var("RUSTAR_MS");
         assert!(!store_type_matches("a/b.jpg"));
+        // Message/priority/work switches: -id flags, -ri parsing,
+        // -w work directory, quiet levels.
+        assert!(parse_id_flags("q").is_ok());
+        assert!(parse_id_flags("cdpq").is_ok());
+        assert!(parse_id_flags("").is_err());
+        assert!(parse_id_flags("x").is_err());
+        assert_eq!(parse_priority("0").unwrap(), (0, 0));
+        assert_eq!(parse_priority("15:100").unwrap(), (15, 100));
+        assert!(parse_priority("16").is_err());
+        assert!(parse_priority("1:1001").is_err());
+        assert!(parse_priority("x").is_err());
+        assert_eq!(quiet_level(), 0);
+        env::set_var("RUSTAR_QUIET", "1");
+        assert_eq!(quiet_level(), 1);
+        env::set_var("RUSTAR_INUL", "1");
+        assert_eq!(quiet_level(), 2);
+        env::remove_var("RUSTAR_QUIET");
+        env::remove_var("RUSTAR_INUL");
+        env::set_var("RUSTAR_WORKDIR", "/tmp/کار-پوشه");
+        assert_eq!(work_dir(), PathBuf::from("/tmp/کار-پوشه"));
+        env::remove_var("RUSTAR_WORKDIR");
         // -cfg- makes load_settings ignore the config file.
         env::set_var("RUSTAR_CFG_OFF", "1");
         assert_eq!(load_settings().level, Settings::default().level);
