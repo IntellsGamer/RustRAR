@@ -103,6 +103,18 @@ uncompressed contents plus a combined digest.
   default CPU cores up to 8, `1` = sequential). Password/other
   methods and ZIP64-sized inputs fall back to the sequential writer.
 
+- Full-path storage and restore: `-ep2` stores full paths without
+  the drive/root, `-ep3` stores them including the drive (`C_`) and,
+  used when extracting, restores entries to their original absolute
+  locations (explicit opt-in; `..` still refused). The Add dialog's
+  "Store full paths" and the Extract dialog's "Extract absolute
+  paths" (with a trust confirmation) drive the same core.
+- Archive name generation: `-ag[format]` appends the current UTC
+  date/time to the archive name when creating (`-ag+format` prepends
+  it, `*` in the name is replaced, `NN` picks the first unused
+  number; default format `YYYYMMDDHHMMSS`). The Backup tab's name
+  mask (%Y %M %D %H %N %S) is applied by both GUIs.
+
 ## License and assets
 
 RustRAR's source code is MIT-licensed; see `LICENSE` (also installed
@@ -119,4 +131,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 2.0.0.
+Version 2.1.0.

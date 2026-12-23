@@ -82,8 +82,11 @@ fn usage() {
     println!("<Switches>");
     for (c, d) in [
         ("-", "Stop switches scanning"),
+        ("ag[format]", "Generate archive name using the current date and time"),
         ("ep", "Exclude paths from names"),
         ("ep1", "Exclude base directory from names"),
+        ("ep2", "Expand paths to full"),
+        ("ep3", "Expand paths to full including the drive letter"),
         ("hp[password]", "Encrypt both file data and headers"),
         ("kb", "Keep broken extracted files"),
         ("m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
@@ -308,9 +311,237 @@ pub fn files_only() -> bool {
     env::var("RUSTAR_FILES_ONLY").map(|v| v == "1").unwrap_or(false)
 }
 
-/// Extract path mode: 0 = full paths, 1 = -ep (no paths), 2 = -ep1 (strip base).
+/// Path mode: 0 = relative paths, 1 = -ep (no paths), 2 = -ep1 (strip
+/// base), 3 = -ep2 (store full paths without drive/root), 4 = -ep3
+/// (store full paths including drive as `C_`; on extraction, restore
+/// entries to their original absolute locations).
 pub fn path_mode() -> u8 {
     env::var("RUSTAR_EP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// Civil date/time parts (UTC) for unix seconds.
+fn civil_parts(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (
+        y,
+        m,
+        d,
+        (tod / 3600) as u32,
+        ((tod % 3600) / 60) as u32,
+        (tod % 60) as u32,
+    )
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Expand a GUI archive-name mask: %Y year, %M month, %D day,
+/// %H hour, %N minute, %S second (UTC).
+pub fn expand_name_mask(mask: &str) -> String {
+    expand_name_mask_at(mask, now_unix())
+}
+
+pub fn expand_name_mask_at(mask: &str, secs: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil_parts(secs);
+    mask.replace("%Y", &format!("{y:04}"))
+        .replace("%M", &format!("{mo:02}"))
+        .replace("%D", &format!("{d:02}"))
+        .replace("%H", &format!("{h:02}"))
+        .replace("%N", &format!("{mi:02}"))
+        .replace("%S", &format!("{s:02}"))
+}
+
+/// Expand a RAR -ag format string at `secs` (UTC). Tokens: YYYY, YY,
+/// MMM (month name), MM (month, or minute after HH), M, DD, D, HH, H,
+/// SS, S, WW (week), A (weekday, Monday=1), NN/N (archive number).
+/// `{...}` is literal text. Empty format = YYYYMMDDHHMMSS.
+pub fn expand_ag_format(format: &str, secs: i64, number: u32) -> String {
+    let format = if format.is_empty() { "YYYYMMDDHHMMSS" } else { format };
+    let (y, mo, d, h, mi, s) = civil_parts(secs);
+    let days = secs.div_euclid(86_400);
+    // 1970-01-01 was a Thursday; weekday Monday=1..Sunday=7.
+    let weekday = (days + 3).rem_euclid(7) + 1;
+    // ISO-ish week: day-of-year / 7 + 1 (RAR uses calendar week).
+    let jan1_days = {
+        // days_from_civil(y,1,1)
+        let yy = y - 1;
+        let era = yy.div_euclid(400);
+        let yoe = yy.rem_euclid(400);
+        era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * 10 + 2) / 5 - 719_468
+    };
+    let week = ((days - jan1_days) / 7 + 1) as u32;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+        "Nov", "Dec",
+    ];
+    let mut out = String::new();
+    let mut rest = format;
+    let mut seen_hour = false;
+    while !rest.is_empty() {
+        if let Some(inner) = rest.strip_prefix('{') {
+            match inner.find('}') {
+                Some(end) => {
+                    out.push_str(&inner[..end]);
+                    rest = &inner[end + 1..];
+                }
+                None => {
+                    out.push_str(inner);
+                    break;
+                }
+            }
+            continue;
+        }
+        let (token, text): (&str, String) = if rest.starts_with("YYYY") {
+            ("YYYY", format!("{y:04}"))
+        } else if rest.starts_with("YY") {
+            ("YY", format!("{:02}", y.rem_euclid(100)))
+        } else if rest.starts_with("MMM") {
+            ("MMM", MONTHS[(mo.max(1).min(12) - 1) as usize].to_string())
+        } else if rest.starts_with("MM") {
+            ("MM", format!("{:02}", if seen_hour { mi } else { mo }))
+        } else if rest.starts_with("DD") {
+            ("DD", format!("{d:02}"))
+        } else if rest.starts_with("HH") {
+            seen_hour = true;
+            ("HH", format!("{h:02}"))
+        } else if rest.starts_with("SS") {
+            ("SS", format!("{s:02}"))
+        } else if rest.starts_with("WW") {
+            ("WW", format!("{week:02}"))
+        } else if rest.starts_with("NN") {
+            ("NN", format!("{number:02}"))
+        } else if rest.starts_with('Y') {
+            ("Y", format!("{y}"))
+        } else if rest.starts_with('M') {
+            ("M", format!("{}", if seen_hour { mi } else { mo }))
+        } else if rest.starts_with('D') {
+            ("D", format!("{d}"))
+        } else if rest.starts_with('H') {
+            seen_hour = true;
+            ("H", format!("{h}"))
+        } else if rest.starts_with('S') {
+            ("S", format!("{s}"))
+        } else if rest.starts_with('W') {
+            ("W", format!("{week}"))
+        } else if rest.starts_with('A') {
+            ("A", format!("{weekday}"))
+        } else if rest.starts_with('N') {
+            ("N", format!("{number}"))
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+            continue;
+        };
+        out.push_str(&text);
+        rest = &rest[token.len()..];
+    }
+    out
+}
+
+/// Apply -ag (RUSTAR_AG) to an archive path being created: the date
+/// string is appended to the stem (before the extension), prepended
+/// with -ag+, or substituted for `*` in the name. NN picks the first
+/// unused archive number. No -ag = path unchanged.
+pub fn ag_archive_path(path: &Path) -> PathBuf {
+    let Ok(format) = env::var("RUSTAR_AG") else {
+        return path.to_path_buf();
+    };
+    let before = env::var("RUSTAR_AG_BEFORE").is_ok_and(|v| v == "1");
+    let secs = now_unix();
+    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Compound extensions keep both parts after the date string.
+    let lower = file_name.to_lowercase();
+    let (stem, ext) = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"]
+        .iter()
+        .find(|e| lower.ends_with(**e))
+        .map(|e| {
+            (
+                file_name[..file_name.len() - e.len()].to_string(),
+                file_name[file_name.len() - e.len()..].to_string(),
+            )
+        })
+        .unwrap_or_else(|| match file_name.rfind('.') {
+            Some(i) if i > 0 => (
+                file_name[..i].to_string(),
+                file_name[i..].to_string(),
+            ),
+            _ => (file_name.clone(), String::new()),
+        });
+    let build = |number: u32| -> PathBuf {
+        let date = expand_ag_format(&format, secs, number);
+        let name = if stem.contains('*') {
+            format!("{}{ext}", stem.replace('*', &date))
+        } else if before {
+            format!("{date}{stem}{ext}")
+        } else {
+            format!("{stem}{date}{ext}")
+        };
+        parent.join(name)
+    };
+    if format.contains('N') {
+        for n in 1..10000 {
+            let cand = build(n);
+            if cand.symlink_metadata().is_err() {
+                return cand;
+            }
+        }
+    }
+    build(1)
+}
+
+/// Stored name for -ep2/-ep3: full disk path with `/` separators.
+/// -ep2 drops the drive/root; -ep3 keeps the drive as `C_` and a UNC
+/// share as `__server/share` (RAR convention, restored by -ep3 extract).
+pub fn full_path_name(disk: &Path, mode: u8) -> String {
+    let abs = canonical_or_abs(disk);
+    let mut s = abs.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    if mode == 4 {
+        if let Some(rest) = s.strip_prefix("UNC/") {
+            // Canonicalized UNC \\?\UNC\server\share -> __server/share
+            return format!("__{rest}");
+        }
+        if let Some(rest) = s.strip_prefix("//") {
+            // UNC \\server\share\... -> __server/share/...
+            return format!("__{}", rest.trim_start_matches('/'));
+        }
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            return format!("{}_/{}", bytes[0] as char, s[2..].trim_start_matches('/'));
+        }
+        return s.trim_start_matches('/').to_string();
+    }
+    // -ep2: drop drive letter and leading separator.
+    if let Some(rest) = s.strip_prefix("UNC/") {
+        return rest.to_string();
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        s = s[2..].to_string();
+    }
+    s.trim_start_matches('/').to_string()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -664,7 +895,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-rr", "-sfx", "-z", "-hp", "-s="]
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
@@ -822,14 +1053,26 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 _ => return Err(bad(&format!("bad compression level {a} (use -m0..-m5)"))),
             };
             env::set_var("RUSTAR_LEVEL", lvl.to_string());
+        } else if a == "-ag" || a.starts_with("-ag+") || a.starts_with("-ag") && a.len() > 3 {
+            // -ag[format]: generate archive name from date/time.
+            // -ag+<format> puts the date before the archive name.
+            let rest = &a[3..];
+            let (before, format) = match rest.strip_prefix('+') {
+                Some(f) => (true, f),
+                None => (false, rest),
+            };
+            env::set_var("RUSTAR_AG", format);
+            env::set_var("RUSTAR_AG_BEFORE", if before { "1" } else { "0" });
         } else if a == "-ep" {
             env::set_var("RUSTAR_EP", "1");
         } else if a == "-ep0" {
             env::set_var("RUSTAR_EP", "0");
         } else if a == "-ep1" {
             env::set_var("RUSTAR_EP", "2");
-        } else if a == "-ep2" || a == "-ep3" {
-            return Err(bad(&format!("{a} is not supported (use -ep or -ep1)")));
+        } else if a == "-ep2" {
+            env::set_var("RUSTAR_EP", "3");
+        } else if a == "-ep3" {
+            env::set_var("RUSTAR_EP", "4");
         } else if a == "-o" || a == "-o+" {
             env::set_var("RUSTAR_OVERWRITE", "overwrite");
         } else if a == "-o-" {
@@ -932,13 +1175,13 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad("a needs an archive and at least one file"));
             }
             env::set_var("RUSTAR_CLI_ADD", "1");
-            create_archive(Path::new(&args[1]), &expand_listfiles(&args[2..])?)
+            create_archive(&ag_archive_path(Path::new(&args[1])), &expand_listfiles(&args[2..])?)
         }
         "m" | "mf" => {
             if args.len() < 3 {
                 return Err(bad("m needs an archive and at least one file"));
             }
-            move_cmd(Path::new(&args[1]), &expand_listfiles(&args[2..])?, args[0] == "mf")
+            move_cmd(&ag_archive_path(Path::new(&args[1])), &expand_listfiles(&args[2..])?, args[0] == "mf")
         }
         "ch" => ch_cmd(args),
         "cw" => { exact(2)?; cw_cmd(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
@@ -1002,11 +1245,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "rn" | "rename" => { exact(3)?; rename_entry(Path::new(req(args, 1)?), req(args, 2)?, req(args, 3)?) }
         "u" | "update" => {
             if args.len() < 3 { return Err(bad("u needs an archive and at least one file")); }
-            update_cmd(Path::new(&args[1]), &expand_listfiles(&args[2..])?, false)
+            update_cmd(&ag_archive_path(Path::new(&args[1])), &expand_listfiles(&args[2..])?, false)
         }
         "f" | "freshen" => {
             if args.len() < 3 { return Err(bad("f needs an archive and at least one file")); }
-            update_cmd(Path::new(&args[1]), &expand_listfiles(&args[2..])?, true)
+            update_cmd(&ag_archive_path(Path::new(&args[1])), &expand_listfiles(&args[2..])?, true)
         }
         "find" => { exact(2)?; find_entries(Path::new(req(args, 1)?), req(args, 2)?) }
         "i" => {
@@ -2478,6 +2721,19 @@ fn safe_join(dest: &Path, name: &str) -> io::Result<PathBuf> {
 /// Refuse extraction through a pre-existing symlink component that points
 /// outside the destination (lexical checks alone miss this).
 fn ensure_no_symlink_escape(dest: &Path, target: &Path) -> io::Result<()> {
+    // -ep3 restore deliberately writes outside dest; the containment
+    // root is then the restored path's filesystem root.
+    let root;
+    let dest = if path_mode() == 4 && target.is_absolute() && !target.starts_with(dest) {
+        root = target
+            .ancestors()
+            .last()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        &root
+    } else {
+        dest
+    };
     let dest_canon = fs::canonicalize(dest).unwrap_or_else(|_| canonical_or_abs(dest));
     let rel = target.strip_prefix(dest).unwrap_or(target);
     let mut cur = dest.to_path_buf();
@@ -2575,11 +2831,81 @@ fn disk_mode(path: &Path) -> u32 {
     }
 }
 
-/// Entry target honoring path mode: full paths, -ep (flat), -ep1 (strip
-/// the base folder). `keep_paths=false` (the `e` command) forces flat.
+/// -ep3 extraction target: restore the entry to its original absolute
+/// location. `C_/path` -> `C:\path` on Windows, `/path` elsewhere;
+/// `__server/share/path` -> UNC on Windows, `/server/share/path`
+/// elsewhere; a plain full path restores under the filesystem root
+/// (or the destination's drive on Windows). `..` is still refused.
+pub(crate) fn absolute_target(dest: &Path, name: &str) -> io::Result<PathBuf> {
+    #[cfg(not(windows))]
+    let _ = dest;
+    let normalized = name.replace('\\', "/");
+    let mut parts = normalized
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .peekable();
+    let first = parts.peek().copied().unwrap_or("");
+    let mut out: PathBuf;
+    if first.len() == 2 && first.ends_with('_') && first.as_bytes()[0].is_ascii_alphabetic() {
+        parts.next();
+        #[cfg(windows)]
+        {
+            out = PathBuf::from(format!("{}:\\", &first[..1]));
+        }
+        #[cfg(not(windows))]
+        {
+            out = PathBuf::from("/");
+        }
+    } else if let Some(server) = first.strip_prefix("__") {
+        if server.is_empty() {
+            return Err(bad(&format!("unsafe path in archive: {name}")));
+        }
+        parts.next();
+        #[cfg(windows)]
+        {
+            out = PathBuf::from(format!("\\\\{server}"));
+        }
+        #[cfg(not(windows))]
+        {
+            out = PathBuf::from("/").join(server);
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            // Keep the destination's drive/root for drive-less paths.
+            out = dest
+                .ancestors()
+                .last()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("\\"));
+        }
+        #[cfg(not(windows))]
+        {
+            out = PathBuf::from("/");
+        }
+    }
+    let mut any = false;
+    for part in parts {
+        if part == ".." {
+            return Err(bad(&format!("unsafe path in archive: {name}")));
+        }
+        check_component(part)?;
+        out.push(part);
+        any = true;
+    }
+    if !any {
+        return Err(bad(&format!("unsafe path in archive: {name}")));
+    }
+    Ok(out)
+}
+
+/// Entry target honoring path mode: relative paths, -ep (flat), -ep1
+/// (strip the base folder), -ep3 (restore absolute). `keep_paths=false`
+/// (the `e` command) forces flat.
 fn target_for(dest: &Path, name: &str, keep_paths: bool, is_dir: bool) -> io::Result<PathBuf> {
     let mode = if keep_paths { path_mode() } else { 1 };
     match mode {
+        4 => absolute_target(dest, name),
         // -ep: files flat in dest; directory entries create nothing
         1 if is_dir => Ok(dest.to_path_buf()),
         1 => flat_target(dest, name),
@@ -3175,12 +3501,21 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             return; // mf: files only, no directory entries
         }
         // -ep: store base names only. -ep1: strip the base folder.
+        // -ep2/-ep3: store the full disk path.
         let name = match path_mode() {
             1 => name.rsplit('/').next().unwrap_or(&name).to_string(),
             2 => match name.split_once('/') {
                 Some((_, rest)) if !rest.is_empty() => rest.to_string(),
                 _ => name,
             },
+            mode @ (3 | 4) => {
+                let full = full_path_name(&disk, mode);
+                if is_dir && !full.ends_with('/') {
+                    format!("{full}/")
+                } else {
+                    full
+                }
+            }
             _ => name,
         };
         if name.is_empty() {
@@ -10510,6 +10845,30 @@ mod tests {
         assert!(bench.compressed < bench.processed);
         assert!(bench.kb_per_sec() > 0.0);
         assert_eq!(dictionary_size(), 32 * 1024 * 1024);
+        // -ag format expansion (2026-12-23 01:07:05 UTC = 1797988025).
+        assert_eq!(expand_ag_format("", 1797988025, 1), "20261223010705");
+        assert_eq!(expand_ag_format("YYYY-MM-DD", 1797988025, 1), "2026-12-23");
+        assert_eq!(expand_ag_format("DD-MMM-YY", 1797988025, 1), "23-Dec-26");
+        assert_eq!(expand_ag_format("YYYY{year}-A", 1797988025, 1), "2026year-3");
+        assert_eq!(expand_ag_format("YYYYMMDD-NN", 1797988025, 7), "20261223-07");
+        assert_eq!(expand_name_mask_at("backup-%Y-%M-%D-%H%N", 1797988025), "backup-2026-12-23-0107");
+        // -ep2/-ep3 stored names and -ep3 restore targets.
+        let full = full_path_name(Path::new("/tmp/سلام/فایل.txt"), 3);
+        assert!(full.ends_with("tmp/سلام/فایل.txt"), "{full}");
+        assert!(!full.starts_with('/'));
+        let dest = Path::new("/dest");
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                absolute_target(dest, "C_/tmp/سلام.txt").unwrap(),
+                PathBuf::from("/tmp/سلام.txt")
+            );
+            assert_eq!(
+                absolute_target(dest, "__server/share/a.txt").unwrap(),
+                PathBuf::from("/server/share/a.txt")
+            );
+        }
+        assert!(absolute_target(dest, "C_/../evil.txt").is_err());
         // Cooperative cancel: copy_cancel aborts, reset restores.
         reset_cancel();
         assert!(!cancel_requested());

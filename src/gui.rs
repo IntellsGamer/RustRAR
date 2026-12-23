@@ -325,6 +325,8 @@ pub struct App {
     add_volume: String,
     add_encrypt_names: bool,
     add_threads: String,
+    /// 0 relative paths, 1 no paths, 3 full paths (-ep2).
+    add_path_mode: u8,
     add_comment: String,
     add_name_mask: String,
     add_use_mask: bool,
@@ -850,29 +852,6 @@ fn view_entry_by_index(
     Ok((dir, out))
 }
 
-fn expand_name_mask(mask: &str) -> String {
-    // %Y/%M/%D from the current UTC date (days since epoch math).
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86_400);
-    // Civil-from-days (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    mask.replace("%Y", &format!("{y:04}"))
-        .replace("%M", &format!("{m:02}"))
-        .replace("%D", &format!("{d:02}"))
-}
-
 fn set_archive_mtime_latest(out: &Path, files: &[PathBuf]) -> Result<(), String> {
     let latest = files
         .iter()
@@ -1237,6 +1216,7 @@ impl Default for App {
             add_volume: String::new(),
             add_encrypt_names: flag("encrypt_names"),
             add_threads: get("threads"),
+            add_path_mode: get("path_mode").parse().unwrap_or(0),
             add_comment: String::new(),
             add_name_mask: {
                 let m = get("name_mask");
@@ -1303,6 +1283,7 @@ impl App {
             ("name_encoding", &self.encoding),
             ("encrypt_names", flag(self.add_encrypt_names)),
             ("threads", self.add_threads.trim()),
+            ("path_mode", &self.add_path_mode.to_string()),
             ("name_mask", &self.add_name_mask),
             ("name_by_mask", flag(self.add_use_mask)),
             ("display_explorer", flag(self.extract_display_explorer)),
@@ -1361,6 +1342,8 @@ impl App {
             ("RUSTAR_HP", None),
             ("RUSTAR_VOLUME", None),
             ("RUSTAR_THREADS", None),
+            ("RUSTAR_EP", None),
+            ("RUSTAR_AG", None),
         ];
         for (k, v) in extra {
             if let Some(slot) = snap.iter_mut().find(|(key, _)| key == k) {
@@ -4620,6 +4603,27 @@ impl App {
                                 self.save_settings();
                             }
                         });
+                        ui.horizontal(|ui| {
+                            ui.label("File paths:");
+                            if ui
+                                .radio_value(&mut self.add_path_mode, 0, "Store relative paths")
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                            if ui
+                                .radio_value(&mut self.add_path_mode, 1, "Do not store paths")
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                            if ui
+                                .radio_value(&mut self.add_path_mode, 3, "Store full paths")
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                        });
                         ui.label("Dictionary size and volume size are on the General tab.");
                     }
                     2 => {
@@ -4686,7 +4690,7 @@ impl App {
                                 self.save_settings();
                             }
                         });
-                        ui.label("Mask tokens: %Y year, %M month, %D day");
+                        ui.label("Mask tokens: %Y year, %M month, %D day, %H hour, %N minute, %S second");
                     }
                     5 => {
                         ui.separator();
@@ -4714,7 +4718,7 @@ impl App {
                     // Effective output: format radio and SFX are honored,
                     // not silently ignored.
                     let mut out = if self.add_use_mask {
-                        let stem = expand_name_mask(self.add_name_mask.trim());
+                        let stem = crate::expand_name_mask(self.add_name_mask.trim());
                         let ext = Path::new(self.add_name.trim())
                             .extension()
                             .map(|e| e.to_string_lossy().into_owned())
@@ -4839,6 +4843,10 @@ impl App {
                                             } else {
                                                 Some(self.add_threads.trim().to_string())
                                             },
+                                        ),
+                                        (
+                                            "RUSTAR_EP",
+                                            Some(self.add_path_mode.to_string()),
                                         ),
                                     ]);
                                     self.save_settings();

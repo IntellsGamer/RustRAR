@@ -5629,6 +5629,8 @@ struct ExtractOpts {
     update_mode: usize, // 0 replace, 1 update, 2 freshen
     overwrite: String,  // ask | overwrite | skip | rename
     keep_paths: bool,
+    /// -ep3: restore entries to their original absolute locations.
+    absolute_paths: bool,
     keep_broken: bool,
     display_explorer: bool,
     selected_only: bool,
@@ -5685,6 +5687,13 @@ fn safe_target(dest: &Path, entry_name: &str, keep_paths: bool) -> Option<PathBu
         None
     } else {
         Some(out)
+    }
+}
+fn entry_target(dest: &Path, entry_name: &str, opts: &ExtractOpts) -> Option<PathBuf> {
+    if opts.absolute_paths {
+        crate::absolute_target(dest, entry_name).ok()
+    } else {
+        safe_target(dest, entry_name, opts.keep_paths)
     }
 }
 /// Create target's parent directories one component at a time under
@@ -5844,7 +5853,7 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
             let collisions = entries
                 .iter()
                 .filter(|e| {
-                    safe_target(&opts.dest, &e.name, opts.keep_paths)
+                    entry_target(&opts.dest, &e.name, opts)
                         .map(|t| std::fs::symlink_metadata(&t).is_ok())
                         .unwrap_or(false)
                 })
@@ -5885,7 +5894,16 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
             let mut guard = EnvGuard::new();
             guard.set(&[
                 ("RUSTAR_OVERWRITE", Some(overwrite.as_str())),
-                ("RUSTAR_EP", Some(if opts.keep_paths { "0" } else { "1" })),
+                (
+                    "RUSTAR_EP",
+                    Some(if opts.absolute_paths {
+                        "4"
+                    } else if opts.keep_paths {
+                        "0"
+                    } else {
+                        "1"
+                    }),
+                ),
             ]);
             let mut password_guard = opts
                 .password
@@ -5946,7 +5964,7 @@ fn extract_entries(
         {
             return Err("Cancelled.".to_string());
         }
-        let Some(mut target) = safe_target(&opts.dest, &entry.name, opts.keep_paths) else {
+        let Some(mut target) = entry_target(&opts.dest, &entry.name, opts) else {
             errors.push(format!("{}: unsafe path", entry.name));
             continue;
         };
@@ -5977,8 +5995,20 @@ fn extract_entries(
                 _ => {}
             }
         }
-        // Stream by entry index to sibling temp, then rename.
-        match stream_entry_to(archive, entry.index, &opts.dest, &target, opts.keep_broken) {
+        // Stream by entry index to sibling temp, then rename. For
+        // absolute restore the containment root is the target's root.
+        let root;
+        let containment = if opts.absolute_paths {
+            root = target
+                .ancestors()
+                .last()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| opts.dest.clone());
+            &root
+        } else {
+            &opts.dest
+        };
+        match stream_entry_to(archive, entry.index, containment, &target, opts.keep_broken) {
             Ok(()) => {
                 written.insert(target);
                 done += 1;
@@ -6023,6 +6053,7 @@ fn extract_here(app: *mut App) {
                     settings.overwrite_mode
                 },
                 keep_paths: true,
+                absolute_paths: false,
                 keep_broken: false,
                 display_explorer: false,
                 selected_only: !(*app).selected_indices().is_empty(),
@@ -7458,7 +7489,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         // as RUSTAR_DICTIONARY, and mapped to a level preset.
         // Remaining disabled options have no crate support.
         spec.disabled_ids = vec![
-            207, 209, 210, 301, 302, 303, 304, 305, 306, 307, 308, 502, 503, 601,
+            209, 210, 301, 302, 303, 304, 305, 306, 307, 308, 502, 503, 601,
             602, 603, 604,
         ];
         spec.controls = vec![
@@ -7577,7 +7608,9 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                 get("recovery_percent")
             },
         );
-        initial.checked.insert(205, true);
+        initial.checked.insert(205, get("path_mode") != "1" && get("path_mode") != "3");
+        initial.checked.insert(206, get("path_mode") == "1");
+        initial.checked.insert(207, get("path_mode") == "3");
         initial.checked.insert(208, get("encrypt_names") == "1");
         initial.combo.insert(209, if get("checksum") == "BLAKE2" { 1 } else { 0 });
         for (id, key) in [
@@ -7942,6 +7975,28 @@ fn create_from_add(
         if target.parent().map(|p| p.as_os_str().is_empty()).unwrap_or(true) {
             target = (*app).last_dir.join(&target);
         }
+        // Backup tab: generate the archive name by mask (%Y %M %D %H
+        // %N %S), keeping the chosen folder and extension.
+        if result.is_checked(504) {
+            let mask = result.get(505).trim().to_string();
+            if mask.is_empty() {
+                err_box((*app).hwnd, "Enter an archive name mask first.");
+                return;
+            }
+            let stem = crate::expand_name_mask(&mask);
+            if stem.is_empty()
+                || stem.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+            {
+                err_box((*app).hwnd, "The archive name mask produced an invalid name.");
+                return;
+            }
+            let ext = target
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "zip".into());
+            let parent = target.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            target = parent.join(format!("{stem}.{ext}"));
+        }
         let update_mode = result.combo_sel(109);
         let sfx = result.is_checked(111);
         let level = LEVEL_VALUES[result.combo_sel(106).min(5)];
@@ -8060,7 +8115,14 @@ fn create_from_add(
             }
             force = true;
         }
-        let ep_mode = if result.is_checked(206) { "1" } else { "0" };
+        let ep_mode = if result.is_checked(207) {
+            "3"
+        } else if result.is_checked(206) {
+            "1"
+        } else {
+            "0"
+        };
+        extra_set(&[("path_mode", ep_mode)]);
         let encrypt_names = result.is_checked(208);
         let delete_after = result.is_checked(110);
         let result_worker = result.clone();
@@ -8441,9 +8503,9 @@ fn extract_dialog(app: *mut App) {
         let mut spec = DlgSpec::new("Extraction path and options", 340, 230);
         spec.tabs = vec!["General", "Advanced", "Options"];
         spec.help_button = true;
-        // Unsupported: relative/absolute path modes, timestamp setting,
-        // wait/background extraction. Disabled, not fake.
-        spec.disabled_ids = vec![201, 203, 204, 205, 206, 302, 303];
+        // Unsupported: timestamp setting, wait/background extraction.
+        // Disabled, not fake. Relative/absolute path modes work.
+        spec.disabled_ids = vec![204, 205, 206, 302, 303];
         spec.controls = vec![
             // General
             label(0, 8, 2, 324, "Destination path (will be created if does not exist)"),
@@ -8631,6 +8693,15 @@ fn extract_dialog(app: *mut App) {
                     .collect::<Vec<_>>(),
             )
         };
+        if result.is_checked(203)
+            && !result.is_checked(202)
+            && !confirm(
+                (*app).hwnd,
+                "Extract absolute paths restores files to their original locations, outside the destination folder. Only do this for archives you trust. Continue?",
+            )
+        {
+            return;
+        }
         extra_set(&[
             ("keep_broken", if result.is_checked(112) { "1" } else { "0" }),
             ("display_explorer", if result.is_checked(113) { "1" } else { "0" }),
@@ -8642,6 +8713,7 @@ fn extract_dialog(app: *mut App) {
                 update_mode,
                 overwrite,
                 keep_paths: !result.is_checked(202),
+                absolute_paths: result.is_checked(203) && !result.is_checked(202),
                 keep_broken: result.is_checked(112),
                 display_explorer: result.is_checked(113),
                 selected_only,
