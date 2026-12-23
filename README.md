@@ -75,7 +75,10 @@ TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
 tokens, dictionary up to 16 MiB via `-md`, solid `-s`/`-s=e`/`-s=<N>`
 shared-dictionary chains; entries that do not shrink and `-ms` store
-types stay stored and break a solid chain; no compression filters),
+types stay stored and break a solid chain; compression filters
+(delta/E8/E8E9/ARM, the RAR5 filter types) from `-m3` up, chosen
+per 256 KiB segment and kept only when the filtered block encodes
+smaller, disable with `RUSTAR_RAR_FILTERS=0`),
 TAR.GZ/BZ2/XZ/ZST.
 Repair rebuilds broken ZIPs from
 local file headers even with a destroyed central directory.

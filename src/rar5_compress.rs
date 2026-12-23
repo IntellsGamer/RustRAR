@@ -4,13 +4,22 @@
 //! the Main (306), Distance (64), Align (16) and Length (44) tables,
 //! followed by MSB-first Huffman-coded literals and LZ matches.
 //!
-//! Literals, new matches and repeat-distance tokens are emitted
-//! (256 is the filter token and is never emitted: filters transform
-//! the data before LZ and interact with block/solid boundaries, so
-//! they are deliberately not implemented); the Align table is fixed
+//! Literals, new matches, repeat-distance tokens and filter
+//! records (symbol 256) are emitted; the Align table is fixed
 //! at length 4 for every symbol, so the low distance nibble is its
 //! own code. That keeps the encoder small while producing a
 //! standard stream any RAR5 reader decodes.
+//!
+//! Filters (RAR5 types 0-3: delta, E8, E8E9, ARM; audio/RGB are
+//! RAR4-only and do not exist in RAR5) transform the data before
+//! LZ: the window and all matches carry the transformed
+//! (unfiltered) bytes, and the decoder applies the inverse
+//! transform to each filter block as it is written out. Each
+//! 256 KiB segment of a chunk is judged on its own, then the
+//! filtered chunk and the plain chunk are both encoded and the
+//! smaller block wins, so a filter can never make a chunk larger.
+//! Filter blocks never span files; in a solid chain the history
+//! carries transformed bytes exactly as the decoder window does.
 //!
 //! Repeat tokens: 257 repeats the last match length at the most
 //! recent distance, 258-261 repeat one of the four most recent
@@ -53,9 +62,42 @@ pub fn compression_info(method: u64, dict_code: u64, solid: bool) -> u64 {
     (method << 7) | (dict_code << 10) | if solid { 0x40 } else { 0 }
 }
 
+/// RAR5 filter kinds (types 0-3). Delta carries 1-32 channels;
+/// audio/RGB filters are RAR4-only and have no RAR5 type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterKind {
+    Delta(u8),
+    E8,
+    E8E9,
+    Arm,
+}
+
+impl FilterKind {
+    fn type_code(self) -> u32 {
+        match self {
+            FilterKind::Delta(_) => 0,
+            FilterKind::E8 => 1,
+            FilterKind::E8E9 => 2,
+            FilterKind::Arm => 3,
+        }
+    }
+}
+
+/// One planned filter block inside a chunk (offsets relative to
+/// the chunk start).
+#[derive(Clone, Copy, Debug)]
+struct FilterSegment {
+    start: usize,
+    len: usize,
+    kind: FilterKind,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Token {
     Literal(u8),
+    /// Symbol 256: filter record. `start` is relative to the
+    /// output position when the record is decoded.
+    Filter { start: usize, len: usize, kind: FilterKind },
     Match { len: usize, dist: usize },
     /// Symbol 257: repeat last length at most recent distance.
     RepeatLast,
@@ -67,7 +109,7 @@ enum Token {
 /// Decoder-visible encoder state: dictionary tail plus repeat
 /// state. Reset for a new solid group; carried across files in a
 /// solid chain exactly as the decoder carries it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct EncoderState {
     history: Vec<u8>,
     old_dist: [usize; 4],
@@ -86,6 +128,256 @@ impl EncoderState {
     fn insert_dist(&mut self, dist: usize) {
         self.old_dist = [dist, self.old_dist[0], self.old_dist[1], self.old_dist[2]];
     }
+}
+
+/// Segment size judged independently for filtering.
+const FILTER_SEGMENT: usize = 256 * 1024;
+/// Segments smaller than this are never filtered (record and
+/// table overhead cannot pay off reliably).
+const FILTER_MIN_SEGMENT: usize = 8 * 1024;
+/// Decoder cancels filter blocks longer than this; segments are
+/// far below it.
+const FILTER_MAX_BLOCK: usize = 0x40_0000;
+
+/// Inverse of the decoder delta transform: emit channel planes
+/// where each byte is (previous output in channel - output).
+fn delta_encode(data: &[u8], channels: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for channel in 0..channels {
+        let mut prev = 0u8;
+        let mut pos = channel;
+        while pos < data.len() {
+            out.push(prev.wrapping_sub(data[pos]));
+            prev = data[pos];
+            pos += channels;
+        }
+    }
+    out
+}
+
+/// Decoder E8/E8E9 transform of one address value, from the
+/// published layout. Used to verify encoder candidates.
+fn e8_decode_value(a: u32, pos: u32) -> u32 {
+    const LIMIT: u32 = 0x0100_0000;
+    if a & 0x8000_0000 != 0 && a.wrapping_add(pos) & 0x8000_0000 == 0 {
+        a.wrapping_add(LIMIT)
+    } else if a & 0x8000_0000 == 0 && a < LIMIT {
+        a.wrapping_sub(pos)
+    } else {
+        a
+    }
+}
+
+/// Inverse E8/E8E9: rewrite relative call/jump addresses as
+/// absolute ones (target = address + position), which repeat
+/// across call sites. `offset` is the file offset of `data[0]`;
+/// the decoder position is (cur + offset) mod 2^24 where cur is
+/// the position after the opcode byte.
+fn e8_encode(data: &[u8], offset: u64, extended: bool) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let mut cur = 0usize;
+    while cur + 4 < out.len() {
+        let byte = out[cur];
+        cur += 1;
+        if byte == 0xE8 || (extended && byte == 0xE9) {
+            let pos = ((cur as u64 + offset) & 0x00FF_FFFF) as u32;
+            let target = u32::from_le_bytes(out[cur..cur + 4].try_into().unwrap());
+            // One of these candidates always decodes back to the
+            // target: absolute form when it fits under 2^24, the
+            // value itself when the decoder leaves it unchanged,
+            // or value - 2^24 for small targets at large positions.
+            let candidates = [
+                target.wrapping_add(pos),
+                target,
+                target.wrapping_sub(0x0100_0000),
+            ];
+            let encoded = candidates
+                .into_iter()
+                .find(|&a| e8_decode_value(a, pos) == target)
+                .expect("an E8 encoding always exists");
+            out[cur..cur + 4].copy_from_slice(&encoded.to_le_bytes());
+            cur += 4;
+        }
+    }
+    out
+}
+
+/// Inverse ARM transform: the decoder subtracts
+/// floor((offset + p) / 4) from the 24-bit branch value, so the
+/// encoder adds it, turning relative branches absolute.
+fn arm_encode(data: &[u8], offset: u64) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let mut p = 0usize;
+    while p + 3 < out.len() {
+        if out[p + 3] == 0xEB {
+            let value = u32::from_le_bytes([out[p], out[p + 1], out[p + 2], 0]);
+            let add = (((offset + p as u64) / 4) & 0x00FF_FFFF) as u32;
+            let encoded = value.wrapping_add(add) & 0x00FF_FFFF;
+            out[p..p + 3].copy_from_slice(&encoded.to_le_bytes()[..3]);
+        }
+        p += 4;
+    }
+    out
+}
+
+#[cfg(test)]
+fn filter_encode(data: &[u8], offset: u64, kind: FilterKind) -> Vec<u8> {
+    match kind {
+        FilterKind::Delta(channels) => delta_encode(data, channels as usize),
+        FilterKind::E8 => e8_encode(data, offset, false),
+        FilterKind::E8E9 => e8_encode(data, offset, true),
+        FilterKind::Arm => arm_encode(data, offset),
+    }
+}
+
+/// Rough compressed-size estimate in bits: order-0 entropy minus
+/// a bonus for repeated 4-grams (match potential). Only used to
+/// pick filter candidates; the final choice is by actual encoded
+/// block size.
+fn estimate_bits(data: &[u8]) -> f64 {
+    let mut freq = [0u64; 256];
+    for &b in data {
+        freq[b as usize] += 1;
+    }
+    let n = data.len() as f64;
+    let mut bits = 0.0f64;
+    for &f in &freq {
+        if f > 0 {
+            let p = f as f64 / n;
+            bits -= f as f64 * p.log2();
+        }
+    }
+    let mut seen = std::collections::HashSet::with_capacity(data.len() / 2);
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let gram = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+        if seen.contains(&gram) {
+            // A repeated 4-gram usually becomes part of a match:
+            // credit roughly the literal bits it replaces.
+            bits -= 16.0;
+            i += 4;
+        } else {
+            seen.insert(gram);
+            i += 1;
+        }
+    }
+    bits
+}
+
+/// Judge one segment: returns the winning filter and transformed
+/// bytes when a candidate clearly beats the plain segment.
+fn judge_segment(data: &[u8], offset: u64) -> Option<(FilterKind, Vec<u8>)> {
+    if data.len() < FILTER_MIN_SEGMENT {
+        return None;
+    }
+    let plain = estimate_bits(data);
+    let mut best: Option<(f64, FilterKind, Vec<u8>)> = None;
+    let mut consider = |kind: FilterKind, transformed: Vec<u8>| {
+        let score = estimate_bits(&transformed);
+        if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
+            best = Some((score, kind, transformed));
+        }
+    };
+    for channels in [1u8, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
+        consider(
+            FilterKind::Delta(channels),
+            delta_encode(data, channels as usize),
+        );
+    }
+    let e8_count = data.iter().filter(|&&b| b == 0xE8).count();
+    let e9_count = data.iter().filter(|&&b| b == 0xE9).count();
+    if e8_count >= 16 && e8_count * 256 >= data.len() {
+        consider(FilterKind::E8, e8_encode(data, offset, false));
+        if e9_count >= 8 {
+            consider(FilterKind::E8E9, e8_encode(data, offset, true));
+        }
+    }
+    let arm_count = data
+        .chunks_exact(4)
+        .filter(|word| word[3] == 0xEB)
+        .count();
+    if arm_count >= 16 && arm_count * 1024 >= data.len() {
+        consider(FilterKind::Arm, arm_encode(data, offset));
+    }
+    match best {
+        // Require a clear estimated win; the trial encode makes
+        // the final call against the plain chunk.
+        Some((score, kind, transformed)) if score < plain * 0.98 => {
+            Some((kind, transformed))
+        }
+        _ => None,
+    }
+}
+
+/// Build a filter plan for a chunk: transformed bytes plus the
+/// segments to declare. None when no segment wants a filter.
+fn filter_plan(chunk: &[u8], file_offset: u64) -> Option<(Vec<u8>, Vec<FilterSegment>)> {
+    if std::env::var("RUSTAR_RAR_FILTERS").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let mut transformed = chunk.to_vec();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    while start < chunk.len() {
+        let len = FILTER_SEGMENT.min(chunk.len() - start);
+        debug_assert!(len <= FILTER_MAX_BLOCK);
+        if let Some((kind, bytes)) =
+            judge_segment(&chunk[start..start + len], file_offset + start as u64)
+        {
+            transformed[start..start + len].copy_from_slice(&bytes);
+            segments.push(FilterSegment { start, len, kind });
+        }
+        start += len;
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some((transformed, segments))
+    }
+}
+
+/// Insert filter records into a token stream. Each record is
+/// emitted just before the token that crosses its segment start,
+/// with `start` relative to the output position at that point
+/// (0 when the boundary is exact, otherwise the few bytes a
+/// match overhangs the boundary).
+fn insert_filter_tokens(
+    tokens: Vec<Token>,
+    segments: &[FilterSegment],
+    initial_last_len: usize,
+) -> Vec<Token> {
+    let mut out = Vec::with_capacity(tokens.len() + segments.len());
+    let mut next = 0usize;
+    let mut pos = 0usize;
+    let mut last_len = initial_last_len;
+    for token in tokens {
+        let token_len = match token {
+            Token::Literal(_) => 1,
+            Token::Match { len, .. } => len,
+            Token::RepeatLast => last_len,
+            Token::RepeatDist { len, .. } => len,
+            Token::Filter { .. } => 0,
+        };
+        while next < segments.len() && segments[next].start < pos + token_len {
+            let segment = segments[next];
+            out.push(Token::Filter {
+                start: segment.start - pos,
+                len: segment.len,
+                kind: segment.kind,
+            });
+            next += 1;
+        }
+        match token {
+            Token::Match { len, .. } | Token::RepeatDist { len, .. } => {
+                last_len = len;
+            }
+            _ => {}
+        }
+        pos += token_len;
+        out.push(token);
+    }
+    debug_assert_eq!(next, segments.len());
+    out
 }
 
 struct BitWriter {
@@ -290,6 +582,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
     for token in tokens {
         match *token {
             Token::Literal(b) => main_freq[b as usize] += 1,
+            Token::Filter { .. } => main_freq[256] += 1,
             Token::Match { len, dist } => {
                 let encoder_len = len - length_bonus(dist);
                 let (slot, _, _) = length_slot(encoder_len);
@@ -351,11 +644,38 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
         bw.write_bits(code, len as u32);
         bw.write_bits(extra, extra_bits);
     }
+    // Filter record field: 2 bits give byte count minus 1, then
+    // that many bytes little-endian, each byte 8 raw bits.
+    let write_filter_field = |bw: &mut BitWriter, value: usize| {
+        let bytes = if value <= 0xFF {
+            1
+        } else if value <= 0xFFFF {
+            2
+        } else if value <= 0xFF_FFFF {
+            3
+        } else {
+            4
+        };
+        bw.write_bits((bytes - 1) as u32, 2);
+        for i in 0..bytes {
+            bw.write_bits((value >> (8 * i)) as u32 & 0xFF, 8);
+        }
+    };
     for token in tokens {
         match *token {
             Token::Literal(b) => {
                 let (code, len) = main_codes[b as usize];
                 bw.write_bits(code, len as u32);
+            }
+            Token::Filter { start, len, kind } => {
+                let (code, code_len) = main_codes[256];
+                bw.write_bits(code, code_len as u32);
+                write_filter_field(&mut bw, start);
+                write_filter_field(&mut bw, len);
+                bw.write_bits(kind.type_code(), 3);
+                if let FilterKind::Delta(channels) = kind {
+                    bw.write_bits((channels - 1) as u32, 5);
+                }
             }
             Token::Match { len, dist } => {
                 let encoder_len = len - length_bonus(dist);
@@ -658,9 +978,11 @@ pub fn compress_stream_state<R: Read, W: Write>(
         let last = filled < block_size;
         if let Some(prev) = pending.take() {
             let is_last = last && chunk.is_empty();
-            packed += write_block(&history, &prev, window, method, is_last, state, writer)?;
+            let (written, effective) =
+                write_block(&history, &prev, unpacked, window, method, is_last, state, writer)?;
+            packed += written;
             unpacked += prev.len() as u64;
-            history = tail(&history, &prev, window);
+            history = tail(&history, &effective, window);
             if is_last {
                 state.history = history;
                 break;
@@ -673,9 +995,11 @@ pub fn compress_stream_state<R: Read, W: Write>(
         pending = Some(chunk);
         if last {
             let prev = pending.take().unwrap();
-            packed += write_block(&history, &prev, window, method, true, state, writer)?;
+            let (written, effective) =
+                write_block(&history, &prev, unpacked, window, method, true, state, writer)?;
+            packed += written;
             unpacked += prev.len() as u64;
-            state.history = tail(&history, &prev, window);
+            state.history = tail(&history, &effective, window);
             break;
         }
     }
@@ -694,23 +1018,67 @@ fn tail(history: &[u8], chunk: &[u8], window: usize) -> Vec<u8> {
     }
 }
 
+/// Encode one chunk, trial-encoding the filtered form when a
+/// filter plan exists and keeping whichever block is smaller.
+/// Returns (packed bytes written, effective chunk bytes) where
+/// the effective bytes are what the decoder window will hold
+/// (transformed when filtered, plain otherwise) for history.
+/// Filters apply from method 3 up, as in the original; methods
+/// 1-2 stay fast and plain.
 fn write_block<W: Write>(
     history: &[u8],
     chunk: &[u8],
+    file_offset: u64,
     window: usize,
     method: u64,
     last: bool,
     state: &mut EncoderState,
     writer: &mut W,
-) -> io::Result<u64> {
-    let mut segment = Vec::with_capacity(history.len() + chunk.len());
-    segment.extend_from_slice(history);
-    segment.extend_from_slice(chunk);
-    let tokens = tokenize(&segment, history.len(), window, method, state);
-    let mut block = Vec::new();
-    encode_block(&tokens, last, &mut block);
-    writer.write_all(&block)?;
-    Ok(block.len() as u64)
+) -> io::Result<(u64, Vec<u8>)> {
+    let encode = |data: &[u8],
+                  segments: Option<&[FilterSegment]>,
+                  trial_state: &mut EncoderState|
+     -> Vec<u8> {
+        let mut segment = Vec::with_capacity(history.len() + data.len());
+        segment.extend_from_slice(history);
+        segment.extend_from_slice(data);
+        let initial_last_len = trial_state.last_len;
+        let tokens = tokenize(&segment, history.len(), window, method, trial_state);
+        let tokens = match segments {
+            Some(segments) => insert_filter_tokens(tokens, segments, initial_last_len),
+            None => tokens,
+        };
+        let mut block = Vec::new();
+        encode_block(&tokens, last, &mut block);
+        block
+    };
+    let plan = if method >= 3 {
+        filter_plan(chunk, file_offset)
+    } else {
+        None
+    };
+    match plan {
+        Some((transformed, segments)) => {
+            let mut plain_state = state.clone();
+            let plain_block = encode(chunk, None, &mut plain_state);
+            let mut filtered_state = state.clone();
+            let filtered_block = encode(&transformed, Some(&segments), &mut filtered_state);
+            if filtered_block.len() < plain_block.len() {
+                *state = filtered_state;
+                writer.write_all(&filtered_block)?;
+                Ok((filtered_block.len() as u64, transformed))
+            } else {
+                *state = plain_state;
+                writer.write_all(&plain_block)?;
+                Ok((plain_block.len() as u64, chunk.to_vec()))
+            }
+        }
+        None => {
+            let block = encode(chunk, None, state);
+            writer.write_all(&block)?;
+            Ok((block.len() as u64, chunk.to_vec()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -832,9 +1200,223 @@ mod tests {
                     old[0] = dist;
                     last = len;
                 }
+                Token::Filter { .. } => panic!("tokenize never emits filters"),
             }
         }
         assert_eq!(out, segment);
+    }
+
+    /// Decoder-side filter transform from the published layout,
+    /// to prove encoder output restores the original bytes.
+    fn filter_decode(data: &[u8], offset: u64, kind: FilterKind) -> Vec<u8> {
+        match kind {
+            FilterKind::Delta(channels) => {
+                let channels = channels as usize;
+                let mut out = vec![0u8; data.len()];
+                let mut src = 0usize;
+                for channel in 0..channels {
+                    let mut prev = 0u8;
+                    let mut pos = channel;
+                    while pos < data.len() {
+                        prev = prev.wrapping_sub(data[src]);
+                        src += 1;
+                        out[pos] = prev;
+                        pos += channels;
+                    }
+                }
+                out
+            }
+            FilterKind::E8 | FilterKind::E8E9 => {
+                let extended = kind == FilterKind::E8E9;
+                let mut out = data.to_vec();
+                let mut cur = 0usize;
+                while cur + 4 < out.len() {
+                    let byte = out[cur];
+                    cur += 1;
+                    if byte == 0xE8 || (extended && byte == 0xE9) {
+                        let pos = ((cur as u64 + offset) & 0x00FF_FFFF) as u32;
+                        let a = u32::from_le_bytes(out[cur..cur + 4].try_into().unwrap());
+                        out[cur..cur + 4]
+                            .copy_from_slice(&e8_decode_value(a, pos).to_le_bytes());
+                        cur += 4;
+                    }
+                }
+                out
+            }
+            FilterKind::Arm => {
+                let mut out = data.to_vec();
+                let mut p = 0usize;
+                while p + 3 < out.len() {
+                    if out[p + 3] == 0xEB {
+                        let value = u32::from_le_bytes([out[p], out[p + 1], out[p + 2], 0]);
+                        let sub = (((offset + p as u64) / 4) & 0x00FF_FFFF) as u32;
+                        let decoded = value.wrapping_sub(sub) & 0x00FF_FFFF;
+                        out[p..p + 3].copy_from_slice(&decoded.to_le_bytes()[..3]);
+                    }
+                    p += 4;
+                }
+                out
+            }
+        }
+    }
+
+    fn pseudo_random(len: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn filter_transforms_roundtrip() {
+        // Random data plus planted opcodes/branch words and edge
+        // address values, at several file offsets (including
+        // positions near the 2^24 wrap).
+        let mut data = pseudo_random(70_001, 0xC0FFEE);
+        for (i, value) in [
+            0u32,
+            1,
+            0x00FF_FFFF,
+            0x0100_0000,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0xFFFF_FFFF,
+            0xFFFF_0000,
+            123_456,
+            0xF000_0000,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let at = 100 + i * 977;
+            data[at] = if i % 2 == 0 { 0xE8 } else { 0xE9 };
+            data[at + 1..at + 5].copy_from_slice(&value.to_le_bytes());
+            let arm_at = 50_000 + i * 4;
+            data[arm_at + 3] = 0xEB;
+        }
+        for offset in [0u64, 1, 4093, 0x00FF_0000, 0x0100_0000, 0x1234_5678] {
+            for kind in [
+                FilterKind::Delta(1),
+                FilterKind::Delta(2),
+                FilterKind::Delta(3),
+                FilterKind::Delta(4),
+                FilterKind::Delta(32),
+                FilterKind::E8,
+                FilterKind::E8E9,
+                FilterKind::Arm,
+            ] {
+                let encoded = filter_encode(&data, offset, kind);
+                assert_eq!(encoded.len(), data.len());
+                assert_eq!(
+                    filter_decode(&encoded, offset, kind),
+                    data,
+                    "kind {kind:?} offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filter_judge_picks_expected_kinds() {
+        // Exe-like: x86 code calling a few fixed targets.
+        let mut exe = Vec::new();
+        let mut seed = 7u32;
+        while exe.len() < 128 * 1024 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            exe.push(0xE8);
+            let target = 0x40_0000u32 + (seed % 64) * 0x100;
+            let rel = target.wrapping_sub(exe.len() as u32 + 4);
+            exe.extend_from_slice(&rel.to_le_bytes());
+            exe.extend_from_slice(&[0x48, 0x89, 0xD8, 0x90, 0x90]);
+        }
+        let (kind, _) = judge_segment(&exe, 0).expect("exe segment filtered");
+        assert!(
+            matches!(kind, FilterKind::E8 | FilterKind::E8E9),
+            "exe judged {kind:?}"
+        );
+        // Audio-like: smooth 16-bit stereo samples.
+        let mut audio = Vec::new();
+        for i in 0..64 * 1024 {
+            let left = ((i as f64 * 0.05).sin() * 12000.0) as i16;
+            let right = ((i as f64 * 0.031).cos() * 9000.0) as i16;
+            audio.extend_from_slice(&left.to_le_bytes());
+            audio.extend_from_slice(&right.to_le_bytes());
+        }
+        let (kind, _) = judge_segment(&audio, 0).expect("audio segment filtered");
+        assert!(
+            matches!(kind, FilterKind::Delta(2) | FilterKind::Delta(4)),
+            "audio judged {kind:?}"
+        );
+        // RGB-like: smooth gradient pixels.
+        let mut rgb = Vec::new();
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                rgb.push((x + y) as u8);
+                rgb.push((x * 2 + y) as u8);
+                rgb.push((x + y * 3) as u8);
+            }
+        }
+        let (kind, _) = judge_segment(&rgb, 0).expect("rgb segment filtered");
+        assert_eq!(kind, FilterKind::Delta(3), "rgb judged {kind:?}");
+        // ARM-like: branch-with-link words to fixed targets among
+        // varied instruction words.
+        let mut arm = Vec::new();
+        while arm.len() < 128 * 1024 {
+            let word_index = (arm.len() / 4) as u32;
+            let mut h = word_index.wrapping_mul(0x9E37_79B1);
+            h ^= h >> 15;
+            if h % 4 == 0 {
+                let target_word = 0x20_0000u32 + (h % 128) * 16;
+                let value = target_word.wrapping_sub(word_index + 2) & 0x00FF_FFFF;
+                arm.extend_from_slice(&value.to_le_bytes()[..3]);
+                arm.push(0xEB);
+            } else {
+                // Varied filler words: delta planes gain nothing,
+                // only the branch transform creates repeats.
+                let mut z = word_index.wrapping_add(0x9E37_79B9);
+                z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6B);
+                z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35);
+                arm.extend_from_slice(&(z ^ (z >> 16)).to_le_bytes());
+            }
+        }
+        let (kind, _) = judge_segment(&arm, 0).expect("arm segment filtered");
+        assert_eq!(kind, FilterKind::Arm, "arm judged {kind:?}");
+        // Plain text: no filter.
+        let text = "the quick brown fox jumps over the lazy dog. ".repeat(4096);
+        assert!(judge_segment(text.as_bytes(), 0).is_none());
+    }
+
+    #[test]
+    fn filter_tokens_insert_at_boundaries() {
+        let tokens = vec![
+            Token::Literal(b'a'),
+            Token::Match { len: 10, dist: 1 },
+            Token::RepeatLast,
+            Token::Literal(b'b'),
+        ];
+        let segments = [
+            FilterSegment { start: 0, len: 5, kind: FilterKind::E8 },
+            // Inside the match (positions 1..11).
+            FilterSegment { start: 5, len: 16, kind: FilterKind::Delta(3) },
+            // Exact boundary after RepeatLast (1 + 10 + 10).
+            FilterSegment { start: 21, len: 1, kind: FilterKind::Arm },
+        ];
+        let out = insert_filter_tokens(tokens, &segments, 10);
+        assert_eq!(
+            out,
+            vec![
+                Token::Filter { start: 0, len: 5, kind: FilterKind::E8 },
+                Token::Literal(b'a'),
+                Token::Filter { start: 4, len: 16, kind: FilterKind::Delta(3) },
+                Token::Match { len: 10, dist: 1 },
+                Token::RepeatLast,
+                Token::Filter { start: 0, len: 1, kind: FilterKind::Arm },
+                Token::Literal(b'b'),
+            ]
+        );
     }
 
     #[test]
