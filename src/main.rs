@@ -308,6 +308,7 @@ fn usage() {
         ("u", "Update files"),
         ("v<size>[u]", "Create volumes with size in [bBkKmMgGtT] units"),
         ("vp", "Pause before each volume"),
+        ("vn", "Use old volume naming scheme (.rar, .r00, .r01, ...)"),
         ("ver[n]", "Keep previous file versions (name;1, name;2, ...)"),
         ("w<path>", "Assign work directory for temporary files"),
         ("x<mask>", "Exclude files matching mask (@file = list)"),
@@ -770,7 +771,7 @@ fn selection_switches_active() -> bool {
 fn archiving_switches_active() -> bool {
     [
         "RUSTAR_DF", "RUSTAR_DELETE_MODE", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS",
-        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN", "RUSTAR_VP",
+        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN", "RUSTAR_VP", "RUSTAR_VN",
     ]
         .iter()
         .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
@@ -908,6 +909,20 @@ fn oh_active() -> bool {
 
 fn en_active() -> bool {
     env::var("RUSTAR_EN").is_ok_and(|v| v == "1")
+}
+
+fn vn_active() -> bool {
+    env::var("RUSTAR_VN").is_ok_and(|v| v == "1")
+}
+
+/// Old volume naming (-vn): part 1 is `name.rar`, then `name.r00`,
+/// `name.r01`, ... (part n>1 -> .r{n-2:02}).
+fn old_volume_path(archive: &Path, part: u32) -> PathBuf {
+    if part <= 1 {
+        archive.to_path_buf()
+    } else {
+        archive.with_extension(format!("r{:02}", part - 2))
+    }
 }
 
 /// -ver[n]: file version control. When an archiving update replaces
@@ -2067,7 +2082,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -2289,6 +2304,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-vn" {
+            env::set_var("RUSTAR_VN", "1");
         } else if a == "-vp" {
             env::set_var("RUSTAR_VP", "1");
         } else if a == "-en" {
@@ -3635,6 +3652,28 @@ fn present_volume_numbers(path: &Path, prefix: &str, suffix: &str) -> Vec<u32> {
 fn check_volume_path(path: &Path) -> io::Result<()> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Ok(()) };
     if is_rar_volume_name(&name) { return Ok(()); } // UnRAR native
+    if is_old_volume_part(&name) {
+        let first = path.with_extension("rar");
+        if first.is_file() {
+            return Err(bad(&format!(
+                "this is an old-naming volume part; open the first volume {} instead",
+                first.display()
+            )));
+        }
+        return Ok(());
+    }
+    if ends_with_ci(&name, ".rar") {
+        // Gap in old naming: .r01 present but .r00 missing.
+        if !old_volume_path(path, 2).is_file() && old_volume_path(path, 3).is_file() {
+            return Err(bad(&format!(
+                "missing volume {} (old volume naming set is incomplete)",
+                old_volume_path(path, 2).display()
+            )));
+        }
+        if old_volume_parts(path).is_some() {
+            return Ok(());
+        }
+    }
     let Some((prefix, num, width, suffix, _base)) = parse_volume_name(&name) else { return Ok(()) };
     let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let make = |n: u32| dir.join(format!("{prefix}{n:0width$}{suffix}"));
@@ -3672,11 +3711,40 @@ fn archive_looks_complete(path: &Path) -> bool {
     }
 }
 
+fn is_old_volume_part(name: &str) -> bool {
+    let Some(idx) = name.rfind('.') else { return false };
+    let ext = &name[idx + 1..];
+    ext.len() >= 3
+        && (ext.starts_with('r') || ext.starts_with('R'))
+        && ext[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Old naming set: `name.rar` + `name.r00` + `name.r01` + ...
+fn old_volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    if !ends_with_ci(&name, ".rar") || is_rar_volume_name(&name) {
+        return None;
+    }
+    if !old_volume_path(path, 2).is_file() {
+        return None;
+    }
+    let mut parts = vec![path.to_path_buf()];
+    let mut part = 2u32;
+    while old_volume_path(path, part).is_file() && part <= 10000 {
+        parts.push(old_volume_path(path, part));
+        part += 1;
+    }
+    Some((name, parts))
+}
+
 /// True when `path` belongs to a multi-part (or gapped) volume set,
 /// including sets volume_parts() alone would miss because of a gap.
 fn is_volume_set(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
     if is_rar_volume_name(&name) {
+        return true;
+    }
+    if is_old_volume_part(&name) || old_volume_parts(path).is_some() {
         return true;
     }
     let Some((prefix, num, _width, suffix, _base)) = parse_volume_name(&name) else { return false };
@@ -3691,6 +3759,9 @@ fn volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     if is_rar_volume_name(&name) {
         return None; // UnRAR handles RAR volumes natively
+    }
+    if let Some(old) = old_volume_parts(path) {
+        return Some(old);
     }
     let (prefix, num, width, suffix, base) = parse_volume_name(&name)?;
     if num != 1 || base.is_empty() || base == "." || base == ".." {
@@ -5731,6 +5802,14 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     if env::var("RUSTAR_VP").is_ok_and(|v| v == "1") && volume_size().is_none() {
         return Err(bad("-vp (pause before each volume) requires volumes (-v<size>)"));
     }
+    if vn_active() {
+        if volume_size().is_none() {
+            return Err(bad("-vn (old volume naming) requires volumes (-v<size>)"));
+        }
+        if !is_rar {
+            return Err(bad("-vn (old volume naming .rar/.r00) is only supported for RAR archives"));
+        }
+    }
     if en_active() {
         if !is_rar {
             return Err(bad("-en (no end of archive block) is only supported for RAR archives"));
@@ -5823,7 +5902,7 @@ fn post_create(archive: &Path) -> io::Result<()> {
     }
     if env::var("RUSTAR_TEST_AFTER").is_ok_and(|v| v == "1") {
         // With volumes the archive itself does not exist; test part 1.
-        let target = if volume_size().is_some() {
+        let target = if volume_size().is_some() && !vn_active() {
             PathBuf::from(format!("{}.001", archive.display()))
         } else {
             archive.to_path_buf()
@@ -5926,6 +6005,32 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
     let fname = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let prefix = format!("{fname}.");
     let existing = present_volume_numbers(archive, &prefix, "");
+    let existing_old: Vec<PathBuf> = if vn_active() {
+        let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+        let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
+        let stem = archive.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        fs::read_dir(&scan)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        is_old_volume_part(&n)
+                            && p.file_stem().is_some_and(|s| s.to_string_lossy() == stem)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if vn_active() && !existing_old.is_empty() && !user_force {
+        return Err(bad(&format!(
+            "old-naming volume parts already exist for {} (e.g. {}; use --force to overwrite the whole set)",
+            archive.display(),
+            existing_old[0].display()
+        )));
+    }
     if !existing.is_empty() && !user_force {
         return Err(bad(&format!(
             "volume parts already exist for {} (e.g. {}.{:03}; use --force to overwrite the whole set)",
@@ -5974,6 +6079,12 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
             let p = PathBuf::from(format!("{}.{n:03}", archive.display()));
             let _ = fs::remove_file(&p);
         }
+        for p in &existing_old {
+            let _ = fs::remove_file(p);
+        }
+        if vn_active() {
+            let _ = fs::remove_file(archive);
+        }
     }
     let mut input = File::open(&tmp)?;
     let mut part = 1u32;
@@ -5991,7 +6102,11 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
                     return Err(bad("aborted at volume pause (EOF on stdin)"));
                 }
             }
-            let name = format!("{}.{part:03}", archive.display());
+            let name = if vn_active() {
+                old_volume_path(archive, part).display().to_string()
+            } else {
+                format!("{}.{part:03}", archive.display())
+            };
             // create_new: a planted symlink part is never followed.
             let mut out = create_new_file(Path::new(&name))?;
             let mut remaining = size;

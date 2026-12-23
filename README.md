@@ -165,6 +165,9 @@ uncompressed contents plus a combined digest.
   records depend on the end block.
 - Volume pause: `-vp` pauses before writing each volume (Enter to
   continue, EOF aborts, `-y` skips the pause); requires `-v<size>`.
+- Old volume naming: `-vn` names RAR volumes `name.rar`, `name.r00`,
+  `name.r01`, ... instead of `.001` parts; opening `name.rar`
+  reassembles the set, opening a `.rNN` part points at the first.
 
 ## License and assets
 
@@ -182,4 +185,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.6.0.
+Version 3.7.0.
