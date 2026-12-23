@@ -53,7 +53,13 @@ fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
     let (w, h) = img.dimensions();
     let pixels: Vec<egui::Color32> = img
         .pixels()
-        .map(|px| egui::Color32::from_rgb(px[0], px[1], px[2]))
+        .map(|px| {
+            if px[3] == 255 && px[0] == 0xF7 {
+                egui::Color32::from_rgb(255, 0, 255)
+            } else {
+                egui::Color32::from_rgb(px[0], px[1], px[2])
+            }
+        })
         .collect();
     Some(egui::ColorImage {
         size: [w as usize, h as usize],
