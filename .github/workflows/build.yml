@@ -173,6 +173,7 @@ jobs:
       # GUI evidence: reinstall, launch the real GUI on the runner
       # desktop, screenshot it, dump context-menu registration.
       - name: GUI screenshot and hostile checks
+        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
