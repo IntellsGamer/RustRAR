@@ -196,6 +196,7 @@ const TB_ADDBUTTONSW: u32 = WM_USER + 68;
 const TB_SETBITMAPSIZE: u32 = WM_USER + 32;
 const TB_SETBUTTONSIZE: u32 = WM_USER + 31;
 const TB_SETIMAGELIST: u32 = WM_USER + 48;
+const TB_SETDISABLEDIMAGELIST: u32 = WM_USER + 54;
 const TB_ENABLEBUTTON: u32 = WM_USER + 1;
 const TB_AUTOSIZE: u32 = WM_USER + 33;
 const TB_SETMAXTEXTROWS: u32 = WM_USER + 60;
@@ -1367,6 +1368,18 @@ fn toolbar_icon_px(size_set: u32) -> (i32, i32) {
 /// Decode PNG bytes (image crate) into a 32bpp top-down DIB section with
 /// premultiplied alpha, ready for an imagelist / AlphaBlend / SS_BITMAP.
 fn png_to_hbitmap(png: &[u8]) -> Option<(HBITMAP, i32, i32)> {
+    png_to_hbitmap_mode(png, false)
+}
+
+/// Disabled toolbar artwork: grayscale faded toward the toolbar
+/// background, so a disabled button shows a faded icon instead of
+/// the solid grey rectangle the toolbar draws when it has no
+/// disabled imagelist and grayscales an opaque bitmap.
+fn png_to_hbitmap_disabled(png: &[u8]) -> Option<(HBITMAP, i32, i32)> {
+    png_to_hbitmap_mode(png, true)
+}
+
+fn png_to_hbitmap_mode(png: &[u8], faded: bool) -> Option<(HBITMAP, i32, i32)> {
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width() as i32, rgba.height() as i32);
@@ -1394,15 +1407,28 @@ fn png_to_hbitmap(png: &[u8]) -> Option<(HBITMAP, i32, i32)> {
             return None;
         }
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+        // Composite over the toolbar background: transparent artwork
+        // pixels carry black RGB and imagelist masking rendered them
+        // as black squares. Opaque matching background fixes it.
+        let (bg_r, bg_g, bg_b): (u32, u32, u32) = if dark_theme() {
+            (0x27, 0x27, 0x27)
+        } else {
+            (0xF0, 0xF0, 0xF0)
+        };
         for (i, px) in rgba.pixels().enumerate() {
             let a = px[3] as u32;
             let o = i * 4;
-            // Composite over soft chrome (ECECF0): transparent artwork
-            // pixels carry black RGB and imagelist masking rendered
-            // them as black squares. Opaque soft background fixes it.
-            dst[o] = ((px[2] as u32 * a + 0xF0 * (255 - a)) / 255) as u8;
-            dst[o + 1] = ((px[1] as u32 * a + 0xEC * (255 - a)) / 255) as u8;
-            dst[o + 2] = ((px[0] as u32 * a + 0xEC * (255 - a)) / 255) as u8;
+            let (mut r, mut g, mut b) = (px[0] as u32, px[1] as u32, px[2] as u32);
+            if faded {
+                // Desaturate, then fade 55% toward the background.
+                let gray = (r * 30 + g * 59 + b * 11) / 100;
+                r = (gray * 45 + bg_r * 55) / 100;
+                g = (gray * 45 + bg_g * 55) / 100;
+                b = (gray * 45 + bg_b * 55) / 100;
+            }
+            dst[o] = ((b * a + bg_b * (255 - a)) / 255) as u8;
+            dst[o + 1] = ((g * a + bg_g * (255 - a)) / 255) as u8;
+            dst[o + 2] = ((r * a + bg_r * (255 - a)) / 255) as u8;
             dst[o + 3] = 255;
         }
         Some((bmp, w, h))
@@ -1997,6 +2023,7 @@ struct App {
     recent_menu: HMENU,
     toolbar_bitmaps: Vec<HBITMAP>,
     toolbar_imagelist: HIMAGELIST,
+    toolbar_disabled_imagelist: HIMAGELIST,
     list_imagelist: HIMAGELIST,
     icon_cache: HashMap<String, i32>,
     type_cache: HashMap<String, String>,
@@ -2043,7 +2070,9 @@ impl App {
             col_widths: [260, 90, 90, 130, 130, 90],
             col_visible: {
                 let saved = extra_get("col_visible").unwrap_or_default();
-                let mut vis = [true; 6];
+                // Default visible: Name/Size/Type/Modified only;
+                // Packed and CRC32 hidden until user enables them.
+                let mut vis = [true, true, false, true, true, false];
                 for (i, c) in saved.chars().take(6).enumerate() {
                     vis[i] = c != '0';
                 }
@@ -2062,6 +2091,7 @@ impl App {
             recent_menu: HMENU::default(),
             toolbar_bitmaps: Vec::new(),
             toolbar_imagelist: HIMAGELIST::default(),
+            toolbar_disabled_imagelist: HIMAGELIST::default(),
             list_imagelist: HIMAGELIST::default(),
             icon_cache: HashMap::new(),
             type_cache: HashMap::new(),
@@ -2617,7 +2647,9 @@ impl App {
             }
         }
         let old_imagelist = self.toolbar_imagelist;
+        let old_disabled = self.toolbar_disabled_imagelist;
         self.toolbar_imagelist = HIMAGELIST::default();
+        self.toolbar_disabled_imagelist = HIMAGELIST::default();
         let override_set: u32 = extra_get("toolbar_size_set")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -2629,32 +2661,47 @@ impl App {
         let (iw, ih) = toolbar_icon_px(size_set);
         unsafe {
             let il = ImageList_Create(iw, ih, ILC_COLOR32 | ILC_MASK, 8, 0);
+            let dil = ImageList_Create(iw, ih, ILC_COLOR32 | ILC_MASK, 8, 0);
             self.toolbar_imagelist = il;
+            self.toolbar_disabled_imagelist = dil;
             for (png_id, _, _) in TOOLBAR_BUTTONS {
-                match png_to_hbitmap(toolbar_png(*png_id, size_set)) {
-                    Some((bmp, _, _)) => {
-                        let _ = ImageList_Add(il, bmp, HBITMAP::default());
-                        self.toolbar_bitmaps.push(bmp);
-                    }
-                    None => {
-                        // Pad with a blank so later button image indices
-                        // do not shift onto the wrong artwork.
-                        let blank = windows::Win32::Graphics::Gdi::CreateBitmap(
-                            iw, ih, 1, 32, None,
-                        );
-                        if !blank.is_invalid() {
-                            let _ = ImageList_Add(il, blank, HBITMAP::default());
-                            self.toolbar_bitmaps.push(blank);
+                for (list, faded) in [(il, false), (dil, true)] {
+                    let bmp = if faded {
+                        png_to_hbitmap_disabled(toolbar_png(*png_id, size_set))
+                    } else {
+                        png_to_hbitmap(toolbar_png(*png_id, size_set))
+                    };
+                    match bmp {
+                        Some((bmp, _, _)) => {
+                            let _ = ImageList_Add(list, bmp, HBITMAP::default());
+                            self.toolbar_bitmaps.push(bmp);
+                        }
+                        None => {
+                            // Pad with a blank so later button image
+                            // indices do not shift onto wrong artwork.
+                            let blank = windows::Win32::Graphics::Gdi::CreateBitmap(
+                                iw, ih, 1, 32, None,
+                            );
+                            if !blank.is_invalid() {
+                                let _ = ImageList_Add(list, blank, HBITMAP::default());
+                                self.toolbar_bitmaps.push(blank);
+                            }
                         }
                     }
                 }
             }
             send(self.toolbar, TB_BUTTONSTRUCTSIZE, std::mem::size_of::<TBBUTTON>(), 0);
             send(self.toolbar, TB_SETIMAGELIST, 0, il.0 as isize);
-            // Destroy the old imagelist only after the toolbar no
-            // longer references it.
+            // Faded disabled artwork: without this the toolbar
+            // grayscales the opaque bitmap into a solid grey box.
+            send(self.toolbar, TB_SETDISABLEDIMAGELIST, 0, dil.0 as isize);
+            // Destroy old imagelists only after the toolbar no
+            // longer references them.
             if !old_imagelist.is_invalid() && old_imagelist != il {
                 let _ = ImageList_Destroy(old_imagelist);
+            }
+            if !old_disabled.is_invalid() && old_disabled != dil {
+                let _ = ImageList_Destroy(old_disabled);
             }
             // Button: icon plus label underneath (no TBSTYLE_LIST).
             let bw = iw + scale(30, self.dpi);
@@ -2810,8 +2857,10 @@ impl App {
         self.up_btn = create_child_str(
             hwnd,
             "BUTTON",
-            "↑",
-            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON,
+            // Solid triangle: the thin arrow glyph rendered nearly
+            // invisible at 28px in the CI screenshot.
+            "▲",
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON | 0x0300, // BS_CENTER|BS_VCENTER
             WINDOW_EX_STYLE::default(),
             cmd::UP,
             self.font,
@@ -2992,14 +3041,20 @@ impl App {
             send(self.toolbar, TB_AUTOSIZE, 0, 0);
             let up_w = scale(28, dpi);
             let _ = MoveWindow(self.up_btn, 0, toolbar_h, up_w, addr_h, true);
-            let _ = MoveWindow(
-                self.address,
-                up_w,
-                toolbar_h,
-                (w - up_w).max(0),
-                addr_h,
-                true,
-            );
+            let addr_w = (w - up_w).max(0);
+            let _ = MoveWindow(self.address, up_w, toolbar_h, addr_w, addr_h, true);
+            // Vertically center the single-line edit text in the
+            // 28px bar (default edit rect hugs the top and clipped
+            // descenders in the CI screenshot).
+            let font_h = scale(15, dpi);
+            let top = ((addr_h - font_h) / 2).max(1);
+            let rect = RECT {
+                left: scale(4, dpi),
+                top,
+                right: (addr_w - scale(4, dpi)).max(0),
+                bottom: addr_h,
+            };
+            send(self.address, 0x00B3, 0, &rect as *const RECT as isize); // EM_SETRECT
             let list_y = toolbar_h + addr_h;
             let list_h = (h - list_y - status_h).max(0);
             let tree_w = if self.tree_mode != 0 {
@@ -3729,6 +3784,10 @@ unsafe fn main_wndproc_inner(
                     let _ = ImageList_Destroy((*app).toolbar_imagelist);
                     (*app).toolbar_imagelist = HIMAGELIST::default();
                 }
+                if !(*app).toolbar_disabled_imagelist.is_invalid() {
+                    let _ = ImageList_Destroy((*app).toolbar_disabled_imagelist);
+                    (*app).toolbar_disabled_imagelist = HIMAGELIST::default();
+                }
                 if !(*app).list_imagelist.is_invalid() {
                     let _ = ImageList_Destroy((*app).list_imagelist);
                     (*app).list_imagelist = HIMAGELIST::default();
@@ -4228,6 +4287,9 @@ enum CtlKind {
     Check,
     Radio { first: bool },
     Combo(Vec<String>),
+    /// Editable dropdown with history items (CBS_DROPDOWN, not
+    /// DROPDOWNLIST): free text plus history, result via text.
+    EditCombo { items: Vec<String>, password: bool },
     ListBox { multi: bool },
     Button,
     Bitmap(HBITMAP),
@@ -4300,6 +4362,26 @@ fn combo(id: i32, tab: usize, x: i32, y: i32, w: i32, items: &[&str]) -> Ctl {
         "",
     )
 }
+fn edit_combo(
+    id: i32,
+    tab: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    items: Vec<String>,
+    password: bool,
+) -> Ctl {
+    ctl(
+        id,
+        tab,
+        CtlKind::EditCombo { items, password },
+        x,
+        y,
+        w,
+        60,
+        "",
+    )
+}
 
 struct DlgSpec {
     title: String,
@@ -4317,6 +4399,8 @@ struct DlgSpec {
     wide_buttons: bool,
     /// No automatic OK/Cancel row; spec controls carry all buttons.
     no_buttons: bool,
+    /// Resizable frame with anchored/stretching controls (progress).
+    resizable: bool,
     /// Checked when OK is pressed; returning false keeps the dialog
     /// open (the validator shows its own message).
     validate: Option<Box<dyn FnMut(&DlgCtx) -> bool>>,
@@ -4337,6 +4421,7 @@ impl DlgSpec {
             help_button: false,
             wide_buttons: false,
             no_buttons: false,
+            resizable: false,
             validate: None,
         }
     }
@@ -4480,6 +4565,8 @@ struct DlgState {
     current_tab: usize,
     controls: HashMap<i32, HWND>,
     control_tabs: Vec<(HWND, usize)>,
+    /// Base DU rects for resizable-dialog anchoring.
+    control_rects: Vec<(HWND, i32, i32, i32, i32)>,
     initial: DlgResult,
     initial_lists: HashMap<i32, Vec<String>>,
     result: Option<DlgResult>,
@@ -4524,6 +4611,7 @@ fn run_worker(
     // Progress resource layout 202x149 DU.
     let mut spec = DlgSpec::new(title, 202, 149);
     spec.no_buttons = true;
+    spec.resizable = true;
     spec.controls = vec![
         group(ALWAYS, 6, 3, 190, 46, ""),
         ctl(9003, ALWAYS, CtlKind::Label, 10, 9, 182, 8, title),
@@ -4597,6 +4685,7 @@ fn run_dialog_inner(
             current_tab: 0,
             controls: HashMap::new(),
             control_tabs: Vec::new(),
+            control_rects: Vec::new(),
             initial,
             initial_lists,
             result: None,
@@ -4630,7 +4719,16 @@ fn run_dialog_inner(
             WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
             pcw(&class_w),
             pcw(&title_w),
-            WINDOW_STYLE(WS_POPUP.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0),
+            WINDOW_STYLE(
+                WS_POPUP.0
+                    | WS_SYSMENU.0
+                    | WS_CLIPCHILDREN.0
+                    | if (*state_ptr).spec.resizable {
+                        0x0004_0000 | 0x0002_0000 // WS_THICKFRAME|WS_MINIMIZEBOX
+                    } else {
+                        0
+                    },
+            ),
             x,
             y,
             w,
@@ -4671,7 +4769,10 @@ fn run_dialog_inner(
         for c in &(*state_ptr).spec.controls {
             if matches!(
                 c.kind,
-                CtlKind::Edit { .. } | CtlKind::Combo(_) | CtlKind::ListBox { .. }
+                CtlKind::Edit { .. }
+                    | CtlKind::Combo(_)
+                    | CtlKind::EditCombo { .. }
+                    | CtlKind::ListBox { .. }
             ) && c.id != 0
             {
                 if let Some(h) = (*state_ptr).controls.get(&c.id) {
@@ -4870,6 +4971,64 @@ unsafe fn dlg_wndproc_inner(
             }
             LRESULT(0)
         }
+        0x0005 => {
+            // WM_SIZE: anchored layout for resizable dialogs.
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
+            if !state.is_null() && (*state).spec.resizable {
+                let dpi = (*state).dpi;
+                let cw = (lparam.0 & 0xFFFF) as i32;
+                let ch = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                // Delta from base size, in dialog units.
+                let dx = (cw - du_x((*state).spec.w_du, dpi)) * 4 * 96
+                    / (7 * dpi.max(1) as i32);
+                let dy = (ch - du_y((*state).spec.h_du, dpi)) * 96
+                    / (2 * dpi.max(1) as i32);
+                let (bw, bh) = ((*state).spec.w_du, (*state).spec.h_du);
+                for (child, x, y, w, h) in (*state).control_rects.clone() {
+                    let (mut nx, mut ny, mut nw, mut nh) = (x, y, w, h);
+                    if x <= 12 && x + w >= bw - 12 {
+                        nw = (w + dx).max(10); // stretch full-width
+                    } else if x > bw / 2 {
+                        nx = x + dx; // right-anchored
+                    }
+                    if y + h >= bh - 40 {
+                        ny = y + dy; // bottom-anchored buttons
+                    } else if y <= 60 && y + h >= bh - 60 {
+                        nh = (h + dy).max(8); // stretch groupboxes
+                    }
+                    let _ = MoveWindow(
+                        child,
+                        du_x(nx, dpi),
+                        du_y(ny, dpi),
+                        du_x(nw, dpi),
+                        du_y(nh, dpi),
+                        true,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+            LRESULT(0)
+        }
+        0x0024 => {
+            // WM_GETMINMAXINFO: resizable dialogs keep base minimum.
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
+            if !state.is_null() && (*state).spec.resizable && lparam.0 != 0 {
+                #[repr(C)]
+                struct MinMax {
+                    reserved: [i32; 2],
+                    max_size: [i32; 2],
+                    max_pos: [i32; 2],
+                    min_track: [i32; 2],
+                    max_track: [i32; 2],
+                }
+                let mmi = &mut *(lparam.0 as *mut MinMax);
+                mmi.min_track = [
+                    du_x((*state).spec.w_du, (*state).dpi),
+                    du_y((*state).spec.h_du, (*state).dpi),
+                ];
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
             if !state.is_null() {
@@ -4982,7 +5141,7 @@ fn dlg_create_controls(state: *mut DlgState) {
                     "BUTTON"
                 }
                 CtlKind::Edit { .. } => "EDIT",
-                CtlKind::Combo(_) => "COMBOBOX",
+                CtlKind::Combo(_) | CtlKind::EditCombo { .. } => "COMBOBOX",
                 CtlKind::ListBox { .. } => "LISTBOX",
             };
             let mut style = WS_CHILD.0 | WS_VISIBLE.0;
@@ -5024,6 +5183,13 @@ fn dlg_create_controls(state: *mut DlgState) {
                 CtlKind::Combo(_) => {
                     style |= CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP.0 | WS_VSCROLL.0;
                 }
+                CtlKind::EditCombo { password, .. } => {
+                    // CBS_DROPDOWN (0x2) editable + autohscroll.
+                    style |= 0x0002 | CBS_HASSTRINGS | WS_TABSTOP.0 | WS_VSCROLL.0 | ES_AUTOHSCROLL;
+                    if *password {
+                        style |= ES_PASSWORD;
+                    }
+                }
                 CtlKind::ListBox { multi } => {
                     style |= LBS_NOTIFY | LBS_HASSTRINGS | WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0;
                     ex = WS_EX_CLIENTEDGE;
@@ -5038,7 +5204,17 @@ fn dlg_create_controls(state: *mut DlgState) {
             }
             let x = du_x(c.x, dpi);
             let y = du_y(c.y + if c.tab == ALWAYS { 0 } else { origin_y }, dpi);
-            let _ = MoveWindow(child, x, y, du_x(c.w, dpi), du_y(c.h, dpi), true);
+            // Never let a control spill past the dialog right edge
+            // (page layouts authored wider than the sheet).
+            let max_w = ((*state).spec.w_du - c.x - 4).max(10);
+            let _ = MoveWindow(
+                child,
+                x,
+                y,
+                du_x(c.w.min(max_w), dpi),
+                du_y(c.h, dpi),
+                true,
+            );
             // Initial values.
             match &c.kind {
                 CtlKind::Edit { .. } => {
@@ -5067,6 +5243,15 @@ fn dlg_create_controls(state: *mut DlgState) {
                     let sel = (*state).initial.combo.get(&c.id).copied().unwrap_or(0);
                     send(child, CB_SETCURSEL, sel.min(items.len().saturating_sub(1)), 0);
                 }
+                CtlKind::EditCombo { items, .. } => {
+                    for item in items {
+                        let w = wide(item);
+                        send(child, CB_ADDSTRING, 0, w.as_ptr() as isize);
+                    }
+                    if let Some(v) = (*state).initial.text.get(&c.id) {
+                        set_text(child, v);
+                    }
+                }
                 CtlKind::ListBox { .. } => {
                     if let Some(items) = (*state).initial_lists.get(&c.id) {
                         for item in items {
@@ -5089,6 +5274,13 @@ fn dlg_create_controls(state: *mut DlgState) {
                 (*state).controls.insert(c.id, child);
             }
             (*state).control_tabs.push((child, c.tab));
+            (*state).control_rects.push((
+                child,
+                c.x,
+                c.y + if c.tab == ALWAYS { 0 } else { origin_y },
+                c.w.min(max_w),
+                c.h,
+            ));
         }
         // OK / Cancel / Help row: right-aligned 50 DU, or full-width
         // 64 DU at x=5/78/151 when wide_buttons (password dialog).
@@ -5199,7 +5391,7 @@ fn dlg_collect(state: *mut DlgState) -> DlgResult {
                 continue;
             };
             match &c.kind {
-                CtlKind::Edit { .. } => {
+                CtlKind::Edit { .. } | CtlKind::EditCombo { .. } => {
                     result.text.insert(c.id, window_text(hwnd));
                 }
                 CtlKind::Check | CtlKind::Radio { .. } => {
@@ -6544,10 +6736,11 @@ fn do_rename(app: *mut App) {
             err_box((*app).hwnd, "Select an entry to rename.");
             return;
         };
-        let mut spec = DlgSpec::new("Rename file", 260, 76);
+        // RENAMEDLG 221x92.
+        let mut spec = DlgSpec::new("Rename", 221, 92);
         spec.controls = vec![
-            label(ALWAYS, 8, 8, 244, "New name:"),
-            edit(101, ALWAYS, 8, 20, 244),
+            label(ALWAYS, 8, 8, 205, "New name:"),
+            edit(101, ALWAYS, 8, 20, 205),
         ];
         let mut initial = DlgResult::default();
         initial
@@ -6949,13 +7142,14 @@ fn passwords_dialog(app: *mut App) {
 }
 fn favorites_organize(app: *mut App) {
     unsafe {
-        let mut spec = DlgSpec::new("Organize favorites", 340, 210);
+        // ORGFAVORITESDLG 280x172.
+        let mut spec = DlgSpec::new("Organize favorites", 280, 172);
         spec.controls = vec![
-            label(ALWAYS, 8, 8, 324, "Favorites:"),
-            ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 324, 130, ""),
-            button(102, ALWAYS, 8, 156, 70, "Open"),
-            button(103, ALWAYS, 82, 156, 70, "Remove"),
-            button(104, ALWAYS, 156, 156, 90, "Add current"),
+            label(ALWAYS, 8, 8, 264, "Favorites:"),
+            ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 264, 96, ""),
+            button(102, ALWAYS, 8, 122, 70, "Open"),
+            button(103, ALWAYS, 82, 122, 70, "Remove"),
+            button(104, ALWAYS, 156, 122, 90, "Add current"),
         ];
         spec.ok_text = "Close";
         spec.cancel_text = None;
@@ -7094,11 +7288,12 @@ fn apply_settings_env(s: &crate::Settings) {
 }
 fn clear_history(app: *mut App, owner: HWND) {
     unsafe {
-        let mut spec = DlgSpec::new("Clear history", 300, 120);
+        // CLEARHISTORY 270x62.
+        let mut spec = DlgSpec::new("Clear history", 270, 62);
         spec.controls = vec![
-            check(101, ALWAYS, 8, 8, 284, "Clear archive history"),
-            check(102, ALWAYS, 8, 24, 284, "Clear favorites"),
-            check(103, ALWAYS, 8, 40, 284, "Clear log file"),
+            check(101, ALWAYS, 8, 2, 254, "Clear archive history"),
+            check(102, ALWAYS, 8, 14, 254, "Clear favorites"),
+            check(103, ALWAYS, 8, 26, 254, "Clear log file"),
         ];
         let mut initial = DlgResult::default();
         initial.checked.insert(101, true);
@@ -7200,7 +7395,8 @@ fn info_dialog(app: *mut App) {
     unsafe {
         let Some(_) = require_archive(app) else { return };
         let Some(text) = archive_info_text(app) else { return };
-        let mut spec = DlgSpec::new("Archive information", 380, 230);
+        // INFO pages 225x227 + tab strip + button row.
+        let mut spec = DlgSpec::new("Archive information", 225, 273);
         spec.tabs = vec!["Archive", "Comment"];
         spec.controls = vec![
             ctl(
@@ -7213,8 +7409,8 @@ fn info_dialog(app: *mut App) {
                 },
                 8,
                 4,
-                364,
-                160,
+                209,
+                215,
                 "",
             ),
             ctl(
@@ -7227,8 +7423,8 @@ fn info_dialog(app: *mut App) {
                 },
                 8,
                 4,
-                364,
-                160,
+                209,
+                215,
                 "",
             ),
         ];
@@ -7858,7 +8054,19 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         spec.controls = vec![
             // General: resource coordinates, 288x200 page.
             label(0, 10, 9, 170, "&Archive name"),
-            edit(101, 0, 10, 20, 269),
+            edit_combo(
+                101,
+                0,
+                10,
+                20,
+                269,
+                (*app)
+                    .history
+                    .iter()
+                    .map(|h| path_from_storage(h).display().to_string())
+                    .collect(),
+                false,
+            ),
             button(102, 0, 229, 4, 50, "&Browse..."),
             label(0, 10, 38, 112, "Default Profile"),
             button(103, 0, 10, 47, 112, "Pro&files..."),
@@ -8916,7 +9124,9 @@ fn extract_dialog(app: *mut App) {
             default_dest
         };
         let selected = (*app).selected_rows();
-        let mut spec = DlgSpec::new("Extraction path and options", 340, 230);
+        // GETEXTRPATH 340x230 / ADV 340x219 / OPT 340x230 pages
+        // + tab strip + button row.
+        let mut spec = DlgSpec::new("Extraction path and options", 340, 276);
         spec.tabs = vec!["General", "Advanced", "Options"];
         spec.help_button = true;
         // Timestamp setting wired to -ts. Wait/background stay
@@ -9190,20 +9400,10 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
             "",
         ),
         label(ALWAYS, 12, 49, 196, "&Enter password"),
-        ctl(
-            101,
-            ALWAYS,
-            CtlKind::Edit {
-                password: true,
-                multiline: false,
-                readonly: false,
-            },
-            12,
-            60,
-            196,
-            12,
-            "",
-        ),
+        // Editable history combo like the resource layout. History
+        // items stay empty: previous passwords are never stored in
+        // plaintext just to fill a dropdown.
+        edit_combo(101, ALWAYS, 12, 60, 196, Vec::new(), true),
     ];
     if confirm_needed {
         spec.controls
@@ -9224,8 +9424,9 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
         ));
         spec.controls.push(check(104, ALWAYS, 12, 110, 196, "&Show password"));
         spec.controls.push(check(103, ALWAYS, 12, 123, 196, "Encrypt file &names"));
-        spec.controls.push(check(105, ALWAYS, 12, 136, 196, "&ZIP legacy encryption"));
-        spec.controls.push(check(106, ALWAYS, 12, 148, 196, "Use for &all archives"));
+        // No ZIP legacy (ZipCrypto) writer in core, ZIP uses AES:
+        // the check is removed rather than shown unwired.
+        spec.controls.push(check(106, ALWAYS, 12, 136, 196, "Use for &all archives"));
         spec.controls.push(button(107, ALWAYS, 12, 163, 196, "&Organize passwords..."));
     } else {
         spec.controls.push(check(104, ALWAYS, 12, 82, 196, "&Show password"));
@@ -9245,8 +9446,20 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
             for edit_id in [101, 102] {
                 if let Some(h) = ctx.controls.get(&edit_id) {
                     // EM_SETPASSWORDCHAR = 0x00CC; 0 shows the text.
+                    // 101 is a combo: message goes to its edit child.
                     send(*h, 0x00CC, if show { 0 } else { '●' as usize }, 0);
-                    let _ = unsafe { InvalidateRect(*h, None, true) };
+                    unsafe {
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn GetWindow(hwnd: HWND, cmd: u32) -> HWND;
+                        }
+                        let child = GetWindow(*h, 5); // GW_CHILD
+                        if !child.is_invalid() {
+                            send(child, 0x00CC, if show { 0 } else { '●' as usize }, 0);
+                            let _ = InvalidateRect(child, None, true);
+                        }
+                        let _ = InvalidateRect(*h, None, true);
+                    }
                 }
             }
         }
@@ -9265,13 +9478,24 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
     initial
         .checked
         .insert(103, extra_get("encrypt_names").as_deref() == Some("1"));
+    initial
+        .checked
+        .insert(106, extra_get("reuse_password").as_deref() == Some("1"));
     let result = run_dialog(owner, spec, initial, HashMap::new(), Some(callback))?;
     let password = result.get(101).to_string();
     if confirm_needed {
-        extra_set(&[(
-            "encrypt_names",
-            if result.is_checked(103) { "1" } else { "0" },
-        )]);
+        extra_set(&[
+            (
+                "encrypt_names",
+                if result.is_checked(103) { "1" } else { "0" },
+            ),
+            // Use for all archives = session password reuse, the
+            // same flag Settings and the archive flows already read.
+            (
+                "reuse_password",
+                if result.is_checked(106) { "1" } else { "0" },
+            ),
+        ]);
     }
     Some(password)
 }
@@ -9313,13 +9537,14 @@ fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
 fn find_dialog(app: *mut App) {
     unsafe {
         let Some(_) = require_archive(app) else { return };
-        let mut spec = DlgSpec::new("Find", 280, 120);
+        // FINDFILES 310x163.
+        let mut spec = DlgSpec::new("Find files", 310, 163);
         spec.controls = vec![
-            label(ALWAYS, 8, 8, 40, "Find:"),
-            edit(101, ALWAYS, 48, 6, 224),
-            check(102, ALWAYS, 48, 26, 224, "Case sensitive"),
-            check(103, ALWAYS, 48, 40, 224, "Search in subfolders"),
-            label(ALWAYS, 48, 58, 224, "Wildcards * and ? are supported."),
+            label(ALWAYS, 8, 10, 60, "Find:"),
+            edit(101, ALWAYS, 8, 22, 294),
+            check(102, ALWAYS, 8, 44, 294, "Case sensitive"),
+            check(103, ALWAYS, 8, 58, 294, "Search in subfolders"),
+            label(ALWAYS, 8, 80, 294, "Wildcards * and ? are supported."),
         ];
         spec.ok_text = "Find";
         let mut initial = DlgResult::default();
@@ -9404,7 +9629,9 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         let extra = load_kv(&extra_path());
         let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
         let flag = |k: &str| get(k) == "1";
-        let mut spec = DlgSpec::new("Settings", 360, 250);
+        // CONFIG* pages 309 wide (168/190/216 high) + tab strip +
+        // button row; sheet sized for the tallest page.
+        let mut spec = DlgSpec::new("Settings", 309, 262);
         spec.tabs = vec![
             "General",
             "Compression",
@@ -9443,14 +9670,14 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             edit(1106, 1, 8, 136, 60),
             // Paths (2)
             label(2, 8, 2, 300, "Folder for temporary files"),
-            edit(1201, 2, 8, 12, 260),
-            button(1202, 2, 272, 11, 64, "Browse..."),
+            edit(1201, 2, 8, 12, 228),
+            button(1202, 2, 240, 11, 61, "Browse..."),
             label(2, 8, 32, 300, "Default folder for extracted files"),
-            edit(1203, 2, 8, 42, 260),
-            button(1204, 2, 272, 41, 64, "Browse..."),
+            edit(1203, 2, 8, 42, 228),
+            button(1204, 2, 240, 41, 61, "Browse..."),
             label(2, 8, 62, 300, "Log file"),
-            edit(1205, 2, 8, 72, 260),
-            button(1206, 2, 272, 71, 64, "Browse..."),
+            edit(1205, 2, 8, 72, 228),
+            button(1206, 2, 240, 71, 61, "Browse..."),
             // File list (3)
             check(1301, 3, 8, 4, 300, "Flat folders view"),
             check(1302, 3, 8, 18, 300, "Details view"),
@@ -9462,8 +9689,8 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             // Viewer (4)
             check(1401, 4, 8, 4, 300, "Use internal viewer"),
             label(4, 8, 22, 300, "External viewer program"),
-            edit(1402, 4, 8, 32, 260),
-            button(1403, 4, 272, 31, 64, "Browse..."),
+            edit(1402, 4, 8, 32, 228),
+            button(1403, 4, 240, 31, 61, "Browse..."),
             check(1404, 4, 8, 54, 300, "Reuse viewer window"),
             // Integration (5)
             check(1501, 5, 8, 4, 300, "Integrate RustRAR into shell"),
@@ -9483,8 +9710,8 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             combo(1604, 6, 8, 92, 180, &["Autodetect", "UTF-8", "Windows-1252", "Windows-1256"]),
             // Security (7)
             label(7, 8, 2, 320, "Virus scan command (%f = file to scan)"),
-            edit(1701, 7, 8, 12, 260),
-            button(1702, 7, 272, 11, 64, "Browse..."),
+            edit(1701, 7, 8, 12, 228),
+            button(1702, 7, 240, 11, 61, "Browse..."),
             check(1703, 7, 8, 34, 300, "Encrypt file names by default"),
             check(1704, 7, 8, 48, 300, "Wipe temporary files"),
             button(1705, 7, 8, 66, 110, "Set password..."),
@@ -9829,35 +10056,36 @@ fn integrate_shell(app: *mut App, result: &DlgResult) {
 fn wizard_dialog(app: *mut App) {
     unsafe {
         let settings = crate::load_settings();
-        let mut spec = DlgSpec::new("Wizard", 340, 240);
+        // WIZARD* pages 276x140 (ADDOPT 276x147) + button row.
+        let mut spec = DlgSpec::new("Wizard", 276, 164);
         spec.tabs = vec!["Step 1", "Step 2", "Step 3"];
         spec.show_tabs = false;
         spec.disabled_ids = vec![901];
         spec.ok_text = "Finish";
         spec.controls = vec![
             // Step 1: what to do
-            label(0, 8, 4, 324, "What do you want to do?"),
-            radio(101, 0, 8, 20, 324, "Create a new archive", true),
-            radio(102, 0, 8, 36, 324, "Extract files from an archive", false),
-            radio(103, 0, 8, 52, 324, "Add files to an existing archive", false),
+            label(0, 8, 4, 260, "What do you want to do?"),
+            radio(101, 0, 8, 20, 260, "Create a new archive", true),
+            radio(102, 0, 8, 36, 260, "Extract files from an archive", false),
+            radio(103, 0, 8, 52, 260, "Add files to an existing archive", false),
             // Step 2: files
-            label(1, 8, 4, 324, "Choose the files to archive:"),
-            ctl(201, 1, CtlKind::ListBox { multi: true }, 8, 16, 324, 110, ""),
-            button(202, 1, 8, 132, 80, "Choose files..."),
-            button(203, 1, 92, 132, 80, "Choose folder..."),
-            button(204, 1, 176, 132, 60, "Remove"),
+            label(1, 8, 4, 260, "Choose the files to archive:"),
+            ctl(201, 1, CtlKind::ListBox { multi: true }, 8, 16, 260, 64, ""),
+            button(202, 1, 8, 86, 80, "Choose files..."),
+            button(203, 1, 92, 86, 80, "Choose folder..."),
+            button(204, 1, 176, 86, 60, "Remove"),
             // Step 3: options
-            label(2, 8, 4, 324, "Archive name:"),
-            edit(301, 2, 8, 14, 252),
-            button(302, 2, 264, 13, 68, "Browse..."),
+            label(2, 8, 4, 260, "Archive name:"),
+            edit(301, 2, 8, 14, 188),
+            button(302, 2, 200, 13, 68, "Browse..."),
             label(2, 8, 34, 160, "Compression method"),
             combo(303, 2, 8, 44, 140, LEVEL_NAMES),
-            check(304, 2, 8, 66, 324, "Delete files after archiving"),
-            check(305, 2, 8, 80, 324, "Create solid archive"),
+            check(304, 2, 8, 66, 260, "Delete files after archiving"),
+            check(305, 2, 8, 80, 260, "Create solid archive"),
             button(306, 2, 8, 98, 90, "Set password..."),
             // Navigation (always visible)
-            button(901, ALWAYS, 8, 214, 60, "< Back"),
-            button(902, ALWAYS, 72, 214, 60, "Next >"),
+            button(901, ALWAYS, 8, 144, 60, "< Back"),
+            button(902, ALWAYS, 72, 144, 60, "Next >"),
         ];
         let mut initial = DlgResult::default();
         initial.checked.insert(101, true);
@@ -10177,15 +10405,17 @@ fn profile_use_guarded(name: &str) -> io::Result<crate::Settings> {
 }
 fn profiles_dialog(_app: *mut App, owner: HWND) {
     unsafe {
-        let mut spec = DlgSpec::new("Profiles", 320, 220);
+        // ORGPROFILES 247x147 + button row (NEWPROFILE 194x198
+        // is the separate new-profile page in the resource set).
+        let mut spec = DlgSpec::new("Profiles", 247, 171);
         spec.controls = vec![
-            label(ALWAYS, 8, 8, 304, "Profiles:"),
-            ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 304, 100, ""),
-            label(ALWAYS, 8, 126, 304, "Profile name:"),
-            edit(102, ALWAYS, 8, 136, 200),
-            button(103, ALWAYS, 8, 156, 70, "Save"),
-            button(104, ALWAYS, 82, 156, 70, "Use"),
-            button(105, ALWAYS, 156, 156, 70, "Delete"),
+            label(ALWAYS, 8, 8, 231, "Profiles:"),
+            ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 231, 64, ""),
+            label(ALWAYS, 8, 90, 231, "Profile name:"),
+            edit(102, ALWAYS, 8, 100, 231),
+            button(103, ALWAYS, 8, 120, 70, "Save"),
+            button(104, ALWAYS, 82, 120, 70, "Use"),
+            button(105, ALWAYS, 156, 120, 70, "Delete"),
         ];
         spec.ok_text = "Close";
         spec.cancel_text = None;
