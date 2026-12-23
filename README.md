@@ -163,6 +163,8 @@ uncompressed contents plus a combined digest.
   archiving or updating (readers stop at EOF on a block boundary).
   RAR only; refused with volumes, `-rr`, and `-z`, where trailing
   records depend on the end block.
+- Volume pause: `-vp` pauses before writing each volume (Enter to
+  continue, EOF aborts, `-y` skips the pause); requires `-v<size>`.
 
 ## License and assets
 
@@ -180,4 +182,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.5.0.
+Version 3.6.0.

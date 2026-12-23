@@ -307,6 +307,7 @@ fn usage() {
         ("tsp", "Preserve source file access time while archiving"),
         ("u", "Update files"),
         ("v<size>[u]", "Create volumes with size in [bBkKmMgGtT] units"),
+        ("vp", "Pause before each volume"),
         ("ver[n]", "Keep previous file versions (name;1, name;2, ...)"),
         ("w<path>", "Assign work directory for temporary files"),
         ("x<mask>", "Exclude files matching mask (@file = list)"),
@@ -769,7 +770,7 @@ fn selection_switches_active() -> bool {
 fn archiving_switches_active() -> bool {
     [
         "RUSTAR_DF", "RUSTAR_DELETE_MODE", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS",
-        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN",
+        "RUSTAR_AS", "RUSTAR_DS", "RUSTAR_EN", "RUSTAR_VP",
     ]
         .iter()
         .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
@@ -2066,7 +2067,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -2288,6 +2289,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-vp" {
+            env::set_var("RUSTAR_VP", "1");
         } else if a == "-en" {
             env::set_var("RUSTAR_EN", "1");
         } else if a == "-ed" {
@@ -5725,6 +5728,9 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
             return Err(bad("-ms cannot be combined with --method=lzma2 (manual LZMA writer has no per-entry store)"));
         }
     }
+    if env::var("RUSTAR_VP").is_ok_and(|v| v == "1") && volume_size().is_none() {
+        return Err(bad("-vp (pause before each volume) requires volumes (-v<size>)"));
+    }
     if en_active() {
         if !is_rar {
             return Err(bad("-en (no end of archive block) is only supported for RAR archives"));
@@ -5974,6 +5980,17 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
     let result = (|| -> io::Result<()> {
         let mut buf = vec![0u8; (size.min(1024 * 1024)) as usize];
         loop {
+            if env::var("RUSTAR_VP").is_ok_and(|v| v == "1")
+                && !force()
+                && input.stream_position()? < input.metadata()?.len()
+            {
+                eprint!("Insert disk for volume {part} and press Enter to continue (Ctrl+C to abort)... ");
+                let _ = io::stderr().flush();
+                let mut line = String::new();
+                if io::stdin().read_line(&mut line)? == 0 {
+                    return Err(bad("aborted at volume pause (EOF on stdin)"));
+                }
+            }
             let name = format!("{}.{part:03}", archive.display());
             // create_new: a planted symlink part is never followed.
             let mut out = create_new_file(Path::new(&name))?;
