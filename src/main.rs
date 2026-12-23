@@ -244,12 +244,15 @@ fn usage() {
         ("-", "Stop switches scanning"),
         ("ad", "Append archive name to destination path"),
         ("ag[format]", "Generate archive name using the current date and time"),
+        ("ai", "Ignore file attributes"),
         ("ap<path>", "Set path inside archive"),
+        ("as", "Synchronize archive contents"),
         ("c-", "Disable comments show"),
         ("cfg-", "Ignore configuration file"),
         ("cl", "Convert file names to lower case"),
         ("cu", "Convert file names to upper case"),
         ("df", "Delete files after archiving"),
+        ("ds", "Disable name sort while adding to a solid archive"),
         ("ed", "Do not add empty directories"),
         ("ep", "Exclude paths from names"),
         ("ep1", "Exclude base directory from names"),
@@ -575,7 +578,7 @@ fn selection_switches_active() -> bool {
 
 /// Archiving-only switches (-df/-cl/-cu/-tk/-ms) active?
 fn archiving_switches_active() -> bool {
-    ["RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS"]
+    ["RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS", "RUSTAR_AS", "RUSTAR_DS"]
         .iter()
         .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
 }
@@ -694,6 +697,18 @@ fn finish_link_extract(
 /// -oh: save hard links as links instead of duplicate file data.
 /// Archiving only; extraction always recreates hard-link entries
 /// (TAR/RAR) unless -ol- skips links.
+/// -as: synchronize archive contents: entries whose names are not
+/// in the collected input set are removed during a/m/u/f.
+fn as_active() -> bool {
+    env::var("RUSTAR_AS").is_ok_and(|v| v == "1")
+}
+
+/// -ai: ignore file attributes: archiving stores default modes
+/// (0644 files / 0755 dirs), extraction does not restore modes.
+fn ai_active() -> bool {
+    env::var("RUSTAR_AI").is_ok_and(|v| v == "1")
+}
+
 fn oh_active() -> bool {
     env::var("RUSTAR_OH").is_ok_and(|v| v == "1")
 }
@@ -1781,6 +1796,12 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_TEST_AFTER", "1");
         } else if a == "-u" {
             env::set_var("RUSTAR_UPDATE", "1");
+        } else if a == "-ai" {
+            env::set_var("RUSTAR_AI", "1");
+        } else if a == "-as" {
+            env::set_var("RUSTAR_AS", "1");
+        } else if a == "-ds" {
+            env::set_var("RUSTAR_DS", "1");
         } else if let Some(n) = a.strip_prefix("-mt") {
             if n.is_empty() {
                 return Err(bad("-mt needs an attached thread count, e.g. -mt4"));
@@ -2125,6 +2146,15 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             return Err(bad("-ad only applies when extracting (x/e)"));
         }
     }
+    if ai_active()
+        && !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+                | "sfx" | "s" | "x" | "extract" | "e" | "extract-here" | "extract-to"
+        )
+    {
+        return Err(bad("-ai only applies when archiving (a/m/u/f) or extracting (x/e)"));
+    }
     // Commands with attached parameters: rr[N], rv[N], i[par]=<str>,
     // s<module> (convert to SFX). Exact commands win in the match below.
     let cmd0 = args[0].as_str();
@@ -2193,7 +2223,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 | "sfx" | "s"
         )
     {
-        return Err(bad("-df/-cl/-cu/-tk/-ms only apply when archiving (a/m/u/f)"));
+        return Err(bad("-df/-cl/-cu/-tk/-ms/-as/-ds only apply when archiving (a/m/u/f)"));
     }
     match args[0].as_str() {
         "l" | "list" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Normal) }
@@ -3863,6 +3893,9 @@ impl Stats {
 }
 
 fn apply_mode(path: &Path, mode: u32) {
+    if ai_active() {
+        return; // -ai: do not restore stored attributes
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3876,6 +3909,9 @@ fn apply_mode(path: &Path, mode: u32) {
 }
 
 fn disk_mode(path: &Path) -> u32 {
+    if ai_active() {
+        return if path.is_dir() { 0o755 } else { 0o644 };
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -4739,7 +4775,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             for e in fs::read_dir(&dir)? {
                 children.push(e?.path());
             }
-            children.sort();
+            if !env::var("RUSTAR_DS").is_ok_and(|v| v == "1") {
+                children.sort();
+            }
             let mut subdirs: Vec<(PathBuf, String, Vec<PathBuf>)> = Vec::new();
             for child in children {
                 let fname = child
@@ -5174,8 +5212,8 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // slice it into archive.001, archive.002, ...
     if let Some(size) = volume_size() {
         if env::var("RUSTAR_VOLUME_ACTIVE").is_err() {
-            if env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1") {
-                return Err(bad("-u update mode cannot be combined with volumes (-v)"));
+            if env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1") || false || as_active() {
+                return Err(bad("-u/-as update modes cannot be combined with volumes (-v)"));
             }
             return create_volumes(archive, inputs, size);
         }
@@ -5185,11 +5223,11 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // (-y/--force still overwrites from scratch, as before.)
     let update_mode = env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1");
     let cli_add = env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1");
-    if archive.is_file() && !force() && (update_mode || cli_add) {
+    if archive.is_file() && !force() && (update_mode || cli_add || false || as_active()) {
         // Plain `a`/`m` always add/replace the given files, even when
         // their mtime is older than the archived copy; only `u`/`-u`
         // is mtime-gated. (Otherwise `m` deleted unarchived sources.)
-        if cli_add && !update_mode {
+        if cli_add && !update_mode && !false {
             env::set_var("RUSTAR_FORCE_ADD", "1");
             let r = update_archive(archive, inputs, false);
             env::remove_var("RUSTAR_FORCE_ADD");
@@ -9520,14 +9558,30 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
             }
         }
     }
-    if to_add.is_empty() {
-        println!("{} is already up to date", path.display());
-        return Ok(());
-    }
-    let replace: HashSet<String> = to_add
+    // -as: also drop existing entries not in the collected input
+    // set, even when nothing needs adding.
+    let collected_names: HashSet<String> = entries
         .iter()
         .map(|e| e.name.trim_end_matches('/').to_string())
         .collect();
+    let stale: HashSet<String> = if as_active() {
+        existing
+            .keys()
+            .filter(|k| !collected_names.contains(*k))
+            .cloned()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    if to_add.is_empty() && stale.is_empty() {
+        println!("{} is already up to date", path.display());
+        return Ok(());
+    }
+    let mut replace: HashSet<String> = to_add
+        .iter()
+        .map(|e| e.name.trim_end_matches('/').to_string())
+        .collect();
+    replace.extend(stale.iter().cloned());
     // Manual append handles store/deflate/LZMA, with or without a
     // password (WinZip AES-256), preserving duplicates/legacy names.
     let manual_ok = matches!(
@@ -9602,6 +9656,9 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
             return Err(e);
         }
         fs::rename(&tmp, path)?;
+    }
+    if !stale.is_empty() {
+        println!("synchronized: removed {} stale entries from {}", stale.len(), path.display());
     }
     println!(
         "{} {} entries in {}",
@@ -10708,7 +10765,7 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     } else {
         None
     };
-    update_archive(archive, inputs, freshen_only)?;
+    update_archive(archive, inputs, freshen_only || false)?;
     if env::var("RUSTAR_POST_DONE").is_err() {
         post_create(archive)?;
     }
@@ -10779,16 +10836,34 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
             }
         }
     }
-    if incoming.is_empty() {
+    let incoming_names: HashSet<String> = incoming.iter().map(|e| e.name.trim_end_matches('/').to_string()).collect();
+    // -as: surviving entries must also be in the collected input
+    // set; stale entries are removed even if nothing is incoming.
+    let collected_names: HashSet<String> = collected
+        .iter()
+        .map(|e| e.name.trim_end_matches('/').to_string())
+        .collect();
+    let stale_count = if as_active() {
+        existing
+            .iter()
+            .filter(|e| !collected_names.contains(e.name.trim_end_matches('/')))
+            .count()
+    } else {
+        0
+    };
+    if incoming.is_empty() && stale_count == 0 {
         println!("{} is already up to date", archive.display());
         return Ok(());
     }
-    let incoming_names: HashSet<String> = incoming.iter().map(|e| e.name.trim_end_matches('/').to_string()).collect();
+    if stale_count > 0 {
+        println!("synchronized: removed {stale_count} stale entries from {}", archive.display());
+    }
     // First duplicate wins among surviving entries.
     let mut kept_seen: HashSet<String> = HashSet::new();
     let kept: Vec<&EntryInfo> = existing
         .iter()
         .filter(|e| !incoming_names.contains(e.name.trim_end_matches('/')))
+        .filter(|e| !as_active() || collected_names.contains(e.name.trim_end_matches('/')))
         .filter(|e| kept_seen.insert(e.name.trim_end_matches('/').to_string()))
         .collect();
     // Stage surviving entries on disk (streamed), preserving
