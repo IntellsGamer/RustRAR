@@ -1379,6 +1379,8 @@ impl App {
             ("RUSTAR_SC_L", None),
             ("RUSTAR_SC_C", None),
             ("RUSTAR_EN", None),
+            ("RUSTAR_RV", None),
+            ("RUSTAR_SOLID_PAR", None),
             ("RUSTAR_VP", None),
             ("RUSTAR_VN", None),
             ("RUSTAR_ISND", None),

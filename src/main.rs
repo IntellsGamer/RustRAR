@@ -342,7 +342,8 @@ fn usage() {
         ("r[-]", "Recurse subdirectories [-r- disables]"),
         ("ri<p>[:<s>]", "Set priority (0-lowest..1-normal..15-highest) and sleep ms"),
         ("rr[N]", "Add data recovery record"),
-        ("s[=<par>]", "Create solid archive"),
+        ("rv[N]", "Create recovery volumes (.rev) after archiving"),
+        ("s[=<par>]", "Create solid archive [e=group by extension, N=files per block]"),
         ("se<ext>", "Specify file extension to be archived"),
         ("sc<chr>[obj]", "Specify character set [U-UTF16,F-UTF8,A-ANSI] for [g-log,l-list,c-comment]"),
         ("sfx[name]", "Create SFX archive"),
@@ -2341,6 +2342,21 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad("-rr percent must be 0-50"));
             }
             env::set_var("RUSTAR_RR", pct.to_string());
+        } else if let Some(n) = a
+            .strip_prefix("-rv")
+            .filter(|n| n.chars().all(|c| c.is_ascii_digit()))
+        {
+            // -rv[N]: create N recovery volumes (.rev) after archiving
+            // (default 1). Works with -v volume sets and single files.
+            let count: u32 = if n.is_empty() {
+                1
+            } else {
+                n.parse().map_err(|_| bad("-rv needs a count, e.g. -rv2"))?
+            };
+            if count == 0 || count > 100 {
+                return Err(bad("-rv count must be 1-100, e.g. -rv2"));
+            }
+            env::set_var("RUSTAR_RV", count.to_string());
         } else if let Some(module) = a.strip_prefix("-sfx") {
             env::set_var("RUSTAR_SFX", "1");
             if !module.is_empty() {
@@ -2369,14 +2385,26 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             apply_sc_switch(spec)?;
         } else if a == "-s" {
             env::set_var("RUSTAR_SOLID", "1");
+            env::remove_var("RUSTAR_SOLID_PAR");
         } else if let Some(par) = a.strip_prefix("-s=") {
-            // RAR -s=<par>: solid with grouping parameters (e/f/...).
-            if par.is_empty() || !par.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return Err(bad(&format!("bad solid parameter {a} (use -s or -s=<par>)")));
+            // -s=<par>: solid grouping. e = one solid block per file
+            // extension, d = dependent/continuous (single block),
+            // <N> = reset the solid block after every N files.
+            let ok = par == "e"
+                || par == "d"
+                || par
+                    .parse::<usize>()
+                    .is_ok_and(|n| (1..=100_000).contains(&n));
+            if !ok {
+                return Err(bad(&format!(
+                    "bad solid parameter {a} (use -s, -s=e, -s=d or -s=<files per block>)"
+                )));
             }
             env::set_var("RUSTAR_SOLID", "1");
+            env::set_var("RUSTAR_SOLID_PAR", par);
         } else if a == "-s-" {
             env::set_var("RUSTAR_SOLID", "0");
+            env::remove_var("RUSTAR_SOLID_PAR");
         } else if let Some(pw) = a.strip_prefix("-hp") {
             // Bare -hp must NOT consume the next operand (the archive);
             // the password then comes from RUSTAR_PASSWORD.
@@ -6081,6 +6109,22 @@ fn post_create(archive: &Path) -> io::Result<()> {
     if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
         convert_to_sfx(archive)?;
     }
+    if let Ok(n) = env::var("RUSTAR_RV") {
+        // -rv[N]: recovery volumes over the finished set. With -v the
+        // archive name itself does not exist; point at part 1 (old
+        // -vn naming keeps part 1 at the archive name). After SFX the
+        // .exe is the finished file.
+        let count: u32 = n.parse().unwrap_or(1);
+        let exe = archive.with_extension("exe");
+        let target = if volume_size().is_some() && !vn_active() {
+            PathBuf::from(format!("{}.001", archive.display()))
+        } else if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") && exe.is_file() {
+            exe
+        } else {
+            archive.to_path_buf()
+        };
+        rv_cmd(&target, count)?;
+    }
     if let Ok(addr) = env::var("RUSTAR_IEML") {
         send_archive_email(archive, &addr)?;
     }
@@ -7344,20 +7388,58 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         e
     };
     if solid() {
-        // Solid: all files share one compressed block. Directory entries
-        // go first; interleaving multiple solid blocks with dir entries
-        // produces archives sevenz-rust itself cannot read back
+        // Solid: files share compressed blocks. Directory entries go
+        // first; interleaving solid blocks with dir entries produces
+        // archives sevenz-rust itself cannot read back
         // (BadTerminatedSubStreamsInfo), verified by test.
+        // Grouping (-s=<par>): default/-s=d one block for everything,
+        // -s=e one block per extension (files sorted by extension,
+        // then name, unless -ds), -s=<N> a fresh block every N files.
+        // Smaller blocks lose a little compression but bound the
+        // damage a corrupt block can do.
         for entry in entries.iter().filter(|e| e.is_dir) {
             writer
                 .push_archive_entry::<&[u8]>(make_entry(entry), None)
                 .map_err(io::Error::other)?;
         }
-        let files: Vec<&CollectEntry> = entries.iter().filter(|e| !e.is_dir).collect();
-        if !files.is_empty() {
-            let block_entries: Vec<_> = files.iter().map(|e| make_entry(e)).collect();
+        let mut files: Vec<&CollectEntry> =
+            entries.iter().filter(|e| !e.is_dir).collect();
+        let par = env::var("RUSTAR_SOLID_PAR").unwrap_or_default();
+        let ext_of = |e: &CollectEntry| {
+            e.name
+                .rsplit('/')
+                .next()
+                .and_then(|n| n.rsplit_once('.'))
+                .map(|(_, x)| x.to_lowercase())
+                .unwrap_or_default()
+        };
+        if par == "e" && !env::var("RUSTAR_DS").is_ok_and(|v| v == "1") {
+            files.sort_by(|a, b| {
+                ext_of(a).cmp(&ext_of(b)).then_with(|| a.name.cmp(&b.name))
+            });
+        }
+        let mut blocks: Vec<Vec<&CollectEntry>> = Vec::new();
+        if par == "e" {
+            for entry in files {
+                match blocks.last_mut() {
+                    Some(block) if ext_of(block[0]) == ext_of(entry) => {
+                        block.push(entry)
+                    }
+                    _ => blocks.push(vec![entry]),
+                }
+            }
+        } else if let Ok(n) = par.parse::<usize>() {
+            for chunk in files.chunks(n.max(1)) {
+                blocks.push(chunk.to_vec());
+            }
+        } else if !files.is_empty() {
+            blocks.push(files);
+        }
+        for block in blocks {
+            check_cancel()?;
+            let block_entries: Vec<_> = block.iter().map(|e| make_entry(e)).collect();
             let mut readers = Vec::new();
-            for entry in &files {
+            for entry in &block {
                 readers.push(sevenz_rust::SourceReader::new(entry_source(entry)?));
             }
             writer
@@ -9524,6 +9606,132 @@ fn find_signature(
     Ok(None)
 }
 
+/// Repair for non-ZIP archives (RAR/7z/TAR/...): salvage every entry
+/// that still decodes into a rebuilt ZIP, skipping (and reporting)
+/// entries whose data is damaged. Entry contents spool through a
+/// temp file with CRC/size verification, so a half-decoded entry
+/// never lands in the output. Header damage that prevents listing
+/// at all is reported honestly; parity (.rev/rr) is the fix there.
+fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
+    let infos = list_entry_infos(path).map_err(|e| {
+        bad(&format!(
+            "cannot list {} for repair ({e}); header damage needs recovery volumes (.rev) or a recovery record",
+            path.display()
+        ))
+    })?;
+    check_create_target(out_path)?;
+    let (tmp_out, tmp_file) = sibling_temp_file(out_path)?;
+    let (spool_path, spool_file) = sibling_temp_file(out_path)?;
+    drop(spool_file);
+    let mut spool = OpenOptions::new().read(true).write(true).open(&spool_path)?;
+    let mut zip = zip::ZipWriter::new(tmp_file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(compression_level().max(1)));
+    let (mut recovered, mut skipped) = (0usize, 0usize);
+    let mut used_names: HashSet<String> = HashSet::new();
+    let result = (|| -> io::Result<()> {
+        for entry in &infos {
+            check_cancel()?;
+            if entry.is_dir {
+                let name = if entry.name.ends_with('/') {
+                    entry.name.clone()
+                } else {
+                    format!("{}/", entry.name)
+                };
+                if used_names.insert(name.clone()) {
+                    zip.add_directory(&name, options).map_err(io::Error::other)?;
+                }
+                continue;
+            }
+            if entry.link_target.is_some() || entry.mode & 0o170000 == 0o120000 {
+                println!("skipping link entry {}", entry.name);
+                skipped += 1;
+                continue;
+            }
+            spool.set_len(0)?;
+            spool.seek(SeekFrom::Start(0))?;
+            let copied = {
+                let mut crc_out = CrcWriter::new(&mut spool);
+                match copy_entry_by_index(path, entry.index, &mut crc_out) {
+                    Ok(_) => Some((crc_out.written, crc_out.crc())),
+                    Err(e) => {
+                        if cancel_requested() {
+                            return Err(e);
+                        }
+                        println!("skipping damaged entry {}: {e}", entry.name);
+                        None
+                    }
+                }
+            };
+            let Some((len, crc)) = copied else {
+                skipped += 1;
+                continue;
+            };
+            if len != entry.size {
+                println!(
+                    "skipping incomplete entry {}: {len} of {} bytes",
+                    entry.name, entry.size
+                );
+                skipped += 1;
+                continue;
+            }
+            if let Some(want) = entry.crc {
+                if crc != want {
+                    println!("skipping CRC-damaged entry {}", entry.name);
+                    skipped += 1;
+                    continue;
+                }
+            }
+            let mut out_name = entry.name.clone();
+            if !used_names.insert(out_name.clone()) {
+                let (stem, ext) = match entry.name.rsplit_once('.') {
+                    Some((a, b)) => (a.to_string(), format!(".{b}")),
+                    None => (entry.name.clone(), String::new()),
+                };
+                let mut n = 1;
+                loop {
+                    out_name = format!("{stem} ({n}){ext}");
+                    if used_names.insert(out_name.clone()) {
+                        break;
+                    }
+                    n += 1;
+                }
+                println!("warning: duplicate entry {} recovered as {out_name}", entry.name);
+            }
+            zip.start_file(&out_name, options).map_err(io::Error::other)?;
+            spool.seek(SeekFrom::Start(0))?;
+            copy_cancel(&mut Read::by_ref(&mut spool).take(len), &mut zip)?;
+            println!("recovered {} ({len} bytes)", entry.name);
+            recovered += 1;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&spool_path);
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(e);
+    }
+    zip.finish().map_err(io::Error::other)?;
+    if recovered == 0 {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(bad("no entries could be recovered"));
+    }
+    fs::rename(&tmp_out, out_path)?;
+    println!(
+        "repaired {} -> {} ({recovered} recovered, {skipped} skipped)",
+        path.display(),
+        out_path.display()
+    );
+    if skipped > 0 {
+        return Err(bad(&format!(
+            "repair incomplete: {skipped} damaged entr{} skipped",
+            if skipped == 1 { "y" } else { "ies" }
+        )));
+    }
+    Ok(())
+}
+
 pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     // Fully streamed: no whole-archive load, no size cap beyond the
     // sanity checks in the footer parsers.
@@ -9558,6 +9766,11 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
             return Ok(());
         }
         println!("recovery record present but damage exceeds parity; falling back to header scan");
+    }
+    // Non-ZIP archives have no local headers to scan: salvage the
+    // entries that still decode (RAR/7z/TAR repair).
+    if !matches!(detect(path), Ok(Format::Zip)) {
+        return repair_salvage(path, &out_path);
     }
     // No usable parity: scan local headers, ignoring any recovery trailer
     // so parity bytes are never mistaken for entry data.
@@ -14034,6 +14247,10 @@ struct RevInfo {
     index: usize,
     names: Vec<String>,
     sizes: Vec<u64>,
+    /// Per-volume CRC32 (empty in .rev files written before volcrc):
+    /// lets rc detect a same-size corrupted volume, not just a
+    /// missing or truncated one, and rebuild it from parity.
+    vol_crcs: Vec<u32>,
     padded: u64,
     /// Parity bytes live in this file at `parity_off`, length `padded`;
     /// they are streamed chunk-wise, never loaded whole.
@@ -14071,7 +14288,7 @@ fn parse_rev_file(path: &Path) -> Option<RevInfo> {
         return None;
     }
     let (mut index, mut count, mut base, mut padded, mut crc) = (None, None, String::new(), None, None);
-    let (mut names, mut sizes) = (Vec::new(), Vec::new());
+    let (mut names, mut sizes, mut vol_crcs) = (Vec::new(), Vec::new(), Vec::new());
     for line in lines {
         if let Some(v) = line.strip_prefix("index=") {
             index = v.parse().ok();
@@ -14087,6 +14304,11 @@ fn parse_rev_file(path: &Path) -> Option<RevInfo> {
             names.push(v.to_string());
         } else if let Some(v) = line.strip_prefix("sizes=") {
             sizes = v.split(',').filter_map(|s| s.parse().ok()).collect();
+        } else if let Some(v) = line.strip_prefix("volcrc=") {
+            vol_crcs = v
+                .split(',')
+                .filter_map(|s| u32::from_str_radix(s, 16).ok())
+                .collect();
         }
     }
     let (index, count, padded, crc) = (index?, count?, padded?, crc?);
@@ -14140,23 +14362,83 @@ fn parse_rev_file(path: &Path) -> Option<RevInfo> {
     if sizes.iter().any(|&s| s > padded) {
         return None;
     }
+    if !vol_crcs.is_empty() && vol_crcs.len() != names.len() {
+        return None;
+    }
     Some(RevInfo {
         index,
         names,
         sizes,
+        vol_crcs,
         padded,
         parity_path: path.to_path_buf(),
         parity_off,
     })
 }
 
+/// Streaming CRC32 of a whole file (for .rev per-volume checks).
+fn file_crc32(path: &Path) -> io::Result<u32> {
+    let mut f = File::open(path)?;
+    let mut state = 0xFFFF_FFFFu32;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        check_cancel()?;
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        state = crc32_update(state, &buf[..n]);
+    }
+    Ok(state ^ 0xFFFF_FFFF)
+}
+
 /// The volume set for rv: existing split parts, or the single archive.
+/// RAR part sets (name.part1.rar, name.part2.rar, ...) are collected
+/// here too: volume_parts() leaves them to UnRAR, but parity needs
+/// every part as a plain file.
 fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
     if let Some((_base, parts)) = volume_parts(path) {
         return Ok(parts);
     }
     if !path.is_file() {
         return Err(bad(&format!("cannot open {}: no such file", path.display())));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if is_rar_volume_name(&name) {
+        if let Some(idx) = ascii_ci_find(&name, ".part") {
+            let stem = &name[..idx];
+            let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.clone() };
+            let mut numbered: Vec<(u32, PathBuf)> = Vec::new();
+            if let Ok(rd) = fs::read_dir(&scan) {
+                for e in rd.flatten() {
+                    let fname = e.file_name().to_string_lossy().into_owned();
+                    let lower = fname.to_lowercase();
+                    let prefix = format!("{}.part", stem.to_lowercase());
+                    if let Some(rest) = lower.strip_prefix(&prefix) {
+                        if let Some(digits) = rest.strip_suffix(".rar") {
+                            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                                if let Ok(n) = digits.parse::<u32>() {
+                                    numbered.push((n, dir.join(&fname)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            numbered.sort_by_key(|(n, _)| *n);
+            // Contiguous from part 1, no gaps: parity over a gapped
+            // set would silently protect the wrong bytes.
+            if !numbered.is_empty()
+                && numbered.iter().enumerate().all(|(i, (n, _))| *n == i as u32 + 1)
+            {
+                return Ok(numbered.into_iter().map(|(_, p)| p).collect());
+            }
+            return Err(bad(&format!(
+                "RAR volume set for {} is incomplete or gapped; rv needs every part present",
+                path.display()
+            )));
+        }
     }
     Ok(vec![path.to_path_buf()])
 }
@@ -14197,6 +14479,11 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
         .map(|v| v.file_name().unwrap_or_default().to_string_lossy().into_owned())
         .collect();
     let sizes_str: Vec<String> = sizes.iter().map(|d| d.to_string()).collect();
+    // Per-volume CRCs so rc can spot a same-size corrupted volume.
+    let mut vol_crc_str: Vec<String> = Vec::new();
+    for v in &volumes {
+        vol_crc_str.push(format!("{:08x}", file_crc32(v)?));
+    }
     // Parity is computed into a temp file first because the header
     // (written before the parity) carries the parity CRC.
     let anchor = rev_path(&dir, &stem, 0);
@@ -14238,9 +14525,10 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
             }
             parity_tmp.flush()?;
             let mut header = format!(
-                "RUSTAR-REV1\nbase={}\nindex={r}\ncount={count}\npadded={padded}\nsizes={}\ncrc={:08x}\n",
+                "RUSTAR-REV1\nbase={}\nindex={r}\ncount={count}\npadded={padded}\nsizes={}\nvolcrc={}\ncrc={:08x}\n",
                 names.first().cloned().unwrap_or_default(),
                 sizes_str.join(","),
+                vol_crc_str.join(","),
                 crc_state ^ 0xFFFF_FFFF
             );
             for n in &names {
@@ -14328,13 +14616,24 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
     }
     revs.sort_by_key(|r| r.index);
     let first = &revs[0];
-    let (names, sizes, padded) = (first.names.clone(), first.sizes.clone(), first.padded);
-    if revs.iter().any(|r| r.names != names || r.sizes != sizes || r.padded != padded) {
+    let (names, sizes, padded, vol_crcs) = (
+        first.names.clone(),
+        first.sizes.clone(),
+        first.padded,
+        first.vol_crcs.clone(),
+    );
+    if revs.iter().any(|r| {
+        r.names != names || r.sizes != sizes || r.padded != padded || r.vol_crcs != vol_crcs
+    }) {
         return Err(bad("recovery volumes do not belong to the same volume set"));
     }
     // Present volumes are streamed chunk-wise; only paths are kept.
+    // A volume with the wrong size, or a CRC mismatch when volcrc is
+    // recorded, counts as damaged: it is excluded from the parity
+    // math and rebuilt like a missing one.
     let mut present: Vec<Option<PathBuf>> = Vec::new();
     let mut missing: Vec<usize> = Vec::new();
+    let mut damaged: Vec<usize> = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let p = dir.join(name);
         match fs::symlink_metadata(&p) {
@@ -14345,15 +14644,27 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
                 )));
             }
             Ok(m) if m.is_file() => {
-                if m.len() != sizes[i] {
-                    return Err(bad(&format!(
-                        "volume {} has wrong size ({} != {}); cannot reconstruct safely",
+                let bad_size = m.len() != sizes[i];
+                let bad_crc = !bad_size
+                    && vol_crcs.get(i).is_some_and(|&want| {
+                        file_crc32(&p).map(|got| got != want).unwrap_or(true)
+                    });
+                if bad_size || bad_crc {
+                    println!(
+                        "volume {} is damaged ({}); rebuilding it from recovery volumes",
                         p.display(),
-                        m.len(),
-                        sizes[i]
-                    )));
+                        if bad_size {
+                            format!("size {} != {}", m.len(), sizes[i])
+                        } else {
+                            "CRC mismatch".to_string()
+                        }
+                    );
+                    present.push(None);
+                    missing.push(i);
+                    damaged.push(i);
+                } else {
+                    present.push(Some(p));
                 }
-                present.push(Some(p));
             }
             Ok(_) => {
                 return Err(bad(&format!("volume {} is not a regular file", p.display())));
@@ -14479,8 +14790,28 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         }
         return Err(e);
     }
-    for (tmp, f, out) in out_temps {
+    for (k, (tmp, f, out)) in out_temps.into_iter().enumerate() {
         drop(f);
+        let vol_idx = missing[k];
+        if damaged.contains(&vol_idx) {
+            // Rebuilt temp is complete; only now replace the damaged
+            // volume (remove first: rename cannot replace on Windows).
+            // A symlink swapped in meanwhile is still refused.
+            match fs::symlink_metadata(&out) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(bad(&format!(
+                        "{} changed during reconstruction; refusing to overwrite",
+                        out.display()
+                    )));
+                }
+                Ok(_) => fs::remove_file(&out)?,
+                Err(_) => {}
+            }
+            fs::rename(&tmp, &out)?;
+            println!("reconstructed damaged volume {}", out.display());
+            continue;
+        }
         // The target was missing; if something appeared meanwhile,
         // rename would replace it on Unix. Refuse instead.
         if fs::symlink_metadata(&out).is_ok() {
