@@ -292,6 +292,7 @@ fn usage() {
         ("ep3", "Expand paths to full including the drive letter"),
         ("hp[password]", "Encrypt both file data and headers"),
         ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
+        ("ieml[address]", "Send archive by email"),
         ("ilog<file>", "Log errors and results to file"),
         ("inul", "Disable all messages"),
         ("isnd", "Play sound when operation is finished"),
@@ -2181,7 +2182,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
                     | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
@@ -2402,6 +2403,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-ieml" || a.starts_with("-ieml") {
+            let addr = a[5..].trim_start_matches('=').to_string();
+            env::set_var("RUSTAR_IEML", addr);
         } else if a == "-oc" {
             env::set_var("RUSTAR_OC", "1");
         } else if a == "-dh" {
@@ -6032,6 +6036,42 @@ fn post_create(archive: &Path) -> io::Result<()> {
     if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
         convert_to_sfx(archive)?;
     }
+    if let Ok(addr) = env::var("RUSTAR_IEML") {
+        send_archive_email(archive, &addr)?;
+    }
+    Ok(())
+}
+
+fn send_archive_email(archive: &Path, addr: &str) -> io::Result<()> {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let subject = format!("Archive {name}");
+    let body = format!("Archive created: {}", archive.display());
+    let enc = |s: &str| s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect::<String>();
+    let url = format!("mailto:{}?subject={}&body={}", enc(addr), enc(&subject), enc(&body));
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = std::ffi::OsStr::new(&url).encode_wide().chain([0]).collect();
+        let open: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain([0]).collect();
+        unsafe {
+            #[link(name = "shell32")]
+            extern "system" { fn ShellExecuteW(hwnd: *mut u8, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize; }
+            let r = ShellExecuteW(std::ptr::null_mut(), open.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+            if r <= 32 { return Err(bad("could not open the default mail client for -ieml")); }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let status = std::process::Command::new("xdg-open").arg(&url).status();
+        match status {
+            Ok(s) if s.success() => {}
+            _ => return Err(bad("could not open the default mail client for -ieml (xdg-open failed)")),
+        }
+    }
+    println!("opened mail client for {name} (-ieml; attach the archive file)");
     Ok(())
 }
 

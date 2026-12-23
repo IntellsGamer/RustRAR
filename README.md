@@ -177,6 +177,8 @@ uncompressed contents plus a combined digest.
   (read/write/delete) on Windows so locked-open files can archive.
 - NTFS compression: `-oc` sets the Compressed attribute on extracted
   files (Windows only, refused loudly elsewhere).
+- Email: `-ieml[address]` opens the default mail client addressed
+  with the archive name/path after archiving (attach the file).
 
 ## License and assets
 
@@ -194,4 +196,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 4.1.0.
+Version 4.2.0.
