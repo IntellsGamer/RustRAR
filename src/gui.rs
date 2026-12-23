@@ -3912,7 +3912,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Settings")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(620.0)
             .show(ctx, |ui| {
                 // CONFIG* dialog tabs, template order
@@ -4345,7 +4349,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Find")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(360.0)
             .show(ctx, |ui| {
                 ui.label("Find:");
@@ -4382,7 +4390,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Rename file")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(420.0)
             .show(ctx, |ui| {
                 ui.label(format!("Old name: {}", self.rename_old));
@@ -4438,7 +4450,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Delete files")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(460.0)
             .show(ctx, |ui| {
                 ui.label(format!(
@@ -4576,7 +4592,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Organize themes")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(360.0)
             .show(ctx, |ui| {
                 if ui
@@ -4604,7 +4624,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Password manager")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(420.0)
             .show(ctx, |ui| {
                 if !crate::vault_exists() && !self.vault_unlocked {
@@ -4730,7 +4754,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Set password")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(360.0)
             .show(ctx, |ui| {
                 ui.label("Password:");
@@ -4761,7 +4789,11 @@ impl App {
         let mut open = true;
         egui::Window::new(title)
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(420.0)
             .show(ctx, |ui| {
                 ui.label(text);
@@ -4782,7 +4814,11 @@ impl App {
         let icon = self.texture(ctx, 2);
         egui::Window::new("About RustRAR")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(560.0)
             .show(ctx, |ui| {
                 if let Some(t) = banner {
@@ -4838,7 +4874,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Archive name and parameters")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(560.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -5398,7 +5438,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Extraction path and options")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(620.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -5570,7 +5614,11 @@ impl App {
         let mut open = true;
         egui::Window::new("Wizard")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .min_width(420.0)
+            .max_width(1100.0)
+            .min_height(220.0)
+            .max_height(900.0)
             .default_width(460.0)
             .show(ctx, |ui| {
                 ui.label(
