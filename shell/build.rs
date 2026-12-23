@@ -22,6 +22,11 @@ fn main() {
     let dotted = format!("{major}.{minor}.{patch}.0");
 
     let mut res = winres::WindowsResource::new();
+    // GNU cross builds: winres looks for plain `windres`, but distro
+    // mingw ships it prefixed. MSVC builds use rc.exe, unaffected.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        res.set_windres_path("x86_64-w64-mingw32-windres");
+    }
     res.set("ProductName", "RustRAR");
     res.set("FileDescription", "RustRAR Explorer extension");
     res.set("CompanyName", "RustRAR");
