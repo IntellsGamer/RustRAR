@@ -185,6 +185,8 @@ uncompressed contents plus a combined digest.
   log when an operation fails.
 - Background: `-ibck` runs the operation in a detached background
   process and returns immediately.
+- Security info: `-oi[0-4]` saves file permissions on archiving and
+  restores them on extraction.
 
 ## License and assets
 
@@ -202,4 +204,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 4.5.0.
+Version 4.6.0.

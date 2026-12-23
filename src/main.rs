@@ -321,6 +321,7 @@ fn usage() {
         ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
         ("ieml[address]", "Send archive by email"),
         ("ibck", "Run WinRAR in background"),
+        ("oi[0-4]", "Save/restore file security information"),
         ("ierr[address]", "Send error log by email"),
         ("ilog<file>", "Log errors and results to file"),
         ("inul", "Disable all messages"),
@@ -2433,6 +2434,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-oi" || (a.starts_with("-oi") && a.len() == 4) {
+            env::set_var("RUSTAR_OI", &a[3..]);
         } else if a == "-ibck" {
         } else if a == "-ierr" || a.starts_with("-ierr") {
             env::set_var("RUSTAR_IERR", a[5..].trim_start_matches('='));
@@ -11740,10 +11743,22 @@ fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[St
     if oc_active() {
         return Err(bad("-oc sets the NTFS Compressed attribute and is not available on this platform"));
     }
+    let oi_infos: Vec<(String, u32)> = if env::var("RUSTAR_OI").is_ok() {
+        list_entry_infos(archive).map(|infos| infos.iter().filter(|e| !e.is_dir && e.mode != 0).map(|e| (e.name.clone(), e.mode)).collect()).unwrap_or_default()
+    } else { Vec::new() };
     let names: Vec<String> = if oc_active() {
         list_entry_infos(archive).map(|infos| infos.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect()).unwrap_or_default()
     } else { Vec::new() };
     extract_filtered(archive, dest.clone(), keep_paths, filters)?;
+    #[cfg(unix)]
+    for (name, mode) in &oi_infos {
+        use std::os::unix::fs::PermissionsExt;
+        let rel = if keep_paths { name.clone() } else { name.rsplit('/').next().unwrap_or(name).to_string() };
+        let p = dest.join(rel);
+        if p.is_file() {
+            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode & 0o7777));
+        }
+    }
     if oc_active() {
         for name in names {
             let rel = if keep_paths { name.clone() } else { name.rsplit('/').next().unwrap_or(&name).to_string() };
