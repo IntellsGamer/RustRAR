@@ -134,12 +134,19 @@ jobs:
           foreach ($name in 'DllGetClassObject','DllCanUnloadNow','DllRegisterServer','DllUnregisterServer') {
             if ([Native]::GetProcAddress($h, $name) -eq [IntPtr]::Zero) { throw "missing export $name" }
           }
+      - name: Mesa software OpenGL (no-GPU fallback)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z -OutFile mesa.7z
+          & "C:\Program Files\7-Zip\7z.exe" x mesa.7z -omesa x64\opengl32.dll x64\libgallium_wgl.dll x64\libglapi.dll -y | Out-Null
+          Copy-Item mesa\x64\opengl32.dll,mesa\x64\libgallium_wgl.dll,mesa\x64\libglapi.dll target\release\
       - name: Portable package
         shell: pwsh
         run: |
           New-Item -ItemType Directory portable | Out-Null
           Copy-Item target\release\rustrar.exe portable\
           Copy-Item target\release\RustRARExt.dll portable\
+          Copy-Item target\release\opengl32.dll,target\release\libgallium_wgl.dll,target\release\libglapi.dll portable\
           Copy-Item README.md portable\
           Copy-Item LICENSE portable\
           Compress-Archive portable\* RustRAR-Portable.zip

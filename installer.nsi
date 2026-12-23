@@ -11,7 +11,7 @@
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "9.0.0"
+  !define VERSION "9.1.0"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"
@@ -138,6 +138,12 @@ Section "RustRAR" SecMain
   IfErrors install_file_failed
   File "target\release\RustRARExt.dll"
   IfErrors install_file_failed
+  File "target\release\opengl32.dll"
+  IfErrors install_file_failed
+  File "target\release\libgallium_wgl.dll"
+  IfErrors install_file_failed
+  File "target\release\libglapi.dll"
+  IfErrors install_file_failed
   File "README.md"
   IfErrors install_file_failed
   File "LICENSE"
@@ -237,6 +243,9 @@ Section "Uninstall"
   StrCmp $MoveFailed 0 +3
   MessageBox MB_OK|MB_ICONSTOP "RustRAR could not remove rustrar.exe from $INSTDIR. Close any RustRAR windows, then run Uninstall again."
   Abort
+  Delete "$INSTDIR\opengl32.dll"
+  Delete "$INSTDIR\libgallium_wgl.dll"
+  Delete "$INSTDIR\libglapi.dll"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"
