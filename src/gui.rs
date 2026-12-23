@@ -46,20 +46,14 @@ fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
     for px in img.pixels_mut() {
         let a = px[3] as u32;
         for c in 0..3 {
-            px[c] = ((px[c] as u32 * a + 0xF7 * (255 - a)) / 255) as u8;
+            px[c] = ((px[c] as u32 * a + 255 * (255 - a)) / 255) as u8;
         }
         px[3] = 255;
     }
     let (w, h) = img.dimensions();
     let pixels: Vec<egui::Color32> = img
         .pixels()
-        .map(|px| {
-            if px[3] == 255 && px[0] == 0xF7 {
-                egui::Color32::from_rgb(255, 0, 255)
-            } else {
-                egui::Color32::from_rgb(px[0], px[1], px[2])
-            }
-        })
+        .map(|px| egui::Color32::from_rgb(px[0], px[1], px[2]))
         .collect();
     Some(egui::ColorImage {
         size: [w as usize, h as usize],
@@ -69,7 +63,7 @@ fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
 
 use crate::EntryInfo;
 
-const CHROME: egui::Color32 = egui::Color32::from_rgb(0xF7, 0xF7, 0xF8);
+const CHROME: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEC, 0xF0);
 const CHROME_LINE: egui::Color32 = egui::Color32::from_rgb(0xE3, 0xE3, 0xE6);
 // Soft light theme (Ilya's preferred Mac-like look): near-white chrome,
 // gentle selection/hover blues, no harsh grey or square corners.
@@ -2924,15 +2918,24 @@ fn toolbar_button(
     enabled: bool,
     hover: &str,
 ) -> bool {
-    let size = egui::vec2(64.0, 58.0);
+    let size = egui::vec2(78.0, 70.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let painter = ui.painter();
-    if enabled && resp.hovered() {
-        painter.rect_filled(rect.shrink(2.0), 8.0, HOVER_BG);
-    }
+    // Soft Mac-like tile: white rounded card, gentle hover wash.
+    let tile = egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + 5.0, rect.min.y + 3.0),
+        egui::pos2(rect.max.x - 5.0, rect.min.y + 50.0),
+    );
+    let tile_fill = if enabled && resp.hovered() {
+        HOVER_BG
+    } else {
+        egui::Color32::WHITE
+    };
+    painter.rect_filled(tile, 12.0, tile_fill);
+    painter.rect_stroke(tile, 12.0, egui::Stroke::new(1.0_f32, CHROME_LINE));
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.min.y + 20.0),
-        egui::vec2(48.0, 36.0),
+        egui::pos2(rect.center().x, rect.min.y + 27.0),
+        egui::vec2(46.0, 35.0),
     );
     if let Some(t) = tex {
         let tint = if enabled {
@@ -5666,4 +5669,13 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
         }),
     )
     .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+#[cfg(test)]
+mod decode_tests {
+    #[test]
+    fn toolbar_corner_is_soft_white() {
+        let img = super::decode_png(super::toolbar_png(100)).unwrap();
+        assert_eq!(img.pixels[0], super::egui::Color32::WHITE);
+    }
 }
