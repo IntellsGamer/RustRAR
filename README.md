@@ -142,6 +142,18 @@ uncompressed contents plus a combined digest.
   is unlinked with a warning instead of wiping data still
   reachable through its other names; emptied folders are removed
   plainly in every mode.
+- Character set: `-sc<charset>[objects]` sets the encoding of
+  list files (`@list`, `-x@`/`-n@`), comment files (`-z[file]`
+  in, `cw` out) and the `-ilog` log: `u` = UTF-16 (BOM picks
+  endianness, little-endian assumed), `f` = UTF-8, `a` = ANSI
+  (CP1256 here; Persian yeh best-fits to Arabic yeh, as on
+  Windows); objects `g`/`l`/`c`
+  pick log/list/comment, none means all three, last switch wins
+  per object (e.g. `-scul` reads a UTF-16 list file, `-scac`
+  a CP1256 comment). OEM (`-sco`) and redirected-output (`r`)
+  charsets are refused instead of approximated. Without `-sc`,
+  list files keep the legacy UTF-8/CP1256/CP1252 decode and
+  comment files stay strict UTF-8.
 - Archive name generation: `-ag[format]` appends the current UTC
   date/time to the archive name when creating (`-ag+format` prepends
   it, `*` in the name is replaced, `NN` picks the first unused
@@ -164,4 +176,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.3.0.
+Version 3.4.0.

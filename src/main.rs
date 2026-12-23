@@ -175,7 +175,16 @@ fn write_ilog(args: &[String], result: &io::Result<()>) {
         .collect();
     let line = format!("{} rustrar {} -> {status}\n", now_unix(), shown.join(" "));
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = f.write_all(line.as_bytes());
+        // -scg charset for the log; lossy for ANSI (a log line must
+        // never fail the operation), UTF-16 BOM only on a new log.
+        let mut bytes = encode_sc(&line, 'G', true).unwrap_or_else(|_| line.into_bytes());
+        if sc_charset('G') == Some('U')
+            && f.metadata().is_ok_and(|m| m.len() > 0)
+            && bytes.starts_with(&[0xff, 0xfe])
+        {
+            bytes.drain(..2);
+        }
+        let _ = f.write_all(&bytes);
     }
 }
 
@@ -280,6 +289,7 @@ fn usage() {
         ("ri<p>[:<s>]", "Set priority (0-lowest..1-normal..15-highest) and sleep ms"),
         ("rr[N]", "Add data recovery record"),
         ("s[=<par>]", "Create solid archive"),
+        ("sc<chr>[obj]", "Specify character set [U-UTF16,F-UTF8,A-ANSI] for [g-log,l-list,c-comment]"),
         ("sfx[name]", "Create SFX archive"),
         ("si[name]", "Read data from standard input (stdin)"),
         ("so", "Extract files to standard output (stdout)"),
@@ -535,13 +545,186 @@ fn env_masks(key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+// ---- -sc<charset>[objects]: character set for text files ----
+//
+// RAR -sc: charset U = UTF-16 (BOM picks endianness, little-endian
+// assumed without one), F = UTF-8, A = ANSI single-byte, O = OEM.
+// Objects: G = -ilog log file, L = list files (@list, -x@/-n@),
+// C = comment files (-z[file], cw output), R = redirected messages
+// (Windows only). No objects = all of G/L/C. Switches accumulate;
+// the last one wins per object.
+//
+// ANSI here is CP1256, the ANSI code page of a Persian Windows:
+// -sca decodes/encodes exactly CP1256 (Persian plus the Latin-1
+// letters CP1256 carries), never the CP1256/CP1252 heuristic used
+// for legacy names, so a -sca round-trip is byte-exact. OEM has no
+// single code page to honor, and R is a Windows console concept;
+// both are refused loudly instead of silently approximated.
+// Without -sc, list files keep the legacy decode (UTF-8, else
+// CP1256/CP1252) and comment files stay strict UTF-8.
+
+fn sc_env_key(object: char) -> &'static str {
+    match object {
+        'G' => "RUSTAR_SC_G",
+        'L' => "RUSTAR_SC_L",
+        _ => "RUSTAR_SC_C",
+    }
+}
+
+fn sc_charset(object: char) -> Option<char> {
+    env::var(sc_env_key(object))
+        .ok()
+        .and_then(|v| v.chars().next())
+        .filter(|c| matches!(c, 'U' | 'F' | 'A'))
+}
+
+/// Apply one `-sc...` switch (the part after "-sc").
+fn apply_sc_switch(spec: &str) -> io::Result<()> {
+    let mut chars = spec.chars();
+    let charset = match chars.next() {
+        Some(c) => c.to_ascii_uppercase(),
+        None => {
+            return Err(bad(
+                "-sc needs a charset: -scu (UTF-16), -scf (UTF-8) or -sca (ANSI), e.g. -scul",
+            ))
+        }
+    };
+    match charset {
+        'U' | 'F' | 'A' => {}
+        'O' => {
+            return Err(bad(
+                "-sco OEM charset is not supported (no single OEM code page); use -sca, -scf or -scu",
+            ))
+        }
+        _ => {
+            return Err(bad(&format!(
+                "bad -sc charset in -sc{spec} (use u, f or a, e.g. -scul)"
+            )))
+        }
+    }
+    let objects: Vec<char> = chars.map(|c| c.to_ascii_uppercase()).collect();
+    for o in &objects {
+        match o {
+            'G' | 'L' | 'C' => {}
+            'R' => {
+                return Err(bad(
+                    "-scr redirected-output charset is Windows-only and not supported",
+                ))
+            }
+            _ => {
+                return Err(bad(&format!(
+                    "bad -sc object in -sc{spec} (objects are g, l, c, e.g. -sculc)"
+                )))
+            }
+        }
+    }
+    let targets: &[char] = if objects.is_empty() {
+        &['G', 'L', 'C']
+    } else {
+        &objects
+    };
+    for o in targets {
+        env::set_var(sc_env_key(*o), charset.to_string());
+    }
+    Ok(())
+}
+
+fn decode_utf16(bytes: &[u8], what: &str) -> io::Result<String> {
+    let (bytes, big_endian) = match bytes {
+        [0xff, 0xfe, rest @ ..] => (rest, false),
+        [0xfe, 0xff, rest @ ..] => (rest, true),
+        _ => (bytes, false),
+    };
+    if bytes.len() % 2 != 0 {
+        return Err(bad(&format!(
+            "{what}: odd byte count, not valid UTF-16 (-scu)"
+        )));
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|p| {
+            if big_endian {
+                u16::from_be_bytes([p[0], p[1]])
+            } else {
+                u16::from_le_bytes([p[0], p[1]])
+            }
+        })
+        .collect();
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| bad(&format!("{what}: unpaired surrogate, not valid UTF-16 (-scu)")))
+}
+
+/// Decode a list/comment file under its -sc charset. Without -sc:
+/// strict UTF-8 for comment files, legacy name decode for lists.
+fn decode_sc(bytes: &[u8], object: char, what: &str) -> io::Result<String> {
+    match sc_charset(object) {
+        Some('U') => decode_utf16(bytes, what),
+        Some('F') => {
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| bad(&format!("{what}: not valid UTF-8 (-scf)")))
+        }
+        Some('A') => Ok(decode_legacy(bytes, &CP1256_HIGH)),
+        _ if object == 'C' => {
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| bad(&format!("{what}: not valid UTF-8 (use -sca or -scu for a legacy/UTF-16 comment file)")))
+        }
+        _ => {
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+            Ok(decode_raw_name(bytes))
+        }
+    }
+}
+
+fn encode_cp1256(text: &str, lossy: bool) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if (c as u32) < 128 {
+            out.push(c as u8);
+        } else if c == '\u{06cc}' {
+            // Persian yeh has no CP1256 slot; Windows best-fit maps
+            // it to 0xED (Arabic yeh), exactly as WinRAR's ANSI
+            // conversion does. Decoding 0xED yields U+064A.
+            out.push(0xed);
+        } else if let Some(i) = CP1256_HIGH.iter().position(|&u| u == c as u32) {
+            out.push(128 + i as u8);
+        } else if lossy {
+            out.push(b'?');
+        } else {
+            return Err(bad(&format!(
+                "character {c:?} cannot be represented in ANSI/CP1256 (-sca); use -scf or -scu"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Encode comment/log output under its -sc charset. UTF-16 output
+/// carries a little-endian BOM, as RAR writes it.
+fn encode_sc(text: &str, object: char, lossy: bool) -> io::Result<Vec<u8>> {
+    match sc_charset(object) {
+        Some('U') => {
+            let mut out = vec![0xff, 0xfe];
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Ok(out)
+        }
+        Some('A') => encode_cp1256(text, lossy),
+        _ => Ok(text.as_bytes().to_vec()),
+    }
+}
+
 /// -x<mask> / -x@listfile: masks from the switch or a list file
 /// (one per line, blank lines and ;-comments ignored).
 fn read_mask_list(mask: &str, switch: &str) -> io::Result<Vec<String>> {
     match mask.strip_prefix('@') {
         Some(file) => {
-            let text = fs::read_to_string(file)
+            let raw = fs::read(file)
                 .map_err(|e| bad(&format!("{switch}@{file}: {e}")))?;
+            let text = decode_sc(&raw, 'L', &format!("{switch}@{file}"))?;
             let masks: Vec<String> = text
                 .lines()
                 .map(str::trim)
@@ -1879,7 +2062,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
                     | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op"]
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op", "-sc"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
@@ -2029,6 +2212,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad("-si can be used only once"));
             }
             env::set_var("RUSTAR_SI", validate_si_name(name)?);
+        } else if let Some(spec) = a.strip_prefix("-sc") {
+            // -sc<charset>[objects]: U=UTF-16, F=UTF-8, A=ANSI
+            // (CP1256); objects g=log, l=list, c=comment.
+            apply_sc_switch(spec)?;
         } else if a == "-s" {
             env::set_var("RUSTAR_SOLID", "1");
         } else if let Some(par) = a.strip_prefix("-s=") {
@@ -5572,12 +5759,13 @@ fn comment_text_from_env() -> io::Result<Option<String>> {
         if file.is_empty() {
             return Ok(None);
         }
-        fs::read_to_string(&file)
-            .map_err(|e| bad(&format!("cannot read comment file {file}: {e}")))?
+        let raw = fs::read(&file)
+            .map_err(|e| bad(&format!("cannot read comment file {file}: {e}")))?;
+        decode_sc(&raw, 'C', &format!("comment file {file}"))?
     } else if env::var("RUSTAR_COMMENT_STDIN").is_ok_and(|v| v == "1") {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text)?;
-        text
+        let mut raw = Vec::new();
+        io::stdin().read_to_end(&mut raw)?;
+        decode_sc(&raw, 'C', "comment from stdin")?
     } else {
         return Ok(None);
     };
@@ -11073,12 +11261,12 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
                 if raw.len() > 16 * 1024 * 1024 {
                     return Err(bad(&format!("list file @{file} too large (>16 MiB)")));
                 }
-                // Strip UTF-8 BOM; decode legacy bytes instead of
-                // failing/lossy. Preserve leading/trailing spaces in
-                // filenames: only CR is stripped, one surrounding
-                // quote pair is removed, ';' comments only at col 0.
-                let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
-                let text = decode_raw_name(raw);
+                // Decode under -scl charset (default: legacy name
+                // decode instead of failing/lossy). Preserve
+                // leading/trailing spaces in filenames: only CR is
+                // stripped, one surrounding quote pair is removed,
+                // ';' comments only at col 0.
+                let text = decode_sc(&raw, 'L', &format!("list file @{file}"))?;
                 let lines: Vec<String> = text
                     .split('\n')
                     .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -12091,17 +12279,23 @@ fn cw_cmd(path: &Path, out: Option<&Path>) -> io::Result<()> {
     let text = get_comment(path)?
         .filter(|t| !t.is_empty())
         .ok_or_else(|| bad(&format!("{} has no archive comment", path.display())))?;
+    // Encode before touching the output: a character the -scc
+    // charset cannot represent fails without creating a file.
+    let bytes = encode_sc(&format!("{text}\n"), 'C', false)?;
     match out {
         Some(out) => {
             if fs::symlink_metadata(out).is_ok() && !force() {
                 return Err(bad(&format!("{} already exists (use -y to overwrite)", out.display())));
             }
-            atomic_write(out, format!("{text}\n").as_bytes())?;
+            atomic_write(out, &bytes)?;
             println!("comment written to {}", out.display());
             Ok(())
         }
         None => {
-            println!("{text}");
+            // Comment data, not a message: written raw even under
+            // -idq/-inul, in the -scc charset when given.
+            io::stdout().write_all(&bytes)?;
+            io::stdout().flush()?;
             Ok(())
         }
     }
@@ -14448,6 +14642,48 @@ mod tests {
                 "recycle me"
             );
             env::remove_var("XDG_DATA_HOME");
+        }
+        // -sc charset switches: parse, UTF-16/UTF-8/CP1256 round-trips.
+        assert!(apply_sc_switch("").is_err());
+        assert!(apply_sc_switch("x").is_err());
+        assert!(apply_sc_switch("o").is_err(), "OEM refused");
+        assert!(apply_sc_switch("ur").is_err(), "redirected refused");
+        assert!(apply_sc_switch("ux").is_err());
+        apply_sc_switch("ul").unwrap();
+        assert_eq!(sc_charset('L'), Some('U'));
+        assert_eq!(sc_charset('C'), None);
+        apply_sc_switch("a").unwrap();
+        assert_eq!(sc_charset('L'), Some('A'), "no objects = all, last wins");
+        assert_eq!(sc_charset('C'), Some('A'));
+        assert_eq!(sc_charset('G'), Some('A'));
+        // CP1256 Persian round-trip under -sca (Arabic-yeh spelling
+        // is byte-exact; Persian yeh best-fits to 0xED like Windows).
+        let fa = "سلام دنيا café";
+        let bytes = encode_sc(fa, 'C', false).unwrap();
+        assert_eq!(decode_sc(&bytes, 'C', "t").unwrap(), fa);
+        assert_eq!(encode_sc("ی", 'C', false).unwrap(), vec![0xed]);
+        assert_eq!(decode_sc(&[0xed], 'C', "t").unwrap(), "ي");
+        assert!(encode_sc("emoji 😀", 'C', false).is_err(), "unmappable is loud");
+        assert_eq!(encode_sc("emoji 😀", 'C', true).unwrap().last(), Some(&b'?'));
+        // UTF-16: LE BOM, BE BOM, no BOM (LE assumed), odd = error.
+        apply_sc_switch("uc").unwrap();
+        let u16le = encode_sc(fa, 'C', false).unwrap();
+        assert_eq!(&u16le[..2], &[0xff, 0xfe]);
+        assert_eq!(decode_sc(&u16le, 'C', "t").unwrap(), fa);
+        let mut u16be = vec![0xfe, 0xff];
+        for u in fa.encode_utf16() {
+            u16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_sc(&u16be, 'C', "t").unwrap(), fa);
+        assert_eq!(decode_sc(&u16le[2..], 'C', "t").unwrap(), fa);
+        assert!(decode_sc(&[0x41], 'C', "t").is_err(), "odd UTF-16");
+        assert!(decode_sc(&[0x00, 0xd8], 'C', "t").is_err(), "lone surrogate");
+        // UTF-8 strict under -scf; BOM stripped.
+        apply_sc_switch("fc").unwrap();
+        assert_eq!(decode_sc(b"\xef\xbb\xbfhi", 'C', "t").unwrap(), "hi");
+        assert!(decode_sc(&[0xff, 0xfe, 0x41], 'C', "t").is_err());
+        for k in ["RUSTAR_SC_G", "RUSTAR_SC_L", "RUSTAR_SC_C"] {
+            env::remove_var(k);
         }
         let _ = fs::remove_dir_all(&dir);
     }
