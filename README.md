@@ -183,6 +183,8 @@ uncompressed contents plus a combined digest.
   extension (`-setxt;md` for several).
 - Error email: `-ierr[address]` opens the mail client with the error
   log when an operation fails.
+- Background: `-ibck` runs the operation in a detached background
+  process and returns immediately.
 
 ## License and assets
 
@@ -200,4 +202,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 4.4.0.
+Version 4.5.0.

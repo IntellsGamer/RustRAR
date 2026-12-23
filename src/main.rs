@@ -201,6 +201,27 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|a| decode_raw_name(&os_bytes(&a)))
         .collect();
+    if args.iter().any(|a| a == "-ibck") && env::var("RUSTAR_IBCK_CHILD").is_err() {
+        let child_args: Vec<String> = args.iter().filter(|a| *a != "-ibck").cloned().collect();
+        match env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .args(&child_args)
+                .env("RUSTAR_IBCK_CHILD", "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        }) {
+            Ok(child) => {
+                println!("running in background (pid {})", child.id());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("rustrar: could not start background process: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let result = run(&args);
     if let Err(e) = &result {
         if let Some(a) = args.iter().find(|a| a.starts_with("-ierr")) {
@@ -299,6 +320,7 @@ fn usage() {
         ("hp[password]", "Encrypt both file data and headers"),
         ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
         ("ieml[address]", "Send archive by email"),
+        ("ibck", "Run WinRAR in background"),
         ("ierr[address]", "Send error log by email"),
         ("ilog<file>", "Log errors and results to file"),
         ("inul", "Disable all messages"),
@@ -2411,6 +2433,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
+        } else if a == "-ibck" {
         } else if a == "-ierr" || a.starts_with("-ierr") {
             env::set_var("RUSTAR_IERR", a[5..].trim_start_matches('='));
         } else if a.starts_with("-se") && a.len() > 3 {
