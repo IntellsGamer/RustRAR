@@ -5625,6 +5625,15 @@ fn format_number(n: u64) -> String {
 }
 
 pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
+    // OpenGL (glow) preferred; wgpu/D3D12 only as fallback for PCs
+    // without OpenGL 2.0 (RDP, old VMs, missing GPU drivers).
+    match run_with(eframe::Renderer::Glow, archive.clone()) {
+        Ok(()) => Ok(()),
+        Err(_) => run_with(eframe::Renderer::Wgpu, archive),
+    }
+}
+
+fn run_with(renderer: eframe::Renderer, archive: Option<PathBuf>) -> std::io::Result<()> {
     // RustRAR logo as window icon.
     let icon = image::load_from_memory(APP_ICON_PNG).ok().map(|img| {
         let rgba = img.to_rgba8();
@@ -5639,11 +5648,9 @@ pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
-    // wgpu renderer: Direct3D 12 on Windows with WARP software
-    // fallback, so no OpenGL / GPU driver is required.
     let options = eframe::NativeOptions {
         viewport,
-        renderer: eframe::Renderer::Wgpu,
+        renderer,
         ..Default::default()
     };
     eframe::run_native(
