@@ -247,10 +247,9 @@ native multi-volume `stem.partN.rar`), ZIP and 7z archives with
 Persian names must extract byte-identical in those tools, their
 ZIP/7z archives must extract byte-identical in RustRAR, and
 rarpar must rebuild a deleted volume from RustRAR `.rev` files
-with no renaming. Known limits: libarchive rejects the
-sevenz-rust writer's `.7z` output, and bsdtar does not open
-sibling RAR volumes by itself (the cross-check feeds it the
-concatenated volume stream, which it extracts byte-identical;
-7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
+with no renaming. Known limit: bsdtar does not open sibling RAR
+volumes by itself (the cross-check feeds it the concatenated
+volume stream, which it extracts byte-identical; 7-Zip, unar,
+rarpar and RustRAR chain partN sets from part1).
 
-Version 7.0.0.
+Version 8.0.0.
