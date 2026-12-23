@@ -130,6 +130,18 @@ uncompressed contents plus a combined digest.
   field, TAR in the GNU header fields, 7z and RAR5 in their native
   time records. `-tsp` preserves source files' access times while
   archiving. Creation-time restore is Windows-only, as in RAR.
+- Delete after archiving: `-df` deletes archived sources, `-dr`
+  sends them to the Recycle Bin (Windows shell; freedesktop Trash
+  with `.trashinfo` on Unix) and `-dw` wipes them first (zero,
+  0xFF and random overwrite passes, each flushed, then truncate
+  and delete). `-dr`/`-dw` imply deletion like `-df`, also modify
+  the `m`/`mf` move commands, and the last of the two wins.
+  Sources are deleted only after verification that they landed in
+  the archive. Wiping never follows a symlink (the link is
+  unlinked, its target untouched) and a multiply-hard-linked file
+  is unlinked with a warning instead of wiping data still
+  reachable through its other names; emptied folders are removed
+  plainly in every mode.
 - Archive name generation: `-ag[format]` appends the current UTC
   date/time to the archive name when creating (`-ag+format` prepends
   it, `*` in the name is replaced, `NN` picks the first unused
@@ -152,4 +164,4 @@ templates and unused PNGs) were removed from the repository in
 not cover the extracted artwork — it is not RustRAR's to license
 or redistribute as its own.
 
-Version 3.2.0.
+Version 3.3.0.

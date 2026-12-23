@@ -252,7 +252,9 @@ fn usage() {
         ("cl", "Convert file names to lower case"),
         ("cu", "Convert file names to upper case"),
         ("df", "Delete files after archiving"),
+        ("dr", "Delete files to Recycle Bin after archiving"),
         ("ds", "Disable name sort while adding to a solid archive"),
+        ("dw", "Wipe files after archiving"),
         ("ed", "Do not add empty directories"),
         ("ep", "Exclude paths from names"),
         ("ep1", "Exclude base directory from names"),
@@ -579,9 +581,12 @@ fn selection_switches_active() -> bool {
     .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
-/// Archiving-only switches (-df/-cl/-cu/-tk/-ms) active?
+/// Archiving-only switches (-df/-dr/-dw/-cl/-cu/-tk/-ms) active?
 fn archiving_switches_active() -> bool {
-    ["RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS", "RUSTAR_AS", "RUSTAR_DS"]
+    [
+        "RUSTAR_DF", "RUSTAR_DELETE_MODE", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS",
+        "RUSTAR_AS", "RUSTAR_DS",
+    ]
         .iter()
         .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
 }
@@ -1872,7 +1877,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
-                    | "-df" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
+                    | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
                     | "-ol" | "-ola" | "-ol-" | "-oh" | "-ad" | "-ver"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ri", "-w", "-si", "-op"]
                 .iter()
@@ -2102,6 +2107,14 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             store_ts_config(&cfg);
         } else if a == "-df" {
             env::set_var("RUSTAR_DF", "1");
+        } else if a == "-dr" {
+            // -dr: delete to Recycle Bin after archiving (implies
+            // deletion like -df; also modifies the m command).
+            // Last of -dr/-dw wins.
+            env::set_var("RUSTAR_DELETE_MODE", "recycle");
+        } else if a == "-dw" {
+            // -dw: wipe file data before deleting after archiving.
+            env::set_var("RUSTAR_DELETE_MODE", "wipe");
         } else if a == "-cl" {
             env::set_var("RUSTAR_CASE", "lower");
         } else if a == "-cu" {
@@ -2442,7 +2455,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 | "sfx" | "s"
         )
     {
-        return Err(bad("-df/-cl/-cu/-tk/-ms/-as/-ds only apply when archiving (a/m/u/f)"));
+        return Err(bad("-df/-dr/-dw/-cl/-cu/-tk/-ms/-as/-ds only apply when archiving (a/m/u/f)"));
     }
     match args[0].as_str() {
         "l" | "list" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Normal) }
@@ -11348,17 +11361,241 @@ fn unarchived_entry(
     Ok(None)
 }
 
+/// -dr/-dw: how archived sources are deleted. -dr sends them to
+/// the Recycle Bin / Trash, -dw overwrites their data first.
+/// Both imply deletion after archiving (like -df) and also modify
+/// the m/mf move commands. None = plain delete (-df / m default).
+fn delete_mode() -> Option<String> {
+    env::var("RUSTAR_DELETE_MODE").ok().filter(|v| v == "recycle" || v == "wipe")
+}
+
+/// Percent-encode an absolute path for a freedesktop .trashinfo
+/// Path= line (unreserved bytes and '/' stay literal).
+#[cfg(unix)]
+fn trash_path_encode(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// -dr on Unix: freedesktop Trash ($XDG_DATA_HOME/Trash or
+/// ~/.local/share/Trash) with files/ + info/*.trashinfo, unique
+/// names on collision, copy fallback across filesystems. The
+/// source is removed only after the trash copy is in place.
+#[cfg(unix)]
+fn recycle_file(path: &Path) -> io::Result<()> {
+    let data_home = match env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(v) => PathBuf::from(v),
+        None => {
+            let home = env::var_os("HOME").filter(|v| !v.is_empty()).ok_or_else(|| {
+                bad("-dr: neither XDG_DATA_HOME nor HOME is set; cannot find the Trash")
+            })?;
+            PathBuf::from(home).join(".local/share")
+        }
+    };
+    let files_dir = data_home.join("Trash/files");
+    let info_dir = data_home.join("Trash/info");
+    fs::create_dir_all(&files_dir)?;
+    fs::create_dir_all(&info_dir)?;
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "file".to_string());
+    let abs = canonical_or_abs(path);
+    let (y, mo, d, h, mi, s) = civil_parts(now_unix());
+    let info_text = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}\n",
+        trash_path_encode(&abs)
+    );
+    // Claim a unique name via create_new on the .trashinfo file.
+    let mut name = base.clone();
+    let mut n = 0u32;
+    let info_path = loop {
+        let candidate = info_dir.join(format!("{name}.trashinfo"));
+        if !files_dir.join(&name).exists() && !files_dir.join(&name).is_symlink() {
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(mut f) => {
+                    f.write_all(info_text.as_bytes())?;
+                    break candidate;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        n += 1;
+        if n > 9999 {
+            return Err(bad("-dr: too many same-named files already in the Trash"));
+        }
+        name = format!("{base}.{n}");
+    };
+    let dest = files_dir.join(&name);
+    let moved = fs::rename(path, &dest).or_else(|_| {
+        // Cross-filesystem: copy (following no links: a symlink is
+        // recreated as a symlink), then remove the source.
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(path)?;
+            std::os::unix::fs::symlink(&target, &dest)?;
+        } else {
+            fs::copy(path, &dest)?;
+        }
+        fs::remove_file(path)
+    });
+    if let Err(e) = moved {
+        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_file(&info_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// -dr on Windows: shell Recycle Bin via SHFileOperationW with
+/// FOF_ALLOWUNDO. Declared directly to avoid depending on which
+/// windows-crate features are enabled.
+#[cfg(windows)]
+fn recycle_file(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: *mut core::ffi::c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut core::ffi::c_void,
+        lpsz_progress_title: *const u16,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(op: *mut ShFileOpStructW) -> i32;
+    }
+    const FO_DELETE: u32 = 0x0003;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+    let abs = canonical_or_abs(path);
+    // pFrom is a double-null-terminated list of paths.
+    let mut from: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    from.push(0);
+    from.push(0);
+    let mut op = ShFileOpStructW {
+        hwnd: std::ptr::null_mut(),
+        w_func: FO_DELETE,
+        p_from: from.as_ptr(),
+        p_to: std::ptr::null(),
+        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        f_any_operations_aborted: 0,
+        h_name_mappings: std::ptr::null_mut(),
+        lpsz_progress_title: std::ptr::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.f_any_operations_aborted != 0 {
+        return Err(bad(&format!(
+            "-dr: Recycle Bin refused {} (shell error {rc})",
+            path.display()
+        )));
+    }
+    if path.exists() || path.is_symlink() {
+        return Err(bad(&format!("-dr: {} is still present after recycling", path.display())));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn recycle_file(_path: &Path) -> io::Result<()> {
+    Err(bad("-dr (Recycle Bin) is not supported on this platform; source kept"))
+}
+
+/// -dw: overwrite a regular file's data (zero, 0xFF, random
+/// passes, each flushed to disk), truncate, then delete. A
+/// symlink is unlinked only, never followed, so its target is
+/// untouched. A multiply-hard-linked file is unlinked only with
+/// a warning: wiping through one name would destroy the data
+/// still reachable through the others. If overwriting fails the
+/// file is kept (possibly partially wiped) and the error is
+/// reported, never silently plain-deleted as if wiped.
+fn wipe_file(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return fs::remove_file(path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            eprintln!(
+                "warning: {} has {} hard links; unlinking this name only, data kept via the others (-dw)",
+                path.display(),
+                meta.nlink()
+            );
+            return fs::remove_file(path);
+        }
+    }
+    // A read-only file must become writable to be wiped.
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(perms.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms)?;
+    }
+    let len = meta.len();
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    for pass in 0..3 {
+        file.seek(SeekFrom::Start(0))?;
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = remaining.min(buf.len() as u64) as usize;
+            match pass {
+                0 => buf[..chunk].fill(0),
+                1 => buf[..chunk].fill(0xFF),
+                _ => getrandom::fill(&mut buf[..chunk]).map_err(io::Error::other)?,
+            }
+            file.write_all(&buf[..chunk])?;
+            remaining -= chunk as u64;
+        }
+        file.sync_all()?;
+    }
+    file.set_len(0)?;
+    file.sync_all()?;
+    drop(file);
+    fs::remove_file(path)
+}
+
 /// Delete collected sources (files, then now-empty folders deepest
 /// first). Only called after verification; the archive itself is
-/// never a collected entry and is guarded again here.
+/// never a collected entry and is guarded again here. -dr sends
+/// files to the Recycle Bin/Trash, -dw wipes them first; folders
+/// (empty by then) are removed plainly in every mode.
 fn delete_collected_sources(archive: &Path, collected: &[CollectEntry]) -> usize {
     let archive_abs = canonical_or_abs(archive);
+    let mode = delete_mode();
     let mut deleted = 0usize;
     for entry in collected.iter().filter(|e| !e.is_dir) {
         if canonical_or_abs(&entry.disk) == archive_abs {
             continue;
         }
-        match fs::remove_file(&entry.disk) {
+        let result = match mode.as_deref() {
+            Some("recycle") => recycle_file(&entry.disk),
+            Some("wipe") => wipe_file(&entry.disk),
+            _ => fs::remove_file(&entry.disk),
+        };
+        match result {
             Ok(()) => deleted += 1,
             Err(e) => eprintln!("warning: could not delete {}: {e}", entry.disk.display()),
         }
@@ -11373,15 +11610,16 @@ fn delete_collected_sources(archive: &Path, collected: &[CollectEntry]) -> usize
     deleted
 }
 
-/// -df: run an archiving operation, then delete the sources that
-/// verifiably landed in the archive. Without -df, just run it.
+/// -df/-dr/-dw: run an archiving operation, then delete the
+/// sources that verifiably landed in the archive (plainly, to the
+/// Recycle Bin, or wiped). Without any of them, just run it.
 /// Nothing is deleted if archiving or verification fails.
 fn archive_maybe_delete(
     archive: &Path,
     inputs: &[String],
     op: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if !env::var("RUSTAR_DF").is_ok_and(|v| v == "1") {
+    if !env::var("RUSTAR_DF").is_ok_and(|v| v == "1") && delete_mode().is_none() {
         return op();
     }
     let collected = collect_entries(archive, inputs)?;
@@ -11394,7 +11632,12 @@ fn archive_maybe_delete(
         )));
     }
     let deleted = delete_collected_sources(archive, &collected);
-    println!("deleted {deleted} archived files (-df)");
+    let how = match delete_mode().as_deref() {
+        Some("recycle") => "-dr, to Recycle Bin",
+        Some("wipe") => "-dw, wiped",
+        _ => "-df",
+    };
+    println!("deleted {deleted} archived files ({how})");
     Ok(())
 }
 
@@ -14148,6 +14391,64 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("نسخه.txt;1")).unwrap(), "v4");
         assert_eq!(fs::read_to_string(dir.join("نسخه.txt;2")).unwrap(), "v3");
         assert_eq!(fs::read_to_string(dir.join("نسخه.txt;3")).unwrap(), "v2");
+        // -dr/-dw delete modes: wipe removes the file, a symlink is
+        // unlinked without touching its target, recycle lands in
+        // the freedesktop Trash with a .trashinfo (Unix).
+        assert_eq!(delete_mode(), None);
+        env::set_var("RUSTAR_DELETE_MODE", "wipe");
+        assert_eq!(delete_mode().as_deref(), Some("wipe"));
+        env::set_var("RUSTAR_DELETE_MODE", "bogus");
+        assert_eq!(delete_mode(), None);
+        env::remove_var("RUSTAR_DELETE_MODE");
+        let wfile = dir.join("پاک.txt");
+        fs::write(&wfile, vec![b'x'; 100_000]).unwrap();
+        wipe_file(&wfile).unwrap();
+        assert!(!wfile.exists());
+        #[cfg(unix)]
+        {
+            let target = dir.join("هدف-پاک.txt");
+            fs::write(&target, "keep me").unwrap();
+            let link = dir.join("پیوند-پاک.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            wipe_file(&link).unwrap();
+            assert!(!link.is_symlink());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+            // Multiply-hard-linked: unlink only, data survives.
+            let hard = dir.join("سخت-پاک.txt");
+            fs::hard_link(&target, &hard).unwrap();
+            wipe_file(&hard).unwrap();
+            assert!(!hard.exists());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+            assert_eq!(
+                trash_path_encode(Path::new("/tmp/سلام دنیا.txt")),
+                "/tmp/%D8%B3%D9%84%D8%A7%D9%85%20%D8%AF%D9%86%DB%8C%D8%A7.txt"
+            );
+            let xdg = dir.join("xdg");
+            env::set_var("XDG_DATA_HOME", &xdg);
+            let rfile = dir.join("بازیافت.txt");
+            fs::write(&rfile, "recycle me").unwrap();
+            recycle_file(&rfile).unwrap();
+            assert!(!rfile.exists());
+            assert_eq!(
+                fs::read_to_string(xdg.join("Trash/files/بازیافت.txt")).unwrap(),
+                "recycle me"
+            );
+            let info = fs::read_to_string(xdg.join("Trash/info/بازیافت.txt.trashinfo")).unwrap();
+            assert!(info.starts_with("[Trash Info]\nPath=/"), "{info}");
+            assert!(info.contains("DeletionDate="), "{info}");
+            // Same name again: unique .1 slot, first copy untouched.
+            fs::write(&rfile, "second").unwrap();
+            recycle_file(&rfile).unwrap();
+            assert_eq!(
+                fs::read_to_string(xdg.join("Trash/files/بازیافت.txt.1")).unwrap(),
+                "second"
+            );
+            assert_eq!(
+                fs::read_to_string(xdg.join("Trash/files/بازیافت.txt")).unwrap(),
+                "recycle me"
+            );
+            env::remove_var("XDG_DATA_HOME");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
