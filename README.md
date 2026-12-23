@@ -183,6 +183,19 @@ uncompressed contents plus a combined digest.
   process and returns immediately.
 - Security info: `-oi[0-4]` saves file permissions on archiving and
   restores them on extraction.
+- NTFS streams: `-os` saves named alternate data streams as
+  `file:stream` entries (ZIP/RAR) and restores them on extraction
+  with `-os`. Windows only, refused loudly elsewhere; stream
+  entries without `-os` stay refused as unsafe names.
+- Owner/group: `-ow` saves the Unix uid/gid (ZIP 0x7875 extra,
+  TAR header) and restores it with chown on extraction; a chown
+  failure is reported, never faked. ZIP/TAR only.
+- SFX options: `--sfx-title=`, `--sfx-text=` (`\n` breaks),
+  `--sfx-path=`, `--sfx-setup=`, `--sfx-silent`,
+  `--sfx-overwrite=ask|overwrite|skip` store an SFX script in the
+  payload comment; running the SFX honors it (title/text print to
+  the console, there is no graphical dialog, license/icon/shortcut
+  commands or TempMode in the stub).
 
 ## License and assets
 
