@@ -20,6 +20,12 @@ version metadata all identify the product as RustRAR.
   `d` delete, `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`,
   `scan` (run configured `scan_cmd` per extracted file, `%f` = path),
   `lock`/`unlock` (ZIP comment marker; modification commands refuse).
+  Password manager: `passwords list|add <name>|delete <name>|change-master`
+  stores named archive passwords in an encrypted vault beside the
+  config (PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC, master password
+  from `RUSTAR_MASTER_PASSWORD` or stdin, saved password from
+  `RUSTAR_SAVED_PASSWORD` or stdin, never argv); use one with
+  `-pm<name>`. GUI: Options > Password manager.
   Options: `-p<password>` (ZIP AES-256, 7z AES-256; tar refuses),
   `-0`..`-9` compression level (0 = store), `-f`/`--force` overwrite,
   `--method store|deflate|bzip2|xz|zstd|lzma2` where the format supports
@@ -214,4 +220,4 @@ and branding
 text say RustRAR throughout. The vendored UnRAR source under
 `vendor/` keeps its own license and attribution.
 
-Version 5.0.0.
+Version 6.0.0.

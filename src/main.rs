@@ -3,7 +3,13 @@
 //! public Rust crates implementing the open format specifications,
 //! plus the vendored UnRAR source for RAR extraction (its own license).
 
+mod passwords;
 mod rar5_compress;
+pub use passwords::{
+    master_from_env_or_stdin, passwords_cmd, vault_add, vault_change_master, vault_delete,
+    vault_exists, vault_get, vault_list, vault_path,
+};
+
 #[cfg(not(windows))]
 mod gui;
 #[cfg(windows)]
@@ -341,6 +347,7 @@ fn usage() {
         ("op<path>", "Set output path for extracted files"),
         ("or", "Rename files automatically"),
         ("p[password]", "Set password"),
+        ("pm<name>", "Use saved password <name> from the password manager (passwords list|add|delete)"),
         ("r[-]", "Recurse subdirectories [-r- disables]"),
         ("ri<p>[:<s>]", "Set priority (0-lowest..1-normal..15-highest) and sleep ms"),
         ("rr[N]", "Add data recovery record"),
@@ -2805,6 +2812,17 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_OVERWRITE", "skip");
         } else if a == "-or" {
             env::set_var("RUSTAR_OVERWRITE", "rename");
+        } else if let Some(name) = a.strip_prefix("-pm") {
+            // -pm<name>: use a saved password from the password
+            // manager. Master password from RUSTAR_MASTER_PASSWORD
+            // or stdin; wrong master fails closed before any work.
+            if name.is_empty() {
+                return Err(bad("-pm needs a saved-password name, e.g. -pmwork"));
+            }
+            let master = master_from_env_or_stdin()?;
+            let saved = vault_get(&master, name)?;
+            env::set_var("RUSTAR_HP", "0");
+            set_password(Some(saved));
         } else if let Some(pw) = a.strip_prefix("-p") {
             if pw.is_empty() {
                 return Err(bad("-p needs a password, e.g. -p<password>"));
@@ -3158,6 +3176,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "cat" | "p" => { exact(2)?; cat_entry(Path::new(req(args, 1)?), req(args, 2)?) }
         "config" => config_cmd(args),
         "profile" => profile_cmd(args),
+        "passwords" => passwords_cmd(args),
         "sign" => { exact(1)?; sign_archive(Path::new(req(args, 1)?)) }
         "verify" => { exact(1)?; verify_archive(Path::new(req(args, 1)?)) }
         "estimate" => {

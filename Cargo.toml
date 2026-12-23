@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "rustrar"
-version = "5.0.0"
+version = "6.0.0"
 edition = "2021"
 description = "RustRAR archive manager"
 license = "MIT"
@@ -24,6 +24,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # WinZip AES-256 for ZIP LZMA entries (zip crate cannot write LZMA).
 aes = "0.8"
 sha1 = "0.10"
+# Password-manager vault: PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC
+# (sha2 already in Cargo.lock as a transitive dependency).
+sha2 = "0.10"
 hmac = "0.12"
 getrandom = "0.3"
 
