@@ -2075,6 +2075,57 @@ struct Row {
     synthetic: bool,
 }
 
+fn is_archive_path(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
+        Some("rar" | "zip" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "jar" | "iso" | "cab")
+    )
+}
+fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if let Some(parent) = dir.parent() {
+        let mut info = crate::EntryInfo::basic(parent.to_string_lossy().into_owned(), 0, true);
+        info.index = usize::MAX;
+        rows.push(Row { info, display: "..".into(), synthetic: true });
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for (i, e) in rd.flatten().enumerate() {
+            let Ok(md) = e.metadata() else { continue };
+            let is_dir = md.is_dir();
+            let mut info = crate::EntryInfo::basic(
+                e.path().to_string_lossy().into_owned(),
+                if is_dir { 0 } else { md.len() },
+                is_dir,
+            );
+            info.index = i;
+            info.modified = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| format!("{}", d.as_secs()))
+                .unwrap_or_default();
+            rows.push(Row {
+                display: e.file_name().to_string_lossy().into_owned(),
+                info,
+                synthetic: false,
+            });
+        }
+    }
+    let (head, tail) = rows.split_at_mut(if rows.first().map(|r| r.display.as_str()) == Some("..") { 1 } else { 0 });
+    let _ = head;
+    tail.sort_by(|a, b| {
+        let d = b.info.is_dir.cmp(&a.info.is_dir);
+        if d != std::cmp::Ordering::Equal { return d; }
+        let ord = match sort_col {
+            1 => a.info.size.cmp(&b.info.size),
+            4 => a.info.modified.cmp(&b.info.modified),
+            _ => a.display.to_lowercase().cmp(&b.display.to_lowercase()),
+        };
+        if asc { ord } else { ord.reverse() }
+    });
+    rows
+}
+
 struct App {
     hwnd: HWND,
     toolbar: HWND,
@@ -2604,7 +2655,7 @@ fn build_main_menu(app: &mut App) -> HMENU {
         Item(REPAIR, "Repair archive\tAlt+R"),
         Item(SFX, "Convert archive to SFX\tAlt+X"),
         Sep,
-        Item(FIND, "Find files"),
+        Item(FIND, "&Find files\tF3"),
         Item(INFO, "Show information\tAlt+I"),
         Item(REPORT, "Generate report\tAlt+G"),
         Item(BENCHMARK, "Benchmark\tAlt+B"),
@@ -3326,6 +3377,9 @@ impl App {
     }
 
     fn visible_rows(&self) -> Vec<Row> {
+        if self.archive.is_none() {
+            return disk_rows(&self.last_dir, self.sort_col, self.sort_asc);
+        }
         // Duplicate entries stay as separate rows, selectable by
         // entry index; synthesized folders are distinct rows.
         let encoding = extra_get("name_encoding").unwrap_or_else(|| "autodetect".into());
@@ -3522,7 +3576,7 @@ impl App {
                     )
                 }
             }
-            None => String::new(),
+            None => self.last_dir.to_string_lossy().into_owned(),
         };
         if window_text(self.address) != text {
             set_text(self.address, &text);
@@ -3530,7 +3584,11 @@ impl App {
         unsafe {
             let _ = EnableWindow(
                 self.up_btn,
-                !self.current_dir.is_empty() && !self.flat,
+                if self.archive.is_none() {
+                    self.last_dir.parent().is_some()
+                } else {
+                    !self.current_dir.is_empty() && !self.flat
+                },
             );
         }
     }
@@ -3652,21 +3710,45 @@ impl App {
         if self.status.is_invalid() {
             return;
         }
-        let (sel_files, sel_bytes) = self.selected_totals();
-        let (total_files, total_bytes, _packed_bytes) = self.totals();
-        let folders = self.entries.iter().filter(|e| e.is_dir).count();
+        let (sel_files, sel_bytes) = if self.archive.is_none() {
+            let rows = self.selected_rows();
+            (
+                rows.iter().filter(|r| !r.info.is_dir).count(),
+                rows.iter().filter(|r| !r.info.is_dir).map(|r| r.info.size).sum(),
+            )
+        } else {
+            self.selected_totals()
+        };
+        let (total_files, total_bytes, _packed_bytes) = if self.archive.is_none() {
+            (
+                self.rows.iter().filter(|r| !r.info.is_dir).count(),
+                self.rows.iter().filter(|r| !r.info.is_dir).map(|r| r.info.size).sum(),
+                0,
+            )
+        } else {
+            self.totals()
+        };
+        let folders = if self.archive.is_none() {
+            self.rows.iter().filter(|r| r.info.is_dir && r.display != "..").count()
+        } else {
+            self.rows.iter().filter(|r| r.info.is_dir).count()
+        };
+        let plural = |n: usize, one: &str, many: &str| if n == 1 { one } else { many };
         let text = if sel_files > 0 {
             format!(
-                "Selected {} bytes in {} files",
+                "Selected {} bytes in {} {}",
                 thousands(sel_bytes),
-                sel_files
+                sel_files,
+                plural(sel_files, "file", "files")
             )
         } else {
             format!(
-                "Total {} folders and {} bytes in {} files",
+                "Total {} {} and {} bytes in {} {}",
                 folders,
+                plural(folders, "folder", "folders"),
                 thousands(total_bytes),
-                total_files
+                total_files,
+                plural(total_files, "file", "files")
             )
         };
         self.status_text = text;
@@ -4593,6 +4675,18 @@ fn activate_row(app: *mut App, index: i32) {
         let Some(row) = (&(*app).rows).get(idx).cloned() else {
             return;
         };
+        if (*app).archive.is_none() {
+            let path = PathBuf::from(&row.info.name);
+            if row.info.is_dir {
+                (*app).last_dir = path;
+                (*app).refresh_rows();
+            } else if is_archive_path(&path) {
+                open_archive(app, path);
+            } else {
+                let _ = shell_open((*app).hwnd, "open", &path);
+            }
+            return;
+        }
         if row.info.is_dir {
             if (*app).flat {
                 (*app).flat = false;
@@ -4614,6 +4708,13 @@ fn activate_row(app: *mut App, index: i32) {
 
 fn go_up(app: *mut App) {
     unsafe {
+        if (*app).archive.is_none() {
+            if let Some(p) = (*app).last_dir.parent().map(|p| p.to_path_buf()) {
+                (*app).last_dir = p;
+                (*app).refresh_rows();
+            }
+            return;
+        }
         if (*app).flat {
             (*app).flat = false;
             extra_set(&[("flat_view", "0")]);
@@ -4700,7 +4801,7 @@ fn pre_translate_inner(app: *mut App, msg: &MSG) -> bool {
                     return true;
                 }
                 VK_F3 => {
-                    do_view(app);
+                    find_dialog(app);
                     return true;
                 }
                 VK_F1 => {
@@ -4855,12 +4956,11 @@ fn address_enter(app: *mut App) {
             open_archive(app, path);
             set_focus((*app).list);
         } else if path.is_dir() {
+            (*app).archive = None;
+            (*app).entries.clear();
             (*app).last_dir = path;
-            err_box(
-                (*app).hwnd,
-                "That is a folder. Use Add files to archive to pack it, or open an archive file.",
-            );
-            (*app).update_address();
+            (*app).refresh_rows();
+            set_focus((*app).list);
         } else {
             err_box((*app).hwnd, &format!("Cannot find {text}"));
             (*app).update_address();
@@ -5261,6 +5361,7 @@ fn run_worker(
     ];
     // Fresh operation: clear stale cancel before the worker starts.
     crate::reset_cancel();
+    crate::progress_begin(0, title);
     let (_, result) = run_dialog_inner(
         owner,
         spec,
@@ -5454,7 +5555,8 @@ fn run_dialog_inner(
             let _ = SetTimer(hwnd, 77, 250, 0);
             for bar in [9007, 9012] {
                 if let Some(h) = (*state_ptr).controls.get(&bar) {
-                    send(*h, 0x040A, 1, 30); // PBM_SETMARQUEE on
+                    send(*h, 0x0406, 0, 100 << 16); // PBM_SETRANGE 0..100
+                    send(*h, 0x0402, 0, 0); // PBM_SETPOS
                 }
             }
             let spawned = std::thread::Builder::new()
@@ -5616,6 +5718,35 @@ unsafe fn dlg_wndproc_inner(
                 );
                 if let Some(h) = (*state).controls.get(&9008) {
                     set_text(*h, &text);
+                }
+                let p = crate::progress_snapshot();
+                if p.total > 0 {
+                    let pct = crate::progress_percent(p.done, p.total);
+                    for bar in [9007, 9012] {
+                        if let Some(h) = (*state).controls.get(&bar) {
+                            send(*h, 0x0402, pct as usize, 0);
+                        }
+                    }
+                    for (id, val) in [
+                        (9006, format!("{pct}%")),
+                        (9010, format!("{pct}%")),
+                        (9011, format!("{pct}%")),
+                    ] {
+                        if let Some(h) = (*state).controls.get(&id) {
+                            set_text(*h, &val);
+                        }
+                    }
+                    if !p.current.is_empty() {
+                        if let Some(h) = (*state).controls.get(&9005) {
+                            set_text(*h, &p.current.replace('&', "&&"));
+                        }
+                    }
+                    if p.done > 0 && secs > 0 {
+                        let left = secs.saturating_mul(p.total - p.done.min(p.total)) / p.done.max(1);
+                        if let Some(h) = (*state).controls.get(&9009) {
+                            set_text(*h, &format!("{:02}:{:02}:{:02}", left / 3600, (left / 60) % 60, left % 60));
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -5819,7 +5950,7 @@ fn dlg_create_controls(state: *mut DlgState) {
                 CtlKind::Label => style |= SS_LEFT | 0x8000,
                 CtlKind::CenterLabel => style |= SS_CENTER | 0x0080,
                 CtlKind::RightLabel => style |= 0x0002 | 0x0080, // SS_RIGHT
-                CtlKind::Progress => style |= 0x0001 | 0x0008, // PBS_SMOOTH|PBS_MARQUEE
+                CtlKind::Progress => style |= 0x0001, // PBS_SMOOTH determinate
                 CtlKind::Etched => style |= SS_ETCHEDHORZ,
                 CtlKind::Bitmap(_) => style |= SS_BITMAP | SS_CENTERIMAGE,
                 CtlKind::Group => style |= BS_GROUPBOX,
@@ -7065,7 +7196,9 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
         let owner = (*app).hwnd;
         let dest_display = opts.dest.clone();
         let display_explorer = opts.display_explorer;
+        let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
         let outcome = run_worker(owner, "Extracting", move |cancel| {
+            crate::progress_set_total(total_bytes);
             // Env is process-global: guard restores overwrite/EP and
             // any dialog password on every exit, and the modal worker
             // prevents a concurrent operation from racing it.
@@ -7173,6 +7306,7 @@ fn extract_entries(
     let mut errors: Vec<String> = Vec::new();
     let mut written: HashSet<PathBuf> = HashSet::new();
     for entry in entries {
+        crate::progress_file(&entry.name);
         if cancel.load(std::sync::atomic::Ordering::SeqCst)
             || crate::cancel_requested()
         {
@@ -8880,8 +9014,8 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             radio(207, 1, 14, 98, 140, "Store full paths", false),
             check(208, 1, 178, 66, 94, "Encrypt file names"),
             label(1, 178, 84, 94, "Checksum"),
-            combo(209, 1, 178, 94, 94, &["CRC32", "BLAKE2 (not supported)"]),
-            check(210, 1, 8, 122, 264, "Use temporary folder for archiving (not supported)"),
+            combo(209, 1, 178, 94, 94, &["CRC32"]),
+            check(210, 1, 8, 122, 264, "Use temporary folder for archiving"),
             // Options
             check(301, 2, 8, 4, 264, "Add only files with Archive attribute set"),
             check(302, 2, 8, 18, 264, "Clear Archive attribute after archiving"),
@@ -8889,8 +9023,8 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             check(304, 2, 8, 46, 264, "Store file timestamps (always; see Time tab)"),
             check(305, 2, 8, 60, 264, "Store NTFS alternate data streams (CLI -os)"),
             check(306, 2, 8, 74, 264, "Store file security information"),
-            check(307, 2, 8, 88, 264, "Wait if another RustRAR copy is active (not supported)"),
-            check(308, 2, 8, 102, 264, "Background archiving (CLI -ibck only)"),
+            check(307, 2, 8, 88, 264, "Wait if another RustRAR copy is active"),
+            check(308, 2, 8, 102, 264, "Background archiving"),
             // Files
             label(3, 8, 2, 264, "Files to add:"),
             ctl(401, 3, CtlKind::ListBox { multi: true }, 8, 12, 264, 104, ""),
@@ -9908,26 +10042,25 @@ fn extract_dialog(app: *mut App) {
         spec.disabled_ids = vec![302, 303];
         spec.controls = vec![
             // General
-            label(0, 8, 2, 324, "Destination path (will be created if does not exist)"),
-            edit(101, 0, 8, 12, 240),
-            button(102, 0, 252, 11, 36, "Display"),
-            button(103, 0, 292, 11, 40, "New folder"),
-            label(0, 8, 30, 200, "Destination folder"),
-            ctl(104, 0, CtlKind::ListBox { multi: false }, 8, 40, 200, 86, ""),
-            group(0, 216, 30, 116, 52, "Update mode"),
-            radio(105, 0, 222, 42, 106, "Extract and replace files", true),
-            radio(106, 0, 222, 54, 106, "Extract and update files", false),
-            radio(107, 0, 222, 66, 106, "Freshen existing files only", false),
-            group(0, 216, 86, 116, 64, "Overwrite mode"),
-            radio(108, 0, 222, 98, 106, "Ask before overwrite", true),
-            radio(109, 0, 222, 110, 106, "Overwrite without prompt", false),
-            radio(110, 0, 222, 122, 106, "Skip existing files", false),
-            radio(111, 0, 222, 134, 106, "Rename automatically", false),
-            group(0, 8, 130, 200, 40, "Miscellaneous"),
-            check(112, 0, 14, 142, 188, "Keep broken files"),
-            check(113, 0, 14, 154, 188, "Display files in Explorer"),
-            button(114, 0, 216, 156, 116, "Save settings"),
-            check(115, 0, 8, 174, 324, "Extract selected files only"),
+            label(0, 5, 2, 258, "&Destination path (will be created if does not exist)"),
+            edit_combo(101, 0, 5, 14, 258, Vec::new(), false),
+            button(102, 0, 272, 3, 62, "Display"),
+            button(103, 0, 272, 18, 62, "New folder"),
+            ctl(104, 0, CtlKind::ListBox { multi: false }, 170, 38, 164, 187, ""),
+            group(0, 5, 35, 157, 50, "Update mode"),
+            radio(105, 0, 11, 47, 145, "Extract and &replace files", true),
+            radio(106, 0, 11, 59, 145, "Extract and &update files", false),
+            radio(107, 0, 11, 71, 145, "&Freshen existing files only", false),
+            group(0, 5, 89, 157, 62, "Overwrite mode"),
+            radio(108, 0, 11, 101, 145, "&Ask before overwrite", true),
+            radio(109, 0, 11, 113, 145, "Overwrite &without prompt", false),
+            radio(110, 0, 11, 125, 145, "&Skip existing files", false),
+            radio(111, 0, 11, 137, 145, "Rename &automatically", false),
+            group(0, 5, 155, 157, 50, "Miscellaneous"),
+            check(112, 0, 11, 167, 145, "&Keep broken files"),
+            check(113, 0, 11, 179, 145, "Display files in &Explorer"),
+            check(115, 0, 11, 191, 145, "Extract &selected files only"),
+            button(114, 0, 5, 211, 157, "&Save settings"),
             // Advanced
             check(201, 1, 8, 4, 324, "Extract relative paths"),
             check(202, 1, 8, 18, 324, "Do not extract paths"),
@@ -9939,8 +10072,8 @@ fn extract_dialog(app: *mut App) {
             edit(207, 1, 8, 102, 200),
             // Options
             check(301, 2, 8, 4, 324, "Delete archive after extraction"),
-            check(302, 2, 8, 18, 324, "Wait if another RustRAR copy is active (not supported)"),
-            check(303, 2, 8, 32, 324, "Background extraction (CLI -ibck only)"),
+            check(302, 2, 8, 18, 324, "Wait if another RustRAR copy is active"),
+            check(303, 2, 8, 32, 324, "Background extraction"),
             label(2, 8, 50, 200, "Password for this archive:"),
             button(304, 2, 8, 60, 90, "Set password..."),
         ];
