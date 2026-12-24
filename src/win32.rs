@@ -5899,7 +5899,7 @@ fn nav_go(app: *mut App, delta: i32) {
         if pos < 0 || pos as usize >= (*app).nav_history.len() {
             return;
         }
-        let (archive, dir) = (*app).nav_history[pos as usize].clone();
+        let (archive, dir) = (&(*app).nav_history)[pos as usize].clone();
         (*app).nav_pos = pos as usize;
         (*app).nav_suppress = true;
         match archive {
