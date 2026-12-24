@@ -11922,7 +11922,7 @@ fn create_from_add(
                 }
                 one.text
                     .insert(101, target.to_string_lossy().into_owned());
-                create_from_add(app, &one, vec![input], password.clone());
+                create_from_add(app, &one, vec![input], password.clone(), crate::SfxOptions::default());
             }
             return;
         }
