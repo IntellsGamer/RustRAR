@@ -345,6 +345,7 @@ fn usage() {
     println!("Usage:     rar <command> -<switch 1> -<switch N> <archive> <files...>");
     println!("               <@listfiles...> <path_to_extract\\>");
     println!("               RAR5 creation (.rar, methods -m0 store to -m5 best, -p/-hp encryption);");
+    println!("               -hp header encryption is honored for .rar and .7z");
     println!("<Commands>");
     for (c, d) in [
         ("a", "Add files to archive"),
@@ -362,8 +363,8 @@ fn usage() {
         ("r", "Repair archive"),
         ("rc", "Reconstruct missing volumes"),
         ("rn", "Rename archived files"),
-        ("rr[N]", "Add data recovery record"),
-        ("rv[N]", "Create recovery volumes"),
+        ("rr[N]", "Add data recovery record (N percent, 0-1000)"),
+        ("rv[N[%]]", "Create recovery volumes (N count, or N% of the volume set)"),
         ("s[name|-]", "Convert archive to or from SFX"),
         ("t", "Test archive files"),
         ("u", "Update files in archive"),
@@ -425,6 +426,7 @@ fn usage() {
         ("kb", "Keep broken extracted files"),
         ("m<0..5>", "Set compression level (0-store...3-default...5-maximal)"),
         ("md<size>", "Set dictionary size"),
+        ("mes", "Skip encrypted files when extracting"),
         ("ms<list>", "Specify file types to store (e.g. -ms*.jpg;*.png)"),
         ("mt<threads>", "Set the number of threads"),
         ("n<mask>", "Include only files matching mask (@file = list)"),
@@ -440,8 +442,8 @@ fn usage() {
         ("pm<name>", "Use saved password <name> from the password manager (passwords list|add|delete)"),
         ("r[-]", "Recurse subdirectories [-r- disables]"),
         ("ri<p>[:<s>]", "Set priority (0-lowest..1-normal..15-highest) and sleep ms"),
-        ("rr[N]", "Add data recovery record"),
-        ("rv[N]", "Create recovery volumes (.rev) after archiving"),
+        ("rr[N]", "Add data recovery record (N percent, 0-1000)"),
+        ("rv[N[%]]", "Create recovery volumes (.rev) after archiving (N count, or N% of the volume set)"),
         ("s[=<par>]", "Create solid archive [e=group by extension, N=files per block]"),
         ("se", "Solid groups by extension"),
         ("sc<chr>[obj]", "Specify character set [U-UTF16,F-UTF8,A-ANSI] for [g-log,l-list,c-comment]"),
@@ -791,10 +793,55 @@ pub fn parse_size(s: &str) -> io::Result<u64> {
     Ok(bytes)
 }
 
-/// -hp: encrypt file data AND headers (names). Only 7z creation can
-/// honor this here; zip/rar/tar refuse clearly instead of faking it.
+/// -hp: encrypt file data AND headers (names). RAR and 7z creation
+/// honor this; ZIP (data-only AES) and TAR refuse clearly instead
+/// of faking it.
 pub fn header_encrypt() -> bool {
     env::var("RUSTAR_HP").map(|v| v == "1").unwrap_or(false)
+}
+
+/// -mes: skip encrypted entries when extracting instead of failing
+/// on them (ZIP/RAR entries; 7z encryption is archive-wide).
+pub fn mes_active() -> bool {
+    env::var("RUSTAR_MES").map(|v| v == "1").unwrap_or(false)
+}
+
+/// -rr[N] percent: bare = 5, 0 removes the record, cap 1000
+/// (parity may exceed the archive size tenfold).
+fn rr_percent(spec: &str) -> io::Result<u32> {
+    let pct: u32 = if spec.is_empty() {
+        5
+    } else {
+        spec.parse()
+            .map_err(|_| bad("-rr needs a percent, e.g. -rr5"))?
+    };
+    if pct > 1000 {
+        return Err(bad("-rr percent must be 0-1000"));
+    }
+    Ok(pct)
+}
+
+/// -rv spec -> recovery-volume count: bare = 1, `N` = count,
+/// `N%` = N percent of the volume set (rounded up, at least 1).
+fn rv_count(spec: &str, volumes: usize) -> io::Result<u32> {
+    let count = if spec.is_empty() {
+        1
+    } else if let Some(pct) = spec.strip_suffix('%') {
+        let pct: u32 = pct
+            .parse()
+            .map_err(|_| bad("-rv needs a count or percent, e.g. -rv2 or -rv50%"))?;
+        if pct == 0 || pct > 1000 {
+            return Err(bad("-rv percent must be 1-1000, e.g. -rv50%"));
+        }
+        ((volumes as u64 * pct as u64).div_ceil(100) as u32).max(1)
+    } else {
+        spec.parse()
+            .map_err(|_| bad("-rv needs a count or percent, e.g. -rv2 or -rv50%"))?
+    };
+    if count == 0 || count > 100 {
+        return Err(bad("-rv count must be 1-100, e.g. -rv2"));
+    }
+    Ok(count)
 }
 
 /// -kb: keep broken (partially) extracted files instead of deleting them.
@@ -2668,7 +2715,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-os" | "-ow" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-os" | "-ow" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc" | "-mes"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-rv", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se", "-ai", "-as", "-ds", "-oi", "-pm", "-ad", "-ed", "-tk", "-ep4", "-ht", "-lim", "-log", "-mc", "-me", "-om", "-af", "-cp", "-ma", "-qo", "-r0", "-sv", "-da", "-oni", "-vd", "-am", "-e", "--sfx-"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -2790,29 +2837,22 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
             env::set_var("RUSTAR_THREADS", n.to_string());
         } else if let Some(pct) = a.strip_prefix("-rr") {
-            // -rr[N]: add recovery record, N percent (default 5, 0 removes)
-            let pct: u32 = if pct.is_empty() {
-                5
-            } else {
-                pct.parse().map_err(|_| bad("-rr needs a percent, e.g. -rr5"))?
-            };
-            if pct > 1000 {
-                return Err(bad("-rr percent must be 0-1000"));
-            }
-            env::set_var("RUSTAR_RR", pct.to_string());
+            // -rr[N]: add recovery record, N percent (default 5,
+            // 0 removes, cap 1000).
+            env::set_var("RUSTAR_RR", rr_percent(pct)?.to_string());
         } else if let Some(n) = a.strip_prefix("-rv") {
-            // -rv[N|N%|Np]: recovery volumes, default 10%.
-            if n.is_empty() {
-                env::set_var("RUSTAR_RV_PCT", "10");
-            } else if let Some(p) = n.strip_suffix('%').or_else(|| n.strip_suffix('p')) {
-                let pct: u32 = p.parse().map_err(|_| bad("-rv needs percent, e.g. -rv10%"))?;
-                if pct == 0 || pct > 1000 { return Err(bad("-rv percent must be 1-1000")); }
-                env::set_var("RUSTAR_RV_PCT", pct.to_string());
+            // -rv[N|N%|Np]: recovery volumes (.rev) after archiving,
+            // bare = 10% of the volume set. Percent resolves once
+            // the set exists, so store the spec; validate shape now.
+            let spec = if n.is_empty() {
+                "10%".to_string()
+            } else if let Some(p) = n.strip_suffix('p') {
+                format!("{p}%")
             } else {
-                let count: u32 = n.parse().map_err(|_| bad("-rv needs a count, e.g. -rv2"))?;
-                if count == 0 || count > 1000 { return Err(bad("-rv count must be 1-1000")); }
-                env::set_var("RUSTAR_RV", count.to_string());
-            }
+                n.to_string()
+            };
+            rv_count(&spec, 1)?;
+            env::set_var("RUSTAR_RV", spec);
         } else if let Some(module) = a.strip_prefix("-sfx") {
             env::set_var("RUSTAR_SFX", "1");
             if !module.is_empty() {
@@ -2870,6 +2910,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             } else {
                 set_password(Some(pw.to_string()));
             }
+        } else if a == "-mes" {
+            // Before -m<level>: skip encrypted entries on extract.
+            env::set_var("RUSTAR_MES", "1");
         } else if let Some(list) = a.strip_prefix("-ms") {
             // Bare -ms = default store set.
             let list = if list.is_empty() { "*.jpg;*.jpeg;*.png;*.gif;*.mp3;*.mp4;*.zip;*.rar;*.7z" } else { list };
@@ -3379,13 +3422,13 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     let cmd0 = args[0].as_str();
     if let Some(n) = cmd0.strip_prefix("rr").filter(|n| n.chars().all(|c| c.is_ascii_digit())) {
         exact(1)?;
-        let pct: u32 = if n.is_empty() { 5 } else { n.parse().map_err(|_| bad("rr percent must be 0-50"))? };
-        return rr_cmd(Path::new(req(args, 1)?), pct);
+        return rr_cmd(Path::new(req(args, 1)?), rr_percent(n)?);
     }
-    if let Some(n) = cmd0.strip_prefix("rv").filter(|n| n.chars().all(|c| c.is_ascii_digit())) {
+    if let Some(n) = cmd0.strip_prefix("rv").filter(|n| {
+        n.strip_suffix('%').unwrap_or(n).chars().all(|c| c.is_ascii_digit())
+    }) {
         exact(1)?;
-        let count: u32 = if n.is_empty() { 1 } else { n.parse().map_err(|_| bad("rv needs a count, e.g. rv3"))? };
-        return rv_cmd(Path::new(req(args, 1)?), count);
+        return rv_cmd_spec(Path::new(req(args, 1)?), n);
     }
     if cmd0.starts_with('i') && cmd0.contains('=') {
         exact(1)?;
@@ -3531,7 +3574,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "protect" => {
             exact(2)?;
             let pct: u32 = match args.get(2) {
-                Some(s) => s.trim_end_matches('%').trim_start_matches('-').parse().map_err(|_| bad("percent must be 0-50"))?,
+                Some(s) => rr_percent(s.trim_end_matches('%').trim_start_matches('-'))?,
                 None => 5,
             };
             rr_cmd(Path::new(req(args, 1)?), pct)
@@ -5770,6 +5813,13 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
             for (rec_index, rec) in records.iter().enumerate() {
                 check_cancel()?;
                 let name = rec.name.clone();
+                if mes_active() && !rec.is_dir && (rec.flags & 0x01 != 0 || rec.method == 99) {
+                    // -mes: skip encrypted entries (before claiming
+                    // the target, so a later plain duplicate can win).
+                    println!("skipping encrypted entry {name}");
+                    stats.skipped += 1;
+                    continue;
+                }
                 if !rec.is_dir {
                     if let Ok(t) = target_for(&dest, &name, keep_paths, false) {
                         if !claim_target(&mut seen_targets, &t, &name) {
@@ -6724,7 +6774,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         }
         if is_zip {
             return Err(bad(
-                "-hp cannot encrypt ZIP file names (ZIP AES encrypts data only, names stay visible); use -p<password> for data-only ZIP encryption, or .7z with -hp for encrypted names+data",
+                "-hp cannot encrypt ZIP file names (ZIP AES encrypts data only, names stay visible); use -p<password> for data-only ZIP encryption, or .rar/.7z with -hp for encrypted names+data",
             ));
         }
         if !is_7z && !is_rar {
@@ -6897,11 +6947,11 @@ fn post_create(archive: &Path) -> io::Result<()> {
         convert_to_sfx(archive)?;
     }
     if let Ok(n) = env::var("RUSTAR_RV") {
-        // -rv[N]: recovery volumes over the finished set. With -v the
-        // archive name itself does not exist; point at part 1 (old
-        // -vn naming keeps part 1 at the archive name). After SFX the
-        // .exe is the finished file.
-        let count: u32 = n.parse().unwrap_or(1);
+        // -rv[N[%]]: recovery volumes over the finished set. With -v
+        // the archive name itself does not exist; point at part 1
+        // (old -vn naming keeps part 1 at the archive name). After
+        // SFX the .exe is the finished file. A percent spec resolves
+        // against the finished set's volume count in rv_cmd_spec.
         let exe = archive.with_extension("exe");
         let target = if volume_size().is_some() {
             first_volume_path(archive)
@@ -6910,7 +6960,7 @@ fn post_create(archive: &Path) -> io::Result<()> {
         } else {
             archive.to_path_buf()
         };
-        rv_cmd(&target, count)?;
+        rv_cmd_spec(&target, &n)?;
     }
     if let Ok(addr) = env::var("RUSTAR_IEML") {
         send_archive_email(archive, &addr)?;
@@ -6992,7 +7042,7 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     }
     validate_create_switches(archive)?;
     if password().is_some() && tar_name {
-        return Err(bad("tar formats cannot be encrypted; use zip or 7z for password protection"));
+        return Err(bad("tar formats cannot be encrypted; use rar, zip or 7z for password protection"));
     }
     if is_rar {
         if let Some(m) = env::var("RUSTAR_METHOD").ok().filter(|m| !m.is_empty() && m != "default") {
@@ -9684,7 +9734,15 @@ fn rar_extract(
                 0,
             ),
         };
-        if is_dir {
+        if mes_active() && !is_dir && entry.is_encrypted() {
+            // -mes: skip encrypted entries instead of failing.
+            println!("skipping encrypted entry {name}");
+            stats.skipped += 1;
+            match header.skip() {
+                Ok(a) => archive = Some(a),
+                Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
+            }
+        } else if is_dir {
             let result = (|| -> io::Result<()> {
                 let target = target_for(dest, &name, keep_paths, true)?;
                 fs::create_dir_all(&target)?;
@@ -10454,8 +10512,8 @@ fn copy_file_prefix(path: &Path, len: u64, out: &mut dyn Write) -> io::Result<u6
 /// stack in either order. Fully streamed: parity lives in a temp
 /// file, not RAM.
 pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
-    if !(1..=50).contains(&percent) {
-        return Err(bad("percent must be 1-50"));
+    if !(1..=1000).contains(&percent) {
+        return Err(bad("percent must be 1-1000"));
     }
     let format = detect(path)?;
     if format != Format::Zip && format != Format::Rar {
@@ -10588,12 +10646,12 @@ fn recovery_info_at(path: &Path, len: u64) -> Option<RecoveryInfo> {
         trailer_crc: u32le(&footer, 44),
     };
     if info.percent == 0
-        || info.percent > 50
+        || info.percent > 1000
         || info.block_size == 0
         || info.block_size > 16 * 1024 * 1024
         || info.num_blocks == 0
         || info.num_parity == 0
-        || info.num_parity > info.num_blocks
+        || info.num_parity as u64 > info.num_blocks as u64 * 10
         || info.orig_len == 0
         || info.orig_len.checked_add(info.trailer_len()) != Some(len)
         || info.num_blocks as u64 != info.orig_len.div_ceil(info.block_size as u64)
@@ -14359,8 +14417,8 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
 
 /// rr[N] command / protect: add a recovery record; rr0 removes it.
 fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
-    if percent > 50 {
-        return Err(bad("rr percent must be 0-50"));
+    if percent > 1000 {
+        return Err(bad("rr percent must be 0-1000"));
     }
     if percent == 0 {
         ensure_unlocked(path)?;
@@ -14406,13 +14464,7 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
     let archive = Path::new(req(args, 1)?);
     for a in &args[2..] {
         if let Some(pct) = a.strip_prefix("-rr") {
-            let pct: u32 = if pct.is_empty() { 5 } else {
-                pct.parse().map_err(|_| bad("-rr needs a percent, e.g. -rr5"))?
-            };
-            if pct > 1000 {
-                return Err(bad("-rr percent must be 0-1000"));
-            }
-            env::set_var("RUSTAR_RR", pct.to_string());
+            env::set_var("RUSTAR_RR", rr_percent(pct)?.to_string());
         } else if a == "-k" {
             env::set_var("RUSTAR_LOCK", "1");
         } else if let Some(file) = a.strip_prefix("-z") {
@@ -16202,6 +16254,13 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(vec![path.to_path_buf()])
 }
 
+/// rv[N[%]] / -rv[N[%]]: resolve a count-or-percent spec against
+/// the existing volume set, then create that many .rev files.
+fn rv_cmd_spec(path: &Path, spec: &str) -> io::Result<()> {
+    let volumes = volume_set_files(path)?.len();
+    rv_cmd(path, rv_count(spec, volumes)?)
+}
+
 fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     if count == 0 || count > 100 {
         return Err(bad("rv count must be 1-100, e.g. rv3"));
@@ -17378,6 +17437,34 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn rr_rv_spec_parsing() {
+        // -rr percent: bare default, 0 removes, cap is 1000.
+        assert_eq!(rr_percent("").unwrap(), 5);
+        assert_eq!(rr_percent("0").unwrap(), 0);
+        assert_eq!(rr_percent("50").unwrap(), 50);
+        assert_eq!(rr_percent("100").unwrap(), 100);
+        assert_eq!(rr_percent("1000").unwrap(), 1000);
+        assert!(rr_percent("1001").is_err());
+        assert!(rr_percent("x").is_err());
+        // -rv count form.
+        assert_eq!(rv_count("", 4).unwrap(), 1);
+        assert_eq!(rv_count("3", 4).unwrap(), 3);
+        assert!(rv_count("0", 4).is_err());
+        assert!(rv_count("101", 4).is_err());
+        // -rv percent form: percent of the volume set, rounded up.
+        assert_eq!(rv_count("50%", 4).unwrap(), 2);
+        assert_eq!(rv_count("50%", 3).unwrap(), 2);
+        assert_eq!(rv_count("1%", 3).unwrap(), 1);
+        assert_eq!(rv_count("100%", 3).unwrap(), 3);
+        assert_eq!(rv_count("200%", 3).unwrap(), 6);
+        assert!(rv_count("0%", 3).is_err());
+        assert!(rv_count("1001%", 3).is_err());
+        assert!(rv_count("500%", 100).is_err()); // 500 > 100 cap
+        assert!(rv_count("%", 3).is_err());
+        assert!(rv_count("x", 3).is_err());
+    }
+
     #[test]
     fn zip64_bomb_actual_bytes_capped() {
         // Declared-small/actual-huge stream: cap stops at limit.
