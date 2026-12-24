@@ -88,10 +88,71 @@ macro_rules! eprintln {
 /// Validate -id<flags>: any of c (copyright), d (done), p
 /// (percentage), q (quiet), at least one, no repeats needed.
 fn parse_id_flags(flags: &str) -> io::Result<()> {
-    if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'c' | 'd' | 'p' | 'q')) {
-        return Err(bad("-id needs flags from c,d,p,q, e.g. -idq"));
+    if flags.is_empty() || !flags.chars().all(|c| matches!(c, 'c' | 'd' | 'p' | 'q' | 'n')) {
+        return Err(bad("-id needs flags from c,d,n,p,q, e.g. -idq"));
     }
     Ok(())
+}
+
+/// RAR exit codes: 0 ok,1 nonfatal,2 fatal,3 checksum,4 locked,
+/// 5 write,6 open,7 usage,8 memory,9 create,10 no match,
+/// 11 password,12 read,13 bad archive,14 delete,15 limit,255 stopped.
+fn exit_code_for(e: &io::Error) -> u8 {
+    let m = e.to_string().to_ascii_lowercase();
+    let has = |p: &[&str]| p.iter().any(|x| m.contains(x));
+    if has(&["cancel", "stopped", "interrupted", "user abort"]) { 255 }
+    else if has(&["wrong password", "bad password", "password required", "password is incorrect", "decrypt"]) { 11 }
+    else if has(&["locked archive", "archive is locked", "is locked"]) { 4 }
+    else if has(&["crc", "checksum", "hash mismatch"]) { 3 }
+    else if has(&["limit exceeded", "user limit", "-lim"]) { 15 }
+    else if has(&["out of memory", "memory limit", "allocation"]) { 8 }
+    else if has(&["no files", "no matching", "not found in archive", "no such entry", "nothing to"]) { 10 }
+    else if has(&["unknown switch", "unknown command", "needs a", "needs an", "too many arguments", "bad switch", "bad compression", "must be", "only applies", "cannot be combined", "usage"]) { 7 }
+    else if has(&["bad archive", "corrupt", "not an archive", "invalid archive", "truncated", "unexpected end"]) { 13 }
+    else if e.kind() == io::ErrorKind::NotFound { 6 }
+    else if has(&["create", "creating"]) { 9 }
+    else if has(&["delete", "deleting", "remove"]) { 14 }
+    else if has(&["write", "writing"]) { 5 }
+    else if has(&["read", "reading"]) { 12 }
+    else if has(&["open", "opening"]) { 6 }
+    else if e.kind() == io::ErrorKind::InvalidInput { 7 }
+    else { 2 }
+}
+
+/// RAR -v size: no unit=1000s, K=1000s,k=KiB,M=millions,m=MiB,
+/// G=10^9,g=GiB,T=10^12,t=TiB, decimals allowed.
+fn parse_volume_size(s: &str) -> io::Result<u64> {
+    let s = s.trim();
+    let (num, mult): (&str, f64) = match s.chars().last() {
+        Some('B') => (&s[..s.len()-1], 1.0),
+        Some('b') => (&s[..s.len()-1], 512.0),
+        Some('K') => (&s[..s.len()-1], 1_000.0),
+        Some('k') => (&s[..s.len()-1], 1024.0),
+        Some('M') => (&s[..s.len()-1], 1_000_000.0),
+        Some('m') => (&s[..s.len()-1], 1048576.0),
+        Some('G') => (&s[..s.len()-1], 1e9),
+        Some('g') => (&s[..s.len()-1], 1073741824.0),
+        Some('T') => (&s[..s.len()-1], 1e12),
+        Some('t') => (&s[..s.len()-1], 1099511627776.0),
+        _ => (s, 1000.0),
+    };
+    let n: f64 = num.parse().map_err(|_| bad(&format!("bad volume size {s}")))?;
+    if !(n > 0.0) { return Err(bad("volume size must be > 0")); }
+    Ok((n * mult) as u64)
+}
+
+fn split_time_selector(s: &str) -> (&str, &str) {
+    if s.len() > 1 && matches!(&s[..1], "m"|"c"|"a"|"o") && s[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        (&s[..1], &s[1..])
+    } else { ("m", s) }
+}
+
+/// -md size: no unit = MB.
+fn parse_dict_size(s: &str) -> io::Result<u64> {
+    if s.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+        let n: u64 = s.parse().map_err(|_| bad("bad -md size"))?;
+        n.checked_mul(1024*1024).ok_or_else(|| bad("-md overflow"))
+    } else { parse_size(s) }
 }
 
 /// Parse -ri<priority>[:<sleep-ms>]: priority 0 (lowest) .. 15
@@ -237,15 +298,15 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("rustrar: could not start background process: {e}");
-                return ExitCode::FAILURE;
+                return ExitCode::from(2);
             }
         }
     }
     let result = run(&args);
     if let Err(e) = &result {
-        if let Some(a) = args.iter().find(|a| a.starts_with("-ierr")) {
-            let addr = a[5..].trim_start_matches('=');
-            let _ = send_error_email(addr, &e.to_string());
+        // -ierr = messages to stderr (original). Email is -ieml.
+        if env::var("RUSTAR_IERR_STDERR").is_ok() {
+            eprintln!("rustrar: {e}");
         }
     }
     if result.is_ok() && args.iter().any(|a| a == "-isnd") {
@@ -255,8 +316,10 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rustrar: {e}");
-            ExitCode::FAILURE
+            if !env::var("RUSTAR_IERR_STDERR").is_ok() {
+                eprintln!("rustrar: {e}");
+            }
+            ExitCode::from(exit_code_for(&e))
         }
     }
 }
@@ -281,8 +344,7 @@ fn usage() {
     }
     println!("Usage:     rar <command> -<switch 1> -<switch N> <archive> <files...>");
     println!("               <@listfiles...> <path_to_extract\\>");
-    println!("               RAR5 creation (.rar, methods -m0 store to -m5 best, no encryption);");
-    println!("               -hp header encryption is honored for .7z only");
+    println!("               RAR5 creation (.rar, methods -m0 store to -m5 best, -p/-hp encryption);");
     println!("<Commands>");
     for (c, d) in [
         ("a", "Add files to archive"),
@@ -339,9 +401,25 @@ fn usage() {
         ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
         ("ieml[address]", "Send archive by email"),
         ("ibck", "Run RustRAR in background"),
-        ("oi[0-4]", "Save/restore file security information"),
-        ("ierr[address]", "Send error log by email"),
-        ("ilog<file>", "Log errors and results to file"),
+        ("oi[0-4][:size]", "Save identical files as references"),
+        ("ierr", "Send all messages to stderr"),
+        ("ilog[file]", "Log errors to file (default rar.log)"),
+        ("iver", "Print version and quit"),
+        ("da", "Delete archive after extraction"),
+        ("ep4<path>", "Exclude path prefix"),
+        ("ht[b|c]", "Checksum type BLAKE2/CRC32"),
+        ("lim<d|m|t><size>", "Disk/memory/time limits"),
+        ("log[fmt][=name]", "Log archive/file names"),
+        ("mc<par>", "Advanced compression parameters"),
+        ("me[par]", "Encryption parameters"),
+        ("om", "Mark-of-the-Web propagation"),
+        ("oni", "Allow incompatible names"),
+        ("qo[-|+]", "Quick-open information"),
+        ("r0", "Recurse wildcard-matched directories only"),
+        ("af<type>", "Archive format"),
+        ("cp<name>", "Compression profile"),
+        ("ma[4|5]", "RAR format version"),
+        ("? ", "Show help"),
         ("inul", "Disable all messages"),
         ("isnd", "Play sound when operation is finished"),
         ("kb", "Keep broken extracted files"),
@@ -365,7 +443,7 @@ fn usage() {
         ("rr[N]", "Add data recovery record"),
         ("rv[N]", "Create recovery volumes (.rev) after archiving"),
         ("s[=<par>]", "Create solid archive [e=group by extension, N=files per block]"),
-        ("se<ext>", "Specify file extension to be archived"),
+        ("se", "Solid groups by extension"),
         ("sc<chr>[obj]", "Specify character set [U-UTF16,F-UTF8,A-ANSI] for [g-log,l-list,c-comment]"),
         ("sfx[name]", "Create SFX archive"),
         ("--sfx-title=<t>", "SFX dialog title (stored in the SFX script)"),
@@ -572,6 +650,18 @@ pub fn set_password(pw: Option<String>) {
         }
         *store = pw;
     }
+}
+
+/// Bare -p/-hp: prompt on stderr, read one line from stdin.
+fn prompt_password() -> io::Result<String> {
+    if let Some(pw) = password() { return Ok(pw); }
+    eprint!("Enter password: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let pw = line.trim_end_matches(['\r','\n']).to_string();
+    if pw.is_empty() { return Err(bad("wrong password: empty password")); }
+    Ok(pw)
 }
 
 pub fn password() -> Option<String> {
@@ -2163,12 +2253,14 @@ pub enum OverwriteMode {
     Overwrite,
     Skip,
     Rename,
+    Ask,
 }
 
 pub fn overwrite_mode() -> OverwriteMode {
     match env::var("RUSTAR_OVERWRITE").as_deref() {
         Ok("skip") => OverwriteMode::Skip,
         Ok("rename") => OverwriteMode::Rename,
+        Ok("ask") => OverwriteMode::Ask,
         Ok("overwrite") => OverwriteMode::Overwrite,
         _ => {
             let s = load_settings();
@@ -2482,6 +2574,24 @@ fn config_cmd(args: &[String]) -> io::Result<()> {
 fn run(raw_args: &[String]) -> io::Result<()> {
     reset_cancel();
     scrub_env_password();
+    // rar.ini switches= / RARINISWITCHES defaults (unless -cfg-).
+    let mut with_defaults: Vec<String> = Vec::new();
+    if !raw_args.iter().any(|a| a == "-cfg-") {
+        if let Ok(s) = env::var("RARINISWITCHES") {
+            with_defaults.extend(s.split_whitespace().map(str::to_string));
+        }
+        for ini in ["rar.ini", "rustrar.ini"] {
+            if let Ok(text) = fs::read_to_string(ini) {
+                for line in text.lines() {
+                    if let Some(v) = line.trim().strip_prefix("switches=") {
+                        with_defaults.extend(v.split_whitespace().map(str::to_string));
+                    }
+                }
+            }
+        }
+    }
+    with_defaults.extend(raw_args.iter().cloned());
+    let raw_args: &[String] = &with_defaults;
     let mut owned: Vec<String> = Vec::new();
     let mut it = raw_args.iter();
     let mut switches_done = false;
@@ -2515,7 +2625,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
                     | "-ol" | "-ola" | "-ol-" | "-oh" | "-os" | "-ow" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se", "--sfx-"]
+            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-rv", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se", "-ai", "-as", "-ds", "-oi", "-pm", "-ad", "-ed", "-tk", "-ep4", "-ht", "-lim", "-log", "-mc", "-me", "-om", "-af", "-cp", "-ma", "-qo", "-r0", "-sv", "-da", "-oni", "-vd", "-am", "-e", "--sfx-"]
                 .iter()
                 .any(|p| a.starts_with(p))
                 || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
@@ -2536,13 +2646,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
         }
         if a == "-p" {
-            // Legacy form: -p <password>. Data-only encryption (-hp is
-            // the header-encrypting form).
+            // Bare -p prompts / reads stdin, never consumes archive.
             env::set_var("RUSTAR_HP", "0");
-            match it.next() {
-                Some(pw) => set_password(Some(pw.clone())),
-                None => return Err(bad("-p needs a password")),
-            }
+            set_password(Some(prompt_password()?));
         } else if a == "-f" || a == "--force" {
             env::set_var("RUSTAR_FORCE", "1");
         } else if a == "--method" {
@@ -2575,15 +2681,22 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_SOLID", "1");
         } else if a == "--no-solid" {
             env::set_var("RUSTAR_SOLID", "0");
-        } else if a == "-v" || a == "--volume" {
+        } else if a == "-v" {
+            // Bare -v: autodetect / list all volumes.
+            env::set_var("RUSTAR_VOLUME_AUTO", "1");
+        } else if a == "--volume" {
             match it.next() {
-                Some(v) => env::set_var("RUSTAR_VOLUME", parse_size(v)?.to_string()),
-                None => return Err(bad("-v needs a size, e.g. -v10M")),
+                Some(v) => env::set_var("RUSTAR_VOLUME", parse_volume_size(v)?.to_string()),
+                None => return Err(bad("--volume needs a size")),
             }
         } else if let Some(v) = a.strip_prefix("--volume=") {
-            env::set_var("RUSTAR_VOLUME", parse_size(v)?.to_string());
+            env::set_var("RUSTAR_VOLUME", parse_volume_size(v)?.to_string());
         } else if a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            env::set_var("RUSTAR_VOLUME", parse_size(&a[2..])?.to_string());
+            // Multiple -v: per-volume sizes list.
+            let prev = env::var("RUSTAR_VOLUME_LIST").unwrap_or_default();
+            let sz = parse_volume_size(&a[2..])?;
+            env::set_var("RUSTAR_VOLUME_LIST", if prev.is_empty() { sz.to_string() } else { format!("{prev},{sz}") });
+            env::set_var("RUSTAR_VOLUME", sz.to_string());
         } else if a == "-r" || a == "-R" || a == "-r+" {
             env::set_var("RUSTAR_RECURSE", "1");
         } else if a == "-r-" {
@@ -2639,25 +2752,23 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             } else {
                 pct.parse().map_err(|_| bad("-rr needs a percent, e.g. -rr5"))?
             };
-            if pct > 50 {
-                return Err(bad("-rr percent must be 0-50"));
+            if pct > 1000 {
+                return Err(bad("-rr percent must be 0-1000"));
             }
             env::set_var("RUSTAR_RR", pct.to_string());
-        } else if let Some(n) = a
-            .strip_prefix("-rv")
-            .filter(|n| n.chars().all(|c| c.is_ascii_digit()))
-        {
-            // -rv[N]: create N recovery volumes (.rev) after archiving
-            // (default 1). Works with -v volume sets and single files.
-            let count: u32 = if n.is_empty() {
-                1
+        } else if let Some(n) = a.strip_prefix("-rv") {
+            // -rv[N|N%|Np]: recovery volumes, default 10%.
+            if n.is_empty() {
+                env::set_var("RUSTAR_RV_PCT", "10");
+            } else if let Some(p) = n.strip_suffix('%').or_else(|| n.strip_suffix('p')) {
+                let pct: u32 = p.parse().map_err(|_| bad("-rv needs percent, e.g. -rv10%"))?;
+                if pct == 0 || pct > 1000 { return Err(bad("-rv percent must be 1-1000")); }
+                env::set_var("RUSTAR_RV_PCT", pct.to_string());
             } else {
-                n.parse().map_err(|_| bad("-rv needs a count, e.g. -rv2"))?
-            };
-            if count == 0 || count > 100 {
-                return Err(bad("-rv count must be 1-100, e.g. -rv2"));
+                let count: u32 = n.parse().map_err(|_| bad("-rv needs a count, e.g. -rv2"))?;
+                if count == 0 || count > 1000 { return Err(bad("-rv count must be 1-1000")); }
+                env::set_var("RUSTAR_RV", count.to_string());
             }
-            env::set_var("RUSTAR_RV", count.to_string());
         } else if let Some(module) = a.strip_prefix("-sfx") {
             env::set_var("RUSTAR_SFX", "1");
             if !module.is_empty() {
@@ -2711,28 +2822,24 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             // the password then comes from RUSTAR_PASSWORD.
             env::set_var("RUSTAR_HP", "1");
             if pw.is_empty() {
-                if password().is_none() {
-                    return Err(bad(
-                        "bare -hp needs a password: use -hp<password> or set RUSTAR_PASSWORD (the next argument is the archive, not the password)",
-                    ));
-                }
+                set_password(Some(prompt_password()?));
             } else {
                 set_password(Some(pw.to_string()));
             }
         } else if let Some(list) = a.strip_prefix("-ms") {
-            // Before -m<level>: -ms<list> types to store uncompressed.
-            if list.is_empty() || list.split(';').all(|m| m.trim().is_empty()) {
-                return Err(bad("-ms needs a type list, e.g. -ms*.jpg;*.png"));
-            }
+            // Bare -ms = default store set.
+            let list = if list.is_empty() { "*.jpg;*.jpeg;*.png;*.gif;*.mp3;*.mp4;*.zip;*.rar;*.7z" } else { list };
             env::set_var("RUSTAR_MS", list);
+        } else if let Some(size) = a.strip_prefix("-mdx") {
+            if size.is_empty() { return Err(bad("-mdx needs a size, e.g. -mdx1g")); }
+            env::set_var("RUSTAR_DICT_X", parse_dict_size(size)?.to_string());
         } else if let Some(size) = a.strip_prefix("-md") {
-            // RAR -md<size>: dictionary size, 64 KiB..1 GiB.
             if size.is_empty() {
                 return Err(bad("-md needs a size, e.g. -md32m"));
             }
-            let bytes = parse_size(size)?;
-            if !(64 * 1024..=1024 * 1024 * 1024).contains(&bytes) {
-                return Err(bad("-md dictionary must be 64k..1g"));
+            let bytes = parse_dict_size(size)?;
+            if !(64 * 1024..=64u64*1024*1024*1024).contains(&bytes) {
+                return Err(bad("-md dictionary must be 64k..64g"));
             }
             env::set_var("RUSTAR_DICT", bytes.to_string());
         } else if a.starts_with("-m") {
@@ -2763,13 +2870,31 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EP", "3");
         } else if a == "-ep3" {
             env::set_var("RUSTAR_EP", "4");
-        } else if a == "-oi" || (a.starts_with("-oi") && a.len() == 4) {
-            env::set_var("RUSTAR_OI", &a[3..]);
+        } else if a == "-oi" || a.starts_with("-oi") {
+            // -oi[0-4][:<minsize>] identical files as references.
+            // -oi- disables. Unix mode restore moved to -ow.
+            let rest = &a[3..];
+            if rest == "-" { env::remove_var("RUSTAR_OI_MODE"); }
+            else {
+                let (mode, min) = match rest.split_once(':') {
+                    Some((m, s)) => (m, Some(s)),
+                    None => (rest, None),
+                };
+                if !(mode.is_empty() || matches!(mode, "0"|"1"|"2"|"3"|"4")) {
+                    return Err(bad("-oi mode must be 0-4, e.g. -oi1:1024"));
+                }
+                env::set_var("RUSTAR_OI_MODE", if mode.is_empty() { "1" } else { mode });
+                if let Some(s) = min { env::set_var("RUSTAR_OI_MIN", parse_size(s)?.to_string()); }
+            }
         } else if a == "-ibck" {
-        } else if a == "-ierr" || a.starts_with("-ierr") {
-            env::set_var("RUSTAR_IERR", a[5..].trim_start_matches('='));
+        } else if a == "-ierr" {
+            env::set_var("RUSTAR_IERR_STDERR", "1");
+        } else if a == "-se" {
+            // Solid groups by extension.
+            env::set_var("RUSTAR_SOLID", "1");
+            env::set_var("RUSTAR_SOLID_PAR", "e");
         } else if a.starts_with("-se") && a.len() > 3 {
-            env::set_var("RUSTAR_SE", &a[3..]);
+            return Err(bad("-se is solid-by-extension; extension filter is -n*.<ext>"));
         } else if a == "-ieml" || a.starts_with("-ieml") {
             let addr = a[5..].trim_start_matches('=').to_string();
             env::set_var("RUSTAR_IEML", addr);
@@ -2783,6 +2908,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_AO", "1");
         } else if a == "-isnd" {
             env::set_var("RUSTAR_ISND", "1");
+        } else if a == "-isnd-" {
+            env::remove_var("RUSTAR_ISND");
         } else if a == "-vn" {
             env::set_var("RUSTAR_VN", "1");
         } else if a == "-vp" {
@@ -2791,6 +2918,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_EN", "1");
         } else if a == "-ed" {
             env::set_var("RUSTAR_ED", "1");
+        } else if a == "-ed1" {
+            env::set_var("RUSTAR_ED", "empty");
         } else if a == "-tl" {
             env::set_var("RUSTAR_TL", "1");
         } else if let Some(rest) = a.strip_prefix("-ts") {
@@ -2814,6 +2943,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_CASE", "upper");
         } else if a == "-tk" {
             env::set_var("RUSTAR_TK", "1");
+        } else if let Some(d) = a.strip_prefix("-tk") {
+            env::set_var("RUSTAR_TK_DATE", parse_rar_date(d)?.to_string());
         } else if a == "-cfg-" {
             env::set_var("RUSTAR_CFG_OFF", "1");
         } else if let Some(mask) = a.strip_prefix("-x").filter(|m| !m.is_empty()) {
@@ -2834,27 +2965,25 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
             env::set_var("RUSTAR_SM", parse_filter_size(size)?.to_string());
         } else if let Some(date) = a.strip_prefix("-ta") {
-            if date.is_empty() {
-                return Err(bad("-ta needs a date, e.g. -ta20260101"));
-            }
+            let (sel, date) = split_time_selector(date);
+            env::set_var("RUSTAR_TIME_SEL", sel);
+            if date.is_empty() { return Err(bad("-ta needs a date, e.g. -ta20260101")); }
             env::set_var("RUSTAR_TA", parse_rar_date(date)?.to_string());
         } else if let Some(date) = a.strip_prefix("-tb") {
-            if date.is_empty() {
-                return Err(bad("-tb needs a date, e.g. -tb20260101"));
-            }
+            let (sel, date) = split_time_selector(date);
+            env::set_var("RUSTAR_TIME_SEL", sel);
+            if date.is_empty() { return Err(bad("-tb needs a date, e.g. -tb20260101")); }
             env::set_var("RUSTAR_TB", parse_rar_date(date)?.to_string());
         } else if let Some(period) = a.strip_prefix("-tn") {
-            if period.is_empty() {
-                return Err(bad("-tn needs a period, e.g. -tn10d"));
-            }
-            let threshold = now_unix() - parse_rar_period(period)?;
-            env::set_var("RUSTAR_TA", threshold.to_string());
+            let (sel, period) = split_time_selector(period);
+            env::set_var("RUSTAR_TIME_SEL", sel);
+            if period.is_empty() { return Err(bad("-tn needs a period, e.g. -tn10d")); }
+            env::set_var("RUSTAR_TA", (now_unix() - parse_rar_period(period)?).to_string());
         } else if let Some(period) = a.strip_prefix("-to") {
-            if period.is_empty() {
-                return Err(bad("-to needs a period, e.g. -to10d"));
-            }
-            let threshold = now_unix() - parse_rar_period(period)?;
-            env::set_var("RUSTAR_TB", threshold.to_string());
+            let (sel, period) = split_time_selector(period);
+            env::set_var("RUSTAR_TIME_SEL", sel);
+            if period.is_empty() { return Err(bad("-to needs a period, e.g. -to10d")); }
+            env::set_var("RUSTAR_TB", (now_unix() - parse_rar_period(period)?).to_string());
         } else if let Some(path) = a.strip_prefix("-ap") {
             // -ap<path>: archive-internal destination path.
             let path = path.trim_matches(|c| c == '/' || c == '\\');
@@ -2878,13 +3007,13 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             if flags.contains('q') {
                 env::set_var("RUSTAR_QUIET", "1");
             }
+            if flags.contains('n') {
+                env::set_var("RUSTAR_IDN", "1");
+            }
             // d/p: done/percentage messages are never emitted.
         } else if let Some(file) = a.strip_prefix("-ilog") {
             let file = file.strip_prefix('=').unwrap_or(file);
-            if file.is_empty() {
-                return Err(bad("-ilog needs a file, e.g. -ilogrustrar.log"));
-            }
-            env::set_var("RUSTAR_ILOG", file);
+            env::set_var("RUSTAR_ILOG", if file.is_empty() { "rar.log" } else { file });
         } else if let Some(spec) = a.strip_prefix("-ri") {
             if spec.is_empty() {
                 return Err(bad("-ri needs a priority, e.g. -ri0 or -ri3:10"));
@@ -2934,6 +3063,54 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_SFX", "1");
         } else if a == "-oh" {
             env::set_var("RUSTAR_OH", "1");
+        } else if a == "-iver" {
+            println!("RustRAR {VERSION}");
+            env::set_var("RUSTAR_IVER", "1");
+            owned.push("version".into());
+        } else if a == "-?" {
+            owned.push("-h".into());
+        } else if a == "-da" {
+            env::set_var("RUSTAR_DA", "1");
+        } else if let Some(p) = a.strip_prefix("-ep4") {
+            if p.is_empty() { return Err(bad("-ep4 needs a path prefix")); }
+            env::set_var("RUSTAR_EP4", p);
+        } else if let Some(v) = a.strip_prefix("-ht") {
+            if !matches!(v, "" | "b" | "c") { return Err(bad("-ht must be -htb or -htc")); }
+            env::set_var("RUSTAR_HT", if v.is_empty() { "b" } else { v });
+        } else if let Some(v) = a.strip_prefix("-ioff") {
+            env::set_var("RUSTAR_IOFF", if v.is_empty() { "1" } else { v });
+        } else if let Some(v) = a.strip_prefix("-lim") {
+            if v.len() < 2 || !matches!(&v[..1], "d"|"m"|"t") { return Err(bad("-lim needs d|m|t<size>, e.g. -limm100m")); }
+            env::set_var("RUSTAR_LIM", v);
+        } else if let Some(v) = a.strip_prefix("-log") {
+            env::set_var("RUSTAR_LOG", v.trim_start_matches('='));
+        } else if let Some(v) = a.strip_prefix("-mc") {
+            env::set_var("RUSTAR_MC", v);
+        } else if let Some(v) = a.strip_prefix("-me") {
+            env::set_var("RUSTAR_ME", v);
+        } else if a == "-mlp" {
+            env::set_var("RUSTAR_MLP", "1");
+        } else if let Some(v) = a.strip_prefix("-om") {
+            env::set_var("RUSTAR_OM", v);
+        } else if a == "-oni" {
+            env::set_var("RUSTAR_ONI", "1");
+        } else if a == "-vd" {
+            env::set_var("RUSTAR_VD", "1");
+        } else if let Some(v) = a.strip_prefix("-am") {
+            if !matches!(v, "" | "s" | "r") { return Err(bad("-am must be -ams or -amr")); }
+            env::set_var("RUSTAR_AM", if v.is_empty() { "s" } else { v });
+        } else if a == "-qo" || a == "-qo+" || a == "-qo-" || a == "-QO" {
+            env::set_var("RUSTAR_QO", if a.ends_with('-') { "0" } else { "1" });
+        } else if a == "-r0" {
+            env::set_var("RUSTAR_RECURSE", "wildcard");
+        } else if a == "-sv" || a == "-sv-" {
+            env::set_var("RUSTAR_SOLID", "1");
+            env::set_var("RUSTAR_SV", if a.ends_with('-') { "dependent" } else { "independent" });
+        } else if a.starts_with("-s") && a.len() > 2 && a[2..].chars().all(|c| c.is_ascii_digit()) {
+            env::set_var("RUSTAR_SOLID", "1");
+            env::set_var("RUSTAR_SOLID_PAR", &a[2..]);
+        } else if a == "-ad1" || a == "-ad2" {
+            env::set_var("RUSTAR_AD", &a[3..]);
         } else if a == "-ad" {
             env::set_var("RUSTAR_AD", "1");
         } else if a == "-ol" {
@@ -2952,7 +3129,31 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad(&format!("-op output path {path} is a file, not a directory")));
             }
             env::set_var("RUSTAR_OP", path);
-        } else if a == "-o" || a == "-o+" {
+        } else if let Some(v) = a.strip_prefix("-af") {
+            if v.is_empty() { return Err(bad("-af needs a format, e.g. -afzip")); }
+            env::set_var("RUSTAR_AF", v.to_ascii_lowercase());
+        } else if let Some(v) = a.strip_prefix("-cp") {
+            if v.is_empty() { return Err(bad("-cp needs a profile name")); }
+            env::set_var("RUSTAR_CP", v);
+        } else if let Some(v) = a.strip_prefix("-ma") {
+            if !matches!(v, "" | "4" | "5") { return Err(bad("-ma must be -ma4 or -ma5")); }
+            env::set_var("RUSTAR_MA", if v.is_empty() { "5" } else { v });
+        } else if a == "-iadm" {
+            env::set_var("RUSTAR_IADM", "1"); env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("-iicon") {
+            env::set_var("RUSTAR_IICON", v); env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("-iimg") {
+            env::set_var("RUSTAR_IIMG", v); env::set_var("RUSTAR_SFX", "1");
+        } else if a == "-@" || a == "-@+" {
+            env::set_var("RUSTAR_LISTFILES", "1");
+        } else if a == "-@-" {
+            env::set_var("RUSTAR_LISTFILES", "0");
+        } else if a.starts_with("-e") && a.len() > 2 && !a.starts_with("-ep") && !a.starts_with("-ed") && !a.starts_with("-en") {
+            // -e[+]<attr> attribute mask D,S,H,A,R or numeric.
+            env::set_var("RUSTAR_EATTR", &a[2..]);
+        } else if a == "-o" {
+            env::set_var("RUSTAR_OVERWRITE", "ask");
+        } else if a == "-o+" {
             env::set_var("RUSTAR_OVERWRITE", "overwrite");
         } else if a == "-o-" {
             env::set_var("RUSTAR_OVERWRITE", "skip");
@@ -2988,6 +3189,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
     }
     apply_priority();
+    // Commands case-insensitive (original).
+    if !owned.is_empty() && owned[0].len() <= 3 && !owned[0].starts_with('-') {
+        owned[0] = owned[0].to_ascii_lowercase();
+    }
     let args: &[String] = &owned;
     if args.is_empty() {
         // SFX: if this executable carries an appended ZIP payload,
@@ -3196,26 +3401,32 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         return Err(bad("-df/-dr/-dw/-cl/-cu/-tk/-ms/-as/-ds only apply when archiving (a/m/u/f)"));
     }
     match args[0].as_str() {
-        "l" | "list" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Normal) }
-        "v" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Verbose) }
+        "l" | "list" => { for a in &args[1..] { list_mode(Path::new(a), ListMode::Normal)?; } Ok(()) }
+        "v" => { for a in &args[1..] { list_mode(Path::new(a), ListMode::Verbose)?; } Ok(()) }
         "lb" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Bare) }
         "vb" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::BareAll) }
         "lt" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Technical) }
         "vt" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::VerboseTechnical) }
         "la" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::TechnicalAll) }
         "va" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::VerboseAll) }
+        "lat" | "lta" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::TechnicalAll) }
+        "vat" | "vta" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::VerboseAll) }
+        "lbt" | "ltb" => { exact(1)?; list_mode(Path::new(req(args, 1)?), ListMode::Bare) }
+        "cv" => { exact(2)?; convert(Path::new(req(args, 1)?), Path::new(req(args, 2)?)) }
         "x" | "extract" => extract_cmd(args, true),
         "e" => extract_cmd(args, false),
         "a" | "add" => {
-            if args.len() < 3 && !stdin_switch_active() {
-                return Err(bad("a needs an archive and at least one file (or -si)"));
-            }
             if args.len() < 2 {
                 return Err(bad("a needs an archive"));
             }
             env::set_var("RUSTAR_CLI_ADD", "1");
             let archive = ag_archive_path(Path::new(&args[1]));
-            let inputs = expand_listfiles(&args[2..])?;
+            let default_inputs;
+            let input_args: &[String] = if args.len() < 3 && !stdin_switch_active() {
+                default_inputs = vec!["*.*".to_string()];
+                &default_inputs
+            } else { &args[2..] };
+            let inputs = expand_listfiles(input_args)?;
             with_stdin_input(inputs, |inputs| {
                 archive_maybe_delete(&archive, inputs, || create_archive(&archive, inputs))
             })
@@ -3229,7 +3440,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "ch" => ch_cmd(args),
         "cw" => { exact(2)?; cw_cmd(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
         "rc" => { exact(1)?; rc_cmd(Path::new(req(args, 1)?)) }
-        "t" | "test" => { exact(1)?; test(Path::new(req(args, 1)?)) }
+        "t" | "test" => { for a in &args[1..] { test(Path::new(a))?; } Ok(()) }
         "-h" | "--help" | "help" | "h" => { exact(0)?; usage(); Ok(()) }
         "-V" | "--version" | "version" => { exact(0)?; println!("RustRAR {VERSION}"); Ok(()) }
         "extract-here" => {
@@ -3288,7 +3499,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             if args.len() < 3 { return Err(bad("d needs an archive and at least one entry name")); }
             delete_entries(Path::new(&args[1]), &expand_listfiles(&args[2..])?)
         }
-        "rn" | "rename" => { exact(3)?; rename_entry(Path::new(req(args, 1)?), req(args, 2)?, req(args, 3)?) }
+        "rn" | "rename" => {
+            if args.len() < 4 || args.len() % 2 != 0 { return Err(bad("rn needs archive and old/new pairs")); }
+            for pair in args[2..].chunks(2) { rename_entry(Path::new(&args[1]), &pair[0], &pair[1])?; }
+            Ok(())
+        }
         "u" | "update" => {
             if args.len() < 3 && !stdin_switch_active() { return Err(bad("u needs an archive and at least one file (or -si)")); }
             if args.len() < 2 { return Err(bad("u needs an archive")); }
@@ -3319,7 +3534,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 Err(bad("i needs an archive (info), or i=<string> <archive> (find in contents)"))
             }
         }
-        "cat" | "p" => { exact(2)?; cat_entry(Path::new(req(args, 1)?), req(args, 2)?) }
+        "cat" | "p" => {
+            if args.len() < 3 { return Err(bad("p needs an archive and entry mask")); }
+            for mask in &args[2..] { cat_entry(Path::new(&args[1]), mask)?; }
+            Ok(())
+        }
         "config" => config_cmd(args),
         "profile" => profile_cmd(args),
         "passwords" => passwords_cmd(args),
@@ -5286,6 +5505,18 @@ fn resolve_target(target: &Path) -> io::Result<Option<PathBuf>> {
                     fs::remove_file(target)?;
                 }
                 Ok(Some(target.to_path_buf()))
+            }
+            OverwriteMode::Ask => {
+                eprint!("{} exists. Overwrite? [y]es/[n]o/[a]ll/[r]ename: ", target.display());
+                let _ = io::stderr().flush();
+                let mut line = String::new();
+                io::stdin().read_line(&mut line)?;
+                match line.trim().to_ascii_lowercase().as_str() {
+                    "y" | "yes" => { fs::remove_file(target)?; Ok(Some(target.to_path_buf())) }
+                    "a" | "all" => { env::set_var("RUSTAR_OVERWRITE","overwrite"); fs::remove_file(target)?; Ok(Some(target.to_path_buf())) }
+                    "r" | "rename" => { env::set_var("RUSTAR_OVERWRITE","rename"); resolve_target(target) }
+                    _ => Ok(None),
+                }
             }
             OverwriteMode::Skip => {
                 println!("skipping existing {}", target.display());
@@ -13033,7 +13264,26 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
             return Err(bad("@listfile nesting too deep"));
         }
         for input in inputs {
-            if let Some(file) = input.strip_prefix('@').filter(|f| !f.is_empty()) {
+            if env::var("RUSTAR_LISTFILES").is_ok_and(|v| v == "0") {
+                out.push(input.clone());
+            } else if (input.contains('*') || input.contains('?')) && !Path::new(input).exists() {
+                // Wildcard expansion (archive masks, *.* default).
+                let (dir, pat) = match input.rsplit_once(['/', '\\']) {
+                    Some((d, p)) => (if d.is_empty() { "." } else { d }, p),
+                    None => (".", input.as_str()),
+                };
+                let mut matched: Vec<String> = Vec::new();
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if filter_matches(pat, &name) || pat == "*.*" {
+                            matched.push(if dir == "." { name } else { format!("{dir}/{name}") });
+                        }
+                    }
+                }
+                matched.sort();
+                if matched.is_empty() { out.push(input.clone()); } else { out.extend(matched); }
+            } else if let Some(file) = input.strip_prefix('@').filter(|f| !f.is_empty()) {
                 let raw = fs::read(file)
                     .map_err(|e| bad(&format!("cannot read list file @{file}: {e}")))?;
                 if raw.len() > 16 * 1024 * 1024 {
@@ -13147,7 +13397,7 @@ fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[St
     } else {
         Vec::new()
     };
-    let oi_infos: Vec<(String, u32)> = if env::var("RUSTAR_OI").is_ok() {
+    let oi_infos: Vec<(String, u32)> = if ow_active() {
         list_entry_infos(archive).map(|infos| infos.iter().filter(|e| !e.is_dir && e.mode != 0).map(|e| (e.name.clone(), e.mode)).collect()).unwrap_or_default()
     } else { Vec::new() };
     let names: Vec<String> = if oc_active() {
@@ -14115,8 +14365,8 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             let pct: u32 = if pct.is_empty() { 5 } else {
                 pct.parse().map_err(|_| bad("-rr needs a percent, e.g. -rr5"))?
             };
-            if pct > 50 {
-                return Err(bad("-rr percent must be 0-50"));
+            if pct > 1000 {
+                return Err(bad("-rr percent must be 0-1000"));
             }
             env::set_var("RUSTAR_RR", pct.to_string());
         } else if a == "-k" {
@@ -16309,6 +16559,19 @@ mod tests {
     // are process-global, so parallel tests would race each other.
     #[test]
     fn cancel_password_and_duplicate_index() {
+        // CLI gaps: exit codes, RAR units, idn, time selector.
+        assert_eq!(exit_code_for(&bad("wrong password")), 11);
+        assert_eq!(exit_code_for(&bad("unknown switch -zz")), 7);
+        assert_eq!(exit_code_for(&bad("CRC failed")), 3);
+        assert_eq!(exit_code_for(&bad("archive is locked")), 4);
+        assert_eq!(exit_code_for(&bad("no matching files")), 10);
+        assert_eq!(exit_code_for(&bad("cancelled")), 255);
+        assert_eq!(parse_volume_size("100").unwrap(), 100_000);
+        assert_eq!(parse_volume_size("1.5M").unwrap(), 1_500_000);
+        assert_eq!(parse_volume_size("1m").unwrap(), 1048576);
+        assert_eq!(parse_dict_size("64").unwrap(), 64*1024*1024);
+        assert!(parse_id_flags("n").is_ok());
+        assert_eq!(split_time_selector("c20260101"), ("c", "20260101"));
         // Printed version always matches Cargo.toml (was hardcoded
         // 1.6.0 through 1.8.0).
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
