@@ -2023,7 +2023,7 @@ fn hdrop_global(files: &[PathBuf]) -> Option<HGLOBAL> {
 
 #[windows::core::implement(windows::Win32::System::Com::IDataObject)]
 struct DragData { files: Vec<PathBuf> }
-impl windows::Win32::System::Com::IDataObject_Impl for DragData_Impl {
+impl IDataObject_Impl for DragData_Impl {
     fn GetData(&self, fmt: *const windows::Win32::System::Com::FORMATETC) -> windows::core::Result<windows::Win32::System::Com::STGMEDIUM> {
         unsafe {
             if fmt.is_null() || (*fmt).cfFormat != CF_HDROP as u16 {
@@ -2069,7 +2069,7 @@ impl windows::Win32::System::Com::IDataObject_Impl for DragData_Impl {
 
 #[windows::core::implement(windows::Win32::System::Ole::IDropSource)]
 struct DragSource;
-impl windows::Win32::System::Ole::IDropSource_Impl for DragSource_Impl {
+impl IDropSource_Impl for DragSource_Impl {
     fn QueryContinueDrag(&self, escape: windows::Win32::Foundation::BOOL, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
         if escape.as_bool() { return windows::core::HRESULT(0x00040101); } // DRAGDROP_S_CANCEL
         if keys.0 & 1 == 0 { return windows::core::HRESULT(0x00040100); } // MK_LBUTTON up: DRAGDROP_S_DROP
