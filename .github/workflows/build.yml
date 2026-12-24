@@ -213,10 +213,10 @@ jobs:
           # warning/log/progress); the rest are real command ids.
           $dialogs = @(
             @('gui-add', 9101), @('gui-password', 9102),
-            @('gui-extract', 1021), @('gui-error', 9103),
+            @('gui-extract', 9107), @('gui-error', 9103),
             @('gui-warning', 9104), @('gui-log', 9105),
-            @('gui-info', 1046), @('gui-settings', 1070),
-            @('gui-find', 1045), @('gui-wizard', 1040),
+            @('gui-info', 9109), @('gui-settings', 1070),
+            @('gui-find', 9108), @('gui-wizard', 1040),
             @('gui-progress', 9106)
           )
           foreach ($d in $dialogs) {

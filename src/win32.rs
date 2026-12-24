@@ -2217,7 +2217,61 @@ thread_local! {
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
+/// No embedded manifest (build.rs untouched), so without this every
+/// BUTTON/EDIT/COMBO paints classic Win95 bevels. Activate a runtime
+/// Common Controls v6 context before any window exists; cookie is
+/// deliberately leaked so the context stays active process-wide.
+fn ensure_visual_styles() {
+    #[repr(C)]
+    struct ActCtxW {
+        cb_size: u32,
+        flags: u32,
+        source: *const u16,
+        processor_arch: u16,
+        lang_id: u16,
+        assembly_dir: *const u16,
+        resource_name: *const u16,
+        app_name: *const u16,
+        module: *mut c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateActCtxW(ctx: *const ActCtxW) -> isize;
+        fn ActivateActCtx(handle: isize, cookie: *mut usize) -> i32;
+    }
+    const MANIFEST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\
+<dependency><dependentAssembly>\
+<assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" \
+version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>\
+</dependentAssembly></dependency></assembly>";
+    let path = std::env::temp_dir().join("rustrar-visual-styles.manifest");
+    if std::fs::write(&path, MANIFEST).is_err() {
+        return;
+    }
+    let source = wide(&path.to_string_lossy());
+    let ctx = ActCtxW {
+        cb_size: std::mem::size_of::<ActCtxW>() as u32,
+        flags: 0,
+        source: source.as_ptr(),
+        processor_arch: 0,
+        lang_id: 0,
+        assembly_dir: std::ptr::null(),
+        resource_name: std::ptr::null(),
+        app_name: std::ptr::null(),
+        module: std::ptr::null_mut(),
+    };
+    unsafe {
+        let handle = CreateActCtxW(&ctx);
+        if handle != -1 {
+            let mut cookie: usize = 0;
+            let _ = ActivateActCtx(handle, &mut cookie);
+        }
+    }
+}
+
 pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
+    ensure_visual_styles();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
@@ -2373,8 +2427,9 @@ fn create_child(
         if !hwnd.is_invalid() && !font.is_invalid() {
             set_font(hwnd, font);
         }
-        if !hwnd.is_invalid() && dark_theme() {
-            // Dark scrollbars/borders for edit/combo/list/tab controls.
+        if !hwnd.is_invalid() {
+            // Theme every control explicitly, light and dark, so no
+            // button/edit/combo/tab falls back to classic painting.
             #[link(name = "uxtheme")]
             extern "system" {
                 fn SetWindowTheme(
@@ -2383,7 +2438,11 @@ fn create_child(
                     sub_id: *const u16,
                 ) -> i32;
             }
-            let theme = wide("DarkMode_Explorer");
+            let theme = wide(if dark_theme() {
+                "DarkMode_Explorer"
+            } else {
+                "Explorer"
+            });
             let _ = SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
         }
         hwnd
@@ -5554,23 +5613,39 @@ unsafe fn dlg_wndproc_inner(
         WM_CTLCOLORSTATIC | WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
         | WM_CTLCOLORLISTBOX | WM_CTLCOLORSCROLLBAR => {
             let hdc = HDC(wparam.0 as *mut c_void);
+            // Labels/checks/radios/groupboxes: fully transparent so
+            // no grey band paints behind text (the stripe bug: a
+            // BTNFACE brush over the lighter groupbox interior).
+            // Only edit/listbox get an opaque face; pushbuttons are
+            // theme-painted and ignore this brush.
+            let face = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
             if dark_theme() {
                 SetTextColor(hdc, COLORREF(0x00F0_F0F0));
-                // Edit/combo/listbox face #333333; static/btn/tab page
-                // sits on dialog #272727.
-                let face = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
                 SetBkColor(hdc, COLORREF(if face { DARK_CTL } else { DARK_DLG }));
-                if !face {
+                if face {
+                    LRESULT(solid_brush(DARK_CTL))
+                } else {
                     SetBkMode(hdc, TRANSPARENT);
+                    #[link(name = "gdi32")]
+                    extern "system" {
+                        fn GetStockObject(index: i32) -> isize;
+                    }
+                    LRESULT(GetStockObject(5)) // NULL_BRUSH
                 }
-                LRESULT(solid_brush(if face { DARK_CTL } else { DARK_DLG }))
             } else {
-                SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+                if face {
+                    SetBkColor(hdc, COLORREF(0x00FF_FFFF));
                     LRESULT(solid_brush(0x00FF_FFFF))
                 } else {
-                    LRESULT((COLOR_BTNFACE.0 + 1) as isize)
+                    SetBkMode(hdc, TRANSPARENT);
+                    // Hollow brush: dialog/groupbox background shows
+                    // through, matching exactly in both themes.
+                    #[link(name = "gdi32")]
+                    extern "system" {
+                        fn GetStockObject(index: i32) -> isize;
+                    }
+                    LRESULT(GetStockObject(5)) // NULL_BRUSH
                 }
             }
         }
@@ -5652,8 +5727,8 @@ fn dlg_create_controls(state: *mut DlgState) {
                     multiline,
                     readonly,
                 } => {
+                    // Themed border only; CLIENTEDGE drew sunken classic frame.
                     style |= WS_TABSTOP.0 | WS_BORDER.0;
-                    ex = WS_EX_CLIENTEDGE;
                     if *multiline {
                         style |= ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL.0;
                     } else {
@@ -5678,7 +5753,6 @@ fn dlg_create_controls(state: *mut DlgState) {
                 }
                 CtlKind::ListBox { multi } => {
                     style |= LBS_NOTIFY | LBS_HASSTRINGS | WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0;
-                    ex = WS_EX_CLIENTEDGE;
                     if *multi {
                         style |= LBS_EXTENDEDSEL;
                     }
@@ -6107,6 +6181,24 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
                         "Extracting test.rar\r\nسلام.txt: CRC failed. The file is corrupt.\r\nExtraction failed: 1 error.\r\n",
                     );
                     view_log(app);
+                }
+                9107 | 9108 | 9109 => {
+                    // Extract/Find/Info need an open archive; earlier
+                    // evidence dialogs clear it, so re-seed test.rar.
+                    let seed = std::path::PathBuf::from("gui-evidence\\test.rar");
+                    if seed.exists() {
+                        open_archive(app, seed);
+                    }
+                    handle_command(
+                        app,
+                        match id {
+                            9107 => cmd::EXTRACT_TO,
+                            9108 => cmd::FIND,
+                            _ => cmd::INFO,
+                        },
+                        0,
+                        (*app).hwnd,
+                    );
                 }
                 9106 => {
                     let _ = run_worker((*app).hwnd, "Extracting test.rar", |cancel| {
