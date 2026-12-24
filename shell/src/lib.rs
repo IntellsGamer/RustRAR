@@ -44,10 +44,17 @@ mod imp {
     enum Kind {
         Root,
         Open,
+        ExtractFiles,
         ExtractHere,
         ExtractTo,
-        Test,
+        ExtractEach,
+        AddDialog,
+        AddToRar,
         AddToZip,
+        CompressRarEmail,
+        CompressEmail,
+        Test,
+        Convert,
     }
 
     impl Kind {
@@ -55,10 +62,34 @@ mod imp {
             match self {
                 Kind::Root => "RustRAR",
                 Kind::Open => "Open with RustRAR",
-                Kind::ExtractHere => "Extract Here",
+                Kind::ExtractFiles => "Extract files...",
+                Kind::ExtractHere => "Extract here",
                 Kind::ExtractTo => "Extract to folder",
-                Kind::Test => "Test archive",
+                Kind::ExtractEach => "Extract each archive to separate folder",
+                Kind::AddDialog => "Add to archive...",
+                Kind::AddToRar => "Add to RAR archive",
                 Kind::AddToZip => "Add to ZIP archive",
+                Kind::CompressRarEmail => "Compress to RAR and email",
+                Kind::CompressEmail => "Compress and email...",
+                Kind::Test => "Test archive",
+                Kind::Convert => "Convert archive...",
+            }
+        }
+        fn setting_name(self) -> &'static str {
+            match self {
+                Kind::Root => "CascadedMenus",
+                Kind::Open => "ItemOpen",
+                Kind::ExtractFiles => "ItemExtractFiles",
+                Kind::ExtractHere => "ItemExtractHere",
+                Kind::ExtractTo => "ItemExtractTo",
+                Kind::ExtractEach => "ItemExtractEach",
+                Kind::AddDialog => "ItemAddDialog",
+                Kind::AddToRar => "ItemAddToRar",
+                Kind::AddToZip => "ItemAddToZip",
+                Kind::CompressRarEmail => "ItemCompressRarEmail",
+                Kind::CompressEmail => "ItemCompressEmail",
+                Kind::Test => "ItemTest",
+                Kind::Convert => "ItemConvert",
             }
         }
         fn canonical(self) -> GUID {
@@ -66,17 +97,37 @@ mod imp {
             GUID::from_u128(base + self as u128)
         }
         fn archive_only(self) -> bool {
-            matches!(self, Kind::Open | Kind::ExtractHere | Kind::ExtractTo | Kind::Test)
+            matches!(self, Kind::Open | Kind::ExtractFiles | Kind::ExtractHere
+                | Kind::ExtractTo | Kind::ExtractEach | Kind::Test | Kind::Convert)
         }
     }
 
-    const SUBCOMMANDS: [Kind; 5] = [
+    const SUBCOMMANDS: [Kind; 12] = [
         Kind::Open,
+        Kind::ExtractFiles,
         Kind::ExtractHere,
         Kind::ExtractTo,
-        Kind::Test,
+        Kind::ExtractEach,
+        Kind::AddDialog,
+        Kind::AddToRar,
         Kind::AddToZip,
+        Kind::CompressRarEmail,
+        Kind::CompressEmail,
+        Kind::Test,
+        Kind::Convert,
     ];
+
+    fn archive_stem(path: &std::path::Path) -> String {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        for suf in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"] {
+            if lower.ends_with(suf) { return name[..name.len() - suf.len()].to_string(); }
+        }
+        if let Some(i) = lower.find(".part") {
+            if lower[i..].ends_with(".rar") { return name[..i].to_string(); }
+        }
+        path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    }
 
     fn shell_setting(name: &str) -> bool {
         // HKCU\Software\RustRAR\Shell DWORDs written by Settings.
@@ -147,9 +198,24 @@ mod imp {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
         // Keep in sync with the installer's extension set (flat verbs,
         // cascade verb, OpenWithProgids, Capabilities).
-        [".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst"]
+        [".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst",
+         ".iso", ".cab", ".arj", ".lzh", ".jar", ".zipx", ".z", ".uue", ".lz",
+         ".001", ".tbz2", ".txz", ".tzst"]
             .iter()
             .any(|ext| name.ends_with(ext))
+            || (name.ends_with(".exe") && is_sfx(path))
+    }
+
+    /// SFX exe: contains ZIP EOCD or RAR signature in tail/head scan.
+    fn is_sfx(path: &std::path::Path) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(path) else { return false };
+        let Ok(len) = f.seek(SeekFrom::End(0)) else { return false };
+        let scan = len.min(1 << 20);
+        if f.seek(SeekFrom::End(-(scan as i64))).is_err() { return false; }
+        let mut buf = vec![0u8; scan as usize];
+        if f.read_exact(&mut buf).is_err() { return false; }
+        buf.windows(4).any(|w| w == b"PK\x05\x06" || w == b"Rar!")
     }
 
     #[implement(IExplorerCommand)]
@@ -170,8 +236,16 @@ mod imp {
     }
 
     impl IExplorerCommand_Impl for Command_Impl {
-        fn GetTitle(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
-            alloc_pwstr(self.kind.title())
+        fn GetTitle(&self, array: Option<&IShellItemArray>) -> Result<PWSTR> {
+            let paths = selection_paths(array);
+            let title = match (self.kind, paths.first()) {
+                (Kind::ExtractTo, Some(p)) => format!("Extract to {}\\", archive_stem(p)),
+                (Kind::AddToRar, Some(p)) => format!("Add to {}.rar", archive_stem(p)),
+                (Kind::AddToZip, Some(p)) => format!("Add to {}.zip", archive_stem(p)),
+                (Kind::CompressRarEmail, Some(p)) => format!("Compress to {}.rar and email", archive_stem(p)),
+                _ => self.kind.title().to_string(),
+            };
+            alloc_pwstr(&title)
         }
         fn GetIcon(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
             if shell_setting("MenuIcons") {
@@ -190,9 +264,13 @@ mod imp {
             if self.kind == Kind::Root && !shell_setting("CascadedMenus") {
                 return Ok(ECS_HIDDEN.0 as u32);
             }
+            if self.kind != Kind::Root && !shell_setting(self.kind.setting_name()) {
+                return Ok(ECS_HIDDEN.0 as u32);
+            }
             if self.kind.archive_only() {
                 let paths = selection_paths(array);
-                if paths.is_empty() || !paths.iter().all(|p| is_archive(p)) {
+                // Mixed selection: show if any archive present.
+                if paths.is_empty() || !paths.iter().any(|p| is_archive(p)) {
                     return Ok(ECS_HIDDEN.0 as u32);
                 }
             }
@@ -222,32 +300,30 @@ mod imp {
                     )
                     .spawn();
             };
+            // One process per action (batch), archives filtered for
+            // archive-only items in mixed selections.
+            let archives: Vec<String> = paths.iter().filter(|p| is_archive(p))
+                .map(|p| p.display().to_string()).collect();
+            let all: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+            let batch = |cmd: &str, items: &[String]| {
+                if items.is_empty() { return; }
+                let mut args = vec![cmd.to_string()];
+                args.extend(items.iter().cloned());
+                spawn(&args);
+            };
             match self.kind {
-                Kind::AddToZip => {
-                    let mut args = vec!["add-to-zip".to_string()];
-                    args.extend(paths.iter().map(|p| p.display().to_string()));
-                    spawn(&args);
-                }
-                Kind::Open => {
-                    for p in &paths {
-                        spawn(&[p.display().to_string()]);
-                    }
-                }
-                Kind::ExtractHere => {
-                    for p in &paths {
-                        spawn(&["extract-here".into(), p.display().to_string()]);
-                    }
-                }
-                Kind::ExtractTo => {
-                    for p in &paths {
-                        spawn(&["extract-to".into(), p.display().to_string()]);
-                    }
-                }
-                Kind::Test => {
-                    for p in &paths {
-                        spawn(&["t".into(), p.display().to_string()]);
-                    }
-                }
+                Kind::Open => { if let Some(p) = archives.first() { spawn(&[p.clone()]); } }
+                Kind::ExtractFiles => batch("gui-extract", &archives),
+                Kind::ExtractHere => batch("extract-here-batch", &archives),
+                Kind::ExtractTo => batch("extract-to", &archives),
+                Kind::ExtractEach => batch("extract-each", &archives),
+                Kind::AddDialog => batch("gui-add", &all),
+                Kind::AddToRar => batch("add-to-rar", &all),
+                Kind::AddToZip => batch("add-to-zip", &all),
+                Kind::CompressRarEmail => batch("compress-rar-email", &all),
+                Kind::CompressEmail => batch("compress-email", &all),
+                Kind::Test => batch("gui-test", &archives),
+                Kind::Convert => batch("gui-convert", &archives),
                 Kind::Root => {}
             }
             Ok(())
@@ -429,53 +505,46 @@ mod imp {
     /// the installer registers (same set as its flat verbs,
     /// OpenWithProgids and Capabilities), any file, and folders
     /// (Add to ZIP). Keep in sync with installer.nsi.
-    const VERB_KEYS: [&str; 11] = [
-        r"SystemFileAssociations\.zip\shell\RustRAR",
-        r"SystemFileAssociations\.7z\shell\RustRAR",
-        r"SystemFileAssociations\.rar\shell\RustRAR",
-        r"SystemFileAssociations\.tar\shell\RustRAR",
-        r"SystemFileAssociations\.tgz\shell\RustRAR",
-        r"SystemFileAssociations\.gz\shell\RustRAR",
-        r"SystemFileAssociations\.bz2\shell\RustRAR",
-        r"SystemFileAssociations\.xz\shell\RustRAR",
-        r"SystemFileAssociations\.zst\shell\RustRAR",
-        r"*\shell\RustRAR",
-        r"Directory\shell\RustRAR",
-    ];
+    const EXTS: [&str; 22] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
+        "iso","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","txz","tzst"];
+    fn verb_keys() -> Vec<String> {
+        let mut v: Vec<String> = EXTS.iter()
+            .map(|e| format!(r"SystemFileAssociations\.{e}\shell\RustRAR")).collect();
+        v.extend([r"*\shell\RustRAR".into(), r"Directory\shell\RustRAR".into(),
+            r"Directory\Background\shell\RustRAR".into(), r"Drive\shell\RustRAR".into()]);
+        v
+    }
     /// Legacy shellex ContextMenuHandlers keys written by installers
     /// up to 1.1.1 (including the Directory one DllUnregisterServer
     /// used to miss, leaving it dangling at a deleted DLL). This DLL
     /// has no IContextMenu, so these are only ever deleted, never
     /// written.
-    const LEGACY_HANDLER_KEYS: [&str; 6] = [
-        r"SystemFileAssociations\.zip\shellex\ContextMenuHandlers\RustRAR",
-        r"SystemFileAssociations\.7z\shellex\ContextMenuHandlers\RustRAR",
-        r"SystemFileAssociations\.rar\shellex\ContextMenuHandlers\RustRAR",
-        r"SystemFileAssociations\.tar\shellex\ContextMenuHandlers\RustRAR",
-        r"*\shellex\ContextMenuHandlers\RustRAR",
-        r"Directory\shellex\ContextMenuHandlers\RustRAR",
-    ];
+    fn legacy_keys() -> Vec<String> {
+        let mut v: Vec<String> = EXTS.iter()
+            .map(|e| format!(r"SystemFileAssociations\.{e}\shellex\ContextMenuHandlers\RustRAR")).collect();
+        v.extend([r"*\shellex\ContextMenuHandlers\RustRAR".into(),
+            r"Directory\shellex\ContextMenuHandlers\RustRAR".into()]);
+        v
+    }
 
     pub fn register() -> Result<()> {
         let clsid_key = format!(r"CLSID\{CLSID_STR}");
         set_reg_string(&clsid_key, None, "RustRAR Explorer Command")?;
         set_reg_string(&format!(r"{clsid_key}\InprocServer32"), None, &dll_path_string())?;
         set_reg_string(&format!(r"{clsid_key}\InprocServer32"), Some("ThreadingModel"), "Apartment")?;
-        for key in VERB_KEYS {
-            set_reg_string(key, Some("MUIVerb"), "RustRAR")?;
-            set_reg_string(key, Some("ExplorerCommandHandler"), CLSID_STR)?;
-            set_reg_string(key, Some("Icon"), &format!("{},0", exe_path().display()))?;
+        for key in verb_keys() {
+            set_reg_string(&key, Some("MUIVerb"), "RustRAR")?;
+            set_reg_string(&key, Some("ExplorerCommandHandler"), CLSID_STR)?;
+            set_reg_string(&key, Some("Icon"), &format!("{},0", exe_path().display()))?;
         }
-        // Clean up legacy ContextMenuHandlers keys from older
-        // installers; never write new ones (no IContextMenu here).
-        for key in LEGACY_HANDLER_KEYS {
-            delete_reg_tree(key);
+        for key in legacy_keys() {
+            delete_reg_tree(&key);
         }
         Ok(())
     }
 
     pub fn unregister() {
-        for key in VERB_KEYS.iter().chain(LEGACY_HANDLER_KEYS.iter()) {
+        for key in verb_keys().iter().chain(legacy_keys().iter()) {
             delete_reg_tree(key);
         }
         delete_reg_tree(&format!(r"CLSID\{CLSID_STR}"));

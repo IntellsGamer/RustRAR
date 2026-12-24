@@ -241,6 +241,7 @@ const NM_RETURN: u32 = 0xFFFF_FFFC; // -4
 const LVN_FIRST: u32 = 0xFFFF_FF9C; // -100
 const LVN_ITEMCHANGED: u32 = LVN_FIRST - 1;
 const LVN_COLUMNCLICK: u32 = LVN_FIRST - 8;
+const LVN_BEGINDRAG: u32 = LVN_FIRST - 9;
 const LVN_KEYDOWN: u32 = LVN_FIRST - 55;
 // Control styles
 const ES_AUTOHSCROLL: u32 = 0x0080;
@@ -1996,6 +1997,116 @@ fn clipboard_set_files(owner: HWND, files: &[PathBuf]) -> bool {
     }
 }
 
+// Drag-out to Explorer: IDataObject serving CF_HDROP + IDropSource.
+fn hdrop_global(files: &[PathBuf]) -> Option<HGLOBAL> {
+    unsafe {
+        let mut payload: Vec<u16> = Vec::new();
+        for f in files {
+            let w = path_wide(f);
+            payload.extend_from_slice(&w[..w.len().saturating_sub(1)]);
+            payload.push(0);
+        }
+        payload.push(0);
+        let header = std::mem::size_of::<DROPFILES>();
+        let total = payload.len().checked_mul(2)?.checked_add(header)?;
+        if total > 64 * 1024 * 1024 { return None; }
+        let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total).ok()?;
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() { let _ = GlobalFree(h); return None; }
+        let df = DROPFILES { pFiles: header as u32, pt: POINT { x: 0, y: 0 }, fNC: false.into(), fWide: true.into() };
+        std::ptr::copy_nonoverlapping(&df as *const DROPFILES as *const u8, p, header);
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), p.add(header) as *mut u16, payload.len());
+        let _ = GlobalUnlock(h);
+        Some(h)
+    }
+}
+
+#[windows::core::implement(windows::Win32::System::Com::IDataObject)]
+struct DragData { files: Vec<PathBuf> }
+impl windows::Win32::System::Com::IDataObject_Impl for DragData_Impl {
+    fn GetData(&self, fmt: *const windows::Win32::System::Com::FORMATETC) -> windows::core::Result<windows::Win32::System::Com::STGMEDIUM> {
+        unsafe {
+            if fmt.is_null() || (*fmt).cfFormat != CF_HDROP as u16 {
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80040064u32 as i32)));
+            }
+            let h = hdrop_global(&self.files).ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(0x8007000Eu32 as i32)))?;
+            Ok(windows::Win32::System::Com::STGMEDIUM {
+                tymed: 1, // TYMED_HGLOBAL
+                u: windows::Win32::System::Com::STGMEDIUM_0 { hGlobal: h },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            })
+        }
+    }
+    fn GetDataHere(&self, _f: *const windows::Win32::System::Com::FORMATETC, _m: *mut windows::Win32::System::Com::STGMEDIUM) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80040065u32 as i32)))
+    }
+    fn QueryGetData(&self, fmt: *const windows::Win32::System::Com::FORMATETC) -> windows::core::HRESULT {
+        unsafe {
+            if !fmt.is_null() && (*fmt).cfFormat == CF_HDROP as u16 && (*fmt).tymed & 1 != 0 {
+                windows::core::HRESULT(0)
+            } else { windows::core::HRESULT(0x80040064u32 as i32) }
+        }
+    }
+    fn GetCanonicalFormatEtc(&self, _i: *const windows::Win32::System::Com::FORMATETC, _o: *mut windows::Win32::System::Com::FORMATETC) -> windows::core::HRESULT {
+        windows::core::HRESULT(0x00040130) // DATA_S_SAMEFORMATETC
+    }
+    fn SetData(&self, _f: *const windows::Win32::System::Com::FORMATETC, _m: *const windows::Win32::System::Com::STGMEDIUM, _r: windows::Win32::Foundation::BOOL) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80040065u32 as i32)))
+    }
+    fn EnumFormatEtc(&self, _d: u32) -> windows::core::Result<windows::Win32::System::Com::IEnumFORMATETC> {
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80040065u32 as i32)))
+    }
+    fn DAdvise(&self, _f: *const windows::Win32::System::Com::FORMATETC, _a: u32, _s: Option<&windows::Win32::System::Com::IAdviseSink>) -> windows::core::Result<u32> {
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80040065u32 as i32)))
+    }
+    fn DUnadvise(&self, _c: u32) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80040065u32 as i32)))
+    }
+    fn EnumDAdvise(&self) -> windows::core::Result<windows::Win32::System::Com::IEnumSTATDATA> {
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80040065u32 as i32)))
+    }
+}
+
+#[windows::core::implement(windows::Win32::System::Ole::IDropSource)]
+struct DragSource;
+impl windows::Win32::System::Ole::IDropSource_Impl for DragSource_Impl {
+    fn QueryContinueDrag(&self, escape: windows::Win32::Foundation::BOOL, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
+        if escape.as_bool() { return windows::core::HRESULT(0x00040101); } // DRAGDROP_S_CANCEL
+        if keys.0 & 1 == 0 { return windows::core::HRESULT(0x00040100); } // MK_LBUTTON up: DRAGDROP_S_DROP
+        windows::core::HRESULT(0)
+    }
+    fn GiveFeedback(&self, _e: windows::Win32::System::Ole::DROPEFFECT) -> windows::core::HRESULT {
+        windows::core::HRESULT(0x00040102) // DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// Extract selection to temp and DoDragDrop CF_HDROP to Explorer.
+fn drag_out(app: *mut App) {
+    unsafe {
+        let Some(archive) = require_archive(app) else { return };
+        let entries = (*app).selected_entries();
+        if entries.is_empty() { return; }
+        let Ok(dir) = unique_temp_dir("drag") else { return };
+        let mut files = Vec::new();
+        for e in &entries {
+            let Some(mut target) = safe_target(&dir, &e.name, true) else { continue };
+            if std::fs::symlink_metadata(&target).is_ok() { target = unique_target(&target); }
+            if stream_entry_to(&archive, e.index, &dir, &target, false).is_ok() {
+                files.push(target);
+            }
+        }
+        if files.is_empty() { return; }
+        let data: windows::Win32::System::Com::IDataObject = DragData { files }.into();
+        let source: windows::Win32::System::Ole::IDropSource = DragSource.into();
+        let mut effect = windows::Win32::System::Ole::DROPEFFECT(0);
+        let _ = windows::Win32::System::Ole::DoDragDrop(
+            &data, &source,
+            windows::Win32::System::Ole::DROPEFFECT(1 | 2), // COPY|MOVE
+            &mut effect,
+        );
+    }
+}
+
 /// Files from an HDROP, with count/length caps: the counts come from
 /// another process and must not drive unbounded allocations.
 fn drag_files(hdrop: HDROP) -> Vec<PathBuf> {
@@ -2328,6 +2439,12 @@ version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1d
 }
 
 pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
+    run_action(initial, "", Vec::new())
+}
+
+/// Explorer context-menu entry: open GUI then immediately show the
+/// named dialog (extract/add/convert/test) seeded with `files`.
+pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -> io::Result<()> {
     ensure_visual_styles();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2389,6 +2506,13 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = UpdateWindow(hwnd);
         set_focus((*app_ptr).list);
+        match action {
+            "extract" => extract_dialog(app_ptr),
+            "add" => add_dialog(app_ptr, files),
+            "convert" => convert_dialog(app_ptr),
+            "test" => do_test(app_ptr),
+            _ => {}
+        }
 
         let mut msg = MSG::default();
         loop {
@@ -4569,6 +4693,7 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                         (*app).update_enablement();
                     }
                 }
+                LVN_BEGINDRAG => drag_out(app),
                 NM_DBLCLK | NM_RETURN => {
                     let nma = &*(lparam as *const NMITEMACTIVATE);
                     activate_row(app, nma.iItem);
@@ -10741,9 +10866,8 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         (*app).apply_theme_colors();
         (*app).update_enablement();
         // Shell integration / associations (HKCU, per-user).
-        if result.is_checked(1501) {
-            integrate_shell(app, &result);
-        }
+        // Always run: unchecking must unregister, not just skip.
+        integrate_shell(app, &result);
         log_line("Settings saved");
     }
 }
@@ -10757,19 +10881,46 @@ fn integrate_shell(app: *mut App, result: &DlgResult) {
                 return;
             }
         };
-        let exts: Vec<&'static str> = [(1502, "zip"), (1503, "7z"), (1504, "rar")]
-            .into_iter()
-            .filter(|(id, _)| result.is_checked(*id))
-            .map(|(_, ext)| ext)
-            .collect();
+        let integrate = result.is_checked(1501);
+        // (ext, enabled): ZIP/7z/RAR have own toggles, rest follow master.
+        let exts: Vec<(&'static str, bool)> = [
+            ("zip", integrate && result.is_checked(1502)),
+            ("7z", integrate && result.is_checked(1503)),
+            ("rar", integrate && result.is_checked(1504)),
+            ("tar", integrate), ("tgz", integrate), ("gz", integrate),
+            ("bz2", integrate), ("xz", integrate), ("zst", integrate),
+            ("iso", integrate), ("cab", integrate), ("arj", integrate),
+            ("lzh", integrate), ("jar", integrate), ("zipx", integrate),
+            ("z", integrate), ("uue", integrate), ("lz", integrate),
+            ("001", integrate),
+        ].into_iter().collect();
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Updating shell integration", move |cancel| {
             let mut failures: Vec<String> = Vec::new();
-            for ext in exts {
+            for (ext, enabled) in exts {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err("Cancelled.".to_string());
                 }
                 let prog = format!("RustRAR.{ext}");
+                if !enabled {
+                    // Unregister: drop our ProgId; clear .ext default
+                    // only if it still points at us.
+                    let q = std::process::Command::new("reg.exe")
+                        .args(["query", &format!(r"HKCU\Software\Classes\.{ext}"), "/ve"])
+                        .env_remove("RUSTAR_PASSWORD").output();
+                    let ours = q.map(|o| String::from_utf8_lossy(&o.stdout).contains(&prog)).unwrap_or(false);
+                    let mut cmds: Vec<Vec<String>> = vec![
+                        vec!["delete".into(), format!(r"HKCU\Software\Classes\{prog}"), "/f".into()],
+                    ];
+                    if ours {
+                        cmds.push(vec!["delete".into(), format!(r"HKCU\Software\Classes\.{ext}"), "/ve".into(), "/f".into()]);
+                    }
+                    for args in cmds {
+                        let _ = std::process::Command::new("reg.exe").args(&args)
+                            .env_remove("RUSTAR_PASSWORD").output();
+                    }
+                    continue;
+                }
                 let commands: Vec<Vec<String>> = vec![
                     vec![
                         "add".into(),

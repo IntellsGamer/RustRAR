@@ -25,6 +25,15 @@ fn run_gui(initial: Option<PathBuf>) -> io::Result<()> {
 fn run_gui(initial: Option<PathBuf>) -> io::Result<()> {
     gui::run(initial)
 }
+#[cfg(windows)]
+fn run_gui_action(action: &str, files: Vec<PathBuf>) -> io::Result<()> {
+    let initial = files.first().cloned();
+    win32::run_action(initial, action, files)
+}
+#[cfg(not(windows))]
+fn run_gui_action(_action: &str, files: Vec<PathBuf>) -> io::Result<()> {
+    gui::run(files.into_iter().next())
+}
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -2479,6 +2488,30 @@ fn config_cmd(args: &[String]) -> io::Result<()> {
     }
 }
 
+/// Archive stem stripping compound extensions (a.tar.gz -> a,
+/// a.part1.rar -> a) for Extract-to-<stem> / Add-to-<name>.
+pub fn shell_stem(p: &Path) -> String {
+    let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let lower = name.to_lowercase();
+    for suf in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"] {
+        if lower.ends_with(suf) { return name[..name.len() - suf.len()].to_string(); }
+    }
+    if let Some(i) = lower.find(".part") {
+        if lower[i..].ends_with(".rar") { return name[..i].to_string(); }
+    }
+    p.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+fn unique_out(mut out: PathBuf) -> PathBuf {
+    if !out.exists() { return out; }
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = out.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    for n in 1..1000 {
+        out.set_file_name(if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") });
+        if !out.exists() { return out; }
+    }
+    out
+}
+
 fn run(raw_args: &[String]) -> io::Result<()> {
     reset_cancel();
     scrub_env_password();
@@ -3238,17 +3271,67 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             extract(p, p.parent().map(|d| d.to_path_buf()).unwrap_or_default(), true)
         }
         "extract-to" => {
-            exact(1)?;
-            let p = Path::new(req(args, 1)?);
-            let stem = p.file_stem().unwrap_or_default();
-            let dest = p.parent().map(|d| d.join(stem)).unwrap_or_else(|| PathBuf::from(stem));
-            extract(p, dest, true)
+            // Batch: every archive, one process.
+            let mut first_err = None;
+            for a in &args[1..] {
+                let p = Path::new(a);
+                let stem = shell_stem(p);
+                let dest = p.parent().map(|d| d.join(&stem)).unwrap_or_else(|| PathBuf::from(&stem));
+                if let Err(e) = extract(p, dest, true) { first_err.get_or_insert(e); }
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+        "extract-each" => {
+            // Extract each archive to separate folder (same as
+            // extract-to batch, named for the context item).
+            let mut first_err = None;
+            for a in &args[1..] {
+                let p = Path::new(a);
+                let stem = shell_stem(p);
+                let dest = p.parent().map(|d| d.join(&stem)).unwrap_or_else(|| PathBuf::from(&stem));
+                if let Err(e) = extract(p, dest, true) { first_err.get_or_insert(e); }
+            }
+            first_err.map_or(Ok(()), Err)
+        }
+        "extract-here-batch" => {
+            let mut first_err = None;
+            for a in &args[1..] {
+                let p = Path::new(a);
+                if let Err(e) = extract(p, p.parent().map(|d| d.to_path_buf()).unwrap_or_default(), true) {
+                    first_err.get_or_insert(e);
+                }
+            }
+            first_err.map_or(Ok(()), Err)
         }
         "add-to-zip" => {
             let first = Path::new(req(args, 1)?);
-            let out = first.with_extension("zip");
+            let out = unique_out(first.with_extension("zip"));
             create_zip(&out, &args[1..])
         }
+        "add-to-rar" => {
+            let first = Path::new(req(args, 1)?);
+            let stem = if first.is_dir() {
+                first.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            } else { shell_stem(first) };
+            let parent = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let out = unique_out(parent.join(format!("{stem}.rar")));
+            create_archive(&out, &args[1..])
+        }
+        "compress-email" | "compress-rar-email" => {
+            let first = Path::new(req(args, 1)?);
+            let stem = if first.is_dir() {
+                first.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            } else { shell_stem(first) };
+            let parent = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let ext = if args[0].contains("rar") { "rar" } else { "zip" };
+            let out = unique_out(parent.join(format!("{stem}.{ext}")));
+            if ext == "rar" { create_archive(&out, &args[1..])?; } else { create_zip(&out, &args[1..])?; }
+            send_archive_email(&out, "")
+        }
+        "gui-extract" => run_gui_action("extract", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-add" => run_gui_action("add", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-convert" => run_gui_action("convert", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-test" => run_gui_action("test", args[1..].iter().map(PathBuf::from).collect()),
         "bench" | "b" => { exact(0)?; bench() }
         "info" => { exact(1)?; info(Path::new(req(args, 1)?)) }
         "sfx" => {
