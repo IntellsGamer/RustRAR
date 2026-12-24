@@ -802,6 +802,189 @@ pub fn parse_size(s: &str) -> io::Result<u64> {
     Ok(bytes)
 }
 
+/// Add dialog dictionary/split editable combos: a typed number plus
+/// a KB/MB/GB unit combo. Empty text = no value (split off).
+/// Decimals allowed ("1.5" GB); result is whole bytes, > 0.
+pub fn parse_unit_size(text: &str, unit: &str) -> io::Result<Option<u64>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let mult: f64 = match unit.trim().to_ascii_uppercase().as_str() {
+        "B" => 1.0,
+        "KB" => 1024.0,
+        "MB" => 1024.0 * 1024.0,
+        "GB" => 1024.0 * 1024.0 * 1024.0,
+        other => return Err(bad(&format!("bad size unit {other} (use KB, MB or GB)"))),
+    };
+    let n: f64 = text
+        .parse()
+        .map_err(|_| bad(&format!("bad size {text} (type a number, e.g. 1536)")))?;
+    if !(n > 0.0) || !n.is_finite() {
+        return Err(bad("size must be > 0"));
+    }
+    let bytes = (n * mult).round();
+    if bytes < 1.0 || bytes > (1u64 << 40) as f64 {
+        return Err(bad("size out of range (max 1 TiB)"));
+    }
+    Ok(Some(bytes as u64))
+}
+
+/// Add dialog "Additional switches" (Options tab): parse the typed
+/// switches into the same RUSTAR_* env pairs the CLI switch parser
+/// sets, so the dialog worker honors them exactly like the CLI.
+/// Unknown switches are an error, never silently ignored.
+pub fn parse_additional_switches(text: &str) -> io::Result<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |out: &mut Vec<(String, String)>, k: &str, v: String| {
+        out.retain(|(key, _)| key != k);
+        out.push((k.to_string(), v));
+    };
+    for tok in text.split_whitespace() {
+        let t = tok.trim_matches('"');
+        let one = |out: &mut Vec<(String, String)>, k: &str| push(out, k, "1".into());
+        match t {
+            "-s" => one(&mut out, "RUSTAR_SOLID"),
+            "-s-" => push(&mut out, "RUSTAR_SOLID", "0".into()),
+            "-os" => one(&mut out, "RUSTAR_OS"),
+            "-ow" => one(&mut out, "RUSTAR_OW"),
+            "-ol" => push(&mut out, "RUSTAR_OL", "link".into()),
+            "-ola" => push(&mut out, "RUSTAR_OL", "abs".into()),
+            "-ol-" => push(&mut out, "RUSTAR_OL", "skip".into()),
+            "-oh" => one(&mut out, "RUSTAR_OH"),
+            "-ao" => one(&mut out, "RUSTAR_AO"),
+            "-ac" => one(&mut out, "RUSTAR_AC"),
+            "-dh" => one(&mut out, "RUSTAR_DH"),
+            "-dr" => push(&mut out, "RUSTAR_DELETE_MODE", "recycle".into()),
+            "-dw" => push(&mut out, "RUSTAR_DELETE_MODE", "wipe".into()),
+            "-df" => one(&mut out, "RUSTAR_DF"),
+            "-qo" | "-qo+" => one(&mut out, "RUSTAR_QO"),
+            "-qo-" => push(&mut out, "RUSTAR_QO", "0".into()),
+            "-en" => one(&mut out, "RUSTAR_EN"),
+            "-ed" => one(&mut out, "RUSTAR_ED"),
+            "-tl" => one(&mut out, "RUSTAR_TL"),
+            "-tk" => one(&mut out, "RUSTAR_TK"),
+            "-vp" => one(&mut out, "RUSTAR_VP"),
+            "-vn" => one(&mut out, "RUSTAR_VN"),
+            "-k" => one(&mut out, "RUSTAR_LOCK"),
+            "-t" => one(&mut out, "RUSTAR_TEST_AFTER"),
+            "-ep" => push(&mut out, "RUSTAR_EP", "1".into()),
+            "-ep0" => push(&mut out, "RUSTAR_EP", "0".into()),
+            "-ep1" => push(&mut out, "RUSTAR_EP", "2".into()),
+            "-ep2" => push(&mut out, "RUSTAR_EP", "3".into()),
+            "-ep3" => push(&mut out, "RUSTAR_EP", "4".into()),
+            _ if t.starts_with("-m") && t.len() == 3 && t[2..].chars().all(|c| c.is_ascii_digit()) => {
+                // CLI -m0..-m5 levels map to the dialog level values.
+                let lvl = match &t[2..] {
+                    "0" => 0,
+                    "1" => 1,
+                    "2" => 2,
+                    "3" => 5,
+                    "4" => 7,
+                    "5" => 9,
+                    _ => return Err(bad(&format!("bad compression level {t} (use -m0 to -m5)"))),
+                };
+                push(&mut out, "RUSTAR_LEVEL", lvl.to_string());
+            }
+            _ if t.starts_with("-md") && t.len() > 3 => {
+                push(&mut out, "RUSTAR_DICTIONARY", parse_dict_size(&t[3..])?.to_string());
+            }
+            _ if t.starts_with("-v") && t.len() > 2 => {
+                push(&mut out, "RUSTAR_VOLUME", parse_volume_size(&t[2..])?.to_string());
+            }
+            _ if t.starts_with("-x") && t.len() > 2 => {
+                let prev = out.iter().find(|(k, _)| k == "RUSTAR_XCL").map(|(_, v)| v.clone());
+                let v = match prev {
+                    Some(p) => format!("{p}\n{}", &t[2..]),
+                    None => t[2..].to_string(),
+                };
+                push(&mut out, "RUSTAR_XCL", v);
+            }
+            _ if t.starts_with("-n") && t.len() > 2 => {
+                let prev = out.iter().find(|(k, _)| k == "RUSTAR_INCL").map(|(_, v)| v.clone());
+                let v = match prev {
+                    Some(p) => format!("{p}\n{}", &t[2..]),
+                    None => t[2..].to_string(),
+                };
+                push(&mut out, "RUSTAR_INCL", v);
+            }
+            _ if t.starts_with("-ms") && t.len() > 3 => {
+                push(&mut out, "RUSTAR_MS", t[3..].to_string());
+            }
+            _ if t.starts_with("-oi") => {
+                let rest = &t[3..];
+                if rest == "-" {
+                    push(&mut out, "RUSTAR_OI_MODE", String::new());
+                } else {
+                    let (mode, min) = match rest.split_once(':') {
+                        Some((m, s)) => (m, Some(s)),
+                        None => (rest, None),
+                    };
+                    if !mode.is_empty() && !matches!(mode, "0" | "1" | "2" | "3" | "4") {
+                        return Err(bad("-oi mode must be 0-4, e.g. -oi1:1024"));
+                    }
+                    push(&mut out, "RUSTAR_OI_MODE", if mode.is_empty() { "1".into() } else { mode.into() });
+                    if let Some(s) = min {
+                        push(&mut out, "RUSTAR_OI_MIN", parse_size(s)?.to_string());
+                    }
+                }
+            }
+            _ if t.starts_with("-ht") => {
+                let v = &t[3..];
+                if !matches!(v, "" | "b" | "c") {
+                    return Err(bad("-ht must be -htb or -htc"));
+                }
+                push(&mut out, "RUSTAR_HT", if v.is_empty() { "b".into() } else { v.into() });
+            }
+            _ if t.starts_with("-rr") => {
+                push(&mut out, "RUSTAR_RR", rr_percent(&t[3..])?.to_string());
+            }
+            _ if t.starts_with("-rv") && t.len() > 3 => {
+                push(&mut out, "RUSTAR_RV", t[3..].to_string());
+            }
+            _ if t.starts_with("-ts") => {
+                push(&mut out, "RUSTAR_TS", t[3..].to_string());
+            }
+            _ if t.starts_with("-mt") && t.len() > 3 => {
+                let n: usize = t[3..].parse().map_err(|_| bad("-mt needs a number, e.g. -mt4"))?;
+                if n == 0 || n > 64 {
+                    return Err(bad("-mt threads must be 1-64"));
+                }
+                push(&mut out, "RUSTAR_THREADS", n.to_string());
+            }
+            _ if t.starts_with("-ieml") && t.len() > 5 => {
+                push(&mut out, "RUSTAR_IEML", t[5..].to_string());
+            }
+            _ => {
+                return Err(bad(&format!(
+                    "additional switch {t} is not supported here (supported: -m0..-m5 -md -v -s -ep -x -n -ms -oi -os -ow -ol -oh -ao -ac -dh -dr -dw -df -qo -ht -en -ed -tl -tk -ts -rr -rv -vp -vn -k -t -mt -ieml)"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Files tab "Put each file to separate archive": archive path for
+/// one input in `dir`. Double extensions keep the file extension
+/// (file.txt.rar), otherwise it is replaced (file.rar).
+pub fn separate_archive_name(input: &Path, dir: &Path, double_ext: bool, ext: &str) -> PathBuf {
+    let file_name = input
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let stem = if double_ext {
+        file_name.clone()
+    } else {
+        Path::new(&file_name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(file_name)
+    };
+    dir.join(format!("{stem}.{ext}"))
+}
+
 /// -hp: encrypt file data AND headers (names). RAR and 7z creation
 /// honor this; ZIP (data-only AES) and TAR refuse clearly instead
 /// of faking it.
@@ -2085,6 +2268,16 @@ fn parse_rar_date(s: &str) -> io::Result<i64> {
         return Err(bad_date());
     }
     Ok(days * 86_400 + h * 3600 + mi * 60 + sec)
+}
+
+/// Add dialog Time tab date/time edits: "YYYY-MM-DD HH:MM" (UTC,
+/// matching the archive-time handling) to unix seconds.
+pub fn parse_dialog_datetime(s: &str) -> Option<i64> {
+    let compact: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if compact.len() != 12 {
+        return None;
+    }
+    parse_rar_date(&compact).ok()
 }
 
 /// -tn/-to period: compound units, e.g. 10d, 2h30m, 45s, 1w; a bare
@@ -13874,7 +14067,7 @@ fn trash_path_encode(path: &Path) -> String {
 /// names on collision, copy fallback across filesystems. The
 /// source is removed only after the trash copy is in place.
 #[cfg(unix)]
-fn recycle_file(path: &Path) -> io::Result<()> {
+pub(crate) fn recycle_file(path: &Path) -> io::Result<()> {
     let data_home = match env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         Some(v) => PathBuf::from(v),
         None => {
@@ -13945,7 +14138,7 @@ fn recycle_file(path: &Path) -> io::Result<()> {
 /// FOF_ALLOWUNDO. Declared directly to avoid depending on which
 /// windows-crate features are enabled.
 #[cfg(windows)]
-fn recycle_file(path: &Path) -> io::Result<()> {
+pub(crate) fn recycle_file(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[repr(C)]
     struct ShFileOpStructW {
@@ -13996,7 +14189,7 @@ fn recycle_file(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn recycle_file(_path: &Path) -> io::Result<()> {
+pub(crate) fn recycle_file(_path: &Path) -> io::Result<()> {
     Err(bad("-dr (Recycle Bin) is not supported on this platform; source kept"))
 }
 
@@ -17665,6 +17858,54 @@ mod tests {
         assert_eq!((p.done, p.total, p.current.as_str()), (50, 200, "a.txt"));
         progress_add(999);
         assert_eq!(progress_snapshot().done, 200);
+    }
+
+    #[test]
+    fn add_dialog_unit_size_editable() {
+        // Dictionary/split editable combos: typed custom sizes.
+        assert_eq!(parse_unit_size("", "MB").unwrap(), None);
+        assert_eq!(parse_unit_size("1536", "KB").unwrap(), Some(1536 * 1024));
+        assert_eq!(parse_unit_size("32", "MB").unwrap(), Some(32 << 20));
+        assert_eq!(parse_unit_size("1.5", "GB").unwrap(), Some(3 << 29));
+        assert!(parse_unit_size("0", "MB").is_err());
+        assert!(parse_unit_size("-4", "MB").is_err());
+        assert!(parse_unit_size("abc", "MB").is_err());
+        assert!(parse_unit_size("4", "TB").is_err());
+    }
+
+    #[test]
+    fn add_dialog_additional_switches() {
+        let pairs = parse_additional_switches("-m5 -x*.tmp -x*.log -os -dr -ep1 -md32m").unwrap();
+        let get = |k: &str| pairs.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("RUSTAR_LEVEL"), Some("9"));
+        assert_eq!(get("RUSTAR_XCL"), Some("*.tmp\n*.log"));
+        assert_eq!(get("RUSTAR_OS"), Some("1"));
+        assert_eq!(get("RUSTAR_DELETE_MODE"), Some("recycle"));
+        assert_eq!(get("RUSTAR_EP"), Some("2"));
+        assert_eq!(get("RUSTAR_DICTIONARY"), Some("33554432"));
+        // Normal is the original default level (-m3 -> 5).
+        let pairs = parse_additional_switches("-m3").unwrap();
+        assert_eq!(pairs[0].1, "5");
+        assert!(parse_additional_switches("-bogus").is_err());
+        assert!(parse_additional_switches("-m9").is_err());
+        assert!(parse_additional_switches("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn add_dialog_separate_archive_name() {
+        let dir = Path::new("/tmp/out");
+        assert_eq!(
+            separate_archive_name(Path::new("/a/file.txt"), dir, false, "rar"),
+            dir.join("file.rar")
+        );
+        assert_eq!(
+            separate_archive_name(Path::new("/a/file.txt"), dir, true, "rar"),
+            dir.join("file.txt.rar")
+        );
+        assert_eq!(
+            separate_archive_name(Path::new("/a/folder"), dir, false, "zip"),
+            dir.join("folder.zip")
+        );
     }
 
 }

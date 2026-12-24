@@ -9160,6 +9160,155 @@ fn method_index(method: &str) -> usize {
         .position(|m| *m == method.to_lowercase())
         .unwrap_or(0)
 }
+// Original combo items (string table): When done 1790-1795, File
+// paths 1090-1093, Include files 890-902, Archive time 910-913.
+// Defaults are the original first/default entries: Keep PC running,
+// Store relative paths, Of any time, Current system time, and
+// compression Normal (LEVEL_NAMES[3], settings default level 5).
+const WHEN_DONE_NAMES: &[&str] = &[
+    "Keep PC running",
+    "Turn PC off",
+    "Hibernate",
+    "Sleep",
+    "Restart PC",
+    "Close RustRAR",
+];
+const FILE_PATH_NAMES: &[&str] = &[
+    "Store relative paths",
+    "Store full paths",
+    "Do not store paths",
+    "Store full paths including the drive letter",
+];
+const INCLUDE_FILE_NAMES: &[&str] = &[
+    "Of any time",
+    "Modification older than",
+    "Modification newer than",
+    "Modified before",
+    "Modified after",
+    "Creation older than",
+    "Creation newer than",
+    "Created before",
+    "Created after",
+    "Access older than",
+    "Access newer than",
+    "Accessed before",
+    "Accessed after",
+];
+const ARCHIVE_TIME_NAMES: &[&str] = &[
+    "Current system time",
+    "Original archive time",
+    "Latest file time",
+    "Specified time",
+];
+const DICT_PRESETS: &[&str] = &[
+    "64", "128", "256", "512", "1", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1",
+];
+const SPLIT_PRESETS: &[&str] = &["", "10", "100", "700", "1", "4"];
+
+/// Advanced tab "Compression...": PACKDETAILS template layout
+/// (275x226) for the filter radios, plus the algorithm/threads/
+/// encrypt-names controls this core actually honors, below them.
+/// Choices persist in extra kv; create_from_add reads them.
+fn compression_options_dialog(owner: HWND) {
+    unsafe {
+        let extra = load_kv(&extra_path());
+        let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
+        let mut spec = DlgSpec::new("Advanced compression parameters", 275, 300);
+        spec.help_button = true;
+        // Filter radios are stored but the core has no RAR filter
+        // writer switches for them yet: disabled, never faked.
+        spec.disabled_ids = vec![102, 103, 104, 106, 107, 108, 110, 111, 112, 113];
+        spec.controls = vec![
+            group(ALWAYS, 10, 7, 253, 53, "Long range search"),
+            radio(102, ALWAYS, 17, 18, 101, "Auto", true),
+            radio(103, ALWAYS, 17, 30, 101, "Always on", false),
+            radio(104, ALWAYS, 17, 42, 101, "Disable", false),
+            group(ALWAYS, 10, 66, 253, 53, "Delta compression"),
+            radio(106, ALWAYS, 17, 77, 101, "Auto", true),
+            radio(107, ALWAYS, 17, 89, 101, "Always on", false),
+            radio(108, ALWAYS, 17, 101, 101, "Disable", false),
+            group(ALWAYS, 10, 125, 253, 53, "Executable compression"),
+            radio(110, ALWAYS, 17, 136, 200, "Auto", true),
+            radio(111, ALWAYS, 17, 148, 200, "Always on", false),
+            radio(112, ALWAYS, 17, 160, 200, "Disable", false),
+            check(113, ALWAYS, 10, 184, 253, "&Exhaustive search"),
+            label(ALWAYS, 10, 204, 120, "Compression algorithm"),
+            combo(114, ALWAYS, 10, 214, 120, METHOD_NAMES),
+            label(ALWAYS, 140, 204, 120, "Number of threads"),
+            edit(115, ALWAYS, 140, 214, 60),
+            check(116, ALWAYS, 10, 238, 253, "Encrypt file names"),
+        ];
+        let settings = crate::load_settings();
+        let mut initial = DlgResult::default();
+        for id in [102, 106, 110] {
+            initial.checked.insert(id, true);
+        }
+        initial.combo.insert(114, method_index(&settings.method));
+        initial.text.insert(115, get("threads"));
+        initial.checked.insert(116, get("encrypt_names") == "1");
+        if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
+            let method = METHOD_VALUES[result.combo_sel(114).min(6)];
+            let mut s = crate::load_settings();
+            s.method = method.to_string();
+            let _ = crate::save_settings(&s);
+            extra_set(&[
+                ("threads", result.get(115).trim()),
+                ("encrypt_names", if result.is_checked(116) { "1" } else { "0" }),
+            ]);
+        }
+    }
+}
+
+/// Advanced tab "SFX options...": title/text/path/setup/silent/
+/// overwrite, persisted and passed to the SFX payload script env.
+fn sfx_options_dialog(owner: HWND) {
+    unsafe {
+        let extra = load_kv(&extra_path());
+        let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
+        let mut spec = DlgSpec::new("Advanced SFX options", 275, 226);
+        spec.help_button = true;
+        spec.controls = vec![
+            label(ALWAYS, 10, 7, 253, "SFX &title"),
+            edit(101, ALWAYS, 10, 17, 253),
+            label(ALWAYS, 10, 35, 253, "SFX &text"),
+            ctl(102, ALWAYS, CtlKind::Edit { password: false, multiline: true, readonly: false }, 10, 45, 253, 48, ""),
+            label(ALWAYS, 10, 99, 253, "Default &path"),
+            edit(103, ALWAYS, 10, 109, 253),
+            label(ALWAYS, 10, 127, 253, "&Setup program"),
+            edit(104, ALWAYS, 10, 137, 253),
+            check(105, ALWAYS, 10, 157, 253, "Si&lent mode"),
+            label(ALWAYS, 10, 173, 120, "&Overwrite mode"),
+            combo(106, ALWAYS, 140, 171, 123, &["Ask", "Overwrite", "Skip"]),
+        ];
+        let mut initial = DlgResult::default();
+        initial.text.insert(101, get("sfx_title"));
+        initial.text.insert(102, get("sfx_text"));
+        initial.text.insert(103, get("sfx_path"));
+        initial.text.insert(104, get("sfx_setup"));
+        initial.checked.insert(105, get("sfx_silent") == "1");
+        initial.combo.insert(
+            106,
+            match get("sfx_overwrite").as_str() {
+                "overwrite" => 1,
+                "skip" => 2,
+                _ => 0,
+            },
+        );
+        if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
+            extra_set(&[
+                ("sfx_title", result.get(101)),
+                ("sfx_text", result.get(102)),
+                ("sfx_path", result.get(103)),
+                ("sfx_setup", result.get(104)),
+                ("sfx_silent", if result.is_checked(105) { "1" } else { "0" }),
+                (
+                    "sfx_overwrite",
+                    ["ask", "overwrite", "skip"][result.combo_sel(106).min(2)],
+                ),
+            ]);
+        }
+    }
+}
 
 fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
     unsafe {
@@ -9172,12 +9321,18 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             "General", "Advanced", "Options", "Files", "Backup", "Time", "Comment",
         ];
         spec.help_button = true;
-        // Dictionary size (107) is implemented. Options-tab and
-        // Time-tab controls are wired to the same env switches the
-        // CLI uses (-ao/-ac/-dh/-oi/-ts/-tl/-tk). Still disabled,
-        // with the reason in the label: BLAKE2 checksum, temporary
-        // folder, NTFS streams, wait-for-other-copy, background.
-        spec.disabled_ids = vec![209, 210, 304, 305, 307, 308];
+        // Tabs 2-7 use the original 288x200 template layouts
+        // (GETARCADV/OPT/FILES/BACKUP/TIME/CMT coordinates and
+        // mnemonics). Controls wired to the same env switches the
+        // CLI uses (-ow/-os/-ol/-oh/-dr/-dw/-x/-ms/-ieml/-ao/-ac/
+        // -dh/-ver/-ts/-tl/-tk). Disabled, never faked, where the
+        // core has no writer support: Background archiving (211),
+        // Wait if other copies are active (212), Quick open
+        // information (305-307), BLAKE2 (308), identical-file
+        // references (309), original name/time (310), Erase
+        // destination disk contents (501), High precision time
+        // (604) and Preserve source access time (605).
+        spec.disabled_ids = vec![211, 212, 305, 306, 307, 308, 309, 310, 501, 604, 605];
         spec.controls = vec![
             // General: resource coordinates, 288x200 page.
             label(0, 10, 9, 170, "&Archive name"),
@@ -9203,10 +9358,12 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             label(0, 10, 105, 112, "&Compression method"),
             combo(106, 0, 10, 115, 112, LEVEL_NAMES),
             label(0, 10, 134, 112, "D&ictionary size"),
-            combo(107, 0, 10, 144, 80, &["64", "128", "256", "512", "1", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1"]),
+            // Editable CBS_DROPDOWN (template style 0x50210042):
+            // presets plus a typed custom size, e.g. 1536 KB.
+            edit_combo(107, 0, 10, 144, 80, DICT_PRESETS.iter().map(|s| s.to_string()).collect(), false),
             combo(121, 0, 92, 144, 30, &["KB", "MB", "GB"]),
             label(0, 10, 163, 112, "Split to &volumes, size"),
-            combo(108, 0, 10, 173, 80, &["", "10", "100", "700", "1", "4"]),
+            edit_combo(108, 0, 10, 173, 80, SPLIT_PRESETS.iter().map(|s| s.to_string()).collect(), false),
             combo(122, 0, 92, 173, 30, &["MB", "GB", "KB"]),
             label(0, 133, 38, 146, "&Update mode"),
             combo(109, 0, 133, 47, 146, &["Add and replace files", "Add and update files", "Freshen existing files only", "Synchronize archive contents"]),
@@ -9218,56 +9375,99 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             check(114, 0, 140, 129, 134, "&Test archived files"),
             check(115, 0, 140, 141, 134, "&Lock archive"),
             button(116, 0, 133, 172, 146, "Set &password..."),
-            // Advanced
-            label(1, 8, 2, 130, "Compression algorithm"),
-            combo(201, 1, 8, 12, 130, METHOD_NAMES),
-            label(1, 148, 2, 120, "Number of threads"),
-            edit(202, 1, 148, 12, 60),
-            label(1, 8, 32, 160, "Recovery record, percent"),
-            edit(203, 1, 8, 42, 60),
-            label(1, 148, 32, 120, "Volume size (bytes, K, M, G)"),
-            edit(204, 1, 148, 42, 120),
-            group(1, 8, 62, 160, 52, "File paths"),
-            radio(205, 1, 14, 74, 140, "Store relative paths", true),
-            radio(206, 1, 14, 86, 140, "Do not store paths", false),
-            radio(207, 1, 14, 98, 140, "Store full paths", false),
-            check(208, 1, 178, 66, 94, "Encrypt file names"),
-            label(1, 178, 84, 94, "Checksum"),
-            combo(209, 1, 178, 94, 94, &["CRC32"]),
-            check(210, 1, 8, 122, 264, "Use temporary folder for archiving"),
-            // Options
-            check(301, 2, 8, 4, 264, "Add only files with Archive attribute set"),
-            check(302, 2, 8, 18, 264, "Clear Archive attribute after archiving"),
-            check(303, 2, 8, 32, 264, "Open shared files"),
-            check(304, 2, 8, 46, 264, "Store file timestamps (always; see Time tab)"),
-            check(305, 2, 8, 60, 264, "Store NTFS alternate data streams (CLI -os)"),
-            check(306, 2, 8, 74, 264, "Store file security information"),
-            check(307, 2, 8, 88, 264, "Wait if another RustRAR copy is active"),
-            check(308, 2, 8, 102, 264, "Background archiving"),
-            // Files
-            label(3, 8, 2, 264, "Files to add:"),
-            ctl(401, 3, CtlKind::ListBox { multi: true }, 8, 12, 264, 104, ""),
-            button(402, 3, 8, 122, 70, "Add files..."),
-            button(403, 3, 82, 122, 76, "Add folder..."),
-            button(404, 3, 162, 122, 60, "Remove"),
-            // Backup
-            check(501, 4, 8, 4, 264, "Add only changed files"),
-            check(502, 4, 8, 18, 264, "Clear Archive attribute after archiving"),
-            check(503, 4, 8, 32, 264, "Open shared files"),
-            check(504, 4, 8, 46, 264, "Generate archive name by mask"),
-            label(4, 8, 62, 264, "Archive name mask (%Y year, %M month, %D day):"),
-            edit(505, 4, 8, 72, 200),
-            // Time
-            check(601, 5, 8, 4, 264, "Store file modification time"),
-            check(602, 5, 8, 18, 264, "Store file creation time"),
-            check(603, 5, 8, 32, 264, "Store file last access time"),
-            label(5, 8, 50, 160, "Set archive time to"),
-            combo(604, 5, 8, 60, 180, &["Current system time", "Latest file time", "Original archive time"]),
-            // Comment
-            label(6, 8, 2, 264, "Archive comment:"),
-            ctl(701, 6, CtlKind::Edit { password: false, multiline: true, readonly: false }, 8, 12, 264, 104, ""),
-            button(702, 6, 8, 122, 80, "Load from file..."),
-            button(703, 6, 92, 122, 80, "Save to file..."),
+            // Advanced (GETARCADV template coordinates)
+            group(1, 10, 7, 160, 64, "NTFS options"),
+            check(201, 1, 17, 18, 150, "Save file &security"),
+            check(202, 1, 17, 30, 150, "Save file s&treams"),
+            check(203, 1, 17, 42, 150, "Store symbolic &links as links"),
+            check(204, 1, 17, 54, 150, "Store &hard links as links"),
+            group(1, 179, 7, 99, 35, "Recovery &record"),
+            edit(205, 1, 185, 20, 35),
+            label(1, 222, 22, 54, "percent"),
+            group(1, 10, 77, 160, 44, "Volumes"),
+            check(206, 1, 17, 88, 150, "Pause after each &volume"),
+            edit(207, 1, 17, 103, 35),
+            label(1, 54, 105, 113, "r&ecovery volumes"),
+            button(208, 1, 179, 57, 99, "&Compression..."),
+            button(209, 1, 179, 81, 99, "SF&X options..."),
+            label(1, 179, 100, 99, "When &done"),
+            combo(210, 1, 179, 110, 99, WHEN_DONE_NAMES),
+            group(1, 10, 127, 268, 40, "System"),
+            check(211, 1, 17, 138, 255, "&Background archiving"),
+            check(212, 1, 17, 150, 255, "&Wait if other RustRAR copies are active"),
+            // Options (GETARCOPT)
+            group(2, 10, 7, 128, 68, "Delete mode"),
+            radio(301, 2, 17, 18, 118, "&Delete files", true),
+            radio(302, 2, 17, 30, 118, "Move files to &Recycle Bin", false),
+            radio(303, 2, 17, 42, 118, "&Wipe files", false),
+            check(304, 2, 17, 58, 118, "Wipe &encrypted files"),
+            group(2, 150, 7, 128, 68, "Quick open information"),
+            radio(305, 2, 157, 18, 118, "Do &not add", true),
+            radio(306, 2, 157, 30, 118, "Add for &larger files", false),
+            radio(307, 2, 157, 42, 118, "Add for all &files", false),
+            group(2, 10, 81, 268, 52, "Archive features"),
+            check(308, 2, 17, 92, 255, "Use &BLAKE2 file checksum"),
+            check(309, 2, 17, 104, 255, "Save &identical files as references"),
+            check(310, 2, 17, 116, 255, "Save &original archive name and time"),
+            label(2, 10, 138, 268, "Additional &switches"),
+            edit(311, 2, 10, 147, 268),
+            // Files (GETARCFILES)
+            label(3, 10, 11, 206, "Files to &add"),
+            edit(401, 3, 10, 20, 206),
+            button(402, 3, 219, 19, 60, "A&ppend..."),
+            label(3, 10, 35, 206, "Files to e&xclude"),
+            edit(403, 3, 10, 44, 206),
+            button(404, 3, 219, 43, 60, "Appe&nd..."),
+            label(3, 10, 59, 206, "Files to s&tore without compression"),
+            edit(405, 3, 10, 68, 206),
+            label(3, 10, 87, 206, "&File paths"),
+            combo(406, 3, 10, 97, 206, FILE_PATH_NAMES),
+            group(3, 10, 116, 269, 76, "Archive"),
+            check(407, 3, 16, 126, 257, "Put each file to &separate archive"),
+            check(408, 3, 26, 138, 247, "Use d&ouble extensions for archives"),
+            check(409, 3, 26, 150, 247, "C&reate separate archives in subfolders"),
+            check(410, 3, 16, 162, 257, "Send archive by &email to"),
+            edit_combo(411, 3, 26, 175, 117, Vec::new(), false),
+            check(412, 3, 152, 175, 121, "and then &delete"),
+            // Backup (GETARCBACKUP)
+            group(4, 10, 7, 269, 88, "Backup options"),
+            check(501, 4, 17, 18, 254, "&Erase destination disk contents before archiving"),
+            check(502, 4, 17, 30, 254, "Add &only files with attribute \"Archive\" set"),
+            check(503, 4, 17, 42, 254, "Clear attr&ibute \"Archive\" after compressing"),
+            check(504, 4, 17, 54, 254, "Open &shared files"),
+            check(505, 4, 17, 66, 200, "&Generate archive name by mask"),
+            edit(506, 4, 217, 67, 54),
+            check(507, 4, 17, 78, 254, "Keep previous file &versions"),
+            // Time (GETARCTIME)
+            group(5, 10, 7, 269, 76, "File time"),
+            check(601, 5, 17, 18, 255, "Store &modification time"),
+            check(602, 5, 17, 30, 255, "Store &creation time"),
+            check(603, 5, 17, 42, 255, "Store &last access time"),
+            check(604, 5, 17, 54, 255, "High &precision time format"),
+            check(605, 5, 17, 66, 255, "P&reserve source files last access time"),
+            group(5, 10, 90, 269, 42, "Files to process"),
+            label(5, 17, 102, 133, "Include &files"),
+            combo(606, 5, 17, 111, 133, INCLUDE_FILE_NAMES),
+            label(5, 159, 102, 30, "days"),
+            edit(607, 5, 159, 111, 24),
+            label(5, 192, 102, 29, "hours"),
+            edit(608, 5, 192, 111, 24),
+            label(5, 225, 102, 30, "minutes"),
+            edit(609, 5, 225, 111, 24),
+            group(5, 10, 139, 269, 42, "Archive time"),
+            label(5, 17, 151, 133, "Set &archive time to"),
+            combo(610, 5, 17, 160, 133, ARCHIVE_TIME_NAMES),
+            // Template SysDateTimePick32 at 159,160,57x12 and
+            // 222,160,49x12; edits at the same coordinates
+            // (YYYY-MM-DD / HH:MM) for "Specified time".
+            edit(611, 5, 159, 160, 57),
+            edit(612, 5, 222, 160, 49),
+            // Comment (GETARCCMT)
+            label(6, 10, 9, 207, "Load a comment from the &file"),
+            edit_combo(701, 6, 10, 20, 269, Vec::new(), false),
+            button(702, 6, 219, 4, 60, "&Browse..."),
+            label(6, 10, 38, 269, "Enter a &comment manually"),
+            ctl(703, 6, CtlKind::Edit { password: false, multiline: true, readonly: false }, 10, 49, 269, 140, ""),
         ];
         // Default archive name, honoring the persisted default format.
         let default_ext = match get("default_format").as_str() {
@@ -9293,63 +9493,124 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         initial.checked.insert(104, is_rar_name);
         initial.checked.insert(105, !is_rar_name);
         initial.combo.insert(106, level_index(settings.level));
-        initial.combo.insert(107, dictionary_index());
-        initial.combo.insert(108, 0);
-        initial.combo.insert(109, 0);
+        // Editable dictionary/split: preset text + unit combo.
+        // Default dictionary is the persisted preset (32 MB fresh).
+        let dict_idx = dictionary_index();
+        initial.text.insert(
+            107,
+            if get("dictionary_text").is_empty() {
+                DICT_PRESETS[dict_idx].to_string()
+            } else {
+                get("dictionary_text")
+            },
+        );
         initial.combo.insert(
             121,
-            match dictionary_index() {
+            get("dictionary_unit").parse().unwrap_or(match dict_idx {
                 0..=3 => 0,
                 14 => 2,
                 _ => 1,
-            },
+            }),
         );
+        initial.text.insert(108, String::new());
         initial.combo.insert(122, 0);
+        initial.combo.insert(109, 0);
         initial.checked.insert(112, settings.solid);
-        initial.combo.insert(201, method_index(&settings.method));
-        initial.text.insert(202, get("threads"));
+        // Advanced: NTFS/links off by default (original), recovery
+        // record 5 percent, no recovery volumes, Keep PC running.
+        for (id, key) in [
+            (201, "store_security"),
+            (202, "store_ads"),
+            (203, "store_symlinks"),
+            (204, "store_hardlinks"),
+            (206, "pause_volume"),
+        ] {
+            initial.checked.insert(id, get(key) == "1");
+        }
         initial.text.insert(
-            203,
+            205,
             if get("recovery_percent").is_empty() {
                 "5".into()
             } else {
                 get("recovery_percent")
             },
         );
-        initial.checked.insert(205, get("path_mode") != "1" && get("path_mode") != "3");
-        initial.checked.insert(206, get("path_mode") == "1");
-        initial.checked.insert(207, get("path_mode") == "3");
-        initial.checked.insert(208, get("encrypt_names") == "1");
-        initial.combo.insert(209, if get("checksum") == "BLAKE2" { 1 } else { 0 });
+        initial.text.insert(207, get("recovery_volumes"));
+        initial.combo.insert(210, get("when_done").parse().unwrap_or(0));
+        // Options: Delete files / Do not add quick open defaults.
+        let delete_mode = get("delete_mode");
+        initial.checked.insert(301, delete_mode != "recycle" && delete_mode != "wipe");
+        initial.checked.insert(302, delete_mode == "recycle");
+        initial.checked.insert(303, delete_mode == "wipe");
+        initial.checked.insert(304, get("wipe_encrypted") == "1");
+        initial.checked.insert(305, true);
+        initial.text.insert(311, get("additional_switches"));
+        // Files: masks empty, relative paths, separate/email off.
+        initial.text.insert(
+            401,
+            files
+                .iter()
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+        initial.text.insert(403, get("exclude_masks"));
+        initial.text.insert(405, get("store_masks"));
+        initial.combo.insert(
+            406,
+            match get("path_mode").as_str() {
+                "3" => 1,
+                "1" => 2,
+                "4" => 3,
+                _ => 0,
+            },
+        );
         for (id, key) in [
-            (301, "add_archive_attr"),
-            (302, "clear_archive_attr"),
-            (303, "open_shared"),
-            (304, "store_timestamps"),
-            (305, "store_ads"),
-            (306, "store_security"),
-            (307, "wait_other"),
-            (308, "background"),
-            (501, "backup_changed"),
-            (504, "name_by_mask"),
-            (601, "time_modified"),
-            (602, "time_created"),
-            (603, "time_accessed"),
+            (407, "separate_archive"),
+            (408, "double_extensions"),
+            (409, "separate_subfolders"),
+            (410, "email_archive"),
+            (412, "email_delete"),
         ] {
-            initial.checked.insert(id, get(key) == "1" || matches!(id, 304 | 601));
+            initial.checked.insert(id, get(key) == "1");
         }
-        initial.checked.insert(502, get("clear_archive_attr") == "1");
-        initial.checked.insert(503, get("open_shared") == "1");
-        initial.combo.insert(604, get("archive_time").parse().unwrap_or(0));
-        initial.text.insert(505, {
+        initial.text.insert(411, get("email_address"));
+        // Backup
+        for (id, key) in [
+            (502, "add_archive_attr"),
+            (503, "clear_archive_attr"),
+            (504, "open_shared"),
+            (505, "name_by_mask"),
+            (507, "keep_versions"),
+        ] {
+            initial.checked.insert(id, get(key) == "1");
+        }
+        initial.text.insert(506, {
             let m = get("name_mask");
             if m.is_empty() { "backup-%Y-%M-%D".into() } else { m }
         });
-        let mut lists = HashMap::new();
-        lists.insert(
-            401,
-            files.iter().map(|f| f.to_string_lossy().into_owned()).collect(),
+        // Time: modification time on, creation/access off (original).
+        initial.checked.insert(601, get("time_modified") != "0");
+        initial.checked.insert(602, get("time_created") == "1");
+        initial.checked.insert(603, get("time_accessed") == "1");
+        initial.combo.insert(606, get("include_files").parse().unwrap_or(0));
+        initial.text.insert(607, get("include_days"));
+        initial.text.insert(608, get("include_hours"));
+        initial.text.insert(609, get("include_minutes"));
+        // Old combo order was Current/Latest/Original; new template
+        // order is Current/Original/Latest/Specified.
+        initial.combo.insert(
+            610,
+            match get("archive_time").as_str() {
+                "1" => 2,
+                "2" => 1,
+                "3" => 3,
+                _ => 0,
+            },
         );
+        initial.text.insert(611, get("archive_date"));
+        initial.text.insert(612, get("archive_clock"));
+        let lists = HashMap::new();
 
         let files_rc = std::rc::Rc::new(std::cell::RefCell::new(files));
         let password_rc = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
@@ -9360,11 +9621,8 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             // Nested dialogs/boxes owned by this dialog.
             let owner = ctx.hwnd;
             match id {
-                107 => {
-                    // Dictionary choice adjusts the level preset.
-                    let dict = ctx.combo_sel(107).min(14);
-                    ctx.set_combo(106, level_index(dictionary_level(dict)));
-                }
+                208 => compression_options_dialog(owner),
+                209 => sfx_options_dialog(owner),
                 102 => {
                     let current = ctx.get(101);
                     let name = Path::new(&current)
@@ -9386,7 +9644,6 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                     profiles_dialog(app_ptr, ctx.hwnd);
                     let s = crate::load_settings();
                     ctx.set_combo(106, level_index(s.level));
-                    ctx.set_combo(201, method_index(&s.method));
                     ctx.set_checked(112, s.solid);
                 }
                 116 => {
@@ -9395,49 +9652,45 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                     }
                 }
                 402 => {
-                    let picked = open_files_dialog(owner, "Add files", &[("All files", "*.*")], true, None);
+                    // Append...: pick files, add to Files to add.
+                    let picked = open_files_dialog(owner, "Select files to add", &[("All files", "*.*")], true, None);
                     if !picked.is_empty() {
-                        files_cb.borrow_mut().extend(picked);
-                        ctx.list_items(
-                            401,
-                            &files_cb.borrow().iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-                        );
-                    }
-                }
-                403 => {
-                    if let Some(folder) = browse_folder_dialog(owner, "Add folder") {
-                        files_cb.borrow_mut().push(folder);
-                        ctx.list_items(
-                            401,
-                            &files_cb.borrow().iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-                        );
+                        files_cb.borrow_mut().extend(picked.iter().cloned());
+                        let mut text = ctx.get(401);
+                        for p in &picked {
+                            if !text.trim().is_empty() {
+                                text.push_str("; ");
+                            }
+                            text.push_str(&p.to_string_lossy());
+                        }
+                        ctx.set(401, &text);
                     }
                 }
                 404 => {
-                    let sel = ctx.list_sel(401);
-                    let mut list = files_cb.borrow_mut();
-                    for &i in sel.iter().rev() {
-                        if i < list.len() {
-                            list.remove(i);
+                    // Append...: pick files, add their names as
+                    // exclude masks.
+                    let picked = open_files_dialog(owner, "Select files to exclude", &[("All files", "*.*")], true, None);
+                    if !picked.is_empty() {
+                        let mut text = ctx.get(403);
+                        for p in &picked {
+                            if !text.trim().is_empty() {
+                                text.push_str("; ");
+                            }
+                            text.push_str(
+                                &p.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy(),
+                            );
                         }
+                        ctx.set(403, &text);
                     }
-                    ctx.list_items(
-                        401,
-                        &list.iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-                    );
                 }
                 702 => {
-                    if let Some(p) = open_file_dialog(owner, "Load comment", &[("Text files", "*.txt"), ("All files", "*.*")], None) {
+                    if let Some(p) = open_file_dialog(owner, "Load a comment from the file", &[("Text files", "*.txt"), ("All files", "*.*")], None) {
+                        ctx.set(701, &p.to_string_lossy());
                         match std::fs::read_to_string(&p) {
-                            Ok(text) => ctx.set(701, &text),
+                            Ok(text) => ctx.set(703, &text),
                             Err(e) => err_box(owner, &format!("Cannot read {}: {e}", p.display())),
-                        }
-                    }
-                }
-                703 => {
-                    if let Some(p) = save_file_dialog(owner, "Save comment", &[("Text files", "*.txt"), ("All files", "*.*")], "comment.txt", "txt") {
-                        if let Err(e) = std::fs::write(&p, ctx.get(701)) {
-                            err_box(owner, &format!("Cannot write {}: {e}", p.display()));
                         }
                     }
                 }
@@ -9448,28 +9701,32 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         let Some(result) = run_dialog((*app).hwnd, spec, initial, lists, Some(callback)) else {
             return;
         };
-        let inputs = files_rc.borrow().clone();
+        // Files to add text is authoritative when edited
+        // (semicolon-separated paths); untouched text keeps the
+        // exact picked paths (which may contain semicolons).
+        let picked = files_rc.borrow().clone();
+        let picked_text = picked
+            .iter()
+            .map(|f| f.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let inputs: Vec<PathBuf> = if result.get(401).trim() == picked_text.trim() {
+            picked
+        } else {
+            result
+                .get(401)
+                .split(';')
+                .map(|s| s.trim().trim_matches('"'))
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        };
         if inputs.is_empty() {
             err_box((*app).hwnd, "No files to add.");
             return;
         }
         create_from_add(app, &result, inputs, password_rc.borrow().clone());
     }
-}
-
-fn expand_name_mask(mask: &str) -> String {
-    // %Y %M %D from the current UTC date (crate::fmt_unix_time).
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let stamp = crate::fmt_unix_time(secs); // YYYY-MM-DD HH:MM
-    let (y, m, d) = (
-        stamp.get(0..4).unwrap_or(""),
-        stamp.get(5..7).unwrap_or(""),
-        stamp.get(8..10).unwrap_or(""),
-    );
-    mask.replace("%Y", y).replace("%M", m).replace("%D", d)
 }
 
 /// Archive entry base name for an input, mirroring crate collect:
@@ -9615,21 +9872,48 @@ fn create_from_add(
     password: Option<String>,
 ) {
     unsafe {
-        let mut name = result.get(101).trim().trim_matches('"').to_string();
-        if result.is_checked(504) {
-            let mask = expand_name_mask(result.get(505).trim());
-            if !mask.is_empty() {
-                let ext = if result.is_checked(104) { "rar" } else { "zip" };
-                let parent = Path::new(&name)
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_default();
-                name = parent
-                    .join(format!("{mask}.{ext}"))
-                    .to_string_lossy()
-                    .into_owned();
+        // Files tab: Put each file to separate archive. One archive
+        // per input, named after the input in the archive folder
+        // (or in each input's own subfolder when that option is
+        // on), double extensions keeping the file extension.
+        if result.is_checked(407) {
+            let ext = if result.is_checked(104) { "rar" } else { "zip" };
+            let archive_dir = Path::new(result.get(101).trim().trim_matches('"'))
+                .parent()
+                .map(|p| p.to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| (*app).last_dir.clone());
+            let total = inputs.len();
+            for (i, input) in inputs.into_iter().enumerate() {
+                let dir = if result.is_checked(409) {
+                    input
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| archive_dir.clone())
+                } else {
+                    archive_dir.clone()
+                };
+                let target = crate::separate_archive_name(
+                    &input,
+                    &dir,
+                    result.is_checked(408),
+                    ext,
+                );
+                let mut one = result.clone();
+                one.checked.insert(407, false);
+                one.checked.insert(505, false);
+                if i + 1 < total {
+                    // When done applies once, after the last archive.
+                    one.combo.insert(210, 0);
+                }
+                one.text
+                    .insert(101, target.to_string_lossy().into_owned());
+                create_from_add(app, &one, vec![input], password.clone());
             }
+            return;
         }
+        let mut name = result.get(101).trim().trim_matches('"').to_string();
         if name.is_empty() {
             err_box((*app).hwnd, "Enter an archive name.");
             return;
@@ -9654,8 +9938,8 @@ fn create_from_add(
         }
         // Backup tab: generate the archive name by mask (%Y %M %D %H
         // %N %S), keeping the chosen folder and extension.
-        if result.is_checked(504) {
-            let mask = result.get(505).trim().to_string();
+        if result.is_checked(505) {
+            let mask = result.get(506).trim().to_string();
             if mask.is_empty() {
                 err_box((*app).hwnd, "Enter an archive name mask first.");
                 return;
@@ -9677,60 +9961,205 @@ fn create_from_add(
         let update_mode = result.combo_sel(109);
         let sfx = result.is_checked(111);
         let level = LEVEL_VALUES[result.combo_sel(106).min(5)];
-        let method = METHOD_VALUES[result.combo_sel(201).min(6)];
+        // Algorithm/threads live in Compression... (persisted).
+        let method_owned = crate::load_settings().method;
+        let method = METHOD_VALUES[method_index(&method_owned)];
         let solid = result.is_checked(112);
-        // Volume size: Advanced edit wins over the General combo.
-        let volume_text = result.get(204).trim().to_string();
-        let volume = if !volume_text.is_empty() {
-            match crate::parse_size(&volume_text) {
-                Ok(v) => Some(v),
+        // Editable dictionary/split combos: typed number + unit.
+        let dict_unit = ["KB", "MB", "GB"][result.combo_sel(121).min(2)];
+        let dictionary_bytes = match crate::parse_unit_size(result.get(107), dict_unit) {
+            Ok(Some(v)) if (64 << 10..=64 << 30).contains(&v) => v,
+            Ok(_) => {
+                err_box((*app).hwnd, "Dictionary size must be between 64 KB and 64 GB.");
+                return;
+            }
+            Err(e) => {
+                err_box((*app).hwnd, &format!("Bad dictionary size: {e}"));
+                return;
+            }
+        };
+        let split_unit = ["MB", "GB", "KB"][result.combo_sel(122).min(2)];
+        let volume = match crate::parse_unit_size(result.get(108), split_unit) {
+            Ok(v) => v,
+            Err(e) => {
+                err_box((*app).hwnd, &format!("Bad volume size: {e}"));
+                return;
+            }
+        };
+        let threads = extra_get("threads").unwrap_or_default();
+        // Additional switches: parsed now so a bad switch is an
+        // error before any work, applied in the worker env below.
+        let additional = match crate::parse_additional_switches(result.get(311)) {
+            Ok(v) => v,
+            Err(e) => {
+                err_box((*app).hwnd, &format!("Additional switches: {e}"));
+                return;
+            }
+        };
+        // Comment: manual text wins; otherwise load from the file.
+        let comment_text = if !result.get(703).trim().is_empty() {
+            result.get(703).to_string()
+        } else if !result.get(701).trim().is_empty() {
+            match std::fs::read_to_string(result.get(701).trim()) {
+                Ok(text) => text,
                 Err(e) => {
-                    err_box((*app).hwnd, &format!("Bad volume size: {e}"));
+                    err_box(
+                        (*app).hwnd,
+                        &format!("Cannot read comment file {}: {e}", result.get(701).trim()),
+                    );
                     return;
                 }
             }
         } else {
-            match result.combo_sel(108) {
-                1 => Some(10 * 1024 * 1024),
-                2 => Some(100 * 1024 * 1024),
-                3 => Some(700 * 1024 * 1024),
-                4 => Some(1024 * 1024 * 1024),
-                5 => Some(4 * 1024 * 1024 * 1024),
-                _ => None,
+            String::new()
+        };
+        // Time tab include filter: age in days/hours/minutes for
+        // older/newer, or a date for before/after (days field holds
+        // YYYYMMDD there is no room for; use the archive date edit
+        // format in the days field is wrong, so before/after uses
+        // the specified date/time edits 611/612).
+        let include_mode = result.combo_sel(606).min(12);
+        let (include_ta, include_tb, include_sel) = if include_mode == 0 {
+            (None, None, "m")
+        } else {
+            let sel = match include_mode {
+                1..=4 => "m",
+                5..=8 => "c",
+                _ => "a",
+            };
+            let newer = matches!(include_mode, 2 | 6 | 10);
+            let after = matches!(include_mode, 4 | 8 | 12);
+            if newer || matches!(include_mode, 1 | 5 | 9) {
+                let parse_part = |id: i32| -> Option<u64> {
+                    let t = result.get(id).trim();
+                    if t.is_empty() {
+                        Some(0)
+                    } else {
+                        t.parse().ok()
+                    }
+                };
+                let (Some(d), Some(h), Some(m)) =
+                    (parse_part(607), parse_part(608), parse_part(609))
+                else {
+                    err_box((*app).hwnd, "Include files age must be numbers (days, hours, minutes).");
+                    return;
+                };
+                let age = d * 86400 + h * 3600 + m * 60;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let cutoff = now.saturating_sub(age).to_string();
+                if newer {
+                    (Some(cutoff), None, sel)
+                } else {
+                    (None, Some(cutoff), sel)
+                }
+            } else {
+                // Before/after: specified date/time edits.
+                let stamp = format!("{} {}", result.get(611).trim(), result.get(612).trim());
+                match crate::parse_dialog_datetime(&stamp) {
+                    Some(secs) => {
+                        if after {
+                            (Some(secs.to_string()), None, sel)
+                        } else {
+                            (None, Some(secs.to_string()), sel)
+                        }
+                    }
+                    None => {
+                        err_box(
+                            (*app).hwnd,
+                            "Set the date (YYYY-MM-DD) and time (HH:MM) for the include filter.",
+                        );
+                        return;
+                    }
+                }
             }
         };
-        let threads = {
-            let t = result.get(202).trim().to_string();
-            if t.is_empty() {
-                extra_get("threads").unwrap_or_default()
-            } else {
-                t
+        // Archive time: Specified time uses the date/time edits.
+        let archive_time_mode = result.combo_sel(610).min(3);
+        let specified_time = if archive_time_mode == 3 {
+            let stamp = format!("{} {}", result.get(611).trim(), result.get(612).trim());
+            match crate::parse_dialog_datetime(&stamp) {
+                Some(secs) => Some(secs.to_string()),
+                None => {
+                    err_box(
+                        (*app).hwnd,
+                        "Set archive time to a date (YYYY-MM-DD) and time (HH:MM).",
+                    );
+                    return;
+                }
             }
+        } else {
+            None
         };
         // Persist only supported options (disabled fake controls are
         // not saved as if they worked).
         let flag = |id: i32| if result.is_checked(id) { "1" } else { "0" };
-        let dictionary = result.combo_sel(107).min(14);
+        // Nearest preset index for the persisted dictionary label.
+        let dictionary = DICTIONARY_BYTES
+            .iter()
+            .position(|b| *b >= dictionary_bytes)
+            .unwrap_or(14);
+        let delete_mode = if result.is_checked(302) {
+            "recycle"
+        } else if result.is_checked(303) {
+            "wipe"
+        } else {
+            "delete"
+        };
         extra_set(&[
-            ("encrypt_names", flag(208)),
-            ("add_archive_attr", flag(301)),
-            ("clear_archive_attr", if result.is_checked(302) || result.is_checked(502) { "1" } else { "0" }),
-            ("open_shared", if result.is_checked(303) || result.is_checked(503) { "1" } else { "0" }),
-            ("store_security", flag(306)),
+            ("store_security", flag(201)),
+            ("store_ads", flag(202)),
+            ("store_symlinks", flag(203)),
+            ("store_hardlinks", flag(204)),
+            ("pause_volume", flag(206)),
+            ("recovery_volumes", result.get(207).trim()),
+            ("when_done", &result.combo_sel(210).min(5).to_string()),
+            ("delete_mode", delete_mode),
+            ("wipe_encrypted", flag(304)),
+            ("additional_switches", result.get(311)),
+            ("exclude_masks", result.get(403)),
+            ("store_masks", result.get(405)),
+            ("separate_archive", flag(407)),
+            ("double_extensions", flag(408)),
+            ("separate_subfolders", flag(409)),
+            ("email_archive", flag(410)),
+            ("email_address", result.get(411)),
+            ("email_delete", flag(412)),
+            ("add_archive_attr", flag(502)),
+            ("clear_archive_attr", flag(503)),
+            ("open_shared", flag(504)),
+            ("name_by_mask", flag(505)),
+            ("name_mask", result.get(506)),
+            ("keep_versions", flag(507)),
             ("time_modified", flag(601)),
             ("time_created", flag(602)),
             ("time_accessed", flag(603)),
-            ("archive_time", &result.combo_sel(604).to_string()),
-            ("backup_changed", flag(501)),
-            ("name_by_mask", flag(504)),
-            ("name_mask", result.get(505)),
-            ("threads", &threads),
-            ("recovery_percent", result.get(203).trim()),
-            ("dictionary", &dictionary.to_string()),
+            ("include_files", &include_mode.to_string()),
+            ("include_days", result.get(607)),
+            ("include_hours", result.get(608)),
+            ("include_minutes", result.get(609)),
+            // Stored in the old combo order (Current/Latest/
+            // Original) so older builds read it back correctly;
+            // Specified (3) is new in both orders.
             (
-                "dictionary_bytes",
-                &DICTIONARY_BYTES[dictionary].to_string(),
+                "archive_time",
+                match archive_time_mode {
+                    1 => "2",
+                    2 => "1",
+                    3 => "3",
+                    _ => "0",
+                },
             ),
+            ("archive_date", result.get(611)),
+            ("archive_clock", result.get(612)),
+            ("threads", &threads),
+            ("recovery_percent", result.get(205).trim()),
+            ("dictionary", &dictionary.to_string()),
+            ("dictionary_bytes", &dictionary_bytes.to_string()),
+            ("dictionary_text", result.get(107).trim()),
+            ("dictionary_unit", &result.combo_sel(121).min(2).to_string()),
         ]);
         let input_strings = match inputs_to_strings(&inputs) {
             Ok(v) => v,
@@ -9749,7 +10178,7 @@ fn create_from_add(
         if volume.is_some()
             && (result.is_checked(113)
                 || result.is_checked(115)
-                || !result.get(701).trim().is_empty())
+                || !comment_text.trim().is_empty())
         {
             err_box(
                 (*app).hwnd,
@@ -9772,7 +10201,7 @@ fn create_from_add(
         let exe_target = target.with_extension("exe");
         let update_existing = !sfx
             && std::fs::symlink_metadata(&target).is_ok()
-            && (update_mode != 0 || result.is_checked(501));
+            && update_mode != 0;
         // Confirmations happen before the worker starts; the worker
         // never shows UI and cancel/failure cannot destroy a payload
         // or destination that was not confirmed for overwrite.
@@ -9800,16 +10229,76 @@ fn create_from_add(
             }
             force = true;
         }
-        let ep_mode = if result.is_checked(207) {
-            "3"
-        } else if result.is_checked(206) {
-            "1"
-        } else {
-            "0"
-        };
+        // File paths combo: relative / full / none / full+drive.
+        let ep_mode = ["0", "3", "1", "4"][result.combo_sel(406).min(3)];
         extra_set(&[("path_mode", ep_mode)]);
-        let encrypt_names = result.is_checked(208);
-        let delete_after = result.is_checked(110);
+        let encrypt_names = extra_flag("encrypt_names");
+        // Delete mode applies to Delete-after-archiving; additional
+        // -df/-dr/-dw fold into the same post-step (core deletion
+        // would run before protect/comment/test post-steps).
+        let mut delete_after = result.is_checked(110);
+        let mut effective_delete_mode = delete_mode.to_string();
+        let mut additional_worker: Vec<(String, String)> = Vec::new();
+        for (k, v) in &additional {
+            match k.as_str() {
+                "RUSTAR_DF" => delete_after = true,
+                "RUSTAR_DELETE_MODE" => {
+                    delete_after = true;
+                    effective_delete_mode = v.clone();
+                }
+                _ => additional_worker.push((k.clone(), v.clone())),
+            }
+        }
+        if result.is_checked(304) && password.is_some() {
+            // Wipe encrypted files instead of plain deletion.
+            effective_delete_mode = "wipe".to_string();
+        }
+        if result.is_checked(410) && result.get(411).trim().is_empty() {
+            err_box((*app).hwnd, "Enter an email address for Send archive by email.");
+            return;
+        }
+        let recovery_volumes = {
+            let t = result.get(207).trim();
+            if t.is_empty() || t == "0" {
+                None
+            } else if t.chars().all(|c| c.is_ascii_digit()) {
+                Some(t.to_string())
+            } else {
+                err_box((*app).hwnd, "Recovery volumes must be a number.");
+                return;
+            }
+        };
+        let masks_env = |text: &str| -> Option<String> {
+            let masks: Vec<&str> = text
+                .split([';', '\n'])
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if masks.is_empty() {
+                None
+            } else {
+                Some(masks.join("\n"))
+            }
+        };
+        let exclude_env = masks_env(result.get(403));
+        let store_env = masks_env(result.get(405)).map(|m| m.replace('\n', ";"));
+        let email_env = if result.is_checked(410) {
+            Some(result.get(411).trim().to_string())
+        } else {
+            None
+        };
+        let email_delete = result.is_checked(410) && result.is_checked(412);
+        let when_done = result.combo_sel(210).min(5);
+        let comment_worker = comment_text.clone();
+        let include_ta_worker = include_ta.clone();
+        let include_tb_worker = include_tb.clone();
+        let specified_worker = specified_time.clone();
+        let sfx_title = extra_get("sfx_title").filter(|v| !v.is_empty());
+        let sfx_text = extra_get("sfx_text").filter(|v| !v.is_empty());
+        let sfx_path = extra_get("sfx_path").filter(|v| !v.is_empty());
+        let sfx_setup = extra_get("sfx_setup").filter(|v| !v.is_empty());
+        let sfx_silent = extra_flag("sfx_silent");
+        let sfx_overwrite = extra_get("sfx_overwrite").filter(|v| !v.is_empty());
         let result_worker = result.clone();
         let inputs_worker = inputs.clone();
         let target_worker = target.clone();
@@ -9828,7 +10317,7 @@ fn create_from_add(
                         ("RUSTAR_LEVEL", Some(&level.to_string())),
                         (
                             "RUSTAR_DICTIONARY",
-                            Some(&DICTIONARY_BYTES[dictionary].to_string()),
+                            Some(&dictionary_bytes.to_string()),
                         ),
                     ]);
                     crate::estimate_size(&estimate_inputs)
@@ -9884,7 +10373,7 @@ fn create_from_add(
                 ("RUSTAR_LEVEL", Some(&level.to_string())),
                 (
                     "RUSTAR_DICTIONARY",
-                    Some(&DICTIONARY_BYTES[dictionary].to_string()),
+                    Some(&dictionary_bytes.to_string()),
                 ),
                 ("RUSTAR_METHOD", Some(method)),
                 (
@@ -9902,19 +10391,23 @@ fn create_from_add(
                 ),
                 ("RUSTAR_HP", Some(if encrypt_names { "1" } else { "0" })),
                 ("RUSTAR_EP", Some(ep_mode)),
-                ("RUSTAR_XCL", None),
+                ("RUSTAR_XCL", exclude_env.as_deref()),
                 ("RUSTAR_INCL", None),
                 ("RUSTAR_SL", None),
                 ("RUSTAR_SM", None),
-                ("RUSTAR_TA", None),
-                ("RUSTAR_TB", None),
+                ("RUSTAR_TA", include_ta_worker.as_deref()),
+                ("RUSTAR_TB", include_tb_worker.as_deref()),
+                ("RUSTAR_TIME_SEL", Some(include_sel)),
                 ("RUSTAR_AP", None),
                 ("RUSTAR_ED", None),
-                ("RUSTAR_TL", Some(if result.combo_sel(604) == 1 { "1" } else { "0" })),
+                // Archive time: Latest file time = -tl, Original
+                // archive time = -tk, Specified = -tk<date>.
+                ("RUSTAR_TL", Some(if archive_time_mode == 2 { "1" } else { "0" })),
                 ("RUSTAR_DF", None),
                 ("RUSTAR_CASE", None),
-                ("RUSTAR_TK", Some(if result.combo_sel(604) == 2 { "1" } else { "0" })),
-                ("RUSTAR_MS", None),
+                ("RUSTAR_TK", Some(if archive_time_mode == 1 { "1" } else { "0" })),
+                ("RUSTAR_TK_DATE", specified_worker.as_deref()),
+                ("RUSTAR_MS", store_env.as_deref()),
                 ("RUSTAR_CFG_OFF", None),
                 ("RUSTAR_QUIET", None),
                 ("RUSTAR_INUL", None),
@@ -9926,45 +10419,75 @@ fn create_from_add(
                 ("RUSTAR_SI", None),
                 ("RUSTAR_SO", None),
                 ("RUSTAR_C_OFF", None),
-                ("RUSTAR_OL", None),
+                (
+                    "RUSTAR_OL",
+                    if result.is_checked(203) { Some("link") } else { None },
+                ),
                 ("RUSTAR_OP", None),
-                ("RUSTAR_OH", None),
+                (
+                    "RUSTAR_OH",
+                    Some(if result.is_checked(204) { "1" } else { "0" }),
+                ),
                 ("RUSTAR_AD", None),
             ("RUSTAR_AS", None),
             ("RUSTAR_AI", None),
             ("RUSTAR_DS", None),
-            ("RUSTAR_VER", None),
+            (
+                "RUSTAR_VER",
+                if result.is_checked(507) { Some("0") } else { None },
+            ),
             ("RUSTAR_TS", Some(ts_value.as_str())),
             ("RUSTAR_DELETE_MODE", None),
             ("RUSTAR_SC_G", None),
             ("RUSTAR_SC_L", None),
             ("RUSTAR_SC_C", None),
             ("RUSTAR_EN", None),
-            ("RUSTAR_RV", None),
+            ("RUSTAR_RV", recovery_volumes.as_deref()),
             ("RUSTAR_SOLID_PAR", None),
-            ("RUSTAR_VP", None),
+            (
+                "RUSTAR_VP",
+                Some(if result.is_checked(206) { "1" } else { "0" }),
+            ),
             ("RUSTAR_VN", None),
             ("RUSTAR_ISND", None),
-            ("RUSTAR_AC", Some(if result.is_checked(302) || result.is_checked(502) { "1" } else { "0" })),
-            ("RUSTAR_AO", Some(if result.is_checked(301) { "1" } else { "0" })),
-            ("RUSTAR_DH", Some(if result.is_checked(303) || result.is_checked(503) { "1" } else { "0" })),
+            ("RUSTAR_AC", Some(if result.is_checked(503) { "1" } else { "0" })),
+            ("RUSTAR_AO", Some(if result.is_checked(502) { "1" } else { "0" })),
+            ("RUSTAR_DH", Some(if result.is_checked(504) { "1" } else { "0" })),
             ("RUSTAR_OC", None),
-            ("RUSTAR_IEML", None),
+            ("RUSTAR_IEML", email_env.as_deref()),
             ("RUSTAR_SE", None),
             ("RUSTAR_IERR", None),
-            ("RUSTAR_OI", Some(if result.is_checked(306) { "1" } else { "0" })),
-            ("RUSTAR_OS", None),
-            ("RUSTAR_OW", None),
-            ("RUSTAR_SFX_TITLE", None),
-            ("RUSTAR_SFX_TEXT", None),
-            ("RUSTAR_SFX_PATH", None),
-            ("RUSTAR_SFX_SETUP", None),
-            ("RUSTAR_SFX_SILENT", None),
-            ("RUSTAR_SFX_OVERWRITE", None),
+            ("RUSTAR_OI", None),
+            ("RUSTAR_OI_MODE", None),
+            ("RUSTAR_OI_MIN", None),
+            ("RUSTAR_QO", None),
+            ("RUSTAR_HT", None),
+            (
+                "RUSTAR_OS",
+                Some(if result.is_checked(202) { "1" } else { "0" }),
+            ),
+            (
+                "RUSTAR_OW",
+                Some(if result.is_checked(201) { "1" } else { "0" }),
+            ),
+            ("RUSTAR_SFX_TITLE", sfx_title.as_deref()),
+            ("RUSTAR_SFX_TEXT", sfx_text.as_deref()),
+            ("RUSTAR_SFX_PATH", sfx_path.as_deref()),
+            ("RUSTAR_SFX_SETUP", sfx_setup.as_deref()),
+            (
+                "RUSTAR_SFX_SILENT",
+                Some(if sfx_silent { "1" } else { "0" }),
+            ),
+            ("RUSTAR_SFX_OVERWRITE", sfx_overwrite.as_deref()),
             ("RUSTAR_UPDATE", None),
                 ("RUSTAR_SFX", None),
                 ("RUSTAR_FORCE", Some(if force { "1" } else { "0" })),
             ]);
+            // Additional switches override dialog values, like the
+            // CLI where later switches win.
+            for (k, v) in &additional_worker {
+                guard.set(&[(k.as_str(), Some(v.as_str()))]);
+            }
             let is_zip = target
                 .extension()
                 .map(|e| e.to_string_lossy().eq_ignore_ascii_case("zip"))
@@ -9981,7 +10504,7 @@ fn create_from_add(
                             target.display()
                         ));
                     }
-                    let freshen = update_mode == 2 || result.is_checked(501);
+                    let freshen = update_mode == 2;
                     crate::update_zip(target, &input_strings, freshen)
                         .map_err(|e| format!("Update failed: {e}"))?;
                     if cancelled(cancel) {
@@ -10110,13 +10633,13 @@ fn create_from_add(
                 }
                 if post_error.is_none() && result.is_checked(113) {
                     let percent: u32 =
-                        result.get(203).trim().parse().unwrap_or(5).clamp(1, 50);
+                        result.get(205).trim().parse().unwrap_or(5).clamp(1, 50);
                     if let Err(e) = crate::protect(&created, percent) {
                         post_error = Some(format!("Recovery record failed: {e}"));
                     }
                 }
-                if post_error.is_none() && !result.get(701).trim().is_empty() {
-                    if let Err(e) = crate::comment(&created, Some(result.get(701))) {
+                if post_error.is_none() && !comment_worker.trim().is_empty() {
+                    if let Err(e) = crate::comment(&created, Some(&comment_worker)) {
                         post_error = Some(format!("Comment failed: {e}"));
                     }
                 }
@@ -10195,10 +10718,34 @@ fn create_from_add(
                         if path_is_within(&created, input) {
                             continue;
                         }
-                        let r = if input.is_dir() && !is_reparse_point(input) {
-                            std::fs::remove_dir_all(input)
-                        } else {
-                            std::fs::remove_file(input)
+                        // Delete mode (Options tab): plain delete,
+                        // Recycle Bin, or wipe then delete.
+                        let r = match effective_delete_mode.as_str() {
+                            "recycle" => crate::recycle_file(input),
+                            "wipe" => {
+                                if input.is_dir() && !is_reparse_point(input) {
+                                    remove_temp_tree(input, true);
+                                    if input.exists() {
+                                        Err(io::Error::other("wipe failed"))
+                                    } else {
+                                        Ok(())
+                                    }
+                                } else {
+                                    wipe_and_remove(input);
+                                    if input.exists() {
+                                        Err(io::Error::other("wipe failed"))
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                            }
+                            _ => {
+                                if input.is_dir() && !is_reparse_point(input) {
+                                    std::fs::remove_dir_all(input)
+                                } else {
+                                    std::fs::remove_file(input)
+                                }
+                            }
                         };
                         if let Err(e) = r {
                             failures.push(format!("{}: {e}", input.display()));
@@ -10214,13 +10761,62 @@ fn create_from_add(
                         );
                     }
                 }
-                open_archive(app, created);
+                if email_delete {
+                    // Send archive by email ... and then delete:
+                    // the mail step ran in the worker (-ieml).
+                    let _ = std::fs::remove_file(&created);
+                } else {
+                    open_archive(app, created);
+                }
+                when_done_action((*app).hwnd, when_done);
             }
             Err(message) => {
                 if message != "Cancelled." {
                     err_box((*app).hwnd, &message);
                 }
             }
+        }
+    }
+}
+
+/// Advanced tab "When done": original items Keep PC running /
+/// Turn PC off / Hibernate / Sleep / Restart PC / Close RustRAR.
+/// Power actions confirm first; nothing runs on failure/cancel.
+fn when_done_action(owner: HWND, mode: usize) {
+    unsafe {
+        let action = match mode {
+            1 => "turn the PC off",
+            2 => "hibernate the PC",
+            3 => "put the PC to sleep",
+            4 => "restart the PC",
+            5 => {
+                send(owner, WM_CLOSE, 0, 0);
+                return;
+            }
+            _ => return,
+        };
+        if !confirm(owner, &format!("Archiving done. {action}?")) {
+            return;
+        }
+        match mode {
+            1 => {
+                let _ = std::process::Command::new("shutdown")
+                    .args(["/s", "/t", "0"])
+                    .spawn();
+            }
+            4 => {
+                let _ = std::process::Command::new("shutdown")
+                    .args(["/r", "/t", "0"])
+                    .spawn();
+            }
+            2 | 3 => {
+                #[link(name = "powrprof")]
+                extern "system" {
+                    fn SetSuspendState(hibernate: i32, force: i32, wakeup_disabled: i32) -> i32;
+                }
+                let _ = SetSuspendState(if mode == 2 { 1 } else { 0 }, 0, 0);
+            }
+            _ => {}
         }
     }
 }
