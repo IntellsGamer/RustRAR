@@ -19752,6 +19752,7 @@ mod tests {
             setup: Some("app.exe /quiet".into()),
             silent: true,
             overwrite: Some("skip".into()),
+            ..Default::default()
         };
         let script = sfx_opts.script_lines().join("\n");
         assert_eq!(SfxOptions::parse(&script), sfx_opts);

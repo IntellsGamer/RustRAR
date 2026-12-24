@@ -4606,11 +4606,10 @@ impl App {
             } else {
                 parents.get(node.depth - 1).copied().unwrap_or(-0x10000)
             };
+            let archive_name = self.archive.as_ref().map(|p| p.to_string_lossy().into_owned());
             let icon = if self.tree_mode == 2 && node.depth == 0 {
-                match &self.archive {
-                    Some(p) => {
-                        self.icon_index(&p.to_string_lossy(), false)
-                    }
+                match &archive_name {
+                    Some(p) => self.icon_index(p, false),
                     None => folder_icon,
                 }
             } else if self.tree_mode == 1 && node.depth == 0 {
