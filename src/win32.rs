@@ -33,11 +33,11 @@ use windows::Win32::Foundation::{
     GlobalFree, COLORREF, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
-    DeleteObject, FillRect, GetDC, GetSysColor, InvalidateRect, ReleaseDC, ScreenToClient,
-    SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, UpdateWindow, BITMAPINFO,
-    BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE, COLOR_WINDOWTEXT, DIB_RGB_COLORS, HALFTONE,
-    HBITMAP, HBRUSH, HDC, HFONT, TRANSPARENT,
+    AlphaBlend, BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetSysColor, InvalidateRect, ReleaseDC,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor,
+    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE, COLOR_WINDOWTEXT,
+    DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
@@ -84,20 +84,23 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CheckMenuItem, CreateIconIndirect, CreateMenu, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DeleteMenu, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    AppendMenuW, CallWindowProcW, CheckMenuItem, CreateIconIndirect, CreateMenu, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DeleteMenu, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW,
     DrawMenuBar, EnableMenuItem, GetAncestor, GetClientRect, GetCursorPos, GetDlgItem, GetMenu,
     GetMenuItemCount, GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
     LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetForegroundWindow, SetMenu, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TrackPopupMenu, UnregisterClassW,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWLP_USERDATA, HICON, HMENU, ICONINFO,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU,
+    ICONINFO,
     IDC_ARROW, MESSAGEBOX_STYLE, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SET_WINDOW_POS_FLAGS,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOWNORMAL, SW_SHOW, TRACK_POPUP_MENU_FLAGS,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT, WM_SIZE,
+    WM_DROPFILES, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_NOTIFY, WM_PAINT, WM_SETFONT,
+    WM_SIZE, WNDPROC,
     WM_SYSKEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_ACCEPTFILES,
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_GROUP,
     WS_OVERLAPPED, WS_POPUP,
@@ -2023,6 +2026,12 @@ struct App {
     list: HWND,
     tree: HWND,
     status: HWND,
+    status_text: String,
+    orig_list_proc: isize,
+    orig_status_proc: isize,
+    orig_up_proc: isize,
+    up_hot: bool,
+    up_pressed: bool,
     font: HFONT,
     dpi: u32,
     archive: Option<PathBuf>,
@@ -2075,6 +2084,12 @@ impl App {
             list: HWND::default(),
             tree: HWND::default(),
             status: HWND::default(),
+            status_text: String::new(),
+            orig_list_proc: 0,
+            orig_status_proc: 0,
+            orig_up_proc: 0,
+            up_hot: false,
+            up_pressed: false,
             font: HFONT::default(),
             dpi: 96,
             archive: None,
@@ -2929,15 +2944,40 @@ impl App {
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | grid) as usize,
             LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | grid,
         );
+        // No SBARS_SIZEGRIP and no parts: the stock status bar paints
+        // sunken beveled panels plus a grip corner, the same ugly edge
+        // as the old header. We subclass it and paint flat ourselves
+        // (status_subclass_proc): one top hairline, total right.
         self.status = create_child(
             hwnd,
             STATUSCLASSNAMEW,
             "",
-            WS_CHILD.0 | WS_VISIBLE.0 | SBARS_SIZEGRIP,
+            WS_CHILD.0 | WS_VISIBLE.0,
             WINDOW_EX_STYLE::default(),
             2005,
             self.font,
         );
+        // Header NM_CUSTOMDRAW goes to the header's parent, which is
+        // the listview, not the main window, so handle_notify on the
+        // main wndproc never saw it and the header stayed grey/beveled.
+        // Subclass the listview to intercept it where it actually lands.
+        unsafe {
+            self.orig_list_proc = SetWindowLongPtrW(
+                self.list,
+                GWLP_WNDPROC,
+                list_subclass_proc as *const () as isize,
+            );
+            self.orig_status_proc = SetWindowLongPtrW(
+                self.status,
+                GWLP_WNDPROC,
+                status_subclass_proc as *const () as isize,
+            );
+            self.orig_up_proc = SetWindowLongPtrW(
+                self.up_btn,
+                GWLP_WNDPROC,
+                up_subclass_proc as *const () as isize,
+            );
+        }
         self.build_toolbar();
         self.build_list_imagelist();
         self.insert_columns();
@@ -3124,9 +3164,6 @@ impl App {
                 true,
             );
             let _ = MoveWindow(self.status, 0, h - status_h, w, status_h, true);
-            // Status: left icon area + right-aligned total text.
-            let parts: [i32; 2] = [scale(120, dpi), -1];
-            send(self.status, SB_SETPARTS, 2, parts.as_ptr() as isize);
             self.update_status();
         }
     }
@@ -3420,7 +3457,14 @@ impl App {
         self.style_header();
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, true);
-            for child in [self.toolbar, self.address, self.list, self.tree, self.status] {
+            for child in [
+                self.toolbar,
+                self.up_btn,
+                self.address,
+                self.list,
+                self.tree,
+                self.status,
+            ] {
                 if !child.is_invalid() {
                     let _ = InvalidateRect(child, None, true);
                 }
@@ -3467,13 +3511,10 @@ impl App {
                 total_files
             )
         };
-        // SBT_OWNERDRAW-free right align: tab prefix is not honored by
-        // status bar; use leading spaces via part width is fragile, so
-        // set text with SB_SETTEXTW on last part (right part stretches).
-        let empty = wide("");
-        send(self.status, SB_SETTEXTW, 0, empty.as_ptr() as isize);
-        let w = wide(&text);
-        send(self.status, SB_SETTEXTW, 1, w.as_ptr() as isize);
+        self.status_text = text;
+        unsafe {
+            let _ = InvalidateRect(self.status, None, true);
+        }
     }
     fn update_enablement(&mut self) {
         let has_archive = self.has_archive();
@@ -3701,6 +3742,7 @@ unsafe fn main_wndproc_inner(
                     }
                     (*app).build_toolbar();
                     (*app).build_list_imagelist();
+                    (*app).style_header();
                     (*app).apply_column_visibility();
                     (*app).refresh_rows();
                 }
@@ -3969,6 +4011,231 @@ fn show_context_menu(app: *mut App, pt: POINT) {
             None,
         );
         let _ = DestroyMenu(menu);
+    }
+}
+
+/// Listview subclass: the header is a child of the listview, so its
+/// NM_CUSTOMDRAW notifications are delivered here, never to the main
+/// window. Intercept only those; everything else goes to the original
+/// listview proc untouched.
+unsafe extern "system" fn list_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let app = main_app();
+    if msg == WM_NOTIFY && lparam.0 != 0 && !app.is_null() {
+        let hdr = &*(lparam.0 as *const NMHDR);
+        if hdr.code == NM_CUSTOMDRAW {
+            let header = HWND(send((*app).list, LVM_GETHEADER, 0, 0) as *mut c_void);
+            if !header.is_invalid() && hdr.hwndFrom == header {
+                return LRESULT(handle_notify(app, hdr, lparam.0));
+            }
+        }
+    }
+    let orig = if app.is_null() { 0 } else { (*app).orig_list_proc };
+    if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Status bar subclass: flat paint matching the reference. Background
+/// is the window face (light #F0F0F0 / dark #272727), one hairline on
+/// top, Segoe UI 9pt, total right-aligned. No sunken panels, no grip.
+unsafe extern "system" fn status_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let app = main_app();
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_PAINT && !app.is_null() {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let dark = dark_theme();
+        let bg: u32 = if dark { DARK_DLG } else { 0x00F0_F0F0 };
+        let fg: u32 = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
+        let line: u32 = if dark { 0x003A_3A3A } else { 0x00D9_D9D9 };
+        let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(bg) as *mut c_void));
+        let top = RECT {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.top + 1,
+        };
+        let _ = FillRect(hdc, &top, HBRUSH(solid_brush(line) as *mut c_void));
+        if !(*app).font.is_invalid() {
+            let _ = SelectObject(hdc, (*app).font);
+        }
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(fg));
+        #[link(name = "user32")]
+        extern "system" {
+            fn DrawTextW(
+                hdc: HDC,
+                text: *const u16,
+                count: i32,
+                rc: *mut RECT,
+                format: u32,
+            ) -> i32;
+        }
+        let text = wide(&(*app).status_text);
+        let mut text_rc = RECT {
+            left: rc.left + scale(8, (*app).dpi),
+            top: rc.top + 1,
+            right: rc.right - scale(10, (*app).dpi),
+            bottom: rc.bottom,
+        };
+        // DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+        let _ = DrawTextW(hdc, text.as_ptr(), -1, &mut text_rc, 0x0002 | 0x0004 | 0x0020 | 0x8000);
+        let _ = EndPaint(hwnd, &ps);
+        return LRESULT(0);
+    }
+    let orig = if app.is_null() {
+        0
+    } else {
+        (*app).orig_status_proc
+    };
+    if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Up-one-level button subclass: stock BUTTON paints a beveled grey
+/// box next to the address bar. Reference is a plain arrow on the
+/// window face. Paint flat: face bg, hover/pressed tint only, hand
+/// drawn triangle (clear at 28px, no glyph), grey when disabled.
+unsafe extern "system" fn up_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const WM_ENABLE: u32 = 0x000A;
+    const WM_SETFOCUS: u32 = 0x0007;
+    const WM_KILLFOCUS: u32 = 0x0008;
+    let app = main_app();
+    if !app.is_null() {
+        match msg {
+            WM_MOUSEMOVE => {
+                if !(*app).up_hot {
+                    (*app).up_hot = true;
+                    #[repr(C)]
+                    struct TrackMouseEvent {
+                        cb_size: u32,
+                        flags: u32,
+                        hwnd_track: HWND,
+                        hover_time: u32,
+                    }
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn TrackMouseEvent(event: *mut TrackMouseEvent) -> i32;
+                    }
+                    let mut ev = TrackMouseEvent {
+                        cb_size: std::mem::size_of::<TrackMouseEvent>() as u32,
+                        flags: 0x0000_0002, // TME_LEAVE
+                        hwnd_track: hwnd,
+                        hover_time: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut ev);
+                    let _ = InvalidateRect(hwnd, None, true);
+                }
+            }
+            WM_MOUSELEAVE => {
+                (*app).up_hot = false;
+                (*app).up_pressed = false;
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+            WM_LBUTTONDOWN => {
+                (*app).up_pressed = true;
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+            WM_LBUTTONUP => {
+                (*app).up_pressed = false;
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+            WM_ENABLE | WM_SETFOCUS | WM_KILLFOCUS => {
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+            _ => {}
+        }
+    }
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_PAINT && !app.is_null() {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let dark = dark_theme();
+        let enabled = IsWindowEnabled(hwnd).as_bool();
+        let bg: u32 = if (*app).up_pressed && enabled {
+            if dark { 0x0033_3333 } else { 0x00E0_E0E0 }
+        } else if (*app).up_hot && enabled {
+            if dark { 0x002E_2E2E } else { 0x00E8_E8E8 }
+        } else if dark {
+            DARK_DLG
+        } else {
+            0x00F0_F0F0
+        };
+        let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(bg) as *mut c_void));
+        let fg: u32 = if !enabled {
+            if dark { 0x0060_6060 } else { 0x00A8_A8A8 }
+        } else if dark {
+            0x00F0_F0F0
+        } else {
+            0x0030_3030
+        };
+        // Centered up triangle, ~11x7 at 96dpi.
+        let cx = (rc.left + rc.right) / 2;
+        let cy = (rc.top + rc.bottom) / 2;
+        let half_w = scale(5, (*app).dpi).max(3);
+        let half_h = scale(3, (*app).dpi).max(2);
+        for i in 0..=(2 * half_h) {
+            let half = (half_w * i) / (2 * half_h).max(1);
+            let row = RECT {
+                left: cx - half,
+                top: cy - half_h + i,
+                right: cx + half + 1,
+                bottom: cy - half_h + i + 1,
+            };
+            let _ = FillRect(hdc, &row, HBRUSH(solid_brush(fg) as *mut c_void));
+        }
+        if GetFocus() == hwnd && enabled {
+            let line: u32 = if dark { 0x0050_5050 } else { 0x00C0_C0C0 };
+            for edge in [
+                RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.top + 2 },
+                RECT { left: rc.left + 1, top: rc.bottom - 2, right: rc.right - 1, bottom: rc.bottom - 1 },
+                RECT { left: rc.left + 1, top: rc.top + 1, right: rc.left + 2, bottom: rc.bottom - 1 },
+                RECT { left: rc.right - 2, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 },
+            ] {
+                let _ = FillRect(hdc, &edge, HBRUSH(solid_brush(line) as *mut c_void));
+            }
+        }
+        let _ = EndPaint(hwnd, &ps);
+        return LRESULT(0);
+    }
+    let orig = if app.is_null() { 0 } else { (*app).orig_up_proc };
+    if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 }
 
