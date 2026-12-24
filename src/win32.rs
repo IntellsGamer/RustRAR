@@ -63,7 +63,8 @@ use windows::Win32::UI::Controls::{
     CheckDlgButton, ImageList_Add, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
     InitCommonControlsEx, IsDlgButtonChecked, BST_CHECKED, BST_UNCHECKED, HDI_FORMAT, HDF_LEFT,
     HDF_RIGHT, HDF_SORTDOWN, HDF_SORTUP, HDITEMW, HEADER_CONTROL_FORMAT_FLAGS, HIMAGELIST,
-    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ILC_COLOR32,
+    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ICC_UPDOWN_CLASS,
+    ILC_COLOR32,
     ILC_MASK, INITCOMMONCONTROLSEX, LIST_VIEW_ITEM_STATE_FLAGS, LVCOLUMNW, LVCFMT_LEFT,
     LVCFMT_RIGHT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVHITTESTINFO, LVIF_IMAGE,
     LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED,
@@ -1375,9 +1376,20 @@ fn create_archive_preserving(
 }
 /// Write the shell-integration values the shell extension reads.
 fn write_shell_registry_values() -> Result<(), String> {
-    let cascaded = if extra_flag("cascaded_menus") { "1" } else { "0" };
-    let icons = if extra_flag("menu_icons") { "1" } else { "0" };
-    for (name, value) in [("CascadedMenus", cascaded), ("MenuIcons", icons)] {
+    // Original defaults: cascaded menus and icons on, legacy off.
+    let flag = |k: &str| {
+        if crate::wizard_settings::flag_or_default(extra_get(k).as_deref(), k) {
+            "1"
+        } else {
+            "0"
+        }
+    };
+    for (name, value) in [
+        ("CascadedMenus", flag("cascaded_menus")),
+        ("MenuIcons", flag("menu_icons")),
+        ("LegacyContextMenus", flag("legacy_context_menus")),
+        ("ShellIntegration", flag("shell_integration")),
+    ] {
         let status = std::process::Command::new("reg.exe")
             .args([
                 "add",
@@ -2503,7 +2515,11 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
         let _ = OleInitialize(None);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES
+                | ICC_TAB_CLASSES
+                | ICC_BAR_CLASSES
+                | ICC_STANDARD_CLASSES
+                | ICC_UPDOWN_CLASS,
         };
         let _ = InitCommonControlsEx(&icc);
 
@@ -5198,6 +5214,8 @@ enum CtlKind {
     DefButton,
     Bitmap(HBITMAP),
     Etched,
+    /// msctls_updown32 buddy spin for the preceding edit control.
+    Spin,
 }
 #[derive(Clone)]
 struct Ctl {
@@ -5229,6 +5247,10 @@ fn label(tab: usize, x: i32, y: i32, w: i32, text: &str) -> Ctl {
 fn group(tab: usize, x: i32, y: i32, w: i32, h: i32, text: &str) -> Ctl {
     ctl(0, tab, CtlKind::Group, x, y, w, h, text)
 }
+fn spin(tab: usize, x: i32, y: i32) -> Ctl {
+    // Template updown size 11x13 DU.
+    ctl(0, tab, CtlKind::Spin, x, y, 11, 13, "")
+}
 fn edit(id: i32, tab: usize, x: i32, y: i32, w: i32) -> Ctl {
     ctl(
         id,
@@ -5241,7 +5263,8 @@ fn edit(id: i32, tab: usize, x: i32, y: i32, w: i32) -> Ctl {
         x,
         y,
         w,
-        13,
+        // Template edit height is 12 DU (was 13, rows sat tall).
+        12,
         "",
     )
 }
@@ -5255,6 +5278,10 @@ fn button(id: i32, tab: usize, x: i32, y: i32, w: i32, text: &str) -> Ctl {
     ctl(id, tab, CtlKind::Button, x, y, w, 14, text)
 }
 fn combo(id: i32, tab: usize, x: i32, y: i32, w: i32, items: &[&str]) -> Ctl {
+    combo_h(id, tab, x, y, w, 60, items)
+}
+/// Combo with template dropdown-list height (cy in the resource).
+fn combo_h(id: i32, tab: usize, x: i32, y: i32, w: i32, h: i32, items: &[&str]) -> Ctl {
     ctl(
         id,
         tab,
@@ -5262,7 +5289,7 @@ fn combo(id: i32, tab: usize, x: i32, y: i32, w: i32, items: &[&str]) -> Ctl {
         x,
         y,
         w,
-        60,
+        h,
         "",
     )
 }
@@ -5275,6 +5302,20 @@ fn edit_combo(
     items: Vec<String>,
     password: bool,
 ) -> Ctl {
+    edit_combo_h(id, tab, x, y, w, 60, items, password)
+}
+/// Editable combo with template dropdown-list height.
+#[allow(clippy::too_many_arguments)]
+fn edit_combo_h(
+    id: i32,
+    tab: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    items: Vec<String>,
+    password: bool,
+) -> Ctl {
     ctl(
         id,
         tab,
@@ -5282,7 +5323,7 @@ fn edit_combo(
         x,
         y,
         w,
-        60,
+        h,
         "",
     )
 }
@@ -5336,6 +5377,8 @@ struct DlgResult {
     checked: HashMap<i32, bool>,
     combo: HashMap<i32, usize>,
     list_sel: HashMap<i32, Vec<usize>>,
+    /// Tab page showing when OK was pressed (Settings last-used page).
+    tab: usize,
 }
 impl DlgResult {
     fn get(&self, id: i32) -> &str {
@@ -6102,8 +6145,15 @@ fn dlg_create_controls(state: *mut DlgState) {
             }
             send(tab, TCM_SETCURSEL, 0, 0);
         }
-        // Content origin: below the tab strip when shown.
-        let origin_y = if tab_h_du > 0 { 22 } else { 4 };
+        // Content origin: below the tab strip when shown. Hidden-tab
+        // pages (Wizard) use literal template coordinates, origin 0.
+        let origin_y = if tab_h_du > 0 {
+            22
+        } else if has_tabs {
+            0
+        } else {
+            4
+        };
         let controls = (*state).spec.controls.clone();
         for c in &controls {
             let class: &str = match &c.kind {
@@ -6121,6 +6171,7 @@ fn dlg_create_controls(state: *mut DlgState) {
                 CtlKind::Edit { .. } => "EDIT",
                 CtlKind::Combo(_) | CtlKind::EditCombo { .. } => "COMBOBOX",
                 CtlKind::ListBox { .. } => "LISTBOX",
+                CtlKind::Spin => "msctls_updown32",
             };
             let mut style = WS_CHILD.0 | WS_VISIBLE.0;
             let mut ex = WINDOW_EX_STYLE::default();
@@ -6179,6 +6230,11 @@ fn dlg_create_controls(state: *mut DlgState) {
                     if *multi {
                         style |= LBS_EXTENDEDSEL;
                     }
+                }
+                CtlKind::Spin => {
+                    // UDS_ALIGNRIGHT|SETBUDDYINT|ARROWKEYS|AUTOBUDDY:
+                    // buddy is the previous control (the edit).
+                    style |= 0x0004 | 0x0002 | 0x0020 | 0x0010;
                 }
             }
             let child = create_child_str(hwnd, class, &c.text, style, ex, c.id, font);
@@ -6299,6 +6355,10 @@ fn dlg_create_controls(state: *mut DlgState) {
                 CtlKind::Bitmap(bmp) => {
                     send(child, STM_SETIMAGE, 0, bmp.0 as isize); // IMAGE_BITMAP
                 }
+                CtlKind::Spin => {
+                    // UDM_SETRANGE32 (WM_USER+111): 0..100000.
+                    send(child, 0x046F, 0, 100_000);
+                }
                 _ => {}
             }
             if c.id != 0 {
@@ -6414,6 +6474,7 @@ fn dlg_show_tab(state: *mut DlgState, tab: usize) {
 fn dlg_collect(state: *mut DlgState) -> DlgResult {
     unsafe {
         let mut result = DlgResult::default();
+        result.tab = (*state).current_tab;
         for c in &(*state).spec.controls {
             if c.id == 0 {
                 continue;
@@ -6556,7 +6617,9 @@ fn dlg_command(state: *mut DlgState, id: i32, notify: u32) {
                 if !app.is_null() {
                     (*state).in_callback = true;
                     let _ = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| settings_dialog(app, 1)),
+                        std::panic::AssertUnwindSafe(|| {
+                            settings_dialog(app, crate::wizard_settings::TAB_COMPRESSION)
+                        }),
                     );
                     (*state).in_callback = false;
                 }
@@ -6570,7 +6633,16 @@ fn dlg_command(state: *mut DlgState, id: i32, notify: u32) {
                     .controls
                     .iter()
                     .any(|c| c.id == id && c.kind == CtlKind::Button);
+                // Check/radio clicks (BN_CLICKED = 0) also go to the
+                // callback so dialogs can grey dependents live
+                // (Settings shell group, Toggle all state, ...).
+                let is_check_radio = notify == 0
+                    && (*state).spec.controls.iter().any(|c| {
+                        c.id == id
+                            && matches!(c.kind, CtlKind::Check | CtlKind::Radio { .. })
+                    });
                 if is_button
+                    || is_check_radio
                     || notify == LBN_DBLCLK
                     || notify == EN_CHANGE
                     || notify == CBN_SELCHANGE
@@ -6687,6 +6759,8 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
                         },
                     );
                 }
+                9111 => settings_dialog(app, crate::wizard_settings::TAB_INTEGRATION),
+                9112 => wizard_dialog(app),
                 9106 => {
                     let _ = run_worker((*app).hwnd, "Extracting test.rar", |cancel| {
                         crate::progress_begin(300_000, "Extracting");
@@ -6795,7 +6869,8 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             cmd::BENCHMARK => benchmark_dialog(app),
             cmd::FAV_ADD => favorites_add(app),
             cmd::FAV_ORGANIZE => favorites_organize(app),
-            cmd::SETTINGS => settings_dialog(app, 0),
+            // usize::MAX = last-used Settings page (original).
+            cmd::SETTINGS => settings_dialog(app, usize::MAX),
             cmd::PASSWORDS => passwords_dialog(app),
             cmd::IMPORT_SETTINGS => import_settings(app),
             cmd::EXPORT_SETTINGS => export_settings(app, false),
@@ -8799,7 +8874,7 @@ fn do_scan(app: *mut App) {
                 (*app).hwnd,
                 "No virus scan command is configured.\n\nOpen Settings to configure one?",
             ) {
-                settings_dialog(app, 7); // Security tab
+                settings_dialog(app, crate::wizard_settings::TAB_SECURITY);
             }
             return;
         }
@@ -10245,8 +10320,14 @@ fn extract_dialog(app: *mut App) {
         };
         let default_dest = if default_dest.is_empty() {
             let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            let stem = archive.file_stem().unwrap_or_default().to_string_lossy();
-            parent.join(stem.as_ref()).to_string_lossy().into_owned()
+            // Settings > Paths "Append archive name to path" (on by
+            // default in the original).
+            if extra.get("append_archive_name").map(|s| s.as_str()) == Some("0") {
+                parent.to_string_lossy().into_owned()
+            } else {
+                let stem = archive.file_stem().unwrap_or_default().to_string_lossy();
+                parent.join(stem.as_ref()).to_string_lossy().into_owned()
+            }
         } else {
             default_dest
         };
@@ -10744,191 +10825,528 @@ fn find_dialog(app: *mut App) {
 }
 
 // ---------------------------------------------------------------------------
-// Settings dialog: 9 tabs General / Compression / Paths / File list /
-// Viewer / Integration / Interface / Security / System. Values persist in
-// crate::Settings (level/method/solid/overwrite/scan_cmd/has_password)
-// plus the win32-extra key/value file for the rest.
+// Settings sub-dialogs opened from the CONFIG pages (profiles,
+// predefined values, context menu items, toolbar buttons, list font).
+// ---------------------------------------------------------------------------
+fn define_dictionary_dialog(owner: HWND) {
+    // "Define dictionary sizes..." - chooses the default dictionary
+    // the Add dialog starts from (persisted dictionary keys).
+    let mut spec = DlgSpec::new("Define dictionary sizes", 240, 86);
+    spec.controls = vec![
+        label(ALWAYS, 8, 8, 224, "Default &dictionary size"),
+        combo(101, ALWAYS, 8, 20, 120, &DICTIONARY_LABELS),
+    ];
+    let mut initial = DlgResult::default();
+    initial.combo.insert(101, dictionary_index());
+    if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
+        let dict = result.combo_sel(101).min(14);
+        extra_set(&[
+            ("dictionary", &dict.to_string()),
+            ("dictionary_bytes", &DICTIONARY_BYTES[dict].to_string()),
+        ]);
+    }
+}
+
+fn define_volume_dialog(owner: HWND) {
+    // "Define volume sizes..." - predefined split sizes offered by
+    // the Wizard split combo, comma-separated with units.
+    let mut spec = DlgSpec::new("Define volume sizes", 300, 86);
+    spec.controls = vec![
+        label(ALWAYS, 8, 8, 284, "Predefined &volume sizes"),
+        edit(101, ALWAYS, 8, 20, 284),
+    ];
+    let mut initial = DlgResult::default();
+    initial.text.insert(
+        101,
+        extra_get("volume_sizes")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "10 MB, 100 MB, 700 MB, 1 GB, 4 GB".into()),
+    );
+    if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
+        extra_set(&[("volume_sizes", result.get(101).trim())]);
+    }
+}
+
+fn context_items_dialog(owner: HWND) {
+    // "Context menu items..." - which shell verbs are offered.
+    // Persisted as ctx_* flags for the shell extension.
+    let items: [(&str, &str); 5] = [
+        ("ctx_add", "&Add to archive..."),
+        ("ctx_extract_here", "Extract &here"),
+        ("ctx_extract_to", "Extract to &folder..."),
+        ("ctx_test", "&Test archive"),
+        ("ctx_open", "&Open with RustRAR"),
+    ];
+    let mut spec = DlgSpec::new("Context menu items", 240, 130);
+    spec.controls = items
+        .iter()
+        .enumerate()
+        .map(|(i, (_, text))| check(101 + i as i32, ALWAYS, 8, 8 + 14 * i as i32, 224, text))
+        .collect();
+    let mut initial = DlgResult::default();
+    for (i, (key, _)) in items.iter().enumerate() {
+        initial
+            .checked
+            .insert(101 + i as i32, extra_get(key).as_deref() != Some("0"));
+    }
+    if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
+        let pairs: Vec<(&str, &str)> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| {
+                (
+                    *key,
+                    if result.is_checked(101 + i as i32) {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                )
+            })
+            .collect();
+        extra_set(&pairs);
+    }
+}
+
+fn toolbar_buttons_dialog(owner: HWND, show_text: bool, size_set: usize) -> Option<(bool, usize)> {
+    // "Buttons..." - toolbar button text/size, mirrors Interface page.
+    let mut spec = DlgSpec::new("Toolbar buttons", 240, 100);
+    spec.controls = vec![
+        label(ALWAYS, 8, 8, 224, "Button &size"),
+        combo(
+            101,
+            ALWAYS,
+            8,
+            20,
+            180,
+            &[
+                "Automatic (by DPI)",
+                "24 x 18",
+                "32 x 24",
+                "48 x 36",
+                "64 x 48",
+                "128 x 96",
+            ],
+        ),
+        check(102, ALWAYS, 8, 44, 224, "Show buttons te&xt"),
+    ];
+    let mut initial = DlgResult::default();
+    initial.combo.insert(101, size_set.min(5));
+    initial.checked.insert(102, show_text);
+    run_dialog(owner, spec, initial, HashMap::new(), None)
+        .map(|r| (r.is_checked(102), r.combo_sel(101).min(5)))
+}
+
+fn set_list_font_dialog(owner: HWND) {
+    // "Set font..." - file list font name/size, persisted and
+    // applied to the list when Settings is saved.
+    let mut spec = DlgSpec::new("Set font", 260, 110);
+    spec.controls = vec![
+        label(ALWAYS, 8, 8, 244, "&Font name"),
+        edit(101, ALWAYS, 8, 20, 244),
+        label(ALWAYS, 8, 42, 244, "Font &size"),
+        edit(102, ALWAYS, 8, 54, 60),
+    ];
+    let mut initial = DlgResult::default();
+    initial.text.insert(
+        101,
+        extra_get("list_font")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Segoe UI".into()),
+    );
+    initial.text.insert(
+        102,
+        extra_get("list_font_size")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "9".into()),
+    );
+    if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
+        let size = result
+            .get(102)
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(9)
+            .clamp(6, 32)
+            .to_string();
+        extra_set(&[
+            ("list_font", result.get(101).trim()),
+            ("list_font_size", &size),
+        ]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings: the original 8 CONFIG pages (Compression / Paths /
+// File list / Viewer / Integration / Interface / Security / System),
+// 309 DU wide, template coordinates and mnemonics, no General page.
+// Control ids are page*1000 + template id. Values persist in the
+// win32-extra key/value file; crate::Settings fields that the
+// original keeps in profiles (level/method/solid/overwrite) and the
+// virus-scan command are preserved untouched.
 // ---------------------------------------------------------------------------
 fn settings_dialog(app: *mut App, start_tab: usize) {
     unsafe {
-        let settings = crate::load_settings();
+        use crate::wizard_settings as ws;
         let extra = load_kv(&extra_path());
         let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
-        let flag = |k: &str| get(k) == "1";
-        // CONFIG* pages 309 wide (168/190/216 high) + tab strip +
-        // button row; sheet sized for the tallest page.
+        let flag = |k: &str| ws::flag_or_default(extra.get(k).map(|s| s.as_str()), k);
+        // Tallest page Paths 309x216 + tab strip + button row.
         let mut spec = DlgSpec::new("Settings", 309, 262);
-        spec.tabs = vec![
-            "General",
-            "Compression",
-            "Paths",
-            "File list",
-            "Viewer",
-            "Integration",
-            "Interface",
-            "Security",
-            "System",
-        ];
+        spec.tabs = ws::SETTINGS_TABS.to_vec();
         spec.help_button = true;
-        // All settings are implemented and persisted.
-        spec.controls = vec![
-            // General (0)
-            label(0, 8, 2, 160, "Default archive format"),
-            combo(1001, 0, 8, 12, 120, &["RAR", "ZIP", "7z"]),
-            label(0, 8, 32, 160, "Default compression method"),
-            combo(1002, 0, 8, 42, 120, LEVEL_NAMES),
-            check(1003, 0, 8, 62, 200, "Create solid archives by default"),
-            label(0, 8, 80, 200, "Overwrite mode"),
-            combo(1004, 0, 8, 90, 180, &["Ask before overwrite", "Overwrite without prompt", "Skip existing files", "Rename automatically"]),
-            button(1005, 0, 8, 114, 110, "Set password..."),
-            check(1006, 0, 8, 134, 300, "Reuse password for all archives in this session"),
-            check(1007, 0, 8, 148, 300, "Keep archive history"),
-            // Compression (1)
-            label(1, 8, 2, 200, "Compression level (0-9)"),
-            edit(1101, 1, 8, 12, 60),
-            label(1, 8, 32, 200, "Compression algorithm"),
-            combo(1102, 1, 8, 42, 140, METHOD_NAMES),
-            label(1, 8, 62, 200, "Dictionary size"),
-            combo(1103, 1, 8, 72, 120, &["64 KB", "128 KB", "256 KB", "512 KB", "1 MB", "2 MB", "4 MB", "8 MB", "16 MB", "32 MB", "64 MB", "128 MB", "256 MB", "512 MB", "1 GB"]),
-            check(1104, 1, 8, 94, 300, "Create solid archives"),
-            check(1105, 1, 8, 108, 300, "Estimate archive size before archiving"),
-            label(1, 8, 126, 200, "Number of threads (empty = automatic)"),
-            edit(1106, 1, 8, 136, 60),
-            // Paths (2)
-            label(2, 8, 2, 300, "Folder for temporary files"),
-            edit(1201, 2, 8, 12, 228),
-            button(1202, 2, 240, 11, 61, "Browse..."),
-            label(2, 8, 32, 300, "Default folder for extracted files"),
-            edit(1203, 2, 8, 42, 228),
-            button(1204, 2, 240, 41, 61, "Browse..."),
-            label(2, 8, 62, 300, "Log file"),
-            edit(1205, 2, 8, 72, 228),
-            button(1206, 2, 240, 71, 61, "Browse..."),
-            // File list (3)
-            check(1301, 3, 8, 4, 300, "Flat folders view"),
-            check(1302, 3, 8, 18, 300, "Details view"),
-            button(1303, 3, 8, 36, 90, "Columns..."),
-            label(3, 8, 58, 200, "Sort file list by"),
-            combo(1304, 3, 8, 68, 140, &["Name", "Size", "Packed", "Type", "Modified", "CRC32"]),
-            check(1305, 3, 8, 90, 300, "Show folders first"),
-            check(1306, 3, 8, 104, 300, "Show grid lines"),
-            // Viewer (4)
-            check(1401, 4, 8, 4, 300, "Use internal viewer"),
-            label(4, 8, 22, 300, "External viewer program"),
-            edit(1402, 4, 8, 32, 228),
-            button(1403, 4, 240, 31, 61, "Browse..."),
-            check(1404, 4, 8, 54, 300, "Reuse viewer window"),
-            // Integration (5)
-            check(1501, 5, 8, 4, 300, "Integrate RustRAR into shell"),
-            label(5, 8, 22, 300, "Associate RustRAR with:"),
-            check(1502, 5, 8, 34, 80, "ZIP"),
-            check(1503, 5, 92, 34, 80, "7z"),
-            check(1504, 5, 176, 34, 80, "RAR"),
-            check(1505, 5, 8, 52, 300, "Cascaded context menus"),
-            check(1506, 5, 8, 66, 300, "Icons in context menus"),
-            // Interface (6)
-            label(6, 8, 2, 200, "Toolbar button size"),
-            combo(1601, 6, 8, 12, 180, &["Automatic (by DPI)", "24 x 18", "32 x 24", "48 x 36", "64 x 48", "128 x 96"]),
-            check(1602, 6, 8, 34, 300, "Show button labels"),
-            label(6, 8, 52, 200, "Theme"),
-            combo(1603, 6, 8, 62, 180, &["Default theme", "Dark theme"]),
-            label(6, 8, 82, 200, "Name encoding"),
-            combo(1604, 6, 8, 92, 180, &["Autodetect", "UTF-8", "Windows-1252", "Windows-1256"]),
-            // Security (7)
-            label(7, 8, 2, 320, "Virus scan command (%f = file to scan)"),
-            edit(1701, 7, 8, 12, 228),
-            button(1702, 7, 240, 11, 61, "Browse..."),
-            check(1703, 7, 8, 34, 300, "Encrypt file names by default"),
-            check(1704, 7, 8, 48, 300, "Wipe temporary files"),
-            button(1705, 7, 8, 66, 110, "Set password..."),
-            // System (8)
-            label(8, 8, 2, 200, "Archiving priority"),
-            combo(1801, 8, 8, 12, 140, &["Low", "Normal", "High"]),
-            check(1802, 8, 8, 34, 300, "Write log file"),
-            label(8, 8, 52, 240, "Archive history size"),
-            edit(1803, 8, 8, 62, 60),
-            button(1804, 8, 8, 84, 110, "Clear history..."),
-            button(1805, 8, 122, 84, 110, "Profiles..."),
+        spec.start_tab = if start_tab == usize::MAX {
+            get("settings_tab").parse().unwrap_or(0)
+        } else {
+            start_tab
+        }
+        .min(7);
+        // Association checkboxes: template id/position per
+        // ws::ASSOCIATIONS entry, Integration page (4).
+        const ASSOC_POS: [(i32, i32, i32); 18] = [
+            (101, 16, 21), (102, 16, 33), (106, 16, 45), (104, 16, 57),
+            (110, 16, 69), (103, 16, 81), (108, 16, 93), (112, 16, 105),
+            (111, 16, 117), (115, 48, 21), (105, 48, 33), (107, 48, 45),
+            (109, 48, 57), (113, 48, 69), (114, 48, 81), (116, 48, 93),
+            (117, 48, 105), (118, 48, 117),
         ];
+        let integrate = flag("shell_integration");
+        if !integrate {
+            spec.disabled_ids = vec![5124, 5125, 5126, 5128];
+        }
+        let mut controls: Vec<Ctl> = vec![
+            // Compression (0) CONFIGCOMPRESSION 309x168
+            group(0, 7, 7, 148, 46, "Compression profiles"),
+            button(1102, 0, 14, 19, 133, "Create &default..."),
+            button(1103, 0, 14, 34, 133, "&Organize..."),
+            group(0, 162, 7, 139, 46, "Predefined values"),
+            button(1105, 0, 169, 19, 125, "Define &volume sizes..."),
+            button(1106, 0, 169, 34, 125, "Define d&ictionary sizes..."),
+            label(0, 7, 60, 295, "&Maximum dictionary size allowed to extract"),
+            edit(1108, 0, 7, 69, 28),
+            spin(0, 24, 69),
+            label(0, 37, 71, 11, "GB"),
+            label(0, 7, 89, 294, "File &types to open as archives first"),
+            edit(1112, 0, 7, 98, 294),
+            // Paths (1) CONFIGPATHS 309x216
+            group(1, 7, 7, 294, 46, "Folder for &temporary files"),
+            edit(2101, 1, 14, 22, 226),
+            button(2103, 1, 244, 21, 50, "Browse..."),
+            check(2102, 1, 14, 37, 280, "&Use only for removable disks"),
+            group(1, 7, 59, 294, 46, "&Start-up folder"),
+            edit(2104, 1, 14, 74, 226),
+            button(2106, 1, 244, 73, 50, "Browse..."),
+            check(2105, 1, 14, 89, 280, "R&estore last working folder on start-up"),
+            group(1, 7, 111, 294, 32, "Default &folder for archives"),
+            edit(2107, 1, 14, 126, 226),
+            button(2108, 1, 244, 125, 50, "Browse..."),
+            group(1, 7, 148, 294, 58, "Default folder for &extracted files"),
+            edit(2109, 1, 14, 163, 226),
+            button(2110, 1, 244, 162, 50, "Browse..."),
+            check(2111, 1, 14, 177, 280, "Append archive &name to path"),
+            check(2112, 1, 14, 189, 280, "&Remove redundant folders from extraction path"),
+            // File list (2) CONFIGLIST 309x168 (controls run to 188)
+            group(2, 7, 7, 130, 39, "List type"),
+            radio(3101, 2, 14, 18, 118, "&List view", true),
+            radio(3102, 2, 14, 30, 118, "&Details", false),
+            group(2, 7, 52, 130, 51, "List style"),
+            check(3103, 2, 14, 63, 118, "Show g&rid lines"),
+            check(3104, 2, 14, 75, 118, "Full ro&w select"),
+            check(3105, 2, 14, 87, 118, "Chec&kboxes"),
+            group(2, 146, 7, 155, 96, "Selection"),
+            // Template creation order: single, double, then the
+            // underline radio group.
+            radio(3106, 2, 153, 19, 145, "&Single click to open an item", true),
+            radio(3107, 2, 153, 74, 145, "Dou&ble click to open an item", false),
+            radio(3108, 2, 161, 33, 137, "Do &not underline names", true),
+            radio(3109, 2, 161, 45, 137, "Underline &current name", false),
+            radio(3110, 2, 161, 57, 137, "Und&erline all names", false),
+            group(2, 7, 111, 294, 77, "Files"),
+            check(3113, 2, 14, 121, 284, "S&how archives first"),
+            check(3114, 2, 14, 133, 284, "Show encr&ypted or compressed NTFS files in color"),
+            check(3115, 2, 14, 145, 223, "Merge &volumes contents"),
+            check(3116, 2, 14, 157, 203, "Sh&ow seconds"),
+            check(3117, 2, 14, 169, 203, "E&xact sizes"),
+            button(3112, 2, 217, 155, 80, "Col&umns..."),
+            button(3111, 2, 217, 171, 80, "Set &font..."),
+            // Viewer (3) CONFIGVIEWER 309x168
+            group(3, 7, 7, 140, 64, "Viewer type"),
+            radio(4101, 3, 14, 19, 130, "&Internal viewer", true),
+            radio(4102, 3, 14, 31, 130, "&External viewer", false),
+            radio(4103, 3, 14, 43, 130, "Asso&ciated program", false),
+            radio(4104, 3, 14, 55, 130, "As&k", false),
+            group(3, 156, 7, 145, 64, "Internal viewer"),
+            check(4105, 3, 163, 19, 135, "&Autodetect encoding"),
+            check(4106, 3, 163, 31, 135, "&Reuse existing window"),
+            check(4107, 3, 163, 43, 135, "&Word wrap"),
+            label(3, 189, 58, 58, "&tab size"),
+            edit(4108, 3, 163, 56, 24),
+            spin(3, 183, 56),
+            label(3, 7, 77, 294, "&Unpack everything for"),
+            edit(4111, 3, 7, 86, 294),
+            label(3, 7, 105, 294, "Ignore &modifications for"),
+            edit(4112, 3, 7, 114, 294),
+            label(3, 7, 133, 235, "External &viewer name"),
+            edit(4113, 3, 7, 142, 235),
+            button(4114, 3, 246, 141, 55, "&Browse..."),
+            // Integration (4) CONFIGINTEGRATION 309x190
+            group(4, 7, 7, 105, 147, "Associate RustRAR with"),
+            button(5127, 4, 16, 134, 86, "Toggle &all"),
+            group(4, 7, 161, 294, 32, "&User defined archive extensions"),
+            edit_combo_h(5119, 4, 16, 175, 278, 167, Vec::new(), false),
+            group(4, 121, 7, 180, 57, "Interface"),
+            check(5120, 4, 128, 21, 167, "Add RustRAR to &Desktop"),
+            check(5121, 4, 128, 33, 167, "Add RustRAR to &Start Menu"),
+            check(5122, 4, 128, 45, 167, "Create RustRAR &program group"),
+            group(4, 121, 71, 180, 83, "Shell integration"),
+            check(5123, 4, 128, 84, 167, "&Integrate RustRAR into shell"),
+            check(5124, 4, 128, 96, 167, "Cascaded con&text menus"),
+            check(5125, 4, 128, 108, 167, "Ico&ns in context menus"),
+            check(5126, 4, 128, 120, 167, "&Legacy context menus"),
+            button(5128, 4, 128, 134, 140, "&Context menu items..."),
+            // Interface (5) CONFIGINTERFACE 309x190
+            group(5, 7, 7, 143, 52, "Color mode"),
+            radio(6102, 5, 14, 18, 130, "Sys&tem default", true),
+            radio(6103, 5, 14, 30, 130, "&Light", false),
+            radio(6104, 5, 14, 42, 130, "&Dark", false),
+            group(5, 7, 64, 143, 41, "History"),
+            check(6106, 5, 14, 76, 130, "Keep archives &history"),
+            check(6107, 5, 14, 88, 130, "Allow histor&y in dialogs"),
+            group(5, 7, 110, 143, 81, "Toolbar"),
+            combo_h(6109, 5, 14, 125, 128, 90, &["Automatic (by DPI)", "24 x 18", "32 x 24", "48 x 36", "64 x 48", "128 x 96"]),
+            check(6110, 5, 14, 141, 130, "Show buttons te&xt"),
+            check(6111, 5, 14, 153, 130, "Loc&k toolbars"),
+            button(6112, 5, 14, 170, 64, "Toolb&ars..."),
+            button(6113, 5, 79, 170, 63, "B&uttons..."),
+            group(5, 158, 7, 143, 124, "Miscellaneous"),
+            check(6115, 5, 167, 18, 131, "Activate Wi&zard on start"),
+            check(6116, 5, 167, 30, 131, "Enable &sound"),
+            check(6117, 5, 167, 42, 131, "Show archive &comment"),
+            check(6118, 5, 167, 54, 131, "W&ord wrap in comment"),
+            check(6119, 5, 167, 66, 131, "&Reuse existing window"),
+            check(6120, 5, 167, 78, 131, "Al&ways on top"),
+            check(6121, 5, 167, 90, 131, "&Full paths in title bar"),
+            check(6122, 5, 167, 102, 131, "W&indows progress bars"),
+            check(6123, 5, 167, 114, 131, "Taskbar &progress bar"),
+            // Security (6) CONFIGSECURITY 309x168 (controls to 191)
+            group(6, 7, 7, 294, 44, "Prohibited file types"),
+            check(7102, 6, 14, 19, 280, "File &types to exclude from extracting"),
+            edit(7103, 6, 14, 33, 280),
+            group(6, 7, 57, 294, 44, "Propagate Mark of the Web"),
+            combo_h(7105, 6, 14, 69, 140, 90, &["Never", "For potentially dangerous file types", "Always"]),
+            edit(7106, 6, 14, 83, 280),
+            check(7107, 6, 165, 67, 133, "&Zone value only"),
+            group(6, 7, 107, 294, 51, "Wipe temporary files"),
+            // Template creation order: Never, Always, Encrypted only.
+            radio(7109, 6, 14, 118, 280, "&Never", true),
+            radio(7111, 6, 14, 130, 280, "&Always", false),
+            radio(7110, 6, 14, 142, 280, "&Encrypted only", false),
+            group(6, 7, 164, 294, 27, "Miscellaneous"),
+            check(7113, 6, 14, 175, 280, "Propose to select &virus scanner"),
+            // System (7) CONFIGSYSTEM 309x190
+            group(7, 7, 7, 143, 55, "Performance"),
+            check(8102, 7, 14, 18, 130, "&Low priority"),
+            label(7, 47, 34, 58, "&threads"),
+            edit(8104, 7, 14, 32, 31),
+            spin(7, 34, 31),
+            check(8106, 7, 14, 46, 130, "Lar&ge memory pages"),
+            group(7, 158, 7, 143, 55, "Logging"),
+            check(8108, 7, 167, 18, 131, "Log &errors to file"),
+            check(8109, 7, 167, 30, 131, "Li&mit log file size to"),
+            edit(8110, 7, 179, 44, 24),
+            label(7, 205, 46, 87, "kilobytes"),
+        ];
+        // Insert before Toggle all so creation/tab order matches
+        // the template (associations first on the page).
+        let assoc_pos = controls
+            .iter()
+            .position(|c| c.id == 5127)
+            .unwrap_or(controls.len());
+        let assoc_controls: Vec<Ctl> = ws::ASSOCIATIONS
+            .iter()
+            .enumerate()
+            .map(|(i, (label_text, _))| {
+                let (tid, x, y) = ASSOC_POS[i];
+                check(5000 + tid, 4, x, y, 30, label_text)
+            })
+            .collect();
+        controls.splice(assoc_pos..assoc_pos, assoc_controls);
+        spec.controls = controls;
         let mut initial = DlgResult::default();
-        initial.combo.insert(1001, match get("default_format").as_str() {
-            "RAR" => 0,
-            "7z" => 2,
-            _ => 1,
-        });
-        initial.combo.insert(1002, level_index(settings.level));
-        initial.checked.insert(1003, settings.solid);
-        initial.combo.insert(1004, match settings.overwrite_mode.as_str() {
-            "overwrite" => 1,
-            "skip" => 2,
-            "rename" => 3,
-            _ => 0,
-        });
-        initial.checked.insert(1006, flag("reuse_password"));
-        initial.checked.insert(1007, get("keep_history") != "0");
-        initial.text.insert(1101, settings.level.to_string());
-        initial.combo.insert(1102, method_index(&settings.method));
-        initial.combo.insert(1103, get("dictionary").parse().unwrap_or(9));
-        initial.checked.insert(1104, settings.solid);
-        initial.checked.insert(1105, flag("estimate_first"));
-        initial.text.insert(1106, get("threads"));
-        initial.text.insert(1201, get("temp_folder"));
-        initial.text.insert(1203, get("default_extract_folder"));
-        initial.text.insert(1205, log_path().to_string_lossy().into_owned());
-        initial.checked.insert(1301, (*app).flat);
-        initial.checked.insert(1302, (*app).details);
-        initial.combo.insert(1304, (*app).sort_col);
-        initial.checked.insert(1305, get("folders_first") != "0");
-        initial.checked.insert(1306, flag("grid_lines"));
-        initial.checked.insert(1401, get("internal_viewer") != "0");
-        initial.text.insert(1402, get("viewer_program"));
-        initial.checked.insert(1404, flag("reuse_viewer"));
-        initial.checked.insert(1501, flag("shell_integration"));
-        initial.checked.insert(1502, flag("assoc_zip"));
-        initial.checked.insert(1503, flag("assoc_7z"));
-        initial.checked.insert(1504, flag("assoc_rar"));
-        initial.checked.insert(1505, flag("cascaded_menus"));
-        initial.checked.insert(1506, flag("menu_icons"));
-        initial.combo.insert(1601, get("toolbar_size_set").parse().unwrap_or(0));
-        initial.checked.insert(1602, get("toolbar_labels") != "0");
-        initial.combo.insert(1603, if get("theme") == "dark" { 1 } else { 0 });
-        initial.combo.insert(1604, match get("name_encoding").as_str() {
-            "utf8" => 1,
-            "cp1252" => 2,
-            "cp1256" => 3,
-            _ => 0,
-        });
-        initial.text.insert(1701, settings.scan_cmd.clone());
-        initial.checked.insert(1703, flag("encrypt_names"));
-        initial.checked.insert(1704, flag("wipe_temp"));
-        initial.combo.insert(1801, get("priority").parse().unwrap_or(1));
-        initial.checked.insert(1802, get("write_log") != "0");
+        // Compression
         initial.text.insert(
-            1803,
-            if get("history_size").is_empty() {
-                "24".into()
+            1108,
+            if get("max_dict_extract_gb").is_empty() {
+                "64".into()
             } else {
-                get("history_size")
+                get("max_dict_extract_gb")
+            },
+        );
+        initial.text.insert(1112, get("archive_first_types"));
+        // Paths
+        initial.text.insert(2101, get("temp_folder"));
+        initial.checked.insert(2102, flag("temp_removable_only"));
+        initial.text.insert(2104, get("startup_folder"));
+        initial.checked.insert(2105, flag("restore_last_folder"));
+        initial.text.insert(2107, get("default_archive_folder"));
+        initial.text.insert(2109, get("default_extract_folder"));
+        initial.checked.insert(2111, flag("append_archive_name"));
+        initial.checked.insert(2112, flag("remove_redundant_folders"));
+        // File list
+        initial.checked.insert(3101, !(*app).details);
+        initial.checked.insert(3102, (*app).details);
+        initial.checked.insert(3103, flag("grid_lines"));
+        initial.checked.insert(3104, flag("full_row_select"));
+        initial.checked.insert(3105, flag("list_checkboxes"));
+        let single_click = get("single_click") == "1";
+        initial.checked.insert(3106, single_click);
+        initial.checked.insert(3107, !single_click);
+        let underline: usize = get("underline_names").parse().unwrap_or(0);
+        initial.checked.insert(3108, underline == 0);
+        initial.checked.insert(3109, underline == 1);
+        initial.checked.insert(3110, underline == 2);
+        initial.checked.insert(3113, flag("archives_first"));
+        initial.checked.insert(3114, flag("ntfs_color"));
+        initial.checked.insert(3115, flag("merge_volumes"));
+        initial.checked.insert(3116, flag("show_seconds"));
+        initial.checked.insert(3117, flag("exact_sizes"));
+        // Viewer
+        let viewer_type = get("viewer_type");
+        let viewer_type = if viewer_type.is_empty() {
+            if get("internal_viewer") == "0" {
+                "external"
+            } else {
+                "internal"
+            }
+        } else {
+            viewer_type.as_str()
+        };
+        initial.checked.insert(4101, viewer_type == "internal");
+        initial.checked.insert(4102, viewer_type == "external");
+        initial.checked.insert(4103, viewer_type == "associated");
+        initial.checked.insert(4104, viewer_type == "ask");
+        initial.checked.insert(4105, flag("viewer_autodetect_encoding"));
+        initial.checked.insert(4106, flag("reuse_viewer"));
+        initial.checked.insert(4107, flag("viewer_word_wrap"));
+        initial.text.insert(
+            4108,
+            if get("viewer_tab_size").is_empty() {
+                "8".into()
+            } else {
+                get("viewer_tab_size")
+            },
+        );
+        initial.text.insert(4111, get("unpack_everything_for"));
+        initial.text.insert(4112, get("ignore_modifications_for"));
+        initial.text.insert(4113, get("viewer_program"));
+        // Integration
+        for (i, (_, ext)) in ws::ASSOCIATIONS.iter().enumerate() {
+            let key = format!("assoc_{ext}");
+            initial.checked.insert(
+                5000 + ASSOC_POS[i].0,
+                extra.get(&key).map(|s| s.as_str()) != Some("0"),
+            );
+        }
+        initial.text.insert(5119, get("user_extensions"));
+        initial.checked.insert(5120, flag("desktop_shortcut"));
+        initial.checked.insert(5121, flag("start_menu_shortcut"));
+        initial.checked.insert(5122, flag("program_group"));
+        initial.checked.insert(5123, integrate);
+        initial.checked.insert(5124, flag("cascaded_menus"));
+        initial.checked.insert(5125, flag("menu_icons"));
+        initial.checked.insert(5126, flag("legacy_context_menus"));
+        // Interface
+        let theme = get("theme");
+        initial.checked.insert(6102, theme != "light" && theme != "dark");
+        initial.checked.insert(6103, theme == "light");
+        initial.checked.insert(6104, theme == "dark");
+        initial.checked.insert(6106, flag("keep_history"));
+        initial.checked.insert(6107, flag("history_in_dialogs"));
+        initial.combo.insert(
+            6109,
+            get("toolbar_size_set").parse::<usize>().unwrap_or(0).min(5),
+        );
+        initial.checked.insert(6110, flag("toolbar_labels"));
+        initial.checked.insert(6111, flag("lock_toolbars"));
+        for (id, key) in [
+            (6115, "wizard_on_start"),
+            (6116, "enable_sound"),
+            (6117, "show_comment"),
+            (6118, "comment_word_wrap"),
+            (6119, "reuse_window"),
+            (6120, "always_on_top"),
+            (6121, "full_paths_title"),
+            (6122, "windows_progress_bars"),
+            (6123, "taskbar_progress_bar"),
+        ] {
+            // comment_word_wrap has no original default entry; off.
+            initial.checked.insert(
+                id,
+                if key == "comment_word_wrap" {
+                    get(key) == "1"
+                } else {
+                    flag(key)
+                },
+            );
+        }
+        // Security
+        initial.checked.insert(7102, flag("prohibited_types_enabled"));
+        initial.text.insert(7103, get("prohibited_types"));
+        initial.combo.insert(
+            7105,
+            get("motw_mode").parse::<usize>().unwrap_or(1).min(2),
+        );
+        initial.text.insert(7106, get("motw_types"));
+        initial.checked.insert(7107, flag("motw_zone_only"));
+        let wipe_mode = get("wipe_mode");
+        let wipe_mode = if wipe_mode.is_empty() {
+            if get("wipe_temp") == "1" {
+                "always"
+            } else {
+                "never"
+            }
+        } else {
+            wipe_mode.as_str()
+        };
+        initial.checked.insert(7109, wipe_mode == "never");
+        initial.checked.insert(7111, wipe_mode == "always");
+        initial.checked.insert(7110, wipe_mode == "encrypted");
+        initial.checked.insert(7113, flag("propose_virus_scanner"));
+        // System
+        initial.checked.insert(
+            8102,
+            get("priority").parse::<usize>().unwrap_or(1) == 0,
+        );
+        initial.text.insert(8104, get("threads"));
+        initial.checked.insert(8106, flag("large_memory_pages"));
+        initial.checked.insert(8108, flag("write_log"));
+        initial.checked.insert(8109, flag("limit_log_size"));
+        initial.text.insert(
+            8110,
+            if get("log_limit_kb").is_empty() {
+                "100".into()
+            } else {
+                get("log_limit_kb")
             },
         );
         let app_ptr = app;
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             let owner = ctx.hwnd;
             match id {
-                1103 => {
-                    // Dictionary choice adjusts the level preset.
-                    let dict = ctx.combo_sel(1103).min(14);
-                    let level = dictionary_level(dict);
-                    ctx.set(1101, &level.to_string());
-                    ctx.set_combo(1002, level_index(level));
-                }
-                1005 | 1705 => {
-                    password_dialog(app_ptr, ctx.hwnd, true);
-                }
-                1202 | 1204 => {
+                1102 | 1103 => profiles_dialog(app_ptr, owner),
+                1105 => define_volume_dialog(owner),
+                1106 => define_dictionary_dialog(owner),
+                2103 | 2106 | 2108 | 2110 => {
                     if let Some(folder) = browse_folder_dialog(owner, "Select folder") {
                         match folder.to_str() {
-                            Some(s) => ctx.set(if id == 1202 { 1201 } else { 1203 }, s),
+                            Some(s) => ctx.set(
+                                match id {
+                                    2103 => 2101,
+                                    2106 => 2104,
+                                    2108 => 2107,
+                                    _ => 2109,
+                                },
+                                s,
+                            ),
                             None => err_box(
                                 owner,
                                 "That folder path is not valid UTF-8 and cannot be used.",
@@ -10936,28 +11354,17 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
                         }
                     }
                 }
-                1206 => {
-                    if let Some(p) = save_file_dialog(owner, "Log file", &[("Log file", "*.log"), ("All files", "*.*")], "rustrar.log", "log") {
+                3112 => columns_dialog(app_ptr, owner),
+                3111 => set_list_font_dialog(owner),
+                4114 => {
+                    if let Some(p) = open_file_dialog(
+                        owner,
+                        "Select program",
+                        &[("Programs", "*.exe"), ("All files", "*.*")],
+                        None,
+                    ) {
                         match p.to_str() {
-                            Some(s) => ctx.set(1205, s),
-                            None => err_box(
-                                owner,
-                                "That log path is not valid UTF-8 and cannot be used.",
-                            ),
-                        }
-                    }
-                }
-                1303 => columns_dialog(app_ptr, ctx.hwnd),
-                1403 | 1702 => {
-                    if let Some(p) = open_file_dialog(owner, "Select program", &[("Programs", "*.exe"), ("All files", "*.*")], None) {
-                        match p.to_str() {
-                            Some(s) => {
-                                if id == 1403 {
-                                    ctx.set(1402, s);
-                                } else {
-                                    ctx.set(1701, &format!("\"{s}\" %f"));
-                                }
-                            }
+                            Some(s) => ctx.set(4113, s),
                             None => err_box(
                                 owner,
                                 "That program path is not valid UTF-8 and cannot be used.",
@@ -10965,103 +11372,241 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
                         }
                     }
                 }
-                1804 => clear_history(app_ptr, ctx.hwnd),
-                1805 => profiles_dialog(app_ptr, ctx.hwnd),
+                5127 => {
+                    // Toggle all: check every association unless all
+                    // are already checked, then uncheck every one.
+                    let ids: Vec<i32> = ASSOC_POS.iter().map(|(tid, _, _)| 5000 + tid).collect();
+                    let target = !ids.iter().all(|i| ctx.checked(*i));
+                    for i in ids {
+                        ctx.set_checked(i, target);
+                    }
+                }
+                5123 => {
+                    let on = ctx.checked(5123);
+                    for i in [5124, 5125, 5126, 5128] {
+                        ctx.enable(i, on);
+                    }
+                }
+                5128 => context_items_dialog(owner),
+                6112 => themes_dialog(app_ptr),
+                6113 => {
+                    if let Some((show_text, size_set)) =
+                        toolbar_buttons_dialog(owner, ctx.checked(6110), ctx.combo_sel(6109))
+                    {
+                        ctx.set_checked(6110, show_text);
+                        ctx.set_combo(6109, size_set);
+                    }
+                }
+                7113 => {
+                    // Propose to select a virus scanner: pick one now
+                    // if none is configured (original Security page
+                    // has no command edit of its own).
+                    if ctx.checked(7113)
+                        && crate::load_settings().scan_cmd.trim().is_empty()
+                    {
+                        if let Some(p) = open_file_dialog(
+                            owner,
+                            "Select virus scanner",
+                            &[("Programs", "*.exe"), ("All files", "*.*")],
+                            None,
+                        ) {
+                            match p.to_str() {
+                                Some(s) => {
+                                    let mut st = crate::load_settings();
+                                    st.scan_cmd = format!("\"{s}\" %f");
+                                    if let Err(e) = crate::save_settings(&st) {
+                                        err_box(owner, &format!("Cannot save settings: {e}"));
+                                    }
+                                }
+                                None => err_box(
+                                    owner,
+                                    "That program path is not valid UTF-8 and cannot be used.",
+                                ),
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             DlgAction::Stay
         });
-        spec.start_tab = start_tab;
-        let Some(result) = run_dialog((*app).hwnd, spec, initial, HashMap::new(), Some(callback)) else {
+        let Some(result) = run_dialog((*app).hwnd, spec, initial, HashMap::new(), Some(callback))
+        else {
             return;
         };
-        // Persist.
-        let level: i64 = result
-            .get(1101)
-            .trim()
-            .parse()
-            .unwrap_or(LEVEL_VALUES[result.combo_sel(1002).min(5)]);
-        let overwrite_mode = ["ask", "overwrite", "skip", "rename"][result.combo_sel(1004).min(3)];
-        let mut s = crate::load_settings();
-        s.level = level.clamp(0, 9);
-        s.method = {
-            let m = METHOD_VALUES[result.combo_sel(1102).min(6)];
-            if m == "default" {
-                String::new()
-            } else {
-                m.to_string()
-            }
-        };
-        s.solid = result.is_checked(1104) || result.is_checked(1003);
-        s.overwrite_mode = overwrite_mode.to_string();
-        s.overwrite = overwrite_mode == "overwrite";
-        s.scan_cmd = result.get(1701).trim().to_string();
-        if let Err(e) = crate::save_settings(&s) {
-            err_box((*app).hwnd, &format!("Cannot save settings: {e}"));
-            return;
-        }
+        // Persist. crate::Settings profile fields stay untouched.
+        let s = crate::load_settings();
         apply_settings_env(&s);
-        let flag = |id: i32| if result.is_checked(id) { "1" } else { "0" };
-        let history_size = result
-            .get(1803)
-            .trim()
-            .parse::<usize>()
-            .unwrap_or(24)
-            .clamp(1, 100)
-            .to_string();
-        extra_set(&[
-            ("default_format", ["RAR", "ZIP", "7z"][result.combo_sel(1001).min(2)]),
-            ("keep_history", flag(1007)),
-            ("threads", result.get(1106).trim()),
-            ("temp_folder", result.get(1201).trim()),
-            ("default_extract_folder", result.get(1203).trim()),
-            ("log_file", result.get(1205).trim()),
-            ("folders_first", flag(1305)),
-            ("grid_lines", flag(1306)),
-            ("internal_viewer", flag(1401)),
-            ("viewer_program", result.get(1402).trim()),
-            ("shell_integration", flag(1501)),
-            ("assoc_zip", flag(1502)),
-            ("assoc_7z", flag(1503)),
-            ("assoc_rar", flag(1504)),
-            ("toolbar_size_set", &result.combo_sel(1601).to_string()),
-            ("toolbar_labels", flag(1602)),
-            (
-                "name_encoding",
-                ["auto", "utf8", "cp1252", "cp1256"][result.combo_sel(1604).min(3)],
-            ),
-            ("encrypt_names", flag(1703)),
-            ("write_log", flag(1802)),
-            ("history_size", &history_size),
-            ("reuse_password", flag(1006)),
-            ("dictionary", &result.combo_sel(1103).min(14).to_string()),
-            (
-                "dictionary_bytes",
-                &DICTIONARY_BYTES[result.combo_sel(1103).min(14)].to_string(),
-            ),
-            ("estimate_first", flag(1105)),
-            ("reuse_viewer", flag(1404)),
-            ("cascaded_menus", flag(1505)),
-            ("menu_icons", flag(1506)),
-            (
-                "theme",
-                if result.combo_sel(1603) == 1 {
-                    "dark"
-                } else {
-                    "default"
-                },
-            ),
-            ("wipe_temp", flag(1704)),
-            ("priority", &result.combo_sel(1801).min(2).to_string()),
-        ]);
-        if !result.is_checked(1006) {
-            if let Some(bound) = &(*app).password_bound {
-                if (*app).archive.as_ref() != Some(bound) {
-                    crate::set_password(None);
-                    (*app).password_bound = None;
-                }
+        let f = |id: i32| if result.is_checked(id) { "1" } else { "0" };
+        let assoc_checked: [bool; 18] = {
+            let mut a = [false; 18];
+            for (i, (tid, _, _)) in ASSOC_POS.iter().enumerate() {
+                a[i] = result.is_checked(5000 + tid);
             }
+            a
+        };
+        let viewer_type = if result.is_checked(4102) {
+            "external"
+        } else if result.is_checked(4103) {
+            "associated"
+        } else if result.is_checked(4104) {
+            "ask"
+        } else {
+            "internal"
+        };
+        let wipe_mode = if result.is_checked(7111) {
+            "always"
+        } else if result.is_checked(7110) {
+            "encrypted"
+        } else {
+            "never"
+        };
+        let theme = if result.is_checked(6104) {
+            "dark"
+        } else if result.is_checked(6103) {
+            "light"
+        } else {
+            "system"
+        };
+        let threads = {
+            let t = result.get(8104).trim();
+            if t == "0" { "" } else { t }
+        };
+        let mut pairs: Vec<(String, String)> = vec![
+            ("settings_tab".into(), result.tab.min(7).to_string()),
+            (
+                "max_dict_extract_gb".into(),
+                result
+                    .get(1108)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(64)
+                    .clamp(1, 1024)
+                    .to_string(),
+            ),
+            ("archive_first_types".into(), result.get(1112).trim().into()),
+            ("temp_folder".into(), result.get(2101).trim().into()),
+            ("temp_removable_only".into(), f(2102).into()),
+            ("startup_folder".into(), result.get(2104).trim().into()),
+            ("restore_last_folder".into(), f(2105).into()),
+            ("default_archive_folder".into(), result.get(2107).trim().into()),
+            ("default_extract_folder".into(), result.get(2109).trim().into()),
+            ("append_archive_name".into(), f(2111).into()),
+            ("remove_redundant_folders".into(), f(2112).into()),
+            ("details_view".into(), f(3102).into()),
+            ("grid_lines".into(), f(3103).into()),
+            ("full_row_select".into(), f(3104).into()),
+            ("list_checkboxes".into(), f(3105).into()),
+            ("single_click".into(), f(3106).into()),
+            (
+                "underline_names".into(),
+                if result.is_checked(3110) {
+                    "2"
+                } else if result.is_checked(3109) {
+                    "1"
+                } else {
+                    "0"
+                }
+                .into(),
+            ),
+            ("archives_first".into(), f(3113).into()),
+            ("folders_first".into(), f(3113).into()),
+            ("ntfs_color".into(), f(3114).into()),
+            ("merge_volumes".into(), f(3115).into()),
+            ("show_seconds".into(), f(3116).into()),
+            ("exact_sizes".into(), f(3117).into()),
+            ("viewer_type".into(), viewer_type.into()),
+            (
+                "internal_viewer".into(),
+                if viewer_type == "internal" { "1" } else { "0" }.into(),
+            ),
+            ("viewer_autodetect_encoding".into(), f(4105).into()),
+            ("reuse_viewer".into(), f(4106).into()),
+            ("viewer_word_wrap".into(), f(4107).into()),
+            (
+                "viewer_tab_size".into(),
+                result
+                    .get(4108)
+                    .trim()
+                    .parse::<i32>()
+                    .unwrap_or(8)
+                    .clamp(1, 32)
+                    .to_string(),
+            ),
+            ("unpack_everything_for".into(), result.get(4111).trim().into()),
+            (
+                "ignore_modifications_for".into(),
+                result.get(4112).trim().into(),
+            ),
+            ("viewer_program".into(), result.get(4113).trim().into()),
+            ("user_extensions".into(), result.get(5119).trim().into()),
+            ("desktop_shortcut".into(), f(5120).into()),
+            ("start_menu_shortcut".into(), f(5121).into()),
+            ("program_group".into(), f(5122).into()),
+            ("shell_integration".into(), f(5123).into()),
+            ("cascaded_menus".into(), f(5124).into()),
+            ("menu_icons".into(), f(5125).into()),
+            ("legacy_context_menus".into(), f(5126).into()),
+            ("theme".into(), theme.into()),
+            ("keep_history".into(), f(6106).into()),
+            ("history_in_dialogs".into(), f(6107).into()),
+            (
+                "toolbar_size_set".into(),
+                result.combo_sel(6109).min(5).to_string(),
+            ),
+            ("toolbar_labels".into(), f(6110).into()),
+            ("lock_toolbars".into(), f(6111).into()),
+            ("wizard_on_start".into(), f(6115).into()),
+            ("enable_sound".into(), f(6116).into()),
+            ("show_comment".into(), f(6117).into()),
+            ("comment_word_wrap".into(), f(6118).into()),
+            ("reuse_window".into(), f(6119).into()),
+            ("always_on_top".into(), f(6120).into()),
+            ("full_paths_title".into(), f(6121).into()),
+            ("windows_progress_bars".into(), f(6122).into()),
+            ("taskbar_progress_bar".into(), f(6123).into()),
+            ("prohibited_types_enabled".into(), f(7102).into()),
+            ("prohibited_types".into(), result.get(7103).trim().into()),
+            (
+                "motw_mode".into(),
+                result.combo_sel(7105).min(2).to_string(),
+            ),
+            ("motw_types".into(), result.get(7106).trim().into()),
+            ("motw_zone_only".into(), f(7107).into()),
+            ("wipe_mode".into(), wipe_mode.into()),
+            (
+                "wipe_temp".into(),
+                if wipe_mode == "always" { "1" } else { "0" }.into(),
+            ),
+            ("propose_virus_scanner".into(), f(7113).into()),
+            (
+                "priority".into(),
+                if result.is_checked(8102) { "0" } else { "1" }.into(),
+            ),
+            ("threads".into(), threads.into()),
+            ("large_memory_pages".into(), f(8106).into()),
+            ("write_log".into(), f(8108).into()),
+            ("limit_log_size".into(), f(8109).into()),
+            (
+                "log_limit_kb".into(),
+                result
+                    .get(8110)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(100)
+                    .clamp(1, 100_000)
+                    .to_string(),
+            ),
+        ];
+        for (i, (_, ext)) in ws::ASSOCIATIONS.iter().enumerate() {
+            pairs.push((
+                format!("assoc_{ext}"),
+                if assoc_checked[i] { "1" } else { "0" }.into(),
+            ));
         }
+        let refs: Vec<(&str, &str)> =
+            pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        extra_set(&refs);
         if let Err(e) = write_shell_registry_values() {
             err_box((*app).hwnd, &e);
         }
@@ -11070,37 +11615,47 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         }
         apply_settings_env(&s);
         // Apply view settings immediately.
-        (*app).flat = result.is_checked(1301);
-        extra_set(&[("flat_view", if (*app).flat { "1" } else { "0" })]);
-        set_details_view(app, result.is_checked(1302));
-        (*app).sort_col = result.combo_sel(1304).min(5);
-        extra_set(&[("sort_col", &(*app).sort_col.to_string())]);
-        (*app).update_sort_arrow();
-        let grid = if result.is_checked(1306) {
-            0x0000_0001isize
+        set_details_view(app, result.is_checked(3102));
+        let style = (if result.is_checked(3104) {
+            LVS_EX_FULLROWSELECT
         } else {
             0
-        };
+        }) | LVS_EX_DOUBLEBUFFER
+            | if result.is_checked(3103) { 0x0000_0001 } else { 0 }
+            | if result.is_checked(3105) { 0x0000_0004 } else { 0 };
         send(
             (*app).list,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
-            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | grid) as usize,
-            LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | grid,
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | 0x0000_0001 | 0x0000_0004) as usize,
+            style,
         );
+        if let Some(font_name) = extra_get("list_font").filter(|n| !n.trim().is_empty()) {
+            let size_pt: i32 = extra_get("list_font_size")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(9)
+                .clamp(6, 32);
+            let height = -(((size_pt * (*app).dpi as i32) + 36) / 72).max(1);
+            let face = wide(font_name.trim());
+            let font = CreateFontW(height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, pcw(&face));
+            if !font.is_invalid() {
+                set_font((*app).list, font);
+            }
+        }
         (*app).build_toolbar();
         (*app).layout();
         (*app).refresh_rows();
         (*app).apply_theme_colors();
         (*app).update_enablement();
-        // Shell integration / associations (HKCU, per-user).
-        // Always run: unchecking must unregister, not just skip.
-        integrate_shell(app, &result);
+        // Associations (HKCU, per-user). Always run: unchecking an
+        // association must unregister it, not just skip.
+        integrate_shell(app, &assoc_checked, result.get(5119));
         log_line("Settings saved");
     }
 }
 
-fn integrate_shell(app: *mut App, result: &DlgResult) {
+fn integrate_shell(app: *mut App, assoc_checked: &[bool; 18], user_extensions: &str) {
     unsafe {
+        use crate::wizard_settings as ws;
         let exe = match std::env::current_exe() {
             Ok(e) => e.to_string_lossy().into_owned(),
             Err(e) => {
@@ -11108,19 +11663,23 @@ fn integrate_shell(app: *mut App, result: &DlgResult) {
                 return;
             }
         };
-        let integrate = result.is_checked(1501);
-        // (ext, enabled): ZIP/7z/RAR have own toggles, rest follow master.
-        let exts: Vec<(&'static str, bool)> = [
-            ("zip", integrate && result.is_checked(1502)),
-            ("7z", integrate && result.is_checked(1503)),
-            ("rar", integrate && result.is_checked(1504)),
-            ("tar", integrate), ("tgz", integrate), ("gz", integrate),
-            ("bz2", integrate), ("xz", integrate), ("zst", integrate),
-            ("iso", integrate), ("cab", integrate), ("arj", integrate),
-            ("lzh", integrate), ("jar", integrate), ("zipx", integrate),
-            ("z", integrate), ("uue", integrate), ("lz", integrate),
-            ("001", integrate),
-        ].into_iter().collect();
+        // 18 template associations + TGZ following TAR = 19.
+        let registered: Vec<&str> = ws::registered_extensions(assoc_checked);
+        let mut exts: Vec<(String, bool)> = ws::ASSOCIATIONS
+            .iter()
+            .map(|(_, ext)| (ext.to_string(), registered.contains(ext)))
+            .collect();
+        exts.push(("tgz".into(), registered.contains(&"tgz")));
+        // User-defined archive extensions associate like the rest.
+        for ext in user_extensions
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '*'))
+            .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            if !exts.iter().any(|(e, _)| *e == ext) {
+                exts.push((ext, true));
+            }
+        }
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Updating shell integration", move |cancel| {
             let mut failures: Vec<String> = Vec::new();
@@ -11134,17 +11693,26 @@ fn integrate_shell(app: *mut App, result: &DlgResult) {
                     // only if it still points at us.
                     let q = std::process::Command::new("reg.exe")
                         .args(["query", &format!(r"HKCU\Software\Classes\.{ext}"), "/ve"])
-                        .env_remove("RUSTAR_PASSWORD").output();
-                    let ours = q.map(|o| String::from_utf8_lossy(&o.stdout).contains(&prog)).unwrap_or(false);
-                    let mut cmds: Vec<Vec<String>> = vec![
-                        vec!["delete".into(), format!(r"HKCU\Software\Classes\{prog}"), "/f".into()],
-                    ];
+                        .env_remove("RUSTAR_PASSWORD")
+                        .output();
+                    let ours = q
+                        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&prog))
+                        .unwrap_or(false);
+                    let mut cmds: Vec<Vec<String>> =
+                        vec![vec!["delete".into(), format!(r"HKCU\Software\Classes\{prog}"), "/f".into()]];
                     if ours {
-                        cmds.push(vec!["delete".into(), format!(r"HKCU\Software\Classes\.{ext}"), "/ve".into(), "/f".into()]);
+                        cmds.push(vec![
+                            "delete".into(),
+                            format!(r"HKCU\Software\Classes\.{ext}"),
+                            "/ve".into(),
+                            "/f".into(),
+                        ]);
                     }
                     for args in cmds {
-                        let _ = std::process::Command::new("reg.exe").args(&args)
-                            .env_remove("RUSTAR_PASSWORD").output();
+                        let _ = std::process::Command::new("reg.exe")
+                            .args(&args)
+                            .env_remove("RUSTAR_PASSWORD")
+                            .output();
                     }
                     continue;
                 }
@@ -11188,10 +11756,7 @@ fn integrate_shell(app: *mut App, result: &DlgResult) {
             if failures.is_empty() {
                 Ok("Shell integration updated.".to_string())
             } else {
-                Err(format!(
-                    "Shell integration failed:\n{}",
-                    failures.join("\n")
-                ))
+                Err(format!("Shell integration failed:\n{}", failures.join("\n")))
             }
         });
         match outcome {
@@ -11203,146 +11768,325 @@ fn integrate_shell(app: *mut App, result: &DlgResult) {
 }
 
 // ---------------------------------------------------------------------------
-// Wizard: 3 steps (choose action / choose files / archive options).
+// Wizard: the original 4 branching pages WIZARDCMD / WIZARDARC /
+// WIZARDEXTR / WIZARDADDOPT (276x140, ADDOPT 276x147), bitmap 43x40
+// top-left, instruction text 54,5,216x38, controls from x=54,
+// per-page captions, Back/Next/Finish/Cancel grouped right.
+// Unpack: CMD -> ARC -> EXTR -> Finish (extract).
+// Create/Add: CMD -> ARC -> ADDOPT -> Finish (archive selected
+// disk files, prompting for files when nothing is selected).
 // ---------------------------------------------------------------------------
 fn wizard_dialog(app: *mut App) {
     unsafe {
+        use crate::wizard_settings as ws;
         let settings = crate::load_settings();
-        // WIZARD* pages 276x140 (ADDOPT 276x147) + button row.
-        let mut spec = DlgSpec::new("Wizard", 276, 164);
-        spec.tabs = vec!["Step 1", "Step 2", "Step 3"];
+        let logo = png_to_hbitmap(LOGO_PNG);
+        let bmp = logo.map(|(b, _, _)| b).unwrap_or_default();
+        let page_chrome = |page: usize, instruction_id: i32, text: &str| {
+            vec![
+                ctl(0, page, CtlKind::Bitmap(bmp), 1, 2, 43, 40, ""),
+                ctl(instruction_id, page, CtlKind::Label, 54, 5, 216, 38, text),
+            ]
+        };
+        let mut spec = DlgSpec::new(ws::wizard_caption(ws::WIZARD_CMD), 276, 173);
+        spec.tabs = vec!["Operation", "Archive", "Folder", "Options"];
         spec.show_tabs = false;
-        spec.disabled_ids = vec![901];
-        spec.ok_text = "Finish";
-        spec.controls = vec![
-            // Step 1: what to do
-            label(0, 8, 4, 260, "What do you want to do?"),
-            radio(101, 0, 8, 20, 260, "Create a new archive", true),
-            radio(102, 0, 8, 36, 260, "Extract files from an archive", false),
-            radio(103, 0, 8, 52, 260, "Add files to an existing archive", false),
-            // Step 2: files
-            label(1, 8, 4, 260, "Choose the files to archive:"),
-            ctl(201, 1, CtlKind::ListBox { multi: true }, 8, 16, 260, 64, ""),
-            button(202, 1, 8, 86, 80, "Choose files..."),
-            button(203, 1, 92, 86, 80, "Choose folder..."),
-            button(204, 1, 176, 86, 60, "Remove"),
-            // Step 3: options
-            label(2, 8, 4, 260, "Archive name:"),
-            edit(301, 2, 8, 14, 188),
-            button(302, 2, 200, 13, 68, "Browse..."),
-            label(2, 8, 34, 160, "Compression method"),
-            combo(303, 2, 8, 44, 140, LEVEL_NAMES),
-            check(304, 2, 8, 66, 260, "Delete files after archiving"),
-            check(305, 2, 8, 80, 260, "Create solid archive"),
-            button(306, 2, 8, 98, 90, "Set password..."),
-            // Navigation (always visible)
-            button(901, ALWAYS, 8, 144, 60, "< Back"),
-            button(902, ALWAYS, 72, 144, 60, "Next >"),
-        ];
+        spec.disabled_ids = vec![901, IDOK];
+        spec.ok_text = "&Finish";
+        let split_items: Vec<String> = std::iter::once(String::new())
+            .chain(
+                extra_get("volume_sizes")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "10 MB, 100 MB, 700 MB, 1 GB, 4 GB".into())
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            )
+            .collect();
+        let mut controls: Vec<Ctl> = Vec::new();
+        // WIZARDCMD
+        controls.extend(page_chrome(
+            ws::WIZARD_CMD,
+            90,
+            ws::wizard_instruction(ws::WizardOp::Unpack, ws::WIZARD_CMD),
+        ));
+        controls.extend([
+            radio(101, ws::WIZARD_CMD, 54, 62, 215, "&Unpack an archive", true),
+            radio(102, ws::WIZARD_CMD, 54, 77, 215, "&Create a new archive", false),
+            radio(103, ws::WIZARD_CMD, 54, 92, 215, "&Add files to already existing archive", false),
+        ]);
+        // WIZARDARC (instruction filled per operation at runtime)
+        controls.extend(page_chrome(
+            ws::WIZARD_ARC,
+            190,
+            ws::wizard_instruction(ws::WizardOp::Unpack, ws::WIZARD_ARC),
+        ));
+        controls.extend([
+            label(ws::WIZARD_ARC, 54, 69, 162, "&Archive name"),
+            edit_combo_h(
+                201,
+                ws::WIZARD_ARC,
+                54,
+                80,
+                216,
+                166,
+                (*app)
+                    .history
+                    .iter()
+                    .map(|h| path_from_storage(h).display().to_string())
+                    .collect(),
+                false,
+            ),
+            button(202, ws::WIZARD_ARC, 220, 64, 50, "&Browse..."),
+        ]);
+        // WIZARDEXTR
+        controls.extend(page_chrome(
+            ws::WIZARD_EXTR,
+            290,
+            ws::wizard_instruction(ws::WizardOp::Unpack, ws::WIZARD_EXTR),
+        ));
+        controls.extend([
+            label(ws::WIZARD_EXTR, 54, 69, 162, "&Destination folder for unpacked files"),
+            edit_combo_h(301, ws::WIZARD_EXTR, 54, 80, 216, 166, Vec::new(), false),
+            button(302, ws::WIZARD_EXTR, 220, 64, 50, "&Browse..."),
+        ]);
+        // WIZARDADDOPT
+        controls.extend(page_chrome(
+            ws::WIZARD_ADDOPT,
+            390,
+            ws::wizard_instruction(ws::WizardOp::Create, ws::WIZARD_ADDOPT),
+        ));
+        controls.extend([
+            check(401, ws::WIZARD_ADDOPT, 54, 46, 216, "&Faster, but less tight compression"),
+            check(402, ws::WIZARD_ADDOPT, 54, 58, 216, "&Delete files after archiving"),
+            check(403, ws::WIZARD_ADDOPT, 54, 70, 216, "&Create self-extracting (.exe) archive"),
+            button(404, ws::WIZARD_ADDOPT, 54, 86, 100, "Set &password..."),
+            ctl(
+                0,
+                ws::WIZARD_ADDOPT,
+                CtlKind::Label,
+                54,
+                107,
+                210,
+                24,
+                "If you wish to &split the archive to several parts, enter the size of a single part in the field below:",
+            ),
+            edit_combo_h(405, ws::WIZARD_ADDOPT, 54, 133, 70, 166, split_items, false),
+            combo_h(406, ws::WIZARD_ADDOPT, 126, 133, 30, 166, &ws::SPLIT_UNITS),
+            // Navigation row grouped right with Finish/Cancel
+            // (auto row at x=164/216, 50 DU each, y=153).
+            button(901, ALWAYS, 60, 153, 50, "< &Back"),
+            button(902, ALWAYS, 112, 153, 50, "&Next >"),
+        ]);
+        spec.controls = controls;
+        // Inputs: selected disk files in the main window, if any.
+        let selected_inputs: Vec<PathBuf> = if (*app).has_archive() {
+            Vec::new()
+        } else {
+            (*app)
+                .selected_rows()
+                .iter()
+                .map(|r| PathBuf::from(&r.info.name))
+                .filter(|p| p.exists())
+                .collect()
+        };
         let mut initial = DlgResult::default();
         initial.checked.insert(101, true);
-        initial.combo.insert(303, level_index(settings.level));
-        initial.checked.insert(305, settings.solid);
-        let files_rc = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
-        let step_rc = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        initial.combo.insert(406, ws::SPLIT_UNIT_DEFAULT);
+        if let Some(archive) = &(*app).archive {
+            initial
+                .text
+                .insert(201, archive.to_string_lossy().into_owned());
+        }
+        let inputs_rc = std::rc::Rc::new(std::cell::RefCell::new(selected_inputs));
+        let page_rc = std::rc::Rc::new(std::cell::Cell::new(ws::WIZARD_CMD));
+        let last_op_rc = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let password_rc = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
-        let files_cb = files_rc.clone();
-        let step_cb = step_rc.clone();
+        let inputs_cb = inputs_rc.clone();
+        let page_cb = page_rc.clone();
+        let last_op_cb = last_op_rc.clone();
         let password_cb = password_rc.clone();
-        let files_validate = files_rc.clone();
-        let step_validate = step_rc.clone();
+        let page_validate = page_rc.clone();
+        let last_dir = (*app).last_dir.clone();
+        let default_ext = match extra_get("default_format").as_deref() {
+            Some("RAR") => "rar",
+            Some("7z") => "7z",
+            _ => "zip",
+        }
+        .to_string();
         spec.validate = Some(Box::new(move |ctx: &DlgCtx| {
-            if ctx.checked(102) {
-                return true;
-            }
-            if step_validate.get() < 2 {
-                err_box(ctx.hwnd, "Use Next to choose files and archive options first.");
+            let op = if ctx.checked(102) {
+                ws::WizardOp::Create
+            } else if ctx.checked(103) {
+                ws::WizardOp::AddToExisting
+            } else {
+                ws::WizardOp::Unpack
+            };
+            if ws::wizard_next(op, page_validate.get()).is_some() {
+                err_box(ctx.hwnd, "Use Next to continue the wizard first.");
                 return false;
             }
-            if files_validate.borrow().is_empty() {
-                err_box(ctx.hwnd, "Choose files to archive first (step 2).");
+            if ctx.get(201).trim().is_empty() {
+                err_box(ctx.hwnd, "Please enter an archive name, it is the required field.");
                 return false;
             }
-            if ctx.get(301).trim().is_empty() {
-                err_box(ctx.hwnd, "Enter an archive name (step 3).");
+            if op == ws::WizardOp::Unpack && ctx.get(301).trim().is_empty() {
+                err_box(ctx.hwnd, "Enter a destination folder for unpacked files.");
                 return false;
+            }
+            if op != ws::WizardOp::Unpack {
+                if let Err(e) = ws::parse_split_size(&ctx.get(405), ctx.combo_sel(406)) {
+                    err_box(ctx.hwnd, &e);
+                    return false;
+                }
             }
             true
         }));
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             let owner = ctx.hwnd;
-            match id {
-                901 => {
-                    let step = step_cb.get().saturating_sub(1);
-                    step_cb.set(step);
-                    ctx.enable(901, step > 0);
-                    ctx.enable(902, step < 2);
-                    DlgAction::GotoTab(step)
+            let op = if ctx.checked(102) {
+                ws::WizardOp::Create
+            } else if ctx.checked(103) {
+                ws::WizardOp::AddToExisting
+            } else {
+                ws::WizardOp::Unpack
+            };
+            let goto = |ctx: &DlgCtx, page: usize| {
+                page_cb.set(page);
+                set_text(ctx.hwnd, ws::wizard_caption(page));
+                if page == ws::WIZARD_ARC {
+                    ctx.set(190, ws::wizard_instruction(op, ws::WIZARD_ARC));
                 }
+                ctx.enable(901, ws::wizard_back(page).is_some());
+                ctx.enable(902, ws::wizard_next(op, page).is_some());
+                ctx.enable(IDOK, ws::wizard_next(op, page).is_none());
+                DlgAction::GotoTab(page)
+            };
+            match id {
+                901 => match ws::wizard_back(page_cb.get()) {
+                    Some(page) => goto(ctx, page),
+                    None => DlgAction::Stay,
+                },
                 902 => {
-                    let step = (step_cb.get() + 1).min(2);
-                    // Prefill the archive name from the first file.
-                    if step == 2 && ctx.get(301).trim().is_empty() {
-                        if let Some(first) = files_cb.borrow().first() {
-                            if let Some(stem) =
-                                first.file_stem().and_then(|s| s.to_str())
-                            {
-                                let parent = first
-                                    .parent()
-                                    .map(|p| p.to_path_buf())
-                                    .unwrap_or_default();
-                                if let Some(name) =
-                                    parent.join(format!("{stem}.zip")).to_str()
-                                {
-                                    ctx.set(301, name);
-                                }
+                    let page = page_cb.get();
+                    let Some(next) = ws::wizard_next(op, page) else {
+                        return DlgAction::Stay;
+                    };
+                    if page == ws::WIZARD_CMD {
+                        if op != ws::WizardOp::Unpack && inputs_cb.borrow().is_empty() {
+                            let picked = open_files_dialog(
+                                owner,
+                                "Select files to add",
+                                &[("All files", "*.*")],
+                                true,
+                                Some(&last_dir),
+                            );
+                            if picked.is_empty() {
+                                return DlgAction::Stay;
                             }
+                            *inputs_cb.borrow_mut() = picked;
+                        }
+                        // Prefill the archive name when the operation
+                        // changed or the field is still empty.
+                        let op_index = match op {
+                            ws::WizardOp::Unpack => 0,
+                            ws::WizardOp::Create => 1,
+                            ws::WizardOp::AddToExisting => 2,
+                        };
+                        if ctx.get(201).trim().is_empty() || last_op_cb.get() != op_index {
+                            let name = match op {
+                                ws::WizardOp::Create => {
+                                    let stem = inputs_cb
+                                        .borrow()
+                                        .first()
+                                        .and_then(|f| {
+                                            f.file_stem()
+                                                .map(|s| s.to_string_lossy().into_owned())
+                                        })
+                                        .unwrap_or_else(|| "archive".into());
+                                    let parent = inputs_cb
+                                        .borrow()
+                                        .first()
+                                        .and_then(|f| f.parent().map(|p| p.to_path_buf()))
+                                        .unwrap_or_else(|| last_dir.clone());
+                                    parent
+                                        .join(format!("{stem}.{default_ext}"))
+                                        .to_string_lossy()
+                                        .into_owned()
+                                }
+                                _ => ctx.get(201),
+                            };
+                            ctx.set(201, &name);
+                        }
+                        last_op_cb.set(op_index);
+                    }
+                    if page == ws::WIZARD_ARC {
+                        if ctx.get(201).trim().is_empty() {
+                            err_box(
+                                owner,
+                                "Please enter an archive name, it is the required field.",
+                            );
+                            return DlgAction::Stay;
+                        }
+                        if next == ws::WIZARD_EXTR && ctx.get(301).trim().is_empty() {
+                            // Proposed folder: default extract folder,
+                            // else archive folder + archive stem.
+                            let archive = PathBuf::from(ctx.get(201).trim().trim_matches('"'));
+                            let proposed = match extra_get("default_extract_folder")
+                                .filter(|d| !d.trim().is_empty())
+                            {
+                                Some(d) => d,
+                                None => {
+                                    let parent = archive
+                                        .parent()
+                                        .map(|p| p.to_path_buf())
+                                        .unwrap_or_default();
+                                    if extra_get("append_archive_name").as_deref()
+                                        == Some("0")
+                                    {
+                                        parent.to_string_lossy().into_owned()
+                                    } else {
+                                        let stem = archive
+                                            .file_stem()
+                                            .unwrap_or_default()
+                                            .to_string_lossy();
+                                        parent.join(stem.as_ref()).to_string_lossy().into_owned()
+                                    }
+                                }
+                            };
+                            ctx.set(301, &proposed);
                         }
                     }
-                    step_cb.set(step);
-                    ctx.enable(901, step > 0);
-                    ctx.enable(902, step < 2);
-                    DlgAction::GotoTab(step)
+                    goto(ctx, next)
                 }
                 202 => {
-                    let picked = open_files_dialog(owner, "Choose files", &[("All files", "*.*")], true, None);
-                    if !picked.is_empty() {
-                        files_cb.borrow_mut().extend(picked);
-                        ctx.list_items(
-                            201,
-                            &files_cb.borrow().iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-                        );
-                    }
-                    DlgAction::Stay
-                }
-                203 => {
-                    if let Some(folder) = browse_folder_dialog(owner, "Choose folder") {
-                        files_cb.borrow_mut().push(folder);
-                        ctx.list_items(
-                            201,
-                            &files_cb.borrow().iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-                        );
-                    }
-                    DlgAction::Stay
-                }
-                204 => {
-                    let sel = ctx.list_sel(201);
-                    let mut list = files_cb.borrow_mut();
-                    for &i in sel.iter().rev() {
-                        if i < list.len() {
-                            list.remove(i);
-                        }
-                    }
-                    ctx.list_items(
-                        201,
-                        &list.iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-                    );
-                    DlgAction::Stay
-                }
-                302 => {
-                    if let Some(p) = save_file_dialog(owner, "Archive name", SAVE_ARCHIVE_FILTER, "archive.zip", "zip") {
+                    // Browse on the archive page: open for Unpack/Add,
+                    // save-name for Create (string 1080).
+                    let picked = if op == ws::WizardOp::Create {
+                        let current = ctx.get(201);
+                        let name = Path::new(current.trim())
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let name = if name.is_empty() {
+                            format!("archive.{default_ext}")
+                        } else {
+                            name
+                        };
+                        save_file_dialog(
+                            owner,
+                            "Choose a destination folder and name for new archive",
+                            SAVE_ARCHIVE_FILTER,
+                            &name,
+                            &default_ext,
+                        )
+                    } else {
+                        open_file_dialog(owner, "Choose the archive", ARCHIVE_FILTER, None)
+                    };
+                    if let Some(p) = picked {
                         match p.to_str() {
-                            Some(s) => ctx.set(301, s),
+                            Some(s) => ctx.set(201, s),
                             None => err_box(
                                 owner,
                                 "That archive path is not valid UTF-8 and cannot be used.",
@@ -11351,53 +12095,130 @@ fn wizard_dialog(app: *mut App) {
                     }
                     DlgAction::Stay
                 }
-                306 => {
+                302 => {
+                    if let Some(folder) =
+                        browse_folder_dialog(owner, "Choose a destination folder for unpacked files")
+                    {
+                        match folder.to_str() {
+                            Some(s) => ctx.set(301, s),
+                            None => err_box(
+                                owner,
+                                "That folder path is not valid UTF-8 and cannot be used.",
+                            ),
+                        }
+                    }
+                    DlgAction::Stay
+                }
+                404 => {
                     if let Some(pw) = password_prompt(owner, "Enter password", true) {
                         *password_cb.borrow_mut() =
                             if pw.is_empty() { None } else { Some(pw) };
                     }
                     DlgAction::Stay
                 }
+                405 => {
+                    // Predefined split sizes carry their unit
+                    // ("10 MB"); sync the unit combo.
+                    let text = ctx.get(405);
+                    let text = text.trim().to_uppercase();
+                    for (i, unit) in ws::SPLIT_UNITS.iter().enumerate() {
+                        if text.ends_with(unit) {
+                            ctx.set_combo(406, i);
+                            ctx.set(405, text.trim_end_matches(unit).trim());
+                            break;
+                        }
+                    }
+                    DlgAction::Stay
+                }
                 _ => DlgAction::Stay,
             }
         });
-        let Some(result) = run_dialog((*app).hwnd, spec, initial, HashMap::new(), Some(callback)) else {
-            return;
+        let result = run_dialog((*app).hwnd, spec, initial, HashMap::new(), Some(callback));
+        if let Some((bmp, _, _)) = logo {
+            let _ = DeleteObject(bmp);
+        }
+        let Some(result) = result else { return };
+        let op = if result.is_checked(102) {
+            ws::WizardOp::Create
+        } else if result.is_checked(103) {
+            ws::WizardOp::AddToExisting
+        } else {
+            ws::WizardOp::Unpack
         };
-        if result.is_checked(102) {
-            // Extract: open the archive, then the extract dialog.
-            if let Some(p) = open_file_dialog((*app).hwnd, "Extract files from an archive", ARCHIVE_FILTER, None) {
-                open_archive(app, p);
-                if (*app).has_archive() {
-                    extract_dialog(app);
+        let archive_name = result.get(201).trim().trim_matches('"').to_string();
+        if archive_name.is_empty() {
+            err_box((*app).hwnd, "Please enter an archive name, it is the required field.");
+            return;
+        }
+        if op == ws::WizardOp::Unpack {
+            open_archive(app, PathBuf::from(&archive_name));
+            if (*app).has_archive() {
+                let dest = result.get(301).trim().trim_matches('"').to_string();
+                if dest.is_empty() {
+                    err_box((*app).hwnd, "Enter a destination folder for unpacked files.");
+                    return;
                 }
+                do_extract(
+                    app,
+                    ExtractOpts {
+                        dest: PathBuf::from(dest),
+                        update_mode: 0,
+                        overwrite: if settings.overwrite_mode.is_empty() {
+                            "ask".into()
+                        } else {
+                            settings.overwrite_mode.clone()
+                        },
+                        keep_paths: true,
+                        absolute_paths: false,
+                        keep_broken: false,
+                        display_explorer: false,
+                        selected_only: false,
+                        selected_indices: None,
+                        password: None,
+                        ts: "1,0,0".into(),
+                    },
+                );
             }
             return;
         }
-        let inputs = files_rc.borrow().clone();
+        let inputs = inputs_rc.borrow().clone();
         if inputs.is_empty() {
-            err_box((*app).hwnd, "Choose files to archive first (step 2).");
+            err_box((*app).hwnd, "Select files to add first.");
             return;
         }
-        let name = result.get(301).trim().to_string();
-        if name.is_empty() {
-            err_box((*app).hwnd, "Enter an archive name (step 3).");
-            return;
-        }
+        let split = match ws::parse_split_size(result.get(405), result.combo_sel(406)) {
+            Ok(v) => v,
+            Err(e) => {
+                err_box((*app).hwnd, &e);
+                return;
+            }
+        };
         // Reuse the Add pipeline with wizard choices mapped onto its ids.
         let mut add_result = DlgResult::default();
-        add_result.text.insert(101, name);
-        add_result.checked.insert(105, true);
-        add_result.combo.insert(106, result.combo_sel(303));
+        add_result.text.insert(101, archive_name.clone());
+        let is_rar = archive_name.to_lowercase().ends_with(".rar");
+        add_result.checked.insert(104, is_rar);
+        add_result.checked.insert(105, !is_rar);
+        add_result
+            .combo
+            .insert(106, ws::wizard_level_index(result.is_checked(401)));
+        add_result.combo.insert(107, dictionary_index());
         add_result.combo.insert(108, 0);
         add_result.combo.insert(
             109,
-            if result.is_checked(103) { 1 } else { 0 },
+            if op == ws::WizardOp::AddToExisting { 1 } else { 0 },
         );
-        add_result.checked.insert(110, result.is_checked(304));
-        add_result.checked.insert(112, result.is_checked(305));
-        add_result.combo.insert(201, 0);
+        add_result.checked.insert(110, result.is_checked(402));
+        add_result.checked.insert(111, result.is_checked(403));
+        add_result.checked.insert(112, settings.solid);
+        add_result.combo.insert(121, 1);
+        add_result.combo.insert(122, 0);
+        add_result.combo.insert(201, method_index(&settings.method));
+        add_result
+            .text
+            .insert(204, split.map(|v| v.to_string()).unwrap_or_default());
         add_result.text.insert(203, "5".into());
+        add_result.checked.insert(205, true);
         create_from_add(app, &add_result, inputs, password_rc.borrow().clone());
     }
 }
