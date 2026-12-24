@@ -888,11 +888,11 @@ pub fn mes_active() -> bool {
     env::var("RUSTAR_MES").map(|v| v == "1").unwrap_or(false)
 }
 
-/// -rr[N] percent: bare = 5, 0 removes the record, cap 1000
+/// -rr[N] percent: bare = 3 (original), 0 removes the record, cap 1000
 /// (parity may exceed the archive size tenfold).
 fn rr_percent(spec: &str) -> io::Result<u32> {
     let pct: u32 = if spec.is_empty() {
-        5
+        3
     } else {
         spec.parse()
             .map_err(|_| bad("-rr needs a percent, e.g. -rr5"))?
@@ -903,12 +903,13 @@ fn rr_percent(spec: &str) -> io::Result<u32> {
     Ok(pct)
 }
 
-/// -rv spec -> recovery-volume count: bare = 1, `N` = count,
-/// `N%` = N percent of the volume set (rounded up, at least 1).
+/// -rv spec -> recovery-volume count: bare = 10% of the volume set
+/// (original), `N` = count, `N%` = N percent (rounded up, at least 1).
+/// Counts above tenfold the volume set are adjusted down, as original.
 fn rv_count(spec: &str, volumes: usize) -> io::Result<u32> {
     let count = if spec.is_empty() {
-        1
-    } else if let Some(pct) = spec.strip_suffix('%') {
+        ((volumes as u64).div_ceil(10) as u32).max(1)
+    } else if let Some(pct) = spec.strip_suffix(['%', 'p']) {
         let pct: u32 = pct
             .parse()
             .map_err(|_| bad("-rv needs a count or percent, e.g. -rv2 or -rv50%"))?;
@@ -920,10 +921,10 @@ fn rv_count(spec: &str, volumes: usize) -> io::Result<u32> {
         spec.parse()
             .map_err(|_| bad("-rv needs a count or percent, e.g. -rv2 or -rv50%"))?
     };
-    if count == 0 || count > 100 {
-        return Err(bad("-rv count must be 1-100, e.g. -rv2"));
+    if count == 0 {
+        return Err(bad("-rv count must be at least 1, e.g. -rv2"));
     }
-    Ok(count)
+    Ok(count.min((volumes as u64 * 10).max(1) as u32))
 }
 
 /// -kb: keep broken (partially) extracted files instead of deleting them.
@@ -940,9 +941,37 @@ fn remove_partial(target: &Path) {
     }
 }
 
-/// Recursion into subdirectories; on by default, -r- turns it off.
-pub fn recurse() -> bool {
-    env::var("RUSTAR_RECURSE").map(|v| v != "0").unwrap_or(true)
+/// Recursion mode (original): unset = auto — an explicitly named
+/// directory is added with its contents recursively, but a
+/// wildcard-matched directory is not descended into; "1" (-r) also
+/// searches subdirectories for wildcard matches; "wildcard" (-r0)
+/// descends into wildcard-matched directories only (explicit dirs
+/// keep auto behavior); "0" (-r-) adds named directories empty.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RecurseMode {
+    Auto,
+    On,
+    Wildcard,
+    Off,
+}
+
+pub fn recurse_mode() -> RecurseMode {
+    match env::var("RUSTAR_RECURSE").as_deref() {
+        Ok("1") => RecurseMode::On,
+        Ok("wildcard") => RecurseMode::Wildcard,
+        Ok("0") => RecurseMode::Off,
+        _ => RecurseMode::Auto,
+    }
+}
+
+/// May this directory input be descended into? `wildcard` = the
+/// input came from wildcard expansion, not an explicit name.
+fn descend_dir(wildcard: bool) -> bool {
+    match recurse_mode() {
+        RecurseMode::Off => false,
+        RecurseMode::Auto => !wildcard,
+        RecurseMode::On | RecurseMode::Wildcard => true,
+    }
 }
 
 /// mf: store files only, no directory entries.
@@ -2335,6 +2364,15 @@ pub fn expand_ag_format(format: &str, secs: i64, number: u32) -> String {
 /// string is appended to the stem (before the extension), prepended
 /// with -ag+, or substituted for `*` in the name. NN picks the first
 /// unused archive number. No -ag = path unchanged.
+/// Archive name without an extension assumes .rar (original).
+pub fn default_archive_ext(path: &Path) -> PathBuf {
+    if path.extension().is_none() {
+        path.with_extension("rar")
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn ag_archive_path(path: &Path) -> PathBuf {
     let Ok(format) = env::var("RUSTAR_AG") else {
         return path.to_path_buf();
@@ -2440,8 +2478,10 @@ pub fn overwrite_mode() -> OverwriteMode {
             match s.overwrite_mode.as_str() {
                 "skip" => OverwriteMode::Skip,
                 "rename" => OverwriteMode::Rename,
+                "overwrite" => OverwriteMode::Overwrite,
                 _ if s.overwrite => OverwriteMode::Overwrite,
-                _ => OverwriteMode::Skip,
+                // Original extract default: ask before overwrite.
+                _ => OverwriteMode::Ask,
             }
         }
     }
@@ -2467,13 +2507,14 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            // Internal 0-9 scale: 5 = Normal (-m3), the original default.
             level: 5,
-            overwrite: true,
+            overwrite: false,
             has_password: false,
             scan_cmd: String::new(),
             method: String::new(),
             solid: false,
-            overwrite_mode: "overwrite".into(),
+            overwrite_mode: "ask".into(),
         }
     }
 }
@@ -2948,7 +2989,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
             env::set_var("RUSTAR_THREADS", n.to_string());
         } else if let Some(pct) = a.strip_prefix("-rr") {
-            // -rr[N]: add recovery record, N percent (default 5,
+            // -rr[N]: add recovery record, N percent (default 3,
             // 0 removes, cap 1000).
             env::set_var("RUSTAR_RR", rr_percent(pct)?.to_string());
         } else if let Some(n) = a.strip_prefix("-rv") {
@@ -3026,7 +3067,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_MES", "1");
         } else if let Some(list) = a.strip_prefix("-ms") {
             // Bare -ms = default store set.
-            let list = if list.is_empty() { "*.jpg;*.jpeg;*.png;*.gif;*.mp3;*.mp4;*.zip;*.rar;*.7z" } else { list };
+            // Original default store set (Rar.txt -ms).
+            let list = if list.is_empty() { "7z;ace;arj;bz2;cab;gz;jpeg;jpg;lha;lz;lzh;mp3;rar;taz;tbz2;tgz;txz;zst;xz;z;zip;zipx;tzst" } else { list };
             env::set_var("RUSTAR_MS", list);
         } else if let Some(size) = a.strip_prefix("-mdx") {
             if size.is_empty() { return Err(bad("-mdx needs a size, e.g. -mdx1g")); }
@@ -3618,7 +3660,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad("a needs an archive"));
             }
             env::set_var("RUSTAR_CLI_ADD", "1");
-            let archive = ag_archive_path(Path::new(&args[1]));
+            let archive = default_archive_ext(&ag_archive_path(Path::new(&args[1])));
             let default_inputs;
             let input_args: &[String] = if args.len() < 3 && !stdin_switch_active() {
                 default_inputs = vec!["*.*".to_string()];
@@ -3633,7 +3675,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             if args.len() < 3 {
                 return Err(bad("m needs an archive and at least one file"));
             }
-            move_cmd(&ag_archive_path(Path::new(&args[1])), &expand_listfiles(&args[2..])?, args[0] == "mf")
+            move_cmd(&default_archive_ext(&ag_archive_path(Path::new(&args[1]))), &expand_listfiles(&args[2..])?, args[0] == "mf")
         }
         "ch" => ch_cmd(args),
         "cw" => { exact(2)?; cw_cmd(Path::new(req(args, 1)?), args.get(2).map(Path::new)) }
@@ -3736,7 +3778,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             exact(2)?;
             let pct: u32 = match args.get(2) {
                 Some(s) => rr_percent(s.trim_end_matches('%').trim_start_matches('-'))?,
-                None => 5,
+                None => 3,
             };
             rr_cmd(Path::new(req(args, 1)?), pct)
         }
@@ -3755,7 +3797,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "u" | "update" => {
             if args.len() < 3 && !stdin_switch_active() { return Err(bad("u needs an archive and at least one file (or -si)")); }
             if args.len() < 2 { return Err(bad("u needs an archive")); }
-            let archive = ag_archive_path(Path::new(&args[1]));
+            let archive = default_archive_ext(&ag_archive_path(Path::new(&args[1])));
             let inputs = expand_listfiles(&args[2..])?;
             with_stdin_input(inputs, |inputs| {
                 archive_maybe_delete(&archive, inputs, || update_cmd(&archive, inputs, false))
@@ -3764,7 +3806,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "f" | "freshen" => {
             if args.len() < 3 && !stdin_switch_active() { return Err(bad("f needs an archive and at least one file (or -si)")); }
             if args.len() < 2 { return Err(bad("f needs an archive")); }
-            let archive = ag_archive_path(Path::new(&args[1]));
+            let archive = default_archive_ext(&ag_archive_path(Path::new(&args[1])));
             let inputs = expand_listfiles(&args[2..])?;
             with_stdin_input(inputs, |inputs| {
                 archive_maybe_delete(&archive, inputs, || update_cmd(&archive, inputs, true))
@@ -6614,9 +6656,6 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                     }
                     match fs::metadata(&child) {
                         Ok(m) if m.is_dir() => {
-                            if !recurse() {
-                                continue;
-                            }
                             let canon = canonical_or_abs(&child);
                             if ancestors.contains(&canon) {
                                 eprintln!("warning: directory loop skipped: {}", child.display());
@@ -6637,9 +6676,6 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                         }
                     }
                 } else if meta.is_dir() {
-                    if !recurse() {
-                        continue;
-                    }
                     let canon = canonical_or_abs(&child);
                     if ancestors.contains(&canon) {
                         eprintln!("warning: directory loop skipped: {}", child.display());
@@ -6663,11 +6699,17 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         Ok(())
     }
 
+    // Inputs that came from wildcard expansion (expand_listfiles
+    // records them): auto recursion does not descend into those.
+    let wildcard_inputs: HashSet<String> = env::var("RUSTAR_WILDCARD_INPUTS")
+        .map(|v| v.lines().map(str::to_string).collect())
+        .unwrap_or_default();
     for input in inputs {
         let p = Path::new(input);
         let meta = fs::symlink_metadata(p)
             .map_err(|_| bad(&format!("input not found: {input}")))?;
         let name = archive_name_for(p, input);
+        let descend = descend_dir(wildcard_inputs.contains(input.as_str()));
         if meta.file_type().is_symlink() && skip_links {
             eprintln!("warning: skipping symlink (-ol-): {input}");
             continue;
@@ -6688,7 +6730,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             eprintln!("warning: following symlink: {input}");
             if m.is_dir() {
                 push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name.clone(), true, None);
-                walk(&mut out, &mut seen, &archive_abs, preserve_links, p, &name)?;
+                if descend {
+                    walk(&mut out, &mut seen, &archive_abs, preserve_links, p, &name)?;
+                }
             } else {
                 let name = if name.is_empty() {
                     p.file_name().map(|n| decode_raw_name(&os_bytes(n))).unwrap_or_default()
@@ -6702,7 +6746,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             if !name.is_empty() {
                 push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name.clone(), true, None);
             }
-            walk(&mut out, &mut seen, &archive_abs, preserve_links, p, &name)?;
+            if descend {
+                walk(&mut out, &mut seen, &archive_abs, preserve_links, p, &name)?;
+            }
         } else if meta.is_file() {
             let name = if name.is_empty() {
                 p.file_name().map(|n| decode_raw_name(&os_bytes(n))).unwrap_or_default()
@@ -7101,7 +7147,7 @@ fn post_create(archive: &Path) -> io::Result<()> {
         println!("comment set on {}", archive.display());
     }
     if let Ok(pct) = env::var("RUSTAR_RR") {
-        let pct: u32 = pct.parse().unwrap_or(5);
+        let pct: u32 = pct.parse().unwrap_or(3);
         if pct > 0 {
             protect(archive, pct)?;
         }
@@ -13544,7 +13590,12 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
 /// Expand @listfile operands (one input per line; blank lines and
 /// ';' comment lines skipped, surrounding quotes stripped).
 fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
-    fn expand(inputs: &[String], depth: usize, out: &mut Vec<String>) -> io::Result<()> {
+    fn expand(
+        inputs: &[String],
+        depth: usize,
+        out: &mut Vec<String>,
+        wildcard: &mut Vec<String>,
+    ) -> io::Result<()> {
         if depth > 8 {
             return Err(bad("@listfile nesting too deep"));
         }
@@ -13558,16 +13609,34 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
                     None => (".", input.as_str()),
                 };
                 let mut matched: Vec<String> = Vec::new();
-                if let Ok(rd) = fs::read_dir(dir) {
-                    for e in rd.flatten() {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        if filter_matches(pat, &name) || pat == "*.*" {
-                            matched.push(if dir == "." { name } else { format!("{dir}/{name}") });
+                // -r: also search subdirectories for matches.
+                // Default/-r0/-r-: current directory only.
+                let mut dirs = vec![dir.to_string()];
+                while let Some(d) = dirs.pop() {
+                    if let Ok(rd) = fs::read_dir(&d) {
+                        for e in rd.flatten() {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            let path =
+                                if d == "." { name.clone() } else { format!("{d}/{name}") };
+                            if recurse_mode() == RecurseMode::On
+                                && e.file_type().is_ok_and(|t| t.is_dir())
+                            {
+                                dirs.push(path.clone());
+                            }
+                            if filter_matches(pat, &name) || pat == "*.*" {
+                                matched.push(path);
+                            }
                         }
                     }
                 }
                 matched.sort();
-                if matched.is_empty() { out.push(input.clone()); } else { out.extend(matched); }
+                matched.dedup();
+                if matched.is_empty() {
+                    out.push(input.clone());
+                } else {
+                    wildcard.extend(matched.iter().cloned());
+                    out.extend(matched);
+                }
             } else if let Some(file) = input.strip_prefix('@').filter(|f| !f.is_empty()) {
                 let raw = fs::read(file)
                     .map_err(|e| bad(&format!("cannot read list file @{file}: {e}")))?;
@@ -13593,7 +13662,7 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
                     })
                     .filter(|l| !l.is_empty())
                     .collect();
-                expand(&lines, depth + 1, out)?;
+                expand(&lines, depth + 1, out, wildcard)?;
             } else {
                 out.push(input.clone());
             }
@@ -13601,7 +13670,10 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
         Ok(())
     }
     let mut out = Vec::new();
-    expand(inputs, 0, &mut out)?;
+    let mut wildcard = Vec::new();
+    expand(inputs, 0, &mut out, &mut wildcard)?;
+    // collect_entries reads this to apply auto-recursion defaults.
+    env::set_var("RUSTAR_WILDCARD_INPUTS", wildcard.join("\n"));
     Ok(out)
 }
 
@@ -14669,7 +14741,7 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
         changed = true;
     }
     if let Ok(pct) = env::var("RUSTAR_RR") {
-        rr_cmd(archive, pct.parse().unwrap_or(5))?;
+        rr_cmd(archive, pct.parse().unwrap_or(3))?;
         changed = true;
     }
     if env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
@@ -16881,6 +16953,36 @@ mod tests {
         assert!(is_volume_set(&part1));
         let _ = fs::remove_dir_all(&vdir);
         assert_eq!(parse_dict_size("64").unwrap(), 64*1024*1024);
+        // Defaults audit vs original: Normal (-m3 = internal 5),
+        // solid off, overwrite ask, dictionary 32 MiB, -rr bare 3%,
+        // -rv bare 10%, no-extension archive name assumes .rar,
+        // recursion auto (explicit dir yes, wildcard dir no, -r- no).
+        let defaults = Settings::default();
+        assert_eq!(defaults.level, 5);
+        assert!(!defaults.solid);
+        assert!(!defaults.overwrite);
+        assert_eq!(defaults.overwrite_mode, "ask");
+        assert_eq!(rr_percent("").unwrap(), 3);
+        assert_eq!(rv_count("", 10).unwrap(), 1);
+        assert_eq!(rv_count("", 25).unwrap(), 3);
+        assert_eq!(rv_count("999", 2).unwrap(), 20);
+        assert_eq!(default_archive_ext(Path::new("arc")), PathBuf::from("arc.rar"));
+        assert_eq!(default_archive_ext(Path::new("arc.zip")), PathBuf::from("arc.zip"));
+        env::remove_var("RUSTAR_RECURSE");
+        assert_eq!(recurse_mode(), RecurseMode::Auto);
+        assert!(descend_dir(false));
+        assert!(!descend_dir(true));
+        env::set_var("RUSTAR_RECURSE", "0");
+        assert!(!descend_dir(false));
+        env::set_var("RUSTAR_RECURSE", "wildcard");
+        assert!(descend_dir(true));
+        env::remove_var("RUSTAR_RECURSE");
+        env::remove_var("RUSTAR_OVERWRITE");
+        env::set_var("RUSTAR_CFG_OFF", "1");
+        assert_eq!(overwrite_mode(), OverwriteMode::Ask);
+        assert_eq!(compression_level(), 5);
+        assert!(!solid());
+        env::remove_var("RUSTAR_CFG_OFF");
         assert!(parse_id_flags("n").is_ok());
         assert_eq!(split_time_selector("c20260101"), ("c", "20260101"));
         // Printed version always matches Cargo.toml (was hardcoded
@@ -17321,6 +17423,38 @@ mod tests {
         .unwrap();
         assert_eq!(collected.len(), 1);
         assert_eq!(collected[0].name, "ok.txt");
+
+        // Recursion defaults: explicit dir recurses, wildcard-matched
+        // dir does not, -r- adds the dir empty.
+        let tree = dir.join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("top.txt"), b"top").unwrap();
+        fs::write(tree.join("sub/deep.txt"), b"deep").unwrap();
+        let tree_s = tree.to_string_lossy().into_owned();
+        env::remove_var("RUSTAR_RECURSE");
+        env::remove_var("RUSTAR_WILDCARD_INPUTS");
+        let names: Vec<String> = collect_entries(&dir.join("r.zip"), &[tree_s.clone()])
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("sub/deep.txt")), "{names:?}");
+        env::set_var("RUSTAR_WILDCARD_INPUTS", &tree_s);
+        let names: Vec<String> = collect_entries(&dir.join("r.zip"), &[tree_s.clone()])
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, vec!["tree".to_string()]);
+        env::remove_var("RUSTAR_WILDCARD_INPUTS");
+        env::set_var("RUSTAR_RECURSE", "0");
+        let names: Vec<String> = collect_entries(&dir.join("r.zip"), &[tree_s])
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, vec!["tree".to_string()]);
+        env::remove_var("RUSTAR_RECURSE");
 
         // Update/freshen with --method=lzma2 (and password) appends
         // method 14 / AES-99 entries via the manual rewrite.
