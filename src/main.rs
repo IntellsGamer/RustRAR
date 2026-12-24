@@ -18207,6 +18207,611 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// ---- Find files (FINDFILES) + archive information (INFO) core ----
+//
+// Pure/streaming helpers behind the GUI dialogs, kept here so they
+// are unit-testable without Windows. The dialog layouts themselves
+// come from the original templates (rea50/02-dialogs.md); values
+// shown there are read from the archive, never invented: a field
+// the format does not store stays None and the GUI leaves it blank.
+
+/// Streaming byte-pattern search across chunk boundaries.
+/// Case-insensitive matching folds ASCII letters only (plus the
+/// pattern itself is lowercased as text for string searches, so
+/// non-ASCII text still matches its exact lowercase form).
+#[derive(Clone, Debug)]
+pub struct ByteSearch {
+    patterns: Vec<Vec<u8>>,
+    case_sensitive: bool,
+    tail: Vec<u8>,
+    found: bool,
+}
+
+impl ByteSearch {
+    /// String search. With `all_tables` (FINDFILES "Use all
+    /// tables") the UTF-16LE and UTF-16BE encodings are searched
+    /// as well as UTF-8, so text stored in either encoding hits.
+    pub fn new_string(text: &str, case_sensitive: bool, all_tables: bool) -> Self {
+        let needle = if case_sensitive {
+            text.to_string()
+        } else {
+            text.to_lowercase()
+        };
+        let mut patterns = vec![needle.as_bytes().to_vec()];
+        if all_tables {
+            let units: Vec<u16> = needle.encode_utf16().collect();
+            patterns.push(units.iter().flat_map(|u| u.to_le_bytes()).collect());
+            patterns.push(units.iter().flat_map(|u| u.to_be_bytes()).collect());
+        }
+        ByteSearch {
+            patterns,
+            case_sensitive,
+            tail: Vec::new(),
+            found: false,
+        }
+    }
+
+    /// Raw byte search (FINDFILES "Hexadecimal search"). Hex bytes
+    /// are exact; the Match case flag does not fold them.
+    pub fn new_bytes(bytes: Vec<u8>) -> Self {
+        ByteSearch {
+            patterns: vec![bytes],
+            case_sensitive: true,
+            tail: Vec::new(),
+            found: false,
+        }
+    }
+
+    pub fn found(&self) -> bool {
+        self.found
+    }
+
+    /// Feed one chunk; returns true once any pattern has matched.
+    pub fn feed(&mut self, chunk: &[u8]) -> bool {
+        if self.found {
+            return true;
+        }
+        let mut data = std::mem::take(&mut self.tail);
+        if self.case_sensitive {
+            data.extend_from_slice(chunk);
+        } else {
+            data.extend(chunk.iter().map(|b| b.to_ascii_lowercase()));
+        }
+        for pat in &self.patterns {
+            if !pat.is_empty()
+                && data.len() >= pat.len()
+                && data.windows(pat.len()).any(|w| w == pat.as_slice())
+            {
+                self.found = true;
+                return true;
+            }
+        }
+        let keep = self
+            .patterns
+            .iter()
+            .map(|p| p.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0)
+            .min(data.len());
+        self.tail = data[data.len() - keep..].to_vec();
+        false
+    }
+}
+
+/// Parse a hexadecimal search string: byte pairs, optionally
+/// separated by spaces or commas ("4D 5A", "4d,5a", "4D5A").
+pub fn parse_hex_search(text: &str) -> Result<Vec<u8>, String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect();
+    if cleaned.is_empty() {
+        return Err("Enter a hexadecimal string to find, e.g. 4D 5A.".to_string());
+    }
+    if cleaned.len() % 2 != 0 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "\"{text}\" is not a hexadecimal string (byte pairs like 4D 5A)."
+        ));
+    }
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for pair in bytes.chunks(2) {
+        let s = std::str::from_utf8(pair).unwrap_or("zz");
+        out.push(u8::from_str_radix(s, 16).map_err(|_| {
+            format!("\"{text}\" is not a hexadecimal string (byte pairs like 4D 5A).")
+        })?);
+    }
+    Ok(out)
+}
+
+/// Wildcard DP shared by the find masks: `*`/`?` full match.
+fn wildcard_dp(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let mut prev = vec![false; n.len() + 1];
+    prev[0] = true;
+    for &pc in &p {
+        let mut cur = vec![false; n.len() + 1];
+        cur[0] = pc == '*' && prev[0];
+        for j in 1..=n.len() {
+            cur[j] = match pc {
+                '*' => prev[j] || cur[j - 1],
+                '?' => prev[j - 1],
+                c => prev[j - 1] && n[j - 1] == c,
+            };
+        }
+        prev = cur;
+    }
+    prev[n.len()]
+}
+
+/// FINDFILES name mask: `;`-separated masks, empty mask matches
+/// everything, a mask without wildcards is a substring match
+/// (the pre-existing Find behavior), a wildcard mask must match
+/// the whole name or its last path component.
+pub fn mask_matches(mask: &str, name: &str, case_sensitive: bool) -> bool {
+    let masks: Vec<&str> = mask
+        .split(';')
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if masks.is_empty() {
+        return true;
+    }
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    masks.iter().any(|m| {
+        let (pat, full, base) = if case_sensitive {
+            (m.to_string(), name.to_string(), base.to_string())
+        } else {
+            (m.to_lowercase(), name.to_lowercase(), base.to_lowercase())
+        };
+        if pat.contains('*') || pat.contains('?') {
+            wildcard_dp(&pat, &full) || wildcard_dp(&pat, &base)
+        } else {
+            full.contains(&pat)
+        }
+    })
+}
+
+/// Metadata for the INFO archive page. None = the format does not
+/// store it (the GUI leaves that row blank rather than guessing).
+#[derive(Clone, Debug, Default)]
+pub struct ArchiveMeta {
+    pub version_to_extract: Option<String>,
+    pub original_os: Option<String>,
+    pub sfx_size: u64,
+    pub encryption: Option<bool>,
+    pub dictionary_size: Option<u64>,
+    pub recovery_percent: Option<u32>,
+    pub locked: bool,
+    pub has_comment: bool,
+}
+
+/// Offset of `magic` within the first `cap` bytes (SFX stub size
+/// for formats whose payload is not located from the tail).
+fn signature_offset(path: &Path, magic: &[u8], cap: u64) -> u64 {
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let mut data = Vec::new();
+    if f.by_ref().take(cap).read_to_end(&mut data).is_err() {
+        return 0;
+    }
+    if data.len() < magic.len() {
+        return 0;
+    }
+    data.windows(magic.len())
+        .position(|w| w == magic)
+        .map(|p| p as u64)
+        .unwrap_or(0)
+}
+
+pub fn archive_meta(path: &Path) -> ArchiveMeta {
+    let mut meta = ArchiveMeta {
+        locked: zip_is_locked(path) || rar_is_locked(path),
+        has_comment: matches!(get_comment(path), Ok(Some(_))),
+        ..Default::default()
+    };
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    // Recovery record may sit under a signature trailer.
+    meta.recovery_percent = recovery_info_at(path, file_len)
+        .or_else(|| {
+            sign_orig_len_at(path, file_len)
+                .and_then(|orig| recovery_info_at(path, orig))
+        })
+        .map(|i| i.percent);
+    match detect(path) {
+        Ok(Format::Zip) => {
+            meta.sfx_size = zip_offset(path).unwrap_or(0);
+            if let Ok(records) = zip_cd_records(path) {
+                let mut version = 0u16;
+                let mut encrypted = false;
+                for r in &records {
+                    if r.raw_cd.len() >= 8 {
+                        // Version made by (host in high byte) at +4,
+                        // version needed to extract at +6.
+                        version = version
+                            .max(u16::from_le_bytes([r.raw_cd[6], r.raw_cd[7]]));
+                        if meta.original_os.is_none() {
+                            meta.original_os = match r.raw_cd[5] {
+                                0 => Some("MS-DOS".to_string()),
+                                3 => Some("Unix".to_string()),
+                                10 => Some("Windows NTFS".to_string()),
+                                14 => Some("VFAT".to_string()),
+                                19 => Some("OS X".to_string()),
+                                _ => None,
+                            };
+                        }
+                    }
+                    encrypted |= r.flags & 1 != 0 || r.method == 99;
+                }
+                if version > 0 {
+                    meta.version_to_extract =
+                        Some(format!("{}.{}", version / 10, version % 10));
+                }
+                meta.encryption = Some(encrypted);
+            }
+        }
+        Ok(Format::Rar) => {
+            let mut head = [0u8; 8];
+            if File::open(path)
+                .and_then(|mut f| f.read_exact(&mut head))
+                .is_ok()
+                && head.starts_with(b"Rar!\x1a\x07\x01\x00")
+            {
+                meta.version_to_extract = Some("5.0".to_string());
+            }
+            meta.sfx_size = signature_offset(path, b"Rar!\x1a\x07", 64 * 1024 * 1024);
+        }
+        Ok(Format::SevenZ) => {
+            let mut head = [0u8; 8];
+            if File::open(path)
+                .and_then(|mut f| f.read_exact(&mut head))
+                .is_ok()
+                && head.starts_with(b"7z\xbc\xaf\x27\x1c")
+            {
+                meta.version_to_extract = Some(format!("{}.{}", head[6], head[7]));
+            }
+            meta.sfx_size =
+                signature_offset(path, b"7z\xbc\xaf\x27\x1c", 64 * 1024 * 1024);
+        }
+        _ => {}
+    }
+    meta
+}
+
+/// FINDDLG text search: byte range of the next match at or after
+/// `from`, wrapping to the start once. Whole-word matches must be
+/// bounded by non-alphanumeric/underscore characters.
+pub fn find_in_text(
+    haystack: &str,
+    needle: &str,
+    whole_word: bool,
+    case_sensitive: bool,
+    from: usize,
+) -> Option<(usize, usize)> {
+    if needle.is_empty() || haystack.is_empty() {
+        return None;
+    }
+    let (hay, nee) = if case_sensitive {
+        (haystack.to_string(), needle.to_string())
+    } else {
+        (haystack.to_lowercase(), needle.to_lowercase())
+    };
+    // Lowercasing can change byte lengths; only trust offsets when
+    // it did not (true for ASCII and most scripts).
+    if hay.len() != haystack.len() {
+        return haystack.find(needle).map(|s| (s, s + needle.len()));
+    }
+    let word_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = from.min(hay.len());
+    loop {
+        let found = hay[start..].find(&nee).map(|p| start + p);
+        match found {
+            Some(pos) => {
+                let end = pos + nee.len();
+                let before_ok = !whole_word
+                    || hay[..pos]
+                        .chars()
+                        .next_back()
+                        .map(|c| !word_char(c))
+                        .unwrap_or(true);
+                let after_ok = !whole_word
+                    || hay[end..]
+                        .chars()
+                        .next()
+                        .map(|c| !word_char(c))
+                        .unwrap_or(true);
+                if before_ok && after_ok {
+                    return Some((pos, end));
+                }
+                start = pos + hay[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                if start > hay.len() {
+                    return None;
+                }
+            }
+            None => {
+                if from == 0 || start == 0 {
+                    return None;
+                }
+                // Wrap once.
+                return find_in_text(haystack, needle, whole_word, case_sensitive, 0)
+                    .filter(|(pos, _)| *pos < from);
+            }
+        }
+    }
+}
+
+/// FINDFILES parameters (dialog ids 101/108/109/110/111/106/107/
+/// 102/103/104/105). `search` is None for a name-only search.
+#[derive(Clone, Debug)]
+pub struct FindParams {
+    pub names: String,
+    pub search: Option<ByteSearch>,
+    pub match_case: bool,
+    pub archive_types: String,
+    pub subfolders: bool,
+    pub in_files: bool,
+    pub in_archives: bool,
+    pub skip_encrypted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FindHit {
+    /// "path" for a plain file, "archive > entry" inside one.
+    pub display: String,
+    pub archive: Option<PathBuf>,
+    pub entry_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FindOutcome {
+    pub hits: Vec<FindHit>,
+    /// Files/archives/entries that could not be read.
+    pub errors: usize,
+    pub truncated: bool,
+}
+
+const FIND_HIT_CAP: usize = 10_000;
+
+fn find_is_archive_name(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    [
+        ".zip", ".jar", ".epub", ".docx", ".xlsx", ".pptx", ".apk", ".rar", ".7z",
+        ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
+        ".tar.zst", ".tzst", ".gz", ".bz2", ".xz", ".zst",
+    ]
+    .iter()
+    .any(|ext| name.ends_with(ext))
+}
+
+fn find_plain_file(
+    path: &Path,
+    params: &FindParams,
+    outcome: &mut FindOutcome,
+) {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if !mask_matches(&params.names, &name, params.match_case) {
+        return;
+    }
+    let hit = match &params.search {
+        None => true,
+        Some(template) => {
+            let mut search = template.clone();
+            match File::open(path) {
+                Ok(mut f) => {
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut ok = true;
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if search.feed(&buf[..n]) {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        outcome.errors += 1;
+                        return;
+                    }
+                    search.found()
+                }
+                Err(_) => {
+                    outcome.errors += 1;
+                    return;
+                }
+            }
+        }
+    };
+    if hit {
+        if outcome.hits.len() >= FIND_HIT_CAP {
+            outcome.truncated = true;
+            return;
+        }
+        outcome.hits.push(FindHit {
+            display: path.display().to_string(),
+            archive: None,
+            entry_index: None,
+        });
+    }
+}
+
+fn find_in_archive(
+    path: &Path,
+    params: &FindParams,
+    cancel: &std::sync::atomic::AtomicBool,
+    outcome: &mut FindOutcome,
+) {
+    let infos = match list_entry_infos(path) {
+        Ok(infos) => infos,
+        Err(_) => {
+            if !params.skip_encrypted {
+                outcome.errors += 1;
+            }
+            return;
+        }
+    };
+    for entry in infos.iter().filter(|e| !e.is_dir) {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if !mask_matches(&params.names, &entry.name, params.match_case) {
+            continue;
+        }
+        let hit = match &params.search {
+            None => true,
+            Some(template) => {
+                // Stream the entry through the matcher; the sink
+                // errors as soon as it matches so a huge entry is
+                // not decoded to the end for a hit at its start.
+                struct Sink<'a> {
+                    search: &'a mut ByteSearch,
+                }
+                impl Write for Sink<'_> {
+                    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                        if self.search.feed(buf) {
+                            return Err(io::Error::other("found"));
+                        }
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let mut search = template.clone();
+                let result = copy_entry_by_index(
+                    path,
+                    entry.index,
+                    &mut Sink {
+                        search: &mut search,
+                    },
+                );
+                if search.found() {
+                    true
+                } else if result.is_err() {
+                    // Unreadable entry (encrypted without the right
+                    // password, corrupt, ...): Skip encrypted
+                    // swallows it, otherwise it is counted.
+                    if !params.skip_encrypted {
+                        outcome.errors += 1;
+                    }
+                    false
+                } else {
+                    false
+                }
+            }
+        };
+        if hit {
+            if outcome.hits.len() >= FIND_HIT_CAP {
+                outcome.truncated = true;
+                return;
+            }
+            outcome.hits.push(FindHit {
+                display: format!("{} > {}", path.display(), entry.name),
+                archive: Some(path.to_path_buf()),
+                entry_index: Some(entry.index),
+            });
+        }
+    }
+}
+
+/// FINDFILES search. `area` is a folder (walked, honoring
+/// subfolders/files/archives/archive-types) or a single file
+/// (an archive searches its entries, anything else is searched
+/// as a plain file). Results are capped; cancel is polled
+/// between files and entries.
+pub fn find_search(
+    area: &Path,
+    params: &FindParams,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> FindOutcome {
+    let mut outcome = FindOutcome::default();
+    let cancelled = |c: &std::sync::atomic::AtomicBool| {
+        c.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    if area.is_file() {
+        progress_file(&area.display().to_string());
+        if params.in_archives && detect(area).is_ok() {
+            find_in_archive(area, params, cancel, &mut outcome);
+        } else if params.in_files {
+            find_plain_file(area, params, &mut outcome);
+        }
+        return outcome;
+    }
+    if !area.is_dir() {
+        outcome.errors += 1;
+        return outcome;
+    }
+    let mut stack = vec![area.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if cancelled(cancel) || outcome.truncated {
+            break;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                outcome.errors += 1;
+                continue;
+            }
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        paths.sort();
+        // Push subfolders reversed so the walk stays in sorted order.
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if cancelled(cancel) || outcome.truncated {
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if params.subfolders {
+                    subdirs.push(path);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue; // symlink/other: never followed
+            }
+            progress_file(&path.display().to_string());
+            let archive_name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if params.in_archives
+                && find_is_archive_name(&path)
+                && mask_matches(&params.archive_types, &archive_name, false)
+            {
+                find_in_archive(&path, params, cancel, &mut outcome);
+            } else if params.in_files {
+                find_plain_file(&path, params, &mut outcome);
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19286,6 +19891,122 @@ mod tests {
         assert_eq!((p.done, p.total, p.current.as_str()), (50, 200, "a.txt"));
         progress_add(999);
         assert_eq!(progress_snapshot().done, 200);
+    }
+
+    #[test]
+    fn find_and_info_core() {
+        // Hex parsing: spaced, comma, contiguous; rejects junk.
+        assert_eq!(parse_hex_search("4D 5A").unwrap(), [0x4D, 0x5A]);
+        assert_eq!(parse_hex_search("4d,5a").unwrap(), [0x4D, 0x5A]);
+        assert_eq!(parse_hex_search("00ff").unwrap(), [0x00, 0xFF]);
+        assert!(parse_hex_search("").is_err());
+        assert!(parse_hex_search("4D5").is_err());
+        assert!(parse_hex_search("zz").is_err());
+        // Streaming matcher across chunk boundaries + case folding.
+        let mut s = ByteSearch::new_string("Hello", false, false);
+        assert!(!s.feed(b"say HE"));
+        assert!(s.feed(b"LLO there"));
+        let mut s = ByteSearch::new_string("Hello", true, false);
+        assert!(!s.feed(b"say hello"));
+        assert!(s.feed(b" Hello"));
+        // Use all tables also finds UTF-16LE/BE.
+        let mut s = ByteSearch::new_string("Hi", false, true);
+        assert!(s.feed(&[b'x', b'H', 0, b'i', 0]));
+        let mut s = ByteSearch::new_string("Hi", false, true);
+        assert!(s.feed(&[0, b'H', 0, b'i']));
+        let mut s = ByteSearch::new_bytes(vec![0x4D, 0x5A]);
+        assert!(!s.feed(&[0x00, 0x4D]));
+        assert!(s.feed(&[0x5A, 0x90]));
+        // Name masks: substring, wildcard+basename, case, ';' list.
+        assert!(mask_matches("", "a/b.txt", false));
+        assert!(mask_matches("b.tx", "a/b.txt", false));
+        assert!(mask_matches("*.txt", "a/b.txt", false));
+        assert!(mask_matches("b*.txt", "a/b.txt", false));
+        assert!(!mask_matches("*.TXT", "a/b.txt", true));
+        assert!(mask_matches("*.TXT", "a/b.txt", false));
+        assert!(mask_matches("*.md;*.txt", "a/b.txt", false));
+        assert!(!mask_matches("*.md", "a/b.txt", false));
+        // Disk + archive search in a temp tree.
+        let dir = env::temp_dir().join(format!(
+            "rustrar-find-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.txt"), "needle in a").unwrap();
+        fs::write(dir.join("b.log"), "nothing").unwrap();
+        fs::write(dir.join("sub/c.txt"), "NEEDLE in c").unwrap();
+        // A zip with one matching entry, built with the zip crate.
+        let zip_path = dir.join("pack.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("inner/d.txt", opts).unwrap();
+            zw.write_all(b"a needle inside").unwrap();
+            zw.start_file("inner/e.bin", opts).unwrap();
+            zw.write_all(&[0x4D, 0x5A, 0x90, 0x00]).unwrap();
+            zw.finish().unwrap();
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let params = |search: Option<ByteSearch>| FindParams {
+            names: "*.txt".to_string(),
+            search,
+            match_case: false,
+            archive_types: String::new(),
+            subfolders: true,
+            in_files: true,
+            in_archives: true,
+            skip_encrypted: false,
+        };
+        let out = find_search(
+            &dir,
+            &params(Some(ByteSearch::new_string("needle", false, false))),
+            &cancel,
+        );
+        let displays: Vec<&str> =
+            out.hits.iter().map(|h| h.display.as_str()).collect();
+        assert_eq!(out.hits.len(), 3, "{displays:?}");
+        assert!(displays.iter().any(|d| d.ends_with("a.txt")));
+        assert!(displays.iter().any(|d| d.ends_with("sub/c.txt")
+            || d.ends_with("sub\\c.txt")));
+        assert!(displays.iter().any(|d| d.contains("pack.zip > inner/d.txt")));
+        // No subfolders: c.txt drops out.
+        let mut p = params(Some(ByteSearch::new_string("needle", false, false)));
+        p.subfolders = false;
+        assert_eq!(find_search(&dir, &p, &cancel).hits.len(), 2);
+        // Archive-types mask excludes the zip.
+        let mut p = params(Some(ByteSearch::new_string("needle", false, false)));
+        p.archive_types = "*.rar".to_string();
+        assert_eq!(find_search(&dir, &p, &cancel).hits.len(), 2);
+        // Hex search inside the archive only (area = the zip file).
+        let mut p = params(Some(ByteSearch::new_bytes(vec![0x4D, 0x5A])));
+        p.names = String::new();
+        let out = find_search(&zip_path, &p, &cancel);
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].entry_index, Some(1));
+        // Name-only search in the archive.
+        let out = find_search(&zip_path, &params(None), &cancel);
+        assert_eq!(out.hits.len(), 1);
+        // Archive metadata from the zip central directory.
+        let meta = archive_meta(&zip_path);
+        assert!(meta.version_to_extract.is_some(), "{meta:?}");
+        assert_eq!(meta.encryption, Some(false));
+        assert_eq!(meta.sfx_size, 0);
+        assert!(!meta.locked && !meta.has_comment);
+        assert!(meta.recovery_percent.is_none());
+        let _ = fs::remove_dir_all(&dir);
+        // FINDDLG text search: case, whole word, wrap.
+        assert_eq!(find_in_text("a Cat cat", "cat", false, false, 0), Some((2, 5)));
+        assert_eq!(find_in_text("a Cat cat", "cat", false, true, 0), Some((6, 9)));
+        assert_eq!(
+            find_in_text("concatenate cat", "cat", true, false, 0),
+            Some((12, 15))
+        );
+        assert_eq!(find_in_text("cat cat", "cat", true, false, 4), Some((4, 7)));
+        assert_eq!(find_in_text("cat cat", "cat", true, false, 7), Some((0, 3)));
+        assert_eq!(find_in_text("dog", "cat", false, false, 0), None);
+        assert_eq!(find_in_text("dog", "", false, false, 0), None);
     }
 
 }

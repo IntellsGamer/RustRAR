@@ -5206,6 +5206,9 @@ enum CtlKind {
     DefButton,
     Bitmap(HBITMAP),
     Etched,
+    /// msctls_updown32 spin buddy for the edit with id `buddy`
+    /// (INFOOPT recovery percent / volumes).
+    UpDown { buddy: i32, min: i32, max: i32 },
 }
 #[derive(Clone)]
 struct Ctl {
@@ -5263,6 +5266,11 @@ fn button(id: i32, tab: usize, x: i32, y: i32, w: i32, text: &str) -> Ctl {
     ctl(id, tab, CtlKind::Button, x, y, w, 14, text)
 }
 fn combo(id: i32, tab: usize, x: i32, y: i32, w: i32, items: &[&str]) -> Ctl {
+    combo_h(id, tab, x, y, w, 60, items)
+}
+/// Combo with the template dropdown height (cy in the original
+/// templates is the dropped-list height, 62-166 DU).
+fn combo_h(id: i32, tab: usize, x: i32, y: i32, w: i32, h: i32, items: &[&str]) -> Ctl {
     ctl(
         id,
         tab,
@@ -5270,7 +5278,7 @@ fn combo(id: i32, tab: usize, x: i32, y: i32, w: i32, items: &[&str]) -> Ctl {
         x,
         y,
         w,
-        60,
+        h,
         "",
     )
 }
@@ -5283,6 +5291,18 @@ fn edit_combo(
     items: Vec<String>,
     password: bool,
 ) -> Ctl {
+    edit_combo_h(id, tab, x, y, w, 60, items, password)
+}
+fn edit_combo_h(
+    id: i32,
+    tab: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    items: Vec<String>,
+    password: bool,
+) -> Ctl {
     ctl(
         id,
         tab,
@@ -5290,9 +5310,17 @@ fn edit_combo(
         x,
         y,
         w,
-        60,
+        h,
         "",
     )
+}
+/// Right-aligned value label (INFO/INFOFILE rows, SS_RIGHT +
+/// SS_NOPREFIX so dynamic values may contain '&').
+fn value_label(tab: usize, x: i32, y: i32, w: i32, text: &str) -> Ctl {
+    ctl(0, tab, CtlKind::RightLabel, x, y, w, 8, text)
+}
+fn updown(id: i32, tab: usize, x: i32, y: i32, buddy: i32, min: i32, max: i32) -> Ctl {
+    ctl(id, tab, CtlKind::UpDown { buddy, min, max }, x, y, 11, 13, "")
 }
 
 struct DlgSpec {
@@ -5344,6 +5372,8 @@ struct DlgResult {
     checked: HashMap<i32, bool>,
     combo: HashMap<i32, usize>,
     list_sel: HashMap<i32, Vec<usize>>,
+    /// Initial progress-bar positions, percent (INFOFILE prognosis).
+    progress: HashMap<i32, u32>,
 }
 impl DlgResult {
     fn get(&self, id: i32) -> &str {
@@ -5463,6 +5493,11 @@ impl DlgCtx {
     fn focus(&self, id: i32) {
         if let Some(h) = self.controls.get(&id) {
             set_focus(*h);
+        }
+    }
+    fn set_progress(&self, id: i32, percent: u32) {
+        if let Some(h) = self.controls.get(&id) {
+            send(*h, 0x0402, percent.min(100) as usize, 0); // PBM_SETPOS
         }
     }
 }
@@ -6142,6 +6177,7 @@ fn dlg_create_controls(state: *mut DlgState) {
                 CtlKind::Edit { .. } => "EDIT",
                 CtlKind::Combo(_) | CtlKind::EditCombo { .. } => "COMBOBOX",
                 CtlKind::ListBox { .. } => "LISTBOX",
+                CtlKind::UpDown { .. } => "msctls_updown32",
             };
             let mut style = WS_CHILD.0 | WS_VISIBLE.0;
             let mut ex = WINDOW_EX_STYLE::default();
@@ -6201,6 +6237,11 @@ fn dlg_create_controls(state: *mut DlgState) {
                     if *multi {
                         style |= LBS_EXTENDEDSEL;
                     }
+                }
+                CtlKind::UpDown { .. } => {
+                    // UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS
+                    // | UDS_NOTHOUSANDS
+                    style |= 0x0002 | 0x0004 | 0x0020 | 0x0080;
                 }
             }
             let child = create_child_str(hwnd, class, &c.text, style, ex, c.id, font);
@@ -6320,6 +6361,27 @@ fn dlg_create_controls(state: *mut DlgState) {
                 }
                 CtlKind::Bitmap(bmp) => {
                     send(child, STM_SETIMAGE, 0, bmp.0 as isize); // IMAGE_BITMAP
+                }
+                CtlKind::Progress => {
+                    if let Some(p) = (*state).initial.progress.get(&c.id) {
+                        send(child, 0x0402, (*p).min(100) as usize, 0);
+                    }
+                }
+                CtlKind::UpDown { buddy, min, max } => {
+                    // The buddy edit precedes the updown in the spec,
+                    // so it is already in the controls map. Range
+                    // first, then buddy (UDS_ALIGNRIGHT docks the
+                    // arrows inside the edit's right edge, as in the
+                    // INFOOPT template where they overlap).
+                    send(
+                        child,
+                        0x046F, // UDM_SETRANGE32
+                        *min as usize,
+                        *max as isize,
+                    );
+                    if let Some(b) = (*state).controls.get(buddy) {
+                        send(child, 0x0469, b.0 as usize, 0); // UDM_SETBUDDY
+                    }
                 }
                 _ => {}
             }
@@ -8029,9 +8091,11 @@ fn comment_dialog(app: *mut App) {
             ),
             button(102, ALWAYS, 8, 166, 80, "Load from file..."),
             button(103, ALWAYS, 92, 166, 80, "Save to file..."),
+            button(104, ALWAYS, 176, 166, 80, "&Find..."),
         ];
         let mut initial = DlgResult::default();
         initial.text.insert(101, zip_comment_text(&archive));
+        let find_from = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             // Nested dialogs/boxes are owned by this dialog, so it is
             // disabled while they are up (not the main window).
@@ -8049,6 +8113,46 @@ fn comment_dialog(app: *mut App) {
                     if let Some(p) = save_file_dialog(owner, "Save comment", &[("Text files", "*.txt"), ("All files", "*.*")], "comment.txt", "txt") {
                         if let Err(e) = std::fs::write(&p, ctx.get(101)) {
                             err_box(owner, &format!("Cannot write {}: {e}", p.display()));
+                        }
+                    }
+                }
+                104 => {
+                    // FINDDLG in the comment text; repeated use
+                    // continues after the previous match, wrapping.
+                    if let Some((needle, whole, case)) = find_text_dialog(owner) {
+                        let text = ctx.get(101);
+                        match crate::find_in_text(
+                            &text,
+                            &needle,
+                            whole,
+                            case,
+                            find_from.get(),
+                        ) {
+                            Some((start, end)) => {
+                                find_from.set(end);
+                                if let Some(edit) = ctx.controls.get(&101) {
+                                    let to_utf16 = |byte: usize| {
+                                        text[..byte.min(text.len())]
+                                            .encode_utf16()
+                                            .count()
+                                    };
+                                    ctx.focus(101);
+                                    send(
+                                        *edit,
+                                        0x00B1, // EM_SETSEL
+                                        to_utf16(start),
+                                        to_utf16(end) as isize,
+                                    );
+                                    send(*edit, 0x00B7, 0, 0); // EM_SCROLLCARET
+                                }
+                            }
+                            None => {
+                                find_from.set(0);
+                                err_box(
+                                    owner,
+                                    &format!("Cannot find \"{needle}\"."),
+                                );
+                            }
                         }
                     }
                 }
@@ -8616,50 +8720,668 @@ fn archive_info_text(app: *mut App) -> Option<String> {
         ))
     }
 }
+/// Disk cluster size for the INFOFILE statistics, 0 when unknown.
+fn cluster_size(path: &Path) -> u64 {
+    let text = path.to_string_lossy().into_owned();
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || bytes[1] != b':' {
+        return 0;
+    }
+    let root = wide(&format!("{}:\\", &text[..2]));
+    let (mut sectors, mut bytes_per_sector, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceW(
+            root: *const u16,
+            sectors_per_cluster: *mut u32,
+            bytes_per_sector: *mut u32,
+            free_clusters: *mut u32,
+            total_clusters: *mut u32,
+        ) -> i32;
+    }
+    let ok = unsafe {
+        GetDiskFreeSpaceW(
+            root.as_ptr(),
+            &mut sectors,
+            &mut bytes_per_sector,
+            &mut free,
+            &mut total,
+        )
+    };
+    if ok == 0 {
+        0
+    } else {
+        sectors as u64 * bytes_per_sector as u64
+    }
+}
+
+/// Advanced SFX options (INFOSFX button): the script fields the
+/// built-in stub honors, persisted and applied on SFX conversion.
+fn sfx_options_dialog(owner: HWND) {
+    let mut spec = DlgSpec::new("Advanced SFX options", 300, 196);
+    spec.controls = vec![
+        label(ALWAYS, 8, 8, 284, "&Title"),
+        edit(101, ALWAYS, 8, 18, 284),
+        label(ALWAYS, 8, 36, 284, "Te&xt"),
+        edit(102, ALWAYS, 8, 46, 284),
+        label(ALWAYS, 8, 64, 284, "&Path to extract"),
+        edit(103, ALWAYS, 8, 74, 284),
+        label(ALWAYS, 8, 92, 284, "&Setup program"),
+        edit(104, ALWAYS, 8, 102, 284),
+        check(105, ALWAYS, 8, 124, 284, "&Silent mode"),
+        label(ALWAYS, 8, 142, 284, "&Overwrite mode"),
+        combo(106, ALWAYS, 8, 152, 140, &["Ask", "Overwrite", "Skip"]),
+    ];
+    let mut initial = DlgResult::default();
+    initial.text.insert(101, extra_get("sfx_title").unwrap_or_default());
+    initial.text.insert(102, extra_get("sfx_text").unwrap_or_default());
+    initial.text.insert(103, extra_get("sfx_path").unwrap_or_default());
+    initial.text.insert(104, extra_get("sfx_setup").unwrap_or_default());
+    initial.checked.insert(105, extra_flag("sfx_silent"));
+    initial.combo.insert(
+        106,
+        match extra_get("sfx_overwrite").as_deref() {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        },
+    );
+    if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
+        extra_set(&[
+            ("sfx_title", result.get(101).trim()),
+            ("sfx_text", result.get(102).trim()),
+            ("sfx_path", result.get(103).trim()),
+            ("sfx_setup", result.get(104).trim()),
+            ("sfx_silent", if result.is_checked(105) { "1" } else { "0" }),
+            ("sfx_overwrite", &result.combo_sel(106).to_string()),
+        ]);
+    }
+}
+
+/// Archive information: the five original 225x227 pages
+/// INFO / INFOCMT / INFOFILE / INFOOPT / INFOSFX at template
+/// coordinates (ui-rea-report-2), sheet 225x273 with the framework
+/// tab strip + OK/Cancel/Help row. Tab labels use the page names
+/// from the templates (INFO and INFOFILE both caption "Info", so
+/// they are shown as Archive / File to tell them apart).
+/// Comment, Options and SFX pages are editable actions, applied
+/// on OK through the core operations.
 fn info_dialog(app: *mut App) {
     unsafe {
-        let Some(_) = require_archive(app) else { return };
-        let Some(text) = archive_info_text(app) else { return };
-        // INFO pages 225x227 + tab strip + button row.
+        let Some(archive) = require_archive(app) else { return };
+        let entries = (*app).entries.clone();
+        let selected = (*app).selected_entries();
+        let meta = crate::archive_meta(&archive);
+        let (files, total, packed) = (*app).totals();
+        let folders = entries.iter().filter(|e| e.is_dir).count();
+        let ratio = if total > 0 {
+            format!("{:.1}%", packed as f64 * 100.0 / total as f64)
+        } else {
+            String::new()
+        };
+        let yes_no = |v: Option<bool>| match v {
+            Some(true) => "Yes".to_string(),
+            Some(false) => "No".to_string(),
+            None => String::new(),
+        };
+        let comment = crate::get_comment(&archive)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // INFOFILE basis: the selection, or every entry.
+        let basis: Vec<crate::EntryInfo> = if selected.is_empty() {
+            entries.clone()
+        } else {
+            selected
+        };
+        let basis_files: Vec<&crate::EntryInfo> =
+            basis.iter().filter(|e| !e.is_dir).collect();
+        let basis_total: u64 = basis_files.iter().map(|e| e.size).sum();
+        let basis_packed: u64 = basis_files.iter().filter_map(|e| e.packed).sum();
+        let basis_archives = basis_files
+            .iter()
+            .filter(|e| {
+                let n = e.name.to_lowercase();
+                [".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst"]
+                    .iter()
+                    .any(|ext| n.ends_with(ext))
+            })
+            .count();
+        let cluster = cluster_size(&archive);
+        let (real_size, slack) = if cluster > 0 {
+            let real: u64 = basis_files
+                .iter()
+                .map(|e| e.size.div_ceil(cluster) * cluster)
+                .sum();
+            (thousands(real), thousands(real.saturating_sub(basis_total)))
+        } else {
+            (String::new(), String::new())
+        };
+        let prognosis_ratio = if basis_total > 0 {
+            format!("{:.1}%", basis_packed as f64 * 100.0 / basis_total as f64)
+        } else {
+            String::new()
+        };
+        let estimate_auto = extra_flag("info_estimate_auto");
+        let archive_name = archive
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let archive_time = std::fs::metadata(&archive)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| crate::fmt_unix_time(d.as_secs()))
+            .unwrap_or_default();
+        let original_items = vec![archive_name.clone(), archive_time];
+        let sfx_module = std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "RustRAR".to_string());
+        let current_recovery = meta.recovery_percent.unwrap_or(0);
+
         let mut spec = DlgSpec::new("Archive information", 225, 273);
-        spec.tabs = vec!["Archive", "Comment"];
-        spec.controls = vec![
+        spec.tabs = vec!["Archive", "Comment", "File", "Options", "SFX"];
+        spec.help_button = true;
+        let logo = png_to_hbitmap(LOGO_PNG);
+        // INFO (tab 0): icon left, rows start at x=51.
+        let mut controls = vec![
             ctl(
-                101,
                 0,
-                CtlKind::Edit {
-                    password: false,
-                    multiline: true,
-                    readonly: true,
-                },
-                8,
+                0,
+                CtlKind::Bitmap(logo.map(|(b, _, _)| b).unwrap_or_default()),
                 4,
-                209,
-                215,
+                6,
+                43,
+                43,
                 "",
             ),
+            ctl(0, 0, CtlKind::CenterLabel, 51, 6, 169, 8, &archive_name),
+        ];
+        let info_row = |controls: &mut Vec<Ctl>, y: i32, name: &str, value: String| {
+            controls.push(label(0, 51, y, 93, name));
+            controls.push(value_label(0, 145, y, 75, &value));
+        };
+        info_row(
+            &mut controls,
+            17,
+            "Version to extract",
+            meta.version_to_extract.clone().unwrap_or_default(),
+        );
+        info_row(
+            &mut controls,
+            26,
+            "Original OS",
+            meta.original_os.clone().unwrap_or_default(),
+        );
+        controls.push(ctl(0, 0, CtlKind::Etched, 51, 41, 170, 1, ""));
+        info_row(&mut controls, 47, "Total folders", folders.to_string());
+        info_row(&mut controls, 56, "Total files", files.to_string());
+        info_row(&mut controls, 65, "Total size", thousands(total));
+        info_row(&mut controls, 74, "Packed size", thousands(packed));
+        info_row(&mut controls, 83, "Ratio", ratio);
+        controls.push(ctl(0, 0, CtlKind::Etched, 51, 97, 170, 1, ""));
+        controls.push(label(0, 51, 104, 104, "SFX module size"));
+        controls.push(value_label(0, 155, 104, 65, &thousands(meta.sfx_size)));
+        info_row(
+            &mut controls,
+            113,
+            "Main comment",
+            yes_no(Some(meta.has_comment)),
+        );
+        controls.push(label(0, 51, 122, 74, "Encryption"));
+        controls.push(value_label(0, 125, 122, 95, &yes_no(meta.encryption)));
+        controls.push(ctl(0, 0, CtlKind::Etched, 51, 137, 170, 1, ""));
+        info_row(
+            &mut controls,
+            143,
+            "Dictionary size",
+            meta.dictionary_size.map(thousands).unwrap_or_default(),
+        );
+        info_row(
+            &mut controls,
+            152,
+            "Recovery record",
+            meta.recovery_percent
+                .map(|p| format!("{p}%"))
+                .unwrap_or_default(),
+        );
+        info_row(
+            &mut controls,
+            161,
+            "Archive lock",
+            yes_no(Some(meta.locked)),
+        );
+        controls.push(ctl(0, 0, CtlKind::Etched, 51, 175, 170, 1, ""));
+        // Original name/time are stored by neither ZIP nor our RAR
+        // writer; the rows stay blank instead of showing the
+        // current file name as if it were the original.
+        info_row(&mut controls, 182, "Original name", String::new());
+        info_row(&mut controls, 191, "Original time", String::new());
+        // INFOCMT (tab 1)
+        controls.extend([
+            label(1, 8, 7, 208, "Archive &comment"),
             ctl(
-                102,
+                2102,
                 1,
                 CtlKind::Edit {
                     password: false,
                     multiline: true,
-                    readonly: true,
+                    readonly: false,
                 },
                 8,
-                4,
-                209,
-                215,
+                18,
+                208,
+                183,
                 "",
             ),
-        ];
-        spec.ok_text = "Close";
-        spec.cancel_text = None;
+            button(2103, 1, 8, 207, 119, "Load comment from &file"),
+        ]);
+        // INFOFILE (tab 2)
+        controls.push(group(2, 8, 8, 208, 109, "File statistics"));
+        let file_row = |controls: &mut Vec<Ctl>, y: i32, name: &str, value: String| {
+            controls.push(label(2, 18, y, 115, name));
+            controls.push(value_label(2, 137, y, 70, &value));
+        };
+        controls.push(label(2, 18, 22, 105, "Status"));
+        controls.push(value_label(2, 127, 22, 80, "Done"));
+        controls.push(ctl(0, 2, CtlKind::Etched, 9, 33, 208, 1, ""));
+        file_row(&mut controls, 37, "Files", basis_files.len().to_string());
+        file_row(
+            &mut controls,
+            46,
+            "Folders",
+            basis.iter().filter(|e| e.is_dir).count().to_string(),
+        );
+        file_row(&mut controls, 55, "Archives", basis_archives.to_string());
+        controls.push(ctl(0, 2, CtlKind::Etched, 9, 66, 208, 1, ""));
+        file_row(&mut controls, 70, "Total size", thousands(basis_total));
+        controls.push(ctl(0, 2, CtlKind::Etched, 9, 81, 208, 1, ""));
+        file_row(
+            &mut controls,
+            86,
+            "Cluster size",
+            if cluster > 0 {
+                thousands(cluster)
+            } else {
+                String::new()
+            },
+        );
+        file_row(&mut controls, 95, "Real files size", real_size);
+        file_row(&mut controls, 104, "Files slack", slack);
+        controls.push(group(2, 8, 126, 208, 92, "Compression prognosis"));
+        controls.push(ctl(
+            0,
+            2,
+            CtlKind::Bitmap(logo.map(|(b, _, _)| b).unwrap_or_default()),
+            20,
+            139,
+            48,
+            48,
+            "",
+        ));
+        controls.push(button(3117, 2, 12, 200, 50, "&Estimate"));
+        let prog_row =
+            |controls: &mut Vec<Ctl>, id: i32, y: i32, name: &str, value: &str| {
+                controls.push(label(2, 66, y, 90, name));
+                controls.push(ctl(id, 2, CtlKind::RightLabel, 157, y, 50, 8, value));
+            };
+        prog_row(
+            &mut controls,
+            3111,
+            139,
+            "Status",
+            if estimate_auto { "Done" } else { "Idle" },
+        );
+        controls.push(ctl(0, 2, CtlKind::Etched, 66, 150, 151, 1, ""));
+        prog_row(
+            &mut controls,
+            3112,
+            154,
+            "Ratio",
+            if estimate_auto { &prognosis_ratio } else { "" },
+        );
+        let prognosis_packed = thousands(basis_packed);
+        prog_row(
+            &mut controls,
+            3113,
+            163,
+            "Packed size",
+            if estimate_auto { &prognosis_packed } else { "" },
+        );
+        prog_row(
+            &mut controls,
+            3114,
+            172,
+            "Estimated time",
+            if estimate_auto { "0:00" } else { "" },
+        );
+        controls.push(ctl(0, 2, CtlKind::Etched, 66, 184, 151, 1, ""));
+        controls.push(check(3118, 2, 65, 186, 142, "Start &automatically"));
+        controls.push(ctl(0, 2, CtlKind::Etched, 66, 199, 151, 1, ""));
+        controls.push(ctl(3115, 2, CtlKind::Progress, 66, 203, 142, 9, ""));
+        // INFOOPT (tab 3)
+        controls.extend([
+            group(3, 8, 8, 208, 45, "Protect archive"),
+            label(3, 14, 20, 192, "Set the &recovery record size to"),
+            ctl(
+                4101,
+                3,
+                CtlKind::Edit {
+                    password: false,
+                    multiline: false,
+                    readonly: false,
+                },
+                22,
+                34,
+                31,
+                12,
+                "",
+            ),
+            updown(4102, 3, 43, 34, 4101, 0, 100),
+            label(3, 57, 35, 153, "percent of the archive size"),
+            group(3, 8, 63, 208, 34, "Create recovery volumes"),
+            ctl(
+                4103,
+                3,
+                CtlKind::Edit {
+                    password: false,
+                    multiline: false,
+                    readonly: false,
+                },
+                22,
+                77,
+                35,
+                12,
+                "",
+            ),
+            updown(4104, 3, 47, 77, 4103, 0, 100),
+            label(3, 61, 78, 149, "recovery &volumes"),
+            group(3, 8, 106, 208, 29, "Lock archive"),
+            check(4106, 3, 14, 118, 192, "Disable archive &modifications"),
+            group(3, 8, 144, 208, 30, "Original archive name and time"),
+            combo_h(
+                4113,
+                3,
+                14,
+                156,
+                95,
+                75,
+                &[
+                    original_items[0].as_str(),
+                    original_items[1].as_str(),
+                ],
+            ),
+            button(4114, 3, 115, 155, 95, "&Copy to clipboard"),
+        ]);
+        // INFOSFX (tab 4). The module list is a ListBox at the
+        // template SysListView32 rect; the only module RustRAR
+        // can add is its own stub.
+        controls.extend([
+            group(4, 8, 8, 208, 51, "Select command"),
+            radio(5104, 4, 14, 19, 192, "Do &not change SFX module", true),
+            radio(5105, 4, 14, 31, 192, "&Add a new SFX module", false),
+            radio(
+                5106,
+                4,
+                14,
+                43,
+                192,
+                "&Remove the already existing module from the archive",
+                false,
+            ),
+            label(4, 8, 68, 208, "Select SFX &module"),
+            ctl(
+                5103,
+                4,
+                CtlKind::ListBox { multi: false },
+                8,
+                79,
+                208,
+                114,
+                "",
+            ),
+            button(5107, 4, 8, 203, 117, "Ad&vanced SFX options..."),
+        ]);
+        spec.controls = controls;
+        let sfx_size = meta.sfx_size;
+        spec.validate = Some(Box::new(move |ctx| {
+            let percent: u32 = match ctx.get(4101).trim().parse() {
+                Ok(p) => p,
+                Err(_) => {
+                    err_box(ctx.hwnd, "Enter a recovery record size in percent.");
+                    return false;
+                }
+            };
+            if percent > 1000 {
+                err_box(ctx.hwnd, "Recovery record size must be 0-1000 percent.");
+                return false;
+            }
+            if percent == 0 && current_recovery > 0 {
+                err_box(
+                    ctx.hwnd,
+                    "Removing an existing recovery record is not supported.",
+                );
+                return false;
+            }
+            match ctx.get(4103).trim().parse::<u32>() {
+                Ok(v) if v <= 100 => {}
+                _ => {
+                    err_box(ctx.hwnd, "Enter 0-100 recovery volumes.");
+                    return false;
+                }
+            }
+            if ctx.checked(5105) && sfx_size > 0 {
+                err_box(ctx.hwnd, "This archive already has an SFX module.");
+                return false;
+            }
+            if ctx.checked(5106) && sfx_size == 0 {
+                err_box(ctx.hwnd, "This archive has no SFX module to remove.");
+                return false;
+            }
+            true
+        }));
         let mut initial = DlgResult::default();
-        initial.text.insert(101, text);
-        let archive = (*app).archive.clone().unwrap();
-        initial.text.insert(102, zip_comment_text(&archive));
-        let _ = run_dialog((*app).hwnd, spec, initial, HashMap::new(), None);
+        initial
+            .text
+            .insert(2102, comment.replace('\n', "\r\n"));
+        initial
+            .text
+            .insert(4101, current_recovery.to_string());
+        initial.text.insert(4103, "0".to_string());
+        initial.checked.insert(4106, meta.locked);
+        initial.checked.insert(3118, estimate_auto);
+        initial.checked.insert(5104, true);
+        if estimate_auto {
+            initial.progress.insert(3115, 100);
+        }
+        let mut initial_lists = HashMap::new();
+        initial_lists.insert(5103, vec![sfx_module]);
+        initial.list_sel.insert(5103, vec![0]);
+        let estimate_values = (
+            prognosis_ratio.clone(),
+            prognosis_packed.clone(),
+        );
+        let copy_items = original_items.clone();
+        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> =
+            Box::new(move |ctx, id| {
+                match id {
+                    2103 => {
+                        if let Some(p) = open_file_dialog(
+                            ctx.hwnd,
+                            "Load comment",
+                            &[("Text files", "*.txt"), ("All files", "*.*")],
+                            None,
+                        ) {
+                            match std::fs::read_to_string(&p) {
+                                Ok(text) => {
+                                    ctx.set(2102, &text.replace('\n', "\r\n"))
+                                }
+                                Err(e) => err_box(
+                                    ctx.hwnd,
+                                    &format!("Cannot read {}: {e}", p.display()),
+                                ),
+                            }
+                        }
+                    }
+                    3117 => {
+                        // The archive already exists, so the
+                        // prognosis is its actual packed size and
+                        // ratio for the selected entries.
+                        ctx.set(3111, "Done");
+                        ctx.set(3112, &estimate_values.0);
+                        ctx.set(3113, &estimate_values.1);
+                        ctx.set(3114, "0:00");
+                        ctx.set_progress(3115, 100);
+                    }
+                    4114 => {
+                        let item = copy_items
+                            .get(ctx.combo_sel(4113))
+                            .cloned()
+                            .unwrap_or_default();
+                        if !clipboard_set_text(ctx.hwnd, &item) {
+                            err_box(ctx.hwnd, "Cannot access the clipboard.");
+                        }
+                    }
+                    5107 => sfx_options_dialog(ctx.hwnd),
+                    _ => {}
+                }
+                DlgAction::Stay
+            });
+        let Some(result) =
+            run_dialog((*app).hwnd, spec, initial, initial_lists, Some(callback))
+        else {
+            return;
+        };
+        extra_set(&[(
+            "info_estimate_auto",
+            if result.is_checked(3118) { "1" } else { "0" },
+        )]);
+        let new_comment = result.get(2102).replace("\r\n", "\n");
+        let comment_changed = new_comment != comment;
+        let percent: u32 = result.get(4101).trim().parse().unwrap_or(0);
+        let volumes: u32 = result.get(4103).trim().parse().unwrap_or(0);
+        let lock_changed = result.is_checked(4106) != meta.locked;
+        let sfx_add = result.is_checked(5105);
+        let sfx_remove = result.is_checked(5106);
+        if !comment_changed
+            && percent == current_recovery
+            && volumes == 0
+            && !lock_changed
+            && !sfx_add
+            && !sfx_remove
+        {
+            return;
+        }
+        // SFX script options travel through the environment, as in
+        // the Add flow; the guard restores them afterwards.
+        let mut guard = EnvGuard::new();
+        if sfx_add {
+            let title = extra_get("sfx_title").unwrap_or_default();
+            let text = extra_get("sfx_text").unwrap_or_default();
+            let path = extra_get("sfx_path").unwrap_or_default();
+            let setup = extra_get("sfx_setup").unwrap_or_default();
+            let silent = if extra_flag("sfx_silent") { "1" } else { "0" };
+            let overwrite = extra_get("sfx_overwrite").unwrap_or_default();
+            guard.set(&[
+                (
+                    "RUSTAR_SFX_TITLE",
+                    if title.is_empty() { None } else { Some(title.as_str()) },
+                ),
+                (
+                    "RUSTAR_SFX_TEXT",
+                    if text.is_empty() { None } else { Some(text.as_str()) },
+                ),
+                (
+                    "RUSTAR_SFX_PATH",
+                    if path.is_empty() { None } else { Some(path.as_str()) },
+                ),
+                (
+                    "RUSTAR_SFX_SETUP",
+                    if setup.is_empty() { None } else { Some(setup.as_str()) },
+                ),
+                ("RUSTAR_SFX_SILENT", Some(silent)),
+                (
+                    "RUSTAR_SFX_OVERWRITE",
+                    if overwrite.is_empty() || overwrite == "0" {
+                        None
+                    } else {
+                        Some(overwrite.as_str())
+                    },
+                ),
+            ]);
+        }
+        let owner = (*app).hwnd;
+        let archive_worker = archive.clone();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let slot_worker = slot.clone();
+        let outcome = run_worker(owner, "Applying archive options", move |_cancel| {
+            let mut current = archive_worker.clone();
+            let mut done: Vec<String> = Vec::new();
+            let step = |name: &str, r: io::Result<()>| -> Result<(), String> {
+                r.map_err(|e| format!("{name} failed: {e}"))
+            };
+            // Unlock first, lock last: the other operations refuse
+            // a locked archive.
+            if lock_changed && !result.is_checked(4106) {
+                step("Unlock", crate::lock_archive(&current, false))?;
+                done.push("unlocked".to_string());
+            }
+            if comment_changed {
+                step(
+                    "Set comment",
+                    crate::comment(&current, Some(&new_comment)),
+                )?;
+                done.push("comment set".to_string());
+            }
+            if sfx_add {
+                current = crate::convert_to_sfx(&current)
+                    .map_err(|e| format!("Add SFX module failed: {e}"))?;
+                done.push("SFX module added".to_string());
+            }
+            if sfx_remove {
+                current = crate::convert_from_sfx(&current)
+                    .map_err(|e| format!("Remove SFX module failed: {e}"))?;
+                done.push("SFX module removed".to_string());
+            }
+            if percent != current_recovery && percent > 0 {
+                step("Protect", crate::protect(&current, percent))?;
+                done.push(format!("recovery record {percent}%"));
+            }
+            if volumes > 0 {
+                step("Recovery volumes", crate::rv_cmd(&current, volumes))?;
+                done.push(format!("{volumes} recovery volume(s)"));
+            }
+            if lock_changed && result.is_checked(4106) {
+                step("Lock", crate::lock_archive(&current, true))?;
+                done.push("locked".to_string());
+            }
+            if let Ok(mut s) = slot_worker.lock() {
+                *s = Some(current.clone());
+            }
+            Ok(format!(
+                "{}: {}",
+                current.display(),
+                done.join(", ")
+            ))
+        });
+        match outcome {
+            Some(Ok(message)) => {
+                log_line(&message);
+                if let Some(path) = slot.lock().ok().and_then(|mut s| s.take()) {
+                    open_archive(app, path);
+                }
+            }
+            Some(Err(e)) => {
+                err_box((*app).hwnd, &e);
+                open_archive(app, archive);
+            }
+            None => {}
+        }
     }
 }
 fn generate_report(app: *mut App) {
@@ -10873,89 +11595,476 @@ fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Find dialog: selects matching rows.
+// Find files (FINDFILES 310x163, template coordinates/mnemonics)
+// and the small Find dialog (FINDDLG 218x74) used in text.
 // ---------------------------------------------------------------------------
+fn find_history(key: &str) -> Vec<String> {
+    extra_get(key)
+        .map(|v| {
+            v.split('|')
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn find_history_push(key: &str, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    let mut items = vec![value.to_string()];
+    for item in find_history(key) {
+        if item != value && items.len() < 10 {
+            items.push(item);
+        }
+    }
+    extra_set(&[(key, &items.join("|"))]);
+}
+/// Persist FINDFILES values as the defaults for the next open
+/// (the template Save button; also done on OK).
+fn find_save_defaults(
+    names: &str,
+    string: &str,
+    area: &str,
+    types: &str,
+    checks: [(i32, bool); 7],
+) {
+    let flag = |id: i32| {
+        if checks.iter().any(|(c, v)| *c == id && *v) {
+            "1"
+        } else {
+            "0"
+        }
+    };
+    extra_set(&[
+        ("find_names", names),
+        ("find_string", string),
+        ("find_types", types),
+        ("find_case", flag(109)),
+        ("find_tables", flag(110)),
+        ("find_hex", flag(111)),
+        ("find_subfolders", flag(102)),
+        ("find_files", flag(103)),
+        ("find_archives", flag(104)),
+        ("find_skip_encrypted", flag(105)),
+    ]);
+    find_history_push("find_names_hist", names);
+    find_history_push("find_string_hist", string);
+    find_history_push("find_area_hist", area);
+    find_history_push("find_types_hist", types);
+}
+fn find_checks_from_ctx(ctx: &DlgCtx) -> [(i32, bool); 7] {
+    [
+        (109, ctx.checked(109)),
+        (110, ctx.checked(110)),
+        (111, ctx.checked(111)),
+        (102, ctx.checked(102)),
+        (103, ctx.checked(103)),
+        (104, ctx.checked(104)),
+        (105, ctx.checked(105)),
+    ]
+}
+/// Select rows of the open archive by entry index, switching to
+/// flat view when a hit is not a direct child of the shown folder.
+fn select_entry_indices(app: *mut App, indices: &[usize]) {
+    unsafe {
+        if indices.is_empty() || (*app).archive.is_none() {
+            return;
+        }
+        if !(*app).flat {
+            let current_dir = (*app).current_dir.clone();
+            let any_deep = (*app).entries.iter().any(|e| {
+                if !indices.contains(&e.index) {
+                    return false;
+                }
+                match e.name.strip_prefix(current_dir.as_str()) {
+                    Some(rest) => rest.trim_end_matches('/').contains('/'),
+                    None => true,
+                }
+            });
+            if any_deep {
+                (*app).flat = true;
+                extra_set(&[("flat_view", "1")]);
+                (*app).refresh_rows();
+            }
+        }
+        (*app).select_all(false);
+        let mut first: Option<usize> = None;
+        (*app).notify_suppress += 1;
+        for i in 0..(*app).rows.len() {
+            let row = (&(*app).rows)[i].clone();
+            if !row.synthetic && indices.contains(&row.info.index) {
+                (*app).select_index(i, true, first.is_none());
+                if first.is_none() {
+                    first = Some(i);
+                }
+            }
+        }
+        (*app).notify_suppress -= 1;
+        (*app).update_status();
+        (*app).update_enablement();
+        if let Some(first) = first {
+            send((*app).list, LVM_ENSUREVISIBLE, first, 0);
+            set_focus((*app).list);
+        }
+    }
+}
 fn find_dialog(app: *mut App) {
     unsafe {
-        let Some(_) = require_archive(app) else { return };
-        // FINDFILES 310x163.
+        // Search area defaults to the open archive itself (the
+        // pre-existing Find behavior: search its entries), or the
+        // browsed folder when no archive is open. A folder area
+        // walks the disk. Check defaults are the saved ones; first
+        // run keeps the old behavior (subfolders on, case off)
+        // with both files and archives enabled. The original
+        // first-run defaults are not in the templates, so Save
+        // makes them the user's own from then on.
+        let area_default = match &(*app).archive {
+            Some(archive) => archive.display().to_string(),
+            None => (*app).last_dir.display().to_string(),
+        };
+        let saved = |key: &str, default: bool| match extra_get(key).as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => default,
+        };
         let mut spec = DlgSpec::new("Find files", 310, 163);
+        spec.no_buttons = true;
         spec.controls = vec![
-            label(ALWAYS, 8, 10, 60, "Find:"),
-            edit(101, ALWAYS, 8, 22, 294),
-            check(102, ALWAYS, 8, 44, 294, "Case sensitive"),
-            check(103, ALWAYS, 8, 58, 294, "Search in subfolders"),
-            label(ALWAYS, 8, 80, 294, "Wildcards * and ? are supported."),
+            group(ALWAYS, 8, 7, 143, 131, "What to find"),
+            label(ALWAYS, 15, 22, 127, "File &names to find"),
+            edit_combo_h(
+                101,
+                ALWAYS,
+                15,
+                31,
+                127,
+                90,
+                find_history("find_names_hist"),
+                false,
+            ),
+            label(ALWAYS, 15, 50, 127, "&String to find"),
+            edit_combo_h(
+                108,
+                ALWAYS,
+                15,
+                59,
+                127,
+                90,
+                find_history("find_string_hist"),
+                false,
+            ),
+            check(109, ALWAYS, 15, 83, 134, "Match &case"),
+            check(110, ALWAYS, 15, 95, 134, "Use all &tables"),
+            check(111, ALWAYS, 15, 107, 134, "&Hexadecimal search"),
+            group(ALWAYS, 159, 7, 143, 131, "Where to find"),
+            label(ALWAYS, 166, 22, 127, "Sea&rch area"),
+            edit_combo_h(
+                106,
+                ALWAYS,
+                166,
+                31,
+                127,
+                90,
+                find_history("find_area_hist"),
+                false,
+            ),
+            label(ALWAYS, 166, 50, 127, "Arch&ive types"),
+            edit_combo_h(
+                107,
+                ALWAYS,
+                166,
+                59,
+                127,
+                90,
+                find_history("find_types_hist"),
+                false,
+            ),
+            check(102, ALWAYS, 166, 83, 134, "Find in subfo&lders"),
+            check(103, ALWAYS, 166, 95, 134, "Find in &files"),
+            check(104, ALWAYS, 166, 107, 134, "Find in &archives"),
+            check(105, ALWAYS, 166, 119, 134, "Skip &encrypted"),
+            ctl(IDOK, ALWAYS, CtlKind::DefButton, 43, 143, 50, 14, "OK"),
+            button(IDCANCEL, ALWAYS, 101, 143, 50, "Cancel"),
+            button(112, ALWAYS, 159, 143, 50, "Sa&ve"),
+            button(9, ALWAYS, 217, 143, 50, "Help"),
         ];
-        spec.ok_text = "Find";
-        let mut initial = DlgResult::default();
-        initial.checked.insert(103, true);
-        if let Some(result) = run_dialog((*app).hwnd, spec, initial, HashMap::new(), None) {
-            let needle = result.get(101).trim().to_string();
-            if needle.is_empty() {
-                return;
-            }
-            let case_sensitive = result.is_checked(102);
-            let matches = |name: &str| {
-                if case_sensitive {
-                    // wildcard_match lowercases; do a direct contains for
-                    // the case-sensitive plain-text case.
-                    if needle.contains('*') || needle.contains('?') {
-                        wildcard_match(&needle, name)
-                    } else {
-                        name.contains(&needle)
-                    }
-                } else {
-                    wildcard_match(&needle, name)
-                }
-            };
-            // Search subfolders: switch to flat view so every match can
-            // be selected by index.
-            if result.is_checked(103) && !(*app).flat {
-                // Flat view needed when a match is not a direct child
-                // of the current folder (nested or elsewhere). Prefix
-                // check via strip_prefix on the slash-terminated dir.
-                let current_dir = (*app).current_dir.clone();
-                let any_deep = (*app).entries.iter().any(|e| {
-                    if !matches(&e.name) {
-                        return false;
-                    }
-                    match e.name.strip_prefix(current_dir.as_str()) {
-                        Some(rest) => rest.trim_end_matches('/').contains('/'),
-                        None => true,
-                    }
-                });
-                if any_deep {
-                    (*app).flat = true;
-                    extra_set(&[("flat_view", "1")]);
-                    (*app).refresh_rows();
-                }
-            }
-            (*app).select_all(false);
-            let mut hits: Vec<usize> = Vec::new();
-            (*app).notify_suppress += 1;
-            for i in 0..(*app).rows.len() {
-                let row = (&(*app).rows)[i].clone();
-                if matches(&row.display) || matches(&row.info.name) {
-                    (*app).select_index(i, true, hits.is_empty());
-                    hits.push(i);
-                }
-            }
-            (*app).notify_suppress -= 1;
-            (*app).update_status();
-            (*app).update_enablement();
-            if let Some(&first) = hits.first() {
-                send((*app).list, LVM_ENSUREVISIBLE, first, 0);
-                set_focus((*app).list);
-                info_box(
-                    (*app).hwnd,
-                    &format!("Found {} match{} for \"{needle}\".", hits.len(), if hits.len() == 1 { "" } else { "es" }),
+        spec.validate = Some(Box::new(|ctx| {
+            if ctx.get(101).trim().is_empty() && ctx.get(108).trim().is_empty() {
+                err_box(
+                    ctx.hwnd,
+                    "Enter file names to find, a string to find, or both.",
                 );
-            } else {
-                err_box((*app).hwnd, &format!("No matches for \"{needle}\"."));
+                return false;
+            }
+            if ctx.get(106).trim().is_empty() {
+                err_box(ctx.hwnd, "Enter a search area (folder or archive).");
+                return false;
+            }
+            if !ctx.checked(103) && !ctx.checked(104) {
+                err_box(
+                    ctx.hwnd,
+                    "Enable \"Find in files\", \"Find in archives\", or both.",
+                );
+                return false;
+            }
+            if ctx.checked(111) && !ctx.get(108).trim().is_empty() {
+                if let Err(e) = crate::parse_hex_search(ctx.get(108).trim()) {
+                    err_box(ctx.hwnd, &e);
+                    return false;
+                }
+            }
+            true
+        }));
+        let mut initial = DlgResult::default();
+        initial
+            .text
+            .insert(101, extra_get("find_names").unwrap_or_default());
+        initial
+            .text
+            .insert(108, extra_get("find_string").unwrap_or_default());
+        initial.text.insert(106, area_default);
+        initial
+            .text
+            .insert(107, extra_get("find_types").unwrap_or_default());
+        initial.checked.insert(109, saved("find_case", false));
+        initial.checked.insert(110, saved("find_tables", false));
+        initial.checked.insert(111, saved("find_hex", false));
+        initial.checked.insert(102, saved("find_subfolders", true));
+        initial.checked.insert(103, saved("find_files", true));
+        initial.checked.insert(104, saved("find_archives", true));
+        initial
+            .checked
+            .insert(105, saved("find_skip_encrypted", false));
+        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> =
+            Box::new(move |ctx, id| {
+                match id {
+                    112 => find_save_defaults(
+                        ctx.get(101).trim(),
+                        ctx.get(108).trim(),
+                        ctx.get(106).trim(),
+                        ctx.get(107).trim(),
+                        find_checks_from_ctx(ctx),
+                    ),
+                    9 => help_dialog(ctx.hwnd),
+                    _ => {}
+                }
+                DlgAction::Stay
+            });
+        let Some(result) =
+            run_dialog((*app).hwnd, spec, initial, HashMap::new(), Some(callback))
+        else {
+            return;
+        };
+        let names = result.get(101).trim().to_string();
+        let string = result.get(108).trim().to_string();
+        let area = result.get(106).trim().to_string();
+        let types = result.get(107).trim().to_string();
+        let checks = [
+            (109, result.is_checked(109)),
+            (110, result.is_checked(110)),
+            (111, result.is_checked(111)),
+            (102, result.is_checked(102)),
+            (103, result.is_checked(103)),
+            (104, result.is_checked(104)),
+            (105, result.is_checked(105)),
+        ];
+        find_save_defaults(&names, &string, &area, &types, checks);
+        let search = if string.is_empty() {
+            None
+        } else if result.is_checked(111) {
+            match crate::parse_hex_search(&string) {
+                Ok(bytes) => Some(crate::ByteSearch::new_bytes(bytes)),
+                Err(e) => {
+                    err_box((*app).hwnd, &e);
+                    return;
+                }
+            }
+        } else {
+            Some(crate::ByteSearch::new_string(
+                &string,
+                result.is_checked(109),
+                result.is_checked(110),
+            ))
+        };
+        let params = crate::FindParams {
+            names,
+            search,
+            match_case: result.is_checked(109),
+            archive_types: types,
+            subfolders: result.is_checked(102),
+            in_files: result.is_checked(103),
+            in_archives: result.is_checked(104),
+            skip_encrypted: result.is_checked(105),
+        };
+        let area_path = PathBuf::from(&area);
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(
+            None::<crate::FindOutcome>,
+        ));
+        let slot_worker = slot.clone();
+        let outcome = run_worker((*app).hwnd, "Find files", move |cancel| {
+            let found = crate::find_search(&area_path, &params, cancel);
+            if let Ok(mut s) = slot_worker.lock() {
+                *s = Some(found);
+            }
+            Ok(String::new())
+        });
+        if outcome.is_none() {
+            return;
+        }
+        let Some(found) = slot.lock().ok().and_then(|mut s| s.take()) else {
+            return;
+        };
+        if found.hits.is_empty() {
+            let mut message = "No matches found.".to_string();
+            if found.errors > 0 {
+                message.push_str(&format!(
+                    "\n\n{} file(s) could not be read.",
+                    found.errors
+                ));
+            }
+            err_box((*app).hwnd, &message);
+            return;
+        }
+        // Hits in the open archive are selected in the main list,
+        // as the old Find did; the results list shows everything.
+        if let Some(open) = (*app).archive.clone() {
+            let indices: Vec<usize> = found
+                .hits
+                .iter()
+                .filter(|h| h.archive.as_ref() == Some(&open))
+                .filter_map(|h| h.entry_index)
+                .collect();
+            select_entry_indices(app, &indices);
+        }
+        find_results_dialog(app, &found);
+    }
+}
+/// Search results list (the original shows CMDWNDFIND; this is a
+/// plain list at no template size). Open navigates to the hit.
+fn find_results_dialog(app: *mut App, found: &crate::FindOutcome) {
+    unsafe {
+        let mut spec = DlgSpec::new("Find files", 420, 300);
+        let mut summary = format!(
+            "Found {} match{}",
+            found.hits.len(),
+            if found.hits.len() == 1 { "" } else { "es" }
+        );
+        if found.truncated {
+            summary.push_str(" (list truncated)");
+        }
+        if found.errors > 0 {
+            summary.push_str(&format!(
+                "; {} file(s) could not be read",
+                found.errors
+            ));
+        }
+        spec.controls = vec![
+            label(ALWAYS, 8, 8, 404, &summary.replace('&', "&&")),
+            ctl(
+                101,
+                ALWAYS,
+                CtlKind::ListBox { multi: false },
+                8,
+                20,
+                404,
+                240,
+                "",
+            ),
+        ];
+        spec.ok_text = "Open";
+        spec.cancel_text = Some("Close");
+        let mut initial = DlgResult::default();
+        initial.list_sel.insert(101, vec![0]);
+        let mut lists = HashMap::new();
+        lists.insert(
+            101,
+            found.hits.iter().map(|h| h.display.clone()).collect(),
+        );
+        let Some(result) = run_dialog((*app).hwnd, spec, initial, lists, None)
+        else {
+            return;
+        };
+        let Some(&sel) = result.list_sel.get(&101).and_then(|v| v.first())
+        else {
+            return;
+        };
+        let Some(hit) = found.hits.get(sel) else { return };
+        match (&hit.archive, hit.entry_index) {
+            (Some(archive), Some(index)) => {
+                if (*app).archive.as_ref() != Some(archive) {
+                    (*app).flat = true;
+                    open_archive(app, archive.clone());
+                }
+                select_entry_indices(app, &[index]);
+            }
+            _ => {
+                // Plain file: show its folder.
+                let path = PathBuf::from(&hit.display);
+                if let Some(parent) = path.parent() {
+                    (*app).archive = None;
+                    (*app).entries.clear();
+                    (*app).current_dir.clear();
+                    (*app).last_dir = parent.to_path_buf();
+                    (*app).refresh_rows();
+                    (*app).update_enablement();
+                }
             }
         }
     }
+}
+/// FINDDLG 218x74: find in text (comment editor). Returns
+/// (needle, whole word, case sensitive).
+fn find_text_dialog(owner: HWND) -> Option<(String, bool, bool)> {
+    let mut spec = DlgSpec::new("Find", 218, 74);
+    spec.no_buttons = true;
+    spec.controls = vec![
+        group(ALWAYS, 5, 0, 150, 69, ""),
+        label(ALWAYS, 14, 8, 136, "Fi&nd:"),
+        edit_combo_h(
+            101,
+            ALWAYS,
+            14,
+            19,
+            135,
+            77,
+            find_history("find_text_hist"),
+            false,
+        ),
+        check(102, ALWAYS, 14, 40, 133, "Match &whole word only"),
+        check(103, ALWAYS, 14, 52, 133, "&Case sensitive"),
+        ctl(IDOK, ALWAYS, CtlKind::DefButton, 162, 3, 50, 14, "&Find"),
+        button(IDCANCEL, ALWAYS, 162, 20, 50, "Cancel"),
+    ];
+    spec.validate = Some(Box::new(|ctx| {
+        if ctx.get(101).is_empty() {
+            err_box(ctx.hwnd, "Enter a string to find.");
+            return false;
+        }
+        true
+    }));
+    let mut initial = DlgResult::default();
+    initial
+        .text
+        .insert(101, extra_get("find_text").unwrap_or_default());
+    initial.checked.insert(102, extra_flag("find_text_whole"));
+    initial.checked.insert(103, extra_flag("find_text_case"));
+    let result = run_dialog(owner, spec, initial, HashMap::new(), None)?;
+    let needle = result.get(101).to_string();
+    extra_set(&[
+        ("find_text", &needle),
+        (
+            "find_text_whole",
+            if result.is_checked(102) { "1" } else { "0" },
+        ),
+        (
+            "find_text_case",
+            if result.is_checked(103) { "1" } else { "0" },
+        ),
+    ]);
+    find_history_push("find_text_hist", &needle);
+    Some((needle, result.is_checked(102), result.is_checked(103)))
 }
 
 // ---------------------------------------------------------------------------
@@ -11708,7 +12817,8 @@ fn help_dialog(owner: HWND) {
         "Test archived files (Alt+T) - verify archive integrity.",
         "View file (F3 / Alt+V) - open the selected file.",
         "Delete files (Del), Rename file (F2), Print file (Ctrl+I).",
-        "Find files - select entries matching a mask (* and ? wildcards).",
+        "Find files (F3) - find by name mask, string or hexadecimal search in files and archives.",
+        "Show information (Alt+I) - archive, comment, file, options and SFX pages.",
         "Select group (Numpad +), Deselect group (Numpad -), Invert selection (Numpad *).",
         "Flat folders view (Ctrl+H) - show all files without folders.",
         "Set default password (Ctrl+P) - password for encrypted archives.",
