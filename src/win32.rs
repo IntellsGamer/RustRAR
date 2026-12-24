@@ -2021,6 +2021,8 @@ fn hdrop_global(files: &[PathBuf]) -> Option<HGLOBAL> {
     }
 }
 
+use windows::Win32::System::Com::IDataObject_Impl;
+use windows::Win32::System::Ole::IDropSource_Impl;
 #[windows::core::implement(windows::Win32::System::Com::IDataObject)]
 struct DragData { files: Vec<PathBuf> }
 impl IDataObject_Impl for DragData_Impl {
