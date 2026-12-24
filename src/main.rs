@@ -18394,7 +18394,7 @@ fn signature_offset(path: &Path, magic: &[u8], cap: u64) -> u64 {
         return 0;
     };
     let mut data = Vec::new();
-    if f.by_ref().take(cap).read_to_end(&mut data).is_err() {
+    if std::io::Read::by_ref(&mut f).take(cap).read_to_end(&mut data).is_err() {
         return 0;
     }
     if data.len() < magic.len() {
