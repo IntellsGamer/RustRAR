@@ -2224,7 +2224,8 @@ fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
             });
         }
     }
-    let (head, tail) = rows.split_at_mut(if rows.first().map(|r| r.display.as_str()) == Some("..") { 1 } else { 0 });
+    let skip = if rows.first().map(|r| r.display.as_str()) == Some("..") { 1 } else { 0 };
+    let (head, tail) = rows.split_at_mut(skip);
     let _ = head;
     tail.sort_by(|a, b| {
         let d = b.info.is_dir.cmp(&a.info.is_dir);
@@ -3859,7 +3860,7 @@ impl App {
         } else {
             self.rows.iter().filter(|r| r.info.is_dir).count()
         };
-        let plural = |n: usize, one: &str, many: &str| if n == 1 { one } else { many };
+        let plural = |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
         let text = if sel_files > 0 {
             format!(
                 "Selected {} bytes in {} {}",
