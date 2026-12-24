@@ -431,6 +431,48 @@ pub fn cancel_requested() -> bool {
     CANCEL_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+#[derive(Clone, Default)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+    pub current: String,
+    pub action: String,
+}
+static PROGRESS: std::sync::Mutex<Progress> = std::sync::Mutex::new(Progress {
+    done: 0,
+    total: 0,
+    current: String::new(),
+    action: String::new(),
+});
+pub fn progress_begin(total: u64, action: &str) {
+    if let Ok(mut p) = PROGRESS.lock() {
+        *p = Progress { done: 0, total, current: String::new(), action: action.into() };
+    }
+}
+pub fn progress_set_total(total: u64) {
+    if let Ok(mut p) = PROGRESS.lock() { p.total = total; }
+}
+pub fn progress_file(name: &str) {
+    if let Ok(mut p) = PROGRESS.lock() { p.current = name.into(); }
+}
+pub fn progress_add(n: u64) {
+    if let Ok(mut p) = PROGRESS.lock() {
+        p.done = p.done.saturating_add(n);
+        if p.total > 0 && p.done > p.total { p.done = p.total; }
+    }
+}
+pub fn progress_done() {
+    if let Ok(mut p) = PROGRESS.lock() {
+        if p.total > 0 { p.done = p.total; }
+    }
+}
+pub fn progress_snapshot() -> Progress {
+    PROGRESS.lock().map(|p| p.clone()).unwrap_or_default()
+}
+pub fn progress_percent(done: u64, total: u64) -> u64 {
+    if total == 0 { 0 } else { (done.saturating_mul(100) / total).min(100) }
+}
+
 pub fn check_cancel() -> io::Result<()> {
     if cancel_requested() {
         Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
@@ -459,6 +501,7 @@ fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
         }
         writer.write_all(&buf[..n])?;
         total += n as u64;
+        progress_add(n as u64);
         // -ri<p>:<sleep>: throttle between chunks.
         if let Ok(ms) = env::var("RUSTAR_RI_SLEEP") {
             if let Ok(ms) = ms.parse::<u64>() {
@@ -506,6 +549,7 @@ fn copy_cancel_limited<R: Read + ?Sized, W: Write + ?Sized>(
         }
         writer.write_all(&buf[..n])?;
         total += n as u64;
+        progress_add(n as u64);
     }
     check_cancel()?;
     Ok(total)
@@ -17174,6 +17218,20 @@ mod tests {
         }
         assert_eq!(joined, data, "portions reassemble the packed data");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_percent_real() {
+        assert_eq!(progress_percent(0, 0), 0);
+        assert_eq!(progress_percent(50, 200), 25);
+        assert_eq!(progress_percent(300, 200), 100);
+        progress_begin(200, "Extracting");
+        progress_file("a.txt");
+        progress_add(50);
+        let p = progress_snapshot();
+        assert_eq!((p.done, p.total, p.current.as_str()), (50, 200, "a.txt"));
+        progress_add(999);
+        assert_eq!(progress_snapshot().done, 200);
     }
 
 }
