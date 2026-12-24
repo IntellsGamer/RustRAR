@@ -66,6 +66,36 @@ check_tree() { # dir label
 "$BIN" a -m5 comp.rar in >/dev/null || bad "rustrar create comp.rar"
 "$BIN" a -s -m5 solid.rar in >/dev/null || bad "rustrar create solid.rar"
 "$BIN" a -m0 store.rar in >/dev/null || bad "rustrar create store.rar"
+# BLAKE2sp (-htb) + quick-open (-qo) + native recovery record
+# (-rr): independent readers must still extract it, RustRAR lists
+# via QO, tests the hash, and repairs corruption from the RR block.
+"$BIN" a -m0 -htb -qo -rr10 svc.rar in >/dev/null || bad "rustrar create svc.rar (-htb -qo -rr10)"
+"$BIN" t svc.rar >/dev/null || bad "rustrar test svc.rar"
+"$BIN" l svc.rar >/dev/null || bad "rustrar list svc.rar (quick-open)"
+if command -v 7z >/dev/null; then
+  rm -rf out7z; mkdir out7z
+  7z x -y -oout7z svc.rar >/dev/null 2>&1 || bad "7z extract svc.rar (-htb -qo -rr)"
+  check_tree out7z "7z <- rustrar svc.rar"
+fi
+if command -v bsdtar >/dev/null; then
+  rm -rf outbsd; mkdir outbsd
+  bsdtar -xf svc.rar -C outbsd 2>/dev/null || bad "bsdtar extract svc.rar"
+  check_tree outbsd "bsdtar <- rustrar svc.rar"
+fi
+cp svc.rar svc-damaged.rar
+python3 - <<'PY'
+data = bytearray(open("svc-damaged.rar", "rb").read())
+start = len(data) // 3
+for i in range(start, start + 1500):
+    data[i] ^= 0xFF
+open("svc-damaged.rar", "wb").write(data)
+PY
+if "$BIN" t svc-damaged.rar >/dev/null 2>&1; then
+  bad "rustrar test svc-damaged.rar should fail (BLAKE2)"
+fi
+"$BIN" repair svc-damaged.rar svc-fixed.rar >/dev/null || bad "rustrar repair svc-damaged.rar (native RR)"
+cmp -s svc.rar svc-fixed.rar || bad "native RR repair not byte-identical"
+note "OK native RR repair byte-identical"
 "$BIN" a -m5 made.zip in >/dev/null || bad "rustrar create made.zip"
 "$BIN" a -m5 made.7z in >/dev/null || bad "rustrar create made.7z"
 "$BIN" a -s -m5 solid.7z in >/dev/null || bad "rustrar create solid.7z"

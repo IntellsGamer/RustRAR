@@ -1,0 +1,2096 @@
+//! Native RAR5 service blocks: BLAKE2sp file hashes (`-htb`),
+//! quick-open (`-qo`, service header `QO`) and the recovery record
+//! (`-rr`, service header `RR`), plus the archive rebuild that
+//! inserts/refreshes them.
+//!
+//! Format facts (published RAR5 layout, cross-checked against the
+//! vendored UnRAR headers/reader behavior; no decompiled code):
+//! - Hash extra record (type 2): hash type vint 0 = BLAKE2sp, then
+//!   the 32-byte digest of the unpacked data. With `-htb` the file
+//!   header carries no CRC32 field (flag 0x0004 clear).
+//! - Main header locator extra record (type 1): flags vint
+//!   (0x0001 quick-open offset present, 0x0002 recovery offset
+//!   present), then each offset as a vint holding the distance
+//!   from the start of the main header to that service header.
+//!   Writers reserve fixed-width vint slots and patch them once
+//!   positions are known; 0 means "not stored".
+//! - QO data: records of CRC32 + size vint + flags vint (0) +
+//!   offset vint (distance back from the QO header start to the
+//!   cached header) + header-size vint + the cached header bytes
+//!   (the full header block, CRC included), in archive order.
+//! - RR header: header flags 0x0007, file flags 0, unpacked size
+//!   = data size, attributes 0, compression info 0 (two-byte vint
+//!   `80 00`), name `RR`, one service-data extra record (type 7)
+//!   holding the recovery percent as a vint. Main archive flag
+//!   0x0008 is set and the locator points at it. It sits after the
+//!   file blocks and QO, before the end header, and protects the
+//!   P archive bytes before it (signature through QO).
+//! - RR data: Reed-Solomon over GF(2^16) (polynomial 0x1100B,
+//!   Cauchy coefficients inv((nd+i) xor j), the same field and
+//!   coefficient form as RAR5 recovery volumes). Data sector
+//!   count nd = min(200, max(1, ceil(P/1024))), sector size
+//!   S = ceil(P/nd) rounded up to even, parity sector count
+//!   np = max(1, floor(nd*percent/100)). Each parity sector is
+//!   cut into pieces of at most 65536 bytes; every piece is one
+//!   record: a header of H = 72 + 8*nd bytes (mark `{RB}`, CRC-64
+//!   of the record from offset 12, sizes, piece offset, protected
+//!   length, sector size, nd/np/index, one CRC-64 per data sector
+//!   over that sector's bytes in the piece range, archive id)
+//!   followed by the parity piece. CRC-64 is the XZ polynomial
+//!   (reflected 0xC96C5795D7870F42); the record CRC is the usual
+//!   init-ones/invert form, sector CRCs start from zero and are
+//!   not inverted.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::{bad, check_cancel, crc32, read_exact_at, sibling_temp_file};
+
+// ----------------------------------------------------------------
+// BLAKE2s / BLAKE2sp (RFC 7693 parameters; sp = 8 parallel lanes)
+// ----------------------------------------------------------------
+
+const BLAKE2S_IV: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+const BLAKE2S_SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+struct Blake2s {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buflen: usize,
+    total: u64,
+    last_node: bool,
+}
+
+impl Blake2s {
+    /// BLAKE2sp node: digest 32, fanout 8, depth 2, leaf length 0,
+    /// inner length 32, given node offset/depth.
+    fn new_sp_node(node_offset: u32, node_depth: u32, last_node: bool) -> Self {
+        let mut h = BLAKE2S_IV;
+        // Parameter block words: digest/key/fanout/depth, leaf
+        // length, node offset, node depth + inner length.
+        h[0] ^= 0x0208_0020;
+        h[2] ^= node_offset;
+        h[3] ^= (node_depth << 16) | 0x2000_0000;
+        Self { h, buf: [0; 64], buflen: 0, total: 0, last_node }
+    }
+
+    fn compress(&mut self, block: &[u8; 64], count: u64, last: bool) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(&self.h);
+        v[8..].copy_from_slice(&BLAKE2S_IV);
+        v[12] ^= count as u32;
+        v[13] ^= (count >> 32) as u32;
+        if last {
+            v[14] = !v[14];
+            if self.last_node {
+                v[15] = !v[15];
+            }
+        }
+        fn g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(12);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+            v[d] = (v[d] ^ v[a]).rotate_right(8);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(7);
+        }
+        for round in &BLAKE2S_SIGMA {
+            g(&mut v, 0, 4, 8, 12, m[round[0]], m[round[1]]);
+            g(&mut v, 1, 5, 9, 13, m[round[2]], m[round[3]]);
+            g(&mut v, 2, 6, 10, 14, m[round[4]], m[round[5]]);
+            g(&mut v, 3, 7, 11, 15, m[round[6]], m[round[7]]);
+            g(&mut v, 0, 5, 10, 15, m[round[8]], m[round[9]]);
+            g(&mut v, 1, 6, 11, 12, m[round[10]], m[round[11]]);
+            g(&mut v, 2, 7, 8, 13, m[round[12]], m[round[13]]);
+            g(&mut v, 3, 4, 9, 14, m[round[14]], m[round[15]]);
+        }
+        for i in 0..8 {
+            self.h[i] ^= v[i] ^ v[i + 8];
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            if self.buflen == 64 {
+                let block = self.buf;
+                self.total += 64;
+                self.compress(&block, self.total, false);
+                self.buflen = 0;
+            }
+            let want = (64 - self.buflen).min(data.len());
+            self.buf[self.buflen..self.buflen + want].copy_from_slice(&data[..want]);
+            self.buflen += want;
+            data = &data[want..];
+            if self.buflen == 64 && !data.is_empty() {
+                let block = self.buf;
+                self.total += 64;
+                self.compress(&block, self.total, false);
+                self.buflen = 0;
+            }
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        self.total += self.buflen as u64;
+        for b in &mut self.buf[self.buflen..] {
+            *b = 0;
+        }
+        let block = self.buf;
+        self.compress(&block, self.total, true);
+        let mut out = [0u8; 32];
+        for i in 0..8 {
+            out[i * 4..i * 4 + 4].copy_from_slice(&self.h[i].to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Streaming BLAKE2sp: input is striped in 512-byte blocks, each
+/// 64-byte slice feeding one of 8 leaf nodes; the root node hashes
+/// the 8 leaf digests.
+pub struct Blake2sp {
+    lanes: Vec<Blake2s>,
+    buf: [u8; 512],
+    buflen: usize,
+}
+
+impl Blake2sp {
+    pub fn new() -> Self {
+        Self {
+            lanes: (0..8).map(|i| Blake2s::new_sp_node(i, 0, i == 7)).collect(),
+            buf: [0; 512],
+            buflen: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let want = (512 - self.buflen).min(data.len());
+            self.buf[self.buflen..self.buflen + want].copy_from_slice(&data[..want]);
+            self.buflen += want;
+            data = &data[want..];
+            if self.buflen == 512 {
+                self.flush_stripe(512);
+            }
+        }
+    }
+
+    fn flush_stripe(&mut self, len: usize) {
+        for (i, lane) in self.lanes.iter_mut().enumerate() {
+            let start = i * 64;
+            if start < len {
+                let end = (start + 64).min(len);
+                // Copy out: lane borrow vs self.buf borrow.
+                let mut slice = [0u8; 64];
+                slice[..end - start].copy_from_slice(&self.buf[start..end]);
+                lane.update(&slice[..end - start]);
+            }
+        }
+        self.buflen = 0;
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        if self.buflen > 0 {
+            let len = self.buflen;
+            self.flush_stripe(len);
+        }
+        let mut root = Blake2s::new_sp_node(0, 1, true);
+        for lane in self.lanes {
+            root.update(&lane.finalize());
+        }
+        root.finalize()
+    }
+}
+
+#[cfg(test)]
+pub fn blake2sp(data: &[u8]) -> [u8; 32] {
+    let mut h = Blake2sp::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// BLAKE2sp + size of a file, streamed. Honors cancellation and
+/// the same source-open rules as the CRC path via the caller
+/// handing us an already-open reader.
+pub fn blake2sp_reader(reader: &mut impl Read) -> io::Result<([u8; 32], u64)> {
+    let mut h = Blake2sp::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        check_cancel()?;
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((h.finalize(), size))
+}
+
+/// BLAKE2sp of `len` bytes of `f` at `off`, streamed (volume
+/// portion hashes).
+pub fn blake2sp_range(f: &mut File, off: u64, len: u64) -> io::Result<[u8; 32]> {
+    let mut h = Blake2sp::new();
+    let mut pos = off;
+    let mut buf = vec![0u8; 256 * 1024];
+    while pos < off + len {
+        check_cancel()?;
+        let want = ((off + len - pos).min(buf.len() as u64)) as usize;
+        read_exact_at(f, pos, &mut buf[..want])?;
+        h.update(&buf[..want]);
+        pos += want as u64;
+    }
+    Ok(h.finalize())
+}
+
+/// File-hash extra record (type 2, hash type 0) for the extra area.
+pub fn hash_extra_record(digest: &[u8; 32]) -> Vec<u8> {
+    let mut record = Vec::with_capacity(34);
+    crate::write_vint(&mut record, 2);
+    crate::write_vint(&mut record, 0); // BLAKE2sp
+    record.extend_from_slice(digest);
+    let mut extra = Vec::with_capacity(35);
+    crate::write_vint(&mut extra, record.len() as u64);
+    extra.extend_from_slice(&record);
+    extra
+}
+
+// ----------------------------------------------------------------
+// CRC-64/XZ
+// ----------------------------------------------------------------
+
+const CRC64_POLY: u64 = 0xC96C_5795_D787_0F42;
+
+fn crc64_table() -> &'static [u64; 256] {
+    static TABLE: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u64; 256];
+        for (i, entry) in table.iter_mut().enumerate() {
+            let mut crc = i as u64;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ CRC64_POLY } else { crc >> 1 };
+            }
+            *entry = crc;
+        }
+        table
+    })
+}
+
+/// Raw CRC-64 state update (no init/final inversion applied here).
+pub fn crc64_update(mut state: u64, data: &[u8]) -> u64 {
+    let table = crc64_table();
+    for &b in data {
+        state = table[((state ^ b as u64) & 0xff) as usize] ^ (state >> 8);
+    }
+    state
+}
+
+/// Usual CRC-64/XZ: init all ones, final inversion.
+pub fn crc64_xz(data: &[u8]) -> u64 {
+    crc64_update(!0, data) ^ !0
+}
+
+/// Sector CRC form: start from zero, no final inversion.
+pub fn crc64_sector(data: &[u8]) -> u64 {
+    crc64_update(0, data)
+}
+
+// ----------------------------------------------------------------
+// GF(2^16), polynomial 0x1100B (same field as RAR5 .rev)
+// ----------------------------------------------------------------
+
+pub fn gf16_mul(mut a: u16, mut b: u16) -> u16 {
+    let mut r: u32 = 0;
+    let mut aa = a as u32;
+    while b != 0 {
+        if b & 1 != 0 {
+            r ^= aa;
+        }
+        aa <<= 1;
+        if aa & 0x1_0000 != 0 {
+            aa ^= 0x1_100b;
+        }
+        b >>= 1;
+        let _ = &mut a;
+    }
+    r as u16
+}
+
+pub fn gf16_inv(a: u16) -> u16 {
+    if a == 0 {
+        return 0;
+    }
+    let mut result: u16 = 1;
+    let mut base = a;
+    let mut exp: u32 = 65534;
+    while exp != 0 {
+        if exp & 1 != 0 {
+            result = gf16_mul(result, base);
+        }
+        base = gf16_mul(base, base);
+        exp >>= 1;
+    }
+    result
+}
+
+/// Multiply-by-coefficient lookup: word = lo | hi<<8, so
+/// coeff*word = lo_table[lo] ^ hi_table[hi].
+struct CoeffTable {
+    lo: [u16; 256],
+    hi: [u16; 256],
+}
+
+impl CoeffTable {
+    fn new(coeff: u16) -> Self {
+        let mut lo = [0u16; 256];
+        let mut hi = [0u16; 256];
+        for i in 0..256 {
+            lo[i] = gf16_mul(coeff, i as u16);
+            hi[i] = gf16_mul(coeff, (i as u16) << 8);
+        }
+        Self { lo, hi }
+    }
+    #[inline]
+    fn mul_word(&self, word: u16) -> u16 {
+        self.lo[(word & 0xff) as usize] ^ self.hi[(word >> 8) as usize]
+    }
+}
+
+fn coeff(nd: usize, parity_index: usize, data_index: usize) -> u16 {
+    gf16_inv(((nd + parity_index) ^ data_index) as u16)
+}
+
+/// Coefficient tables cached by coefficient value: at -rr1000
+/// there are thousands of parity sectors but only nd+np distinct
+/// coefficient values, so building a table per (parity, data)
+/// pair would dwarf the parity math itself.
+#[derive(Default)]
+struct CoeffCache {
+    tables: std::collections::HashMap<u16, std::rc::Rc<CoeffTable>>,
+}
+
+impl CoeffCache {
+    fn table(&mut self, coeff: u16) -> std::rc::Rc<CoeffTable> {
+        self.tables
+            .entry(coeff)
+            .or_insert_with(|| std::rc::Rc::new(CoeffTable::new(coeff)))
+            .clone()
+    }
+}
+
+// ----------------------------------------------------------------
+// Recovery record layout + writing
+// ----------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RrLayout {
+    pub protected: u64,
+    pub nd: usize,
+    pub sector_size: u64,
+    pub np: usize,
+    pub percent: u32,
+}
+
+impl RrLayout {
+    pub fn new(protected: u64, percent: u32) -> io::Result<Self> {
+        if protected == 0 {
+            return Err(bad("cannot add a recovery record to an empty archive"));
+        }
+        if !(1..=1000).contains(&percent) {
+            return Err(bad("recovery record percent must be 1-1000"));
+        }
+        let nd = (protected.div_ceil(1024) as usize).clamp(1, 200);
+        let mut sector_size = protected.div_ceil(nd as u64);
+        if sector_size % 2 != 0 {
+            sector_size += 1;
+        }
+        let np = ((nd as u64 * percent as u64) / 100).max(1) as usize;
+        if nd + np > 65535 {
+            return Err(bad("recovery record too large (sector count over 65535)"));
+        }
+        Ok(Self { protected, nd, sector_size, np, percent })
+    }
+
+    pub fn header_size(&self) -> u64 {
+        72 + 8 * self.nd as u64
+    }
+
+    pub fn pieces_per_sector(&self) -> u64 {
+        self.sector_size.div_ceil(65536)
+    }
+
+    /// Total RR data-area size.
+    pub fn data_len(&self) -> u64 {
+        self.np as u64 * (self.sector_size + self.header_size() * self.pieces_per_sector())
+    }
+
+    fn last_sector_len(&self) -> u64 {
+        self.protected - (self.nd as u64 - 1) * self.sector_size
+    }
+}
+
+/// Read `buf.len()` bytes of the protected region at `pos`,
+/// zero-padding past `protected` (the last data sector is taken
+/// as zero bytes past P) and past EOF (truncated archive repair).
+fn read_protected(f: &mut File, pos: u64, protected: u64, buf: &mut [u8]) -> io::Result<()> {
+    buf.fill(0);
+    if pos >= protected {
+        return Ok(());
+    }
+    let want = ((protected - pos).min(buf.len() as u64)) as usize;
+    f.seek(SeekFrom::Start(pos))?;
+    let mut filled = 0;
+    while filled < want {
+        match f.read(&mut buf[filled..want])? {
+            0 => break, // truncated: rest stays zero
+            n => filled += n,
+        }
+    }
+    Ok(())
+}
+
+/// Write the RR data area (records) for the first
+/// `layout.protected` bytes of `src` to `out`.
+pub fn write_rr_data(
+    src: &mut File,
+    layout: &RrLayout,
+    archive_id: u64,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let nd = layout.nd;
+    let s = layout.sector_size;
+    let h = layout.header_size();
+    let pieces = layout.pieces_per_sector();
+    let mut sector_buf = vec![0u8; 65536];
+    let mut cache = CoeffCache::default();
+    for i in 0..layout.np {
+        // Coefficient tables for this parity sector, one per data
+        // sector; reused across its pieces.
+        let tables: Vec<std::rc::Rc<CoeffTable>> =
+            (0..nd).map(|j| cache.table(coeff(nd, i, j))).collect();
+        for piece in 0..pieces {
+            check_cancel()?;
+            let offset = piece * 65536;
+            let piece_len = (s - offset).min(65536) as usize;
+            let mut parity = vec![0u8; piece_len];
+            let mut sector_crcs = Vec::with_capacity(nd * 8);
+            for j in 0..nd {
+                let start = j as u64 * s + offset;
+                read_protected(src, start, layout.protected, &mut sector_buf[..piece_len])?;
+                // Sector CRC over the sector's real bytes in this
+                // piece range (last sector: only up to P).
+                let real = if j + 1 == nd {
+                    let last = layout.last_sector_len();
+                    if offset >= last {
+                        0
+                    } else {
+                        (last - offset).min(piece_len as u64) as usize
+                    }
+                } else {
+                    piece_len
+                };
+                sector_crcs.extend_from_slice(&crc64_sector(&sector_buf[..real]).to_le_bytes());
+                let table = &tables[j];
+                for w in 0..piece_len / 2 {
+                    let word = u16::from_le_bytes([
+                        sector_buf[w * 2],
+                        sector_buf[w * 2 + 1],
+                    ]);
+                    if word != 0 {
+                        let v = table.mul_word(word);
+                        parity[w * 2] ^= (v & 0xff) as u8;
+                        parity[w * 2 + 1] ^= (v >> 8) as u8;
+                    }
+                }
+            }
+            let last_in_piece = {
+                let last = layout.last_sector_len();
+                if offset >= last {
+                    0u32
+                } else {
+                    (last - offset).min(65536) as u32
+                }
+            };
+            let mut record = Vec::with_capacity(h as usize + piece_len);
+            record.extend_from_slice(b"{RB}");
+            record.extend_from_slice(&[0u8; 8]); // record CRC, patched below
+            record.extend_from_slice(&((h as usize + piece_len) as u32).to_le_bytes());
+            record.extend_from_slice(&(h as u32).to_le_bytes());
+            record.push(1);
+            record.push(1);
+            record.extend_from_slice(&offset.to_le_bytes());
+            record.extend_from_slice(&last_in_piece.to_le_bytes());
+            record.extend_from_slice(&layout.protected.to_le_bytes());
+            record.extend_from_slice(&s.to_le_bytes());
+            record.extend_from_slice(&(s + h * pieces).to_le_bytes());
+            record.extend_from_slice(&(nd as u16).to_le_bytes());
+            record.extend_from_slice(&(layout.np as u16).to_le_bytes());
+            record.extend_from_slice(&(i as u16).to_le_bytes());
+            record.extend_from_slice(&sector_crcs);
+            record.extend_from_slice(&archive_id.to_le_bytes());
+            debug_assert_eq!(record.len() as u64, h);
+            record.extend_from_slice(&parity);
+            let crc = crc64_xz(&record[12..]);
+            record[4..12].copy_from_slice(&crc.to_le_bytes());
+            out.write_all(&record)?;
+        }
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------
+// RAR5 block scanning (plain headers only)
+// ----------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub start: u64,
+    pub header_end: u64,
+    pub data_end: u64,
+    pub htype: u64,
+    #[allow(dead_code)] // kept for diagnostics/future service work
+    pub hflags: u64,
+    pub name: Option<String>,
+    /// Extra-area bytes.
+    pub extra: Vec<u8>,
+    /// Header body after the common fields (type-specific fields,
+    /// excluding extra area).
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ServiceInfo {
+    pub is_rar5: bool,
+    pub header_encrypted: bool,
+    pub main_flags: u64,
+    pub volume: bool,
+    pub qo_present: bool,
+    pub qo_offset: u64, // locator value, 0 = not stored
+    pub rr_percent: Option<u32>,
+    pub rr_offset: u64,
+    pub blake_entries: usize,
+}
+
+pub struct Scan {
+    pub blocks: Vec<Block>,
+    pub main: Block,
+    #[allow(dead_code)] // kept for diagnostics/future service work
+    pub end: Option<Block>,
+    pub trailing_start: u64,
+    pub info: ServiceInfo,
+}
+
+fn vint(d: &[u8], pos: &mut usize) -> Option<u64> {
+    crate::read_vint(d, pos)
+}
+
+/// Extra records as (type, body-after-type) pairs.
+fn extra_records(extra: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut out = Vec::new();
+    let mut ep = 0usize;
+    while ep < extra.len() {
+        let Some(rec_size) = vint(extra, &mut ep) else { break };
+        let rec_start = ep;
+        let rec_end = rec_start.saturating_add(rec_size as usize);
+        if rec_end > extra.len() || rec_end <= rec_start {
+            break;
+        }
+        let mut rp = rec_start;
+        if let Some(rec_type) = vint(extra, &mut rp) {
+            out.push((rec_type, &extra[rp..rec_end]));
+        }
+        ep = rec_end;
+    }
+    out
+}
+
+fn block_name(body: &[u8]) -> Option<String> {
+    let mut fp = 0usize;
+    let file_flags = vint(body, &mut fp)?;
+    vint(body, &mut fp)?; // unpacked size
+    vint(body, &mut fp)?; // attributes
+    if file_flags & 0x0002 != 0 {
+        fp += 4;
+    }
+    if file_flags & 0x0004 != 0 {
+        fp += 4;
+    }
+    vint(body, &mut fp)?; // compression info
+    vint(body, &mut fp)?; // host OS
+    let name_len = vint(body, &mut fp)? as usize;
+    let bytes = body.get(fp..fp + name_len)?;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Scan a RAR5 archive's plain headers. Errors for non-RAR5,
+/// header-encrypted, or structurally broken archives (callers
+/// that only probe use `service_info`, which maps errors to a
+/// plain "not usable" answer).
+pub fn scan(path: &Path) -> io::Result<Scan> {
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let mut sig = [0u8; 8];
+    if file_len < 8 || f.read_exact(&mut sig).is_err() || &sig != b"Rar!\x1a\x07\x01\x00" {
+        return Err(bad("not a RAR5 archive"));
+    }
+    let mut info = ServiceInfo { is_rar5: true, ..Default::default() };
+    let mut blocks = Vec::new();
+    let mut main: Option<Block> = None;
+    let mut end: Option<Block> = None;
+    let mut pos = 8u64;
+    loop {
+        if pos >= file_len {
+            break;
+        }
+        let mut prefix = [0u8; 14];
+        let want = ((file_len - pos).min(14)) as usize;
+        read_exact_at(&mut f, pos, &mut prefix[..want])
+            .map_err(|_| bad("truncated RAR5 archive (bad block header)"))?;
+        if want < 5 {
+            return Err(bad("truncated RAR5 archive (bad block header)"));
+        }
+        let stored_crc = u32::from_le_bytes(prefix[..4].try_into().unwrap());
+        let mut p = 4usize;
+        let hsize = vint(&prefix[..want], &mut p)
+            .ok_or_else(|| bad("corrupt RAR5 header size"))?;
+        if hsize > 2 * 1024 * 1024 {
+            return Err(bad("corrupt RAR5 archive (implausible header size)"));
+        }
+        let header_start = pos + p as u64;
+        let header_end = header_start + hsize;
+        if header_end > file_len {
+            return Err(bad("truncated RAR5 archive (header past EOF)"));
+        }
+        let mut header = vec![0u8; hsize as usize];
+        read_exact_at(&mut f, header_start, &mut header)?;
+        let mut crc_input = prefix[4..p].to_vec();
+        crc_input.extend_from_slice(&header);
+        if crc32(&crc_input) != stored_crc {
+            return Err(bad(&format!(
+                "corrupt RAR5 header CRC at offset {pos}; repair the archive first"
+            )));
+        }
+        let mut hp = 0usize;
+        let htype = vint(&header, &mut hp).ok_or_else(|| bad("corrupt RAR5 header"))?;
+        let hflags = vint(&header, &mut hp).ok_or_else(|| bad("corrupt RAR5 header"))?;
+        let extra_size = if hflags & 0x0001 != 0 {
+            vint(&header, &mut hp).ok_or_else(|| bad("corrupt RAR5 header"))? as usize
+        } else {
+            0
+        };
+        let data_size = if hflags & 0x0002 != 0 {
+            vint(&header, &mut hp).ok_or_else(|| bad("corrupt RAR5 header"))?
+        } else {
+            0
+        };
+        if extra_size > header.len().saturating_sub(hp) {
+            return Err(bad("corrupt RAR5 extra area"));
+        }
+        let body_end = header.len() - extra_size;
+        let body = header[hp..body_end].to_vec();
+        let extra = header[body_end..].to_vec();
+        let data_end = header_end + data_size;
+        if data_end > file_len {
+            return Err(bad("truncated RAR5 archive (data past EOF)"));
+        }
+        let name = if htype == 2 || htype == 3 { block_name(&body) } else { None };
+        let block = Block {
+            start: pos,
+            header_end,
+            data_end,
+            htype,
+            hflags,
+            name,
+            extra,
+            body,
+        };
+        match htype {
+            4 => {
+                return Err(bad(
+                    "header-encrypted RAR5 archive (-hp): native quick-open/recovery service blocks need plain headers",
+                ));
+            }
+            1 => {
+                if main.is_some() {
+                    return Err(bad("corrupt RAR5 archive (second main header)"));
+                }
+                let mut bp = 0usize;
+                info.main_flags = vint(&block.body, &mut bp)
+                    .ok_or_else(|| bad("corrupt RAR5 main header"))?;
+                info.volume = info.main_flags & 0x0001 != 0;
+                for (rec_type, rec_body) in extra_records(&block.extra) {
+                    if rec_type == 1 {
+                        let mut rp = 0usize;
+                        if let Some(flags) = vint(rec_body, &mut rp) {
+                            if flags & 0x0001 != 0 {
+                                info.qo_offset = vint(rec_body, &mut rp).unwrap_or(0);
+                            }
+                            if flags & 0x0002 != 0 {
+                                info.rr_offset = vint(rec_body, &mut rp).unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                main = Some(block);
+            }
+            5 => {
+                end = Some(block);
+                pos = data_end;
+                break;
+            }
+            2 | 3 => {
+                if block.htype == 3 && block.name.as_deref() == Some("QO") {
+                    info.qo_present = true;
+                }
+                if block.htype == 3 && block.name.as_deref() == Some("RR") {
+                    for (rec_type, rec_body) in extra_records(&block.extra) {
+                        if rec_type == 7 {
+                            let mut rp = 0usize;
+                            if let Some(pct) = vint(rec_body, &mut rp) {
+                                info.rr_percent = Some(pct as u32);
+                            }
+                        }
+                    }
+                    if info.rr_percent.is_none() {
+                        info.rr_percent = Some(0);
+                    }
+                }
+                if block.htype == 2
+                    && extra_records(&block.extra).iter().any(|(t, _)| *t == 2)
+                {
+                    info.blake_entries += 1;
+                }
+                blocks.push(block);
+            }
+            _ => {
+                // Unknown block type: keep it verbatim on rebuild
+                // only when it asks to be skipped-if-unknown;
+                // otherwise refuse rather than guess.
+                if hflags & 0x0004 == 0 {
+                    return Err(bad(&format!(
+                        "RAR5 block type {htype} is not understood; cannot rebuild service blocks"
+                    )));
+                }
+                blocks.push(block);
+            }
+        }
+        if data_end <= pos {
+            return Err(bad("corrupt RAR5 archive (block does not advance)"));
+        }
+        pos = data_end;
+    }
+    let main = main.ok_or_else(|| bad("corrupt RAR5 archive (no main header)"))?;
+    Ok(Scan { blocks, main, end, trailing_start: pos, info })
+}
+
+/// Best-effort service summary for info/display; never errors.
+pub fn service_info(path: &Path) -> ServiceInfo {
+    // Header-encrypted archives still deserve the flag: scan()
+    // errors on the encryption header, so probe the signature and
+    // first block type directly.
+    match scan(path) {
+        Ok(s) => s.info,
+        Err(_) => {
+            let mut info = ServiceInfo::default();
+            if let Ok(mut f) = File::open(path) {
+                let mut sig = [0u8; 8];
+                if f.read_exact(&mut sig).is_ok() && &sig == b"Rar!\x1a\x07\x01\x00" {
+                    info.is_rar5 = true;
+                    let mut prefix = [0u8; 14];
+                    if let Ok(n) = f.read(&mut prefix) {
+                        let mut p = 4usize;
+                        if vint(&prefix[..n], &mut p).is_some() {
+                            // Header data follows the size vint; the
+                            // type is its first vint. Re-read it.
+                            let mut head = [0u8; 16];
+                            if f.seek(SeekFrom::Start(8 + p as u64)).is_ok()
+                                && f.read(&mut head).is_ok()
+                            {
+                                let mut hp = 0usize;
+                                if vint(&head, &mut hp) == Some(4) {
+                                    info.header_encrypted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            info
+        }
+    }
+}
+
+/// BLAKE2sp digests of file headers in archive order (None where
+/// the entry uses CRC32), for listing display.
+pub fn blake_hashes(path: &Path) -> Vec<Option<[u8; 32]>> {
+    let Ok(s) = scan(path) else { return Vec::new() };
+    s.blocks
+        .iter()
+        .filter(|b| b.htype == 2)
+        .map(|b| {
+            for (rec_type, rec_body) in extra_records(&b.extra) {
+                if rec_type == 2 {
+                    let mut rp = 0usize;
+                    if vint(rec_body, &mut rp) == Some(0) && rec_body.len() >= rp + 32 {
+                        let mut digest = [0u8; 32];
+                        digest.copy_from_slice(&rec_body[rp..rp + 32]);
+                        return Some(digest);
+                    }
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+// ----------------------------------------------------------------
+// Quick-open data
+// ----------------------------------------------------------------
+
+/// Build QO data caching `headers` ((archive position, header
+/// block bytes) in archive order) for a QO header at `qo_pos`.
+pub fn build_qo_data(headers: &[(u64, Vec<u8>)], qo_pos: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (pos, header) in headers {
+        let mut body = Vec::with_capacity(header.len() + 16);
+        crate::write_vint(&mut body, 0); // flags
+        crate::write_vint(&mut body, qo_pos.saturating_sub(*pos));
+        crate::write_vint(&mut body, header.len() as u64);
+        body.extend_from_slice(header);
+        let mut size_field = Vec::new();
+        crate::write_vint(&mut size_field, body.len() as u64);
+        let mut crc_input = size_field.clone();
+        crc_input.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&crc_input).to_le_bytes());
+        out.extend_from_slice(&size_field);
+        out.extend_from_slice(&body);
+    }
+    out
+}
+
+/// Parse QO data; returns (archive position, header block bytes)
+/// in archive order. Any structural or CRC problem yields None:
+/// listing then falls back to walking the real headers, exactly
+/// like a reader without quick-open.
+pub fn parse_qo_data(data: &[u8], qo_pos: u64) -> Option<Vec<(u64, Vec<u8>)>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut last_pos: Option<u64> = None;
+    while pos < data.len() {
+        if data.len() - pos < 7 {
+            return None;
+        }
+        let stored_crc = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+        let mut p = pos + 4;
+        let size = vint(data, &mut p)? as usize;
+        let rec_end = p.checked_add(size)?;
+        if rec_end > data.len() || size == 0 {
+            return None;
+        }
+        if crc32(&data[pos + 4..rec_end]) != stored_crc {
+            return None;
+        }
+        let mut rp = p;
+        let _flags = vint(data, &mut rp)?;
+        let offset = vint(data, &mut rp)?;
+        let header_size = vint(data, &mut rp)? as usize;
+        if header_size > 2 * 1024 * 1024 || rp + header_size != rec_end {
+            return None;
+        }
+        let header = data[rp..rec_end].to_vec();
+        // Cached header must itself carry a valid header CRC.
+        if header.len() < 5 {
+            return None;
+        }
+        let hcrc = u32::from_le_bytes(header[..4].try_into().unwrap());
+        if crc32(&header[4..]) != hcrc {
+            return None;
+        }
+        let arc_pos = qo_pos.checked_sub(offset)?;
+        if last_pos.is_some_and(|last| arc_pos <= last) {
+            return None; // positions must increase in archive order
+        }
+        last_pos = Some(arc_pos);
+        out.push((arc_pos, header));
+        pos = rec_end;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QoEntry {
+    pub name: String,
+    pub size: u64,
+    pub packed: u64,
+    pub is_dir: bool,
+    pub mtime: i64,
+    pub attr: u32,
+    pub crc: Option<u32>,
+    pub blake2: Option<[u8; 32]>,
+    pub link_target: Option<String>,
+    pub hard_link: bool,
+    pub ctime: i64,
+    pub atime: i64,
+}
+
+/// Decode one cached file header block into a listing entry.
+/// Service headers return None (not listed).
+fn decode_cached_header(header: &[u8]) -> Option<Option<QoEntry>> {
+    let mut p = 4usize;
+    let hsize = vint(header, &mut p)? as usize;
+    if p + hsize != header.len() {
+        return None;
+    }
+    let h = &header[p..];
+    let mut hp = 0usize;
+    let htype = vint(h, &mut hp)?;
+    let hflags = vint(h, &mut hp)?;
+    let extra_size = if hflags & 0x0001 != 0 { vint(h, &mut hp)? as usize } else { 0 };
+    let data_size = if hflags & 0x0002 != 0 { vint(h, &mut hp)? } else { 0 };
+    if extra_size > h.len().saturating_sub(hp) {
+        return None;
+    }
+    let body = &h[hp..h.len() - extra_size];
+    let extra = &h[h.len() - extra_size..];
+    if htype != 2 {
+        return Some(None);
+    }
+    let mut fp = 0usize;
+    let file_flags = vint(body, &mut fp)?;
+    let unpacked = vint(body, &mut fp)?;
+    let attr = vint(body, &mut fp)? as u32;
+    let mut mtime = 0i64;
+    if file_flags & 0x0002 != 0 {
+        mtime = u32::from_le_bytes(body.get(fp..fp + 4)?.try_into().unwrap()) as i64;
+        fp += 4;
+    }
+    let mut crc = None;
+    if file_flags & 0x0004 != 0 {
+        crc = Some(u32::from_le_bytes(body.get(fp..fp + 4)?.try_into().unwrap()));
+        fp += 4;
+    }
+    vint(body, &mut fp)?; // compression info
+    vint(body, &mut fp)?; // host OS
+    let name_len = vint(body, &mut fp)? as usize;
+    let name_bytes = body.get(fp..fp + name_len)?;
+    let name = crate::decode_raw_name(name_bytes).replace('\\', "/");
+    let mut entry = QoEntry {
+        name,
+        size: unpacked,
+        packed: data_size,
+        is_dir: file_flags & 0x0001 != 0,
+        mtime,
+        attr,
+        crc,
+        blake2: None,
+        link_target: None,
+        hard_link: false,
+        ctime: 0,
+        atime: 0,
+    };
+    for (rec_type, rec_body) in extra_records(extra) {
+        let mut rp = 0usize;
+        match rec_type {
+            2 => {
+                if vint(rec_body, &mut rp) == Some(0) && rec_body.len() >= rp + 32 {
+                    let mut digest = [0u8; 32];
+                    digest.copy_from_slice(&rec_body[rp..rp + 32]);
+                    entry.blake2 = Some(digest);
+                    entry.crc = None;
+                }
+            }
+            3 => {
+                // Time record, in the flag layout this writer
+                // emits and rar5_entry_times reads (bit3 Unix,
+                // bits 0/1/2 = m/c/a present), so QO listing and
+                // header-walk listing agree.
+                if let Some(flags) = vint(rec_body, &mut rp) {
+                    let (unix, m_bit, c_bit, a_bit) = (flags & 0x08 != 0, 0x01, 0x02, 0x04);
+                    let take = |bit: u64, rp: &mut usize| -> i64 {
+                        if flags & bit == 0 {
+                            return 0;
+                        }
+                        if unix {
+                            match rec_body.get(*rp..*rp + 4) {
+                                Some(b) => {
+                                    *rp += 4;
+                                    u32::from_le_bytes(b.try_into().unwrap()) as i64
+                                }
+                                None => 0,
+                            }
+                        } else {
+                            match rec_body.get(*rp..*rp + 8) {
+                                Some(b) => {
+                                    *rp += 8;
+                                    let raw = u64::from_le_bytes(b.try_into().unwrap());
+                                    ((raw / 10_000_000).saturating_sub(11644473600)) as i64
+                                }
+                                None => 0,
+                            }
+                        }
+                    };
+                    let m = take(m_bit, &mut rp);
+                    if m != 0 {
+                        entry.mtime = m;
+                    }
+                    entry.ctime = take(c_bit, &mut rp);
+                    entry.atime = take(a_bit, &mut rp);
+                }
+            }
+            5 => {
+                if let (Some(redir_type), Some(_flags), Some(len)) = (
+                    vint(rec_body, &mut rp),
+                    vint(rec_body, &mut rp),
+                    vint(rec_body, &mut rp),
+                ) {
+                    if let Some(bytes) = rec_body.get(rp..rp + len as usize) {
+                        entry.link_target = Some(crate::decode_raw_name(bytes));
+                        entry.hard_link = redir_type == 4;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Some(entry))
+}
+
+/// Listing entries from the quick-open record, when the locator
+/// points at a valid QO block. This mirrors the extraction
+/// reader, which also trusts QO when the locator is present, so
+/// listing and extraction cannot disagree about names.
+pub fn qo_entries(path: &Path) -> Option<Vec<QoEntry>> {
+    let s = scan(path).ok()?;
+    if s.info.qo_offset == 0 {
+        return None;
+    }
+    let qo_pos = s.main.start + s.info.qo_offset;
+    let qo = s.blocks.iter().find(|b| {
+        b.start == qo_pos && b.htype == 3 && b.name.as_deref() == Some("QO")
+    })?;
+    let data_len = qo.data_end - qo.header_end;
+    if data_len > 512 * 1024 * 1024 {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let mut data = vec![0u8; data_len as usize];
+    read_exact_at(&mut f, qo.header_end, &mut data).ok()?;
+    // Encrypted QO data (encryption extra record) is not decoded
+    // here; fall back to the normal listing path.
+    if extra_records(&qo.extra).iter().any(|(t, _)| *t == 1) {
+        return None;
+    }
+    let cached = parse_qo_data(&data, qo_pos)?;
+    let mut entries = Vec::new();
+    for (_, header) in &cached {
+        match decode_cached_header(header)? {
+            Some(entry) => entries.push(entry),
+            None => {}
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+// ----------------------------------------------------------------
+// Archive rebuild with QO / RR / comment / lock changes
+// ----------------------------------------------------------------
+
+#[derive(Default, Clone, Debug)]
+pub struct ServicePlan {
+    /// None = preserve existing QO presence, Some = set/remove.
+    pub qo: Option<bool>,
+    /// None = preserve existing RR, Some(None) = remove,
+    /// Some(Some(pct)) = add/replace at pct percent.
+    pub rr: Option<Option<u32>>,
+    /// None = preserve comment, Some(None) = remove,
+    /// Some(Some(text)) = set.
+    pub comment: Option<Option<String>>,
+    /// None = preserve lock flag, Some = set/clear.
+    pub lock: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+pub struct ServiceOutcome {
+    pub qo: bool,
+    pub rr_percent: Option<u32>,
+    pub rr_data_len: u64,
+    pub protected_len: u64,
+}
+
+fn write_vint_padded(out: &mut Vec<u8>, mut val: u64, width: usize) {
+    for i in 0..width {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if i + 1 < width {
+            b |= 0x80;
+        }
+        out.push(b);
+    }
+    debug_assert_eq!(val, 0, "value does not fit reserved vint slot");
+}
+
+fn vint_width(val: u64) -> usize {
+    let mut width = 1;
+    let mut v = val >> 7;
+    while v != 0 {
+        width += 1;
+        v >>= 7;
+    }
+    width
+}
+
+/// Service header block (type 3, stored data) in the form the
+/// original writes for QO/RR: file flags 0, attributes 0,
+/// compression info 0 as a two-byte vint, host OS Unix.
+/// `extra` is the extra area (RR percent record), `hflags` the
+/// common header flags (data area bit added here).
+fn service_header(name: &str, data_len: u64, extra: &[u8], skip_if_unknown: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    crate::write_vint(&mut body, 0); // file flags
+    crate::write_vint(&mut body, data_len); // unpacked size
+    crate::write_vint(&mut body, 0); // attributes
+    write_vint_padded(&mut body, 0, 2); // compression info: store
+    crate::write_vint(&mut body, 1); // host OS: Unix
+    crate::write_vint(&mut body, name.len() as u64);
+    body.extend_from_slice(name.as_bytes());
+    let hflags = 0x0002
+        | if extra.is_empty() { 0 } else { 0x0001 }
+        | if skip_if_unknown { 0x0004 } else { 0 };
+    crate::rar5_block(3, hflags, Some(extra), Some(data_len), &body)
+}
+
+fn rr_header(percent: u32, data_len: u64) -> Vec<u8> {
+    let mut record = Vec::new();
+    crate::write_vint(&mut record, 7); // service data
+    crate::write_vint(&mut record, percent as u64);
+    let mut extra = Vec::new();
+    crate::write_vint(&mut extra, record.len() as u64);
+    extra.extend_from_slice(&record);
+    service_header("RR", data_len, &extra, true)
+}
+
+fn main_header(
+    archive_flags: u64,
+    volume_number: Option<u64>,
+    preserved_extra: &[u8],
+    qo_slot: Option<(usize, u64)>, // (width, offset)
+    rr_slot: Option<(usize, u64)>,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    crate::write_vint(&mut body, archive_flags);
+    if let Some(n) = volume_number {
+        crate::write_vint(&mut body, n);
+    }
+    let mut extra = Vec::new();
+    if qo_slot.is_some() || rr_slot.is_some() {
+        let mut record = Vec::new();
+        crate::write_vint(&mut record, 1); // locator
+        let flags = (if qo_slot.is_some() { 0x0001 } else { 0 })
+            | (if rr_slot.is_some() { 0x0002 } else { 0 });
+        crate::write_vint(&mut record, flags);
+        if let Some((width, offset)) = qo_slot {
+            write_vint_padded(&mut record, offset, width);
+        }
+        if let Some((width, offset)) = rr_slot {
+            write_vint_padded(&mut record, offset, width);
+        }
+        crate::write_vint(&mut extra, record.len() as u64);
+        extra.extend_from_slice(&record);
+    }
+    extra.extend_from_slice(preserved_extra);
+    let hflags = if extra.is_empty() { 0 } else { 0x0001 | 0x0004 };
+    crate::rar5_block(1, hflags, Some(&extra), None, &body)
+}
+
+/// Rebuild a plain-header RAR5 archive applying `plan`, streaming
+/// block data (never loading the archive). Existing QO/RR blocks
+/// are dropped and regenerated as the plan dictates, so offsets
+/// and parity always match the bytes actually written. Trailing
+/// bytes after the end header (e.g. a signature trailer) are
+/// copied verbatim; callers that cannot tolerate that check
+/// before calling.
+pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
+    let s = scan(path)?;
+    if s.info.volume {
+        return Err(bad(
+            "native quick-open/recovery service blocks are per-volume in a volume set; this rebuild handles single-volume RAR5 archives (use rv for recovery volumes)",
+        ));
+    }
+    let want_qo = plan.qo.unwrap_or(s.info.qo_present);
+    let want_rr: Option<u32> = match &plan.rr {
+        None => s.info.rr_percent.filter(|&p| p > 0),
+        Some(inner) => *inner,
+    };
+    if let Some(pct) = want_rr {
+        if !(1..=1000).contains(&pct) {
+            return Err(bad("recovery record percent must be 1-1000"));
+        }
+    }
+    // Blocks to copy: everything except old QO/RR, and except the
+    // old comment when the plan replaces/removes it.
+    let copied: Vec<&Block> = s
+        .blocks
+        .iter()
+        .filter(|b| {
+            let name = b.name.as_deref();
+            if b.htype == 3 && (name == Some("QO") || name == Some("RR")) {
+                return false;
+            }
+            if plan.comment.is_some() && b.htype == 3 && name == Some("CMT") {
+                return false;
+            }
+            true
+        })
+        .collect();
+    let comment_block: Option<Vec<u8>> = match &plan.comment {
+        Some(Some(text)) if !text.is_empty() => {
+            let mut block = crate::rar5_service_header("CMT", text.as_bytes());
+            block.extend_from_slice(text.as_bytes());
+            Some(block)
+        }
+        _ => None,
+    };
+    // Main header fields to preserve.
+    let mut archive_flags = s.info.main_flags & !0x0008; // protect bit re-derived
+    if want_rr.is_some() {
+        archive_flags |= 0x0008;
+    }
+    if let Some(lock) = plan.lock {
+        if lock {
+            archive_flags |= 0x0010;
+        } else {
+            archive_flags &= !0x0010;
+        }
+    }
+    let volume_number = if s.info.main_flags & 0x0002 != 0 {
+        let mut bp = 0usize;
+        vint(&s.main.body, &mut bp);
+        vint(&s.main.body, &mut bp)
+    } else {
+        None
+    };
+    // Preserve non-locator main extra records (metadata) verbatim.
+    let mut preserved_extra = Vec::new();
+    {
+        let mut ep = 0usize;
+        while ep < s.main.extra.len() {
+            let rec_start = ep;
+            let Some(rec_size) = vint(&s.main.extra, &mut ep) else { break };
+            let rec_end = ep.saturating_add(rec_size as usize);
+            if rec_end > s.main.extra.len() {
+                break;
+            }
+            let mut rp = ep;
+            if vint(&s.main.extra, &mut rp) != Some(1) {
+                preserved_extra.extend_from_slice(&s.main.extra[rec_start..rec_end]);
+            }
+            ep = rec_end;
+        }
+    }
+    let copied_len: u64 = copied.iter().map(|b| b.data_end - b.start).sum::<u64>()
+        + comment_block.as_ref().map_or(0, |b| b.len() as u64);
+    // Fixed-point layout: main header size depends on locator slot
+    // widths, QO data size on the QO position, RR size on the
+    // protected length. Iterate widths (at least 4, as the
+    // original reserves) until stable.
+    let mut qo_width = 4usize;
+    let mut rr_width = 4usize;
+    let (main_len, qo_pos, qo_data, rr_pos, layout) = loop {
+        let main = main_header(
+            archive_flags,
+            volume_number,
+            &preserved_extra,
+            want_qo.then_some((qo_width, 0)),
+            want_rr.map(|_| (rr_width, 0)),
+        );
+        let main_len = main.len() as u64;
+        let after_blocks = 8 + main_len + copied_len;
+        // Header positions in the new archive, for QO caching.
+        let mut cursor = 8 + main_len;
+        let mut cached: Vec<(u64, Vec<u8>)> = Vec::new();
+        if let Some(block) = &comment_block {
+            if want_qo {
+                let header_len = block.len() - match &plan.comment {
+                    Some(Some(text)) => text.len(),
+                    _ => 0,
+                };
+                cached.push((cursor, block[..header_len].to_vec()));
+            }
+            cursor += block.len() as u64;
+        }
+        // Copied header bytes are read from the source below when
+        // actually building QO data; here only lengths matter for
+        // the fixed point, but offsets inside QO records change
+        // its size, so build it for real each iteration.
+        let mut src = File::open(path)?;
+        for b in &copied {
+            if want_qo && (b.htype == 2 || b.htype == 3) {
+                let mut header = vec![0u8; (b.header_end - b.start) as usize];
+                read_exact_at(&mut src, b.start, &mut header)?;
+                cached.push((cursor, header));
+            }
+            cursor += b.data_end - b.start;
+        }
+        debug_assert_eq!(cursor, after_blocks);
+        let qo_pos = after_blocks;
+        let qo_data = if want_qo { build_qo_data(&cached, qo_pos) } else { Vec::new() };
+        let qo_block_len = if want_qo {
+            service_header("QO", qo_data.len() as u64, &[], true).len() as u64
+                + qo_data.len() as u64
+        } else {
+            0
+        };
+        let rr_pos = qo_pos + qo_block_len;
+        let layout = match want_rr {
+            Some(pct) => Some(RrLayout::new(rr_pos, pct)?),
+            None => None,
+        };
+        let need_qo = if want_qo { vint_width(qo_pos - 8).max(4) } else { qo_width };
+        let need_rr = if want_rr.is_some() {
+            vint_width(rr_pos - 8).max(4)
+        } else {
+            rr_width
+        };
+        if need_qo == qo_width && need_rr == rr_width {
+            break (main_len, qo_pos, qo_data, rr_pos, layout);
+        }
+        qo_width = need_qo;
+        rr_width = need_rr;
+    };
+    let _ = main_len;
+    let main = main_header(
+        archive_flags,
+        volume_number,
+        &preserved_extra,
+        want_qo.then_some((qo_width, qo_pos - 8)),
+        want_rr.map(|_| (rr_width, rr_pos - 8)),
+    );
+    let file_len = fs::metadata(path)?.len();
+    let (tmp, tmp_file) = sibling_temp_file(path)?;
+    let result = (|| -> io::Result<ServiceOutcome> {
+        let mut out = io::BufWriter::new(tmp_file);
+        out.write_all(b"Rar!\x1a\x07\x01\x00")?;
+        out.write_all(&main)?;
+        if let Some(block) = &comment_block {
+            out.write_all(block)?;
+        }
+        let mut src = File::open(path)?;
+        for b in &copied {
+            check_cancel()?;
+            src.seek(SeekFrom::Start(b.start))?;
+            crate::copy_cancel(&mut Read::by_ref(&mut src).take(b.data_end - b.start), &mut out)?;
+        }
+        if want_qo {
+            out.write_all(&service_header("QO", qo_data.len() as u64, &[], true))?;
+            out.write_all(&qo_data)?;
+        }
+        let mut outcome = ServiceOutcome {
+            qo: want_qo,
+            rr_percent: want_rr,
+            rr_data_len: 0,
+            protected_len: rr_pos,
+        };
+        if let (Some(pct), Some(layout)) = (want_rr, layout) {
+            out.write_all(&rr_header(pct, layout.data_len()))?;
+            out.flush()?;
+            // Parity is computed over the bytes just written
+            // (signature through QO), read back from the temp file.
+            let mut written = File::open(&tmp)?;
+            let mut id_bytes = [0u8; 8];
+            getrandom::fill(&mut id_bytes).map_err(io::Error::other)?;
+            let archive_id = u64::from_le_bytes(id_bytes);
+            write_rr_data(&mut written, &layout, archive_id, &mut out)?;
+            outcome.rr_data_len = layout.data_len();
+        }
+        // End header (next-volume flag clear: single volume).
+        let mut end_body = Vec::new();
+        crate::write_vint(&mut end_body, 0);
+        out.write_all(&crate::rar5_block(5, 0, None, None, &end_body))?;
+        // Trailing bytes after the old end header, verbatim.
+        if s.trailing_start < file_len {
+            src.seek(SeekFrom::Start(s.trailing_start))?;
+            crate::copy_cancel(
+                &mut Read::by_ref(&mut src).take(file_len - s.trailing_start),
+                &mut out,
+            )?;
+        }
+        out.flush()?;
+        Ok(outcome)
+    })();
+    match result {
+        Ok(outcome) => {
+            fs::rename(&tmp, path)?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// Recovery-record repair
+// ----------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct RepairOutcome {
+    /// Piece ranges that had damaged data sectors rebuilt.
+    pub repaired_ranges: usize,
+    pub damaged_sectors: usize,
+    /// Piece ranges with no surviving parity record: their data
+    /// sectors could not be verified against sector CRCs.
+    pub unverified_ranges: usize,
+    pub percent: u32,
+}
+
+struct RrRecord {
+    parity_index: usize,
+    offset: u64,
+    piece_len: usize,
+    sector_crcs: Vec<u64>,
+    parity_pos: u64, // file position of the parity piece
+}
+
+/// Try to repair `path` from its native RR block, writing the
+/// repaired archive to `out_path` (which must not be `path`).
+/// Returns Ok(None) when there is no usable native RR (caller
+/// falls back to salvage); Err when RR exists but damage exceeds
+/// parity or the record is inconsistent.
+pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcome>> {
+    // The scan itself may fail on the damage we are meant to fix
+    // (bad header CRC, truncated data). Locate RR through the
+    // locator when possible, else by scanning for the RR header
+    // name pattern is unreliable; a failed scan with no locator
+    // means salvage is the honest fallback.
+    let (rr_block, percent) = match locate_rr(path) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let data_len = rr_block.data_end - rr_block.header_end;
+    if rr_block.header_end > file_len || data_len == 0 {
+        return Ok(None);
+    }
+    // Parse records. Records whose own CRC-64 fails are dropped:
+    // a partially damaged recovery record stays usable.
+    let mut records: Vec<RrRecord> = Vec::new();
+    let mut layout: Option<RrLayout> = None;
+    let mut pos = rr_block.header_end;
+    let data_end = rr_block.data_end.min(file_len);
+    while pos + 72 <= data_end {
+        let mut head = [0u8; 72];
+        if read_exact_at(&mut f, pos, &mut head).is_err() {
+            break;
+        }
+        if &head[0..4] != b"{RB}" {
+            break;
+        }
+        let record_size = u32::from_le_bytes(head[12..16].try_into().unwrap()) as u64;
+        let header_size = u32::from_le_bytes(head[16..20].try_into().unwrap()) as u64;
+        if record_size < header_size || header_size < 72 || pos + record_size > data_end {
+            break;
+        }
+        let nd = u16::from_le_bytes(head[58..60].try_into().unwrap()) as usize;
+        let np = u16::from_le_bytes(head[60..62].try_into().unwrap()) as usize;
+        let index = u16::from_le_bytes(head[62..64].try_into().unwrap()) as usize;
+        if nd == 0 || nd > 200 || np == 0 || index >= np || header_size != 72 + 8 * nd as u64 {
+            break;
+        }
+        let protected = u64::from_le_bytes(head[34..42].try_into().unwrap());
+        let sector_size = u64::from_le_bytes(head[42..50].try_into().unwrap());
+        let offset = u64::from_le_bytes(head[22..30].try_into().unwrap());
+        // Verify record CRC-64 over header tail + parity piece,
+        // streamed.
+        let stored_crc = u64::from_le_bytes(head[4..12].try_into().unwrap());
+        let mut state = crc64_update(!0, &head[12..]);
+        let mut rest = record_size - 72;
+        let mut rpos = pos + 72;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut crc_ok = true;
+        while rest > 0 {
+            let want = (rest.min(buf.len() as u64)) as usize;
+            if read_exact_at(&mut f, rpos, &mut buf[..want]).is_err() {
+                crc_ok = false;
+                break;
+            }
+            state = crc64_update(state, &buf[..want]);
+            rpos += want as u64;
+            rest -= want as u64;
+        }
+        if crc_ok && (state ^ !0) == stored_crc {
+            let mut crc_bytes = vec![0u8; 8 * nd];
+            read_exact_at(&mut f, pos + 64, &mut crc_bytes)?;
+            let sector_crcs = crc_bytes
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let this = RrLayout {
+                protected,
+                nd,
+                sector_size,
+                np,
+                percent,
+            };
+            match layout {
+                None => layout = Some(this),
+                Some(l) => {
+                    if l.protected != protected || l.nd != nd || l.sector_size != sector_size {
+                        return Err(bad(
+                            "recovery record is inconsistent (mixed sector geometry); cannot repair from it",
+                        ));
+                    }
+                }
+            }
+            records.push(RrRecord {
+                parity_index: index,
+                offset,
+                piece_len: (record_size - header_size) as usize,
+                sector_crcs,
+                parity_pos: pos + header_size,
+            });
+        }
+        pos += record_size;
+    }
+    let Some(layout) = layout else {
+        return Ok(None);
+    };
+    if layout.protected != rr_block.start {
+        // Protected region must end where the RR header starts;
+        // anything else means the record belongs to other bytes
+        // (e.g. archive was edited after protecting).
+        return Err(bad(
+            "recovery record does not match this archive (protected length differs); it was probably edited after protecting",
+        ));
+    }
+    // Group records by piece offset; repair range by range.
+    let mut offsets: Vec<u64> = records.iter().map(|r| r.offset).collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+    // Repaired protected bytes go to a temp file first; only a
+    // fully repaired archive replaces the output.
+    let (tmp, tmp_file) = sibling_temp_file(out_path)?;
+    let result = (|| -> io::Result<RepairOutcome> {
+        let mut out = io::BufWriter::new(tmp_file);
+        // Start from a verbatim copy of the protected region
+        // (zero-padded if truncated), then patch damaged ranges.
+        let mut src = File::open(path)?;
+        let mut remaining = layout.protected;
+        let mut buf = vec![0u8; 256 * 1024];
+        while remaining > 0 {
+            let want = (remaining.min(buf.len() as u64)) as usize;
+            let avail = file_len.saturating_sub(layout.protected - remaining);
+            let read_want = (want as u64).min(avail) as usize;
+            buf[..want].fill(0);
+            if read_want > 0 {
+                src.seek(SeekFrom::Start(layout.protected - remaining))?;
+                src.read_exact(&mut buf[..read_want])?;
+            }
+            out.write_all(&buf[..want])?;
+            remaining -= want as u64;
+        }
+        out.flush()?;
+        drop(out);
+        let mut repaired_ranges = 0usize;
+        let mut damaged_sectors = 0usize;
+        let expected_pieces = layout.sector_size.div_ceil(65536) as usize;
+        let unverified_ranges = expected_pieces.saturating_sub(offsets.len());
+        let mut cache = CoeffCache::default();
+        let mut patch = fs::OpenOptions::new().read(true).write(true).open(&tmp)?;
+        for &offset in &offsets {
+            check_cancel()?;
+            // One record per parity index (duplicates carry no
+            // extra information and would singularize the matrix).
+            let mut seen = std::collections::HashSet::new();
+            let range_records: Vec<&RrRecord> = records
+                .iter()
+                .filter(|r| r.offset == offset && seen.insert(r.parity_index))
+                .collect();
+            let piece_len = range_records[0].piece_len;
+            if range_records.iter().any(|r| r.piece_len != piece_len) {
+                return Err(bad("recovery record is inconsistent (piece lengths differ)"));
+            }
+            // Load data sector slices and find the damaged ones by
+            // sector CRC. A sector slice past EOF reads as zeros
+            // and will mismatch unless it really was zeros.
+            let mut slices: Vec<Vec<u8>> = Vec::with_capacity(layout.nd);
+            let mut bad_sectors: Vec<usize> = Vec::new();
+            for j in 0..layout.nd {
+                let start = j as u64 * layout.sector_size + offset;
+                let mut slice = vec![0u8; piece_len];
+                read_protected(&mut src, start, layout.protected, &mut slice)?;
+                let real = if j + 1 == layout.nd {
+                    let last = layout.protected - (layout.nd as u64 - 1) * layout.sector_size;
+                    if offset >= last {
+                        0
+                    } else {
+                        (last - offset).min(piece_len as u64) as usize
+                    }
+                } else {
+                    piece_len
+                };
+                // CRCs from any record of this range agree; use the
+                // first record's table.
+                if crc64_sector(&slice[..real]) != range_records[0].sector_crcs[j] {
+                    bad_sectors.push(j);
+                }
+                slices.push(slice);
+            }
+            if bad_sectors.is_empty() {
+                continue;
+            }
+            if bad_sectors.len() > range_records.len() {
+                return Err(bad(&format!(
+                    "damage exceeds the recovery record: {} damaged sector(s) in one range but only {} parity piece(s) survive",
+                    bad_sectors.len(),
+                    range_records.len()
+                )));
+            }
+            // Solve for the damaged sectors. Cauchy submatrices are
+            // nonsingular, so the first k parity rows suffice.
+            let k = bad_sectors.len();
+            let chosen = &range_records[..k];
+            let mut matrix: Vec<Vec<u16>> = chosen
+                .iter()
+                .map(|r| {
+                    bad_sectors
+                        .iter()
+                        .map(|&j| coeff(layout.nd, r.parity_index, j))
+                        .collect()
+                })
+                .collect();
+            let inverse = gf16_invert(&mut matrix).ok_or_else(|| {
+                bad("recovery record parity matrix is singular; cannot repair")
+            })?;
+            // RHS per chosen parity row: parity piece XOR the good
+            // sectors' contribution.
+            let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(k);
+            for r in chosen {
+                let mut piece = vec![0u8; piece_len];
+                read_exact_at(&mut src, r.parity_pos, &mut piece)?;
+                for j in 0..layout.nd {
+                    if bad_sectors.contains(&j) {
+                        continue;
+                    }
+                    let table = cache.table(coeff(layout.nd, r.parity_index, j));
+                    xor_mul(&mut piece, &slices[j], &table);
+                }
+                rhs.push(piece);
+            }
+            // Rebuilt sector = sum over rows of inverse[row][col]
+            // applied per word. Patch only real bytes (the last
+            // sector may end inside this range).
+            for (row, &j) in bad_sectors.iter().enumerate() {
+                let mut rebuilt = vec![0u8; piece_len];
+                for col in 0..k {
+                    let table = cache.table(inverse[row][col]);
+                    xor_mul(&mut rebuilt, &rhs[col], &table);
+                }
+                let start = j as u64 * layout.sector_size + offset;
+                if start < layout.protected {
+                    let write_len =
+                        (piece_len as u64).min(layout.protected - start) as usize;
+                    patch.seek(SeekFrom::Start(start))?;
+                    patch.write_all(&rebuilt[..write_len])?;
+                }
+            }
+            repaired_ranges += 1;
+            damaged_sectors += k;
+        }
+        patch.flush()?;
+        drop(patch);
+        // Append the RR block and end header from the original so
+        // the repaired archive keeps its recovery record.
+        let mut out = fs::OpenOptions::new().append(true).open(&tmp)?;
+        let mut src = File::open(path)?;
+        if rr_block.data_end <= file_len {
+            src.seek(SeekFrom::Start(rr_block.start))?;
+            crate::copy_cancel(
+                &mut Read::by_ref(&mut src).take(rr_block.data_end - rr_block.start),
+                &mut out,
+            )?;
+        }
+        let mut end_body = Vec::new();
+        crate::write_vint(&mut end_body, 0);
+        out.write_all(&crate::rar5_block(5, 0, None, None, &end_body))?;
+        out.flush()?;
+        Ok(RepairOutcome {
+            repaired_ranges,
+            damaged_sectors,
+            unverified_ranges,
+            percent,
+        })
+    })();
+    match result {
+        Ok(outcome) => {
+            fs::rename(&tmp, out_path)?;
+            Ok(Some(outcome))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn xor_mul(dst: &mut [u8], src: &[u8], table: &CoeffTable) {
+    for w in 0..dst.len() / 2 {
+        let word = u16::from_le_bytes([src[w * 2], src[w * 2 + 1]]);
+        if word != 0 {
+            let v = table.mul_word(word);
+            dst[w * 2] ^= (v & 0xff) as u8;
+            dst[w * 2 + 1] ^= (v >> 8) as u8;
+        }
+    }
+}
+
+/// Gauss-Jordan inverse over GF(2^16); None when singular.
+fn gf16_invert(matrix: &mut [Vec<u16>]) -> Option<Vec<Vec<u16>>> {
+    let n = matrix.len();
+    let mut inv: Vec<Vec<u16>> = (0..n)
+        .map(|i| (0..n).map(|j| if i == j { 1 } else { 0 }).collect())
+        .collect();
+    for col in 0..n {
+        let pivot = (col..n).find(|&r| matrix[r][col] != 0)?;
+        matrix.swap(col, pivot);
+        inv.swap(col, pivot);
+        let d = gf16_inv(matrix[col][col]);
+        for j in 0..n {
+            matrix[col][j] = gf16_mul(matrix[col][j], d);
+            inv[col][j] = gf16_mul(inv[col][j], d);
+        }
+        for row in 0..n {
+            if row != col && matrix[row][col] != 0 {
+                let factor = matrix[row][col];
+                for j in 0..n {
+                    matrix[row][j] ^= gf16_mul(factor, matrix[col][j]);
+                    inv[row][j] ^= gf16_mul(factor, inv[col][j]);
+                }
+            }
+        }
+    }
+    Some(inv)
+}
+
+/// Locate the RR block: full scan first; when the scan fails on
+/// damage, fall back to the main-header locator offset and parse
+/// just that header.
+fn locate_rr(path: &Path) -> Option<(Block, u32)> {
+    if let Ok(s) = scan(path) {
+        if let Some(b) = s
+            .blocks
+            .into_iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
+        {
+            return Some((b, s.info.rr_percent.unwrap_or(0)));
+        }
+        return None;
+    }
+    // Damaged archive: read signature + main header manually.
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let mut sig = [0u8; 8];
+    f.read_exact(&mut sig).ok()?;
+    if &sig != b"Rar!\x1a\x07\x01\x00" {
+        return None;
+    }
+    let main = read_block_at(&mut f, 8, file_len)?;
+    if main.htype != 1 {
+        return None;
+    }
+    let mut rr_offset = 0u64;
+    for (rec_type, rec_body) in extra_records(&main.extra) {
+        if rec_type == 1 {
+            let mut rp = 0usize;
+            if let Some(flags) = vint(rec_body, &mut rp) {
+                if flags & 0x0001 != 0 {
+                    vint(rec_body, &mut rp);
+                }
+                if flags & 0x0002 != 0 {
+                    rr_offset = vint(rec_body, &mut rp).unwrap_or(0);
+                }
+            }
+        }
+    }
+    if rr_offset == 0 {
+        return None;
+    }
+    let rr = read_block_at(&mut f, 8 + rr_offset, file_len)?;
+    if rr.htype != 3 || rr.name.as_deref() != Some("RR") {
+        return None;
+    }
+    let mut percent = 0u32;
+    for (rec_type, rec_body) in extra_records(&rr.extra) {
+        if rec_type == 7 {
+            let mut rp = 0usize;
+            percent = vint(rec_body, &mut rp).unwrap_or(0) as u32;
+        }
+    }
+    Some((rr, percent))
+}
+
+fn read_block_at(f: &mut File, pos: u64, file_len: u64) -> Option<Block> {
+    if pos + 5 > file_len {
+        return None;
+    }
+    let mut prefix = [0u8; 14];
+    let want = ((file_len - pos).min(14)) as usize;
+    read_exact_at(f, pos, &mut prefix[..want]).ok()?;
+    let mut p = 4usize;
+    let hsize = vint(&prefix[..want], &mut p)?;
+    if hsize > 2 * 1024 * 1024 {
+        return None;
+    }
+    let header_start = pos + p as u64;
+    let header_end = header_start.checked_add(hsize)?;
+    if header_end > file_len {
+        return None;
+    }
+    let mut header = vec![0u8; hsize as usize];
+    read_exact_at(f, header_start, &mut header).ok()?;
+    let mut hp = 0usize;
+    let htype = vint(&header, &mut hp)?;
+    let hflags = vint(&header, &mut hp)?;
+    let extra_size = if hflags & 0x0001 != 0 { vint(&header, &mut hp)? as usize } else { 0 };
+    let data_size = if hflags & 0x0002 != 0 { vint(&header, &mut hp)? } else { 0 };
+    if extra_size > header.len().saturating_sub(hp) {
+        return None;
+    }
+    let body_end = header.len() - extra_size;
+    let body = header[hp..body_end].to_vec();
+    let extra = header[body_end..].to_vec();
+    let name = if htype == 2 || htype == 3 { block_name(&body) } else { None };
+    Some(Block {
+        start: pos,
+        header_end,
+        data_end: header_end + data_size,
+        htype,
+        hflags,
+        name,
+        extra,
+        body,
+    })
+}
+
+/// True when a native RR block can be located, including on a
+/// damaged archive whose full header scan fails.
+pub fn has_native_rr(path: &Path) -> bool {
+    locate_rr(path).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(digest: &[u8; 32]) -> String {
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn blake2sp_vectors() {
+        // Empty digest matches the value documented in the
+        // vendored UnRAR hash header; the rest cross-checked
+        // against an independent BLAKE2s-parameter construction.
+        assert_eq!(
+            hex(&blake2sp(b"")),
+            "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f"
+        );
+        assert_eq!(
+            hex(&blake2sp(b"abc")),
+            "70f75b58f1fecab821db43c88ad84edde5a52600616cd22517b7bb14d440a7d5"
+        );
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            hex(&blake2sp(&data)),
+            "611f1af6610cdaf674ec2c9178f6376ebe234ef50998a3be3f1fa698fb779274"
+        );
+        // Streaming in odd chunks equals one-shot.
+        let mut h = Blake2sp::new();
+        for chunk in data.chunks(37) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize(), blake2sp(&data));
+        let stripe: Vec<u8> = (0..513u32).map(|i| ((i * 7) % 256) as u8).collect();
+        assert_eq!(
+            hex(&blake2sp(&stripe)),
+            "65e380035328477cef671b0578ae23423a40a839ab75572845f12636a4b5b636"
+        );
+    }
+
+    #[test]
+    fn crc64_xz_check_value() {
+        assert_eq!(crc64_xz(b"123456789"), 0x995D_C9BB_DF19_39FA);
+        // Sector form: zero init, no inversion.
+        assert_eq!(crc64_sector(b""), 0);
+        assert_ne!(crc64_sector(b"123456789"), crc64_xz(b"123456789"));
+    }
+
+    #[test]
+    fn rr_layout_spec_example() {
+        // Published example: P=100149, 1% -> nd=98, S=1022, np=1,
+        // one record of 1878 bytes (856 header + 1022 parity).
+        let layout = RrLayout::new(100_149, 1).unwrap();
+        assert_eq!((layout.nd, layout.sector_size, layout.np), (98, 1022, 1));
+        assert_eq!(layout.header_size(), 856);
+        assert_eq!(layout.data_len(), 1878);
+        // Percent scaling and caps.
+        assert_eq!(RrLayout::new(100_149, 100).unwrap().np, 98);
+        assert_eq!(RrLayout::new(100_149, 1000).unwrap().np, 980);
+        assert_eq!(RrLayout::new(10, 5).unwrap().nd, 1);
+        assert!(RrLayout::new(0, 5).is_err());
+        assert!(RrLayout::new(100, 0).is_err());
+        assert!(RrLayout::new(100, 1001).is_err());
+    }
+
+    #[test]
+    fn gf16_inverse_roundtrip() {
+        for a in [1u16, 2, 3, 0x1234, 0x8000, 0xffff] {
+            assert_eq!(gf16_mul(a, gf16_inv(a)), 1, "a={a:#x}");
+        }
+        assert_eq!(gf16_inv(0), 0);
+    }
+
+    fn synthetic_archive(dir: &Path, name: &str, payload: &[u8]) -> std::path::PathBuf {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        let mut main_body = Vec::new();
+        crate::write_vint(&mut main_body, 0);
+        bytes.extend_from_slice(&crate::rar5_block(1, 0, None, None, &main_body));
+        let mut body = Vec::new();
+        crate::write_vint(&mut body, 0x0004); // CRC present
+        crate::write_vint(&mut body, payload.len() as u64);
+        crate::write_vint(&mut body, 0o100644);
+        body.extend_from_slice(&crc32(payload).to_le_bytes());
+        crate::write_vint(&mut body, 0); // store
+        crate::write_vint(&mut body, 1);
+        crate::write_vint(&mut body, 8);
+        body.extend_from_slice(b"data.bin");
+        bytes.extend_from_slice(&crate::rar5_block(
+            2,
+            0x0002,
+            None,
+            Some(payload.len() as u64),
+            &body,
+        ));
+        bytes.extend_from_slice(payload);
+        let mut end_body = Vec::new();
+        crate::write_vint(&mut end_body, 0);
+        bytes.extend_from_slice(&crate::rar5_block(5, 0, None, None, &end_body));
+        let path = dir.join(name);
+        fs::write(&path, &bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn qo_and_rr_rebuild_repair_roundtrip() {
+        let dir = crate::unique_temp_dir("rustrar-rar5-service-test").unwrap();
+        let payload: Vec<u8> = (0..60_000u32).map(|i| ((i * 31 + i / 7) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "a.rar", &payload);
+        let outcome = rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(true),
+                rr: Some(Some(10)),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        assert!(outcome.qo);
+        assert_eq!(outcome.rr_percent, Some(10));
+        let info = service_info(&path);
+        assert!(info.qo_present && info.qo_offset > 0, "{info:?}");
+        assert_eq!(info.rr_percent, Some(10));
+        assert!(info.rr_offset > info.qo_offset);
+        assert!(info.main_flags & 0x0008 != 0, "protect flag set");
+        // Listing comes from quick-open.
+        let entries = qo_entries(&path).expect("qo entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "data.bin");
+        assert_eq!(entries[0].size, payload.len() as u64);
+        assert_eq!(entries[0].crc, Some(crc32(&payload)));
+        let intact = fs::read(&path).unwrap();
+        // Corrupt a 2000-byte span inside the file data: several
+        // data sectors in one piece range, within 10% parity.
+        let mut damaged = intact.clone();
+        let start = damaged.len() / 3;
+        for b in &mut damaged[start..start + 2000] {
+            *b ^= 0xff;
+        }
+        fs::write(&path, &damaged).unwrap();
+        let repaired = dir.join("fixed.rar");
+        let outcome = repair_rr(&path, &repaired).unwrap().expect("rr repair");
+        assert!(outcome.damaged_sectors > 0);
+        assert_eq!(fs::read(&repaired).unwrap(), intact);
+        // Damage beyond parity is an error, not a silent salvage.
+        let mut wrecked = intact.clone();
+        let half = wrecked.len() / 2;
+        for b in &mut wrecked[100..half] {
+            *b ^= 0xa5;
+        }
+        fs::write(&path, &wrecked).unwrap();
+        assert!(repair_rr(&path, &dir.join("nope.rar")).is_err());
+        // Removing RR keeps QO; removing QO keeps nothing stale.
+        fs::write(&path, &intact).unwrap();
+        rebuild(
+            &path,
+            &ServicePlan { qo: None, rr: Some(None), comment: None, lock: None },
+        )
+        .unwrap();
+        let info = service_info(&path);
+        assert!(info.qo_present);
+        assert_eq!(info.rr_percent, None);
+        assert!(info.main_flags & 0x0008 == 0);
+        assert!(qo_entries(&path).is_some());
+        rebuild(
+            &path,
+            &ServicePlan { qo: Some(false), rr: None, comment: None, lock: None },
+        )
+        .unwrap();
+        let info = service_info(&path);
+        assert!(!info.qo_present && info.qo_offset == 0);
+        assert!(qo_entries(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qo_data_rejects_tampering() {
+        let header = crate::rar5_block(2, 0x0002, None, Some(0), &[0, 0, 0, 0, 1, 1, b'x']);
+        let data = build_qo_data(&[(100, header)], 500);
+        assert!(parse_qo_data(&data, 500).is_some());
+        let mut bad = data.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(parse_qo_data(&bad, 500).is_none());
+    }
+}

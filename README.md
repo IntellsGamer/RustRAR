@@ -100,11 +100,23 @@ local file headers even with a destroyed central directory.
 
 ## Recovery record
 
+RAR5 archives get the native recovery record: `rustrar protect
+<archive.rar> [percent]`, `-rr[N]` on create, or `rr[N]`/`ch -rr[N]`
+writes the `RR` service block (Reed-Solomon parity over GF(2^16),
+main-header protect flag + locator offset) before the end header,
+the same structure other RAR tools repair from. `-qo` adds the
+quick-open `QO` service block (cached headers + locator) that
+listing and extraction use; `-htb` stores BLAKE2sp file hashes
+instead of CRC32, verified on test/extract. `repair`/`rc` rebuild
+damaged sectors from the native record, including from a partially
+damaged record; `rr0` removes it.
+
 `rustrar protect <archive.zip> [percent]` (default 5%) appends an
 XOR-parity recovery record after the ZIP end-of-central-directory,
 RustRAR-style. The original ZIP bytes are untouched; RustRAR treats the
 record as a trailer and still opens the archive normally (other tools
-may warn about trailing data).
+may warn about trailing data). RAR4, header-encrypted and volume
+RAR archives keep this trailer form, labeled as such.
 
 Trailer format: parity blocks, then per-block CRC32s, then a 64-byte
 footer (magic `RUSTAR-RECOVERY!`, version, percent, original length,
