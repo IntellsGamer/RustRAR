@@ -1691,8 +1691,13 @@ impl App {
         if self.busy() {
             return;
         }
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("Archives", &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"]);
+        let mut dialog = rfd::FileDialog::new().add_filter(
+            "Archives",
+            &[
+                "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "cab", "arj", "lzh", "lha",
+                "lz", "uue", "uu", "z", "iso",
+            ],
+        );
         if let Some(dir) = &self.browse_dir {
             dialog = dialog.set_directory(dir);
         }
@@ -2480,7 +2485,13 @@ impl App {
         }
         let src = self.archive.clone().or_else(|| {
             rfd::FileDialog::new()
-                .add_filter("Archives", &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"])
+                .add_filter(
+                    "Archives",
+                    &[
+                        "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "cab", "arj", "lzh",
+                        "lha", "lz", "uue", "uu", "z", "iso",
+                    ],
+                )
                 .pick_file()
         });
         if let Some(p) = src {
