@@ -1197,7 +1197,7 @@ impl Default for App {
             wizard: false,
             wizard_step: 0,
             wizard_files: Vec::new(),
-            wizard_out: "archive.zip".into(),
+            wizard_out: "archive.rar".into(),
             wizard_estimate: String::new(),
             address: String::new(),
             sort_by_size: false,
@@ -1206,8 +1206,8 @@ impl Default for App {
             settings_tab: 0,
             show_add: false,
             add_files_pending: Vec::new(),
-            add_name: "archive.zip".into(),
-            add_format_zip: true,
+            add_name: "archive.rar".into(),
+            add_format_zip: false,
             add_delete_after: false,
             add_sfx: false,
             add_sfx_title: String::new(),
@@ -1229,8 +1229,8 @@ impl Default for App {
             dictionary: get("dictionary").parse().unwrap_or(9usize).min(14),
             estimate_first: flag("estimate_first"),
             reuse_viewer: flag("reuse_viewer"),
-            cascaded_menus: flag("cascaded_menus"),
-            menu_icons: flag("menu_icons"),
+            cascaded_menus: get("cascaded_menus") != "0",
+            menu_icons: get("menu_icons") != "0",
             dark_theme: get("theme") == "dark",
             wipe_temp: flag("wipe_temp"),
             priority: get("priority").parse().unwrap_or(1usize).min(2),
@@ -1403,6 +1403,8 @@ impl App {
             ("RUSTAR_THREADS", None),
             ("RUSTAR_EP", None),
             ("RUSTAR_AG", None),
+            ("RUSTAR_RECURSE", None),
+            ("RUSTAR_WILDCARD_INPUTS", None),
             ("RUSTAR_XCL", None),
             ("RUSTAR_INCL", None),
             ("RUSTAR_SL", None),
@@ -1680,7 +1682,7 @@ impl App {
         self.wizard = true;
         self.wizard_step = 0;
         self.wizard_files.clear();
-        self.wizard_out = "archive.zip".into();
+        self.wizard_out = "archive.rar".into();
         self.wizard_estimate.clear();
         self.wizard_confirm_overwrite = false;
     }
@@ -4936,7 +4938,7 @@ impl App {
                             _ => "Best",
                         })
                         .show_ui(&mut cols[0], |ui| {
-                            for (lvl, name) in [(0, "Store"), (1, "Fastest"), (2, "Fast"), (5, "Normal"), (7, "Good"), (9, "Best")] {
+                            for (lvl, name) in [(0, "Store"), (1, "Fastest"), (3, "Fast"), (5, "Normal"), (7, "Good"), (9, "Best")] {
                                 if ui.selectable_label(self.level == lvl, name).clicked() {
                                     self.level = lvl;
                                     self.save_settings();

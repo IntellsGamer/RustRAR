@@ -902,6 +902,11 @@ fn dictionary_index() -> usize {
 fn extra_flag(key: &str) -> bool {
     extra_get(key).as_deref() == Some("1")
 }
+/// Settings the original enables by default (shell integration,
+/// cascaded menus, menu icons): on until explicitly turned off.
+fn extra_flag_default_on(key: &str) -> bool {
+    extra_get(key).as_deref() != Some("0")
+}
 fn dark_theme() -> bool {
     match extra_get("theme").as_deref() {
         Some("dark") => true,
@@ -1375,8 +1380,8 @@ fn create_archive_preserving(
 }
 /// Write the shell-integration values the shell extension reads.
 fn write_shell_registry_values() -> Result<(), String> {
-    let cascaded = if extra_flag("cascaded_menus") { "1" } else { "0" };
-    let icons = if extra_flag("menu_icons") { "1" } else { "0" };
+    let cascaded = if extra_flag_default_on("cascaded_menus") { "1" } else { "0" };
+    let icons = if extra_flag_default_on("menu_icons") { "1" } else { "0" };
     for (name, value) in [("CascadedMenus", cascaded), ("MenuIcons", icons)] {
         let status = std::process::Command::new("reg.exe")
             .args([
@@ -4324,7 +4329,7 @@ fn show_context_menu(app: *mut App, pt: POINT) {
     // Cascaded menus setting groups extract actions in a submenu;
     // menu icons are written to the shell registry values.
     let mut items: Vec<MenuItem> = Vec::new();
-    if extra_flag("cascaded_menus") {
+    if extra_flag_default_on("cascaded_menus") {
         items.push(Sub(
             "Extract",
             vec![
@@ -8935,7 +8940,7 @@ fn protect_dialog(app: *mut App) {
         let mut initial = DlgResult::default();
         initial.text.insert(
             101,
-            extra_get("recovery_percent").unwrap_or_else(|| "5".into()),
+            extra_get("recovery_percent").unwrap_or_else(|| "3".into()),
         );
         if let Some(result) = run_dialog((*app).hwnd, spec, initial, HashMap::new(), None) {
             let percent: u32 = match result.get(101).trim().parse() {
@@ -9141,7 +9146,9 @@ fn themes_dialog(app: *mut App) {
 // General / Advanced / Options / Files / Backup / Time / Comment.
 // ---------------------------------------------------------------------------
 const LEVEL_NAMES: &[&str] = &["Store", "Fastest", "Fast", "Normal", "Good", "Best"];
-const LEVEL_VALUES: [i64; 6] = [0, 1, 2, 5, 7, 9];
+// Internal levels for Store/Fastest/Fast/Normal/Good/Best, matching
+// CLI -m0..-m5 mapping (Normal = 5 = -m3).
+const LEVEL_VALUES: [i64; 6] = [0, 1, 3, 5, 7, 9];
 fn level_index(level: i64) -> usize {
     LEVEL_VALUES
         .iter()
@@ -9269,11 +9276,12 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             button(702, 6, 8, 122, 80, "Load from file..."),
             button(703, 6, 92, 122, 80, "Save to file..."),
         ];
-        // Default archive name, honoring the persisted default format.
+        // Default archive name, honoring the persisted default
+        // format. Unset = RAR, as original.
         let default_ext = match get("default_format").as_str() {
-            "RAR" => "rar",
+            "ZIP" => "zip",
             "7z" => "7z",
-            _ => "zip",
+            _ => "rar",
         };
         let default_name = if let Some(archive) = &(*app).archive {
             archive.to_string_lossy().into_owned()
@@ -9311,7 +9319,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         initial.text.insert(
             203,
             if get("recovery_percent").is_empty() {
-                "5".into()
+                "3".into()
             } else {
                 get("recovery_percent")
             },
@@ -9902,6 +9910,8 @@ fn create_from_add(
                 ),
                 ("RUSTAR_HP", Some(if encrypt_names { "1" } else { "0" })),
                 ("RUSTAR_EP", Some(ep_mode)),
+                ("RUSTAR_RECURSE", None),
+                ("RUSTAR_WILDCARD_INPUTS", None),
                 ("RUSTAR_XCL", None),
                 ("RUSTAR_INCL", None),
                 ("RUSTAR_SL", None),
@@ -10852,9 +10862,9 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         ];
         let mut initial = DlgResult::default();
         initial.combo.insert(1001, match get("default_format").as_str() {
-            "RAR" => 0,
+            "ZIP" => 1,
             "7z" => 2,
-            _ => 1,
+            _ => 0,
         });
         initial.combo.insert(1002, level_index(settings.level));
         initial.checked.insert(1003, settings.solid);
@@ -10883,12 +10893,13 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         initial.checked.insert(1401, get("internal_viewer") != "0");
         initial.text.insert(1402, get("viewer_program"));
         initial.checked.insert(1404, flag("reuse_viewer"));
-        initial.checked.insert(1501, flag("shell_integration"));
-        initial.checked.insert(1502, flag("assoc_zip"));
-        initial.checked.insert(1503, flag("assoc_7z"));
-        initial.checked.insert(1504, flag("assoc_rar"));
-        initial.checked.insert(1505, flag("cascaded_menus"));
-        initial.checked.insert(1506, flag("menu_icons"));
+        // Integration defaults on, as original installer/settings.
+        initial.checked.insert(1501, get("shell_integration") != "0");
+        initial.checked.insert(1502, get("assoc_zip") != "0");
+        initial.checked.insert(1503, get("assoc_7z") != "0");
+        initial.checked.insert(1504, get("assoc_rar") != "0");
+        initial.checked.insert(1505, get("cascaded_menus") != "0");
+        initial.checked.insert(1506, get("menu_icons") != "0");
         initial.combo.insert(1601, get("toolbar_size_set").parse().unwrap_or(0));
         initial.checked.insert(1602, get("toolbar_labels") != "0");
         initial.combo.insert(1603, if get("theme") == "dark" { 1 } else { 0 });
@@ -11292,7 +11303,7 @@ fn wizard_dialog(app: *mut App) {
                                     .map(|p| p.to_path_buf())
                                     .unwrap_or_default();
                                 if let Some(name) =
-                                    parent.join(format!("{stem}.zip")).to_str()
+                                    parent.join(format!("{stem}.rar")).to_str()
                                 {
                                     ctx.set(301, name);
                                 }
@@ -11340,7 +11351,7 @@ fn wizard_dialog(app: *mut App) {
                     DlgAction::Stay
                 }
                 302 => {
-                    if let Some(p) = save_file_dialog(owner, "Archive name", SAVE_ARCHIVE_FILTER, "archive.zip", "zip") {
+                    if let Some(p) = save_file_dialog(owner, "Archive name", SAVE_ARCHIVE_FILTER, "archive.rar", "rar") {
                         match p.to_str() {
                             Some(s) => ctx.set(301, s),
                             None => err_box(
@@ -11387,7 +11398,7 @@ fn wizard_dialog(app: *mut App) {
         // Reuse the Add pipeline with wizard choices mapped onto its ids.
         let mut add_result = DlgResult::default();
         add_result.text.insert(101, name);
-        add_result.checked.insert(105, true);
+        add_result.checked.insert(104, true);
         add_result.combo.insert(106, result.combo_sel(303));
         add_result.combo.insert(108, 0);
         add_result.combo.insert(
@@ -11397,7 +11408,7 @@ fn wizard_dialog(app: *mut App) {
         add_result.checked.insert(110, result.is_checked(304));
         add_result.checked.insert(112, result.is_checked(305));
         add_result.combo.insert(201, 0);
-        add_result.text.insert(203, "5".into());
+        add_result.text.insert(203, "3".into());
         create_from_add(app, &add_result, inputs, password_rc.borrow().clone());
     }
 }
