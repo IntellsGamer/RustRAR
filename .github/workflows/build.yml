@@ -217,7 +217,7 @@ jobs:
             @('gui-warning', 9104), @('gui-log', 9105),
             @('gui-info', 9109), @('gui-settings', 1070),
             @('gui-find', 9108), @('gui-wizard', 1040),
-            @('gui-progress', 9106)
+            @('gui-menu', 9110), @('gui-progress', 9106)
           )
           foreach ($d in $dialogs) {
             if ($proc.HasExited) { throw "GUI exited before $($d[0])" }

@@ -117,6 +117,9 @@ const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
 const WM_SETTEXT: u32 = 0x000C;
 const WM_CONTEXTMENU: u32 = 0x007B;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_SYSCOLORCHANGE: u32 = 0x0015;
+const WM_THEMECHANGED: u32 = 0x031A;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_SETCURSOR: u32 = 0x0020;
@@ -973,10 +976,31 @@ fn dlg_face(tabbed: bool) -> u32 {
 }
 /// Dark caption + menus: without these the title bar and menu popups
 /// stay light while the client area is dark. DWM immersive dark mode
-/// for the caption; uxtheme ordinals SetPreferredAppMode (135) +
-/// FlushMenuThemes (136) for menus/context menus/tooltips.
+/// for the caption; uxtheme ordinals for menus/context menus/tooltips.
+///
+/// The full undocumented sequence matters, and it must run BEFORE
+/// windows/menus are created or the popup menus keep the classic
+/// light/no-shadow rendering:
+///   104 RefreshImmersiveColorPolicyState
+///   133 AllowDarkModeForWindow(hwnd, allow)
+///   135 SetPreferredAppMode(mode)
+///   136 FlushMenuThemes
+/// PreferredAppMode: Default=0, AllowDark=1, ForceDark=2,
+/// ForceLight=3. With no explicit in-app theme choice we use
+/// AllowDark so Windows' own AppsUseLightTheme preference decides
+/// (the old code forced ForceLight whenever Windows was light,
+/// which then stuck even after the user flipped Windows to dark).
+/// Explicit in-app dark/light still forces that mode.
 fn apply_dark_chrome(hwnd: HWND) {
     let dark = dark_theme();
+    let explicit = matches!(extra_get("theme").as_deref(), Some("dark") | Some("light"));
+    let mode: i32 = if !explicit {
+        1 // AllowDark: follow Windows preference
+    } else if dark {
+        2 // ForceDark
+    } else {
+        3 // ForceLight
+    };
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
@@ -988,29 +1012,49 @@ fn apply_dark_chrome(hwnd: HWND) {
     }
     let v: i32 = if dark { 1 } else { 0 };
     unsafe {
-        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (19 on older Win10).
-        if DwmSetWindowAttribute(hwnd, 20, &v as *const i32 as *const c_void, 4) != 0 {
-            let _ = DwmSetWindowAttribute(hwnd, 19, &v as *const i32 as *const c_void, 4);
+        if !hwnd.is_invalid() {
+            // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (19 on older Win10).
+            if DwmSetWindowAttribute(hwnd, 20, &v as *const i32 as *const c_void, 4) != 0 {
+                let _ = DwmSetWindowAttribute(hwnd, 19, &v as *const i32 as *const c_void, 4);
+            }
         }
         #[link(name = "kernel32")]
         extern "system" {
-            fn GetModuleHandleW(name: *const u16) -> isize;
+            fn LoadLibraryW(name: *const u16) -> isize;
             fn GetProcAddress(module: isize, name: usize) -> usize;
         }
+        // LoadLibrary (not GetModuleHandle): uxtheme may not be
+        // loaded yet when this runs before any window exists.
         let name = wide("uxtheme.dll");
-        let module = GetModuleHandleW(name.as_ptr());
+        let module = LoadLibraryW(name.as_ptr());
         if module != 0 {
+            let refresh = GetProcAddress(module, 104);
+            if refresh != 0 {
+                let f: unsafe extern "system" fn() = std::mem::transmute(refresh);
+                f();
+            }
             let set_mode = GetProcAddress(module, 135);
             if set_mode != 0 {
                 let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
-                // PreferredAppMode: AllowDark=1, ForceLight=3.
-                let _ = f(if dark { 1 } else { 3 });
+                let _ = f(mode);
+            }
+            if !hwnd.is_invalid() {
+                let allow = GetProcAddress(module, 133);
+                if allow != 0 {
+                    let f: unsafe extern "system" fn(HWND, i32) -> i32 =
+                        std::mem::transmute(allow);
+                    // Allow unless the user explicitly forced light.
+                    let _ = f(hwnd, if mode == 3 { 0 } else { 1 });
+                }
             }
             let flush = GetProcAddress(module, 136);
             if flush != 0 {
                 let f: unsafe extern "system" fn() = std::mem::transmute(flush);
                 f();
             }
+        }
+        if !hwnd.is_invalid() {
+            let _ = DrawMenuBar(hwnd);
         }
     }
 }
@@ -2500,6 +2544,9 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
 /// named dialog (extract/add/convert/test) seeded with `files`.
 pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -> io::Result<()> {
     ensure_visual_styles();
+    // Set the preferred app mode BEFORE any window/menu exists;
+    // menus created first keep classic light/no-shadow rendering.
+    apply_dark_chrome(HWND::default());
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
@@ -4079,6 +4126,18 @@ unsafe fn main_wndproc_inner(
             }
             LRESULT(0)
         }
+        // Follow Windows preferences live: dark/light flip
+        // (ImmersiveColorSet), theme or system-color change.
+        // Without this the app kept whatever mode it started in.
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            let app = app_from(hwnd);
+            if !app.is_null() {
+                (*app).apply_theme_colors();
+            } else {
+                apply_dark_chrome(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             let app = app_from(hwnd);
             if !app.is_null() {
@@ -4402,6 +4461,50 @@ unsafe extern "system" fn list_subclass_proc(
         }
     }
     let orig = if app.is_null() { 0 } else { (*app).orig_list_proc };
+    if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Progress bar subclass: paint the flat square track + green fill
+/// ourselves. PBM_SETBARCOLOR is ignored while visual styles are
+/// active for the control, and untheming alone left the fill grey
+/// in CI screenshots; direct paint is deterministic in both themes.
+/// Position still comes from the control (PBM_GETPOS, range 0..100
+/// set by the worker dialog), so real percent drives the fill.
+static ORIG_PROGRESS_PROC: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+unsafe extern "system" fn progress_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if msg == WM_PAINT {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let track: u32 = if dark_theme() { 0x0067_6767 } else { 0x00E6_E6E6 };
+        let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(track) as *mut c_void));
+        // PBM_GETPOS = WM_USER+8; range is 0..100.
+        let pos = send(hwnd, 0x0408, 0, 0).clamp(0, 100);
+        if pos > 0 {
+            let mut fill = rc;
+            fill.right = rc.left + (rc.right - rc.left) * pos as i32 / 100;
+            // Green #06B025 (COLORREF 0x00BBGGRR).
+            let _ = FillRect(hdc, &fill, HBRUSH(solid_brush(0x0025_B006) as *mut c_void));
+        }
+        let _ = EndPaint(hwnd, &ps);
+        return LRESULT(0);
+    }
+    let orig = ORIG_PROGRESS_PROC.load(std::sync::atomic::Ordering::Relaxed);
     if orig != 0 {
         let proc: WNDPROC = std::mem::transmute(orig);
         CallWindowProcW(proc, hwnd, msg, wparam, lparam)
@@ -6152,14 +6255,32 @@ fn dlg_create_controls(state: *mut DlgState) {
                 let empty = wide("");
                 let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
                 // Original: green fill #06B025 on grey track, not
-                // the default blue marquee chunk.
+                // the default blue marquee chunk. PBM_SETBKCOLOR is
+                // CCM_SETBKCOLOR = WM_USER+1 = 0x0401 (the old
+                // 0x2001 was not a progress message at all), and
+                // PBM_SETBARCOLOR is ignored under visual styles,
+                // so the subclass paint below is what guarantees
+                // the green fill; these stay as belt-and-braces.
                 send(child, 0x0409, 0, 0x0025_B006); // PBM_SETBARCOLOR
                 send(
                     child,
-                    0x2001, // PBM_SETBKCOLOR
+                    0x0401, // PBM_SETBKCOLOR
                     0,
                     if dark_theme() { 0x0067_6767 } else { 0x00E6_E6E6 },
                 );
+                send(child, 0x0410, 1, 0); // PBM_SETSTATE PBST_NORMAL
+                send(child, 0x0406, 0, 100 << 16); // PBM_SETRANGE 0..100
+                unsafe {
+                    let orig = SetWindowLongPtrW(
+                        child,
+                        GWLP_WNDPROC,
+                        progress_subclass_proc as *const () as isize,
+                    );
+                    if orig != 0 {
+                        ORIG_PROGRESS_PROC
+                            .store(orig, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             let x = du_x(c.x, dpi);
             let y = du_y(c.y + if c.tab == ALWAYS { 0 } else { origin_y }, dpi);
@@ -6597,6 +6718,22 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
                         },
                         0,
                         (*app).hwnd,
+                    );
+                }
+                9110 => {
+                    // Popup menu evidence: shadow/theme check.
+                    // TrackPopupMenu blocks in its modal loop; the
+                    // workflow screenshots, then Esc closes it.
+                    let mut rc = RECT::default();
+                    unsafe {
+                        let _ = GetWindowRect((*app).hwnd, &mut rc);
+                    }
+                    show_context_menu(
+                        app,
+                        POINT {
+                            x: rc.left + 120,
+                            y: rc.top + 160,
+                        },
                     );
                 }
                 9106 => {
