@@ -156,6 +156,83 @@ const LB_GETTEXTLEN: u32 = 0x018A;
 const WM_APP_WORKER_DONE: u32 = 0x8000 + 7; // WM_APP + 7
 const LBN_DBLCLK: u32 = 2;
 const EN_CHANGE: u32 = 0x0300;
+const WM_MENUSELECT: u32 = 0x011F;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const MF_HILITE: u32 = 0x0080;
+const MF_POPUP_FLAG: u32 = 0x0010;
+// ComboBox (address bar)
+const CBS_DROPDOWN: u32 = 0x0002;
+const CBS_AUTOHSCROLL: u32 = 0x0040;
+const CB_INSERTSTRING: u32 = 0x014A;
+const CB_DELETESTRING: u32 = 0x0144;
+const CB_GETCOUNT: u32 = 0x0146;
+const CB_SETEDITSEL: u32 = 0x0142;
+const CBN_CLOSEUP: u32 = 8;
+// TreeView (folder tree)
+const TVS_HASBUTTONS: u32 = 0x0001;
+const TVS_HASLINES: u32 = 0x0002;
+const TVS_LINESATROOT: u32 = 0x0004;
+const TVS_SHOWSELALWAYS: u32 = 0x0020;
+const TVM_INSERTITEMW: u32 = 0x1100 + 50;
+const TVM_DELETEITEM: u32 = 0x1100 + 1;
+const TVM_EXPAND: u32 = 0x1100 + 2;
+const TVM_SELECTITEM: u32 = 0x1100 + 11;
+const TVM_SETIMAGELIST: u32 = 0x1100 + 9;
+const TVM_GETNEXTITEM: u32 = 0x1100 + 10;
+const TVE_EXPAND: usize = 0x0002;
+const TVGN_CARET: usize = 0x0009;
+const TVIF_TEXT: u32 = 0x0001;
+const TVIF_IMAGE: u32 = 0x0002;
+const TVIF_SELECTEDIMAGE: u32 = 0x0020;
+const TVIF_PARAM: u32 = 0x0004;
+const TVIF_CHILDREN: u32 = 0x0040;
+const TVM_SETITEMW: u32 = 0x1100 + 63;
+const TVN_SELCHANGEDW: u32 = 0xFFFF_FE3D; // -451 (TVN_FIRST-51)
+const TVN_ITEMEXPANDINGW: u32 = 0xFFFF_FE3A; // -454 (TVN_FIRST-54)
+#[repr(C)]
+struct TvInsertStructW {
+    h_parent: isize,
+    h_insert_after: isize,
+    item: TvItemW,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TvItemW {
+    mask: u32,
+    h_item: isize,
+    state: u32,
+    state_mask: u32,
+    psz_text: PWSTR,
+    cch_text_max: i32,
+    i_image: i32,
+    i_selected_image: i32,
+    c_children: i32,
+    l_param: isize,
+}
+impl Default for TvItemW {
+    fn default() -> Self {
+        TvItemW {
+            mask: 0,
+            h_item: 0,
+            state: 0,
+            state_mask: 0,
+            psz_text: PWSTR::null(),
+            cch_text_max: 0,
+            i_image: 0,
+            i_selected_image: 0,
+            c_children: 0,
+            l_param: 0,
+        }
+    }
+}
+#[repr(C)]
+struct NmTreeViewW {
+    hdr: NMHDR,
+    action: u32,
+    item_old: TvItemW,
+    item_new: TvItemW,
+    pt_drag: POINT,
+}
 // ListView
 const LVM_FIRST: u32 = 0x1000;
 const LVM_GETITEMCOUNT: u32 = LVM_FIRST + 4;
@@ -173,6 +250,15 @@ const LVM_GETHEADER: u32 = LVM_FIRST + 31;
 const LVM_HITTEST: u32 = LVM_FIRST + 18;
 const LVM_ENSUREVISIBLE: u32 = LVM_FIRST + 19;
 const LVM_SETITEMSTATE: u32 = LVM_FIRST + 43;
+const LVM_GETCOLUMNWIDTH: u32 = LVM_FIRST + 29;
+const LVM_GETTOPINDEX: u32 = LVM_FIRST + 39;
+const LVM_GETCOUNTPERPAGE: u32 = LVM_FIRST + 40;
+const LVM_GETCOLUMNORDERARRAY: u32 = LVM_FIRST + 59;
+const LVM_SETCOLUMNORDERARRAY: u32 = LVM_FIRST + 58;
+const LVS_EX_HEADERDRAGDROP: isize = 0x10;
+const HDN_FIRST: u32 = 0xFFFF_FED4; // -300
+const HDN_ENDTRACKW: u32 = HDN_FIRST - 7;
+const HDN_ENDDRAG: u32 = HDN_FIRST - 11;
 const LVM_SETBKCOLOR: u32 = LVM_FIRST + 1;
 const LVM_SETTEXTCOLOR: u32 = LVM_FIRST + 36;
 const LVM_SETTEXTBKCOLOR: u32 = LVM_FIRST + 38;
@@ -268,7 +354,37 @@ const LBS_HASSTRINGS: u32 = 0x0040;
 const SS_LEFT: u32 = 0x0000;
 const SS_CENTER: u32 = 0x0001;
 const SS_BITMAP: u32 = 0x000E;
+const SS_ICON: u32 = 0x0003;
+const SS_REALSIZECONTROL: u32 = 0x0040;
 const SS_CENTERIMAGE: u32 = 0x0200;
+// Tooltips: TTN_FIRST = -520, TTN_GETDISPINFOW = TTN_FIRST - 10.
+const TTN_GETDISPINFOW: u32 = 0xFFFF_FDEE; // -530
+const TTM_ADDTOOLW: u32 = WM_USER + 50;
+const TTF_IDISHWND: u32 = 0x0001;
+const TTF_SUBCLASS: u32 = 0x0010;
+const TTS_ALWAYSTIP: u32 = 0x0001;
+const TTS_NOPREFIX: u32 = 0x0002;
+#[repr(C)]
+struct NmTtDispInfoW {
+    hdr: NMHDR,
+    lpsz_text: PWSTR,
+    sz_text: [u16; 80],
+    hinst: HINSTANCE,
+    u_flags: u32,
+    l_param: isize,
+}
+#[repr(C)]
+struct ToolInfoW {
+    cb_size: u32,
+    u_flags: u32,
+    hwnd: HWND,
+    u_id: usize,
+    rect: RECT,
+    hinst: HINSTANCE,
+    lpsz_text: PWSTR,
+    l_param: isize,
+    lp_reserved: *mut c_void,
+}
 const SS_ETCHEDHORZ: u32 = 0x0010;
 // MessageBox
 const MB_OK: u32 = 0x0000;
@@ -383,12 +499,88 @@ mod cmd {
     pub const UP: i32 = 1094;
     pub const EXTRACT_SELECTED: i32 = 1095;
     pub const THEME_DARK: i32 = 1096;
+    pub const THEMES_MORE: i32 = 1098;
     pub const PASSWORDS: i32 = 1097;
     // Dynamic menu ids live in bounded ranges so a long favorites list
     // can never collide with drive/recent ids (or command ids above).
     pub const FAV_BASE: i32 = 3000; // + index, max 100
     pub const DRIVE_BASE: i32 = 3200; // + index, max 26
     pub const RECENT_BASE: i32 = 3400; // + index, max 12
+    pub const COL_MENU_BASE: i32 = 3600; // + column id, max 10; +10 = Columns...
+}
+
+/// Map a Win32 command id to the platform-independent command used
+/// for enablement and menu-hover hints.
+fn mainui_cmd(id: i32) -> Option<crate::mainui::Cmd> {
+    use crate::mainui::Cmd::*;
+    Some(match id {
+        cmd::SAVE_COPY => SaveCopy,
+        cmd::CLOSE => Close,
+        cmd::COPY_FILES => CopyFiles,
+        cmd::PASTE_FILES => PasteFiles,
+        cmd::COPY_NAMES => CopyNames,
+        cmd::SELECT_ALL => SelectAll,
+        cmd::SELECT_GROUP => SelectGroup,
+        cmd::DESELECT_GROUP => DeselectGroup,
+        cmd::INVERT_SELECTION => InvertSelection,
+        cmd::ADD => Add,
+        cmd::EXTRACT_TO | cmd::EXTRACT_SELECTED => ExtractTo,
+        cmd::TEST => Test,
+        cmd::VIEW => View,
+        cmd::DELETE => Delete,
+        cmd::RENAME => Rename,
+        cmd::PRINT => Print,
+        cmd::EXTRACT_HERE => ExtractHere,
+        cmd::COMMENT => Comment,
+        cmd::PROTECT => Protect,
+        cmd::LOCK => Lock,
+        cmd::WIZARD => Wizard,
+        cmd::SCAN => Scan,
+        cmd::CONVERT => Convert,
+        cmd::REPAIR => Repair,
+        cmd::SFX => Sfx,
+        cmd::FIND => Find,
+        cmd::INFO => Info,
+        cmd::REPORT => Report,
+        cmd::BENCHMARK => Benchmark,
+        cmd::FAV_ADD => FavAdd,
+        _ => return None,
+    })
+}
+fn cmd_id(c: crate::mainui::Cmd) -> i32 {
+    use crate::mainui::Cmd::*;
+    match c {
+        SaveCopy => cmd::SAVE_COPY,
+        Close => cmd::CLOSE,
+        CopyFiles => cmd::COPY_FILES,
+        PasteFiles => cmd::PASTE_FILES,
+        CopyNames => cmd::COPY_NAMES,
+        SelectAll => cmd::SELECT_ALL,
+        SelectGroup => cmd::SELECT_GROUP,
+        DeselectGroup => cmd::DESELECT_GROUP,
+        InvertSelection => cmd::INVERT_SELECTION,
+        Add => cmd::ADD,
+        ExtractTo => cmd::EXTRACT_TO,
+        Test => cmd::TEST,
+        View => cmd::VIEW,
+        Delete => cmd::DELETE,
+        Rename => cmd::RENAME,
+        Print => cmd::PRINT,
+        ExtractHere => cmd::EXTRACT_HERE,
+        Comment => cmd::COMMENT,
+        Protect => cmd::PROTECT,
+        Lock => cmd::LOCK,
+        Wizard => cmd::WIZARD,
+        Scan => cmd::SCAN,
+        Convert => cmd::CONVERT,
+        Repair => cmd::REPAIR,
+        Sfx => cmd::SFX,
+        Find => cmd::FIND,
+        Info => cmd::INFO,
+        Report => cmd::REPORT,
+        Benchmark => cmd::BENCHMARK,
+        FavAdd => cmd::FAV_ADD,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -730,6 +922,9 @@ fn favorites_path() -> PathBuf {
 }
 fn history_path() -> PathBuf {
     config_dir().join("history.txt")
+}
+fn address_history_path() -> PathBuf {
+    config_dir().join("address-history.txt")
 }
 fn log_path() -> PathBuf {
     // Settings > Paths log file, persisted in win32-extra.
@@ -2247,6 +2442,8 @@ struct Row {
     /// Synthesized folder row (distinct identity from any explicit
     /// directory entry with the same name).
     synthetic: bool,
+    /// DOS attribute bits for disk rows (0 = unknown / archive row).
+    dos_attrs: u32,
 }
 
 fn is_archive_path(p: &Path) -> bool {
@@ -2260,7 +2457,7 @@ fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
     if let Some(parent) = dir.parent() {
         let mut info = crate::EntryInfo::basic(parent.to_string_lossy().into_owned(), 0, true);
         info.index = usize::MAX;
-        rows.push(Row { info, display: "..".into(), synthetic: true });
+        rows.push(Row { info, display: "..".into(), synthetic: true, dos_attrs: 0x10 });
     }
     if let Ok(rd) = std::fs::read_dir(dir) {
         for (i, e) in rd.flatten().enumerate() {
@@ -2272,16 +2469,23 @@ fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
                 is_dir,
             );
             info.index = i;
-            info.modified = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| format!("{}", d.as_secs()))
-                .unwrap_or_default();
+            let secs = |t: std::io::Result<std::time::SystemTime>| {
+                t.ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            };
+            info.mtime = secs(md.modified());
+            info.ctime = secs(md.created());
+            info.atime = secs(md.accessed());
+            info.modified = crate::fmt_unix_time(info.mtime.max(0) as u64);
+            use std::os::windows::fs::MetadataExt;
+            let dos_attrs = md.file_attributes();
             rows.push(Row {
                 display: e.file_name().to_string_lossy().into_owned(),
                 info,
                 synthetic: false,
+                dos_attrs,
             });
         }
     }
@@ -2293,9 +2497,21 @@ fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
         if d != std::cmp::Ordering::Equal { return d; }
         let ord = match sort_col {
             1 => a.info.size.cmp(&b.info.size),
-            4 => a.info.modified.cmp(&b.info.modified),
+            3 => {
+                let ea = a.display.rsplit('.').next().unwrap_or("").to_lowercase();
+                let eb = b.display.rsplit('.').next().unwrap_or("").to_lowercase();
+                ea.cmp(&eb)
+            }
+            4 => a.info.mtime.cmp(&b.info.mtime),
+            5 => a.info.ctime.cmp(&b.info.ctime),
+            6 => a.info.atime.cmp(&b.info.atime),
+            7 => a.dos_attrs.cmp(&b.dos_attrs),
+            9 => a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()),
             _ => a.display.to_lowercase().cmp(&b.display.to_lowercase()),
         };
+        let ord = ord.then_with(|| {
+            a.display.to_lowercase().cmp(&b.display.to_lowercase())
+        });
         if asc { ord } else { ord.reverse() }
     });
     rows
@@ -2325,9 +2541,22 @@ struct App {
     details: bool,
     sort_col: usize,
     sort_asc: bool,
-    col_widths: [i32; 6],
-    col_visible: [bool; 6],
+    /// [outside, inside] column sets (10 columns each).
+    col_sets: [crate::mainui::ColumnSet; 2],
+    /// Which set the list currently shows (archive.is_some()).
+    col_inside: bool,
     tree_mode: i32, // 0 hidden, 1 disk folders, 2 archive folders
+    tree_width: i32, // unscaled px, splitter-dragged, persisted
+    splitter_drag: bool,
+    address_icon: HWND,
+    address_history: Vec<String>,
+    /// Navigation history for Alt+Left/Right: (archive, dir) or
+    /// (None, disk folder). nav_pos indexes the current entry.
+    nav_history: Vec<(Option<PathBuf>, String)>,
+    nav_pos: usize,
+    nav_suppress: bool,
+    /// Menu-hover hint; when set it replaces the totals in status.
+    status_hint: Option<String>,
     favorites: Vec<String>,
     history: Vec<String>,
     drives: Vec<String>,
@@ -2344,6 +2573,10 @@ struct App {
     /// Raw values behind the tree listbox labels (labels alone do not
     /// round-trip: a folder named like the archive looked like root).
     tree_items: Vec<String>,
+    /// Tree item handles parallel to tree_items (for select-sync).
+    tree_handles: Vec<isize>,
+    /// Disk-tree nodes whose subfolders were lazily populated.
+    tree_populated: HashSet<usize>,
     /// Modal dialogs currently up; main window must not close under one.
     modal_depth: usize,
     /// Suppress LVN_ITEMCHANGED handling while we mutate the list
@@ -2355,6 +2588,15 @@ struct App {
     view_temp_dirs: Vec<PathBuf>,
     last_view_file: Option<PathBuf>,
     password_bound: Option<PathBuf>,
+    /// Tooltip control for the Up button (toolbar has its own).
+    tooltip: HWND,
+    /// Backing buffer for TTN_GETDISPINFOW lpszText; must outlive
+    /// the tooltip display, so it lives on the App.
+    tooltip_text: Vec<u16>,
+    /// Location key of the last refresh_rows; selection/scroll are
+    /// preserved only when refreshing the same location (sort, F5,
+    /// post-operation), never carried into a different folder.
+    last_refresh_key: String,
 }
 
 impl App {
@@ -2384,24 +2626,46 @@ impl App {
             sort_col: extra_get("sort_col")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0)
-                .min(5),
+                .min(9),
             sort_asc: extra_get("sort_asc").as_deref() != Some("0"),
-            col_widths: [260, 90, 90, 130, 130, 90],
-            col_visible: {
-                let saved = extra_get("col_visible").unwrap_or_default();
-                // Default visible: Name/Size/Type/Modified only;
-                // Packed and CRC32 hidden until user enables them.
-                let mut vis = [true, true, false, true, true, false];
-                for (i, c) in saved.chars().take(6).enumerate() {
-                    vis[i] = c != '0';
+            col_sets: {
+                use crate::mainui::ColumnSet;
+                let load = |suffix: &str| {
+                    ColumnSet::parse(
+                        extra_get(&format!("col_visible_{suffix}")).as_deref(),
+                        extra_get(&format!("col_widths_{suffix}")).as_deref(),
+                        extra_get(&format!("col_order_{suffix}")).as_deref(),
+                    )
+                };
+                let mut outside = load("out");
+                let mut inside = load("in");
+                // Migrate the legacy single 6-column visibility.
+                if extra_get("col_visible_out").is_none()
+                    && extra_get("col_visible_in").is_none()
+                {
+                    if let Some(legacy) = extra_get("col_visible") {
+                        outside = ColumnSet::from_legacy_visible(&legacy);
+                        inside = outside.clone();
+                    }
                 }
-                vis[0] = true;
-                vis
+                [outside, inside]
             },
+            col_inside: false,
             tree_mode: extra_get("tree_mode")
                 .and_then(|v| v.parse::<i32>().ok())
                 .unwrap_or(0)
                 .clamp(0, 2),
+            tree_width: extra_get("tree_width")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(220)
+                .clamp(120, 600),
+            splitter_drag: false,
+            address_icon: HWND::default(),
+            address_history: load_lines(&address_history_path()),
+            nav_history: Vec::new(),
+            nav_pos: 0,
+            nav_suppress: false,
+            status_hint: None,
             favorites: load_lines(&favorites_path()),
             history: load_lines(&history_path()),
             drives: Vec::new(),
@@ -2416,6 +2680,8 @@ impl App {
             type_cache: HashMap::new(),
             last_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             tree_items: Vec::new(),
+            tree_handles: Vec::new(),
+            tree_populated: HashSet::new(),
             modal_depth: 0,
             notify_suppress: 0,
             layout_depth: 0,
@@ -2423,6 +2689,9 @@ impl App {
             view_temp_dirs: Vec::new(),
             last_view_file: None,
             password_bound: None,
+            tooltip: HWND::default(),
+            tooltip_text: Vec::new(),
+            last_refresh_key: String::new(),
         }
     }
     fn has_archive(&self) -> bool {
@@ -2520,11 +2789,13 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
         let _ = OleInitialize(None);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            // 0x0002 = ICC_TREEVIEW_CLASSES (folder tree).
             dwICC: ICC_LISTVIEW_CLASSES
                 | ICC_TAB_CLASSES
                 | ICC_BAR_CLASSES
                 | ICC_STANDARD_CLASSES
-                | ICC_UPDOWN_CLASS,
+                | ICC_UPDOWN_CLASS
+                | windows::Win32::UI::Controls::INITCOMMONCONTROLSEX_ICC(0x0002),
         };
         let _ = InitCommonControlsEx(&icc);
 
@@ -2758,127 +3029,130 @@ fn build_menu(items: &[MenuItem]) -> HMENU {
 fn build_main_menu(app: &mut App) -> HMENU {
     use cmd::*;
     use MenuItem::{Item, Sep, Sub};
+    // Mnemonics exactly as the original MAIN_MENU resource
+    // (ui-rea-report-2.md); invented items keep a free letter.
     let file = vec![
-        Item(OPEN, "Open archive\tCtrl+O"),
-        Item(SAVE_COPY, "Save archive copy as..."),
-        Item(CLOSE, "Close archive\tCtrl+W"),
+        Item(OPEN, "&Open archive\tCtrl+O"),
+        Item(SAVE_COPY, "Sa&ve archive copy as..."),
+        Item(CLOSE, "C&lose archive\tCtrl+W"),
         Sep,
-        Sub("Change drive\tCtrl+D", vec![Item(CHANGE_DRIVE, "Change drive...")]),
-        Sub("Recent archives", vec![Item(RECENT_BASE, "")]),
-        Item(SET_PASSWORD, "Set default password\tCtrl+P"),
+        Sub("Change &drive\tCtrl+D", vec![Item(CHANGE_DRIVE, "Change drive...")]),
+        Sub("&Recent archives", vec![Item(RECENT_BASE, "")]),
+        Item(SET_PASSWORD, "Set default &password\tCtrl+P"),
         Sep,
-        Item(COPY_FILES, "Copy files to clipboard\tCtrl+C"),
-        Item(PASTE_FILES, "Paste files from clipboard\tCtrl+V"),
-        Item(COPY_NAMES, "Copy full names to clipboard"),
+        Item(COPY_FILES, "&Copy files to clipboard\tCtrl+C"),
+        Item(PASTE_FILES, "Pas&te files from clipboard\tCtrl+V"),
+        Item(COPY_NAMES, "Copy full &names to clipboard"),
         Sep,
-        Item(SELECT_ALL, "Select all\tCtrl+A"),
-        Item(SELECT_GROUP, "Select group\tNumpad +"),
-        Item(DESELECT_GROUP, "Deselect group\tNumpad -"),
-        Item(INVERT_SELECTION, "Invert selection\tNumpad *"),
+        Item(SELECT_ALL, "Select &all\tCtrl+A"),
+        Item(SELECT_GROUP, "&Select group\tNumpad +"),
+        Item(DESELECT_GROUP, "&Deselect group\tNumpad -"),
+        Item(INVERT_SELECTION, "&Invert selection\tNumpad *"),
         Sep,
-        Item(EXIT, "Exit"),
+        Item(EXIT, "E&xit"),
     ];
     let commands = vec![
-        Item(ADD, "Add files to archive\tAlt+A"),
-        Item(EXTRACT_TO, "Extract to a specified folder\tAlt+E"),
-        Item(TEST, "Test archived files\tAlt+T"),
+        Item(ADD, "&Add files to archive\tAlt+A"),
+        Item(EXTRACT_TO, "&Extract to a specified folder\tAlt+E"),
+        Item(TEST, "&Test archived files\tAlt+T"),
         Sep,
-        Item(VIEW, "View file\tAlt+V"),
-        Item(DELETE, "Delete files\tDel"),
-        Item(RENAME, "Rename file\tF2"),
-        Item(PRINT, "Print file\tCtrl+I"),
+        Item(VIEW, "&View file\tAlt+V"),
+        Item(DELETE, "&Delete files\tDel"),
+        Item(RENAME, "Re&name file\tF2"),
+        Item(PRINT, "Pr&int file\tCtrl+I"),
         Sep,
-        Item(EXTRACT_HERE, "Extract without confirmation\tAlt+W"),
-        Item(COMMENT, "Add archive comment\tAlt+M"),
-        Item(PROTECT, "Protect archive from damage\tAlt+P"),
-        Item(LOCK, "Lock archive\tAlt+L"),
+        Item(EXTRACT_HERE, "Extract &without confirmation\tAlt+W"),
+        Item(COMMENT, "Add archive co&mment\tAlt+M"),
+        Item(PROTECT, "&Protect archive from damage\tAlt+P"),
+        Item(LOCK, "&Lock archive\tAlt+L"),
     ];
     let tools = vec![
-        Item(WIZARD, "Wizard"),
+        Item(WIZARD, "Wi&zard"),
         Sep,
-        Item(SCAN, "Scan archive for viruses\tAlt+D"),
-        Item(CONVERT, "Convert archives\tAlt+Q"),
-        Item(REPAIR, "Repair archive\tAlt+R"),
-        Item(SFX, "Convert archive to SFX\tAlt+X"),
+        Item(SCAN, "&Scan archive for viruses\tAlt+D"),
+        Item(CONVERT, "&Convert archives\tAlt+Q"),
+        Item(REPAIR, "&Repair archive\tAlt+R"),
+        Item(SFX, "Convert archive to SF&X\tAlt+X"),
         Sep,
         Item(FIND, "&Find files\tF3"),
-        Item(INFO, "Show information\tAlt+I"),
-        Item(REPORT, "Generate report\tAlt+G"),
-        Item(BENCHMARK, "Benchmark\tAlt+B"),
+        Item(INFO, "Show &information\tAlt+I"),
+        Item(REPORT, "&Generate report\tAlt+G"),
+        Item(BENCHMARK, "&Benchmark\tAlt+B"),
         Sep,
-        Item(PROFILES, "Profiles..."),
+        Item(PROFILES, "P&rofiles..."),
     ];
     let favorites = vec![
-        Item(FAV_ADD, "Add to favorites...\tCtrl+F"),
-        Item(FAV_ORGANIZE, "Organize favorites..."),
+        Item(FAV_ADD, "&Add to favorites...\tCtrl+F"),
+        Item(FAV_ORGANIZE, "&Organize favorites..."),
     ];
     let options = vec![
-        Item(SETTINGS, "Settings...\tCtrl+S"),
-        Item(PASSWORDS, "Password manager..."),
+        Item(SETTINGS, "&Settings...\tCtrl+S"),
+        Item(PASSWORDS, "Password &manager..."),
         Sub(
-            "Import and export",
+            "&Import and export",
             vec![
-                Item(IMPORT_SETTINGS, "Import settings from file"),
-                Item(EXPORT_SETTINGS, "Export settings to file"),
+                Item(IMPORT_SETTINGS, "&Import settings from file"),
+                Item(EXPORT_SETTINGS, "&Export settings to file"),
                 Sep,
-                Item(CREATE_INI, "Create RustRAR.ini file"),
+                Item(CREATE_INI, "&Create RustRAR.ini file"),
             ],
         ),
-        Item(CLEAR_HISTORY, "Clear history..."),
+        Item(CLEAR_HISTORY, "Clear &history..."),
         Sep,
         Sub(
-            "File list",
+            "&File list",
             vec![
-                Item(FLAT_VIEW, "Flat folders view\tCtrl+H"),
+                Item(FLAT_VIEW, "&Flat folders view\tCtrl+H"),
                 Sep,
-                Item(LIST_VIEW, "List view"),
-                Item(DETAILS_VIEW, "Details"),
+                Item(LIST_VIEW, "List vie&w"),
+                Item(DETAILS_VIEW, "Detai&ls"),
                 Sep,
-                Item(COLUMNS, "Columns..."),
+                Item(COLUMNS, "&Columns..."),
             ],
         ),
         Sub(
-            "Folder tree",
+            "Folder t&ree",
             vec![
-                Item(TREE_DISK, "Show disk folders\tCtrl+T"),
-                Item(TREE_ARCHIVE, "Show archive folders\tCtrl+T"),
+                Item(TREE_DISK, "Show &disk folders\tCtrl+T"),
+                Item(TREE_ARCHIVE, "Show &archive folders\tCtrl+T"),
             ],
         ),
         Sub(
-            "Themes",
+            "&Themes",
             vec![
-                Item(THEMES_ORGANIZE, "Organize themes..."),
+                Item(THEMES_ORGANIZE, "&Organize themes..."),
+                Item(THEMES_MORE, "&Get more themes..."),
                 Sep,
-                Item(THEME_DEFAULT, "Default theme"),
-                Item(THEME_DARK, "Dark theme"),
+                Item(THEME_DEFAULT, "&Default theme"),
+                Item(THEME_DARK, "Dar&k theme"),
             ],
         ),
         Sub(
-            "Name encoding\tCtrl+E",
+            "Name &encoding\tCtrl+E",
             vec![
-                Item(ENCODING_AUTO, "Autodetect"),
-                Item(ENCODING_UTF8, "UTF-8"),
-                Item(ENCODING_CP1252, "Windows-1252"),
-                Item(ENCODING_CP1256, "Windows-1256"),
+                Item(ENCODING_AUTO, "&Autodetect"),
+                Item(ENCODING_UTF8, "&UTF-8"),
+                Item(ENCODING_CP1252, "Windows-&1252"),
+                Item(ENCODING_CP1256, "Windows-1&256"),
             ],
         ),
         Sep,
-        Item(VIEW_LOG, "View log...\tCtrl+L"),
-        Item(CLEAR_LOG, "Clear log"),
+        Item(VIEW_LOG, "View &log...\tCtrl+L"),
+        Item(CLEAR_LOG, "&Clear log"),
     ];
     let help = vec![
-        Item(HELP_TOPICS, "Help topics"),
+        Item(HELP_TOPICS, "&Help topics"),
         Sep,
-        Item(HOME_PAGE, "RustRAR home page"),
+        Item(HOME_PAGE, "&RustRAR home page"),
         Sep,
-        Item(ABOUT, "About RustRAR..."),
+        Item(ABOUT, "&About RustRAR..."),
     ];
     unsafe {
         let bar = CreateMenu().unwrap_or_default();
         // Mnemonics exactly as original menu resource.
         for (caption, items) in [
             ("&File", file),
-            ("Commands", commands),
+            ("&Commands", commands),
             ("Tool&s", tools),
             ("Fav&orites", favorites),
             ("Optio&ns", options),
@@ -2909,9 +3183,9 @@ fn clear_menu(menu: HMENU) {
 fn rebuild_favorites_menu(app: &mut App) {
     clear_menu(app.fav_menu);
     unsafe {
-        let c = wide("Add to favorites...\tCtrl+F");
+        let c = wide("&Add to favorites...\tCtrl+F");
         let _ = AppendMenuW(app.fav_menu, MF_STRING, cmd::FAV_ADD as usize, pcw(&c));
-        let c = wide("Organize favorites...");
+        let c = wide("&Organize favorites...");
         let _ = AppendMenuW(app.fav_menu, MF_STRING, cmd::FAV_ORGANIZE as usize, pcw(&c));
         if !app.favorites.is_empty() {
             let _ = AppendMenuW(app.fav_menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -3230,21 +3504,93 @@ impl App {
             cmd::UP,
             self.font,
         );
+        // Address combo: editable with dropdown history, like the
+        // original; drive/archive icon sits in a static at its left.
+        self.address_icon = create_child_str(
+            hwnd,
+            "STATIC",
+            "",
+            // SS_ICON (not SS_BITMAP): update_address_icon sends
+            // STM_SETIMAGE with IMAGE_ICON. SS_REALSIZECONTROL keeps
+            // the layout slot instead of resizing to the icon.
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | SS_ICON
+                | SS_CENTERIMAGE
+                | SS_REALSIZECONTROL,
+            WINDOW_EX_STYLE::default(),
+            2006,
+            self.font,
+        );
         self.address = create_child_str(
             hwnd,
-            "EDIT",
+            "COMBOBOX",
             "",
-            // Themed WS_BORDER only; CLIENTEDGE = sunken classic frame.
-            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL,
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_TABSTOP.0
+                | WS_BORDER.0
+                | CBS_DROPDOWN
+                | CBS_AUTOHSCROLL
+                | WS_VSCROLL.0,
             WINDOW_EX_STYLE::default(),
             2002,
             self.font,
         );
+        self.rebuild_address_history();
+        // Tooltip for the Up button ("Up one level", string 170);
+        // text is supplied on TTN_GETDISPINFOW like the toolbar's.
+        // Direct CreateWindowExW: WS_POPUP windows take an owner,
+        // not a parent+id, so create_child_str does not apply.
+        let tip_class = wide("tooltips_class32");
+        self.tooltip = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                pcw(&tip_class),
+                PCWSTR::null(),
+                WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                HMENU::default(),
+                hinst(),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !self.tooltip.is_invalid() && !self.up_btn.is_invalid() {
+            let tool = ToolInfoW {
+                cb_size: std::mem::size_of::<ToolInfoW>() as u32,
+                u_flags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd,
+                u_id: self.up_btn.0 as usize,
+                rect: RECT::default(),
+                hinst: HINSTANCE::default(),
+                // LPSTR_TEXTCALLBACKW: ask via TTN_GETDISPINFOW.
+                lpsz_text: PWSTR(-1isize as *mut u16),
+                l_param: 0,
+                lp_reserved: std::ptr::null_mut(),
+            };
+            send(
+                self.tooltip,
+                TTM_ADDTOOLW,
+                0,
+                &tool as *const ToolInfoW as isize,
+            );
+        }
         self.tree = create_child_str(
             hwnd,
-            "LISTBOX",
+            "SysTreeView32",
             "",
-            WS_CHILD.0 | WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY | LBS_HASSTRINGS,
+            WS_CHILD.0
+                | WS_TABSTOP.0
+                | WS_BORDER.0
+                | TVS_HASBUTTONS
+                | TVS_HASLINES
+                | TVS_LINESATROOT
+                | TVS_SHOWSELALWAYS,
             WINDOW_EX_STYLE::default(),
             2003,
             self.font,
@@ -3271,8 +3617,8 @@ impl App {
         send(
             self.list,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
-            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | grid) as usize,
-            LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | grid,
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | grid) as usize,
+            LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | grid,
         );
         // No SBARS_SIZEGRIP and no parts: the stock status bar paints
         // sunken beveled panels plus a grip corner, the same ugly edge
@@ -3334,21 +3680,17 @@ impl App {
         self.refresh_rows();
     }
 
+    fn col_set(&self) -> &crate::mainui::ColumnSet {
+        &self.col_sets[self.col_inside as usize]
+    }
     fn insert_columns(&mut self) {
-        let cols: [(&str, bool); 6] = [
-            ("Name", false),
-            ("Size", true),
-            ("Packed", true),
-            ("Type", false),
-            ("Modified", false),
-            ("CRC32", false),
-        ];
-        for (i, (title, right)) in cols.iter().enumerate() {
+        for (i, title) in crate::mainui::COLUMNS.iter().enumerate() {
+            let right = i == crate::mainui::COL_SIZE || i == crate::mainui::COL_PACKED;
             let mut text = wide(title);
             let col = LVCOLUMNW {
                 mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM,
-                fmt: if *right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
-                cx: scale(self.col_widths[i], self.dpi),
+                fmt: if right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                cx: scale(self.col_set().widths[i], self.dpi),
                 pszText: PWSTR(text.as_mut_ptr()),
                 cchTextMax: 0,
                 iSubItem: i as i32,
@@ -3357,6 +3699,48 @@ impl App {
             send(self.list, LVM_INSERTCOLUMNW, i, &col as *const LVCOLUMNW as isize);
         }
         self.update_sort_arrow();
+    }
+    /// Persist both column sets (visibility, widths, order).
+    fn persist_columns(&self) {
+        let (out, inside) = (&self.col_sets[0], &self.col_sets[1]);
+        extra_set(&[
+            ("col_visible_out", &out.encode_visible()),
+            ("col_widths_out", &out.encode_widths()),
+            ("col_order_out", &out.encode_order()),
+            ("col_visible_in", &inside.encode_visible()),
+            ("col_widths_in", &inside.encode_widths()),
+            ("col_order_in", &inside.encode_order()),
+        ]);
+    }
+    /// Read header widths/order back into the active set and persist.
+    /// Called after a header drag/resize ends.
+    fn capture_column_layout(&mut self) {
+        if self.list.is_invalid() {
+            return;
+        }
+        let idx = self.col_inside as usize;
+        for i in 0..10 {
+            if self.col_sets[idx].visible[i] {
+                let px = send(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
+                if px > 0 {
+                    // Store unscaled so DPI changes keep proportions.
+                    self.col_sets[idx].widths[i] =
+                        (px * 96 / self.dpi.max(1) as i32).clamp(24, 1200);
+                }
+            }
+        }
+        let mut order = [0i32; 10];
+        let ok = send(
+            self.list,
+            LVM_GETCOLUMNORDERARRAY,
+            10,
+            order.as_mut_ptr() as isize,
+        );
+        if ok != 0 {
+            let order: Vec<usize> = order.iter().map(|&n| n.max(0) as usize).collect();
+            self.col_sets[idx].adopt_order(&order);
+        }
+        self.persist_columns();
     }
     /// Flat Explorer-style header: themed (not classic beveled buttons),
     /// same 9pt font as the rows. Painting itself is custom-drawn in
@@ -3384,45 +3768,36 @@ impl App {
             let _ = InvalidateRect(header, None, true);
         }
     }
+    /// Apply the active set: hidden columns get width 0, visible
+    /// columns their persisted width, display order via
+    /// LVM_SETCOLUMNORDERARRAY. No forced last-column stretch: the
+    /// flat header custom-draw fills the area past the last column,
+    /// and user widths must survive exactly.
     fn apply_column_visibility(&mut self) {
-        for i in 0..6 {
-            let w = if self.col_visible[i] {
-                scale(self.col_widths[i], self.dpi)
+        let set = self.col_set().clone();
+        for i in 0..10 {
+            let w = if set.visible[i] {
+                scale(set.widths[i], self.dpi)
             } else {
                 0
             };
             send(self.list, LVM_SETCOLUMNWIDTH, i, w as isize);
         }
-        self.stretch_last_column();
-    }
-    /// Last visible column fills the remaining list width. Without
-    /// this the header area right of Modified is painted by the
-    /// themed header as an empty beveled box (CI screenshot).
-    fn stretch_last_column(&self) {
-        let mut rc = RECT::default();
-        if unsafe { GetClientRect(self.list, &mut rc) }.is_err() {
-            return;
-        }
-        let total = rc.right - rc.left;
-        if total <= 0 {
-            return;
-        }
-        let Some(last) = (0..6).rev().find(|&i| self.col_visible[i]) else {
-            return;
-        };
-        let others: i32 = (0..6)
-            .filter(|&i| i != last && self.col_visible[i])
-            .map(|i| scale(self.col_widths[i], self.dpi))
-            .sum();
-        let w = (total - others).max(scale(self.col_widths[last], self.dpi));
-        send(self.list, LVM_SETCOLUMNWIDTH, last, w as isize);
+        let order: Vec<i32> = set.order.iter().map(|&n| n as i32).collect();
+        send(
+            self.list,
+            LVM_SETCOLUMNORDERARRAY,
+            order.len(),
+            order.as_ptr() as isize,
+        );
+        self.update_sort_arrow();
     }
     fn update_sort_arrow(&mut self) {
         let header = HWND(send(self.list, LVM_GETHEADER, 0, 0) as *mut c_void);
         if header.is_invalid() {
             return;
         }
-        for i in 0..6 {
+        for i in 0..10 {
             let mut item = HDITEMW {
                 mask: HDI_FORMAT,
                 ..Default::default()
@@ -3481,24 +3856,25 @@ impl App {
             send(self.toolbar, TB_AUTOSIZE, 0, 0);
             let up_w = scale(28, dpi);
             let _ = MoveWindow(self.up_btn, 0, toolbar_h, up_w, addr_h, true);
-            let addr_w = (w - up_w).max(0);
-            let _ = MoveWindow(self.address, up_w, toolbar_h, addr_w, addr_h, true);
-            // Vertically center the single-line edit text in the
-            // 28px bar (default edit rect hugs the top and clipped
-            // descenders in the CI screenshot).
-            let font_h = scale(15, dpi);
-            let top = ((addr_h - font_h) / 2).max(1);
-            let rect = RECT {
-                left: scale(4, dpi),
-                top,
-                right: (addr_w - scale(4, dpi)).max(0),
-                bottom: addr_h,
-            };
-            send(self.address, 0x00B3, 0, &rect as *const RECT as isize); // EM_SETRECT
+            // Drive/archive icon slot, then the address combo. Combo
+            // height includes the dropdown list extent.
+            let icon_w = scale(24, dpi);
+            let _ = MoveWindow(self.address_icon, up_w, toolbar_h, icon_w, addr_h, true);
+            let addr_w = (w - up_w - icon_w).max(0);
+            let _ = MoveWindow(
+                self.address,
+                up_w + icon_w,
+                toolbar_h,
+                addr_w,
+                addr_h + scale(180, dpi),
+                true,
+            );
             let list_y = toolbar_h + addr_h;
             let list_h = (h - list_y - status_h).max(0);
+            // Splitter: 5px grab strip between tree and list.
+            let split_w = if self.tree_mode != 0 { scale(5, dpi) } else { 0 };
             let tree_w = if self.tree_mode != 0 {
-                scale(220, dpi)
+                scale(self.tree_width, dpi).min((w - split_w).max(0))
             } else {
                 0
             };
@@ -3510,14 +3886,13 @@ impl App {
             }
             let _ = MoveWindow(
                 self.list,
-                tree_w,
+                tree_w + split_w,
                 list_y,
-                (w - tree_w).max(0),
+                (w - tree_w - split_w).max(0),
                 list_h,
                 true,
             );
             let _ = MoveWindow(self.status, 0, h - status_h, w, status_h, true);
-            self.stretch_last_column();
             self.update_status();
         }
     }
@@ -3539,6 +3914,7 @@ impl App {
                     ),
                     info: e.clone(),
                     synthetic: false,
+                    dos_attrs: 0,
                 });
             }
         } else {
@@ -3583,6 +3959,7 @@ impl App {
                                 display: transcode_display(dir, &encoding),
                                 info,
                                 synthetic: true,
+                                dos_attrs: 0,
                             });
                         }
                     }
@@ -3594,6 +3971,7 @@ impl App {
                             display: transcode_display(rest, &encoding),
                             info: e.clone(),
                             synthetic: false,
+                            dos_attrs: 0,
                         });
                     }
                 }
@@ -3625,7 +4003,11 @@ impl App {
                     })
                 }
                 4 => a.info.modified.cmp(&b.info.modified),
-                5 => a.info.crc.unwrap_or(0).cmp(&b.info.crc.unwrap_or(0)),
+                5 => a.info.ctime.cmp(&b.info.ctime),
+                6 => a.info.atime.cmp(&b.info.atime),
+                7 => a.info.mode.cmp(&b.info.mode),
+                8 => a.info.crc.unwrap_or(0).cmp(&b.info.crc.unwrap_or(0)),
+                9 => a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()),
                 _ => a
                     .display
                     .to_lowercase()
@@ -3639,27 +4021,94 @@ impl App {
     }
 
     fn refresh_rows(&mut self) {
+        // Inside/outside column set follows archive presence.
+        let inside = self.archive.is_some();
+        if inside != self.col_inside {
+            self.col_inside = inside;
+            if !self.list.is_invalid() {
+                self.apply_column_visibility();
+            }
+        }
+        self.record_nav();
+        // Selection/scroll preservation: only when refreshing the
+        // same location (sort click, F5, encoding, post-operation).
+        // Navigating elsewhere starts unselected at the top, like
+        // the original. Identity is name+synthetic+display with an
+        // occurrence suffix for duplicate archive entries.
+        let location_key = format!(
+            "{:?}|{}|{}|{}",
+            self.archive,
+            self.current_dir,
+            self.flat,
+            self.last_dir.display()
+        );
+        let preserve = location_key == self.last_refresh_key
+            && !self.list.is_invalid()
+            && !self.rows.is_empty();
+        let row_key = |r: &Row| {
+            format!("{}|{}|{}", r.info.name, r.synthetic, r.display)
+        };
+        let (old_selected, old_focused, old_top) = if preserve {
+            let keys = crate::mainui::disambiguate_keys(
+                self.rows.iter().map(row_key).collect(),
+            );
+            let selected: Vec<String> = self
+                .selected_indices()
+                .iter()
+                .filter_map(|&i| keys.get(i).cloned())
+                .collect();
+            let focused = self
+                .focused_index()
+                .and_then(|i| keys.get(i).cloned());
+            let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+            (selected, focused, top)
+        } else {
+            (Vec::new(), None, 0)
+        };
+        self.last_refresh_key = location_key;
         self.rows = self.visible_rows();
         // List mutations synchronously notify; suppress handling so
         // the wndproc does not alias this &mut App.
         self.notify_suppress += 1;
         send(self.list, LVM_DELETEALLITEMS, 0, 0);
         // Precompute type names / icons (needs &mut self).
-        let mut cells: Vec<[String; 6]> = Vec::with_capacity(self.rows.len());
+        let mut cells: Vec<[String; 10]> = Vec::with_capacity(self.rows.len());
         let mut icons: Vec<i32> = Vec::with_capacity(self.rows.len());
         for row in self.rows.clone() {
             let type_name = self.type_name(&row.info.name, row.info.is_dir);
             icons.push(self.icon_index(&row.info.name, row.info.is_dir));
+            let path = if self.archive.is_some() {
+                // Path column: folder part in flat view, full entry
+                // path otherwise (backslashes like the address bar).
+                let name = row.info.name.trim_end_matches('/');
+                match name.rfind('/') {
+                    Some(i) if self.flat => name[..i].replace('/', "\\"),
+                    _ => name.replace('/', "\\"),
+                }
+            } else {
+                Path::new(&row.info.name)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
             cells.push([
                 row.display.clone(),
                 thousands(row.info.size),
                 row.info.packed.map(thousands).unwrap_or_default(),
                 type_name,
                 row.info.modified.clone(),
+                crate::fmt_unix_time(row.info.ctime.max(0) as u64),
+                crate::fmt_unix_time(row.info.atime.max(0) as u64),
+                crate::mainui::attributes_text(
+                    row.info.is_dir,
+                    row.info.mode,
+                    row.dos_attrs,
+                ),
                 row.info
                     .crc
                     .map(|c| format!("{c:08X}"))
                     .unwrap_or_default(),
+                path,
             ]);
         }
         for (i, cell) in cells.iter().enumerate() {
@@ -3673,7 +4122,7 @@ impl App {
                 ..Default::default()
             };
             send(self.list, LVM_INSERTITEMW, 0, &item as *const LVITEMW as isize);
-            for sub in 1..6 {
+            for sub in 1..10 {
                 let mut t = wide(&cell[sub]);
                 let sub_item = LVITEMW {
                     mask: LVIF_TEXT,
@@ -3685,6 +4134,34 @@ impl App {
                 send(self.list, LVM_SETITEMW, 0, &sub_item as *const LVITEMW as isize);
             }
         }
+        // Restore selection/focus/scroll captured above. Scroll:
+        // from the post-delete top, ensuring the last row of the
+        // old page visible lands the old top row at the top again.
+        if preserve && !self.rows.is_empty() {
+            let keys = crate::mainui::disambiguate_keys(
+                self.rows.iter().map(row_key).collect(),
+            );
+            let (selected, focused) = crate::mainui::restore_selection(
+                &old_selected,
+                old_focused.as_deref(),
+                &keys,
+            );
+            for &i in &selected {
+                self.select_index(i, true, false);
+            }
+            // Focus last: select_index writes both state bits, so an
+            // earlier focused row would be unfocused by later rows.
+            if let Some(f) = focused {
+                self.select_index(f, selected.contains(&f), true);
+            }
+            if old_top > 0 {
+                let per_page =
+                    send(self.list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+                let target =
+                    (old_top + per_page - 1).min(self.rows.len() - 1);
+                send(self.list, LVM_ENSUREVISIBLE, target, 0);
+            }
+        }
         self.notify_suppress -= 1;
         self.update_title();
         self.update_address();
@@ -3693,6 +4170,87 @@ impl App {
         self.refresh_tree();
     }
 
+    /// Record current location for Alt+Left/Right (dedupes repeats,
+    /// truncates the forward branch on fresh navigation).
+    fn record_nav(&mut self) {
+        if self.nav_suppress {
+            return;
+        }
+        let cur = (
+            self.archive.clone(),
+            if self.archive.is_some() {
+                self.current_dir.clone()
+            } else {
+                self.last_dir.to_string_lossy().into_owned()
+            },
+        );
+        if self.nav_history.get(self.nav_pos) == Some(&cur)
+            && !self.nav_history.is_empty()
+        {
+            return;
+        }
+        if !self.nav_history.is_empty() {
+            self.nav_history.truncate(self.nav_pos + 1);
+        }
+        self.nav_history.push(cur);
+        if self.nav_history.len() > 64 {
+            self.nav_history.remove(0);
+        }
+        self.nav_pos = self.nav_history.len() - 1;
+    }
+    fn rebuild_address_history(&mut self) {
+        if self.address.is_invalid() {
+            return;
+        }
+        send(self.address, CB_RESETCONTENT, 0, 0);
+        for entry in self.address_history.clone() {
+            let w = wide(&entry);
+            send(self.address, CB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+    }
+    fn push_address(&mut self, entry: &str) {
+        crate::mainui::push_address_history(&mut self.address_history, entry, 24);
+        let _ = save_lines(&address_history_path(), &self.address_history);
+        self.rebuild_address_history();
+    }
+    /// Drive icon on disk, archive icon inside an archive.
+    fn update_address_icon(&mut self) {
+        if self.address_icon.is_invalid() {
+            return;
+        }
+        let (name, is_dir) = match &self.archive {
+            Some(p) => (p.to_string_lossy().into_owned(), false),
+            None => (self.last_dir.to_string_lossy().into_owned(), true),
+        };
+        let (icon, _) = shell_icon(&name, is_dir, self.dpi <= 120);
+        // STM_SETIMAGE / IMAGE_ICON; static owns the previous icon.
+        let prev = send(self.address_icon, STM_SETIMAGE, 1, icon.0 as isize);
+        if prev != 0 && prev != icon.0 as isize {
+            unsafe {
+                let _ = DestroyIcon(HICON(prev as *mut c_void));
+            }
+        }
+    }
+    /// Splitter grab strip in main-window client coords, if shown.
+    fn splitter_rect(&self) -> Option<RECT> {
+        if self.tree_mode == 0 || self.tree.is_invalid() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.tree, &mut rc);
+        }
+        let mut pt = POINT { x: rc.right, y: rc.top };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        Some(RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + scale(5, self.dpi),
+            bottom: pt.y + (rc.bottom - rc.top),
+        })
+    }
     fn update_title(&mut self) {
         let title = match &self.archive {
             Some(p) => p
@@ -3727,6 +4285,7 @@ impl App {
         if window_text(self.address) != text {
             set_text(self.address, &text);
         }
+        self.update_address_icon();
         unsafe {
             let _ = EnableWindow(
                 self.up_btn,
@@ -3897,36 +4456,35 @@ impl App {
                 plural(total_files, "file", "files")
             )
         };
-        self.status_text = text;
+        // Menu-hover hint replaces the totals while a menu is open.
+        self.status_text = self.status_hint.clone().unwrap_or(text);
         unsafe {
             let _ = InvalidateRect(self.status, None, true);
         }
     }
     fn update_enablement(&mut self) {
-        let has_archive = self.has_archive();
-        let has_selection = !self.selected_indices().is_empty();
+        let state = crate::mainui::UiState {
+            has_archive: self.has_archive(),
+            has_selection: !self.selected_indices().is_empty(),
+            clipboard_has_files: unsafe {
+                IsClipboardFormatAvailable(CF_HDROP).is_ok()
+            },
+            rows: self.rows.len(),
+        };
         let menu = unsafe { GetMenu(self.hwnd) };
-        let states: &[(i32, bool)] = &[
-            (cmd::SAVE_COPY, has_archive),
-            (cmd::CLOSE, has_archive),
-            (cmd::COPY_FILES, has_selection),
-            (cmd::COPY_NAMES, has_selection),
-            (cmd::EXTRACT_TO, has_archive),
-            (cmd::TEST, has_archive),
-            (cmd::VIEW, has_selection),
-            (cmd::DELETE, has_selection),
-            (cmd::RENAME, has_selection),
-            (cmd::PRINT, has_selection),
-            (cmd::EXTRACT_HERE, has_archive),
-            (cmd::COMMENT, has_archive),
-            (cmd::PROTECT, has_archive),
-            (cmd::LOCK, has_archive),
-            (cmd::SCAN, has_archive),
-            (cmd::SFX, has_archive),
-            (cmd::INFO, has_archive),
-            (cmd::REPORT, has_archive),
-            (cmd::FAV_ADD, has_archive),
+        use crate::mainui::Cmd::*;
+        let all = [
+            SaveCopy, Close, CopyFiles, PasteFiles, CopyNames, SelectAll,
+            SelectGroup, DeselectGroup, InvertSelection, Add, ExtractTo,
+            Test, View, Delete, Rename, Print, ExtractHere, Comment,
+            Protect, Lock, Wizard, Scan, Convert, Repair, Sfx, Find,
+            Info, Report, Benchmark, FavAdd,
         ];
+        let states: Vec<(i32, bool)> = all
+            .iter()
+            .map(|&c| (cmd_id(c), crate::mainui::cmd_enabled(c, state)))
+            .collect();
+        let states = &states[..];
         if !menu.is_invalid() {
             for (id, enabled) in states {
                 unsafe {
@@ -3987,14 +4545,10 @@ impl App {
                 }
             }
         }
-        // Toolbar enablement mirrors the menu.
-        for (id, enabled) in [
-            (cmd::EXTRACT_TO, has_archive),
-            (cmd::TEST, has_archive),
-            (cmd::VIEW, has_selection),
-            (cmd::DELETE, has_selection),
-            (cmd::INFO, has_archive),
-        ] {
+        // Toolbar enablement mirrors the menu for every button that
+        // maps to a contextual command (Add/Wizard/Find/Repair stay
+        // enabled: they act on disk or start fresh).
+        for &(id, enabled) in states {
             send(self.toolbar, TB_ENABLEBUTTON, id as usize, enabled as isize);
         }
     }
@@ -4002,59 +4556,136 @@ impl App {
         if self.tree_mode == 0 || self.tree.is_invalid() {
             return;
         }
-        send(self.tree, LB_RESETCONTENT, 0, 0);
-        let items: Vec<String> = if self.tree_mode == 1 {
-            let mut v: Vec<String> = ('A'..='Z')
+        // Real SysTreeView32: expandable nodes with folder/drive/
+        // archive icons (shared list imagelist), selection synced to
+        // the current folder. Raw values stay in tree_items indexed
+        // by each item's lParam; labels never round-trip.
+        self.notify_suppress += 1;
+        send(self.tree, TVM_DELETEITEM, 0, -0x10000isize); // TVI_ROOT
+        send(
+            self.tree,
+            TVM_SETIMAGELIST,
+            0, // TVSIL_NORMAL
+            self.list_imagelist.0 as isize,
+        );
+        let nodes = if self.tree_mode == 1 {
+            let drives: Vec<String> = ('A'..='Z')
                 .map(|c| format!("{c}:\\"))
                 .filter(|d| Path::new(d).exists())
                 .collect();
-            if let Some(home) = std::env::var_os("USERPROFILE") {
-                v.push(PathBuf::from(home).to_string_lossy().into_owned());
+            let mut ancestors: Vec<String> = Vec::new();
+            let mut cur: Option<&Path> = Some(&self.last_dir);
+            while let Some(p) = cur {
+                ancestors.push(p.to_string_lossy().into_owned());
+                cur = p.parent();
             }
-            v
+            ancestors.reverse();
+            crate::mainui::disk_tree_nodes(&drives, &ancestors)
         } else {
-            let mut dirs: Vec<String> = Vec::new();
-            let mut seen: HashSet<String> = HashSet::new();
-            for e in &self.entries {
-                let mut acc = String::new();
-                for part in e.name.trim_end_matches('/').split('/') {
-                    if !acc.is_empty() {
-                        acc.push('/');
-                    }
-                    acc.push_str(part);
-                    let with_slash = format!("{acc}/");
-                    if e.name.starts_with(&with_slash) && seen.insert(with_slash.clone()) {
-                        dirs.push(with_slash);
-                    }
-                }
-            }
-            dirs.sort();
-            let mut v = vec![String::new()];
-            v.extend(dirs);
-            v
-        };
-        for item in &items {
-            let label = if item.is_empty() {
-                match &self.archive {
-                    Some(p) => p
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    None => String::new(),
-                }
-            } else if self.tree_mode == 2 {
-                item.trim_end_matches('/').replace('/', "\\")
-            } else {
-                item.clone()
+            let root = match &self.archive {
+                Some(p) => p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                None => "Archive".to_string(),
             };
-            let w = wide(&label);
-            send(self.tree, LB_ADDSTRING, 0, w.as_ptr() as isize);
+            let names: Vec<String> =
+                self.entries.iter().map(|e| e.name.clone()).collect();
+            crate::mainui::archive_tree_nodes(&root, &names)
+        };
+        let folder_icon = self.icon_index("folder", true);
+        let mut handles: Vec<isize> = Vec::with_capacity(nodes.len());
+        let mut parents: Vec<isize> = Vec::new(); // stack by depth
+        for (i, node) in nodes.iter().enumerate() {
+            while parents.len() > node.depth {
+                parents.pop();
+            }
+            let parent = if node.depth == 0 {
+                -0x10000isize // TVI_ROOT
+            } else {
+                parents.get(node.depth - 1).copied().unwrap_or(-0x10000)
+            };
+            let icon = if self.tree_mode == 2 && node.depth == 0 {
+                match &self.archive {
+                    Some(p) => {
+                        self.icon_index(&p.to_string_lossy(), false)
+                    }
+                    None => folder_icon,
+                }
+            } else if self.tree_mode == 1 && node.depth == 0 {
+                self.icon_index(&node.value, true)
+            } else {
+                folder_icon
+            };
+            let mut text = wide(&node.label);
+            let insert = TvInsertStructW {
+                h_parent: parent,
+                h_insert_after: -0x0FFFFisize, // TVI_LAST
+                item: TvItemW {
+                    mask: TVIF_TEXT
+                        | TVIF_IMAGE
+                        | TVIF_SELECTEDIMAGE
+                        | TVIF_PARAM
+                        | TVIF_CHILDREN,
+                    psz_text: PWSTR(text.as_mut_ptr()),
+                    i_image: icon,
+                    i_selected_image: icon,
+                    // Disk nodes claim children so the expand button
+                    // shows; subfolders populate lazily on expand
+                    // (TVN_ITEMEXPANDINGW) and the claim is cleared
+                    // there if the folder has none.
+                    c_children: if self.tree_mode == 1 { 1 } else { 0 },
+                    l_param: i as isize,
+                    ..Default::default()
+                },
+            };
+            let h = send(
+                self.tree,
+                TVM_INSERTITEMW,
+                0,
+                &insert as *const TvInsertStructW as isize,
+            );
+            handles.push(h);
+            if parents.len() == node.depth {
+                parents.push(h);
+            } else if parents.len() > node.depth {
+                parents[node.depth] = h;
+            } else {
+                while parents.len() < node.depth {
+                    parents.push(parent);
+                }
+                parents.push(h);
+            }
         }
-        // Keep the raw values: labels do not round-trip (a folder named
-        // like the archive file would be mistaken for the root, and
-        // LB_GETTEXT into a fixed buffer would overflow on long labels).
-        self.tree_items = items;
+        // Publish items/handles before expanding: TVM_EXPAND fires
+        // TVN_ITEMEXPANDINGW synchronously, and the lazy-populate
+        // handler appends to these vecs.
+        self.tree_items = nodes.iter().map(|n| n.value.clone()).collect();
+        self.tree_handles = handles.clone();
+        self.tree_populated.clear();
+        for &h in &handles {
+            if h != 0 {
+                send(self.tree, TVM_EXPAND, TVE_EXPAND, h);
+            }
+        }
+        // Sync selection to current location without navigating.
+        let current = if self.tree_mode == 1 {
+            self.last_dir.to_string_lossy().into_owned()
+        } else {
+            self.current_dir.clone()
+        };
+        if let Some(pos) = self
+            .tree_items
+            .iter()
+            .position(|v| v.eq_ignore_ascii_case(&current))
+        {
+            let h = self.tree_handles[pos];
+            if h != 0 {
+                send(self.tree, TVM_SELECTITEM, TVGN_CARET, h);
+            }
+        }
+        self.notify_suppress -= 1;
     }
 }
 
@@ -4176,6 +4807,117 @@ unsafe fn main_wndproc_inner(
             }
             LRESULT(0)
         }
+        WM_MENUSELECT => {
+            // Hover hint in the status bar (strings 140-161); cleared
+            // when the menu closes (wparam hiword 0xFFFF, lparam 0).
+            let app = app_from(hwnd);
+            if !app.is_null() {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                let flags = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                (*app).status_hint = if lparam.0 == 0 || flags & MF_POPUP_FLAG != 0 {
+                    None
+                } else {
+                    mainui_cmd(id)
+                        .map(|c| crate::mainui::menu_hint(c).to_string())
+                        .or_else(|| {
+                            // Items outside the Cmd table still get a
+                            // hover hint instead of blanking status.
+                            let hint = match id {
+                                cmd::OPEN => "Open archive",
+                                cmd::CHANGE_DRIVE => "Change drive",
+                                cmd::SET_PASSWORD => {
+                                    "Set default password"
+                                }
+                                cmd::EXIT => "Exit",
+                                cmd::FAV_ORGANIZE => {
+                                    "Organize favorites"
+                                }
+                                cmd::SETTINGS => "Settings",
+                                cmd::PASSWORDS => "Password manager",
+                                cmd::FLAT_VIEW => "Flat folders view",
+                                cmd::COLUMNS => {
+                                    "Select file list columns"
+                                }
+                                cmd::TREE_DISK => "Show disk folders",
+                                cmd::TREE_ARCHIVE => {
+                                    "Show archive folders"
+                                }
+                                cmd::VIEW_LOG => "View log",
+                                cmd::ABOUT => "About RustRAR",
+                                _ => return None,
+                            };
+                            Some(hint.to_string())
+                        })
+                };
+                (*app).update_status();
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let app = app_from(hwnd);
+            if !app.is_null() && HWND(wparam.0 as *mut c_void) == hwnd {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if let Some(rc) = (*app).splitter_rect() {
+                    if pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom {
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn SetCursor(h: isize) -> isize;
+                            fn LoadCursorW(inst: isize, name: usize) -> isize;
+                        }
+                        // IDC_SIZEWE = 32644
+                        SetCursor(LoadCursorW(0, 32644));
+                        return LRESULT(1);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            let app = app_from(hwnd);
+            if !app.is_null() {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(rc) = (*app).splitter_rect() {
+                    if x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom {
+                        (*app).splitter_drag = true;
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn SetCapture(h: HWND) -> HWND;
+                        }
+                        SetCapture(hwnd);
+                        return LRESULT(0);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let app = app_from(hwnd);
+            if !app.is_null() && (*app).splitter_drag {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let dpi = (*app).dpi.max(1) as i32;
+                (*app).tree_width = (x * 96 / dpi).clamp(120, 600);
+                (*app).layout();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            let app = app_from(hwnd);
+            if !app.is_null() && (*app).splitter_drag {
+                (*app).splitter_drag = false;
+                #[link(name = "user32")]
+                extern "system" {
+                    fn ReleaseCapture() -> i32;
+                }
+                ReleaseCapture();
+                extra_set(&[("tree_width", &(*app).tree_width.to_string())]);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_COMMAND => {
             let app = app_from(hwnd);
             if !app.is_null() {
@@ -4231,6 +4973,23 @@ unsafe fn main_wndproc_inner(
                     show_context_menu(app, pt);
                     return LRESULT(0);
                 }
+                // Header right-click: column chooser for the active
+                // inside/outside set (the header is a child of the
+                // listview, so it is the WM_CONTEXTMENU target).
+                let header = HWND(
+                    send((*app).list, LVM_GETHEADER, 0, 0) as *mut c_void,
+                );
+                if !header.is_invalid() && target == header {
+                    let mut pt = POINT {
+                        x: (lparam.0 & 0xFFFF) as i16 as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    if pt.x == -1 && pt.y == -1 {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    show_header_menu(app, pt);
+                    return LRESULT(0);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -4256,6 +5015,7 @@ unsafe fn main_wndproc_inner(
             }
             if !app.is_null() {
                 (*app).closing = true;
+                (*app).capture_column_layout();
                 (*app).cleanup_view_temps();
             }
             let _ = DestroyWindow(hwnd);
@@ -4347,31 +5107,31 @@ fn show_context_menu(app: *mut App, pt: POINT) {
     let mut items: Vec<MenuItem> = Vec::new();
     if extra_flag_default_on("cascaded_menus") {
         items.push(Sub(
-            "Extract",
+            "&Extract",
             vec![
-                Item(EXTRACT_TO, "Extract to a specified folder"),
-                Item(EXTRACT_HERE, "Extract here"),
+                Item(EXTRACT_TO, "&Extract to a specified folder"),
+                Item(EXTRACT_HERE, "Extract &here"),
             ],
         ));
     } else {
-        items.push(Item(EXTRACT_TO, "Extract to a specified folder"));
-        items.push(Item(EXTRACT_HERE, "Extract here"));
+        items.push(Item(EXTRACT_TO, "&Extract to a specified folder"));
+        items.push(Item(EXTRACT_HERE, "Extract &here"));
     }
     items.extend([
-        Item(VIEW, "View file"),
+        Item(VIEW, "&View file"),
         Sep,
-        Item(TEST, "Test archived files"),
-        Item(INFO, "Show information"),
+        Item(TEST, "&Test archived files"),
+        Item(INFO, "Show &information"),
         Sep,
-        Item(DELETE, "Delete files"),
-        Item(RENAME, "Rename file"),
-        Item(PRINT, "Print file"),
+        Item(DELETE, "&Delete files"),
+        Item(RENAME, "Re&name file"),
+        Item(PRINT, "Pr&int file"),
         Sep,
-        Item(COPY_FILES, "Copy files to clipboard"),
-        Item(COPY_NAMES, "Copy full names to clipboard"),
+        Item(COPY_FILES, "&Copy files to clipboard"),
+        Item(COPY_NAMES, "Copy full &names to clipboard"),
         Sep,
-        Item(SELECT_ALL, "Select all"),
-        Item(INVERT_SELECTION, "Invert selection"),
+        Item(SELECT_ALL, "Select &all"),
+        Item(INVERT_SELECTION, "&Invert selection"),
     ]);
     let menu = build_menu(&items);
     unsafe {
@@ -4412,6 +5172,59 @@ fn show_context_menu(app: *mut App, pt: POINT) {
     }
 }
 
+/// Header right-click menu: checkable columns of the active
+/// inside/outside set (Name always on, greyed), then the full
+/// Columns dialog. Toggling persists via handle_command.
+fn show_header_menu(app: *mut App, pt: POINT) {
+    unsafe {
+        let menu = CreatePopupMenu().unwrap_or_default();
+        if menu.is_invalid() {
+            return;
+        }
+        let set = (*app).col_set().clone();
+        for (i, name) in crate::mainui::COLUMNS.iter().enumerate() {
+            let label = if i == crate::mainui::COL_PATH {
+                "Path in flat folders view"
+            } else {
+                name
+            };
+            let c = wide(label);
+            let mut flags = MF_STRING;
+            if set.visible[i] {
+                flags |= MF_CHECKED;
+            }
+            if i == crate::mainui::COL_NAME {
+                flags |= MF_GRAYED;
+            }
+            let _ = AppendMenuW(
+                menu,
+                flags,
+                (cmd::COL_MENU_BASE + i as i32) as usize,
+                pcw(&c),
+            );
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let c = wide("&Columns...");
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            (cmd::COL_MENU_BASE + 10) as usize,
+            pcw(&c),
+        );
+        let _ = SetForegroundWindow((*app).hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TRACK_POPUP_MENU_FLAGS(0x0002), // TPM_RIGHTBUTTON
+            pt.x,
+            pt.y,
+            0,
+            (*app).hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+    }
+}
+
 /// Listview subclass: the header is a child of the listview, so its
 /// NM_CUSTOMDRAW notifications are delivered here, never to the main
 /// window. Intercept only those; everything else goes to the original
@@ -4425,7 +5238,10 @@ unsafe extern "system" fn list_subclass_proc(
     let app = main_app();
     if msg == WM_NOTIFY && lparam.0 != 0 && !app.is_null() {
         let hdr = &*(lparam.0 as *const NMHDR);
-        if hdr.code == NM_CUSTOMDRAW {
+        if hdr.code == NM_CUSTOMDRAW
+            || hdr.code == HDN_ENDDRAG
+            || hdr.code == HDN_ENDTRACKW
+        {
             let header = HWND(send((*app).list, LVM_GETHEADER, 0, 0) as *mut c_void);
             if !header.is_invalid() && hdr.hwndFrom == header {
                 return LRESULT(handle_notify(app, hdr, lparam.0));
@@ -4683,6 +5499,26 @@ unsafe extern "system" fn up_subclass_proc(
 
 fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
     unsafe {
+        // Toolbar / Up-button tooltips (strings 140-161, 170). The
+        // toolbar asks with idFrom = button command id; the Up
+        // tooltip tool uses TTF_IDISHWND, so idFrom is its HWND.
+        if hdr.code == TTN_GETDISPINFOW {
+            let text: Option<&str> =
+                if hdr.idFrom == (*app).up_btn.0 as usize {
+                    Some("Up one level")
+                } else {
+                    mainui_cmd(hdr.idFrom as i32)
+                        .map(crate::mainui::menu_hint)
+                };
+            if let Some(text) = text {
+                (*app).tooltip_text = wide(text);
+                let info = &mut *(lparam as *mut NmTtDispInfoW);
+                info.lpsz_text =
+                    PWSTR((*app).tooltip_text.as_mut_ptr());
+                info.hinst = HINSTANCE::default();
+            }
+            return 0;
+        }
         // Flat header painting. Background matches the list (white /
         // #202020), text matches the rows, one hairline under the
         // header, near-invisible column separators, no bevels.
@@ -4716,7 +5552,7 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                     }
                     CDDS_ITEMPREPAINT => {
                         let col = cd.item_spec;
-                        if col >= 6 || cd.rc.right <= cd.rc.left {
+                        if col >= 10 || cd.rc.right <= cd.rc.left {
                             return CDRF_SKIPDEFAULT;
                         }
                         let hot = cd.item_state & (CDIS_HOT | CDIS_SELECTED) != 0;
@@ -4742,7 +5578,7 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                             &edge,
                             HBRUSH(solid_brush(sep) as *mut c_void),
                         );
-                        let titles = ["Name", "Size", "Packed", "Type", "Modified", "CRC32"];
+                        let titles = crate::mainui::COLUMNS;
                         let right_aligned = col == 1 || col == 2;
                         let pad = scale(6, (*app).dpi);
                         let arrow_w = if col == (*app).sort_col {
@@ -4829,6 +5665,139 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                 }
             }
         }
+        // Header drag-reorder / width-resize finished: persist.
+        if hdr.code == HDN_ENDDRAG || hdr.code == HDN_ENDTRACKW {
+            (*app).capture_column_layout();
+            return 0;
+        }
+        // Disk folder tree: populate subfolders lazily on expand.
+        if hdr.hwndFrom == (*app).tree && hdr.code == TVN_ITEMEXPANDINGW {
+            let nmtv = &*(lparam as *const NmTreeViewW);
+            // action: TVE_EXPAND = 2.
+            if nmtv.action == 2 && (*app).tree_mode == 1 {
+                let idx = nmtv.item_new.l_param;
+                if idx >= 0 && !(*app).tree_populated.contains(&(idx as usize)) {
+                    (*app).tree_populated.insert(idx as usize);
+                    if let Some(dir) =
+                        (&(*app).tree_items).get(idx as usize).cloned()
+                    {
+                        let parent_h = nmtv.item_new.h_item;
+                        let folder_icon = (*app).icon_index("folder", true);
+                        let mut subs: Vec<PathBuf> =
+                            std::fs::read_dir(&dir)
+                                .map(|rd| {
+                                    rd.flatten()
+                                        .filter(|e| {
+                                            e.file_type()
+                                                .map(|t| t.is_dir())
+                                                .unwrap_or(false)
+                                        })
+                                        .map(|e| e.path())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        subs.sort_by(|a, b| {
+                            a.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_lowercase()
+                                .cmp(
+                                    &b.file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .to_lowercase(),
+                                )
+                        });
+                        let mut added = 0usize;
+                        for sub in subs {
+                            let value =
+                                sub.to_string_lossy().into_owned();
+                            // The ancestor-chain child is already in
+                            // the tree; never duplicate a value.
+                            if (*app)
+                                .tree_items
+                                .iter()
+                                .any(|v| v.eq_ignore_ascii_case(&value))
+                            {
+                                continue;
+                            }
+                            let label = sub
+                                .file_name()
+                                .map(|n| {
+                                    n.to_string_lossy().into_owned()
+                                })
+                                .unwrap_or_else(|| value.clone());
+                            let mut text = wide(&label);
+                            let new_idx = (*app).tree_items.len();
+                            let insert = TvInsertStructW {
+                                h_parent: parent_h,
+                                h_insert_after: -0x0FFFFisize, // TVI_LAST
+                                item: TvItemW {
+                                    mask: TVIF_TEXT
+                                        | TVIF_IMAGE
+                                        | TVIF_SELECTEDIMAGE
+                                        | TVIF_PARAM
+                                        | TVIF_CHILDREN,
+                                    psz_text: PWSTR(text.as_mut_ptr()),
+                                    i_image: folder_icon,
+                                    i_selected_image: folder_icon,
+                                    c_children: 1,
+                                    l_param: new_idx as isize,
+                                    ..Default::default()
+                                },
+                            };
+                            let h = send(
+                                (*app).tree,
+                                TVM_INSERTITEMW,
+                                0,
+                                &insert as *const TvInsertStructW
+                                    as isize,
+                            );
+                            (*app).tree_items.push(value);
+                            (*app).tree_handles.push(h);
+                            added += 1;
+                        }
+                        if added == 0 {
+                            // No subfolders (beyond the chain child):
+                            // drop the expand button claim. Only when
+                            // the node truly has no tree children.
+                            let has_child = send(
+                                (*app).tree,
+                                TVM_GETNEXTITEM,
+                                0x0004, // TVGN_CHILD
+                                parent_h,
+                            ) != 0;
+                            if !has_child {
+                                let item = TvItemW {
+                                    mask: TVIF_CHILDREN,
+                                    h_item: parent_h,
+                                    c_children: 0,
+                                    ..Default::default()
+                                };
+                                send(
+                                    (*app).tree,
+                                    TVM_SETITEMW,
+                                    0,
+                                    &item as *const TvItemW as isize,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        // Folder tree selection navigates (syncs list).
+        if hdr.hwndFrom == (*app).tree && hdr.code == TVN_SELCHANGEDW {
+            if (*app).notify_suppress == 0 {
+                let nmtv = &*(lparam as *const NmTreeViewW);
+                let idx = nmtv.item_new.l_param;
+                if idx >= 0 {
+                    tree_navigate(app, idx as usize);
+                }
+            }
+            return 0;
+        }
         if hdr.hwndFrom == (*app).list {
             match hdr.code {
                 LVN_COLUMNCLICK => {
@@ -4837,7 +5806,7 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                     if col == (*app).sort_col {
                         (*app).sort_asc = !(*app).sort_asc;
                     } else {
-                        (*app).sort_col = col.min(5);
+                        (*app).sort_col = col.min(9);
                         (*app).sort_asc = true;
                     }
                     extra_set(&[
@@ -4909,6 +5878,94 @@ fn activate_row(app: *mut App, index: i32) {
     }
 }
 
+fn go_root(app: *mut App) {
+    unsafe {
+        if (*app).archive.is_some() {
+            (*app).current_dir.clear();
+            (*app).flat = false;
+            (*app).refresh_rows();
+        } else {
+            let mut root = (*app).last_dir.clone();
+            while let Some(p) = root.parent().map(|p| p.to_path_buf()) {
+                root = p;
+            }
+            (*app).last_dir = root;
+            (*app).refresh_rows();
+        }
+    }
+}
+fn nav_go(app: *mut App, delta: i32) {
+    unsafe {
+        let pos = (*app).nav_pos as i32 + delta;
+        if pos < 0 || pos as usize >= (*app).nav_history.len() {
+            return;
+        }
+        let (archive, dir) = (*app).nav_history[pos as usize].clone();
+        (*app).nav_pos = pos as usize;
+        (*app).nav_suppress = true;
+        match archive {
+            Some(path) => {
+                if (*app).archive.as_ref() == Some(&path) {
+                    (*app).current_dir = dir;
+                    (*app).flat = false;
+                    (*app).refresh_rows();
+                } else {
+                    open_archive(app, path);
+                    (*app).current_dir = dir;
+                    (*app).flat = false;
+                    (*app).refresh_rows();
+                }
+            }
+            None => {
+                (*app).archive = None;
+                (*app).entries.clear();
+                (*app).current_dir.clear();
+                (*app).last_dir = PathBuf::from(dir);
+                (*app).refresh_rows();
+            }
+        }
+        (*app).nav_suppress = false;
+    }
+}
+/// Shift+Del: permanent delete. Inside an archive delete is already
+/// permanent; on disk it bypasses any recycle-bin path.
+fn do_delete_permanent(app: *mut App) {
+    unsafe {
+        if (*app).archive.is_some() {
+            do_delete(app);
+            return;
+        }
+        let rows = (*app).selected_rows();
+        let paths: Vec<PathBuf> = rows
+            .iter()
+            .filter(|r| r.display != "..")
+            .map(|r| PathBuf::from(&r.info.name))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        if !confirm(
+            (*app).hwnd,
+            &format!(
+                "Permanently delete {} item(s)? This cannot be undone.",
+                paths.len()
+            ),
+        ) {
+            return;
+        }
+        for p in &paths {
+            let r = if p.is_dir() {
+                std::fs::remove_dir_all(p)
+            } else {
+                std::fs::remove_file(p)
+            };
+            if let Err(e) = r {
+                err_box((*app).hwnd, &format!("Cannot delete {}: {e}", p.display()));
+            }
+        }
+        (*app).refresh_rows();
+    }
+}
 fn go_up(app: *mut App) {
     unsafe {
         if (*app).archive.is_none() {
@@ -4965,7 +6022,10 @@ fn pre_translate_inner(app: *mut App, msg: &MSG) -> bool {
             return false;
         }
         let focus = GetFocus();
-        let in_address = focus == (*app).address;
+        // Combo edit child holds focus, not the combo itself.
+        let in_address = focus == (*app).address
+            || GetAncestor(focus, windows::Win32::UI::WindowsAndMessaging::GET_ANCESTOR_FLAGS(1))
+                == (*app).address;
         if in_address {
             match vk {
                 VK_RETURN => {
@@ -4977,8 +6037,87 @@ fn pre_translate_inner(app: *mut App, msg: &MSG) -> bool {
                     set_focus((*app).list);
                     return true;
                 }
+                VK_TAB => {
+                    // Address -> tree (if shown) -> list.
+                    if (*app).tree_mode != 0 {
+                        set_focus((*app).tree);
+                    } else {
+                        set_focus((*app).list);
+                    }
+                    return true;
+                }
                 _ => return false, // normal edit keys incl. Ctrl+C/V/A
             }
+        }
+        // MENUACC / LISTACC / FILEACC via the shared table. Alt
+        // mnemonics not in the table fall through to the menu bar.
+        if let Some(accel) = crate::mainui::accelerator(vk, ctrl, alt, shift) {
+            use crate::mainui::Accel::*;
+            match accel {
+                Cmd(c) => handle_command(app, cmd_id(c), 0, HWND::default()),
+                Open => handle_command(app, cmd::OPEN, 0, HWND::default()),
+                ChangeDrive => {
+                    handle_command(app, cmd::CHANGE_DRIVE, 0, HWND::default())
+                }
+                SetPassword => {
+                    handle_command(app, cmd::SET_PASSWORD, 0, HWND::default())
+                }
+                Settings => handle_command(app, cmd::SETTINGS, 0, HWND::default()),
+                FlatView => handle_command(app, cmd::FLAT_VIEW, 0, HWND::default()),
+                ViewLog => handle_command(app, cmd::VIEW_LOG, 0, HWND::default()),
+                FavAdd => handle_command(app, cmd::FAV_ADD, 0, HWND::default()),
+                TreeToggle => {
+                    // Ctrl+T toggles the tree for the current mode.
+                    let mode = if (*app).has_archive() { 2 } else { 1 };
+                    set_tree_mode(app, mode);
+                }
+                EncodingCycle => {
+                    let current =
+                        extra_get("name_encoding").unwrap_or_else(|| "auto".into());
+                    let next = match current.as_str() {
+                        "auto" => "utf8",
+                        "utf8" => "cp1252",
+                        "cp1252" => "cp1256",
+                        _ => "auto",
+                    };
+                    set_encoding(app, next);
+                }
+                Exit => handle_command(app, cmd::EXIT, 0, HWND::default()),
+                DeletePermanent => do_delete_permanent(app),
+                Parent => go_up(app),
+                EnterFolder => activate_row(app, -1),
+                Root => go_root(app),
+                HistoryBack => nav_go(app, -1),
+                HistoryForward => nav_go(app, 1),
+                Favorite(i) => {
+                    if let Some(fav) = (&(*app).favorites).get(i).cloned() {
+                        open_favorite(app, &fav);
+                    }
+                }
+                TabCycle => {
+                    // List -> address -> tree -> list (FILEACC 421).
+                    let order = [(*app).list, (*app).address, (*app).tree];
+                    let cur = order
+                        .iter()
+                        .position(|&h| {
+                            h == focus
+                                || GetAncestor(
+                                    focus,
+                                    windows::Win32::UI::WindowsAndMessaging::GET_ANCESTOR_FLAGS(1),
+                                ) == h
+                        })
+                        .unwrap_or(0);
+                    for step in 1..=3 {
+                        let next = order[(cur + step) % 3];
+                        if next == (*app).tree && (*app).tree_mode == 0 {
+                            continue;
+                        }
+                        set_focus(next);
+                        break;
+                    }
+                }
+            }
+            return true;
         }
         // Numpad selection keys (no modifiers).
         if !ctrl && !alt {
@@ -4995,16 +6134,8 @@ fn pre_translate_inner(app: *mut App, msg: &MSG) -> bool {
                     invert_selection(app);
                     return true;
                 }
-                VK_DELETE => {
-                    do_delete(app);
-                    return true;
-                }
                 VK_F2 => {
                     do_rename(app);
-                    return true;
-                }
-                VK_F3 => {
-                    find_dialog(app);
                     return true;
                 }
                 VK_F1 => {
@@ -5023,10 +6154,6 @@ fn pre_translate_inner(app: *mut App, msg: &MSG) -> bool {
                     } else if (*app).has_archive() {
                         close_archive(app);
                     }
-                    return true;
-                }
-                VK_BACK => {
-                    go_up(app);
                     return true;
                 }
                 VK_RETURN => {
@@ -5049,68 +6176,7 @@ fn pre_translate_inner(app: *mut App, msg: &MSG) -> bool {
                 _ => {}
             }
         }
-        if ctrl && !alt {
-            if vk as u8 as char == 'E' {
-                // Ctrl+E cycles name encoding.
-                let current = extra_get("name_encoding").unwrap_or_else(|| "auto".into());
-                let next = match current.as_str() {
-                    "auto" => "utf8",
-                    "utf8" => "cp1252",
-                    "cp1252" => "cp1256",
-                    _ => "auto",
-                };
-                set_encoding(app, next);
-                return true;
-            }
-            let id = match vk as u8 as char {
-                'O' => Some(cmd::OPEN),
-                'W' => Some(cmd::CLOSE),
-                'D' => Some(cmd::CHANGE_DRIVE),
-                'P' => Some(cmd::SET_PASSWORD),
-                'C' => Some(cmd::COPY_FILES),
-                'V' => Some(cmd::PASTE_FILES),
-                'F' => Some(cmd::FAV_ADD),
-                'S' => Some(cmd::SETTINGS),
-                'T' => Some(cmd::TREE_ARCHIVE),
-                'H' => Some(cmd::FLAT_VIEW),
-                'L' => Some(cmd::VIEW_LOG),
-                'I' => Some(cmd::PRINT),
-                'A' => Some(cmd::SELECT_ALL),
-                'Q' => Some(cmd::EXIT),
-                _ => None,
-            };
-            if let Some(id) = id {
-                handle_command(app, id, 0, HWND::default());
-                return true;
-            }
-            return false;
-        }
-        if alt && !ctrl {
-            let id = match vk as u8 as char {
-                'A' => Some(cmd::ADD),
-                'E' => Some(cmd::EXTRACT_TO),
-                'T' => Some(cmd::TEST),
-                'V' => Some(cmd::VIEW),
-                'W' => Some(cmd::EXTRACT_HERE),
-                'M' => Some(cmd::COMMENT),
-                'P' => Some(cmd::PROTECT),
-                'L' => Some(cmd::LOCK),
-                'D' => Some(cmd::SCAN),
-                'Q' => Some(cmd::CONVERT),
-                'R' => Some(cmd::REPAIR),
-                'X' => Some(cmd::SFX),
-                'I' => Some(cmd::INFO),
-                'G' => Some(cmd::REPORT),
-                'B' => Some(cmd::BENCHMARK),
-                _ => None,
-            };
-            if let Some(id) = id {
-                handle_command(app, id, 0, HWND::default());
-                return true;
-            }
-            let _ = shift;
-            return false;
-        }
+        let _ = shift;
         false
     }
 }
@@ -5134,6 +6200,7 @@ fn address_enter(app: *mut App) {
             if let Some(rest) = rest_opt {
                 let rest = rest.trim_start_matches('\\').replace('\\', "/");
                 if rest.is_empty() {
+                    (*app).push_address(&text);
                     (*app).current_dir.clear();
                     (*app).flat = false;
                     (*app).refresh_rows();
@@ -5146,6 +6213,7 @@ fn address_enter(app: *mut App) {
                     .iter()
                     .any(|e| e.name.starts_with(&dir));
                 if exists {
+                    (*app).push_address(&text);
                     (*app).current_dir = dir;
                     (*app).flat = false;
                     (*app).refresh_rows();
@@ -5156,9 +6224,11 @@ fn address_enter(app: *mut App) {
         }
         let path = PathBuf::from(&text);
         if path.is_file() {
+            (*app).push_address(&text);
             open_archive(app, path);
             set_focus((*app).list);
         } else if path.is_dir() {
+            (*app).push_address(&text);
             (*app).archive = None;
             (*app).entries.clear();
             (*app).last_dir = path;
@@ -6846,15 +7916,41 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             }
             return;
         }
-        // Address bar / tree notifications arrive as WM_COMMAND too.
-        if id == 2003 && notify == LBN_DBLCLK {
-            tree_activate(app);
+        // Address combo: picking a history entry navigates to it.
+        if id == 2002 && (notify == CBN_SELCHANGE || notify == CBN_CLOSEUP) {
+            let sel = send((*app).address, CB_GETCURSEL, 0, 0);
+            if sel >= 0 {
+                if let Some(entry) =
+                    (&(*app).address_history).get(sel as usize).cloned()
+                {
+                    set_text((*app).address, &entry);
+                    if notify == CBN_CLOSEUP {
+                        address_enter(app);
+                    }
+                }
+            }
+            return;
+        }
+        // Header right-click column chooser (active set only).
+        if id >= cmd::COL_MENU_BASE && id <= cmd::COL_MENU_BASE + 10 {
+            if id == cmd::COL_MENU_BASE + 10 {
+                columns_dialog(app, (*app).hwnd);
+            } else {
+                let col = (id - cmd::COL_MENU_BASE) as usize;
+                if col != crate::mainui::COL_NAME {
+                    let idx = (*app).col_inside as usize;
+                    (*app).col_sets[idx].visible[col] =
+                        !(*app).col_sets[idx].visible[col];
+                    (*app).persist_columns();
+                    (*app).apply_column_visibility();
+                }
+            }
             return;
         }
         if id >= cmd::FAV_BASE && id < cmd::FAV_BASE + 100 {
             let idx = (id - cmd::FAV_BASE) as usize;
             if let Some(fav) = (&(*app).favorites).get(idx).cloned() {
-                open_archive(app, path_from_storage(&fav));
+                open_favorite(app, &fav);
             }
             return;
         }
@@ -6956,7 +8052,7 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             cmd::COLUMNS => columns_dialog(app, (*app).hwnd),
             cmd::TREE_DISK => set_tree_mode(app, 1),
             cmd::TREE_ARCHIVE => set_tree_mode(app, 2),
-            cmd::THEMES_ORGANIZE => themes_dialog(app),
+            cmd::THEMES_ORGANIZE | cmd::THEMES_MORE => themes_dialog(app),
             cmd::THEME_DEFAULT => {
                 extra_set(&[("theme", "default")]);
                 (*app).apply_theme_colors();
@@ -7033,22 +8129,26 @@ fn set_encoding(app: *mut App, value: &str) {
         (*app).refresh_rows();
     }
 }
-fn tree_activate(app: *mut App) {
+fn tree_navigate(app: *mut App, idx: usize) {
     unsafe {
-        let sel = send((*app).tree, LB_GETCURSEL, 0, 0);
-        if sel < 0 {
-            return;
-        }
-        // Use the raw value stored beside the label. LB_GETTEXT into a
-        // fixed buffer overflows on long labels (it has no length
-        // parameter), and a folder named like the archive file would
-        // be mistaken for the root if labels were parsed back.
-        let Some(raw) = (&(*app).tree_items).get(sel as usize).cloned() else {
+        // Raw value by index; labels do not round-trip (a folder
+        // named like the archive file would look like the root).
+        let Some(raw) = (&(*app).tree_items).get(idx).cloned() else {
             return;
         };
         if (*app).tree_mode == 1 {
-            change_drive(app, &raw);
-        } else {
+            let path = PathBuf::from(&raw);
+            if path.is_dir()
+                && ((*app).archive.is_some()
+                    || !same_file(&path, &(*app).last_dir))
+            {
+                (*app).archive = None;
+                (*app).entries.clear();
+                (*app).current_dir.clear();
+                (*app).last_dir = path;
+                (*app).refresh_rows();
+            }
+        } else if (*app).current_dir != raw || (*app).flat {
             (*app).current_dir = raw;
             (*app).flat = false;
             (*app).refresh_rows();
@@ -8385,12 +9485,30 @@ fn sfx_dialog(app: *mut App) {
     }
 }
 
+fn open_favorite(app: *mut App, fav: &str) {
+    unsafe {
+        let path = path_from_storage(fav);
+        if path.is_dir() {
+            (*app).archive = None;
+            (*app).entries.clear();
+            (*app).current_dir.clear();
+            (*app).last_dir = path;
+            (*app).refresh_rows();
+        } else {
+            open_archive(app, path);
+        }
+    }
+}
 fn favorites_add(app: *mut App) {
     unsafe {
-        let Some(archive) = require_archive(app) else { return };
-        let key = path_to_storage(&archive);
+        // Archive when inside one, current folder on disk.
+        let target = match &(*app).archive {
+            Some(p) => p.clone(),
+            None => (*app).last_dir.clone(),
+        };
+        let key = path_to_storage(&target);
         if (*app).favorites.contains(&key) {
-            info_box((*app).hwnd, "This archive is already in favorites.");
+            info_box((*app).hwnd, "This is already in favorites.");
             return;
         }
         if (*app).favorites.len() >= 100 {
@@ -8401,7 +9519,7 @@ fn favorites_add(app: *mut App) {
         match save_lines(&favorites_path(), &(*app).favorites) {
             Ok(()) => info_box(
                 (*app).hwnd,
-                &format!("Added to favorites:\n{}", archive.display()),
+                &format!("Added to favorites:\n{}", target.display()),
             ),
             Err(e) => err_box((*app).hwnd, &format!("Cannot save favorites: {e}")),
         }
@@ -9919,33 +11037,63 @@ fn change_drive_dialog(app: *mut App) {
 }
 fn columns_dialog(app: *mut App, owner: HWND) {
     unsafe {
-        let names = ["Name", "Size", "Packed", "Type", "Modified", "CRC32"];
-        let mut spec = DlgSpec::new("File list columns", 220, 170);
-        for (i, name) in names.iter().enumerate() {
+        // FILELISTCOLUMNS 363x171: Outside (101-110) and Inside
+        // (111-120) groups, OK/Cancel/Default.
+        let mut spec = DlgSpec::new("Select file list columns", 363, 171);
+        spec.controls.push(group(ALWAYS, 7, 6, 170, 134, "Outside of archives"));
+        spec.controls.push(group(ALWAYS, 185, 6, 170, 134, "Inside of archives"));
+        for (i, name) in crate::mainui::COLUMNS.iter().enumerate() {
+            let label = if i == crate::mainui::COL_PATH {
+                "Path in flat folders view"
+            } else {
+                name
+            };
             spec.controls.push(check(
                 101 + i as i32,
                 ALWAYS,
-                8,
-                8 + i as i32 * 16,
-                204,
-                name,
+                14,
+                16 + i as i32 * 12,
+                160,
+                label,
+            ));
+            spec.controls.push(check(
+                111 + i as i32,
+                ALWAYS,
+                192,
+                16 + i as i32 * 12,
+                160,
+                label,
             ));
         }
+        spec.controls.push(button(121, ALWAYS, 226, 148, 80, "De&fault"));
         let mut initial = DlgResult::default();
-        for i in 0..6 {
-            initial.checked.insert(101 + i as i32, (*app).col_visible[i]);
+        for i in 0..10 {
+            initial.checked.insert(101 + i as i32, (*app).col_sets[0].visible[i]);
+            initial.checked.insert(111 + i as i32, (*app).col_sets[1].visible[i]);
         }
-        if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
-            for i in 0..6 {
-                (*app).col_visible[i] = result.is_checked(101 + i as i32);
+        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> =
+            Box::new(|ctx, id| {
+                if id == 121 {
+                    for i in 0..10 {
+                        let v = crate::mainui::DEFAULT_VISIBLE[i];
+                        ctx.set_checked(101 + i as i32, v);
+                        ctx.set_checked(111 + i as i32, v);
+                    }
+                }
+                DlgAction::Stay
+            });
+        if let Some(result) =
+            run_dialog(owner, spec, initial, HashMap::new(), Some(callback))
+        {
+            for i in 0..10 {
+                (*app).col_sets[0].visible[i] =
+                    result.is_checked(101 + i as i32);
+                (*app).col_sets[1].visible[i] =
+                    result.is_checked(111 + i as i32);
             }
-            (*app).col_visible[0] = true; // Name always stays
-            let encoded: String = (*app)
-                .col_visible
-                .iter()
-                .map(|v| if *v { '1' } else { '0' })
-                .collect();
-            extra_set(&[("col_visible", &encoded)]);
+            (*app).col_sets[0].visible[0] = true; // Name always stays
+            (*app).col_sets[1].visible[0] = true;
+            (*app).persist_columns();
             (*app).apply_column_visibility();
         }
     }
@@ -13466,8 +14614,11 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             err_box((*app).hwnd, &e);
         }
         apply_settings_env(&s);
-        // Apply view settings immediately.
+        // Apply view settings immediately. Flat view and sort
+        // column have no wizard-settings controls; keep the
+        // persisted values instead of resetting them.
         set_details_view(app, result.is_checked(3102));
+        (*app).update_sort_arrow();
         let style = (if result.is_checked(3104) {
             LVS_EX_FULLROWSELECT
         } else {
@@ -13478,8 +14629,12 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         send(
             (*app).list,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
-            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | 0x0000_0001 | 0x0000_0004) as usize,
-            style,
+            (LVS_EX_FULLROWSELECT
+                | LVS_EX_DOUBLEBUFFER
+                | LVS_EX_HEADERDRAGDROP
+                | 0x0000_0001
+                | 0x0000_0004) as usize,
+            style | LVS_EX_HEADERDRAGDROP,
         );
         if let Some(font_name) = extra_get("list_font").filter(|n| !n.trim().is_empty()) {
             let size_pt: i32 = extra_get("list_font_size")

@@ -4,6 +4,7 @@
 //! public Rust crates implementing the open format specifications,
 //! plus the vendored UnRAR source for RAR extraction (its own license).
 
+mod mainui;
 mod passwords;
 mod rar5_compress;
 mod rar5_service;
