@@ -18,6 +18,23 @@ OutFile "RustRAR-Setup.exe"
 InstallDir "$PROGRAMFILES64\RustRAR"
 InstallDirRegKey HKLM "Software\RustRAR" "InstallDir"
 RequestExecutionLevel admin
+; Embedded manifest (applies to Setup.exe AND the generated
+; Uninstall.exe, which NSIS builds from the same stub/manifest):
+; without these the installer was DPI-virtualized (blurry text at
+; >100% scaling), MAX_PATH-capped, and missing supportedOS, so
+; Windows applied legacy compatibility shims. XPStyle on is what
+; makes NSIS declare the Common-Controls v6 dependency (themed
+; controls); it is the default, stated explicitly so it cannot
+; silently regress. ManifestDPIAware true = system-DPI aware;
+; NSIS does not handle WM_DPICHANGED, so PerMonitor would clip.
+; LongPathAware: NSIS core file ops honor it; CreateShortcut does
+; not, but shortcut targets here are short Program Files paths.
+; Dark mode: NSIS has no dark UI support and no manifest entry
+; enables it; the installer stays light like other NSIS setups.
+XPStyle on
+ManifestDPIAware true
+ManifestLongPathAware true
+ManifestSupportedOS Win7 Win8 Win8.1 Win10
 SetCompressor /SOLID lzma
 Icon "assets\rustrar.ico"
 UninstallIcon "assets\rustrar.ico"

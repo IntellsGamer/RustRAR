@@ -2483,59 +2483,6 @@ thread_local! {
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
-/// No embedded manifest (build.rs untouched), so without this every
-/// BUTTON/EDIT/COMBO paints classic Win95 bevels. Activate a runtime
-/// Common Controls v6 context before any window exists; cookie is
-/// deliberately leaked so the context stays active process-wide.
-fn ensure_visual_styles() {
-    #[repr(C)]
-    struct ActCtxW {
-        cb_size: u32,
-        flags: u32,
-        source: *const u16,
-        processor_arch: u16,
-        lang_id: u16,
-        assembly_dir: *const u16,
-        resource_name: *const u16,
-        app_name: *const u16,
-        module: *mut c_void,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateActCtxW(ctx: *const ActCtxW) -> isize;
-        fn ActivateActCtx(handle: isize, cookie: *mut usize) -> i32;
-    }
-    const MANIFEST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\
-<dependency><dependentAssembly>\
-<assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" \
-version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>\
-</dependentAssembly></dependency></assembly>";
-    let path = std::env::temp_dir().join("rustrar-visual-styles.manifest");
-    if std::fs::write(&path, MANIFEST).is_err() {
-        return;
-    }
-    let source = wide(&path.to_string_lossy());
-    let ctx = ActCtxW {
-        cb_size: std::mem::size_of::<ActCtxW>() as u32,
-        flags: 0,
-        source: source.as_ptr(),
-        processor_arch: 0,
-        lang_id: 0,
-        assembly_dir: std::ptr::null(),
-        resource_name: std::ptr::null(),
-        app_name: std::ptr::null(),
-        module: std::ptr::null_mut(),
-    };
-    unsafe {
-        let handle = CreateActCtxW(&ctx);
-        if handle != -1 {
-            let mut cookie: usize = 0;
-            let _ = ActivateActCtx(handle, &mut cookie);
-        }
-    }
-}
-
 pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
     run_action(initial, "", Vec::new())
 }
@@ -2543,7 +2490,11 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
 /// Explorer context-menu entry: open GUI then immediately show the
 /// named dialog (extract/add/convert/test) seeded with `files`.
 pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -> io::Result<()> {
-    ensure_visual_styles();
+    // Common-Controls v6 / PerMonitorV2 / longPathAware /
+    // supportedOS come from the embedded manifest (build.rs).
+    // The old runtime activation-context hack (temp manifest file
+    // + leaked cookie) is gone: it only themed controls on this
+    // thread and left menus classic. Do not re-add it.
     // Set the preferred app mode BEFORE any window/menu exists;
     // menus created first keep classic light/no-shadow rendering.
     apply_dark_chrome(HWND::default());
