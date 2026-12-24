@@ -149,6 +149,32 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: '& "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$env:VERSION" installer.nsi'
+      # Embedded-manifest guard: every shipped binary must carry
+      # its manifest (exe ID 1 full, DLL ID 2 isolation-aware,
+      # NSIS Setup/Uninstall DPI+long-path+supportedOS). Missing
+      # manifest = classic menus/controls, blurry DPI scaling,
+      # MAX_PATH cap. Manifest XML is stored as plain bytes in
+      # .rsrc, so a byte scan is a reliable regression check.
+      # SFX archives are copies of rustrar.exe, covered by exe.
+      - name: Manifest verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-Manifest($file, $needles) {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file))
+            foreach ($n in $needles) {
+              if (-not $text.Contains($n)) { throw "$file manifest missing: $n" }
+            }
+            Write-Host "manifest ok: $file"
+          }
+          Assert-Manifest 'target\release\rustrar.exe' @(
+            'Microsoft.Windows.Common-Controls', 'PerMonitorV2',
+            'longPathAware', 'supportedOS')
+          Assert-Manifest 'target\release\RustRARExt.dll' @(
+            'Microsoft.Windows.Common-Controls')
+          Assert-Manifest '.\RustRAR-Setup.exe' @(
+            'Microsoft.Windows.Common-Controls', 'dpiAware',
+            'longPathAware', 'supportedOS')
       # Installer silent install/uninstall on the runner: files,
       # registry InstallDir + context-menu verb, then clean removal.
       - name: Installer verify
@@ -166,6 +192,10 @@ jobs:
           $p = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList '--version' -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw 'installed rustrar.exe --version failed' }
           if (Test-Path (Join-Path $dir 'mesa')) { throw 'mesa folder should not be installed' }
+          $un = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $dir 'Uninstall.exe')))
+          foreach ($n in 'dpiAware', 'longPathAware', 'supportedOS') {
+            if (-not $un.Contains($n)) { throw "Uninstall.exe manifest missing: $n" }
+          }
           Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
           Start-Sleep -Seconds 2
           if (Test-Path (Join-Path $dir 'rustrar.exe')) { throw 'uninstall left rustrar.exe' }

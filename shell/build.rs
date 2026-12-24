@@ -37,6 +37,35 @@ fn main() {
     res.set("ProductVersion", &dotted);
     res.set_version_info(winres::VersionInfo::FILEVERSION, packed);
     res.set_version_info(winres::VersionInfo::PRODUCTVERSION, packed);
+    // VFT_DLL (2), not winres's VFT_APP (1) default: the version
+    // resource must not claim this DLL is an application. It also
+    // decides the manifest resource ID below: winres writes the
+    // manifest as "<FILETYPE> 24", and 2 is
+    // ISOLATIONAWARE_MANIFEST_RESOURCE_ID, the correct ID for a DLL
+    // (1 is CREATEPROCESS_*, exe-only and ignored/misapplied here).
+    res.set_version_info(winres::VersionInfo::FILETYPE, 2);
+    // Isolation-aware manifest: declare the Common-Controls v6
+    // dependency for this module's own static imports/DllMain
+    // activation context, so any control this DLL ever creates is
+    // themed instead of classic-beveled, whatever the host process
+    // declared. Deliberately NO dpiAwareness / longPathAware /
+    // supportedOS / dark-mode entries: those are process-level
+    // settings read from the host exe's manifest (Explorer, which
+    // is PerMonitorV2 + dark aware), and copies in a DLL manifest
+    // are ignored. This DLL creates no windows today; it spawns
+    // rustrar.exe, which carries the full manifest.
+    res.set_manifest(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="RustRARExt" version="1.0.0.0"/>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#,
+    );
     if let Err(e) = res.compile() {
         panic!("Windows resource compile failed: {e}");
     }
