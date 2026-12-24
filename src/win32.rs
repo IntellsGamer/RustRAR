@@ -1423,7 +1423,7 @@ fn toolbar_png(id: u32, size_set: u32) -> &'static [u8] {
     }
 }
 const BANNER_PNG: &[u8] = include_bytes!("../assets/PNG_101_1033.png"); // 256x64
-const LOGO_PNG: &[u8] = include_bytes!("../assets/PNG_112_1033.png"); // 130x130
+const LOGO_PNG: &[u8] = include_bytes!("../assets/rustrar-logo.png");
 
 /// Which artwork size set to use for a DPI. The 48x36 set is the
 /// default at 96 dpi; larger sets take over as DPI grows, smaller
@@ -6601,10 +6601,13 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
                 }
                 9106 => {
                     let _ = run_worker((*app).hwnd, "Extracting test.rar", |cancel| {
+                        crate::progress_begin(300_000, "Extracting");
+                        crate::progress_file("سلام.txt");
                         for _ in 0..300 {
                             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                                 return Err("Cancelled.".into());
                             }
+                            crate::progress_add(1000);
                             std::thread::sleep(std::time::Duration::from_millis(100));
                         }
                         Ok("Done.".into())
