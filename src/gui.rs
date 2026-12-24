@@ -369,6 +369,8 @@ pub struct App {
     add_estimate_shown: bool,
     add_volume: String,
     add_encrypt_names: bool,
+    add_blake2: bool,
+    add_quick_open: bool,
     add_threads: String,
     /// 0 relative paths, 1 no paths, 3 full paths (-ep2).
     add_path_mode: u8,
@@ -1274,6 +1276,8 @@ impl Default for App {
             add_estimate_shown: false,
             add_volume: String::new(),
             add_encrypt_names: flag("encrypt_names"),
+            add_blake2: get("checksum") == "BLAKE2",
+            add_quick_open: flag("quick_open"),
             add_threads: get("threads"),
             add_path_mode: get("path_mode").parse().unwrap_or(0),
             add_comment: String::new(),
@@ -1341,6 +1345,8 @@ impl App {
             ("tree_mode", &self.tree_mode.to_string()),
             ("name_encoding", &self.encoding),
             ("encrypt_names", flag(self.add_encrypt_names)),
+            ("checksum", if self.add_blake2 { "BLAKE2" } else { "CRC32" }),
+            ("quick_open", flag(self.add_quick_open)),
             ("threads", self.add_threads.trim()),
             ("path_mode", &self.add_path_mode.to_string()),
             ("name_mask", &self.add_name_mask),
@@ -1442,6 +1448,9 @@ impl App {
             ("RUSTAR_SC_C", None),
             ("RUSTAR_EN", None),
             ("RUSTAR_RV", None),
+            ("RUSTAR_RR", None),
+            ("RUSTAR_HT", None),
+            ("RUSTAR_QO", None),
             ("RUSTAR_SOLID_PAR", None),
             ("RUSTAR_VP", None),
             ("RUSTAR_VN", None),
@@ -5011,6 +5020,27 @@ impl App {
                             }
                         });
                         ui.horizontal(|ui| {
+                            ui.label("Checksum:");
+                            if ui
+                                .radio_value(&mut self.add_blake2, false, "CRC32")
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                            if ui
+                                .radio_value(&mut self.add_blake2, true, "BLAKE2")
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                            if ui
+                                .checkbox(&mut self.add_quick_open, "Add quick open information")
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                        });
+                        ui.horizontal(|ui| {
                             ui.label("File paths:");
                             if ui
                                 .radio_value(&mut self.add_path_mode, 0, "Store relative paths")
@@ -5208,10 +5238,11 @@ impl App {
                         } else if volume
                             && (self.add_recovery
                                 || self.add_lock
+                                || self.add_quick_open
                                 || !self.add_comment.trim().is_empty())
                         {
                             self.status =
-                                "Recovery record, lock, and comment cannot be combined with volumes"
+                                "Recovery record, lock, quick open, and comment cannot be combined with volumes"
                                     .into();
                         } else if volume && crate::parse_size(self.add_volume.trim()).is_err() {
                             self.status =
@@ -5285,6 +5316,22 @@ impl App {
                                         (
                                             "RUSTAR_HP",
                                             if self.add_encrypt_names {
+                                                Some("1".into())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_HT",
+                                            if self.add_blake2 {
+                                                Some("b".into())
+                                            } else {
+                                                Some("c".into())
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_QO",
+                                            if self.add_quick_open {
                                                 Some("1".into())
                                             } else {
                                                 None

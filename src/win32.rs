@@ -7449,6 +7449,9 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
             ("RUSTAR_SC_C", None),
             ("RUSTAR_EN", None),
             ("RUSTAR_RV", None),
+            ("RUSTAR_RR", None),
+            ("RUSTAR_HT", None),
+            ("RUSTAR_QO", None),
             ("RUSTAR_SOLID_PAR", None),
             ("RUSTAR_VP", None),
             ("RUSTAR_VN", None),
@@ -9174,10 +9177,11 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         spec.help_button = true;
         // Dictionary size (107) is implemented. Options-tab and
         // Time-tab controls are wired to the same env switches the
-        // CLI uses (-ao/-ac/-dh/-oi/-ts/-tl/-tk). Still disabled,
-        // with the reason in the label: BLAKE2 checksum, temporary
-        // folder, NTFS streams, wait-for-other-copy, background.
-        spec.disabled_ids = vec![209, 210, 304, 305, 307, 308];
+        // CLI uses (-ao/-ac/-dh/-oi/-ts/-tl/-tk); the checksum
+        // combo (209) writes -htb/-htc. Still disabled, with the
+        // reason in the label: temporary folder, NTFS streams,
+        // wait-for-other-copy, background.
+        spec.disabled_ids = vec![210, 304, 305, 307, 308];
         spec.controls = vec![
             // General: resource coordinates, 288x200 page.
             label(0, 10, 9, 170, "&Archive name"),
@@ -9233,7 +9237,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             radio(207, 1, 14, 98, 140, "Store full paths", false),
             check(208, 1, 178, 66, 94, "Encrypt file names"),
             label(1, 178, 84, 94, "Checksum"),
-            combo(209, 1, 178, 94, 94, &["CRC32"]),
+            combo(209, 1, 178, 94, 94, &["CRC32", "BLAKE2"]),
             check(210, 1, 8, 122, 264, "Use temporary folder for archiving"),
             // Options
             check(301, 2, 8, 4, 264, "Add only files with Archive attribute set"),
@@ -9725,6 +9729,10 @@ fn create_from_add(
             ("name_by_mask", flag(504)),
             ("name_mask", result.get(505)),
             ("threads", &threads),
+            (
+                "checksum",
+                if result.combo_sel(209) == 1 { "BLAKE2" } else { "CRC32" },
+            ),
             ("recovery_percent", result.get(203).trim()),
             ("dictionary", &dictionary.to_string()),
             (
@@ -9901,6 +9909,11 @@ fn create_from_add(
                     },
                 ),
                 ("RUSTAR_HP", Some(if encrypt_names { "1" } else { "0" })),
+                (
+                    "RUSTAR_HT",
+                    Some(if result.combo_sel(209) == 1 { "b" } else { "c" }),
+                ),
+                ("RUSTAR_QO", None),
                 ("RUSTAR_EP", Some(ep_mode)),
                 ("RUSTAR_XCL", None),
                 ("RUSTAR_INCL", None),
@@ -9941,6 +9954,7 @@ fn create_from_add(
             ("RUSTAR_SC_C", None),
             ("RUSTAR_EN", None),
             ("RUSTAR_RV", None),
+            ("RUSTAR_RR", None),
             ("RUSTAR_SOLID_PAR", None),
             ("RUSTAR_VP", None),
             ("RUSTAR_VN", None),

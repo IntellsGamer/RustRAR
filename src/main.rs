@@ -6,6 +6,7 @@
 
 mod passwords;
 mod rar5_compress;
+mod rar5_service;
 mod rev_rar5;
 pub use passwords::{
     master_from_env_or_stdin, passwords_cmd, vault_add, vault_change_master, vault_delete,
@@ -807,6 +808,12 @@ pub fn parse_size(s: &str) -> io::Result<u64> {
 /// of faking it.
 pub fn header_encrypt() -> bool {
     env::var("RUSTAR_HP").map(|v| v == "1").unwrap_or(false)
+}
+
+/// -htb: BLAKE2sp file hash instead of CRC32 (RAR5 creation).
+/// -htc / unset keeps CRC32.
+pub fn blake2_active() -> bool {
+    env::var("RUSTAR_HT").map(|v| v == "b").unwrap_or(false)
 }
 
 /// -mes: skip encrypted entries when extracting instead of failing
@@ -6785,6 +6792,7 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
         archive
     };
     validate_create_switches(archive)?;
+    capture_preserve_service(archive);
     // -tk: remember the existing archive's time, restore it after.
     let tk_mtime = if env::var("RUSTAR_TK").is_ok_and(|v| v == "1") && archive.is_file() {
         Some(disk_mtime_unix(archive))
@@ -6878,6 +6886,20 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         }
         if !is_zip && !is_rar {
             return Err(bad("-rr recovery record is only supported for ZIP and RAR archives"));
+        }
+    }
+    if blake2_active() && !is_rar {
+        return Err(bad("-htb BLAKE2 checksum is only supported for RAR archives"));
+    }
+    if env::var("RUSTAR_QO").is_ok_and(|v| v == "1") {
+        if !is_rar {
+            return Err(bad("-qo quick-open information is only supported for RAR archives"));
+        }
+        if volume_size().is_some() {
+            return Err(bad("-qo quick-open cannot be combined with volumes (-v)"));
+        }
+        if header_encrypt() {
+            return Err(bad("-qo quick-open cannot be combined with -hp header encryption"));
         }
     }
     if env::var("RUSTAR_MS").is_ok_and(|v| !v.is_empty()) {
@@ -7000,17 +7022,81 @@ fn comment_text_from_env() -> io::Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// Remember an existing RAR archive's quick-open / recovery
+/// settings before an update recreates it, so post_create can
+/// regenerate them (the original keeps both across updates).
+/// A forced overwrite starts fresh and inherits nothing.
+fn capture_preserve_service(archive: &Path) {
+    env::remove_var("RUSTAR_PRESERVE_QO");
+    env::remove_var("RUSTAR_PRESERVE_RR");
+    if force() || !archive.is_file() {
+        return;
+    }
+    let info = rar5_service::service_info(archive);
+    if info.qo_present {
+        env::set_var("RUSTAR_PRESERVE_QO", "1");
+    }
+    if let Some(pct) = info.rr_percent.filter(|&p| p > 0) {
+        env::set_var("RUSTAR_PRESERVE_RR", pct.to_string());
+    }
+}
+
 /// -z / -rr / -t / -sfx steps after an archive was created or updated.
 fn post_create(archive: &Path) -> io::Result<()> {
     if let Some(text) = comment_text_from_env()? {
         set_comment_dispatch(archive, &text)?;
         println!("comment set on {}", archive.display());
     }
-    if let Ok(pct) = env::var("RUSTAR_RR") {
-        let pct: u32 = pct.parse().unwrap_or(5);
-        if pct > 0 {
-            protect(archive, pct)?;
+    // -qo / -rr on a fresh RAR5 archive go through one native
+    // service-block rebuild (QO first, RR protecting it too, as
+    // the original orders them). ZIP -rr keeps the trailer form
+    // via protect(); RAR -rr alone also routes through protect(),
+    // which writes the native RR block.
+    let preserve_qo = env::var("RUSTAR_PRESERVE_QO").is_ok_and(|v| v == "1");
+    let preserve_rr = env::var("RUSTAR_PRESERVE_RR")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
+    env::remove_var("RUSTAR_PRESERVE_QO");
+    env::remove_var("RUSTAR_PRESERVE_RR");
+    let qo = env::var("RUSTAR_QO")
+        .ok()
+        .map(|v| v == "1")
+        .or(if preserve_qo { Some(true) } else { None });
+    let rr_env = env::var("RUSTAR_RR").ok();
+    let rr_pct = rr_env
+        .as_ref()
+        .map(|v| v.parse::<u32>().unwrap_or(5))
+        .filter(|&p| p > 0)
+        .or(if rr_env.is_none() { preserve_rr } else { None });
+    let is_rar_name = archive
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+        .ends_with(".rar");
+    if is_rar_name && (qo == Some(true) || (preserve_rr.is_some() && rr_env.is_none())) {
+        ensure_unlocked(archive)?;
+        let outcome = rar5_service::rebuild(
+            archive,
+            &rar5_service::ServicePlan {
+                qo,
+                rr: rr_pct.map(Some),
+                comment: None,
+                lock: None,
+            },
+        )?;
+        if outcome.qo {
+            println!("quick-open information added to {}", archive.display());
         }
+        if let Some(pct) = outcome.rr_percent {
+            println!(
+                "recovery record added to {}: {pct}% (native RAR5 RR, {} bytes)",
+                archive.display(),
+                outcome.rr_data_len
+            );
+        }
+    } else if let Some(pct) = rr_pct {
+        protect(archive, pct)?;
     }
     if env::var("RUSTAR_TEST_AFTER").is_ok_and(|v| v == "1") {
         // With volumes the archive itself does not exist; test part 1.
@@ -7527,17 +7613,112 @@ fn rar_end_volume_header(more: bool) -> Vec<u8> {
     rar5_block(5, 0, None, None, &body)
 }
 
+/// Packed-portion checksum for a non-final volume part: CRC32
+/// field in CRC mode, BLAKE2sp of the packed portion in the hash
+/// extra record in -htb mode.
+#[derive(Clone, Copy)]
+enum PackedChecksum {
+    Crc(u32),
+    Blake([u8; 32]),
+}
+
+fn block_has_blake(block: &RarBlockInfo) -> bool {
+    // Extra records: size vint, type vint, body. Hash = type 2.
+    let mut ep = 0usize;
+    while ep < block.extra.len() {
+        let Some(rec_size) = read_vint(&block.extra, &mut ep) else { break };
+        let rec_end = ep.saturating_add(rec_size as usize);
+        if rec_end > block.extra.len() {
+            break;
+        }
+        let mut rp = ep;
+        if read_vint(&block.extra, &mut rp) == Some(2) {
+            return true;
+        }
+        ep = rec_end;
+    }
+    false
+}
+
+/// Hash key for tweaking a split portion checksum, when the
+/// block is encrypted with the tweaked-checksum flag. Derived
+/// from the password and the salt/kdf in its encryption record;
+/// None for plain blocks (and for encrypted blocks without the
+/// flag, whose portion checksums stay plain).
+fn block_hash_key(block: &RarBlockInfo) -> Option<[u8; 32]> {
+    let mut ep = 0usize;
+    while ep < block.extra.len() {
+        let rec_size = read_vint(&block.extra, &mut ep)?;
+        let rec_end = ep.saturating_add(rec_size as usize);
+        if rec_end > block.extra.len() {
+            return None;
+        }
+        let mut rp = ep;
+        if read_vint(&block.extra, &mut rp) == Some(1) {
+            let _version = read_vint(&block.extra, &mut rp)?;
+            let flags = read_vint(&block.extra, &mut rp)?;
+            if flags & 0x0002 == 0 {
+                return None;
+            }
+            let kdf = *block.extra.get(rp)?;
+            rp += 1;
+            let salt: [u8; 16] = block.extra.get(rp..rp + 16)?.try_into().ok()?;
+            let pw = password()?;
+            let (_, hash_key, _) = rar5_keys(&pw, &salt, kdf);
+            return Some(hash_key);
+        }
+        ep = rec_end;
+    }
+    None
+}
+
+fn dummy_packed_checksum(block: &RarBlockInfo) -> PackedChecksum {
+    if block_has_blake(block) {
+        PackedChecksum::Blake([0; 32])
+    } else {
+        PackedChecksum::Crc(0)
+    }
+}
+
 /// Rebuild a file/service header for one volume portion.
-/// `packed_crc` replaces the unpacked-data CRC field for every
-/// part but the last, per the format layout.
+/// `packed` replaces the unpacked-data checksum for every part
+/// but the last, per the format layout.
 fn rar_portion_header(
     block: &RarBlockInfo,
     hflags: u64,
     portion: u64,
-    packed_crc: Option<u32>,
+    packed: Option<PackedChecksum>,
 ) -> io::Result<Vec<u8>> {
     let mut body = block.body.clone();
-    if let Some(crc) = packed_crc {
+    let mut extra = block.extra.clone();
+    if let Some(PackedChecksum::Blake(digest)) = packed {
+        // Replace the digest inside the hash extra record.
+        let mut ep = 0usize;
+        let mut replaced = false;
+        while ep < extra.len() {
+            let Some(rec_size) = read_vint(&extra, &mut ep) else { break };
+            let rec_end = ep.saturating_add(rec_size as usize);
+            if rec_end > extra.len() {
+                break;
+            }
+            let mut rp = ep;
+            if read_vint(&extra, &mut rp) == Some(2)
+                && read_vint(&extra, &mut rp) == Some(0)
+                && rp + 32 <= rec_end
+            {
+                extra[rp..rp + 32].copy_from_slice(&digest);
+                replaced = true;
+                break;
+            }
+            ep = rec_end;
+        }
+        if !replaced {
+            return Err(bad(
+                "split RAR entry has no BLAKE2 hash record; cannot write native volumes",
+            ));
+        }
+    }
+    if let Some(PackedChecksum::Crc(crc)) = packed {
         // Locate the data CRC field: file flags, unpacked size,
         // attributes, optional mtime, then CRC32.
         let mut p = 0usize;
@@ -7560,7 +7741,7 @@ fn rar_portion_header(
     Ok(rar5_block(
         block.htype,
         hflags | 0x0002,
-        Some(&block.extra),
+        Some(&extra),
         Some(portion),
         &body,
     ))
@@ -7579,9 +7760,9 @@ fn check_native_rar_volume_size(tmp: &Path, size: u64) -> io::Result<()> {
         + rar_end_volume_header(true).len() as u64;
     for block in &blocks {
         if block.data_size > 0 {
-            // A split part needs a CRC field to hold the packed
-            // portion CRC; refuse before writing anything.
-            rar_portion_header(block, block.hflags | 0x0010, 1, Some(0))?;
+            // A split part needs a checksum field to hold the
+            // packed portion checksum; refuse before writing.
+            rar_portion_header(block, block.hflags | 0x0010, 1, Some(dummy_packed_checksum(block)))?;
         }
         let header = rar_portion_header(block, block.hflags | 0x0008 | 0x0010, block.data_size, None)?;
         let need = overhead + header.len() as u64 + u64::from(block.data_size > 0);
@@ -7706,11 +7887,18 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, size: u64) -> io::Result
                 // Portion size and header length (data-size vint)
                 // depend on each other; iterate to a fixed point.
                 let split_flags = base_flags | 0x0010;
-                let mut portion = remaining
-                    .saturating_sub(rar_portion_header(block, split_flags, left, Some(0))?.len() as u64);
+                let mut portion = remaining.saturating_sub(
+                    rar_portion_header(block, split_flags, left, Some(dummy_packed_checksum(block)))?
+                        .len() as u64,
+                );
                 for _ in 0..3 {
-                    let hlen =
-                        rar_portion_header(block, split_flags, portion, Some(0))?.len() as u64;
+                    let hlen = rar_portion_header(
+                        block,
+                        split_flags,
+                        portion,
+                        Some(dummy_packed_checksum(block)),
+                    )?
+                    .len() as u64;
                     portion = remaining.saturating_sub(hlen);
                 }
                 if portion == 0 {
@@ -7732,8 +7920,25 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, size: u64) -> io::Result
                     fresh = true;
                     continue;
                 }
-                let crc = crc32_range(&mut src, block.data_off + done, portion)?;
-                let header = rar_portion_header(block, split_flags, portion, Some(crc))?;
+                let hash_key = block_hash_key(block);
+                let packed = if block_has_blake(block) {
+                    let digest = rar5_service::blake2sp_range(
+                        &mut src,
+                        block.data_off + done,
+                        portion,
+                    )?;
+                    PackedChecksum::Blake(match &hash_key {
+                        Some(key) => tweak_blake2(key, &digest),
+                        None => digest,
+                    })
+                } else {
+                    let crc = crc32_range(&mut src, block.data_off + done, portion)?;
+                    PackedChecksum::Crc(match &hash_key {
+                        Some(key) => tweak_crc32(key, crc),
+                        None => crc,
+                    })
+                };
+                let header = rar_portion_header(block, split_flags, portion, Some(packed))?;
                 out.write_all(&header)?;
                 copy_range(&mut src, block.data_off + done, portion, &mut out)?;
                 written += header.len() as u64 + portion;
@@ -9084,6 +9289,9 @@ pub struct EntryInfo {
     pub packed: Option<u64>,
     pub modified: String,
     pub crc: Option<u32>,
+    /// BLAKE2sp digest when the entry stores one instead of a
+    /// CRC32 (RAR5 -htb); crc is None then.
+    pub blake2: Option<[u8; 32]>,
     pub mode: u32,
     pub mtime: i64,
     /// Creation / last-access times when the archive stores them
@@ -9115,6 +9323,7 @@ impl EntryInfo {
             packed: None,
             modified: String::new(),
             crc: None,
+            blake2: None,
             mode: 0,
             mtime: 0,
             ctime: 0,
@@ -9210,6 +9419,7 @@ fn list_entry_infos_inner(
                     packed: Some(r.comp),
                     modified: r.modified,
                     crc: Some(r.crc),
+                    blake2: None,
                     mode: r.mode,
                     mtime: r.mtime,
                     ctime: r.ctime,
@@ -9282,6 +9492,7 @@ fn list_entry_infos_inner(
                     packed: Some(entry.compressed_size),
                     modified: if mtime > 0 { fmt_unix_time(mtime as u64) } else { String::new() },
                     crc: None,
+                    blake2: None,
                     // Full mode incl. type bits (symlink detection);
                     // permission-only consumers mask with 0o7777.
                     mode: if entry.has_windows_attributes {
@@ -9323,6 +9534,7 @@ fn list_entry_infos_inner(
                     packed: None,
                     modified: fmt_unix_time(mtime.max(0) as u64),
                     crc: None,
+                    blake2: None,
                     // Type bits for links so filtered extraction can
                     // tell a symlink (mode 0o120000) from a hard link
                     // (regular type + header link target).
@@ -9346,15 +9558,48 @@ fn list_entry_infos_inner(
             }
         }
         Format::Rar => {
+            // Quick-open first: when the locator points at a valid
+            // QO record, listing reads the cached headers at the
+            // end of the archive instead of walking every block.
+            // Extraction through UnRAR trusts the same record, so
+            // the two cannot disagree about names.
+            if let Some(qo) = rar5_service::qo_entries(path) {
+                for (index, e) in qo.into_iter().enumerate() {
+                    out.push(EntryInfo {
+                        index,
+                        hard_link: e.hard_link,
+                        link_target: e.link_target,
+                        name: e.name,
+                        size: e.size,
+                        is_dir: e.is_dir,
+                        packed: Some(e.packed),
+                        modified: if e.mtime > 0 {
+                            fmt_unix_time(e.mtime as u64)
+                        } else {
+                            String::new()
+                        },
+                        crc: e.crc,
+                        blake2: e.blake2,
+                        mode: rar_full_mode(e.attr),
+                        mtime: e.mtime,
+                        ctime: e.ctime,
+                        atime: e.atime,
+                        uid: None,
+                        gid: None,
+                    });
+                }
+            } else {
             rar_check_complete(path)?;
             let link_targets = rar5_link_targets(path);
             let entry_times = rar5_entry_times(path);
+            let blake_hashes = rar5_service::blake_hashes(path);
             let archive = rar_open_listing(path)?;
             for (index, e) in archive.into_iter().enumerate() {
                 let e = e.map_err(io::Error::other)?;
                 let name = decode_raw_name(&os_bytes(e.filename.as_os_str())).replace('\\', "/");
                 let link = link_targets.get(&name).cloned();
                 let times = entry_times.get(&name).copied();
+                let blake2 = blake_hashes.get(index).copied().flatten();
                 out.push(EntryInfo {
                     index,
                     hard_link: link.as_ref().is_some_and(|(_, hard)| *hard),
@@ -9364,7 +9609,8 @@ fn list_entry_infos_inner(
                     is_dir: e.is_directory(),
                     packed: None,
                     modified: fmt_dos_time((e.file_time & 0xffff) as u16, (e.file_time >> 16) as u16),
-                    crc: Some(e.file_crc),
+                    crc: if blake2.is_some() { None } else { Some(e.file_crc) },
+                    blake2,
                     mode: rar_full_mode(e.file_attr),
                     // The time record is authoritative when present
                     // (no mtime there = -tsm- omitted it).
@@ -9380,6 +9626,7 @@ fn list_entry_infos_inner(
                     uid: None,
                     gid: None,
                 });
+            }
             }
             if out.is_empty() {
                 return Err(bad("no entries found (corrupt or empty RAR archive)"));
@@ -9633,6 +9880,22 @@ fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, u
 
 /// Returns (display lines, file count). Directories are shown but not counted.
 pub fn rar_list(path: &Path) -> io::Result<(Vec<String>, usize)> {
+    // Quick-open listing, same record extraction trusts.
+    if let Some(qo) = rar5_service::qo_entries(path) {
+        let mut out = Vec::new();
+        let mut files = 0;
+        for e in &qo {
+            if e.is_dir {
+                out.push(format!("{:>12}  {}/", 0, sanitize_display(e.name.trim_end_matches('/'))));
+            } else {
+                files += 1;
+                out.push(format!("{:>12}  {}", e.size, sanitize_display(&e.name)));
+            }
+        }
+        if !out.is_empty() {
+            return Ok((out, files));
+        }
+    }
     rar_check_complete(path)?;
     let archive = rar_open_listing(path)?;
     let mut out = Vec::new();
@@ -10077,11 +10340,20 @@ fn info(path: &Path) -> io::Result<()> {
         println!("Locked: yes");
     }
     let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if recovery_info_at(path, file_len).is_some()
+    let service = rar5_service::service_info(path);
+    if let Some(pct) = service.rr_percent {
+        println!("Recovery record: yes (native RAR5 RR, {pct}%)");
+    } else if recovery_info_at(path, file_len).is_some()
         || sign_orig_len_at(path, file_len)
             .is_some_and(|n| recovery_info_at(path, n).is_some())
     {
         println!("Recovery record: yes (rr)");
+    }
+    if service.qo_present {
+        println!("Quick-open information: yes (-qo)");
+    }
+    if service.blake_entries > 0 {
+        println!("Checksum: BLAKE2sp (-htb, {} entr{})", service.blake_entries, if service.blake_entries == 1 { "y" } else { "ies" });
     }
     if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
         match get_comment(path) {
@@ -10589,11 +10861,16 @@ fn copy_file_prefix(path: &Path, len: u64, out: &mut dyn Write) -> io::Result<u6
     copy_cancel(&mut Read::by_ref(&mut f).take(len), out)
 }
 
-/// Append an XOR-parity recovery record to a ZIP archive, in place.
-/// An existing outermost recovery record is replaced; a signature
-/// trailer is kept and covered by the new parity, so sign+protect
-/// stack in either order. Fully streamed: parity lives in a temp
-/// file, not RAM.
+/// Add a recovery record. Plain-header single-volume RAR5 gets
+/// the native RR service block (Reed-Solomon, locator, main flag)
+/// that other RAR tools repair from. ZIP keeps the XOR-parity
+/// trailer after the EOCD; RAR4, header-encrypted and volume
+/// RAR keep that trailer too, labeled as such, because the
+/// native block needs plain headers in one volume. An existing
+/// outermost trailer record is replaced; a signature trailer is
+/// kept and covered by new ZIP parity, so sign+protect stack in
+/// either order there (native RAR RR refuses to silently
+/// invalidate a signature). Fully streamed.
 pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
     if !(1..=1000).contains(&percent) {
         return Err(bad("percent must be 1-1000"));
@@ -10603,6 +10880,53 @@ pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
         return Err(bad("protect (rr) only supports ZIP and RAR archives"));
     }
     ensure_unlocked(path)?;
+    if format == Format::Rar {
+        let info = rar5_service::service_info(path);
+        if info.is_rar5 && !info.header_encrypted && !info.volume {
+            let file_len = fs::metadata(path)?.len();
+            if sign_orig_len_at(path, file_len).is_some() {
+                return Err(bad(
+                    "archive carries a signature trailer; adding a native recovery record would invalidate it (remove the signature first)",
+                ));
+            }
+            // Drop a legacy RustRAR trailer record first so the
+            // native block replaces it instead of stacking.
+            if let Some(trailer) = recovery_info_at(path, file_len) {
+                eprintln!("warning: existing recovery record replaced");
+                let (tmp, tmp_file) = sibling_temp_file(path)?;
+                let result = (|| -> io::Result<()> {
+                    let mut out = io::BufWriter::new(tmp_file);
+                    copy_file_prefix(path, trailer.orig_len, &mut out)?;
+                    out.flush()
+                })();
+                if let Err(e) = result {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                fs::rename(&tmp, path)?;
+            }
+            let outcome = rar5_service::rebuild(
+                path,
+                &rar5_service::ServicePlan {
+                    qo: None,
+                    rr: Some(Some(percent)),
+                    comment: None,
+                    lock: None,
+                },
+            )?;
+            println!(
+                "recovery record added to {}: {percent}% (native RAR5 RR, {} bytes protecting {} bytes)",
+                path.display(),
+                outcome.rr_data_len,
+                outcome.protected_len
+            );
+            return Ok(());
+        }
+        eprintln!(
+            "warning: {} is not plain-header single-volume RAR5; using the RustRAR parity trailer instead of a native RR block",
+            path.display()
+        );
+    }
     let file_len = fs::metadata(path)?.len();
     // Replace only an outermost recovery record. A signature (with
     // or without recovery under it) stays: parity covers it, and
@@ -11321,6 +11645,51 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
             path.with_file_name(format!("{stem}-repaired.zip"))
         }
     };
+    // Native RAR5 recovery record first: exact reconstruction of
+    // the protected bytes beats salvaging entries into a ZIP.
+    if matches!(detect(path), Ok(Format::Rar)) {
+        let rar_out: PathBuf = match out {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                path.with_file_name(format!("{stem}-repaired.rar"))
+            }
+        };
+        if rar5_service::has_native_rr(path) {
+            check_create_target(&rar_out)?;
+        }
+        match rar5_service::repair_rr(path, &rar_out) {
+            Ok(Some(outcome)) => {
+                if outcome.unverified_ranges > 0 {
+                    eprintln!(
+                        "warning: {} recovery-record range(s) did not survive, so those sectors could not be verified",
+                        outcome.unverified_ranges
+                    );
+                }
+                if outcome.repaired_ranges == 0 {
+                    println!(
+                        "recovery record: all verified sectors intact, wrote clean copy {} -> {}",
+                        path.display(),
+                        rar_out.display()
+                    );
+                } else {
+                    println!(
+                        "repaired {} -> {} ({} damaged sector(s) in {} range(s) rebuilt from the {}% native recovery record)",
+                        path.display(),
+                        rar_out.display(),
+                        outcome.damaged_sectors,
+                        outcome.repaired_ranges,
+                        outcome.percent
+                    );
+                }
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                println!("native recovery record cannot repair this archive ({e}); falling back to salvage");
+            }
+        }
+    }
     // Parity recovery first: exact reconstruction beats header scanning.
     if recovery_info_at(path, effective_len).is_some() {
         check_create_target(&out_path)?;
@@ -13408,6 +13777,10 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
                 if let Some(crc) = e.crc {
                     println!("CRC32: {crc:08X}");
                 }
+                if let Some(digest) = &e.blake2 {
+                    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                    println!("BLAKE2: {hex}");
+                }
                 println!();
             }
             println!("{shown} entries, {total} bytes unpacked");
@@ -14179,6 +14552,7 @@ fn move_cmd(archive: &Path, inputs: &[String], mf: bool) -> io::Result<()> {
 fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Result<()> {
     env::remove_var("RUSTAR_POST_DONE");
     validate_create_switches(archive)?;
+    capture_preserve_service(archive);
     // -tk: keep the original archive time across the update.
     let tk_mtime = if env::var("RUSTAR_TK").is_ok_and(|v| v == "1") && archive.is_file() {
         Some(disk_mtime_unix(archive))
@@ -14505,10 +14879,33 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
     }
     if percent == 0 {
         ensure_unlocked(path)?;
+        // Native RAR5 RR block first (quick-open is preserved and
+        // regenerated so its offsets stay true).
+        let service = rar5_service::service_info(path);
+        let mut removed_native = false;
+        if service.is_rar5 && service.rr_percent.is_some() {
+            let file_len = fs::metadata(path)?.len();
+            if sign_orig_len_at(path, file_len).is_some() {
+                return Err(bad(
+                    "archive carries a signature trailer; removing the recovery record would invalidate it (remove the signature first)",
+                ));
+            }
+            rar5_service::rebuild(
+                path,
+                &rar5_service::ServicePlan {
+                    qo: None,
+                    rr: Some(None),
+                    comment: None,
+                    lock: None,
+                },
+            )?;
+            removed_native = true;
+        }
         let file_len = fs::metadata(path)?.len();
-        // Remove only an outermost recovery record. A signature over
-        // a recovery record covers it, so removing the record would
-        // silently invalidate/drop the signature: refuse clearly.
+        // Remove only an outermost trailer recovery record. A
+        // signature over a recovery record covers it, so removing
+        // the record would silently invalidate/drop the
+        // signature: refuse clearly.
         let Some(info) = recovery_info_at(path, file_len) else {
             if sign_orig_len_at(path, file_len)
                 .is_some_and(|n| recovery_info_at(path, n).is_some())
@@ -14517,7 +14914,11 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
                     "recovery record is under a signature trailer; re-sign after removing it is not possible without dropping the signature",
                 ));
             }
-            println!("{} has no recovery record", path.display());
+            if removed_native {
+                println!("recovery record removed from {}", path.display());
+            } else {
+                println!("{} has no recovery record", path.display());
+            }
             return Ok(());
         };
         let bare = info.orig_len;
@@ -14541,13 +14942,15 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
 }
 
 /// ch: change archive parameters. Switches may come before the archive
-/// (parsed into env) or after it (parsed here): -rr[N], -k, -z[file],
-/// -sfx. At least one change is required.
+/// (parsed into env) or after it (parsed here): -rr[N], -qo[-], -k,
+/// -z[file], -sfx. At least one change is required.
 fn ch_cmd(args: &[String]) -> io::Result<()> {
     let archive = Path::new(req(args, 1)?);
     for a in &args[2..] {
         if let Some(pct) = a.strip_prefix("-rr") {
             env::set_var("RUSTAR_RR", rr_percent(pct)?.to_string());
+        } else if a == "-qo" || a == "-qo+" || a == "-qo-" {
+            env::set_var("RUSTAR_QO", if a.ends_with('-') { "0" } else { "1" });
         } else if a == "-k" {
             env::set_var("RUSTAR_LOCK", "1");
         } else if let Some(file) = a.strip_prefix("-z") {
@@ -14559,7 +14962,7 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
         } else if a.starts_with("-sfx") {
             env::set_var("RUSTAR_SFX", "1");
         } else {
-            return Err(bad(&format!("unknown ch switch {a} (use -rr[N], -k, -z[file], -sfx)")));
+            return Err(bad(&format!("unknown ch switch {a} (use -rr[N], -qo[-], -k, -z[file], -sfx)")));
         }
     }
     let mut changed = false;
@@ -14572,6 +14975,27 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
         rr_cmd(archive, pct.parse().unwrap_or(5))?;
         changed = true;
     }
+    if let Ok(qo) = env::var("RUSTAR_QO") {
+        if detect(archive)? != Format::Rar {
+            return Err(bad("-qo quick-open information is only supported for RAR archives"));
+        }
+        ensure_unlocked(archive)?;
+        rar5_service::rebuild(
+            archive,
+            &rar5_service::ServicePlan {
+                qo: Some(qo == "1"),
+                rr: None,
+                comment: None,
+                lock: None,
+            },
+        )?;
+        println!(
+            "quick-open information {} {}",
+            if qo == "1" { "added to" } else { "removed from" },
+            archive.display()
+        );
+        changed = true;
+    }
     if env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
         lock_archive(archive, true)?;
         changed = true;
@@ -14581,7 +15005,7 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
         changed = true;
     }
     if !changed {
-        return Err(bad("ch needs a change: -rr[N] recovery record, -k lock, -z[file] comment, or -sfx convert"));
+        return Err(bad("ch needs a change: -rr[N] recovery record, -qo[-] quick-open, -k lock, -z[file] comment, or -sfx convert"));
     }
     Ok(())
 }
@@ -15153,6 +15577,26 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
     {
         return Err(bad("setting a comment on RAR4 archives is not supported (RAR5 only)"));
     }
+    // With quick-open / recovery blocks present, a plain CMT
+    // splice would shift blocks and invalidate both; rebuild so
+    // they are regenerated over the new bytes.
+    let service = rar5_service::service_info(path);
+    if service.is_rar5 && (service.qo_present || service.rr_percent.is_some()) {
+        rar5_service::rebuild(
+            path,
+            &rar5_service::ServicePlan {
+                qo: None,
+                rr: None,
+                comment: Some(if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                }),
+                lock: None,
+            },
+        )?;
+        return Ok(());
+    }
     let headers = rar5_headers_file(path);
     let Some(end) = headers.iter().find(|h| h.htype == 5) else {
         return Err(bad("not a complete RAR5 archive (missing end header)"));
@@ -15286,6 +15730,23 @@ fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
     let already = rar_is_locked(path);
     if lock == already {
         println!("{} is {}locked", path.display(), if already { "already " } else { "not " });
+        return Ok(());
+    }
+    // Toggling the main-header lock bit in place would change
+    // bytes the recovery record protects; rebuild instead so
+    // QO/RR are regenerated with the new flag.
+    let service = rar5_service::service_info(path);
+    if service.qo_present || service.rr_percent.is_some() {
+        rar5_service::rebuild(
+            path,
+            &rar5_service::ServicePlan {
+                qo: None,
+                rr: None,
+                comment: None,
+                lock: Some(lock),
+            },
+        )?;
+        println!("{} {}", if lock { "locked" } else { "unlocked" }, path.display());
         return Ok(());
     }
     let mut p = 8 + 4;
@@ -15606,7 +16067,11 @@ fn crc32_file(path: &Path) -> io::Result<(u32, u64)> {
 
 /// RAR5 encryption keys: PBKDF2-HMAC-SHA256, 2^kdf iterations for
 /// AES key, +16 rounds hash key, +32 password check (folded).
-fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 12]) {
+/// Returns (AES key, hash key, password check). The hash key
+/// tweaks stored checksums (encryption extra flag 0x0002) so a
+/// plain-header encrypted archive does not leak content identity
+/// through its CRC32/BLAKE2 values.
+fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 32], [u8; 12]) {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     let pw = password.as_bytes();
@@ -15620,6 +16085,7 @@ fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 12]) {
     let mut t = u;
     let total = (1u32 << kdf) + 32;
     let mut key = [0u8; 32];
+    let mut hash_key = [0u8; 32];
     for i in 2..=total {
         let mut m = Hmac::<Sha256>::new_from_slice(pw).unwrap();
         m.update(&u);
@@ -15630,6 +16096,9 @@ fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 12]) {
         if i == (1u32 << kdf) {
             key.copy_from_slice(&t);
         }
+        if i == (1u32 << kdf) + 16 {
+            hash_key.copy_from_slice(&t);
+        }
     }
     let mut check = [0u8; 12];
     for i in 0..8 {
@@ -15638,7 +16107,32 @@ fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 12]) {
     use sha2::Digest;
     let digest = Sha256::digest(&check[..8]);
     check[8..].copy_from_slice(&digest[..4]);
-    (key, check)
+    (key, hash_key, check)
+}
+
+/// Password-dependent checksum tweak (encryption extra flag
+/// 0x0002): stored CRC32 is the folded HMAC-SHA256 of the plain
+/// CRC32 under the hash key; stored BLAKE2 is the HMAC of the
+/// plain digest. Readers recompute and compare the same way.
+fn tweak_crc32(hash_key: &[u8; 32], crc: u32) -> u32 {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut m = Hmac::<Sha256>::new_from_slice(hash_key).unwrap();
+    m.update(&crc.to_le_bytes());
+    let digest = m.finalize().into_bytes();
+    let mut out = 0u32;
+    for (i, b) in digest.iter().enumerate() {
+        out ^= (*b as u32) << ((i & 3) * 8);
+    }
+    out
+}
+
+fn tweak_blake2(hash_key: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut m = Hmac::<Sha256>::new_from_slice(hash_key).unwrap();
+    m.update(digest);
+    m.finalize().into_bytes().into()
 }
 
 fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
@@ -15666,6 +16160,7 @@ fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
 
 struct Rar5Crypto {
     key: [u8; 32],
+    hash_key: [u8; 32],
     check: [u8; 12],
     salt: [u8; 16],
     headers: bool,
@@ -15686,7 +16181,9 @@ impl Rar5Crypto {
         let mut record = Vec::new();
         write_vint(&mut record, 1); // encryption
         write_vint(&mut record, 0); // version AES-256
-        write_vint(&mut record, 1); // password check present
+        // Password check present + checksums tweaked with the
+        // hash key (see tweak_crc32/tweak_blake2).
+        write_vint(&mut record, 1 | 2);
         record.push(15); // kdf count
         record.extend_from_slice(&self.salt);
         record.extend_from_slice(iv);
@@ -15737,8 +16234,8 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             Some(pw) => {
                 let mut salt = [0u8; 16];
                 getrandom::fill(&mut salt).map_err(io::Error::other)?;
-                let (key, check) = rar5_keys(&pw, &salt, 15);
-                Some(Rar5Crypto { key, check, salt, headers: header_encrypt() })
+                let (key, hash_key, check) = rar5_keys(&pw, &salt, 15);
+                Some(Rar5Crypto { key, hash_key, check, salt, headers: header_encrypt() })
             }
             None => None,
         };
@@ -15854,7 +16351,17 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 // libarchive rejects file blocks without it.
                 write_hdr(&mut out, &rar5_block(2, 0x0002 | if extra.is_empty() { 0 } else { 0x0001 }, Some(&extra), Some(0), &body))?;
             } else {
-                let (crc, size) = crc32_file(&entry.disk)?;
+                // -htb replaces the CRC32 field with a BLAKE2sp
+                // hash extra record; either checksum is tweaked
+                // with the hash key when the file is encrypted.
+                let (crc, size, blake) = if blake2_active() {
+                    let mut source = open_source(&entry.disk)?;
+                    let (digest, size) = rar5_service::blake2sp_reader(&mut source)?;
+                    (0, size, Some(digest))
+                } else {
+                    let (crc, size) = crc32_file(&entry.disk)?;
+                    (crc, size, None)
+                };
                 // Compress to a spool file first: the header needs the
                 // packed size, and entries that do not shrink (or -ms
                 // store types) fall back to stored data. In a solid
@@ -15953,6 +16460,13 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                     with_enc.extend_from_slice(&extra);
                     extra = with_enc;
                 }
+                if let Some(digest) = &blake {
+                    let stored = match &crypto {
+                        Some(c) => tweak_blake2(&c.hash_key, digest),
+                        None => *digest,
+                    };
+                    extra.extend_from_slice(&rar5_service::hash_extra_record(&stored));
+                }
                 let (comp_info, packed_size) = match &spool {
                     Some((_, packed)) => {
                         let (dict_code, _) =
@@ -15965,13 +16479,22 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                     None => (0, size),
                 };
                 let mut body = Vec::new();
-                write_vint(&mut body, if ts.m { 0x0002 | 0x0004 } else { 0x0004 });
+                // CRC32 field present only in CRC mode; BLAKE2
+                // mode carries the digest in the hash extra record.
+                let crc_flag = if blake.is_some() { 0 } else { 0x0004 };
+                write_vint(&mut body, if ts.m { 0x0002 | crc_flag } else { crc_flag });
                 write_vint(&mut body, size);
                 write_vint(&mut body, (0o100000 | (entry.mode & 0o7777)) as u64);
                 if ts.m {
                     body.extend_from_slice(&mtime.to_le_bytes());
                 }
-                body.extend_from_slice(&crc.to_le_bytes());
+                if blake.is_none() {
+                    let stored_crc = match &crypto {
+                        Some(c) => tweak_crc32(&c.hash_key, crc),
+                        None => crc,
+                    };
+                    body.extend_from_slice(&stored_crc.to_le_bytes());
+                }
                 write_vint(&mut body, comp_info);
                 write_vint(&mut body, 1); // host OS: Unix
                 write_vint(&mut body, name.len() as u64);
@@ -16488,8 +17011,34 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         }
     }
     if revs.is_empty() {
-        // No recovery volumes: a recovery record (rr trailer) can repair
-        // damaged blocks in place, but cannot rebuild a missing volume.
+        // No recovery volumes: a recovery record can repair
+        // damaged blocks in place, but cannot rebuild a missing
+        // volume. Native RAR5 RR first, then the trailer form.
+        if path.is_file() && rar5_service::has_native_rr(path) {
+            let (tmp, tmp_file) = sibling_temp_file(path)?;
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp);
+            match rar5_service::repair_rr(path, &tmp) {
+                Ok(Some(outcome)) => {
+                    if let Err(e) = fs::rename(&tmp, path) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    if outcome.repaired_ranges == 0 {
+                        println!("{}: recovery record intact, no missing volumes", path.display());
+                    } else {
+                        println!(
+                            "{}: rebuilt {} damaged sector(s) from the native recovery record",
+                            path.display(),
+                            outcome.damaged_sectors
+                        );
+                    }
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
+        }
         if path.is_file() {
             let file_len = fs::metadata(path)?.len();
             let effective_len = sign_orig_len_at(path, file_len).unwrap_or(file_len);
@@ -17546,6 +18095,62 @@ mod tests {
         assert!(rv_count("500%", 100).is_err()); // 500 > 100 cap
         assert!(rv_count("%", 3).is_err());
         assert!(rv_count("x", 3).is_err());
+    }
+
+    #[test]
+    fn rar5_blake_qo_rr_end_to_end() {
+        // -htb + -qo + -rr10 on create: BLAKE2sp hash extra (no
+        // CRC field), native QO + RR service blocks, listing from
+        // quick-open, UnRAR verifies the hash on test/extract,
+        // corruption fails test and native RR repair restores it.
+        let dir = unique_temp_dir("rustrar-blake-qo-rr-test").unwrap();
+        let payload: Vec<u8> = (0..80_000u32).map(|i| ((i * 17 + i / 11) % 253) as u8).collect();
+        let src = dir.join("payload.bin");
+        fs::write(&src, &payload).unwrap();
+        let archive = dir.join("a.rar");
+        env::set_var("RUSTAR_HT", "b");
+        env::set_var("RUSTAR_QO", "1");
+        env::set_var("RUSTAR_RR", "10");
+        env::set_var("RUSTAR_LEVEL", "0");
+        let created = create_archive(&archive, &[src.to_string_lossy().into_owned()]);
+        env::remove_var("RUSTAR_HT");
+        env::remove_var("RUSTAR_QO");
+        env::remove_var("RUSTAR_RR");
+        env::remove_var("RUSTAR_LEVEL");
+        created.unwrap();
+        let info = rar5_service::service_info(&archive);
+        assert!(info.qo_present, "{info:?}");
+        assert_eq!(info.rr_percent, Some(10));
+        assert_eq!(info.blake_entries, 1);
+        let entries = list_entry_infos(&archive).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].blake2, Some(rar5_service::blake2sp(&payload)));
+        assert_eq!(entries[0].crc, None);
+        test(&archive).unwrap();
+        let out = dir.join("out");
+        extract(&archive, out.clone(), true).unwrap();
+        assert_eq!(fs::read(out.join("payload.bin")).unwrap(), payload);
+        // Corrupt stored data: BLAKE2 check must fail test, then
+        // native RR repair rebuilds the exact original bytes.
+        let intact = fs::read(&archive).unwrap();
+        let mut damaged = intact.clone();
+        let start = damaged.len() / 3;
+        for b in &mut damaged[start..start + 1500] {
+            *b ^= 0xff;
+        }
+        fs::write(&archive, &damaged).unwrap();
+        assert!(test(&archive).is_err(), "BLAKE2 mismatch must fail test");
+        let fixed = dir.join("fixed.rar");
+        repair(&archive, Some(&fixed)).unwrap();
+        assert_eq!(fs::read(&fixed).unwrap(), intact);
+        test(&fixed).unwrap();
+        // rr0 removes the native block; ch -qo- removes quick-open.
+        fs::write(&archive, &intact).unwrap();
+        rr_cmd(&archive, 0).unwrap();
+        let info = rar5_service::service_info(&archive);
+        assert_eq!(info.rr_percent, None);
+        assert!(info.qo_present);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
