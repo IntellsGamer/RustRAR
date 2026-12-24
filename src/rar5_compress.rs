@@ -40,9 +40,16 @@ const TABLE_SIZE: usize = MAIN_SYMBOLS + DIST_SYMBOLS + ALIGN_SYMBOLS + LENGTH_S
 const MAX_MATCH: usize = 4097;
 /// Encoder window cap. Larger -md requests are honored up to this;
 /// the declared dictionary in the header is the window actually
-/// used. 16 MiB bounds transient memory (history + segment + the
-/// match finder's per-position chain) to roughly 100 MiB worst case.
-pub const MAX_WINDOW: u64 = 16 * 1024 * 1024;
+/// used, so -md32m (the default) and -md64m are honored in full
+/// and anything larger declares 64 MiB, never the request.
+/// Transient memory stays bounded at the cap: history (64 MiB) +
+/// history/chunk segment (68 MiB) + the match finder's chain,
+/// whose history side is sampled so it holds at most ~20M i32
+/// entries (80 MiB) at any window, + one block of tokens (at most
+/// 16 bytes per input byte of a 4 MiB block). Roughly 300 MiB
+/// worst case, and only once the dictionary has actually filled;
+/// smaller inputs and windows scale down from there.
+pub const MAX_WINDOW: u64 = 64 * 1024 * 1024;
 pub const MIN_WINDOW: u64 = 128 * 1024;
 
 /// Dictionary code for the compression-info field: window = 128 KiB
@@ -92,18 +99,23 @@ struct FilterSegment {
     kind: FilterKind,
 }
 
+/// One encoded unit. Fields are u32/u8, not usize: a block of
+/// incompressible data is one token per byte, so token size is
+/// transient memory. Lengths fit easily (matches cap near
+/// 4 KiB, filter blocks at one 4 MiB chunk) and distances cap
+/// at [`MAX_WINDOW`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Token {
     Literal(u8),
     /// Symbol 256: filter record. `start` is relative to the
     /// output position when the record is decoded.
-    Filter { start: usize, len: usize, kind: FilterKind },
-    Match { len: usize, dist: usize },
+    Filter { start: u32, len: u32, kind: FilterKind },
+    Match { len: u32, dist: u32 },
     /// Symbol 257: repeat last length at most recent distance.
     RepeatLast,
     /// Symbols 258-261: repeat recent distance `index` (0 = most
     /// recent) with an explicit length (no distance length bonus).
-    RepeatDist { index: usize, len: usize },
+    RepeatDist { index: u8, len: u32 },
 }
 
 /// Decoder-visible encoder state: dictionary tail plus repeat
@@ -353,23 +365,23 @@ fn insert_filter_tokens(
     for token in tokens {
         let token_len = match token {
             Token::Literal(_) => 1,
-            Token::Match { len, .. } => len,
+            Token::Match { len, .. } => len as usize,
             Token::RepeatLast => last_len,
-            Token::RepeatDist { len, .. } => len,
+            Token::RepeatDist { len, .. } => len as usize,
             Token::Filter { .. } => 0,
         };
         while next < segments.len() && segments[next].start < pos + token_len {
             let segment = segments[next];
             out.push(Token::Filter {
-                start: segment.start - pos,
-                len: segment.len,
+                start: (segment.start - pos) as u32,
+                len: segment.len as u32,
                 kind: segment.kind,
             });
             next += 1;
         }
         match token {
             Token::Match { len, .. } | Token::RepeatDist { len, .. } => {
-                last_len = len;
+                last_len = len as usize;
             }
             _ => {}
         }
@@ -584,6 +596,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
             Token::Literal(b) => main_freq[b as usize] += 1,
             Token::Filter { .. } => main_freq[256] += 1,
             Token::Match { len, dist } => {
+                let (len, dist) = (len as usize, dist as usize);
                 let encoder_len = len - length_bonus(dist);
                 let (slot, _, _) = length_slot(encoder_len);
                 main_freq[262 + slot] += 1;
@@ -591,8 +604,8 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
             }
             Token::RepeatLast => main_freq[257] += 1,
             Token::RepeatDist { index, len } => {
-                main_freq[258 + index] += 1;
-                length_freq[length_slot(len).0] += 1;
+                main_freq[258 + index as usize] += 1;
+                length_freq[length_slot(len as usize).0] += 1;
             }
         }
     }
@@ -670,14 +683,15 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
             Token::Filter { start, len, kind } => {
                 let (code, code_len) = main_codes[256];
                 bw.write_bits(code, code_len as u32);
-                write_filter_field(&mut bw, start);
-                write_filter_field(&mut bw, len);
+                write_filter_field(&mut bw, start as usize);
+                write_filter_field(&mut bw, len as usize);
                 bw.write_bits(kind.type_code(), 3);
                 if let FilterKind::Delta(channels) = kind {
                     bw.write_bits((channels - 1) as u32, 5);
                 }
             }
             Token::Match { len, dist } => {
+                let (len, dist) = (len as usize, dist as usize);
                 let encoder_len = len - length_bonus(dist);
                 let (slot, extra_bits, extra) = length_slot(encoder_len);
                 let (code, code_len) = main_codes[262 + slot];
@@ -699,9 +713,9 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
                 bw.write_bits(code, len as u32);
             }
             Token::RepeatDist { index, len } => {
-                let (code, code_len) = main_codes[258 + index];
+                let (code, code_len) = main_codes[258 + index as usize];
                 bw.write_bits(code, code_len as u32);
-                let (slot, extra_bits, extra) = length_slot(len);
+                let (slot, extra_bits, extra) = length_slot(len as usize);
                 let (lcode, llen) = length_codes[slot];
                 bw.write_bits(lcode, llen as u32);
                 bw.write_bits(extra, extra_bits);
@@ -732,34 +746,83 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
     out.extend_from_slice(&payload);
 }
 
+/// History positions indexed per block before sampling kicks
+/// in. History is re-inserted into a fresh finder for every
+/// block, so indexing all of a 64 MiB dictionary per 4 MiB block
+/// would cost 16 inserts per input byte and a 272 MiB chain.
+/// Sampling history every `hist_step`-th position caps both at
+/// the old 16 MiB-window level; a far match is then found at a
+/// sampled alignment, at most `hist_step - 1` literals late.
+/// Positions in the current block are always indexed in full
+/// (subject to the method's insert step), and repeat-distance
+/// tokens still match at any exact distance.
+const HISTORY_INDEX_CAP: usize = 16 * 1024 * 1024;
+/// Hash buckets for 3-byte sequences. At 2^15 buckets a full
+/// dictionary put ~500 indexed positions in each bucket, so a
+/// method-3 chain (64 deep) only ever reached ~2 MiB back and
+/// the rest of the declared dictionary went unsearched. 2^19
+/// buckets (a 2 MiB head table) puts ~40 indexed positions in a
+/// bucket at the cap, inside every method's chain but the
+/// fastest, which trades reach for speed by design.
+const HASH_BITS: u32 = 19;
+
 struct MatchFinder<'a> {
     data: &'a [u8],
     head: Vec<i32>,
+    /// Chain links, one per indexed position: sampled history
+    /// positions first, then every position of the current
+    /// block. At most HISTORY_INDEX_CAP + block entries.
     prev: Vec<i32>,
     window: usize,
     chain_limit: usize,
+    /// Segment offset where the current block starts; positions
+    /// before it are history, indexed every `hist_step`-th one.
+    hist_len: usize,
+    hist_step: usize,
+    /// prev index of the first current-block position.
+    prev_base: usize,
 }
 
 impl<'a> MatchFinder<'a> {
-    fn new(data: &'a [u8], window: usize, chain_limit: usize) -> Self {
+    fn new(data: &'a [u8], window: usize, chain_limit: usize, hist_len: usize) -> Self {
+        debug_assert!(hist_len <= data.len());
+        let hist_step = hist_len.div_ceil(HISTORY_INDEX_CAP).max(1);
+        let prev_base = hist_len.div_ceil(hist_step);
         Self {
             data,
-            head: vec![-1; 1 << 15],
-            prev: vec![-1; data.len()],
+            head: vec![-1; 1 << HASH_BITS],
+            prev: vec![-1; prev_base + (data.len() - hist_len)],
             window,
             chain_limit,
+            hist_len,
+            hist_step,
+            prev_base,
+        }
+    }
+    /// prev slot for an indexed position. History positions are
+    /// only ever inserted on the sampling grid, and chain links
+    /// only point at inserted positions, so this is total over
+    /// every position insert/find can reach.
+    fn prev_index(&self, pos: usize) -> usize {
+        if pos < self.hist_len {
+            debug_assert_eq!(pos % self.hist_step, 0);
+            pos / self.hist_step
+        } else {
+            self.prev_base + (pos - self.hist_len)
         }
     }
     fn hash(&self, pos: usize) -> usize {
         let v = (self.data[pos] as u32) << 16
             | (self.data[pos + 1] as u32) << 8
             | self.data[pos + 2] as u32;
-        ((v.wrapping_mul(0x9E3779B1)) >> 17) as usize & ((1 << 15) - 1)
+        ((v.wrapping_mul(0x9E3779B1)) >> (32 - HASH_BITS)) as usize
+            & ((1 << HASH_BITS) - 1)
     }
     fn insert(&mut self, pos: usize) {
         if pos + 2 < self.data.len() {
             let h = self.hash(pos);
-            self.prev[pos] = self.head[h];
+            let slot = self.prev_index(pos);
+            self.prev[slot] = self.head[h];
             self.head[h] = pos as i32;
         }
     }
@@ -791,7 +854,7 @@ impl<'a> MatchFinder<'a> {
                     }
                 }
             }
-            candidate = self.prev[cand];
+            candidate = self.prev[self.prev_index(cand)];
             chain += 1;
         }
         if best.0 > 0 {
@@ -831,8 +894,8 @@ fn tokenize(
         4 => (256, true, 1),
         _ => (1024, true, 1),
     };
-    let mut finder = MatchFinder::new(segment, window, chain_limit);
-    for pos in 0..start {
+    let mut finder = MatchFinder::new(segment, window, chain_limit, start);
+    for pos in (0..start).step_by(finder.hist_step) {
         finder.insert(pos);
     }
     let end = segment.len();
@@ -886,7 +949,10 @@ fn tokenize(
             if rlen + 2 >= len {
                 let rdist = state.old_dist[index];
                 insert_covered!(rlen);
-                tokens.push(Token::RepeatDist { index, len: rlen });
+                tokens.push(Token::RepeatDist {
+                    index: index as u8,
+                    len: rlen as u32,
+                });
                 // Decoder moves the reused distance to the front.
                 state.old_dist.copy_within(0..index, 1);
                 state.old_dist[0] = rdist;
@@ -914,7 +980,10 @@ fn tokenize(
             } else {
                 insert_covered!(len);
             }
-            tokens.push(Token::Match { len, dist });
+            tokens.push(Token::Match {
+                len: len as u32,
+                dist: dist as u32,
+            });
             state.insert_dist(dist);
             state.last_len = len;
             pos += len;
@@ -1111,6 +1180,22 @@ mod tests {
             };
             assert_eq!(decoded + 1, dist);
         }
+        // Distances the 64 MiB dictionary makes reachable: slots
+        // stay inside the 64-symbol distance table and extra-bit
+        // counts inside what the bit writer accepts.
+        for dist in [
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            MAX_WINDOW as usize - 1,
+            MAX_WINDOW as usize,
+        ] {
+            let (slot, bits, extra) = distance_slot(dist);
+            assert!(slot < DIST_SYMBOLS, "dist {dist} slot {slot}");
+            assert!(bits <= 24, "dist {dist} bits {bits}");
+            let num_bits = (slot - 2) >> 1;
+            assert_eq!(num_bits as u32, bits);
+            assert_eq!(((2 | (slot & 1)) << num_bits) + extra as usize + 1, dist);
+        }
     }
 
     #[test]
@@ -1137,10 +1222,89 @@ mod tests {
     fn solid_info_and_window_cap() {
         assert_eq!(compression_info(5, 7, true), (5 << 7) | (7 << 10) | 0x40);
         assert_eq!(compression_info(5, 7, false) & 0x40, 0);
-        let (code, window) = dictionary_code(1024 * 1024 * 1024);
-        assert_eq!(window, MAX_WINDOW as usize);
-        assert_eq!(128 * 1024usize << code, window);
+        assert_eq!(MAX_WINDOW, 64 * 1024 * 1024);
+        // -md requests up to the cap are honored in full: the
+        // 32 MiB default and 64 MiB both declare themselves.
+        assert_eq!(
+            dictionary_code(32 * 1024 * 1024),
+            (8, 32 * 1024 * 1024)
+        );
+        assert_eq!(
+            dictionary_code(64 * 1024 * 1024),
+            (9, 64 * 1024 * 1024)
+        );
+        // Larger requests cap at 64 MiB and declare the cap, so
+        // the header never promises a dictionary the encoder did
+        // not use.
+        for requested in [128 * 1024 * 1024, 1024 * 1024 * 1024] {
+            let (code, window) = dictionary_code(requested);
+            assert_eq!((code, window), (9, MAX_WINDOW as usize));
+            assert_eq!(128 * 1024usize << code, window);
+        }
         assert_eq!(dictionary_code(128 * 1024), (0, 128 * 1024));
+        // Tokens stay small: one per byte on incompressible data.
+        assert!(std::mem::size_of::<Token>() <= 16);
+    }
+
+    #[test]
+    fn far_match_uses_window_beyond_16_mib() {
+        // History just over the old 16 MiB cap, with the current
+        // block repeating its first bytes: only a window past
+        // 16 MiB can match them, at a distance past 16 MiB. The
+        // sampled history index (step 2 here) must still find it.
+        let hist_len = 17 * 1024 * 1024;
+        let mut segment = Vec::with_capacity(hist_len + 8192);
+        let mut seed = 0x9E3779B9u32;
+        for _ in 0..hist_len {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            segment.push((seed >> 24) as u8);
+        }
+        let head: Vec<u8> = segment[..8192].to_vec();
+        segment.extend_from_slice(&head);
+        let mut state = EncoderState::new();
+        let tokens = tokenize(
+            &segment,
+            hist_len,
+            MAX_WINDOW as usize,
+            3,
+            &mut state,
+        );
+        assert!(
+            tokens.iter().any(|t| matches!(
+                t,
+                Token::Match { len, dist }
+                    if *dist as usize > 16 * 1024 * 1024 && *len >= 4096
+            )),
+            "no far match in first tokens {:?}",
+            &tokens[..tokens.len().min(8)]
+        );
+        // The same block under the old cap cannot use that match.
+        let mut state = EncoderState::new();
+        let tokens = tokenize(&segment, hist_len, 16 * 1024 * 1024, 3, &mut state);
+        assert!(
+            !tokens.iter().any(|t| matches!(
+                t,
+                Token::Match { dist, .. } if *dist as usize > 16 * 1024 * 1024
+            )),
+            "match past the window cap"
+        );
+    }
+
+    #[test]
+    fn compress_stream_at_max_window() {
+        let data = "dictionary ".repeat(8192);
+        let mut reader = io::Cursor::new(data.as_bytes());
+        let mut out = Vec::new();
+        let (unpacked, packed) = compress_stream(
+            &mut reader,
+            &mut out,
+            5,
+            MAX_WINDOW as usize,
+        )
+        .unwrap();
+        assert_eq!(unpacked, data.len() as u64);
+        assert_eq!(packed, out.len() as u64);
+        assert!(packed < unpacked / 4, "packed {packed} of {unpacked}");
     }
 
     #[test]
@@ -1177,6 +1341,7 @@ mod tests {
             match *token {
                 Token::Literal(b) => out.push(b),
                 Token::Match { len, dist } => {
+                    let (len, dist) = (len as usize, dist as usize);
                     for _ in 0..len {
                         let b = out[out.len() - dist];
                         out.push(b);
@@ -1191,6 +1356,7 @@ mod tests {
                     }
                 }
                 Token::RepeatDist { index, len } => {
+                    let (index, len) = (index as usize, len as usize);
                     let dist = old[index];
                     for _ in 0..len {
                         let b = out[out.len() - dist];
