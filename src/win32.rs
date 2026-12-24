@@ -970,6 +970,49 @@ fn dlg_face(tabbed: bool) -> u32 {
         0x00F0_F0F0
     }
 }
+/// Dark caption + menus: without these the title bar and menu popups
+/// stay light while the client area is dark. DWM immersive dark mode
+/// for the caption; uxtheme ordinals SetPreferredAppMode (135) +
+/// FlushMenuThemes (136) for menus/context menus/tooltips.
+fn apply_dark_chrome(hwnd: HWND) {
+    let dark = dark_theme();
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            attr: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let v: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (19 on older Win10).
+        if DwmSetWindowAttribute(hwnd, 20, &v as *const i32 as *const c_void, 4) != 0 {
+            let _ = DwmSetWindowAttribute(hwnd, 19, &v as *const i32 as *const c_void, 4);
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> isize;
+            fn GetProcAddress(module: isize, name: usize) -> usize;
+        }
+        let name = wide("uxtheme.dll");
+        let module = GetModuleHandleW(name.as_ptr());
+        if module != 0 {
+            let set_mode = GetProcAddress(module, 135);
+            if set_mode != 0 {
+                let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
+                // PreferredAppMode: AllowDark=1, ForceLight=3.
+                let _ = f(if dark { 1 } else { 3 });
+            }
+            let flush = GetProcAddress(module, 136);
+            if flush != 0 {
+                let f: unsafe extern "system" fn() = std::mem::transmute(flush);
+                f();
+            }
+        }
+    }
+}
 /// Display-only encoding transcoding (stored names never change).
 fn transcode_display(name: &str, encoding: &str) -> String {
     const PAIRS: &[(char, char)] = &[
@@ -2305,7 +2348,8 @@ pub fn run(initial: Option<PathBuf>) -> io::Result<()> {
         let class_w = wide(MAIN_CLASS);
         let title_w = wide("RustRAR");
         let hwnd = CreateWindowExW(
-            WS_EX_ACCEPTFILES | WS_EX_WINDOWEDGE,
+            // No WS_EX_WINDOWEDGE: raised classic frame edge.
+            WS_EX_ACCEPTFILES,
             pcw(&class_w),
             pcw(&title_w),
             WS_OVERLAPPED | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN
@@ -2441,9 +2485,12 @@ fn create_child(
         if !hwnd.is_invalid() && !font.is_invalid() {
             set_font(hwnd, font);
         }
-        if !hwnd.is_invalid() {
-            // Theme every control explicitly, light and dark, so no
-            // button/edit/combo/tab falls back to classic painting.
+        if !hwnd.is_invalid() && dark_theme() {
+            // Dark only. In light, forcing the "Explorer" sub-app on
+            // every class broke classes with no Explorer parts
+            // (progress, tab, toolbar, status): they fell back to
+            // classic beveled painting. Default v6 theme is correct
+            // in light; list/header set Explorer in style_header.
             #[link(name = "uxtheme")]
             extern "system" {
                 fn SetWindowTheme(
@@ -2452,11 +2499,7 @@ fn create_child(
                     sub_id: *const u16,
                 ) -> i32;
             }
-            let theme = wide(if dark_theme() {
-                "DarkMode_Explorer"
-            } else {
-                "Explorer"
-            });
+            let theme = wide("DarkMode_Explorer");
             let _ = SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
         }
         hwnd
@@ -2635,13 +2678,14 @@ fn build_main_menu(app: &mut App) -> HMENU {
     ];
     unsafe {
         let bar = CreateMenu().unwrap_or_default();
+        // Mnemonics exactly as original menu resource.
         for (caption, items) in [
-            ("File", file),
+            ("&File", file),
             ("Commands", commands),
-            ("Tools", tools),
-            ("Favorites", favorites),
-            ("Options", options),
-            ("Help", help),
+            ("Tool&s", tools),
+            ("Fav&orites", favorites),
+            ("Optio&ns", options),
+            ("&Help", help),
         ] {
             let sub = build_menu(&items);
             let c = wide(caption);
@@ -2677,7 +2721,8 @@ fn rebuild_favorites_menu(app: &mut App) {
             // Cap at the id range size (100) so ids cannot collide
             // with the drive/recent ranges.
             for (i, fav) in app.favorites.clone().iter().take(100).enumerate() {
-                let c = wide(&path_from_storage(fav).display().to_string());
+                // Escape &: menu captions parse mnemonics, paths don't.
+                let c = wide(&path_from_storage(fav).display().to_string().replace('&', "&&"));
                 let _ = AppendMenuW(
                     app.fav_menu,
                     MF_STRING,
@@ -2721,7 +2766,7 @@ fn rebuild_recent_menu(app: &mut App) {
             return;
         }
         for (i, h) in app.history.clone().iter().take(12).enumerate() {
-            let c = wide(&path_from_storage(h).display().to_string());
+            let c = wide(&path_from_storage(h).display().to_string().replace('&', "&&"));
             let _ = AppendMenuW(
                 app.recent_menu,
                 MF_STRING,
@@ -2873,6 +2918,20 @@ impl App {
                 );
             }
             send(self.toolbar, TB_AUTOSIZE, 0, 0);
+            // Tooltip window: stock light tooltip on dark UI otherwise.
+            let tip = HWND(send(self.toolbar, WM_USER + 35, 0, 0) as *mut c_void); // TB_GETTOOLTIPS
+            if !tip.is_invalid() {
+                #[link(name = "uxtheme")]
+                extern "system" {
+                    fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
+                }
+                let theme = wide(if dark_theme() { "DarkMode_Explorer" } else { "Explorer" });
+                let _ = SetWindowTheme(tip, theme.as_ptr(), std::ptr::null());
+                if dark_theme() {
+                    send(tip, WM_USER + 19, 0, DARK_CTL as isize); // TTM_SETTIPBKCOLOR
+                    send(tip, WM_USER + 20, 0, 0x00F0_F0F0); // TTM_SETTIPTEXTCOLOR
+                }
+            }
         }
     }
 
@@ -2978,8 +3037,9 @@ impl App {
             hwnd,
             "EDIT",
             "",
+            // Themed WS_BORDER only; CLIENTEDGE = sunken classic frame.
             WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL,
-            WS_EX_CLIENTEDGE,
+            WINDOW_EX_STYLE::default(),
             2002,
             self.font,
         );
@@ -2988,7 +3048,7 @@ impl App {
             "LISTBOX",
             "",
             WS_CHILD.0 | WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY | LBS_HASSTRINGS,
-            WS_EX_CLIENTEDGE,
+            WINDOW_EX_STYLE::default(),
             2003,
             self.font,
         );
@@ -3545,6 +3605,7 @@ impl App {
         self.last_view_file = None;
     }
     fn apply_theme_colors(&mut self) {
+        apply_dark_chrome(self.hwnd);
         let dark = dark_theme();
         let bg: isize = if dark { DARK_LIST as isize } else { 0x00FF_FFFF };
         let fg: isize = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
@@ -5175,7 +5236,8 @@ fn run_worker(
     spec.resizable = true;
     spec.controls = vec![
         group(ALWAYS, 6, 3, 190, 46, ""),
-        ctl(9003, ALWAYS, CtlKind::Label, 10, 9, 182, 8, title),
+        // Escape &: Label parses mnemonics, title is a filename.
+        ctl(9003, ALWAYS, CtlKind::Label, 10, 9, 182, 8, &title.replace('&', "&&")),
         ctl(9004, ALWAYS, CtlKind::Label, 10, 17, 182, 8, "working"),
         ctl(9005, ALWAYS, CtlKind::Label, 10, 26, 153, 8, ""),
         ctl(9006, ALWAYS, CtlKind::RightLabel, 166, 26, 25, 8, "--%"),
@@ -5335,6 +5397,7 @@ fn run_dialog_inner(
             }
         };
         (*state_ptr).hwnd = hwnd;
+        apply_dark_chrome(hwnd);
         // Disable the owner only if it was enabled, and remember to
         // restore exactly that state: a nested dialog must not
         // re-enable its parent (or the main window) while an outer
@@ -5749,8 +5812,11 @@ fn dlg_create_controls(state: *mut DlgState) {
             let mut style = WS_CHILD.0 | WS_VISIBLE.0;
             let mut ex = WINDOW_EX_STYLE::default();
             match &c.kind {
-                // SS_NOPREFIX|SS_ENDELLIPSIS like original statics.
-                CtlKind::Label => style |= SS_LEFT | 0x0080 | 0x8000,
+                // SS_ENDELLIPSIS, no SS_NOPREFIX: label texts carry
+                // &mnemonics ("&Archive name"); NOPREFIX showed the
+                // ampersand literally. Center/Right keep NOPREFIX
+                // because their text is dynamic (filenames with &).
+                CtlKind::Label => style |= SS_LEFT | 0x8000,
                 CtlKind::CenterLabel => style |= SS_CENTER | 0x0080,
                 CtlKind::RightLabel => style |= 0x0002 | 0x0080, // SS_RIGHT
                 CtlKind::Progress => style |= 0x0001 | 0x0008, // PBS_SMOOTH|PBS_MARQUEE
@@ -5818,6 +5884,14 @@ fn dlg_create_controls(state: *mut DlgState) {
                 let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
             }
             if matches!(c.kind, CtlKind::Progress) {
+                // Untheme: themed progress draws rounded/beveled
+                // corners+edges; original is flat square track.
+                #[link(name = "uxtheme")]
+                extern "system" {
+                    fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
+                }
+                let empty = wide("");
+                let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
                 // Original: green fill #06B025 on grey track, not
                 // the default blue marquee chunk.
                 send(child, 0x0409, 0, 0x0025_B006); // PBM_SETBARCOLOR
