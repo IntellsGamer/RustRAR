@@ -183,6 +183,27 @@ const LVS_EX_DOUBLEBUFFER: isize = 0x0001_0000;
 const HDM_FIRST: u32 = 0x1200;
 const HDM_SETITEMW: u32 = HDM_FIRST + 12;
 const HDM_GETITEMW: u32 = HDM_FIRST + 11;
+// Header custom draw: the stock unthemed header paints every column as a
+// raised classic button (beveled edges, grey face), which is the ugly
+// mixed-edge look. We paint it flat ourselves instead.
+const NM_CUSTOMDRAW: u32 = 0xFFFF_FFF4; // -12
+const CDDS_PREPAINT: u32 = 0x0000_0001;
+const CDDS_ITEMPREPAINT: u32 = 0x0001_0001;
+const CDRF_DODEFAULT: isize = 0x0000_0000;
+const CDRF_NOTIFYITEMDRAW: isize = 0x0000_0020;
+const CDRF_SKIPDEFAULT: isize = 0x0000_0004;
+const CDIS_HOT: u32 = 0x0000_0040;
+const CDIS_SELECTED: u32 = 0x0000_0001;
+#[repr(C)]
+struct NmCustomDraw {
+    hdr: NMHDR,
+    draw_stage: u32,
+    hdc: HDC,
+    rc: RECT,
+    item_spec: usize,
+    item_state: u32,
+    item_lparam: isize,
+}
 // Tab control
 const TCM_FIRST: u32 = 0x1300;
 const TCM_INSERTITEMW: u32 = TCM_FIRST + 62;
@@ -2883,18 +2904,17 @@ impl App {
             2003,
             self.font,
         );
-        let list_style = WS_CHILD.0
-            | WS_VISIBLE.0
-            | WS_TABSTOP.0
-            | WS_BORDER.0
-            | LVS_REPORT
-            | LVS_SHOWSELALWAYS;
+        // No WS_BORDER / WS_EX_CLIENTEDGE: that pair drew a sunken
+        // double edge around the list and header. The reference is
+        // borderless, header flush with the rows below it.
+        let list_style =
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | LVS_REPORT | LVS_SHOWSELALWAYS;
         self.list = create_child(
             hwnd,
             WC_LISTVIEWW,
             "",
             list_style,
-            WS_EX_CLIENTEDGE,
+            WINDOW_EX_STYLE::default(),
             2004,
             self.font,
         );
@@ -2921,6 +2941,7 @@ impl App {
         self.build_toolbar();
         self.build_list_imagelist();
         self.insert_columns();
+        self.style_header();
         self.apply_column_visibility();
         if !self.details {
             // Persisted list view: apply the style now, not only when
@@ -2966,6 +2987,32 @@ impl App {
             send(self.list, LVM_INSERTCOLUMNW, i, &col as *const LVCOLUMNW as isize);
         }
         self.update_sort_arrow();
+    }
+    /// Flat Explorer-style header: themed (not classic beveled buttons),
+    /// same 9pt font as the rows. Painting itself is custom-drawn in
+    /// handle_notify so light and dark match the list background.
+    fn style_header(&self) {
+        let header = HWND(send(self.list, LVM_GETHEADER, 0, 0) as *mut c_void);
+        if header.is_invalid() {
+            return;
+        }
+        if !self.font.is_invalid() {
+            set_font(header, self.font);
+        }
+        #[link(name = "uxtheme")]
+        extern "system" {
+            fn SetWindowTheme(hwnd: HWND, sub_app: *const u16, sub_id: *const u16) -> i32;
+        }
+        let theme = wide(if dark_theme() {
+            "DarkMode_Explorer"
+        } else {
+            "Explorer"
+        });
+        unsafe {
+            let _ = SetWindowTheme(self.list, theme.as_ptr(), std::ptr::null());
+            let _ = SetWindowTheme(header, theme.as_ptr(), std::ptr::null());
+            let _ = InvalidateRect(header, None, true);
+        }
     }
     fn apply_column_visibility(&mut self) {
         for i in 0..6 {
@@ -3370,6 +3417,7 @@ impl App {
         send(self.list, LVM_SETBKCOLOR, 0, bg);
         send(self.list, LVM_SETTEXTBKCOLOR, 0, bg);
         send(self.list, LVM_SETTEXTCOLOR, 0, fg);
+        self.style_header();
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, true);
             for child in [self.toolbar, self.address, self.list, self.tree, self.status] {
@@ -3701,7 +3749,7 @@ unsafe fn main_wndproc_inner(
             let app = app_from(hwnd);
             if !app.is_null() && lparam.0 != 0 {
                 let hdr = &*(lparam.0 as *const NMHDR);
-                handle_notify(app, hdr, lparam.0);
+                return LRESULT(handle_notify(app, hdr, lparam.0));
             }
             LRESULT(0)
         }
@@ -3924,8 +3972,151 @@ fn show_context_menu(app: *mut App, pt: POINT) {
     }
 }
 
-fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) {
+fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
     unsafe {
+        // Flat header painting. Background matches the list (white /
+        // #202020), text matches the rows, one hairline under the
+        // header, near-invisible column separators, no bevels.
+        if hdr.code == NM_CUSTOMDRAW {
+            let header = HWND(send((*app).list, LVM_GETHEADER, 0, 0) as *mut c_void);
+            if !header.is_invalid() && hdr.hwndFrom == header {
+                let cd = &*(lparam as *const NmCustomDraw);
+                let dark = dark_theme();
+                let bg: u32 = if dark { DARK_LIST } else { 0x00FF_FFFF };
+                let fg: u32 = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
+                let line: u32 = if dark { 0x003A_3A3A } else { 0x00D9_D9D9 };
+                let sep: u32 = if dark { 0x002E_2E2E } else { 0x00E5_E5E5 };
+                match cd.draw_stage {
+                    CDDS_PREPAINT => {
+                        let _ = FillRect(cd.hdc, &cd.rc, HBRUSH(solid_brush(bg) as *mut c_void));
+                        let bottom = RECT {
+                            left: cd.rc.left,
+                            top: cd.rc.bottom - 1,
+                            right: cd.rc.right,
+                            bottom: cd.rc.bottom,
+                        };
+                        let _ = FillRect(
+                            cd.hdc,
+                            &bottom,
+                            HBRUSH(solid_brush(line) as *mut c_void),
+                        );
+                        return CDRF_NOTIFYITEMDRAW;
+                    }
+                    CDDS_ITEMPREPAINT => {
+                        let col = cd.item_spec;
+                        if col >= 6 || cd.rc.right <= cd.rc.left {
+                            return CDRF_SKIPDEFAULT;
+                        }
+                        let hot = cd.item_state & (CDIS_HOT | CDIS_SELECTED) != 0;
+                        let item_bg: u32 = if hot {
+                            if dark { 0x002A_2A2A } else { 0x00F5_F5F5 }
+                        } else {
+                            bg
+                        };
+                        let _ = FillRect(
+                            cd.hdc,
+                            &cd.rc,
+                            HBRUSH(solid_brush(item_bg) as *mut c_void),
+                        );
+                        // Subtle separator on the right edge only.
+                        let edge = RECT {
+                            left: cd.rc.right - 1,
+                            top: cd.rc.top,
+                            right: cd.rc.right,
+                            bottom: cd.rc.bottom - 1,
+                        };
+                        let _ = FillRect(
+                            cd.hdc,
+                            &edge,
+                            HBRUSH(solid_brush(sep) as *mut c_void),
+                        );
+                        let titles = ["Name", "Size", "Packed", "Type", "Modified", "CRC32"];
+                        let right_aligned = col == 1 || col == 2;
+                        let pad = scale(6, (*app).dpi);
+                        let arrow_w = if col == (*app).sort_col {
+                            scale(12, (*app).dpi)
+                        } else {
+                            0
+                        };
+                        let mut text_rc = RECT {
+                            left: cd.rc.left + pad,
+                            top: cd.rc.top,
+                            right: cd.rc.right - pad - if right_aligned { 0 } else { arrow_w },
+                            bottom: cd.rc.bottom - 1,
+                        };
+                        if right_aligned {
+                            text_rc.left += arrow_w;
+                        }
+                        if !(*app).font.is_invalid() {
+                            let _ = SelectObject(cd.hdc, (*app).font);
+                        }
+                        let _ = SetBkMode(cd.hdc, TRANSPARENT);
+                        let _ = SetTextColor(cd.hdc, COLORREF(fg));
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn DrawTextW(
+                                hdc: HDC,
+                                text: *const u16,
+                                count: i32,
+                                rc: *mut RECT,
+                                format: u32,
+                            ) -> i32;
+                        }
+                        let text = wide(titles[col]);
+                        // DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        // plus DT_RIGHT for the numeric columns.
+                        let format = 0x0004 | 0x0020 | 0x8000 | if right_aligned { 0x0002 } else { 0 };
+                        let _ = DrawTextW(
+                            cd.hdc,
+                            text.as_ptr(),
+                            -1,
+                            &mut text_rc,
+                            format,
+                        );
+                        if col == (*app).sort_col {
+                            // Small flat triangle instead of the themed
+                            // arrow the skipped default would have drawn.
+                            let cx = if right_aligned {
+                                cd.rc.left + pad + scale(4, (*app).dpi)
+                            } else {
+                                cd.rc.right - pad - scale(4, (*app).dpi)
+                            };
+                            let cy = (cd.rc.top + cd.rc.bottom) / 2;
+                            let w = scale(4, (*app).dpi).max(3);
+                            let h = scale(3, (*app).dpi).max(2);
+                            let (top, bottom) = if (*app).sort_asc {
+                                (cy - h, cy + h)
+                            } else {
+                                (cy + h, cy - h)
+                            };
+                            for i in 0..=(2 * h) {
+                                let t = if (*app).sort_asc { i } else { 2 * h - i };
+                                let half = (w * t) / (2 * h).max(1);
+                                let y = if (*app).sort_asc {
+                                    top + i
+                                } else {
+                                    bottom + i
+                                };
+                                let row = RECT {
+                                    left: cx - half,
+                                    top: y,
+                                    right: cx + half + 1,
+                                    bottom: y + 1,
+                                };
+                                let _ = FillRect(
+                                    cd.hdc,
+                                    &row,
+                                    HBRUSH(solid_brush(fg) as *mut c_void),
+                                );
+                            }
+                            let _ = bottom;
+                        }
+                        return CDRF_SKIPDEFAULT;
+                    }
+                    _ => return CDRF_DODEFAULT,
+                }
+            }
+        }
         if hdr.hwndFrom == (*app).list {
             match hdr.code {
                 LVN_COLUMNCLICK => {
@@ -3957,6 +4148,7 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) {
                 _ => {}
             }
         }
+        0
     }
 }
 

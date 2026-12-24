@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "rustrar"
-version = "10.2.0"
+version = "10.2.1"
 edition = "2021"
 description = "RustRAR archive manager"
 license = "MIT"
