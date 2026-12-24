@@ -4,6 +4,7 @@
 //! public Rust crates implementing the open format specifications,
 //! plus the vendored UnRAR source for RAR extraction (its own license).
 
+mod legacy;
 mod passwords;
 mod rar5_compress;
 mod rev_rar5;
@@ -4009,10 +4010,33 @@ enum Format {
     Xz,
     Zst,
     Rar,
+    // Unpack-only legacy formats (src/legacy.rs).
+    Cab,
+    Arj,
+    Lzh,
+    Uue,
+    Z,
+    Iso,
+    TarZ,
 }
 
 fn is_tar(f: Format) -> bool {
-    matches!(f, Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst)
+    matches!(
+        f,
+        Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst | Format::TarZ
+    )
+}
+
+fn legacy_kind(f: Format) -> Option<legacy::Kind> {
+    match f {
+        Format::Cab => Some(legacy::Kind::Cab),
+        Format::Arj => Some(legacy::Kind::Arj),
+        Format::Lzh => Some(legacy::Kind::Lzh),
+        Format::Uue => Some(legacy::Kind::Uue),
+        Format::Z => Some(legacy::Kind::Z),
+        Format::Iso => Some(legacy::Kind::Iso),
+        _ => None,
+    }
 }
 
 // ---- recovery record (XOR parity trailer appended after the ZIP EOCD) ----
@@ -4310,6 +4334,24 @@ fn detect(path: &Path) -> io::Result<Format> {
     }
     if name.ends_with(".tar") {
         return Ok(Format::Tar);
+    }
+    // Unpack-only legacy formats, sniffed by content first
+    // (MSCF, ARJ magic, -lh5- method, 1F 9D, CD001, begin line).
+    if let Some(kind) = legacy::sniff(path, m) {
+        return Ok(match kind {
+            legacy::Kind::Cab => Format::Cab,
+            legacy::Kind::Arj => Format::Arj,
+            legacy::Kind::Lzh => Format::Lzh,
+            legacy::Kind::Uue => Format::Uue,
+            legacy::Kind::Iso => Format::Iso,
+            legacy::Kind::Z => {
+                if name.ends_with(".tar.z") || name.ends_with(".taz") {
+                    Format::TarZ
+                } else {
+                    Format::Z
+                }
+            }
+        });
     }
     // SFX / prepended ZIP: EOCD present near the end
     if zip_offset(path).is_some() {
@@ -5349,6 +5391,15 @@ fn list(path: &Path) -> io::Result<()> {
             for e in &entries { println!("{}", sanitize_display(e)); }
             println!("{files} files");
         }
+        f if legacy_kind(f).is_some() => {
+            let entries = legacy::list(path, legacy_kind(f).unwrap())?;
+            let mut count = 0;
+            for e in &entries {
+                if !e.is_dir { count += 1; }
+                println!("{:>12}  {}", e.size, sanitize_display(&e.name));
+            }
+            println!("{count} files");
+        }
         f => {
             let size = validate_stream(path, f)?;
             println!("{:>12}  {}", size, path.file_stem().unwrap_or_default().to_string_lossy());
@@ -5366,6 +5417,7 @@ fn tar_reader(path: &Path, f: Format) -> io::Result<Box<dyn Read>> {
         Format::TarBz2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
         Format::TarXz => Box::new(xz2::read::XzDecoder::new_multi_decoder(file)),
         Format::TarZst => Box::new(zstd::Decoder::new(file)?),
+        Format::TarZ => legacy::z_reader(path)?,
         _ => return Err(bad("not a tar archive")),
     })
 }
@@ -5854,6 +5906,81 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
 
 
 
+/// Extract an unpack-only legacy archive (CAB/ARJ/LZH/UUE/Z/ISO)
+/// through the same target-safety rules as every other format:
+/// duplicate claims skip, overwrite mode resolves, symlink escape
+/// is refused, partial files are removed on decode failure.
+fn extract_legacy(
+    path: &Path,
+    dest: &Path,
+    keep_paths: bool,
+    stats: &mut Stats,
+    dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
+    seen_targets: &mut HashSet<String>,
+) {
+    let infos = match list_entry_infos(path) {
+        Ok(infos) => infos,
+        Err(e) => {
+            stats.fail(&path.display().to_string(), &e);
+            return;
+        }
+    };
+    for entry in &infos {
+        if let Err(e) = check_cancel() {
+            stats.fail(&entry.name, &e);
+            return;
+        }
+        let result = (|| -> io::Result<bool> {
+            let target = target_for(dest, &entry.name, keep_paths, entry.is_dir)?;
+            if entry.is_dir {
+                if target != dest {
+                    ensure_no_symlink_escape(dest, &target)?;
+                    fs::create_dir_all(&target)?;
+                    dir_modes.push((target, entry.mode, entry.mtime, 0, 0));
+                }
+                return Ok(true);
+            }
+            if !claim_target(seen_targets, &target, &entry.name) {
+                return Ok(false);
+            }
+            if entry.mode & 0o170000 == 0o120000 {
+                // Symlink entry (ISO Rock Ridge): same -ol policy
+                // as ZIP/TAR, off unless explicitly allowed.
+                if !extract_links_allowed(false) {
+                    println!("skipping link {}", entry.name);
+                    return Ok(false);
+                }
+                let link = entry.link_target.clone().unwrap_or_default();
+                return finish_link_extract(dest, &target, &link, &entry.name);
+            }
+            // Escape check before resolve_target: overwrite mode
+            // deletes an existing target, and that must never
+            // happen through a symlink pointing outside dest.
+            ensure_no_symlink_escape(dest, &target)?;
+            let Some(target) = resolve_target(&target)? else {
+                return Ok(false);
+            };
+            ensure_no_symlink_escape(dest, &target)?;
+            let mut out = create_new_file(&target)?;
+            let copied = copy_entry_by_index(path, entry.index, &mut out);
+            drop(out);
+            if let Err(e) = copied {
+                remove_partial(&target);
+                return Err(e);
+            }
+            apply_mode(&target, entry.mode);
+            apply_entry_times(&target, entry.mtime, entry.ctime, entry.atime);
+            println!("{}", target.display());
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => stats.ok += 1,
+            Ok(false) => stats.skipped += 1,
+            Err(e) => stats.fail(&entry.name, &e),
+        }
+    }
+}
+
 pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
     #[cfg(not(windows))]
     if os_active() {
@@ -6226,6 +6353,9 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         }
         Format::Rar => {
             rar_extract(path, &dest, keep_paths, &mut stats, &mut dir_modes, &mut seen_targets)?;
+        }
+        f if legacy_kind(f).is_some() => {
+            extract_legacy(path, &dest, keep_paths, &mut stats, &mut dir_modes, &mut seen_targets);
         }
         f => {
             let stem = path.file_stem().unwrap_or_default();
@@ -7121,7 +7251,7 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     let tar_name = is_tar_name(&name);
     let is_rar = ends_with_ci(&name, ".rar");
     if !is_zip_name(&name) && !ends_with_ci(&name, ".7z") && !is_rar && !tar_name {
-        return Err(bad("unknown archive extension (use .zip/.jar/.epub/.docx/.apk, .7z, .rar, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst)"));
+        return Err(bad("unknown archive extension (use .zip/.jar/.epub/.docx/.apk, .7z, .rar, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst; .cab/.arj/.lzh/.uue/.z/.iso are unpack-only)"));
     }
     validate_create_switches(archive)?;
     if password().is_some() && tar_name {
@@ -9062,6 +9192,10 @@ pub fn test(path: &Path) -> io::Result<()> {
             let files = rar_test(path)?;
             println!("{}: OK ({files} files)", path.display());
         }
+        f if legacy_kind(f).is_some() => {
+            let files = legacy::test_all(path, legacy_kind(f).unwrap())?;
+            println!("{}: OK ({files} files)", path.display());
+        }
         f => {
             validate_stream(path, f)?;
             println!("{}: OK", path.display());
@@ -9385,6 +9519,31 @@ fn list_entry_infos_inner(
                 return Err(bad("no entries found (corrupt or empty RAR archive)"));
             }
         }
+        f if legacy_kind(f).is_some() => {
+            for (index, e) in legacy::list(path, legacy_kind(f).unwrap())?.into_iter().enumerate() {
+                out.push(EntryInfo {
+                    index,
+                    name: e.name,
+                    size: e.size,
+                    is_dir: e.is_dir,
+                    packed: e.packed,
+                    modified: if e.mtime > 0 {
+                        fmt_unix_time(e.mtime as u64)
+                    } else {
+                        String::new()
+                    },
+                    crc: e.crc,
+                    mode: e.mode,
+                    mtime: e.mtime,
+                    ctime: 0,
+                    atime: 0,
+                    link_target: e.link_target,
+                    uid: None,
+                    gid: None,
+                    hard_link: false,
+                });
+            }
+        }
         f => {
             let size = validate_stream(path, f)?;
             out.push(EntryInfo::basic(
@@ -9441,6 +9600,11 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
             }
         }
         Format::Rar => out.extend(rar_list(path)?.0),
+        f if legacy_kind(f).is_some() => {
+            for e in legacy::list(path, legacy_kind(f).unwrap())? {
+                out.push(format!("{:>12}  {}", e.size, sanitize_display(&e.name)));
+            }
+        }
         f => {
             let size = validate_stream(path, f)?;
             out.push(format!("{:>12}  {}", size, path.file_stem().unwrap_or_default().to_string_lossy()));
@@ -11145,7 +11309,17 @@ pub fn hash_archive(path: &Path) -> io::Result<()> {
                 emit(name, *digest);
             }
         }
-        _ => return Err(bad("hash supports zip, tar, rar and 7z archives")),
+        f if legacy_kind(f).is_some() => {
+            for entry in list_entry_infos(path)? {
+                if entry.is_dir {
+                    continue;
+                }
+                let mut hasher = Sha256::new();
+                copy_entry_by_index(path, entry.index, &mut hasher)?;
+                emit(&entry.name, hasher.finalize());
+            }
+        }
+        _ => return Err(bad("hash supports zip, tar, rar, 7z and legacy archives")),
     }
     if lines.is_empty() {
         return Err(bad("no entries to hash"));
@@ -13176,6 +13350,9 @@ pub fn copy_entry_by_index(
             found.ok_or_else(|| {
                 bad(&format!("entry index {index} out of range or a directory"))
             })
+        }
+        f if legacy_kind(f).is_some() => {
+            legacy::copy_entry(path, legacy_kind(f).unwrap(), index, out)
         }
         f => {
             // Single compressed stream: the one entry is index 0.
@@ -17650,6 +17827,50 @@ mod tests {
             joined.extend_from_slice(portion);
         }
         assert_eq!(joined, data, "portions reassemble the packed data");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_extract_refuses_traversal_and_symlink_escape() {
+        let dir = unique_temp_dir("rustrar-legacy-traversal").unwrap();
+        let archive = dir.join("evil.uue");
+        fs::write(
+            &archive,
+            "begin 644 ../evil.txt\n`\nend\n\
+             begin 644 ok.txt\n`\nend\n",
+        )
+        .unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let mut stats = Stats::default();
+        let mut dir_modes = Vec::new();
+        let mut seen = HashSet::new();
+        extract_legacy(&archive, &dest, true, &mut stats, &mut dir_modes, &mut seen);
+        assert_eq!((stats.ok, stats.failed), (1, 1));
+        assert!(dest.join("ok.txt").is_file());
+        assert!(!dir.join("evil.txt").exists(), "traversal entry escaped dest");
+
+        // A pre-existing symlink inside dest pointing outside must
+        // not be written through, even in overwrite mode.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("victim.txt"), "keep me").unwrap();
+            std::os::unix::fs::symlink(&outside, dest.join("link")).unwrap();
+            let archive2 = dir.join("link.uue");
+            fs::write(&archive2, "begin 644 link/victim.txt\n`\nend\n").unwrap();
+            env::set_var("RUSTAR_OVERWRITE", "overwrite");
+            let mut stats = Stats::default();
+            let mut seen = HashSet::new();
+            extract_legacy(&archive2, &dest, true, &mut stats, &mut dir_modes, &mut seen);
+            env::remove_var("RUSTAR_OVERWRITE");
+            assert_eq!((stats.ok, stats.failed), (0, 1));
+            assert_eq!(
+                fs::read_to_string(outside.join("victim.txt")).unwrap(),
+                "keep me"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

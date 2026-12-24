@@ -1695,7 +1695,7 @@ fn filter_wide(pairs: &[(&str, &str)]) -> Vec<u16> {
 const ARCHIVE_FILTER: &[(&str, &str)] = &[
     (
         "Archives",
-        "*.zip;*.7z;*.rar;*.tar;*.gz;*.bz2;*.xz;*.zst;*.tgz;*.tbz2;*.txz;*.tzst;*.exe",
+        "*.zip;*.7z;*.rar;*.tar;*.gz;*.bz2;*.xz;*.zst;*.tgz;*.tbz2;*.txz;*.tzst;*.cab;*.arj;*.lzh;*.lha;*.lz;*.uue;*.uu;*.z;*.iso;*.exe",
     ),
     ("All files", "*.*"),
 ];
