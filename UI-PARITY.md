@@ -32,7 +32,8 @@ MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
 | Status bar | strings 280-288 | "Selected: %s bytes in %d files" / "Total: %s bytes in %d files", right packed/total numbers. |
 | Add dialog | GETARC template 288x200 du, tabs GETARC/GETARCADV/GETARCBACKUP/GETARCCMT/GETARCFILES/GETARCOPT/GETARCTIME | "Archive name and parameters", tab strip General/Advanced/Options/Files/Backup/Time/Comment, Archive name + Browse..., Profiles..., Archive format RAR/ZIP radios, Compression method Store/Fastest/Fast/Normal/Good/Best, Dictionary size, Split to volumes, Update mode, Archiving options group (Delete files after archiving / Create SFX archive / Create solid archive / Add recovery record / Test archived files / Lock archive), Set password..., OK/Cancel/Help. Options wired to create/protect/lock/test/delete. |
 | Extract dialog | GETEXTRPATH 340x230 du + ADV/OPT tabs | "Extraction path and options", Destination path label verbatim, Display/New folder, Update mode radios, Overwrite mode radios (Ask/Overwrite/Skip/Rename verbatim), Miscellaneous (Keep broken files / Display files in Explorer), Save settings, OK/Cancel/Help. |
-| Settings | CONFIGINTERFACE/COMPRESSION/PATHS/LIST/VIEWER/INTEGRATION/SECURITY/SYSTEM templates | Tab strip General/Compression/Paths/File list/Viewer/Integration/Interface/Security/System in template order; existing settings controls under it. |
+| Settings | CONFIGCOMPRESSION/PATHS/LIST/VIEWER/INTEGRATION/INTERFACE/SECURITY/SYSTEM templates 309 du | 8 original pages (no General), template coordinates/mnemonics/defaults, Integration 18 association checkboxes (+TGZ following TAR = 19 registered), Toggle all, user extensions, shell group; last-used page reopened. |
+| Wizard | WIZARDCMD/ARC/EXTR/ADDOPT 276x140/147 du | 4 branching pages (Unpack: archive→folder; Create/Add: archive→options), bitmap 43x40, instruction text, per-page captions, Back/Next/Finish/Cancel grouped right. |
 | Find | FINDDLG 218x74 du | Title "Find", "Find:" label, Find/Cancel. |
 | About | ABOUTRARDLG 310x210 du | Title "About RustRAR", banner PNG 101 (256x64), icon, "RustRAR", version, Copyright 2026 RustRAR contributors, MIT note, OK/License/Acknowledgments/Home page buttons. Home page is the RustRAR repository. |
 | Font | dialog templates "MS Shell Dlg 2" 8pt | 12px proportional (Segoe UI 9pt equivalent at 96dpi), square corners (Win32), chrome #F0F0F0. |
@@ -45,8 +46,10 @@ MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
   Layout/captions/artwork match; rasterization differs.
 - Dialog positions are template-ordered and grouped, not placed at exact
   dialog-unit coordinates (egui flow layout). Sizes approximate du*1.9.
-- Settings tabs beyond General show the shared settings controls, not each
-  CONFIG* template's full control set (templates extracted in assets/).
+- Settings/Wizard pages are template-placed in the Win32 build; some
+  persisted options (shortcut creation, context-item verbs in the shell
+  DLL, MOTW/prohibited-types enforcement, viewer type variants) are not
+  yet consumed by their subsystems.
 - Add/Extract secondary tabs (Advanced/Options/Files/...) are tab strips;
   their template controls are extracted but not all rendered.
 - File-list row icons are drawn folder/file glyphs, not shell icons;

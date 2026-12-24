@@ -8,6 +8,7 @@ mod passwords;
 mod rar5_compress;
 mod rar5_service;
 mod rev_rar5;
+mod wizard_settings;
 pub use passwords::{
     master_from_env_or_stdin, passwords_cmd, vault_add, vault_change_master, vault_delete,
     vault_exists, vault_get, vault_list, vault_path,
