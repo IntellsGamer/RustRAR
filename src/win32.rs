@@ -3063,6 +3063,29 @@ impl App {
             };
             send(self.list, LVM_SETCOLUMNWIDTH, i, w as isize);
         }
+        self.stretch_last_column();
+    }
+    /// Last visible column fills the remaining list width. Without
+    /// this the header area right of Modified is painted by the
+    /// themed header as an empty beveled box (CI screenshot).
+    fn stretch_last_column(&self) {
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(self.list, &mut rc) }.is_err() {
+            return;
+        }
+        let total = rc.right - rc.left;
+        if total <= 0 {
+            return;
+        }
+        let Some(last) = (0..6).rev().find(|&i| self.col_visible[i]) else {
+            return;
+        };
+        let others: i32 = (0..6)
+            .filter(|&i| i != last && self.col_visible[i])
+            .map(|i| scale(self.col_widths[i], self.dpi))
+            .sum();
+        let w = (total - others).max(scale(self.col_widths[last], self.dpi));
+        send(self.list, LVM_SETCOLUMNWIDTH, last, w as isize);
     }
     fn update_sort_arrow(&mut self) {
         let header = HWND(send(self.list, LVM_GETHEADER, 0, 0) as *mut c_void);
@@ -3164,6 +3187,7 @@ impl App {
                 true,
             );
             let _ = MoveWindow(self.status, 0, h - status_h, w, status_h, true);
+            self.stretch_last_column();
             self.update_status();
         }
     }
@@ -4092,7 +4116,7 @@ unsafe extern "system" fn status_subclass_proc(
         let mut text_rc = RECT {
             left: rc.left + scale(8, (*app).dpi),
             top: rc.top + 1,
-            right: rc.right - scale(10, (*app).dpi),
+            right: rc.right - scale(16, (*app).dpi),
             bottom: rc.bottom,
         };
         // DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
@@ -4267,7 +4291,10 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                             &bottom,
                             HBRUSH(solid_brush(line) as *mut c_void),
                         );
-                        return CDRF_NOTIFYITEMDRAW;
+                        // SKIPDEFAULT: otherwise the themed header
+                        // repaints the area past the last column as
+                        // an empty beveled box over our flat fill.
+                        return CDRF_NOTIFYITEMDRAW | CDRF_SKIPDEFAULT;
                     }
                     CDDS_ITEMPREPAINT => {
                         let col = cd.item_spec;
@@ -6040,6 +6067,62 @@ fn dlg_command(state: *mut DlgState, id: i32, notify: u32) {
 // ---------------------------------------------------------------------------
 fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
     unsafe {
+        // CI gui-evidence only: open each important dialog directly
+        // so the workflow can screenshot it. Inert unless the env
+        // flag is set; no menu/toolbar entry uses these ids.
+        if id >= 9100 && std::env::var_os("RUSTRAR_GUI_EVIDENCE").is_some() {
+            match id {
+                9101 => {
+                    // Add archive, bypassing the file picker.
+                    let seed = (*app)
+                        .archive
+                        .as_ref()
+                        .and_then(|a| a.parent().map(|p| p.join("سلام.txt")))
+                        .filter(|p| p.exists())
+                        .or_else(|| (*app).archive.clone());
+                    if let Some(f) = seed {
+                        add_dialog(app, vec![f]);
+                    }
+                }
+                9102 => {
+                    let _ = password_prompt((*app).hwnd, "Enter password", true);
+                }
+                9103 => err_box(
+                    (*app).hwnd,
+                    "Extraction failed.\r\n\r\nسلام.txt: CRC failed. The file is corrupt.",
+                ),
+                9104 => {
+                    msg_box(
+                        (*app).hwnd,
+                        "Some files could not be extracted.\r\nSee the log file for details.",
+                        "RustRAR",
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+                9105 => {
+                    // Seed a sample failure, then show the log dialog.
+                    let path = log_path();
+                    let _ = std::fs::write(
+                        &path,
+                        "Extracting test.rar\r\nسلام.txt: CRC failed. The file is corrupt.\r\nExtraction failed: 1 error.\r\n",
+                    );
+                    view_log(app);
+                }
+                9106 => {
+                    let _ = run_worker((*app).hwnd, "Extracting test.rar", |cancel| {
+                        for _ in 0..300 {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Err("Cancelled.".into());
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        Ok("Done.".into())
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
         // Address bar / tree notifications arrive as WM_COMMAND too.
         if id == 2003 && notify == LBN_DBLCLK {
             tree_activate(app);

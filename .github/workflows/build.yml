@@ -184,15 +184,52 @@ jobs:
           New-Item -ItemType Directory -Force gui-evidence | Out-Null
           'سلام GUI test' | Out-File -Encoding utf8 gui-evidence\سلام.txt
           Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList @('a','-m5','gui-evidence\test.rar','gui-evidence\سلام.txt') -Wait -NoNewWindow
+          $env:RUSTRAR_GUI_EVIDENCE = '1'
           $proc = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList 'gui-evidence\test.rar' -PassThru
           Start-Sleep -Seconds 12
           Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-          $gfx = [System.Drawing.Graphics]::FromImage($bmp)
-          $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-          $bmp.Save("$PWD\gui-evidence\gui-main.png")
-          $gfx.Dispose(); $bmp.Dispose()
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinMsg {
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+          }
+          '@
+          function Save-Shot($name) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+            $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bmp.Save("$PWD\gui-evidence\$name.png")
+            $gfx.Dispose(); $bmp.Dispose()
+            Write-Host "shot $name"
+          }
+          Save-Shot 'gui-main'
+          $main = $proc.MainWindowHandle
+          # Every important dialog: WM_COMMAND to the main window,
+          # screenshot, Esc to close. 91xx ids are the env-gated
+          # evidence triggers in win32.rs (Add/password/error/
+          # warning/log/progress); the rest are real command ids.
+          $dialogs = @(
+            @('gui-add', 9101), @('gui-password', 9102),
+            @('gui-extract', 1021), @('gui-error', 9103),
+            @('gui-warning', 9104), @('gui-log', 9105),
+            @('gui-info', 1046), @('gui-settings', 1070),
+            @('gui-find', 1045), @('gui-wizard', 1040),
+            @('gui-progress', 9106)
+          )
+          foreach ($d in $dialogs) {
+            if ($proc.HasExited) { throw "GUI exited before $($d[0])" }
+            [WinMsg]::SetForegroundWindow($main) | Out-Null
+            [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Seconds 3
+            Save-Shot $d[0]
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Start-Sleep -Seconds 1
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Start-Sleep -Seconds 1
+          }
           $alive = Get-Process rustrar -ErrorAction SilentlyContinue
           if (-not $alive) { throw "GUI exited early: $($proc.ExitCode)" }
           Get-ChildItem 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell' |
