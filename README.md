@@ -232,10 +232,26 @@ uncompressed contents plus a combined digest.
   failure is reported, never faked. ZIP/TAR only.
 - SFX options: `--sfx-title=`, `--sfx-text=` (`\n` breaks),
   `--sfx-path=`, `--sfx-setup=`, `--sfx-silent`,
-  `--sfx-overwrite=ask|overwrite|skip` store an SFX script in the
-  payload comment; running the SFX honors it (title/text print to
-  the console, there is no graphical dialog, license/icon/shortcut
-  commands or TempMode in the stub).
+  `--sfx-overwrite=ask|overwrite|skip`, `--sfx-license=` with
+  `--sfx-license-title=`, repeatable
+  `--sfx-shortcut=D|P|T|S,src[,folder,description,name,icon]`,
+  `--sfx-icon=<file.ico>`, `--sfx-tempmode[=<question>,<title>]`
+  and `--sfx-format=zip|rar` store a classic SFX script
+  (Title/Text/License/Path/Setup/Silent/Overwrite/TempMode/
+  Shortcut/Icon) in the payload comment. The payload is ZIP by
+  default or RAR with `--sfx-format=rar` / `-afrar`; `s` converts
+  an existing ZIP or RAR archive and `s-` removes the stub.
+  Running the SFX shows a flat themed dialog on Windows (license
+  first, then destination with Browse) and a console prompt
+  elsewhere; Silent skips every prompt. TempMode extracts to a
+  temp folder, runs Setup there and deletes the folder.
+  Shortcuts are real .lnk files on Windows (Desktop, Start
+  Menu/Programs, Startup, Start Menu) and symlinks in the
+  matching user folders elsewhere. Icon replaces the stub icon
+  on Windows and is the default shortcut icon elsewhere. The
+  same options are in the GUI: Advanced tab "SFX options..."
+  (payload format follows Archive format) and Convert archive
+  to SFX, prefilled from a script already in the archive.
 
 ## License and assets
 

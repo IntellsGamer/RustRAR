@@ -5182,6 +5182,9 @@ fn handle_dropped(app: *mut App, files: Vec<PathBuf>) {
 #[derive(Clone, PartialEq)]
 enum CtlKind {
     Label,
+    /// Word-wrapping label for dynamic multi-line text (no
+    /// ellipsis, no mnemonic parsing: & stays literal).
+    WrapLabel,
     CenterLabel,
     RightLabel,
     Progress,
@@ -5635,13 +5638,25 @@ fn run_dialog_inner(
                 h = rc.bottom - rc.top;
             }
         }
-        // Center over owner.
+        // Center over owner, or on the primary screen when there
+        // is no owner (the SFX stub dialog).
         let (mut x, mut y) = (i32::MIN, i32::MIN);
         if !owner.is_invalid() {
             let mut rc = RECT::default();
             if GetWindowRect(owner, &mut rc).is_ok() {
                 x = rc.left + ((rc.right - rc.left) - w) / 2;
                 y = rc.top + ((rc.bottom - rc.top) - h) / 2;
+            }
+        } else {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetSystemMetrics(index: i32) -> i32;
+            }
+            let sw = GetSystemMetrics(0); // SM_CXSCREEN
+            let sh = GetSystemMetrics(1); // SM_CYSCREEN
+            if sw > 0 && sh > 0 {
+                x = (sw - w) / 2;
+                y = (sh - h) / 2;
             }
         }
         let hwnd = CreateWindowExW(
@@ -6108,6 +6123,7 @@ fn dlg_create_controls(state: *mut DlgState) {
         for c in &controls {
             let class: &str = match &c.kind {
                 CtlKind::Label
+                | CtlKind::WrapLabel
                 | CtlKind::CenterLabel
                 | CtlKind::RightLabel
                 | CtlKind::Bitmap(_)
@@ -6130,6 +6146,7 @@ fn dlg_create_controls(state: *mut DlgState) {
                 // ampersand literally. Center/Right keep NOPREFIX
                 // because their text is dynamic (filenames with &).
                 CtlKind::Label => style |= SS_LEFT | 0x8000,
+                CtlKind::WrapLabel => style |= SS_LEFT | 0x0080, // SS_NOPREFIX, wraps
                 CtlKind::CenterLabel => style |= SS_CENTER | 0x0080,
                 CtlKind::RightLabel => style |= 0x0002 | 0x0080, // SS_RIGHT
                 CtlKind::Progress => style |= 0x0001, // PBS_SMOOTH determinate
@@ -7469,6 +7486,14 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
             ("RUSTAR_SFX_SETUP", None),
             ("RUSTAR_SFX_SILENT", None),
             ("RUSTAR_SFX_OVERWRITE", None),
+            ("RUSTAR_SFX_LICENSE", None),
+            ("RUSTAR_SFX_LICENSE_TITLE", None),
+            ("RUSTAR_SFX_SHORTCUTS", None),
+            ("RUSTAR_SFX_ICON", None),
+            ("RUSTAR_SFX_TEMPMODE", None),
+            ("RUSTAR_SFX_TEMP_QUESTION", None),
+            ("RUSTAR_SFX_TEMP_TITLE", None),
+            ("RUSTAR_SFX_FORMAT", None),
             ("RUSTAR_UPDATE", None),
             ]);
             let mut password_guard = opts
@@ -8074,38 +8099,103 @@ fn sfx_dialog(app: *mut App) {
                 return;
             }
         }
-        // Self-extracting archive: this executable + appended archive
-        // payload, built in a unique sibling temp and renamed over the
-        // destination only on success, so cancel/failure destroys
-        // neither the destination nor the archive.
+        // SFX options, prefilled from any script already stored
+        // in the archive comment; cancel aborts the conversion.
+        let existing = crate::get_comment(&archive)
+            .ok()
+            .flatten()
+            .map(|c| crate::SfxOptions::parse(&c))
+            .unwrap_or_default();
+        let Some(sfx_opts) = sfx_options_dialog((*app).hwnd, &existing) else {
+            return;
+        };
+        // Shared conversion on a copy: ZIP/RAR payloads convert
+        // as-is, anything else is converted to ZIP first; the
+        // script/icon are applied and the payload verified
+        // before the result is renamed over the destination, so
+        // cancel/failure destroys neither destination nor archive.
         let owner = (*app).hwnd;
         let out_worker = out.clone();
         let outcome = run_worker(owner, "Creating SFX archive", move |cancel| {
-            let tmp = unique_sibling_temp(&out_worker, "sfx");
-            let result = (|| -> io::Result<()> {
-                use std::io::Write;
-                let exe = std::env::current_exe()?;
-                let mut dst = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)?;
-                let mut src = std::fs::File::open(&exe)?;
-                std::io::copy(&mut src, &mut dst)?;
-                let mut payload = std::fs::File::open(&archive)?;
-                std::io::copy(&mut payload, &mut dst)?;
-                dst.flush()?;
-                dst.sync_all()?;
-                drop(dst);
+            let mut guard = EnvGuard::new();
+            let pairs = sfx_opts.env_pairs();
+            let refs: Vec<(&str, Option<&str>)> =
+                pairs.iter().map(|(k, v)| (*k, v.as_deref())).collect();
+            guard.set(&refs);
+            guard.set(&[
+                ("RUSTAR_SFX", None),
+                ("RUSTAR_SFX_FORMAT", None),
+                ("RUSTAR_SFX_CLEAR", Some("1")),
+                ("RUSTAR_AF", None),
+                ("RUSTAR_COMMENT_TEXT", None),
+                ("RUSTAR_COMMENT_FILE", None),
+                ("RUSTAR_COMMENT_STDIN", None),
+                ("RUSTAR_RR", None),
+                ("RUSTAR_LOCK", None),
+                ("RUSTAR_TEST_AFTER", None),
+                ("RUSTAR_FORCE", Some("0")),
+            ]);
+            let result = (|| -> io::Result<PathBuf> {
+                let format = crate::detect(&archive)?;
+                let payload = match format {
+                    crate::Format::Zip | crate::Format::Rar => {
+                        let ext = if matches!(format, crate::Format::Rar) {
+                            "rar"
+                        } else {
+                            "zip"
+                        };
+                        let payload = unique_sibling_named(
+                            &out_worker.with_extension(ext),
+                            "sfx-payload",
+                        );
+                        let copy = (|| -> io::Result<()> {
+                            let mut src = std::fs::File::open(&archive)?;
+                            let mut dst = std::fs::File::create_new(&payload)?;
+                            crate::copy_cancel(&mut src, &mut dst)?;
+                            use std::io::Write;
+                            dst.flush()
+                        })();
+                        if let Err(e) = copy {
+                            let _ = std::fs::remove_file(&payload);
+                            return Err(e);
+                        }
+                        payload
+                    }
+                    _ => {
+                        let payload = unique_sibling_named(
+                            &out_worker.with_extension("zip"),
+                            "sfx-payload",
+                        );
+                        if let Err(e) = crate::convert(&archive, &payload) {
+                            let _ = std::fs::remove_file(&payload);
+                            return Err(e);
+                        }
+                        payload
+                    }
+                };
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(&payload);
                     return Err(io::Error::other("Cancelled."));
                 }
-                std::fs::rename(&tmp, &out_worker)
+                let exe_tmp = match crate::convert_to_sfx(&payload) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&payload);
+                        return Err(e);
+                    }
+                };
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(&exe_tmp);
+                    return Err(io::Error::other("Cancelled."));
+                }
+                std::fs::rename(&exe_tmp, &out_worker).map_err(|e| {
+                    let _ = std::fs::remove_file(&exe_tmp);
+                    e
+                })?;
+                Ok(out_worker.clone())
             })();
-            if result.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
             result
-                .map(|()| format!("Created {}", out_worker.display()))
+                .map(|p| format!("Created {}", p.display()))
                 .map_err(|e| {
                     if e.to_string() == "Cancelled." {
                         "Cancelled.".to_string()
@@ -8844,7 +8934,17 @@ fn convert_dialog(app: *mut App) {
         let out_worker = out.clone();
         let outcome = run_worker(owner, "Converting archive", move |_cancel| {
             let mut guard = EnvGuard::new();
-            guard.set(&[("RUSTAR_FORCE", Some("1"))]);
+            guard.set(&[
+                ("RUSTAR_FORCE", Some("1")),
+                ("RUSTAR_SFX", None),
+                ("RUSTAR_SFX_CLEAR", None),
+                ("RUSTAR_COMMENT_TEXT", None),
+                ("RUSTAR_COMMENT_FILE", None),
+                ("RUSTAR_COMMENT_STDIN", None),
+                ("RUSTAR_RR", None),
+                ("RUSTAR_LOCK", None),
+                ("RUSTAR_TEST_AFTER", None),
+            ]);
             crate::convert(&src_worker, &out_worker)
                 .map(|()| {
                     format!(
@@ -9235,6 +9335,9 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             label(1, 178, 84, 94, "Checksum"),
             combo(209, 1, 178, 94, 94, &["CRC32"]),
             check(210, 1, 8, 122, 264, "Use temporary folder for archiving"),
+            button(211, 1, 8, 140, 120, "SFX options..."),
+            label(1, 8, 158, 264, "SFX options apply when Create SFX archive is checked;"),
+            label(1, 8, 168, 264, "the payload format follows Archive format (RAR/ZIP)."),
             // Options
             check(301, 2, 8, 4, 264, "Add only files with Archive attribute set"),
             check(302, 2, 8, 18, 264, "Clear Archive attribute after archiving"),
@@ -9353,8 +9456,12 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
 
         let files_rc = std::rc::Rc::new(std::cell::RefCell::new(files));
         let password_rc = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let sfx_rc = std::rc::Rc::new(std::cell::RefCell::new(
+            crate::SfxOptions::default(),
+        ));
         let files_cb = files_rc.clone();
         let password_cb = password_rc.clone();
+        let sfx_cb = sfx_rc.clone();
         let app_ptr = app;
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             // Nested dialogs/boxes owned by this dialog.
@@ -9392,6 +9499,12 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                 116 => {
                     if let Some(pw) = password_prompt(owner, "Enter password", true) {
                         *password_cb.borrow_mut() = if pw.is_empty() { None } else { Some(pw) };
+                    }
+                }
+                211 => {
+                    let current = sfx_cb.borrow().clone();
+                    if let Some(opts) = sfx_options_dialog(owner, &current) {
+                        *sfx_cb.borrow_mut() = opts;
                     }
                 }
                 402 => {
@@ -9453,7 +9566,13 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             err_box((*app).hwnd, "No files to add.");
             return;
         }
-        create_from_add(app, &result, inputs, password_rc.borrow().clone());
+        create_from_add(
+            app,
+            &result,
+            inputs,
+            password_rc.borrow().clone(),
+            sfx_rc.borrow().clone(),
+        );
     }
 }
 
@@ -9613,6 +9732,7 @@ fn create_from_add(
     result: &DlgResult,
     inputs: Vec<PathBuf>,
     password: Option<String>,
+    sfx_opts: crate::SfxOptions,
 ) {
     unsafe {
         let mut name = result.get(101).trim().trim_matches('"').to_string();
@@ -9814,6 +9934,7 @@ fn create_from_add(
         let inputs_worker = inputs.clone();
         let target_worker = target.clone();
         let exe_target_worker = exe_target.clone();
+        let sfx_opts_worker = sfx_opts.clone();
         let slot = std::sync::Arc::new(std::sync::Mutex::new(
             None::<Result<PathBuf, String>>,
         ));
@@ -9869,10 +9990,16 @@ fn create_from_add(
             let mut password_guard = password
                 .as_ref()
                 .map(|pw| PasswordGuard::new(Some(pw.clone())));
+            // Solid is a 7z/RAR feature; ZIP entries are
+            // independent by spec, so the checkbox only takes
+            // effect for those payload/archive formats.
             let effective_solid = solid
                 && target
                     .extension()
-                    .map(|e| e.to_string_lossy().eq_ignore_ascii_case("7z"))
+                    .map(|e| {
+                        let e = e.to_string_lossy();
+                        e.eq_ignore_ascii_case("7z") || e.eq_ignore_ascii_case("rar")
+                    })
                     .unwrap_or(false);
             let ts_value = format!(
                 "{},{},{}",
@@ -9961,10 +10088,83 @@ fn create_from_add(
             ("RUSTAR_SFX_SETUP", None),
             ("RUSTAR_SFX_SILENT", None),
             ("RUSTAR_SFX_OVERWRITE", None),
+            ("RUSTAR_SFX_LICENSE", None),
+            ("RUSTAR_SFX_LICENSE_TITLE", None),
+            ("RUSTAR_SFX_SHORTCUTS", None),
+            ("RUSTAR_SFX_ICON", None),
+            ("RUSTAR_SFX_TEMPMODE", None),
+            ("RUSTAR_SFX_TEMP_QUESTION", None),
+            ("RUSTAR_SFX_TEMP_TITLE", None),
+            ("RUSTAR_SFX_FORMAT", None),
+            ("RUSTAR_SFX_CLEAR", None),
+            ("RUSTAR_AF", None),
+            ("RUSTAR_COMMENT_TEXT", None),
+            ("RUSTAR_COMMENT_FILE", None),
+            ("RUSTAR_COMMENT_STDIN", None),
+            ("RUSTAR_RR", None),
+            ("RUSTAR_LOCK", None),
+            ("RUSTAR_TEST_AFTER", None),
             ("RUSTAR_UPDATE", None),
                 ("RUSTAR_SFX", None),
                 ("RUSTAR_FORCE", Some(if force { "1" } else { "0" })),
             ]);
+            if sfx {
+                // SFX script options + payload format (follows
+                // Archive format), and the post-steps inside
+                // create_archive on the payload: comment merges
+                // with the script, recovery/lock/test run before
+                // conversion. Applying them to the finished .exe
+                // would clobber the script or fail on the stub.
+                let pairs = sfx_opts_worker.env_pairs();
+                let refs: Vec<(&str, Option<&str>)> = pairs
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_deref()))
+                    .collect();
+                guard.set(&refs);
+                let payload_format = if target
+                    .extension()
+                    .map(|e| e.to_string_lossy().eq_ignore_ascii_case("rar"))
+                    .unwrap_or(false)
+                {
+                    "rar"
+                } else {
+                    "zip"
+                };
+                let comment_text = result.get(701).to_string();
+                let recovery_percent = result.get(203).trim().to_string();
+                guard.set(&[
+                    ("RUSTAR_SFX", Some("1")),
+                    ("RUSTAR_SFX_FORMAT", Some(payload_format)),
+                    (
+                        "RUSTAR_COMMENT_TEXT",
+                        if comment_text.trim().is_empty() {
+                            None
+                        } else {
+                            Some(comment_text.as_str())
+                        },
+                    ),
+                    (
+                        "RUSTAR_RR",
+                        if result.is_checked(113) {
+                            Some(if recovery_percent.is_empty() {
+                                "5"
+                            } else {
+                                recovery_percent.as_str()
+                            })
+                        } else {
+                            None
+                        },
+                    ),
+                    (
+                        "RUSTAR_LOCK",
+                        if result.is_checked(115) { Some("1") } else { None },
+                    ),
+                    (
+                        "RUSTAR_TEST_AFTER",
+                        if result.is_checked(114) { Some("1") } else { None },
+                    ),
+                ]);
+            }
             let is_zip = target
                 .extension()
                 .map(|e| e.to_string_lossy().eq_ignore_ascii_case("zip"))
@@ -10012,40 +10212,31 @@ fn create_from_add(
                     return Ok(target.clone());
                 }
                 if sfx {
-                    // Payload and exe both built in unique sibling
-                    // temps; existing .zip/.exe are touched only by
-                    // the final rename, after confirmation.
+                    // Payload built in a unique sibling temp (ZIP
+                    // or RAR, following Archive format);
+                    // create_archive's post-steps store the SFX
+                    // script, apply the icon and verify the
+                    // payload before converting it to the .exe
+                    // temp, which is renamed over the confirmed
+                    // destination only on success.
+                    let payload_ext = if target
+                        .extension()
+                        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("rar"))
+                        .unwrap_or(false)
+                    {
+                        "rar"
+                    } else {
+                        "zip"
+                    };
                     let payload = unique_sibling_named(
-                        &target.with_extension("zip"),
+                        &target.with_extension(payload_ext),
                         "sfx-payload",
                     );
                     let build = (|| -> Result<PathBuf, String> {
                         guard.set(&[("RUSTAR_FORCE", Some("0"))]);
                         crate::create_archive(&payload, &input_strings)
                             .map_err(|e| format!("Create failed: {e}"))?;
-                        if cancelled(cancel) {
-                            return Err("Cancelled.".to_string());
-                        }
-                        let exe_tmp =
-                            unique_sibling_named(&exe_target_worker, "sfx-exe");
-                        let write = (|| -> io::Result<()> {
-                            use std::io::Write;
-                            let exe = std::env::current_exe()?;
-                            let mut dst = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&exe_tmp)?;
-                            let mut src = std::fs::File::open(&exe)?;
-                            std::io::copy(&mut src, &mut dst)?;
-                            let mut pay = std::fs::File::open(&payload)?;
-                            std::io::copy(&mut pay, &mut dst)?;
-                            dst.flush()?;
-                            dst.sync_all()
-                        })();
-                        if let Err(e) = write {
-                            let _ = std::fs::remove_file(&exe_tmp);
-                            return Err(format!("SFX failed: {e}"));
-                        }
+                        let exe_tmp = payload.with_extension("exe");
                         if cancelled(cancel) {
                             let _ = std::fs::remove_file(&exe_tmp);
                             return Err("Cancelled.".to_string());
@@ -10108,25 +10299,25 @@ fn create_from_add(
                 if cancelled(cancel) {
                     post_error = Some("Cancelled.".to_string());
                 }
-                if post_error.is_none() && result.is_checked(113) {
+                if post_error.is_none() && !sfx && result.is_checked(113) {
                     let percent: u32 =
                         result.get(203).trim().parse().unwrap_or(5).clamp(1, 50);
                     if let Err(e) = crate::protect(&created, percent) {
                         post_error = Some(format!("Recovery record failed: {e}"));
                     }
                 }
-                if post_error.is_none() && !result.get(701).trim().is_empty() {
+                if post_error.is_none() && !sfx && !result.get(701).trim().is_empty() {
                     if let Err(e) = crate::comment(&created, Some(result.get(701))) {
                         post_error = Some(format!("Comment failed: {e}"));
                     }
                 }
-                if post_error.is_none() && result.is_checked(114) {
+                if post_error.is_none() && !sfx && result.is_checked(114) {
                     if let Err(e) = crate::test(&created) {
                         post_error =
                             Some(format!("Test of the new archive failed: {e}"));
                     }
                 }
-                if post_error.is_none() && result.is_checked(115) {
+                if post_error.is_none() && !sfx && result.is_checked(115) {
                     if let Err(e) = crate::lock_archive(&created, true) {
                         post_error = Some(format!("Lock failed: {e}"));
                     }
@@ -11633,4 +11824,529 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
         });
         let _ = run_dialog(owner, spec, DlgResult::default(), lists, Some(callback));
     }
+}
+
+/// SFX options dialog (Advanced tab / Convert to SFX): every
+/// script command the stub honors, validated before it closes.
+/// Returns None on cancel, leaving the previous options intact.
+fn sfx_options_dialog(
+    owner: HWND,
+    initial_opts: &crate::SfxOptions,
+) -> Option<crate::SfxOptions> {
+    unsafe {
+        let mut spec = DlgSpec::new("SFX options", 340, 368);
+        let multiline = |id: i32, y: i32, h: i32| {
+            ctl(
+                id,
+                ALWAYS,
+                CtlKind::Edit { password: false, multiline: true, readonly: false },
+                8,
+                y,
+                324,
+                h,
+                "",
+            )
+        };
+        spec.controls = vec![
+            label(ALWAYS, 8, 8, 324, "&Title"),
+            edit(101, ALWAYS, 8, 18, 324),
+            label(ALWAYS, 8, 34, 324, "Te&xt"),
+            multiline(102, 44, 24),
+            label(ALWAYS, 8, 72, 324, "&License title"),
+            edit(103, ALWAYS, 8, 82, 324),
+            label(ALWAYS, 8, 98, 324, "Lic&ense text"),
+            multiline(104, 108, 34),
+            label(ALWAYS, 8, 146, 324, "Default extraction &path"),
+            edit(105, ALWAYS, 8, 156, 324),
+            label(ALWAYS, 8, 172, 324, "Run after extraction (Set&up)"),
+            edit(106, ALWAYS, 8, 182, 324),
+            check(107, ALWAYS, 8, 200, 150, "&Silent mode"),
+            check(108, ALWAYS, 168, 200, 164, "&TempMode"),
+            label(ALWAYS, 8, 216, 150, "&Overwrite mode"),
+            combo(109, ALWAYS, 8, 226, 150, &["Ask", "Overwrite", "Skip"]),
+            label(ALWAYS, 168, 216, 164, "TempMode &question"),
+            edit(110, ALWAYS, 168, 226, 164),
+            label(ALWAYS, 168, 242, 164, "TempMode title"),
+            edit(111, ALWAYS, 168, 252, 164),
+            label(
+                ALWAYS,
+                8,
+                242,
+                150,
+                "Shortcuts, one per line:",
+            ),
+            label(ALWAYS, 8, 252, 150, "D|P|T|S,src[,folder,"),
+            label(ALWAYS, 8, 262, 150, "description,name,icon]"),
+            ctl(
+                112,
+                ALWAYS,
+                CtlKind::Edit { password: false, multiline: true, readonly: false },
+                8,
+                274,
+                324,
+                28,
+                "",
+            ),
+            label(ALWAYS, 8, 306, 324, "&Icon file (.ico)"),
+            edit(113, ALWAYS, 8, 316, 268),
+            button(114, ALWAYS, 282, 315, 50, "&Browse..."),
+            label(
+                ALWAYS,
+                8,
+                334,
+                324,
+                "Payload format follows Archive format (RAR/ZIP).",
+            ),
+        ];
+        spec.validate = Some(Box::new(|ctx: &DlgCtx| {
+            for line in ctx.get(112).lines().filter(|l| !l.trim().is_empty()) {
+                if crate::parse_sfx_shortcut(line.trim()).is_none() {
+                    err_box(
+                        ctx.hwnd,
+                        "Bad shortcut line. Use D|P|T|S,src[,folder,description,name,icon].",
+                    );
+                    return false;
+                }
+            }
+            let icon = ctx.get(113);
+            if !icon.trim().is_empty() && !Path::new(icon.trim()).is_file() {
+                err_box(ctx.hwnd, "The SFX icon file was not found.");
+                return false;
+            }
+            if !ctx.get(103).trim().is_empty() && ctx.get(104).trim().is_empty() {
+                err_box(ctx.hwnd, "A license title needs license text.");
+                return false;
+            }
+            if (!ctx.get(110).trim().is_empty() || !ctx.get(111).trim().is_empty())
+                && !ctx.checked(108)
+            {
+                err_box(
+                    ctx.hwnd,
+                    "TempMode question/title need TempMode checked.",
+                );
+                return false;
+            }
+            true
+        }));
+        let mut initial = DlgResult::default();
+        let crlf = |v: &Option<String>| {
+            v.clone().unwrap_or_default().replace('\n', "\r\n")
+        };
+        initial.text.insert(101, crlf(&initial_opts.title));
+        initial.text.insert(102, crlf(&initial_opts.text));
+        initial.text.insert(103, crlf(&initial_opts.license_title));
+        initial.text.insert(104, crlf(&initial_opts.license));
+        initial.text.insert(105, crlf(&initial_opts.path));
+        initial.text.insert(106, crlf(&initial_opts.setup));
+        initial.checked.insert(107, initial_opts.silent);
+        initial.checked.insert(108, initial_opts.temp_mode);
+        initial.combo.insert(
+            109,
+            match initial_opts.overwrite.as_deref() {
+                Some("overwrite") => 1,
+                Some("skip") => 2,
+                _ => 0,
+            },
+        );
+        initial.text.insert(110, crlf(&initial_opts.temp_question));
+        initial.text.insert(111, crlf(&initial_opts.temp_title));
+        initial.text.insert(
+            112,
+            initial_opts
+                .shortcuts
+                .iter()
+                .map(|s| {
+                    crate::sfx_shortcut_line(s)
+                        .strip_prefix("Shortcut=")
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\r\n"),
+        );
+        initial.text.insert(113, crlf(&initial_opts.icon));
+        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> =
+            Box::new(|ctx, id| {
+                if id == 114 {
+                    if let Some(p) = open_file_dialog(
+                        ctx.hwnd,
+                        "SFX icon",
+                        &[("Icon files", "*.ico"), ("All files", "*.*")],
+                        None,
+                    ) {
+                        ctx.set(113, &p.to_string_lossy());
+                    }
+                }
+                DlgAction::Stay
+            });
+        let result = run_dialog(owner, spec, initial, HashMap::new(), Some(callback))?;
+        let opt = |id: i32| {
+            let v = result
+                .get(id)
+                .replace("\r\n", "\n")
+                .trim()
+                .to_string();
+            if v.is_empty() { None } else { Some(v) }
+        };
+        Some(crate::SfxOptions {
+            title: opt(101),
+            text: opt(102),
+            license_title: opt(103),
+            license: opt(104),
+            path: opt(105),
+            setup: opt(106),
+            silent: result.is_checked(107),
+            overwrite: match result.combo_sel(109) {
+                1 => Some("overwrite".into()),
+                2 => Some("skip".into()),
+                _ => None,
+            },
+            temp_mode: result.is_checked(108),
+            temp_question: opt(110),
+            temp_title: opt(111),
+            shortcuts: result
+                .get(112)
+                .lines()
+                .filter_map(|l| crate::parse_sfx_shortcut(l.trim()))
+                .collect(),
+            icon: opt(113),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SFX stub dialog (GUI SFX module behavior): license first, then
+// the destination dialog, both flat themed through the same dialog
+// engine as the main GUI. The embedded manifest (build.rs) gives
+// Common-Controls v6 theming; apply_dark_chrome before any window
+// exists gives the dark caption/menus treatment.
+// ---------------------------------------------------------------------------
+
+/// One-time GUI init for the SFX stub, which runs before (and
+/// instead of) the main GUI entry point.
+fn sfx_gui_init() {
+    apply_dark_chrome(HWND::default());
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = OleInitialize(None);
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+        // Icons stay alive for the process lifetime (stub exits
+        // after extraction); re-registering is a no-op.
+        let _icons = register_class(DLG_CLASS, Some(dlg_wndproc));
+        std::mem::forget(_icons);
+    }
+}
+
+/// Show the SFX prompts and return the chosen destination, or
+/// None when the user declines/cancels. TempMode asks its
+/// question instead of a destination and returns a temp folder.
+pub fn sfx_stub_dialog(opts: &crate::SfxOptions, default_dest: &Path) -> Option<PathBuf> {
+    sfx_gui_init();
+    let title = opts
+        .title
+        .clone()
+        .unwrap_or_else(|| "RustRAR SFX".to_string());
+    if let Some(license) = &opts.license {
+        let mut spec = DlgSpec::new(
+            opts.license_title.as_deref().unwrap_or(&title),
+            320,
+            210,
+        );
+        spec.ok_text = "&Accept";
+        spec.cancel_text = Some("&Decline");
+        spec.controls = vec![ctl(
+            101,
+            ALWAYS,
+            CtlKind::Edit { password: false, multiline: true, readonly: true },
+            8,
+            8,
+            304,
+            172,
+            "",
+        )];
+        let mut initial = DlgResult::default();
+        initial
+            .text
+            .insert(101, license.replace('\n', "\r\n"));
+        run_dialog(
+            HWND::default(),
+            spec,
+            initial,
+            HashMap::new(),
+            None,
+        )?;
+    }
+    if opts.temp_mode {
+        let question = opts
+            .temp_question
+            .as_deref()
+            .unwrap_or("Extract to a temporary folder and run setup?");
+        let caption = opts.temp_title.as_deref().unwrap_or(&title);
+        if msg_box(
+            HWND::default(),
+            question,
+            caption,
+            MB_YESNO | MB_ICONQUESTION,
+        ) != IDYES
+        {
+            return None;
+        }
+        return crate::sfx_temp_dir().ok();
+    }
+    // Destination dialog: optional Text= block, destination edit
+    // with Browse, Extract/Cancel.
+    let text_lines = opts
+        .text
+        .as_deref()
+        .map(|t| t.lines().count().max(1))
+        .unwrap_or(0);
+    let text_h = (text_lines as i32 * 10).clamp(0, 60);
+    let dest_y = 10 + text_h + if text_h > 0 { 8 } else { 0 };
+    let mut spec = DlgSpec::new(&title, 320, dest_y + 52);
+    spec.ok_text = "&Extract";
+    let mut controls = Vec::new();
+    if let Some(text) = &opts.text {
+        controls.push(ctl(100, ALWAYS, CtlKind::WrapLabel, 8, 8, 304, text_h, text));
+    }
+    controls.push(label(ALWAYS, 8, dest_y, 304, "&Destination folder"));
+    controls.push(edit(101, ALWAYS, 8, dest_y + 11, 252));
+    controls.push(button(102, ALWAYS, 264, dest_y + 10, 48, "&Browse..."));
+    spec.controls = controls;
+    spec.validate = Some(Box::new(|ctx: &DlgCtx| {
+        if ctx.get(101).trim().is_empty() {
+            err_box(ctx.hwnd, "Choose a destination folder.");
+            false
+        } else {
+            true
+        }
+    }));
+    let mut initial = DlgResult::default();
+    initial
+        .text
+        .insert(101, default_dest.to_string_lossy().into_owned());
+    let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(|ctx, id| {
+        if id == 102 {
+            if let Some(folder) = browse_folder_dialog(ctx.hwnd, "Destination folder") {
+                ctx.set(101, &folder.to_string_lossy());
+            }
+        }
+        DlgAction::Stay
+    });
+    let result = run_dialog(
+        HWND::default(),
+        spec,
+        initial,
+        HashMap::new(),
+        Some(callback),
+    )?;
+    let dest = result.get(101).trim().to_string();
+    if dest.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(dest))
+    }
+}
+
+/// Known-folder path by GUID (Desktop/Programs/Startup/Start Menu).
+fn known_folder(guid: [u8; 16]) -> Option<PathBuf> {
+    #[repr(C)]
+    struct Guid {
+        data: [u8; 16],
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: isize,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    let id = Guid { data: guid };
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&id, 0, 0, &mut raw) };
+    if hr != 0 || raw.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    let text = from_wide(unsafe { std::slice::from_raw_parts(raw, len) });
+    unsafe { CoTaskMemFree(Some(raw as *const c_void)) };
+    Some(PathBuf::from(text))
+}
+
+/// Create a real .lnk for one Shortcut= script command.
+pub fn create_sfx_shortcut(
+    s: &crate::SfxShortcut,
+    src: &Path,
+    icon: Option<&Path>,
+) -> io::Result<PathBuf> {
+    // FOLDERID_Desktop / Programs / Startup / StartMenu, in the
+    // little-endian GUID byte order SHGetKnownFolderPath expects.
+    let guid: [u8; 16] = match s.dest_type {
+        'D' => [
+            0x3a, 0xcc, 0xbf, 0xb4, 0x2c, 0xdb, 0x4c, 0x42, 0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87,
+            0xc6, 0x41,
+        ],
+        'P' => [
+            0x77, 0x5d, 0x7f, 0xa7, 0x2b, 0x2e, 0xc3, 0x44, 0xa6, 0xa2, 0xab, 0xa6, 0x01, 0x05,
+            0x4a, 0x51,
+        ],
+        'T' => [
+            0xbb, 0x20, 0x7d, 0xb9, 0x6a, 0xf4, 0x97, 0x4c, 0xba, 0x10, 0x5e, 0x36, 0x08, 0x43,
+            0x08, 0x54,
+        ],
+        _ => [
+            0xc3, 0x53, 0x5b, 0x62, 0x48, 0xab, 0xc1, 0x4e, 0xba, 0x1f, 0xa1, 0xef, 0x41, 0x46,
+            0xfc, 0x19,
+        ],
+    };
+    let base = known_folder(guid)
+        .ok_or_else(|| io::Error::other("cannot resolve shortcut folder"))?;
+    let folder = if s.dest_folder.is_empty() {
+        base
+    } else {
+        base.join(crate::expand_sfx_vars(&s.dest_folder))
+    };
+    std::fs::create_dir_all(&folder)?;
+    let name = if s.name.is_empty() {
+        src.file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        s.name.clone()
+    };
+    let link_path = folder.join(format!("{name}.lnk"));
+    unsafe {
+        let _ = OleInitialize(None);
+        let link: windows::Win32::UI::Shell::IShellLinkW = CoCreateInstance(
+            &windows::Win32::UI::Shell::ShellLink,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .map_err(|e| io::Error::other(format!("ShellLink: {e}")))?;
+        let src_w = wide(&src.to_string_lossy());
+        link.SetPath(pcw(&src_w))
+            .map_err(|e| io::Error::other(format!("shortcut path: {e}")))?;
+        if let Some(parent) = src.parent() {
+            let dir_w = wide(&parent.to_string_lossy());
+            let _ = link.SetWorkingDirectory(pcw(&dir_w));
+        }
+        if !s.description.is_empty() {
+            let desc_w = wide(&s.description);
+            let _ = link.SetDescription(pcw(&desc_w));
+        }
+        if let Some(icon) = icon {
+            let icon_w = wide(&icon.to_string_lossy());
+            let _ = link.SetIconLocation(pcw(&icon_w), 0);
+        }
+        let persist: windows::Win32::System::Com::IPersistFile =
+            windows::core::Interface::cast(&link)
+                .map_err(|e| io::Error::other(format!("shortcut persist: {e}")))?;
+        let link_w = wide(&link_path.to_string_lossy());
+        persist
+            .Save(pcw(&link_w), true)
+            .map_err(|e| io::Error::other(format!("shortcut save: {e}")))?;
+    }
+    Ok(link_path)
+}
+
+/// Replace the icon resource of a stub copy with an .ico file
+/// (Icon= / --sfx-icon=). Runs on the copy BEFORE the payload is
+/// appended: a resource update rewrites the PE image and would
+/// drop appended data. The .ico entries become RT_ICON resources
+/// 1..n under one RT_GROUP_ICON; language is neutral so every
+/// locale shows the same icon.
+pub fn replace_exe_icon(exe: &Path, ico: &Path) -> io::Result<()> {
+    let data = std::fs::read(ico)?;
+    let bad_ico = || io::Error::other(format!("{} is not a valid .ico file", ico.display()));
+    if data.len() < 6 || data[0..2] != [0, 0] || data[2..4] != [1, 0] {
+        return Err(bad_ico());
+    }
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    if count == 0 || count > 64 || data.len() < 6 + count * 16 {
+        return Err(bad_ico());
+    }
+    struct Entry {
+        dir: [u8; 16],
+        bytes: Vec<u8>,
+    }
+    let mut entries = Vec::new();
+    for i in 0..count {
+        let dir: [u8; 16] = data[6 + i * 16..6 + (i + 1) * 16].try_into().unwrap();
+        let size = u32::from_le_bytes(dir[8..12].try_into().unwrap()) as usize;
+        let off = u32::from_le_bytes(dir[12..16].try_into().unwrap()) as usize;
+        let bytes = data
+            .get(off..off.checked_add(size).ok_or_else(bad_ico)?)
+            .ok_or_else(bad_ico)?
+            .to_vec();
+        entries.push(Entry { dir, bytes });
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn BeginUpdateResourceW(file: *const u16, delete_existing: i32) -> isize;
+        fn UpdateResourceW(
+            update: isize,
+            ty: *const u16,
+            name: *const u16,
+            language: u16,
+            data: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn EndUpdateResourceW(update: isize, discard: i32) -> i32;
+    }
+    const RT_ICON: usize = 3;
+    const RT_GROUP_ICON: usize = 14;
+    let exe_w = wide(&exe.to_string_lossy());
+    unsafe {
+        let update = BeginUpdateResourceW(exe_w.as_ptr(), 0);
+        if update == 0 {
+            return Err(io::Error::other("cannot open stub for icon update"));
+        }
+        let mut ok = true;
+        for (i, e) in entries.iter().enumerate() {
+            if UpdateResourceW(
+                update,
+                RT_ICON as *const u16,
+                (i + 1) as *const u16,
+                0,
+                e.bytes.as_ptr() as *const c_void,
+                e.bytes.len() as u32,
+            ) == 0
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            // GRPICONDIR: reserved, type, count, then 14-byte
+            // entries (dir entry minus image offset, plus icon id).
+            let mut group = Vec::with_capacity(6 + entries.len() * 14);
+            group.extend_from_slice(&[0, 0, 1, 0]);
+            group.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (i, e) in entries.iter().enumerate() {
+                group.extend_from_slice(&e.dir[..12]);
+                group.extend_from_slice(&((i + 1) as u16).to_le_bytes());
+            }
+            ok = UpdateResourceW(
+                update,
+                RT_GROUP_ICON as *const u16,
+                1 as *const u16,
+                0,
+                group.as_ptr() as *const c_void,
+                group.len() as u32,
+            ) != 0;
+        }
+        if EndUpdateResourceW(update, if ok { 0 } else { 1 }) == 0 || !ok {
+            return Err(io::Error::other("stub icon update failed"));
+        }
+    }
+    Ok(())
 }

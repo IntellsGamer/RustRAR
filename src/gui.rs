@@ -307,9 +307,18 @@ pub struct App {
     add_delete_after: bool,
     add_sfx: bool,
     add_sfx_title: String,
+    add_sfx_text: String,
+    add_sfx_license_title: String,
+    add_sfx_license: String,
     add_sfx_path: String,
     add_sfx_setup: String,
     add_sfx_silent: bool,
+    add_sfx_overwrite: usize,
+    add_sfx_tempmode: bool,
+    add_sfx_temp_question: String,
+    add_sfx_temp_title: String,
+    add_sfx_shortcuts: String,
+    add_sfx_icon: String,
     add_recovery: bool,
     add_test_after: bool,
     add_lock: bool,
@@ -1211,9 +1220,18 @@ impl Default for App {
             add_delete_after: false,
             add_sfx: false,
             add_sfx_title: String::new(),
+            add_sfx_text: String::new(),
+            add_sfx_license_title: String::new(),
+            add_sfx_license: String::new(),
             add_sfx_path: String::new(),
             add_sfx_setup: String::new(),
             add_sfx_silent: false,
+            add_sfx_overwrite: 0,
+            add_sfx_tempmode: false,
+            add_sfx_temp_question: String::new(),
+            add_sfx_temp_title: String::new(),
+            add_sfx_shortcuts: String::new(),
+            add_sfx_icon: String::new(),
             add_recovery: false,
             add_test_after: false,
             add_lock: false,
@@ -1462,6 +1480,24 @@ impl App {
             ("RUSTAR_SFX_SETUP", None),
             ("RUSTAR_SFX_SILENT", None),
             ("RUSTAR_SFX_OVERWRITE", None),
+            ("RUSTAR_SFX_LICENSE", None),
+            ("RUSTAR_SFX_LICENSE_TITLE", None),
+            ("RUSTAR_SFX_SHORTCUTS", None),
+            ("RUSTAR_SFX_ICON", None),
+            ("RUSTAR_SFX_TEMPMODE", None),
+            ("RUSTAR_SFX_TEMP_QUESTION", None),
+            ("RUSTAR_SFX_TEMP_TITLE", None),
+            ("RUSTAR_SFX_FORMAT", None),
+            ("RUSTAR_SFX_CLEAR", None),
+            ("RUSTAR_AF", None),
+            // Post-create steps are driven by the dialog, never by
+            // a leaked session value (which would double-apply).
+            ("RUSTAR_COMMENT_TEXT", None),
+            ("RUSTAR_COMMENT_FILE", None),
+            ("RUSTAR_COMMENT_STDIN", None),
+            ("RUSTAR_RR", None),
+            ("RUSTAR_LOCK", None),
+            ("RUSTAR_TEST_AFTER", None),
             ("RUSTAR_UPDATE", None),
         ];
         for (k, v) in extra {
@@ -2295,59 +2331,52 @@ impl App {
         }
         let snapshot = self.env_snapshot(&[("RUSTAR_FORCE", Some("1".into()))]);
         self.spawn_job("Converting to SFX", snapshot, move || {
-            // Payload must be ZIP: convert first when needed, then
-            // append it to this executable and rename into place.
-            let is_zip = p
-                .extension()
-                .map(|e| e.eq_ignore_ascii_case("zip"))
-                .unwrap_or(false);
-            let payload_dir;
-            let payload = if is_zip {
-                p.clone()
-            } else {
-                payload_dir = unique_temp_dir("sfx")
-                    .map_err(|e| format!("SFX failed: {e}"))?;
-                let zip = payload_dir.join("payload.zip");
-                crate::convert(&p, &zip).map_err(|e| {
-                    remove_temp_tree(&payload_dir, false);
-                    format!("SFX failed: {e}")
-                })?;
-                zip
-            };
-            let tmp = unique_sibling_temp(&out, "sfx");
+            // ZIP/RAR payloads convert as-is (existing SFX script
+            // preserved); anything else is converted to ZIP first.
+            // The shared conversion verifies the payload parses
+            // before the result is renamed into place, and works
+            // on a copy so the open archive is never modified.
+            let payload_dir =
+                unique_temp_dir("sfx").map_err(|e| format!("SFX failed: {e}"))?;
             let result = (|| -> Result<(), String> {
+                let format = crate::detect(&p)
+                    .map_err(|e| format!("SFX failed: {e}"))?;
+                let payload = match format {
+                    crate::Format::Zip | crate::Format::Rar => {
+                        let ext = if matches!(format, crate::Format::Rar) {
+                            "rar"
+                        } else {
+                            "zip"
+                        };
+                        let payload = payload_dir.join(format!("payload.{ext}"));
+                        let mut src = std::fs::File::open(&p)
+                            .map_err(|e| format!("SFX failed: {e}"))?;
+                        let mut dst = std::fs::File::create_new(&payload)
+                            .map_err(|e| format!("SFX failed: {e}"))?;
+                        crate::copy_cancel(&mut src, &mut dst)
+                            .map_err(|e| format!("SFX failed: {e}"))?;
+                        payload
+                    }
+                    _ => {
+                        let zip = payload_dir.join("payload.zip");
+                        crate::convert(&p, &zip)
+                            .map_err(|e| format!("SFX failed: {e}"))?;
+                        zip
+                    }
+                };
                 if crate::cancel_requested() {
                     return Err("Cancelled.".into());
                 }
-                let exe = std::env::current_exe()
+                let exe_tmp = crate::convert_to_sfx(&payload)
                     .map_err(|e| format!("SFX failed: {e}"))?;
-                let mut input = std::fs::File::open(&exe)
-                    .map_err(|e| format!("SFX failed: {e}"))?;
-                let mut output = std::fs::File::create(&tmp)
-                    .map_err(|e| format!("SFX failed: {e}"))?;
-                std::io::copy(&mut input, &mut output)
-                    .map_err(|e| format!("SFX failed: {e}"))?;
-                let mut payload_file = std::fs::File::open(&payload)
-                    .map_err(|e| format!("SFX failed: {e}"))?;
-                std::io::copy(&mut payload_file, &mut output)
-                    .map_err(|e| format!("SFX failed: {e}"))?;
-                output
-                    .sync_all()
-                    .map_err(|e| format!("SFX failed: {e}"))?;
-                drop(output);
                 if crate::cancel_requested() {
+                    let _ = std::fs::remove_file(&exe_tmp);
                     return Err("Cancelled.".into());
                 }
-                std::fs::rename(&tmp, &out).map_err(|e| format!("SFX failed: {e}"))
+                std::fs::rename(&exe_tmp, &out)
+                    .map_err(|e| format!("SFX failed: {e}"))
             })();
-            if result.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            if !is_zip {
-                if let Some(dir) = payload.parent() {
-                    remove_temp_tree(dir, false);
-                }
-            }
+            remove_temp_tree(&payload_dir, false);
             result.map(|()| JobOutcome::Status(format!("Created SFX {}", out.display())))
         });
     }
@@ -5038,9 +5067,22 @@ impl App {
                         ui.checkbox(&mut self.add_delete_after, "Delete files after archiving");
                         ui.checkbox(&mut self.add_sfx, "Create SFX archive");
                         if self.add_sfx {
+                            ui.label("SFX payload format follows the archive format (ZIP/RAR).");
                             ui.horizontal(|ui| {
                                 ui.label("SFX title:");
                                 ui.add(egui::TextEdit::singleline(&mut self.add_sfx_title).desired_width(220.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("SFX text:");
+                                ui.add(egui::TextEdit::multiline(&mut self.add_sfx_text).desired_width(220.0).desired_rows(2));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("SFX license title:");
+                                ui.add(egui::TextEdit::singleline(&mut self.add_sfx_license_title).desired_width(220.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("SFX license:");
+                                ui.add(egui::TextEdit::multiline(&mut self.add_sfx_license).desired_width(220.0).desired_rows(3));
                             });
                             ui.horizontal(|ui| {
                                 ui.label("SFX extract path:");
@@ -5050,7 +5092,42 @@ impl App {
                                 ui.label("SFX run after:");
                                 ui.add(egui::TextEdit::singleline(&mut self.add_sfx_setup).hint_text("e.g. setup.exe").desired_width(220.0));
                             });
+                            ui.horizontal(|ui| {
+                                ui.label("SFX overwrite:");
+                                egui::ComboBox::from_id_salt("sfx-overwrite")
+                                    .selected_text(["Ask", "Overwrite", "Skip"][self.add_sfx_overwrite.min(2)])
+                                    .show_ui(ui, |ui| {
+                                        for (i, name) in ["Ask", "Overwrite", "Skip"].iter().enumerate() {
+                                            ui.selectable_value(&mut self.add_sfx_overwrite, i, *name);
+                                        }
+                                    });
+                            });
                             ui.checkbox(&mut self.add_sfx_silent, "SFX silent mode");
+                            ui.checkbox(&mut self.add_sfx_tempmode, "SFX TempMode (extract to temp, run setup, delete)");
+                            if self.add_sfx_tempmode {
+                                ui.horizontal(|ui| {
+                                    ui.label("TempMode question:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.add_sfx_temp_question).desired_width(220.0));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("TempMode title:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.add_sfx_temp_title).desired_width(220.0));
+                                });
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("SFX shortcuts:");
+                                ui.add(egui::TextEdit::multiline(&mut self.add_sfx_shortcuts).hint_text("D,app.exe,My App,Description,My App").desired_width(220.0).desired_rows(2));
+                            });
+                            ui.label("One shortcut per line: D|P|T|S,src[,folder,description,name,icon]");
+                            ui.horizontal(|ui| {
+                                ui.label("SFX icon (.ico):");
+                                ui.add(egui::TextEdit::singleline(&mut self.add_sfx_icon).desired_width(220.0));
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new().add_filter("Icon", &["ico"]).pick_file() {
+                                        self.add_sfx_icon = p.to_string_lossy().into_owned();
+                                    }
+                                }
+                            });
                         }
                         ui.checkbox(&mut self.solid, "Create solid archive");
                         ui.checkbox(&mut self.add_recovery, "Add recovery record");
@@ -5205,6 +5282,30 @@ impl App {
                             self.add_estimate_shown = true;
                             self.status =
                                 format!("Estimate: {} - click OK to create", self.add_estimate);
+                        } else if self.add_sfx && volume {
+                            self.status =
+                                "SFX archives cannot be split to volumes".into();
+                        } else if self.add_sfx
+                            && self
+                                .add_sfx_shortcuts
+                                .lines()
+                                .filter(|l| !l.trim().is_empty())
+                                .any(|l| crate::parse_sfx_shortcut(l.trim()).is_none())
+                        {
+                            self.status =
+                                "Bad SFX shortcut (want D|P|T|S,src[,folder,description,name,icon])"
+                                    .into();
+                        } else if self.add_sfx
+                            && !self.add_sfx_icon.trim().is_empty()
+                            && !Path::new(self.add_sfx_icon.trim()).is_file()
+                        {
+                            self.status = "SFX icon file not found".into();
+                        } else if self.add_sfx
+                            && !self.add_sfx_license_title.trim().is_empty()
+                            && self.add_sfx_license.trim().is_empty()
+                        {
+                            self.status =
+                                "SFX license title needs license text".into();
                         } else if volume
                             && (self.add_recovery
                                 || self.add_lock
@@ -5230,6 +5331,14 @@ impl App {
                                         self.add_test_after,
                                         self.add_delete_after,
                                     );
+                                    let sfx = self.add_sfx;
+                                    let sfx_opt = |on: bool, v: &str| -> Option<String> {
+                                        if on && !v.trim().is_empty() {
+                                            Some(v.trim().to_string())
+                                        } else {
+                                            None
+                                        }
+                                    };
                                     let comment = self.add_comment.clone();
                                     let time_latest = self.add_time_latest;
                                     let snapshot = self.env_snapshot(&[
@@ -5242,33 +5351,111 @@ impl App {
                                                 None
                                             },
                                         ),
+                                        ("RUSTAR_SFX_TITLE", sfx_opt(sfx, &self.add_sfx_title)),
+                                        ("RUSTAR_SFX_TEXT", sfx_opt(sfx, &self.add_sfx_text)),
                                         (
-                                            "RUSTAR_SFX_TITLE",
-                                            if self.add_sfx && !self.add_sfx_title.trim().is_empty() {
-                                                Some(self.add_sfx_title.trim().to_string())
-                                            } else {
-                                                None
-                                            },
+                                            "RUSTAR_SFX_LICENSE_TITLE",
+                                            sfx_opt(sfx, &self.add_sfx_license_title),
                                         ),
-                                        (
-                                            "RUSTAR_SFX_PATH",
-                                            if self.add_sfx && !self.add_sfx_path.trim().is_empty() {
-                                                Some(self.add_sfx_path.trim().to_string())
-                                            } else {
-                                                None
-                                            },
-                                        ),
-                                        (
-                                            "RUSTAR_SFX_SETUP",
-                                            if self.add_sfx && !self.add_sfx_setup.trim().is_empty() {
-                                                Some(self.add_sfx_setup.trim().to_string())
-                                            } else {
-                                                None
-                                            },
-                                        ),
+                                        ("RUSTAR_SFX_LICENSE", sfx_opt(sfx, &self.add_sfx_license)),
+                                        ("RUSTAR_SFX_PATH", sfx_opt(sfx, &self.add_sfx_path)),
+                                        ("RUSTAR_SFX_SETUP", sfx_opt(sfx, &self.add_sfx_setup)),
                                         (
                                             "RUSTAR_SFX_SILENT",
-                                            if self.add_sfx && self.add_sfx_silent {
+                                            if sfx && self.add_sfx_silent {
+                                                Some("1".into())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_OVERWRITE",
+                                            if sfx && self.add_sfx_overwrite > 0 {
+                                                Some(
+                                                    ["ask", "overwrite", "skip"]
+                                                        [self.add_sfx_overwrite.min(2)]
+                                                        .into(),
+                                                )
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_TEMPMODE",
+                                            if sfx && self.add_sfx_tempmode {
+                                                Some("1".into())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_TEMP_QUESTION",
+                                            sfx_opt(
+                                                sfx && self.add_sfx_tempmode,
+                                                &self.add_sfx_temp_question,
+                                            ),
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_TEMP_TITLE",
+                                            sfx_opt(
+                                                sfx && self.add_sfx_tempmode,
+                                                &self.add_sfx_temp_title,
+                                            ),
+                                        ),
+                                        (
+                                            "RUSTAR_SFX_SHORTCUTS",
+                                            sfx_opt(sfx, &self.add_sfx_shortcuts),
+                                        ),
+                                        ("RUSTAR_SFX_ICON", sfx_opt(sfx, &self.add_sfx_icon)),
+                                        (
+                                            "RUSTAR_SFX_FORMAT",
+                                            if sfx {
+                                                Some(
+                                                    if self.add_format_zip {
+                                                        "zip"
+                                                    } else {
+                                                        "rar"
+                                                    }
+                                                    .into(),
+                                                )
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        // SFX post-steps run inside
+                                        // create_archive on the payload
+                                        // (comment merges with the
+                                        // script, lock/protect/test
+                                        // before conversion); applying
+                                        // them to the finished .exe
+                                        // would clobber the script.
+                                        (
+                                            "RUSTAR_COMMENT_TEXT",
+                                            if sfx && !comment.trim().is_empty() {
+                                                Some(comment.clone())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_RR",
+                                            if sfx && recovery {
+                                                Some("5".into())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_LOCK",
+                                            if sfx && lock {
+                                                Some("1".into())
+                                            } else {
+                                                None
+                                            },
+                                        ),
+                                        (
+                                            "RUSTAR_TEST_AFTER",
+                                            if sfx && test_after {
                                                 Some("1".into())
                                             } else {
                                                 None
@@ -5319,7 +5506,7 @@ impl App {
                                             .map_err(|e| {
                                                 format!("Create failed: {e}")
                                             })?;
-                                            if !comment.trim().is_empty() {
+                                            if !sfx && !comment.trim().is_empty() {
                                                 crate::comment(&out_worker, Some(&comment))
                                                     .map_err(|e| {
                                                         format!("Comment failed: {e}")
@@ -5338,7 +5525,7 @@ impl App {
                                             }
                                             // Post-steps: failures are
                                             // reported and stop delete-after.
-                                            if recovery {
+                                            if !sfx && recovery {
                                                 crate::protect(&out_worker, 5).map_err(
                                                     |e| {
                                                         format!(
@@ -5347,12 +5534,12 @@ impl App {
                                                     },
                                                 )?;
                                             }
-                                            if test_after {
+                                            if !sfx && test_after {
                                                 crate::test(&out_worker).map_err(|e| {
                                                     format!("Test after archiving failed: {e}")
                                                 })?;
                                             }
-                                            if lock {
+                                            if !sfx && lock {
                                                 crate::lock_archive(&out_worker, true)
                                                     .map_err(|e| {
                                                         format!("Lock failed: {e}")

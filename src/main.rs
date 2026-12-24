@@ -463,6 +463,12 @@ fn usage() {
         ("--sfx-setup=<cmd>", "Run command after SFX extraction"),
         ("--sfx-silent", "SFX extracts without messages"),
         ("--sfx-overwrite=<m>", "SFX overwrite mode: ask|overwrite|skip"),
+        ("--sfx-license=<t>", "SFX license text shown before extraction (\\n breaks)"),
+        ("--sfx-license-title=<t>", "SFX license dialog title"),
+        ("--sfx-shortcut=<spec>", "SFX shortcut D|P|T|S,src[,folder,description,name,icon] (repeatable)"),
+        ("--sfx-icon=<file.ico>", "SFX icon file (stub icon on Windows, shortcut icon elsewhere)"),
+        ("--sfx-tempmode[=<q>,<t>]", "SFX extracts to a temp folder, runs Setup, deletes it"),
+        ("--sfx-format=<zip|rar>", "SFX payload format for the sfx command (default zip)"),
         ("si[name]", "Read data from standard input (stdin)"),
         ("so", "Extract files to standard output (stdout)"),
         ("sl<size>", "Process files with size less than specified"),
@@ -3181,6 +3187,52 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
             env::set_var("RUSTAR_SFX_OVERWRITE", v);
             env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-license-title=") {
+            if v.is_empty() { return Err(bad("--sfx-license-title needs a title")); }
+            env::set_var("RUSTAR_SFX_LICENSE_TITLE", v);
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-license=") {
+            if v.is_empty() { return Err(bad("--sfx-license needs license text")); }
+            env::set_var("RUSTAR_SFX_LICENSE", v.replace("\\n", "\n"));
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-shortcut=") {
+            if parse_sfx_shortcut(v).is_none() {
+                return Err(bad("--sfx-shortcut must be D|P|T|S,src[,folder,description,name,icon]"));
+            }
+            let prev = env::var("RUSTAR_SFX_SHORTCUTS").unwrap_or_default();
+            env::set_var(
+                "RUSTAR_SFX_SHORTCUTS",
+                if prev.is_empty() { v.to_string() } else { format!("{prev}\n{v}") },
+            );
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-icon=") {
+            if v.is_empty() { return Err(bad("--sfx-icon needs an .ico file")); }
+            env::set_var("RUSTAR_SFX_ICON", v);
+            env::set_var("RUSTAR_SFX", "1");
+        } else if a == "--sfx-tempmode" || a == "--sfx-temp-mode" {
+            env::set_var("RUSTAR_SFX_TEMPMODE", "1");
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a
+            .strip_prefix("--sfx-tempmode=")
+            .or_else(|| a.strip_prefix("--sfx-temp-mode="))
+        {
+            env::set_var("RUSTAR_SFX_TEMPMODE", "1");
+            if !v.is_empty() {
+                match v.rsplit_once(',') {
+                    Some((q, t)) if !q.trim().is_empty() && !t.trim().is_empty() => {
+                        env::set_var("RUSTAR_SFX_TEMP_QUESTION", q.trim());
+                        env::set_var("RUSTAR_SFX_TEMP_TITLE", t.trim());
+                    }
+                    _ => env::set_var("RUSTAR_SFX_TEMP_QUESTION", v),
+                }
+            }
+            env::set_var("RUSTAR_SFX", "1");
+        } else if let Some(v) = a.strip_prefix("--sfx-format=") {
+            if !matches!(v, "zip" | "rar") {
+                return Err(bad("--sfx-format must be zip or rar"));
+            }
+            env::set_var("RUSTAR_SFX_FORMAT", v);
+            env::set_var("RUSTAR_SFX", "1");
         } else if a == "-oh" {
             env::set_var("RUSTAR_OH", "1");
         } else if a == "-iver" {
@@ -3315,14 +3367,13 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     }
     let args: &[String] = &owned;
     if args.is_empty() {
-        // SFX: if this executable carries an appended ZIP payload,
-        // running it with no arguments extracts the payload (RustRAR SFX
-        // behavior) instead of opening the GUI.
+        // SFX: if this executable carries an appended ZIP or RAR
+        // payload, running it with no arguments extracts the
+        // payload (RustRAR SFX behavior) instead of opening the GUI.
         if let Ok(exe) = env::current_exe() {
-            if let Some(off) = zip_offset(&exe) {
-                if off > 0 {
-                    return run_sfx_stub(&exe);
-                }
+            let zip_sfx = zip_offset(&exe).is_some_and(|o| o > 0);
+            if zip_sfx || rar_offset(&exe).is_some_and(|o| o > 0) {
+                return run_sfx_stub(&exe);
             }
         }
         return run_gui(None);
@@ -4232,6 +4283,118 @@ fn zip_offset(path: &Path) -> Option<u64> {
     parse_zip_eocd(path).map(|e| e.offset)
 }
 
+/// Offset of a RAR payload in a (possibly SFX-prepended) file.
+/// Candidates are validated against the first block header CRC:
+/// the stub executable itself contains the RAR signature literal
+/// in its code, so a bare signature search would match the stub
+/// long before the real payload. Scans chunk-wise, never whole.
+fn rar_offset(path: &Path) -> Option<u64> {
+    if rar_header_valid_at(path, 0) {
+        return Some(0);
+    }
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    // A stub is an executable (tens of MB at most); a signature
+    // deeper than this is payload data, not a payload start.
+    let scan_len = file_len.min(512 * 1024 * 1024);
+    let mut chunk = vec![0u8; 1024 * 1024];
+    let mut base: u64 = 0;
+    let mut tail: Vec<u8> = Vec::new();
+    while base < scan_len {
+        let want = ((scan_len - base) as usize).min(chunk.len());
+        let n = file.read(&mut chunk[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        let mut data = tail.clone();
+        data.extend_from_slice(&chunk[..n]);
+        let data_base = base - tail.len() as u64;
+        let mut i = 0usize;
+        while i + 7 <= data.len() {
+            match data[i..].iter().position(|&b| b == b'R') {
+                Some(p) => i += p,
+                None => break,
+            }
+            if i + 7 > data.len() {
+                break;
+            }
+            if &data[i..i + 7] == b"Rar!\x1a\x07\x00"
+                || (i + 8 <= data.len() && &data[i..i + 8] == b"Rar!\x1a\x07\x01\x00")
+            {
+                let off = data_base + i as u64;
+                if rar_header_valid_at(path, off) {
+                    return Some(off);
+                }
+            }
+            i += 1;
+        }
+        // Keep an overlap so a signature split across chunks is seen.
+        let keep = 16.min(data.len());
+        tail = data[data.len() - keep..].to_vec();
+        base += n as u64;
+    }
+    None
+}
+
+/// Validate the first RAR block header at `off` (main or
+/// encryption header, header CRC must match).
+fn rar_header_valid_at(path: &Path, off: u64) -> bool {
+    let Ok(mut f) = File::open(path) else { return false };
+    if f.seek(SeekFrom::Start(off)).is_err() {
+        return false;
+    }
+    let mut sig = [0u8; 8];
+    let Ok(n) = f.read(&mut sig) else { return false };
+    if n >= 8 && &sig == b"Rar!\x1a\x07\x01\x00" {
+        // RAR5: CRC32 + header-size vint + header bytes.
+        let mut prefix = [0u8; 14];
+        let Ok(m) = f.read(&mut prefix) else { return false };
+        if m < 6 {
+            return false;
+        }
+        let stored = u32::from_le_bytes(prefix[..4].try_into().unwrap());
+        let mut p = 4usize;
+        let Some(hsize) = read_vint(&prefix[..m], &mut p) else { return false };
+        if hsize == 0 || hsize > 1024 * 1024 {
+            return false;
+        }
+        let mut rest = vec![0u8; (p - 4) + hsize as usize];
+        rest[..p - 4].copy_from_slice(&prefix[4..p]);
+        if f.seek(SeekFrom::Start(off + 8 + p as u64)).is_err()
+            || f.read_exact(&mut rest[p - 4..]).is_err()
+        {
+            return false;
+        }
+        if crc32(&rest) != stored {
+            return false;
+        }
+        let mut hp = p - 4;
+        matches!(read_vint(&rest, &mut hp), Some(1) | Some(4))
+    } else if n >= 7 && &sig[..7] == b"Rar!\x1a\x07\x00" {
+        // RAR4: HEAD_CRC16 + type 0x73 (main) + flags + HEAD_SIZE.
+        if f.seek(SeekFrom::Start(off + 7)).is_err() {
+            return false;
+        }
+        let mut head = [0u8; 7];
+        if f.read_exact(&mut head).is_err() || head[2] != 0x73 {
+            return false;
+        }
+        let hsize = u16::from_le_bytes([head[5], head[6]]) as usize;
+        if !(13..=4096).contains(&hsize) {
+            return false;
+        }
+        let mut rest = vec![0u8; hsize - 2];
+        rest[..5].copy_from_slice(&head[2..7]);
+        if f.read_exact(&mut rest[5..]).is_err() {
+            return false;
+        }
+        let stored = u16::from_le_bytes([head[0], head[1]]);
+        (crc32(&rest) & 0xffff) as u16 == stored
+    } else {
+        false
+    }
+}
+
 /// Reader that presents a file starting at `offset` as starting at 0,
 /// so prepended (SFX) ZIP payloads parse with correct offsets.
 struct OffsetFile {
@@ -4314,6 +4477,17 @@ fn detect(path: &Path) -> io::Result<Format> {
     // SFX / prepended ZIP: EOCD present near the end
     if zip_offset(path).is_some() {
         return Ok(Format::Zip);
+    }
+    // SFX / prepended RAR: an executable stub (MZ/ELF/Mach-O)
+    // carrying a validated RAR payload. Gated on the executable
+    // magic so arbitrary unknown files are not scanned whole.
+    let exe_like = m.starts_with(b"MZ")
+        || m.starts_with(&[0x7f, b'E', b'L', b'F'])
+        || m.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+        || m.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+        || m.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]);
+    if exe_like && rar_offset(path).is_some_and(|o| o > 0) {
+        return Ok(Format::Rar);
     }
     Err(bad("unknown archive format"))
 }
@@ -6771,7 +6945,8 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
         return create_archive_inner(archive, inputs);
     }
     env::remove_var("RUSTAR_POST_DONE");
-    // -sfx with an .exe target: build the ZIP payload first, then convert.
+    // -sfx with an .exe target: build the payload first (ZIP, or
+    // RAR with --sfx-format=rar / -afrar), then convert.
     let sfx_exe_target = env::var("RUSTAR_SFX").is_ok_and(|v| v == "1")
         && archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase().ends_with(".exe");
     let build_path;
@@ -6779,7 +6954,19 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
         if fs::symlink_metadata(archive).is_ok() && !force() {
             return Err(bad(&format!("{} already exists (use -y to overwrite)", archive.display())));
         }
-        build_path = archive.with_extension("zip");
+        let rar_payload = env::var("RUSTAR_SFX_FORMAT").is_ok_and(|v| v == "rar")
+            || env::var("RUSTAR_AF").is_ok_and(|v| v == "rar");
+        build_path = archive.with_extension(if rar_payload { "rar" } else { "zip" });
+        // The payload is built at the .zip/.rar sibling and then
+        // converted (which deletes it): never merge into, or
+        // delete, an archive the user already has there. -y
+        // authorizes overwriting the .exe, not its sibling.
+        if fs::symlink_metadata(&build_path).is_ok() {
+            return Err(bad(&format!(
+                "SFX payload path {} already exists; rename it or choose another SFX name",
+                build_path.display()
+            )));
+        }
         &build_path
     } else {
         archive
@@ -6865,11 +7052,28 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         }
     }
     if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
-        if !is_zip {
-            return Err(bad("-sfx conversion is only supported for ZIP archives (the built-in stub extracts a ZIP payload)"));
+        if !is_zip && !is_rar {
+            return Err(bad("-sfx conversion is only supported for ZIP and RAR archives (the built-in stub extracts a ZIP or RAR payload)"));
         }
         if volume_size().is_some() {
             return Err(bad("-sfx cannot be combined with volumes (-v)"));
+        }
+        // Fail before creating anything when the SFX icon is
+        // missing or a shortcut spec is malformed, not after the
+        // payload archive has been built.
+        if let Ok(icon) = env::var("RUSTAR_SFX_ICON") {
+            if !icon.is_empty() && !Path::new(&icon).is_file() {
+                return Err(bad(&format!("SFX icon {icon} not found")));
+            }
+        }
+        if let Ok(specs) = env::var("RUSTAR_SFX_SHORTCUTS") {
+            for line in specs.lines().filter(|l| !l.trim().is_empty()) {
+                if parse_sfx_shortcut(line.trim()).is_none() {
+                    return Err(bad(&format!(
+                        "bad SFX shortcut spec {line:?} (want D|P|T|S,src[,folder,description,name,icon])"
+                    )));
+                }
+            }
         }
     }
     if env::var("RUSTAR_RR").is_ok() {
@@ -9472,8 +9676,11 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
     };
     if multipart { return Ok(()); }
     // Stream block headers only; never load the whole archive.
+    // An SFX stub prefix is skipped via the validated payload offset.
+    let payload_off = rar_offset(path).unwrap_or(0);
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(payload_off))?;
     let mut magic = [0u8; 8];
     let magic_len = file.read(&mut magic)?;
     let read_at = |file: &mut File, pos: u64, buf: &mut [u8]| -> io::Result<()> {
@@ -9494,7 +9701,7 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
     }
     if magic_len >= 8 && &magic == b"Rar!\x1a\x07\x01\x00" {
         // RAR5
-        let mut pos = 8u64;
+        let mut pos = payload_off + 8;
         let mut seen_block = false;
         loop {
             if pos >= file_len {
@@ -9545,7 +9752,7 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
         }
     } else if magic_len >= 7 && &magic[..7] == b"Rar!\x1a\x07\x00" {
         // RAR4
-        let mut pos = 7u64;
+        let mut pos = payload_off + 7;
         let mut seen_block = false;
         loop {
             if pos == file_len && seen_block {
@@ -9581,7 +9788,9 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
 /// Stage such archives under an ASCII temp name; the staged copy is
 /// unlinked right after opening (the open handle keeps the inode).
 /// Multi-volume RAR sets with non-ASCII names still cannot chain to
-/// the next volume through the staged name.
+/// the next volume through the staged name. An SFX-prepended RAR
+/// payload is staged the same way, sliced from its payload offset,
+/// so extraction never depends on the reader skipping the stub.
 fn rar_stage(path: &Path) -> io::Result<PathBuf> {
     #[cfg(unix)]
     let ascii = {
@@ -9590,11 +9799,17 @@ fn rar_stage(path: &Path) -> io::Result<PathBuf> {
     };
     #[cfg(not(unix))]
     let ascii = path.to_string_lossy().is_ascii();
-    if ascii {
+    let payload_off = rar_offset(path).unwrap_or(0);
+    if ascii && payload_off == 0 {
         return Ok(path.to_path_buf());
     }
     let (tmp, mut out) = unique_temp_file("rustrar-rar", ".rar")?;
-    let result = copy_cancel(&mut File::open(path)?, &mut out).and_then(|_| out.flush());
+    let result = (|| -> io::Result<()> {
+        let mut src = File::open(path)?;
+        src.seek(SeekFrom::Start(payload_off))?;
+        copy_cancel(&mut src, &mut out)?;
+        out.flush()
+    })();
     drop(out);
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
@@ -10197,51 +10412,197 @@ fn bench() -> io::Result<()> {
     Ok(())
 }
 
-/// SFX options, stored as a script in the ZIP payload comment
-/// (the classic SFX script form):
+/// SFX options, stored as a script in the payload comment (ZIP
+/// comment or RAR5 CMT service header), in the classic SFX script
+/// form:
 ///   ;RustRAR SFX script
 ///   Title=<dialog title>
-///   Text=<dialog text, \n for line breaks>
+///   Text=<dialog text, \n for line breaks>  (or Text={...} block)
+///   License=<license dialog title>{<license text>}
 ///   Path=<default extraction path>
 ///   Setup=<command run after extraction>
 ///   Silent=1
-///   Overwrite=ask|overwrite|skip
+///   Overwrite=ask|overwrite|skip   (classic 0|1|2 also read)
+///   TempMode[=<question>,<title>]
+///   Shortcut=<D|P|T|S>,<src>,<dest folder>,<description>,<name>[,<icon>]
+///   Icon=<icon file>
 /// The stub (this executable run with no arguments) reads the
-/// script from its own payload comment and honors it. What the
-/// stub cannot do: a graphical dialog (title/text print to the
-/// console instead), license/icon/shortcut script commands, and
-/// TempMode; Silent= suppresses the title/text/setup/final
-/// messages, per-file extraction lines still print. Unknown
-/// script lines are ignored on read and never written by us.
+/// script from its own payload and honors it: on Windows a flat
+/// themed dialog (license first, then destination), elsewhere a
+/// console prompt. Silent= skips every prompt including the
+/// license; TempMode extracts to a fresh temp folder, runs Setup
+/// there and deletes the folder afterwards. Unknown script lines
+/// are ignored on read and never written by us.
+#[derive(Default, Clone, Debug, PartialEq)]
+struct SfxShortcut {
+    /// D=Desktop, P=Start Menu/Programs, T=Startup, S=Start Menu.
+    dest_type: char,
+    src: String,
+    dest_folder: String,
+    description: String,
+    name: String,
+    icon: String,
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 struct SfxOptions {
     title: Option<String>,
     text: Option<String>,
+    license_title: Option<String>,
+    license: Option<String>,
     path: Option<String>,
     setup: Option<String>,
     silent: bool,
     overwrite: Option<String>,
+    temp_mode: bool,
+    temp_question: Option<String>,
+    temp_title: Option<String>,
+    shortcuts: Vec<SfxShortcut>,
+    icon: Option<String>,
+}
+
+/// Split one Shortcut= value: comma-separated, a field containing
+/// a comma is double-quoted, a quote inside a quoted field is
+/// doubled. Only dest type and source are required.
+fn parse_sfx_shortcut(value: &str) -> Option<SfxShortcut> {
+    let mut fields: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = value.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                fields.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    fields.push(cur.trim().to_string());
+    let dest_type = fields.first()?.chars().next()?.to_ascii_uppercase();
+    if !matches!(dest_type, 'D' | 'P' | 'T' | 'S') {
+        return None;
+    }
+    let src = fields.get(1).cloned().unwrap_or_default();
+    if src.is_empty() {
+        return None;
+    }
+    let get = |i: usize| fields.get(i).cloned().unwrap_or_default();
+    Some(SfxShortcut {
+        dest_type,
+        src,
+        dest_folder: get(2),
+        description: get(3),
+        name: get(4),
+        icon: get(5),
+    })
+}
+
+fn sfx_shortcut_line(s: &SfxShortcut) -> String {
+    let q = |v: &str| {
+        if v.contains([',', '"']) {
+            format!("\"{}\"", v.replace('"', "\"\""))
+        } else {
+            v.to_string()
+        }
+    };
+    let mut parts = vec![
+        s.dest_type.to_string(),
+        q(&s.src),
+        q(&s.dest_folder),
+        q(&s.description),
+        q(&s.name),
+    ];
+    if !s.icon.is_empty() {
+        parts.push(q(&s.icon));
+    }
+    format!("Shortcut={}", parts.join(","))
 }
 
 impl SfxOptions {
     fn any(&self) -> bool {
         self.title.is_some()
             || self.text.is_some()
+            || self.license.is_some()
             || self.path.is_some()
             || self.setup.is_some()
             || self.silent
             || self.overwrite.is_some()
+            || self.temp_mode
+            || !self.shortcuts.is_empty()
+            || self.icon.is_some()
     }
     fn from_env() -> SfxOptions {
         let get = |k: &str| env::var(k).ok().filter(|v| !v.is_empty());
+        let shortcuts = get("RUSTAR_SFX_SHORTCUTS")
+            .map(|v| {
+                v.lines()
+                    .filter_map(|l| parse_sfx_shortcut(l.trim()))
+                    .collect()
+            })
+            .unwrap_or_default();
         SfxOptions {
             title: get("RUSTAR_SFX_TITLE"),
             text: get("RUSTAR_SFX_TEXT"),
+            license_title: get("RUSTAR_SFX_LICENSE_TITLE"),
+            license: get("RUSTAR_SFX_LICENSE"),
             path: get("RUSTAR_SFX_PATH"),
             setup: get("RUSTAR_SFX_SETUP"),
             silent: env::var("RUSTAR_SFX_SILENT").is_ok_and(|v| v == "1"),
             overwrite: get("RUSTAR_SFX_OVERWRITE"),
+            temp_mode: env::var("RUSTAR_SFX_TEMPMODE").is_ok_and(|v| v == "1"),
+            temp_question: get("RUSTAR_SFX_TEMP_QUESTION"),
+            temp_title: get("RUSTAR_SFX_TEMP_TITLE"),
+            shortcuts,
+            icon: get("RUSTAR_SFX_ICON"),
         }
+    }
+    /// Env pairs carrying these options into create/convert, for
+    /// the GUI paths (which clear every SFX var by default so a
+    /// session value can never leak into an unrelated archive).
+    fn env_pairs(&self) -> Vec<(&'static str, Option<String>)> {
+        let shortcuts = if self.shortcuts.is_empty() {
+            None
+        } else {
+            Some(
+                self.shortcuts
+                    .iter()
+                    .map(|s| {
+                        sfx_shortcut_line(s)
+                            .strip_prefix("Shortcut=")
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        vec![
+            ("RUSTAR_SFX_TITLE", self.title.clone()),
+            ("RUSTAR_SFX_TEXT", self.text.clone()),
+            ("RUSTAR_SFX_PATH", self.path.clone()),
+            ("RUSTAR_SFX_SETUP", self.setup.clone()),
+            (
+                "RUSTAR_SFX_SILENT",
+                if self.silent { Some("1".into()) } else { None },
+            ),
+            ("RUSTAR_SFX_OVERWRITE", self.overwrite.clone()),
+            ("RUSTAR_SFX_LICENSE", self.license.clone()),
+            ("RUSTAR_SFX_LICENSE_TITLE", self.license_title.clone()),
+            ("RUSTAR_SFX_SHORTCUTS", shortcuts),
+            ("RUSTAR_SFX_ICON", self.icon.clone()),
+            (
+                "RUSTAR_SFX_TEMPMODE",
+                if self.temp_mode { Some("1".into()) } else { None },
+            ),
+            ("RUSTAR_SFX_TEMP_QUESTION", self.temp_question.clone()),
+            ("RUSTAR_SFX_TEMP_TITLE", self.temp_title.clone()),
+        ]
     }
     fn script_lines(&self) -> Vec<String> {
         let mut lines = vec![";RustRAR SFX script".to_string()];
@@ -10250,6 +10611,20 @@ impl SfxOptions {
         }
         if let Some(v) = &self.text {
             lines.push(format!("Text={}", v.replace('\r', "").replace('\n', "\\n")));
+        }
+        if let Some(v) = &self.license {
+            // Classic brace block; a lone } line ends it, so the
+            // license text itself must not contain one.
+            let title = self
+                .license_title
+                .as_deref()
+                .unwrap_or("License")
+                .replace(['\n', '\r', '{', '}'], " ");
+            lines.push(format!("License={title}{{"));
+            for l in v.replace('\r', "").lines() {
+                lines.push(if l.trim() == "}" { " }".to_string() } else { l.to_string() });
+            }
+            lines.push("}".to_string());
         }
         if let Some(v) = &self.path {
             lines.push(format!("Path={}", v.replace(['\n', '\r'], " ")));
@@ -10263,26 +10638,127 @@ impl SfxOptions {
         if let Some(v) = &self.overwrite {
             lines.push(format!("Overwrite={v}"));
         }
+        if self.temp_mode {
+            match (&self.temp_question, &self.temp_title) {
+                (Some(q), Some(t)) => lines.push(format!(
+                    "TempMode={},{}",
+                    q.replace(['\n', '\r'], " "),
+                    t.replace(['\n', '\r'], " ")
+                )),
+                (Some(q), None) => {
+                    lines.push(format!("TempMode={}", q.replace(['\n', '\r'], " ")))
+                }
+                _ => lines.push("TempMode".to_string()),
+            }
+        }
+        for s in &self.shortcuts {
+            lines.push(sfx_shortcut_line(s));
+        }
+        if let Some(v) = &self.icon {
+            lines.push(format!("Icon={}", v.replace(['\n', '\r'], " ")));
+        }
         lines
     }
     fn parse(comment: &str) -> SfxOptions {
         let mut opts = SfxOptions::default();
-        for line in comment.lines() {
-            let line = line.trim();
+        let mut lines = comment.lines().peekable();
+        while let Some(raw) = lines.next() {
+            let line = raw.trim();
+            if line.eq_ignore_ascii_case("TempMode") {
+                opts.temp_mode = true;
+                continue;
+            }
             let Some((key, value)) = line.split_once('=') else { continue };
+            let key = key.trim();
             let value = value.trim().to_string();
-            match key.trim() {
-                "Title" => opts.title = Some(value),
-                "Text" => opts.text = Some(value.replace("\\n", "\n")),
-                "Path" => opts.path = Some(value),
-                "Setup" => opts.setup = Some(value),
-                "Silent" => opts.silent = value == "1" || value.eq_ignore_ascii_case("true"),
-                "Overwrite" => {
-                    let v = value.to_lowercase();
+            // Brace blocks: License=<title>{ ... } and Text={ ... },
+            // the block may start on the same line and ends at a
+            // lone } (or a trailing } on the last text line).
+            if (key.eq_ignore_ascii_case("License") || key.eq_ignore_ascii_case("Text"))
+                && value.contains('{')
+            {
+                let (head, rest) = value.split_once('{').unwrap();
+                let mut body: Vec<String> = Vec::new();
+                let mut rest = rest.trim().to_string();
+                loop {
+                    if let Some(stripped) = rest.strip_suffix('}') {
+                        let stripped = stripped.trim_end();
+                        if !stripped.is_empty() {
+                            body.push(stripped.to_string());
+                        }
+                        break;
+                    }
+                    if !rest.is_empty() || !body.is_empty() {
+                        body.push(rest.clone());
+                    }
+                    match lines.next() {
+                        Some(next) => rest = next.trim_end().to_string(),
+                        None => break,
+                    }
+                    if rest.trim() == "}" {
+                        break;
+                    }
+                }
+                let text = body.join("\n").trim().to_string();
+                if key.eq_ignore_ascii_case("License") {
+                    let head = head.trim();
+                    if !head.is_empty() {
+                        opts.license_title = Some(head.to_string());
+                    }
+                    opts.license = Some(text);
+                } else {
+                    opts.text = Some(text);
+                }
+                continue;
+            }
+            match key {
+                _ if key.eq_ignore_ascii_case("Title") => opts.title = Some(value),
+                _ if key.eq_ignore_ascii_case("Text") => {
+                    opts.text = Some(value.replace("\\n", "\n"))
+                }
+                _ if key.eq_ignore_ascii_case("License") => {
+                    opts.license = Some(value.replace("\\n", "\n"))
+                }
+                _ if key.eq_ignore_ascii_case("Path") => opts.path = Some(value),
+                _ if key.eq_ignore_ascii_case("Setup") => opts.setup = Some(value),
+                _ if key.eq_ignore_ascii_case("Silent") => {
+                    // Classic: 1 hides dialog+progress, 2 hides the
+                    // start dialog only. Both skip our prompts.
+                    opts.silent = matches!(value.as_str(), "1" | "2")
+                        || value.eq_ignore_ascii_case("true")
+                }
+                _ if key.eq_ignore_ascii_case("Overwrite") => {
+                    // Classic numeric form: 0 ask, 1 overwrite, 2 skip.
+                    let v = match value.to_lowercase().as_str() {
+                        "0" => "ask".to_string(),
+                        "1" => "overwrite".to_string(),
+                        "2" => "skip".to_string(),
+                        other => other.to_string(),
+                    };
                     if matches!(v.as_str(), "ask" | "overwrite" | "skip") {
                         opts.overwrite = Some(v);
                     }
                 }
+                _ if key.eq_ignore_ascii_case("TempMode") => {
+                    opts.temp_mode = true;
+                    if !value.is_empty() {
+                        // TempMode=<question>,<title>: the title is
+                        // the short tail after the last comma.
+                        match value.rsplit_once(',') {
+                            Some((q, t)) if !q.trim().is_empty() && !t.trim().is_empty() => {
+                                opts.temp_question = Some(q.trim().to_string());
+                                opts.temp_title = Some(t.trim().to_string());
+                            }
+                            _ => opts.temp_question = Some(value),
+                        }
+                    }
+                }
+                _ if key.eq_ignore_ascii_case("Shortcut") => {
+                    if let Some(s) = parse_sfx_shortcut(&value) {
+                        opts.shortcuts.push(s);
+                    }
+                }
+                _ if key.eq_ignore_ascii_case("Icon") => opts.icon = Some(value),
                 _ => {}
             }
         }
@@ -10290,53 +10766,228 @@ impl SfxOptions {
     }
 }
 
-/// Merge the env SFX options into a ZIP payload's comment,
-/// preserving any existing comment text and the lock marker.
+/// Drop any previous SFX script from a payload comment, keeping
+/// the rest verbatim (brace-block bodies included in the drop).
+fn strip_sfx_script(comment: &str) -> Vec<String> {
+    const KEYS: [&str; 10] = [
+        "Title=", "Text=", "License=", "Path=", "Setup=", "Silent=", "Overwrite=",
+        "Shortcut=", "Icon=", "TempMode",
+    ];
+    let mut kept = Vec::new();
+    let mut in_brace = false;
+    for raw in comment.lines() {
+        let l = raw.trim();
+        if in_brace {
+            if l == "}" || l.ends_with('}') {
+                in_brace = false;
+            }
+            continue;
+        }
+        let is_script = l == ";RustRAR SFX script"
+            || KEYS.iter().any(|k| {
+                l.len() >= k.len() && l[..k.len()].eq_ignore_ascii_case(k)
+            });
+        if is_script {
+            if (l.to_lowercase().starts_with("license=")
+                || l.to_lowercase().starts_with("text="))
+                && l.contains('{')
+                && !l.trim_end().ends_with('}')
+            {
+                in_brace = true;
+            }
+            continue;
+        }
+        kept.push(raw.to_string());
+    }
+    kept
+}
+
+/// Merge the env SFX options into a payload's comment (ZIP or
+/// RAR5), preserving any existing comment text and lock marker.
 /// No options in env = comment untouched.
-fn apply_sfx_options_to_zip(zip_path: &Path) -> io::Result<()> {
+fn apply_sfx_options(payload: &Path) -> io::Result<()> {
+    if let Ok(specs) = env::var("RUSTAR_SFX_SHORTCUTS") {
+        for line in specs.lines().filter(|l| !l.trim().is_empty()) {
+            if parse_sfx_shortcut(line.trim()).is_none() {
+                return Err(bad(&format!(
+                    "bad SFX shortcut spec {line:?} (want D|P|T|S,src[,folder,description,name,icon])"
+                )));
+            }
+        }
+    }
     let opts = SfxOptions::from_env();
-    if !opts.any() {
+    // RUSTAR_SFX_CLEAR: the GUI options dialog is authoritative,
+    // so clearing every field strips a script already stored in
+    // the payload instead of silently keeping it.
+    let clear = env::var("RUSTAR_SFX_CLEAR").is_ok_and(|v| v == "1");
+    if !opts.any() && !clear {
         return Ok(());
     }
-    let current = {
-        let z = open_zip(zip_path)?;
-        String::from_utf8_lossy(z.comment()).into_owned()
+    match detect(payload)? {
+        Format::Zip => {
+            let current = {
+                let z = open_zip(payload)?;
+                String::from_utf8_lossy(z.comment()).into_owned()
+            };
+            let mut lines = strip_sfx_script(&current);
+            if opts.any() {
+                lines.extend(opts.script_lines());
+            }
+            set_zip_comment(payload, &lines.join("\n"))
+        }
+        Format::Rar => {
+            // RAR4 has no CMT service header we can write: the
+            // payload converts without a script, said out loud
+            // instead of failing the whole conversion.
+            let mut sig = [0u8; 7];
+            if File::open(payload)
+                .and_then(|mut f| f.read_exact(&mut sig))
+                .is_ok()
+                && &sig == b"Rar!\x1a\x07\x00"
+            {
+                eprintln!(
+                    "warning: SFX script options cannot be stored in a RAR4 payload; \
+                     converting without them"
+                );
+                return Ok(());
+            }
+            let current = rar_get_comment(payload)?.unwrap_or_default();
+            let mut lines = strip_sfx_script(&current);
+            if opts.any() {
+                lines.extend(opts.script_lines());
+            }
+            rar_set_comment(payload, &lines.join("\n"))
+        }
+        f => Err(bad(&format!(
+            "SFX script options are only supported for ZIP and RAR payloads, not {f:?}"
+        ))),
+    }
+}
+
+/// Expand %VAR% environment references in SFX script values
+/// (classic behavior: Path=%temp%\myapp). Unknown names stay
+/// literal so a typo is visible instead of silently empty.
+fn expand_sfx_vars(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match env::var(name) {
+                    Ok(v) => out.push_str(&v),
+                    Err(_) => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Console yes/no prompt (non-Windows fallback). EOF or anything
+/// but y/yes is a no: a license/question must never auto-accept
+/// because stdin was closed.
+fn sfx_console_confirm(question: &str) -> bool {
+    print!("{question} [y/N] ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+        return false;
+    }
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// Create one Shortcut= after extraction. Windows makes a real
+/// .lnk (IShellLink); elsewhere a symlink in the matching user
+/// folder (Desktop / applications / autostart) is the honest
+/// equivalent. Failures warn, they do not fail the extraction.
+fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>) {
+    let src = dest.join(expand_sfx_vars(&s.src).replace('\\', "/"));
+    if !src.exists() {
+        eprintln!("warning: SFX shortcut source {} not found, skipped", src.display());
+        return;
+    }
+    let icon_rel = if s.icon.is_empty() {
+        default_icon.map(|p| p.to_path_buf())
+    } else {
+        let p = dest.join(expand_sfx_vars(&s.icon).replace('\\', "/"));
+        if p.is_file() { Some(p) } else { None }
     };
-    // Drop any previous script block, keep the rest verbatim.
-    let kept: Vec<&str> = current
-        .lines()
-        .filter(|l| {
-            let l = l.trim();
-            l != ";RustRAR SFX script"
-                && !["Title=", "Text=", "Path=", "Setup=", "Silent=", "Overwrite="]
-                    .iter()
-                    .any(|k| l.starts_with(k))
-        })
-        .collect();
-    let mut lines: Vec<String> = kept.iter().map(|s| s.to_string()).collect();
-    lines.extend(opts.script_lines());
-    set_zip_comment(zip_path, &lines.join("\n"))
+    #[cfg(windows)]
+    {
+        match win32::create_sfx_shortcut(s, &src, icon_rel.as_deref()) {
+            Ok(p) => println!("shortcut {}", p.display()),
+            Err(e) => eprintln!("warning: SFX shortcut {} failed: {e}", s.src),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = icon_rel;
+        let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let base = match s.dest_type {
+            'D' => home.join("Desktop"),
+            'T' => home.join(".config/autostart"),
+            _ => home.join(".local/share/applications"),
+        };
+        let folder = if s.dest_folder.is_empty() {
+            base
+        } else {
+            base.join(expand_sfx_vars(&s.dest_folder).replace('\\', "/"))
+        };
+        let name = if s.name.is_empty() {
+            src.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        } else {
+            s.name.clone()
+        };
+        let link = folder.join(&name);
+        let result = fs::create_dir_all(&folder).and_then(|()| {
+            #[cfg(unix)]
+            {
+                if link.symlink_metadata().is_ok() {
+                    fs::remove_file(&link)?;
+                }
+                std::os::unix::fs::symlink(&src, &link)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(bad("SFX shortcuts are not supported on this platform"))
+            }
+        });
+        match result {
+            Ok(()) => println!("shortcut {}", link.display()),
+            Err(e) => eprintln!("warning: SFX shortcut {} failed: {e}", s.src),
+        }
+    }
 }
 
 /// Run this executable as an SFX stub: read the script from the
-/// payload comment, extract to Path= (or cwd), honor Silent= and
-/// Overwrite=, then run Setup= in the destination.
+/// payload comment (ZIP or RAR), show the license/dialog (GUI on
+/// Windows, console elsewhere; Silent= skips all prompts),
+/// extract to Path= (or cwd, or a temp folder in TempMode),
+/// create Shortcut= links, then run Setup= in the destination.
 fn run_sfx_stub(exe: &Path) -> io::Result<()> {
-    let comment = parse_zip_eocd(exe)
-        .map(|e| decode_raw_name(&e.comment))
-        .unwrap_or_default();
+    let comment = match detect(exe) {
+        Ok(Format::Rar) => rar_get_comment(exe).ok().flatten().unwrap_or_default(),
+        _ => parse_zip_eocd(exe)
+            .map(|e| decode_raw_name(&e.comment))
+            .unwrap_or_default(),
+    };
     let opts = SfxOptions::parse(&comment);
-    if !opts.silent {
-        if let Some(title) = &opts.title {
-            println!("{title}");
-        }
-        if let Some(text) = &opts.text {
-            println!("{text}");
-        }
-    }
-    let dest = match &opts.path {
+    let default_dest = match &opts.path {
         Some(p) => {
-            let p = PathBuf::from(p);
+            let p = PathBuf::from(expand_sfx_vars(p));
             if p.is_absolute() {
                 p
             } else {
@@ -10344,6 +10995,52 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
             }
         }
         None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    // Prompt phase. Returns the chosen destination.
+    let dest = if opts.silent {
+        if opts.temp_mode {
+            sfx_temp_dir()?
+        } else {
+            default_dest
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            match win32::sfx_stub_dialog(&opts, &default_dest) {
+                Some(d) => d,
+                None => return Err(bad("cancelled")),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(title) = &opts.title {
+                println!("{title}");
+            }
+            if let Some(text) = &opts.text {
+                println!("{text}");
+            }
+            if let Some(license) = &opts.license {
+                println!(
+                    "{}\n{license}",
+                    opts.license_title.as_deref().unwrap_or("License")
+                );
+                if !sfx_console_confirm("Accept the license and continue?") {
+                    return Err(bad("cancelled"));
+                }
+            }
+            if opts.temp_mode {
+                let q = opts
+                    .temp_question
+                    .as_deref()
+                    .unwrap_or("Extract to a temporary folder and run setup?");
+                if !sfx_console_confirm(q) {
+                    return Err(bad("cancelled"));
+                }
+                sfx_temp_dir()?
+            } else {
+                default_dest
+            }
+        }
     };
     // Overwrite mode maps onto the extraction overwrite switch;
     // "ask" keeps the default (existing files are skipped with a
@@ -10356,37 +11053,118 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
         Some("skip") => env::set_var("RUSTAR_OVERWRITE", "skip"),
         _ => {}
     }
-    extract(exe, dest.clone(), true)?;
-    if let Some(setup) = &opts.setup {
-        if !opts.silent {
-            println!("Running setup: {setup}");
+    let result = (|| -> io::Result<()> {
+        extract(exe, dest.clone(), true)?;
+        let default_icon = opts.icon.as_ref().and_then(|i| {
+            let p = dest.join(expand_sfx_vars(i).replace('\\', "/"));
+            if p.is_file() { Some(p) } else { None }
+        });
+        for s in &opts.shortcuts {
+            create_sfx_shortcut(s, &dest, default_icon.as_deref());
         }
-        let mut parts = setup.split_whitespace();
-        let program = parts.next().unwrap_or_default();
-        if program.is_empty() {
-            return Err(bad("SFX Setup command is empty"));
+        if let Some(setup) = &opts.setup {
+            let setup = expand_sfx_vars(setup);
+            if !opts.silent {
+                println!("Running setup: {setup}");
+            }
+            let mut parts = setup.split_whitespace();
+            let program = parts.next().unwrap_or_default();
+            if program.is_empty() {
+                return Err(bad("SFX Setup command is empty"));
+            }
+            // A relative program name resolves inside the destination
+            // first (the classic Setup=app.exe form).
+            let in_dest = dest.join(program);
+            let program_path = if in_dest.is_file() { in_dest } else { PathBuf::from(program) };
+            let status = std::process::Command::new(&program_path)
+                .args(parts)
+                .current_dir(&dest)
+                .status()
+                .map_err(|e| bad(&format!("SFX Setup {setup}: {e}")))?;
+            if !status.success() {
+                return Err(bad(&format!("SFX Setup {setup} exited with {status}")));
+            }
         }
-        // A relative program name resolves inside the destination
-        // first (the classic Setup=app.exe form).
-        let in_dest = dest.join(program);
-        let program_path = if in_dest.is_file() { in_dest } else { PathBuf::from(program) };
-        let status = std::process::Command::new(&program_path)
-            .args(parts)
-            .current_dir(&dest)
-            .status()
-            .map_err(|e| bad(&format!("SFX Setup {setup}: {e}")))?;
-        if !status.success() {
-            return Err(bad(&format!("SFX Setup {setup} exited with {status}")));
-        }
-    }
-    if !opts.silent {
+        Ok(())
+    })();
+    if opts.temp_mode {
+        // Classic TempMode: the temp folder is deleted once Setup
+        // has run (or extraction failed), never left behind.
+        let _ = fs::remove_dir_all(&dest);
+    } else if result.is_ok() && !opts.silent {
         println!("Extracted to {}", dest.display());
     }
-    Ok(())
+    result
 }
 
-/// Create a self-extracting archive: copy of this executable + appended ZIP.
-/// `rustrar l/x` on the result works via EOCD scanning for the payload.
+/// Fresh unique temp folder for TempMode extraction.
+fn sfx_temp_dir() -> io::Result<PathBuf> {
+    for _ in 0..100 {
+        let dir = env::temp_dir().join(format!("rustrar-sfx-{}", unique_suffix()));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(bad("cannot create a temporary folder for SFX TempMode"))
+}
+
+/// The stub executable to prepend. With Icon= / --sfx-icon= on
+/// Windows the icon resource of a temp copy is replaced BEFORE
+/// the payload is appended (a resource update rewrites the PE
+/// and would drop an already-appended payload). Elsewhere the
+/// icon is recorded in the script and used for shortcuts; the
+/// stub keeps its own icon and that is said out loud.
+/// Returns (stub path, temp copy to delete afterwards).
+fn sfx_stub_source() -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let exe = env::current_exe()?;
+    let Some(icon) = SfxOptions::from_env().icon else {
+        return Ok((exe, None));
+    };
+    let icon_path = PathBuf::from(&icon);
+    if !icon_path.is_file() {
+        return Err(bad(&format!("SFX icon {} not found", icon_path.display())));
+    }
+    #[cfg(windows)]
+    {
+        let (tmp, tmp_file) = unique_temp_file("rustrar-sfx-stub", ".exe")?;
+        drop(tmp_file);
+        let result = fs::copy(&exe, &tmp)
+            .map_err(io::Error::from)
+            .and_then(|_| win32::replace_exe_icon(&tmp, &icon_path));
+        if let Err(e) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok((tmp.clone(), Some(tmp)))
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!(
+            "note: SFX Icon={icon} is stored in the script (shortcut icon); \
+             replacing the stub icon needs Windows"
+        );
+        Ok((exe, None))
+    }
+}
+
+/// Verify an assembled SFX file's payload parses (ZIP central
+/// directory, or RAR block walk from the payload offset).
+fn verify_sfx_payload(path: &Path, format: Format) -> bool {
+    match format {
+        Format::Zip => zip_cd_records(path).is_ok(),
+        Format::Rar => {
+            rar_offset(path).is_some_and(|o| o > 0) && rar_check_complete(path).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Create a self-extracting archive: copy of this executable +
+/// appended ZIP payload (RAR payload with --sfx-format=rar or
+/// -afrar). `rustrar l/x` on the result works via payload
+/// scanning; running it with no arguments extracts it.
 fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     if inputs.is_empty() { return Err(bad("sfx needs files to pack")); }
     check_create_target(out)?;
@@ -10396,29 +11174,47 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     {
         return Err(bad("refusing to overwrite the running executable"));
     }
+    let rar_payload = env::var("RUSTAR_SFX_FORMAT").is_ok_and(|v| v == "rar")
+        || env::var("RUSTAR_AF").is_ok_and(|v| v == "rar");
+    let format = if rar_payload { Format::Rar } else { Format::Zip };
     let entries = collect_entries(out, inputs)?;
-    let (tmp, tmp_file) = unique_temp_file("rustrar-sfx-payload", ".zip")?;
+    let (tmp, tmp_file) =
+        unique_temp_file("rustrar-sfx-payload", if rar_payload { ".rar" } else { ".zip" })?;
     drop(tmp_file);
-    let payload_result = create_zip_entries(&tmp, &entries)
-        .and_then(|()| apply_sfx_options_to_zip(&tmp));
+    let payload_result = if rar_payload {
+        create_rar5(&tmp, &entries)
+    } else {
+        create_zip_entries(&tmp, &entries)
+    }
+    .and_then(|()| apply_sfx_options(&tmp));
     restore_tsp_sources();
     if let Err(e) = payload_result {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    let (stub, stub_tmp) = match sfx_stub_source() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
     let (out_tmp, out_file) = sibling_temp_file(out)?;
     let result = (|| -> io::Result<()> {
         let mut f = io::BufWriter::new(out_file);
-        copy_cancel(&mut File::open(&exe)?, &mut f)?;
+        copy_cancel(&mut File::open(&stub)?, &mut f)?;
         copy_cancel(&mut File::open(&tmp)?, &mut f)?;
         f.flush()
     })();
     let _ = fs::remove_file(&tmp);
+    if let Some(t) = &stub_tmp {
+        let _ = fs::remove_file(t);
+    }
     if let Err(e) = result {
         let _ = fs::remove_file(&out_tmp);
         return Err(e);
     }
-    if zip_cd_records(&out_tmp).is_err() {
+    if !verify_sfx_payload(&out_tmp, format) {
         let _ = fs::remove_file(&out_tmp);
         return Err(bad("SFX creation failed verification"));
     }
@@ -15020,12 +15816,18 @@ fn rar5_entry_times(path: &Path) -> HashMap<String, (i64, i64, i64)> {
 fn rar5_headers_file(path: &Path) -> Vec<Rar5Header> {
     let mut out = Vec::new();
     let Ok(mut f) = File::open(path) else { return out };
+    // SFX payloads start after the stub; header positions stay
+    // absolute so comment rewrite preserves the stub prefix.
+    let payload_off = rar_offset(path).unwrap_or(0);
+    if f.seek(SeekFrom::Start(payload_off)).is_err() {
+        return out;
+    }
     let mut sig = [0u8; 8];
     if f.read_exact(&mut sig).is_err() || &sig != b"Rar!\x1a\x07\x01\x00" {
         return out;
     }
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut pos: u64 = 8;
+    let mut pos: u64 = payload_off + 8;
     loop {
         if f.seek(SeekFrom::Start(pos)).is_err() {
             break;
@@ -15339,16 +16141,22 @@ fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// s: convert a ZIP archive to SFX by prepending this executable.
-/// The original archive is replaced by the .exe.
+/// s: convert a ZIP or RAR archive to SFX by prepending this
+/// executable. The original archive is replaced by the .exe.
+/// Script options land in the payload comment (ZIP comment or
+/// RAR5 CMT header; a RAR4 payload converts without a script).
 fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     if volume_parts(archive).is_some() {
         return Err(bad("s conversion does not support volumes"));
     }
-    if detect(archive)? != Format::Zip {
-        return Err(bad("s conversion is only supported for ZIP archives (the built-in stub extracts a ZIP payload)"));
+    let format = detect(archive)?;
+    if !matches!(format, Format::Zip | Format::Rar) {
+        return Err(bad("s conversion is only supported for ZIP and RAR archives (the built-in stub extracts a ZIP or RAR payload)"));
     }
-    let offset = zip_offset(archive).ok_or_else(|| bad("not a readable ZIP archive"))?;
+    let offset = match format {
+        Format::Zip => zip_offset(archive).ok_or_else(|| bad("not a readable ZIP archive"))?,
+        _ => rar_offset(archive).ok_or_else(|| bad("not a readable RAR archive"))?,
+    };
     if offset > 0 {
         return Err(bad(&format!("{} is already an SFX archive", archive.display())));
     }
@@ -15365,15 +16173,29 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     {
         return Err(bad("refusing to overwrite the running executable"));
     }
-    apply_sfx_options_to_zip(archive)?;
-    let payload_len = effective_zip_len(archive, fs::metadata(archive)?.len());
+    // Stub (and its icon replacement) first: if that fails, the
+    // source archive's comment has not been touched yet.
+    let (stub, stub_tmp) = sfx_stub_source()?;
+    if let Err(e) = apply_sfx_options(archive) {
+        if let Some(t) = &stub_tmp {
+            let _ = fs::remove_file(t);
+        }
+        return Err(e);
+    }
+    let payload_len = match format {
+        Format::Zip => effective_zip_len(archive, fs::metadata(archive)?.len()),
+        _ => fs::metadata(archive)?.len(),
+    };
     let (tmp, tmp_file) = sibling_temp_file(&out)?;
     let result = (|| -> io::Result<()> {
         let mut f = io::BufWriter::new(tmp_file);
-        copy_cancel(&mut File::open(&exe)?, &mut f)?;
+        copy_cancel(&mut File::open(&stub)?, &mut f)?;
         copy_file_prefix(archive, payload_len, &mut f)?;
         f.flush()
     })();
+    if let Some(t) = &stub_tmp {
+        let _ = fs::remove_file(t);
+    }
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -15384,7 +16206,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
     }
     // Verify the SFX payload parses before deleting the source.
-    if zip_cd_records(&tmp).is_err() {
+    if !verify_sfx_payload(&tmp, format) {
         let _ = fs::remove_file(&tmp);
         return Err(bad("SFX conversion failed verification; source kept"));
     }
@@ -15394,19 +16216,34 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-/// s-: remove the SFX stub, leaving the plain ZIP archive.
+/// s-: remove the SFX stub, leaving the plain ZIP or RAR archive.
 fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
-    let offset = zip_offset(path)
-        .filter(|&o| o > 0)
-        .ok_or_else(|| bad(&format!("{} is not an SFX archive (no appended ZIP payload)", path.display())))?;
-    let out = path.with_extension("zip");
+    let (offset, format) = match zip_offset(path).filter(|&o| o > 0) {
+        Some(o) => (o, Format::Zip),
+        None => match rar_offset(path).filter(|&o| o > 0) {
+            Some(o) => (o, Format::Rar),
+            None => {
+                return Err(bad(&format!(
+                    "{} is not an SFX archive (no appended ZIP or RAR payload)",
+                    path.display()
+                )))
+            }
+        },
+    };
+    let out = path.with_extension(match format {
+        Format::Rar => "rar",
+        _ => "zip",
+    });
     if out == path {
-        return Err(bad("SFX archive already has a .zip name"));
+        return Err(bad("SFX archive already has an archive name"));
     }
     if fs::symlink_metadata(&out).is_ok() && !force() {
         return Err(bad(&format!("{} already exists (use -y to overwrite)", out.display())));
     }
-    let end = effective_zip_len(path, fs::metadata(path)?.len());
+    let end = match format {
+        Format::Zip => effective_zip_len(path, fs::metadata(path)?.len()),
+        _ => fs::metadata(path)?.len(),
+    };
     if offset >= end {
         return Err(bad("corrupt SFX payload"));
     }
@@ -15422,7 +16259,11 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if zip_cd_records(&tmp).is_err() {
+    let verified = match format {
+        Format::Zip => zip_cd_records(&tmp).is_ok(),
+        _ => rar_check_complete(&tmp).is_ok(),
+    };
+    if !verified {
         let _ = fs::remove_file(&tmp);
         return Err(bad("SFX extraction failed verification; source kept"));
     }
@@ -15662,6 +16503,86 @@ fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
         // stays 0 in RAR5 encrypted empty files.
     }
     out
+}
+
+/// Streaming AES-256-CBC encrypt for RAR5 file data: reads in
+/// 64 KiB chunks and carries a partial block across reads, so an
+/// encrypted entry (stored, compressed spool, or solid chain spool)
+/// is never held whole in RAM. Byte-identical to
+/// `aes256_cbc_encrypt` on the same input, including the zero
+/// padding of a final partial block and no block at all for empty
+/// input. Returns the plaintext byte count.
+fn aes256_cbc_encrypt_stream<R: Read, W: Write>(
+    key: &[u8; 32],
+    iv: &[u8; 16],
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<u64> {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    let cipher = aes::Aes256::new_from_slice(key).unwrap();
+    let mut prev = *iv;
+    let mut plain_total: u64 = 0;
+    let mut carry = [0u8; 16];
+    let mut carry_len = 0usize;
+    let mut buf = [0u8; 64 * 1024];
+    let mut out = Vec::with_capacity(64 * 1024 + 16);
+    loop {
+        check_cancel()?;
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        plain_total += n as u64;
+        let mut data = &buf[..n];
+        if carry_len > 0 {
+            let take = (16 - carry_len).min(data.len());
+            carry[carry_len..carry_len + take].copy_from_slice(&data[..take]);
+            carry_len += take;
+            data = &data[take..];
+            if carry_len == 16 {
+                encrypt_cbc_block(&cipher, &mut prev, &carry, &mut out);
+                carry_len = 0;
+            }
+        }
+        let full = data.len() / 16 * 16;
+        for chunk in data[..full].chunks_exact(16) {
+            encrypt_cbc_block(&cipher, &mut prev, chunk, &mut out);
+        }
+        let rest = &data[full..];
+        if !rest.is_empty() {
+            carry[..rest.len()].copy_from_slice(rest);
+            carry_len = rest.len();
+        }
+        if !out.is_empty() {
+            writer.write_all(&out)?;
+            out.clear();
+        }
+    }
+    if carry_len > 0 {
+        let mut block = [0u8; 16];
+        block[..carry_len].copy_from_slice(&carry[..carry_len]);
+        encrypt_cbc_block(&cipher, &mut prev, &block, &mut out);
+        writer.write_all(&out)?;
+    }
+    Ok(plain_total)
+}
+
+fn encrypt_cbc_block(
+    cipher: &aes::Aes256,
+    prev: &mut [u8; 16],
+    chunk: &[u8],
+    out: &mut Vec<u8>,
+) {
+    use aes::cipher::BlockEncrypt;
+    debug_assert_eq!(chunk.len(), 16);
+    let mut block = [0u8; 16];
+    for i in 0..16 {
+        block[i] = chunk[i] ^ prev[i];
+    }
+    let mut ga = aes::cipher::generic_array::GenericArray::clone_from_slice(&block);
+    cipher.encrypt_block(&mut ga);
+    prev.copy_from_slice(&ga);
+    out.extend_from_slice(&ga);
 }
 
 struct Rar5Crypto {
@@ -15989,10 +16910,10 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                     let data_path = spool.as_ref().map(|(p, _)| p.clone()).unwrap_or_else(|| entry.disk.clone());
                     let mut f = open_source(&data_path)?;
                     let copied = if let (Some(c), Some(iv)) = (&crypto, &file_iv) {
-                        let mut plain = Vec::new();
-                        let n = f.read_to_end(&mut plain)? as u64;
-                        out.write_all(&aes256_cbc_encrypt(&c.key, iv, &plain))?;
-                        n
+                        // Streamed chunk-wise (stored, compressed and
+                        // solid spools alike): the whole packed entry
+                        // is never read into RAM.
+                        aes256_cbc_encrypt_stream(&c.key, iv, &mut f, &mut out)?
                     } else {
                         copy_cancel(&mut f, &mut out)?
                     };
@@ -17651,6 +18572,101 @@ mod tests {
         }
         assert_eq!(joined, data, "portions reassemble the packed data");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aes_cbc_stream_matches_oneshot() {
+        // Tiny reads (3 bytes) force the partial-block carry on
+        // every boundary; sizes straddle block and chunk edges.
+        struct Tiny<'a> {
+            data: &'a [u8],
+        }
+        impl Read for Tiny<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.data.len().min(buf.len()).min(3);
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        let key = [7u8; 32];
+        let iv = [9u8; 16];
+        for size in [0usize, 1, 15, 16, 17, 31, 32, 33, 65_535, 65_536, 65_537, 200_003] {
+            let data: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
+            // The cancel flag is process-global and the sequential
+            // test toggles it; retry through that brief window.
+            let (mut out, mut n) = (Vec::new(), 0u64);
+            for _ in 0..100 {
+                out.clear();
+                match aes256_cbc_encrypt_stream(
+                    &key,
+                    &iv,
+                    &mut Tiny { data: &data },
+                    &mut out,
+                ) {
+                    Ok(v) => {
+                        n = v;
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+            assert_eq!(n, size as u64, "size {size}");
+            assert_eq!(out, aes256_cbc_encrypt(&key, &iv, &data), "size {size}");
+        }
+    }
+
+    #[test]
+    fn sfx_script_roundtrip_and_classic_forms() {
+        let opts = SfxOptions {
+            title: Some("My App".into()),
+            text: Some("line one\nline two".into()),
+            license_title: Some("EULA".into()),
+            license: Some("Be nice.\nSecond line.".into()),
+            path: Some("%temp%\\myapp".into()),
+            setup: Some("setup.exe /quiet".into()),
+            silent: false,
+            overwrite: Some("overwrite".into()),
+            temp_mode: true,
+            temp_question: Some("Install My App?".into()),
+            temp_title: Some("My App setup".into()),
+            shortcuts: vec![
+                SfxShortcut {
+                    dest_type: 'D',
+                    src: "app.exe".into(),
+                    dest_folder: "My App".into(),
+                    description: "The app, best one".into(),
+                    name: "My App".into(),
+                    icon: "app.ico".into(),
+                },
+                SfxShortcut {
+                    dest_type: 'P',
+                    src: "docs/readme.txt".into(),
+                    dest_folder: String::new(),
+                    description: String::new(),
+                    name: String::new(),
+                    icon: String::new(),
+                },
+            ],
+            icon: Some("app.ico".into()),
+        };
+        let script = opts.script_lines().join("\n");
+        assert_eq!(SfxOptions::parse(&script), opts);
+        // Classic forms from other tools: brace Text, numeric
+        // Overwrite, bare TempMode, Silent=2.
+        let classic = SfxOptions::parse(
+            "Title=T\nText={hello\nworld}\nOverwrite=2\nSilent=2\nTempMode\n\
+             Shortcut=D, app.exe, My App, \"My App, executable\", \"My App\"\n",
+        );
+        assert_eq!(classic.text.as_deref(), Some("hello\nworld"));
+        assert_eq!(classic.overwrite.as_deref(), Some("skip"));
+        assert!(classic.silent && classic.temp_mode);
+        assert_eq!(classic.shortcuts.len(), 1);
+        assert_eq!(classic.shortcuts[0].description, "My App, executable");
+        // Stripping a script keeps unrelated comment text.
+        let kept = strip_sfx_script(&format!("keep me\n{script}\nand me"));
+        assert_eq!(kept, ["keep me".to_string(), "and me".to_string()]);
+        assert_eq!(expand_sfx_vars("%RUSTAR_NOPE_X%/a"), "%RUSTAR_NOPE_X%/a");
     }
 
     #[test]
