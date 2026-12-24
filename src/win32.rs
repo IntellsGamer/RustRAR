@@ -956,6 +956,20 @@ fn solid_brush(color: u32) -> isize {
 const DARK_DLG: u32 = 0x0027_2727;
 const DARK_LIST: u32 = 0x0020_2020;
 const DARK_CTL: u32 = 0x0033_3333;
+/// Uniform dialog face. Pixel-sampled dialogs1025: tab page paints
+/// #F9F9F9, plain dialog COLOR_BTNFACE #F0F0F0, groupbox interior
+/// themed white-ish, and transparent (NULL_BRUSH) labels/checks over
+/// WS_CLIPCHILDREN showed stale white/grey bands. One face per dialog
+/// kind, returned as a solid brush everywhere, kills every band.
+fn dlg_face(tabbed: bool) -> u32 {
+    if dark_theme() {
+        DARK_DLG
+    } else if tabbed {
+        0x00F9_F9F9
+    } else {
+        0x00F0_F0F0
+    }
+}
 /// Display-only encoding transcoding (stored names never change).
 fn transcode_display(name: &str, encoding: &str) -> String {
     const PAIRS: &[(char, char)] = &[
@@ -4826,6 +4840,7 @@ fn handle_dropped(app: *mut App, files: Vec<PathBuf>) {
 enum CtlKind {
     Label,
     CenterLabel,
+    RightLabel,
     Progress,
     Group,
     Edit { password: bool, multiline: bool, readonly: bool },
@@ -4837,6 +4852,7 @@ enum CtlKind {
     EditCombo { items: Vec<String>, password: bool },
     ListBox { multi: bool },
     Button,
+    DefButton,
     Bitmap(HBITMAP),
     Etched,
 }
@@ -5162,20 +5178,20 @@ fn run_worker(
         ctl(9003, ALWAYS, CtlKind::Label, 10, 9, 182, 8, title),
         ctl(9004, ALWAYS, CtlKind::Label, 10, 17, 182, 8, "working"),
         ctl(9005, ALWAYS, CtlKind::Label, 10, 26, 153, 8, ""),
-        ctl(9006, ALWAYS, CtlKind::Label, 166, 26, 25, 8, ""),
+        ctl(9006, ALWAYS, CtlKind::RightLabel, 166, 26, 25, 8, "--%"),
         ctl(9007, ALWAYS, CtlKind::Progress, 10, 36, 182, 8, ""),
         group(ALWAYS, 6, 51, 190, 60, ""),
         label(ALWAYS, 10, 57, 130, "Elapsed time"),
-        ctl(9008, ALWAYS, CtlKind::Label, 142, 57, 50, 8, "00:00:00"),
+        ctl(9008, ALWAYS, CtlKind::RightLabel, 142, 57, 50, 8, "00:00:00"),
         label(ALWAYS, 10, 66, 130, "Time left"),
-        ctl(9009, ALWAYS, CtlKind::Label, 142, 66, 50, 8, "--:--:--"),
+        ctl(9009, ALWAYS, CtlKind::RightLabel, 142, 66, 50, 8, "--:--:--"),
         ctl(0, ALWAYS, CtlKind::Etched, 7, 76, 189, 1, ""),
         label(ALWAYS, 10, 79, 153, "Compression ratio"),
-        ctl(9010, ALWAYS, CtlKind::Label, 166, 79, 25, 8, "--%"),
+        ctl(9010, ALWAYS, CtlKind::RightLabel, 166, 79, 25, 8, "--%"),
         label(ALWAYS, 10, 88, 153, "Processed"),
-        ctl(9011, ALWAYS, CtlKind::Label, 166, 88, 25, 8, "--%"),
+        ctl(9011, ALWAYS, CtlKind::RightLabel, 166, 88, 25, 8, "--%"),
         ctl(9012, ALWAYS, CtlKind::Progress, 10, 98, 182, 8, ""),
-        button(9013, ALWAYS, 6, 115, 94, "&Background"),
+        ctl(9013, ALWAYS, CtlKind::DefButton, 6, 115, 94, 14, "&Background"),
         button(9014, ALWAYS, 102, 115, 94, "&Pause"),
         button(IDCANCEL, ALWAYS, 6, 131, 94, "Cancel"),
         button(9015, ALWAYS, 102, 131, 46, "&Mode..."),
@@ -5249,8 +5265,31 @@ fn run_dialog_inner(
         let state_ptr = Box::into_raw(state);
         let class_w = wide(DLG_CLASS);
         let title_w = wide(&(*state_ptr).spec.title);
-        let w = du_x((*state_ptr).spec.w_du, dpi);
-        let h = du_y((*state_ptr).spec.h_du, dpi);
+        // Spec size is client size; add caption/frame (original
+        // dialogs have a caption bar, ours were frameless).
+        let (mut w, mut h) = (
+            du_x((*state_ptr).spec.w_du, dpi),
+            du_y((*state_ptr).spec.h_du, dpi),
+        );
+        {
+            #[link(name = "user32")]
+            extern "system" {
+                fn AdjustWindowRectExForDpi(
+                    rc: *mut RECT,
+                    style: u32,
+                    menu: i32,
+                    ex_style: u32,
+                    dpi: u32,
+                ) -> i32;
+            }
+            let mut rc = RECT { left: 0, top: 0, right: w, bottom: h };
+            let style = 0x8000_0000u32 | 0x00C0_0000 | 0x0008_0000
+                | if (*state_ptr).spec.resizable { 0x0004_0000 | 0x0002_0000 } else { 0 };
+            if AdjustWindowRectExForDpi(&mut rc, style, 0, 0x0000_0001, dpi) != 0 {
+                w = rc.right - rc.left;
+                h = rc.bottom - rc.top;
+            }
+        }
         // Center over owner.
         let (mut x, mut y) = (i32::MIN, i32::MIN);
         if !owner.is_invalid() {
@@ -5266,8 +5305,10 @@ fn run_dialog_inner(
             pcw(&title_w),
             WINDOW_STYLE(
                 WS_POPUP.0
+                    | 0x00C0_0000 // WS_CAPTION
                     | WS_SYSMENU.0
-                    | WS_CLIPCHILDREN.0
+                    // No WS_CLIPCHILDREN: parent erase must paint the
+                    // uniform face under transparent controls.
                     | if (*state_ptr).spec.resizable {
                         0x0004_0000 | 0x0002_0000 // WS_THICKFRAME|WS_MINIMIZEBOX
                     } else {
@@ -5601,53 +5642,40 @@ unsafe fn dlg_wndproc_inner(
             let hdc = HDC(wparam.0 as *mut c_void);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let brush = CreateSolidBrush(if dark_theme() {
-                COLORREF(DARK_DLG)
-            } else {
-                COLORREF(GetSysColor(COLOR_BTNFACE))
-            });
-            FillRect(hdc, &rc, brush);
-            let _ = DeleteObject(brush);
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
+            let tabbed = !state.is_null() && !(*state).spec.tabs.is_empty();
+            FillRect(
+                hdc,
+                &rc,
+                HBRUSH(solid_brush(dlg_face(tabbed)) as *mut c_void),
+            );
             LRESULT(1)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
         | WM_CTLCOLORLISTBOX | WM_CTLCOLORSCROLLBAR => {
             let hdc = HDC(wparam.0 as *mut c_void);
-            // Labels/checks/radios/groupboxes: fully transparent so
-            // no grey band paints behind text (the stripe bug: a
-            // BTNFACE brush over the lighter groupbox interior).
-            // Only edit/listbox get an opaque face; pushbuttons are
-            // theme-painted and ignore this brush.
-            let face = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
-            if dark_theme() {
-                SetTextColor(hdc, COLORREF(0x00F0_F0F0));
-                SetBkColor(hdc, COLORREF(if face { DARK_CTL } else { DARK_DLG }));
-                if face {
-                    LRESULT(solid_brush(DARK_CTL))
-                } else {
-                    SetBkMode(hdc, TRANSPARENT);
-                    #[link(name = "gdi32")]
-                    extern "system" {
-                        fn GetStockObject(index: i32) -> isize;
-                    }
-                    LRESULT(GetStockObject(5)) // NULL_BRUSH
-                }
+            // Solid uniform face, never NULL_BRUSH/transparent:
+            // transparent controls over clipped parent erase showed
+            // stale white (Find label) and grey bands (checks/radios
+            // on the #F9 tab page, labels in groupboxes).
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
+            let tabbed = !state.is_null() && !(*state).spec.tabs.is_empty();
+            let edit_face = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
+            let bg = if edit_face {
+                if dark_theme() { DARK_CTL } else { 0x00FF_FFFF }
             } else {
-                SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                if face {
-                    SetBkColor(hdc, COLORREF(0x00FF_FFFF));
-                    LRESULT(solid_brush(0x00FF_FFFF))
+                dlg_face(tabbed)
+            };
+            SetTextColor(
+                hdc,
+                COLORREF(if dark_theme() {
+                    0x00F0_F0F0
                 } else {
-                    SetBkMode(hdc, TRANSPARENT);
-                    // Hollow brush: dialog/groupbox background shows
-                    // through, matching exactly in both themes.
-                    #[link(name = "gdi32")]
-                    extern "system" {
-                        fn GetStockObject(index: i32) -> isize;
-                    }
-                    LRESULT(GetStockObject(5)) // NULL_BRUSH
-                }
-            }
+                    GetSysColor(COLOR_WINDOWTEXT)
+                }),
+            );
+            SetBkColor(hdc, COLORREF(bg));
+            LRESULT(solid_brush(bg))
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -5659,6 +5687,15 @@ fn dlg_create_controls(state: *mut DlgState) {
         let dpi = (*state).dpi;
         let font = (*state).font;
         let has_tabs = !(*state).spec.tabs.is_empty();
+        if has_tabs && !dark_theme() {
+            // Dialog background = tab page texture, same face the
+            // controls paint, instead of BTNFACE around a #F9 page.
+            #[link(name = "uxtheme")]
+            extern "system" {
+                fn EnableThemeDialogTexture(hwnd: HWND, flags: u32) -> i32;
+            }
+            let _ = EnableThemeDialogTexture(hwnd, 0x0000_0006); // ETDT_ENABLETAB
+        }
         let tab_h_du = if has_tabs && (*state).spec.show_tabs {
             16
         } else {
@@ -5694,13 +5731,17 @@ fn dlg_create_controls(state: *mut DlgState) {
         let controls = (*state).spec.controls.clone();
         for c in &controls {
             let class: &str = match &c.kind {
-                CtlKind::Label | CtlKind::CenterLabel | CtlKind::Bitmap(_) | CtlKind::Etched => {
-                    "STATIC"
-                }
+                CtlKind::Label
+                | CtlKind::CenterLabel
+                | CtlKind::RightLabel
+                | CtlKind::Bitmap(_)
+                | CtlKind::Etched => "STATIC",
                 CtlKind::Progress => "msctls_progress32",
-                CtlKind::Group | CtlKind::Check | CtlKind::Radio { .. } | CtlKind::Button => {
-                    "BUTTON"
-                }
+                CtlKind::Group
+                | CtlKind::Check
+                | CtlKind::Radio { .. }
+                | CtlKind::Button
+                | CtlKind::DefButton => "BUTTON",
                 CtlKind::Edit { .. } => "EDIT",
                 CtlKind::Combo(_) | CtlKind::EditCombo { .. } => "COMBOBOX",
                 CtlKind::ListBox { .. } => "LISTBOX",
@@ -5708,8 +5749,10 @@ fn dlg_create_controls(state: *mut DlgState) {
             let mut style = WS_CHILD.0 | WS_VISIBLE.0;
             let mut ex = WINDOW_EX_STYLE::default();
             match &c.kind {
-                CtlKind::Label => style |= SS_LEFT,
-                CtlKind::CenterLabel => style |= SS_CENTER,
+                // SS_NOPREFIX|SS_ENDELLIPSIS like original statics.
+                CtlKind::Label => style |= SS_LEFT | 0x0080 | 0x8000,
+                CtlKind::CenterLabel => style |= SS_CENTER | 0x0080,
+                CtlKind::RightLabel => style |= 0x0002 | 0x0080, // SS_RIGHT
                 CtlKind::Progress => style |= 0x0001 | 0x0008, // PBS_SMOOTH|PBS_MARQUEE
                 CtlKind::Etched => style |= SS_ETCHEDHORZ,
                 CtlKind::Bitmap(_) => style |= SS_BITMAP | SS_CENTERIMAGE,
@@ -5722,6 +5765,7 @@ fn dlg_create_controls(state: *mut DlgState) {
                     }
                 }
                 CtlKind::Button => style |= BS_PUSHBUTTON | WS_TABSTOP.0,
+                CtlKind::DefButton => style |= BS_DEFPUSHBUTTON | WS_TABSTOP.0,
                 CtlKind::Edit {
                     password,
                     multiline,
@@ -5761,6 +5805,28 @@ fn dlg_create_controls(state: *mut DlgState) {
             let child = create_child_str(hwnd, class, &c.text, style, ex, c.id, font);
             if child.is_invalid() {
                 continue;
+            }
+            if matches!(c.kind, CtlKind::Group) && !dark_theme() {
+                // Themed groupbox paints a white-ish interior unlike
+                // dialog/tab face; unthemed interior is transparent
+                // over the uniform face, border+caption remain.
+                #[link(name = "uxtheme")]
+                extern "system" {
+                    fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
+                }
+                let empty = wide("");
+                let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
+            }
+            if matches!(c.kind, CtlKind::Progress) {
+                // Original: green fill #06B025 on grey track, not
+                // the default blue marquee chunk.
+                send(child, 0x0409, 0, 0x0025_B006); // PBM_SETBARCOLOR
+                send(
+                    child,
+                    0x2001, // PBM_SETBKCOLOR
+                    0,
+                    if dark_theme() { 0x0067_6767 } else { 0x00E6_E6E6 },
+                );
             }
             let x = du_x(c.x, dpi);
             let y = du_y(c.y + if c.tab == ALWAYS { 0 } else { origin_y }, dpi);
