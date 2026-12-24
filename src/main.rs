@@ -131,26 +131,73 @@ fn exit_code_for(e: &io::Error) -> u8 {
     else { 2 }
 }
 
+/// Largest volume size accepted, matching the cap parse_size
+/// (GUI / --volume) has always enforced.
+const MAX_VOLUME_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
+
 /// RAR -v size: no unit=1000s, K=1000s,k=KiB,M=millions,m=MiB,
-/// G=10^9,g=GiB,T=10^12,t=TiB, decimals allowed.
+/// G=10^9,g=GiB,T=10^12,t=TiB, decimals allowed. Exact decimal
+/// arithmetic, never f64: an overflowing size must be an error,
+/// not a saturating cast that silently creates one huge volume
+/// (Morty: volume overflow rc0). Exponents, signs, inf/nan and
+/// sub-byte results are rejected too.
 fn parse_volume_size(s: &str) -> io::Result<u64> {
     let s = s.trim();
-    let (num, mult): (&str, f64) = match s.chars().last() {
-        Some('B') => (&s[..s.len()-1], 1.0),
-        Some('b') => (&s[..s.len()-1], 512.0),
-        Some('K') => (&s[..s.len()-1], 1_000.0),
-        Some('k') => (&s[..s.len()-1], 1024.0),
-        Some('M') => (&s[..s.len()-1], 1_000_000.0),
-        Some('m') => (&s[..s.len()-1], 1048576.0),
-        Some('G') => (&s[..s.len()-1], 1e9),
-        Some('g') => (&s[..s.len()-1], 1073741824.0),
-        Some('T') => (&s[..s.len()-1], 1e12),
-        Some('t') => (&s[..s.len()-1], 1099511627776.0),
-        _ => (s, 1000.0),
+    let (num, mult): (&str, u64) = match s.chars().last() {
+        Some('B') => (&s[..s.len() - 1], 1),
+        Some('b') => (&s[..s.len() - 1], 512),
+        Some('K') => (&s[..s.len() - 1], 1_000),
+        Some('k') => (&s[..s.len() - 1], 1024),
+        Some('M') => (&s[..s.len() - 1], 1_000_000),
+        Some('m') => (&s[..s.len() - 1], 1024 * 1024),
+        Some('G') => (&s[..s.len() - 1], 1_000_000_000),
+        Some('g') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
+        Some('T') => (&s[..s.len() - 1], 1_000_000_000_000),
+        Some('t') => (&s[..s.len() - 1], 1024 * 1024 * 1024 * 1024),
+        _ => (s, 1000),
     };
-    let n: f64 = num.parse().map_err(|_| bad(&format!("bad volume size {s}")))?;
-    if !(n > 0.0) { return Err(bad("volume size must be > 0")); }
-    Ok((n * mult) as u64)
+    let bad_size = || bad(&format!("bad volume size {s}"));
+    let (int_part, frac_part) = match num.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (num, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(bad_size());
+    }
+    // Integer part alone past the cap is too large whatever the
+    // unit (every multiplier is >= 1); parse with overflow check
+    // so a 30-digit size errors instead of wrapping/saturating.
+    let int_val: u64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part
+            .parse()
+            .map_err(|_| bad("volume size too large (max 1 TiB)"))?
+    };
+    let mut bytes = int_val
+        .checked_mul(mult)
+        .ok_or_else(|| bad("volume size too large (max 1 TiB)"))?;
+    if !frac_part.is_empty() {
+        // First 12 fractional digits are exact enough for byte
+        // sizes; the rest cannot change the floored result at
+        // any multiplier we accept.
+        let frac_digits = &frac_part[..frac_part.len().min(12)];
+        let frac_val: u128 = frac_digits.parse().map_err(|_| bad_size())?;
+        let denom = 10u128.pow(frac_digits.len() as u32);
+        bytes = bytes
+            .checked_add((frac_val * mult as u128 / denom) as u64)
+            .ok_or_else(|| bad("volume size too large (max 1 TiB)"))?;
+    }
+    if bytes == 0 {
+        return Err(bad("volume size must be > 0"));
+    }
+    if bytes > MAX_VOLUME_SIZE {
+        return Err(bad("volume size too large (max 1 TiB)"));
+    }
+    Ok(bytes)
 }
 
 fn split_time_selector(s: &str) -> (&str, &str) {
@@ -787,6 +834,32 @@ pub fn solid() -> bool {
 /// Volume size in bytes for split-archive creation, if requested.
 pub fn volume_size() -> Option<u64> {
     env::var("RUSTAR_VOLUME").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0)
+}
+
+/// Per-volume sizes from repeated -v switches: the first sizes
+/// apply to the first volumes, the last one repeats. A single
+/// -v (or --volume / GUI) is a one-element list. The list was
+/// recorded but never read, so repeated -v was last-wins.
+pub fn volume_sizes() -> Vec<u64> {
+    if let Ok(list) = env::var("RUSTAR_VOLUME_LIST") {
+        let sizes: Vec<u64> = list
+            .split(',')
+            .filter_map(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .collect();
+        if !sizes.is_empty() {
+            return sizes;
+        }
+    }
+    volume_size().into_iter().collect()
+}
+
+/// Size for volume `part` (1-based) from a per-volume list.
+fn volume_size_for(sizes: &[u64], part: u32) -> u64 {
+    sizes
+        .get((part.max(1) - 1) as usize)
+        .copied()
+        .unwrap_or_else(|| *sizes.last().unwrap_or(&0))
 }
 
 pub fn parse_size(s: &str) -> io::Result<u64> {
@@ -3017,12 +3090,17 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             // Bare -v: autodetect / list all volumes.
             env::set_var("RUSTAR_VOLUME_AUTO", "1");
         } else if a == "--volume" {
+            // Invented long form keeps its original byte semantics
+            // (parse_size: no unit = bytes, binary suffixes); only
+            // the original's -v<size> uses thousands/decimals.
+            // Switching --volume to -v units silently made every
+            // scripted --volume 100 a single 100 KB volume.
             match it.next() {
-                Some(v) => env::set_var("RUSTAR_VOLUME", parse_volume_size(v)?.to_string()),
+                Some(v) => env::set_var("RUSTAR_VOLUME", parse_size(v)?.to_string()),
                 None => return Err(bad("--volume needs a size")),
             }
         } else if let Some(v) = a.strip_prefix("--volume=") {
-            env::set_var("RUSTAR_VOLUME", parse_volume_size(v)?.to_string());
+            env::set_var("RUSTAR_VOLUME", parse_size(v)?.to_string());
         } else if a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
             // Multiple -v: per-volume sizes list.
             let prev = env::var("RUSTAR_VOLUME_LIST").unwrap_or_default();
@@ -5024,7 +5102,18 @@ fn old_volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
 fn is_volume_set(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
     if is_rar_volume_name(&name) {
-        return true;
+        // A lone part1 is a complete single-volume archive and
+        // must stay modifiable (Morty: 1-volume reject); only a
+        // set with another part present (or a later part opened
+        // directly) is a volume set.
+        let Some((prefix, num, _width, suffix, _base)) = parse_volume_name(&name) else {
+            return true;
+        };
+        if num > 1 {
+            return true;
+        }
+        let present = present_volume_numbers(path, &prefix, &suffix);
+        return present.iter().any(|&n| n > 1);
     }
     if is_old_volume_part(&name) || old_volume_parts(path).is_some() {
         return true;
@@ -5034,7 +5123,12 @@ fn is_volume_set(path: &Path) -> bool {
         return !archive_looks_complete(path);
     }
     let present = present_volume_numbers(path, &prefix, &suffix);
-    present.len() > 1 || present.iter().any(|&n| n > 1)
+    if present.len() > 1 || present.iter().any(|&n| n > 1) {
+        return true;
+    }
+    // Lone first part that is not a complete archive is a
+    // truncated volume set, not a modifiable single archive.
+    !archive_looks_complete(path)
 }
 
 fn volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
@@ -7624,12 +7718,12 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // Volume splitting: build the whole archive to a temp sibling,
     // then write native partN volumes for RAR, byte-split
     // archive.001, archive.002, ... for other formats.
-    if let Some(size) = volume_size() {
+    if volume_size().is_some() {
         if env::var("RUSTAR_VOLUME_ACTIVE").is_err() {
             if env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1") || false || as_active() {
                 return Err(bad("-u/-as update modes cannot be combined with volumes (-v)"));
             }
-            return create_volumes(archive, inputs, size);
+            return create_volumes(archive, inputs, &volume_sizes());
         }
     }
     // -u update mode, and plain `a`/`m` onto an existing archive, add or
@@ -7671,7 +7765,10 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     create_zip_entries(archive, &entries)
 }
 
-fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()> {
+fn create_volumes(archive: &Path, inputs: &[String], sizes: &[u64]) -> io::Result<()> {
+    // Repeated -v: per-volume sizes, last repeats. Native header
+    // fit is checked against the smallest size in the list.
+    let size = *sizes.iter().min().unwrap_or(&0);
     check_create_target(archive)?;
     let user_force = force();
     // Any pre-existing part (even a stale higher part with no .001)
@@ -7789,7 +7886,7 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
         }
     }
     if native {
-        let result = write_native_rar_volumes(&tmp, archive, size);
+        let result = write_native_rar_volumes(&tmp, archive, sizes);
         let _ = fs::remove_file(&tmp);
         let count = result?;
         println!("created {count} volumes for {}", archive.display());
@@ -7798,8 +7895,9 @@ fn create_volumes(archive: &Path, inputs: &[String], size: u64) -> io::Result<()
     let mut input = File::open(&tmp)?;
     let mut part = 1u32;
     let result = (|| -> io::Result<()> {
-        let mut buf = vec![0u8; (size.min(1024 * 1024)) as usize];
+        let mut buf = vec![0u8; 1024 * 1024];
         loop {
+            let size = volume_size_for(sizes, part);
             if env::var("RUSTAR_VP").is_ok_and(|v| v == "1")
                 && !force()
                 && input.stream_position()? < input.metadata()?.len()
@@ -8212,7 +8310,7 @@ fn copy_range(src: &mut File, off: u64, len: u64, out: &mut impl Write) -> io::R
 /// `stem.part1.rar`, `stem.part2.rar`, ... of at most `size`
 /// bytes each. Returns the volume count. On error, volumes
 /// created by this call are removed.
-fn write_native_rar_volumes(tmp: &Path, archive: &Path, size: u64) -> io::Result<u32> {
+fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Result<u32> {
     let (main_flags, blocks) = parse_rar5_blocks(tmp)?;
     let mut src = File::open(tmp)?;
     let end_len = rar_end_volume_header(true).len() as u64;
@@ -8253,6 +8351,8 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, size: u64) -> io::Result
             loop {
                 let left = block.data_size - done;
                 let base_flags = block.hflags | if continued { 0x0008 } else { 0 };
+                // Per-volume sizes: this part's size, last repeats.
+                let size = volume_size_for(sizes, part);
                 let remaining = size.saturating_sub(written + end_len);
                 let header = rar_portion_header(block, base_flags, left, None)?;
                 if (header.len() as u64) + left <= remaining {
@@ -19025,6 +19125,31 @@ mod tests {
         assert_eq!(parse_volume_size("100").unwrap(), 100_000);
         assert_eq!(parse_volume_size("1.5M").unwrap(), 1_500_000);
         assert_eq!(parse_volume_size("1m").unwrap(), 1048576);
+        // Morty regressions: overflow must error, never saturate
+        // into one huge volume with rc0; sub-byte/exponent/inf
+        // forms must not silently become no volumes either.
+        assert!(parse_volume_size("999999999999999999999T").is_err());
+        assert!(parse_volume_size("999999999999999999999").is_err());
+        assert!(parse_volume_size("2t").is_err());
+        assert!(parse_volume_size("1t").is_ok());
+        assert!(parse_volume_size("1e999").is_err());
+        assert!(parse_volume_size("inf").is_err());
+        assert!(parse_volume_size("0.0001B").is_err());
+        assert!(parse_volume_size("0").is_err());
+        assert_eq!(parse_volume_size("0.5k").unwrap(), 512);
+        // Per-volume sizes: first sizes first, last repeats.
+        assert_eq!(volume_size_for(&[100, 200], 1), 100);
+        assert_eq!(volume_size_for(&[100, 200], 2), 200);
+        assert_eq!(volume_size_for(&[100, 200], 9), 200);
+        // Lone part1 is a single-volume archive, not a set;
+        // part2 beside it makes it one.
+        let vdir = unique_temp_dir("rustrar-volset").unwrap();
+        let part1 = vdir.join("one.part1.rar");
+        fs::write(&part1, b"Rar!").unwrap();
+        assert!(!is_volume_set(&part1));
+        fs::write(vdir.join("one.part2.rar"), b"Rar!").unwrap();
+        assert!(is_volume_set(&part1));
+        let _ = fs::remove_dir_all(&vdir);
         assert_eq!(parse_dict_size("64").unwrap(), 64*1024*1024);
         assert!(parse_id_flags("n").is_ok());
         assert_eq!(split_time_selector("c20260101"), ("c", "20260101"));
@@ -19932,7 +20057,7 @@ mod tests {
         let target = dir.join("vol.rar");
         // Too-small volume size refuses before writing anything.
         assert!(check_native_rar_volume_size(&tmp, 64).is_err());
-        let count = write_native_rar_volumes(&tmp, &target, 300).unwrap();
+        let count = write_native_rar_volumes(&tmp, &target, &[300]).unwrap();
         assert!(count >= 4, "expected several volumes, got {count}");
         let mut joined = Vec::new();
         for part in 1..=count {
