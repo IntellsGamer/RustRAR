@@ -2394,7 +2394,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            level: 9,
+            level: 5,
             overwrite: true,
             has_password: false,
             scan_cmd: String::new(),
