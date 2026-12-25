@@ -17604,22 +17604,6 @@ fn crc32_table() -> [u32; 256] {
 
 /// Streaming CRC32 + size of a file (for the file header, which must
 /// precede the stored data).
-struct CrcReader<R: Read> {
-    inner: R,
-    crc: u32,
-}
-impl<R: Read> Read for CrcReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-        let table = TABLE.get_or_init(crc32_table);
-        for &b in &buf[..n] {
-            self.crc = table[((self.crc ^ b as u32) & 0xFF) as usize] ^ (self.crc >> 8);
-        }
-        Ok(n)
-    }
-}
-
 fn crc32_file(path: &Path) -> io::Result<(u32, u64)> {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(crc32_table);
@@ -17951,7 +17935,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                                 };
                             let mut source = CrcReader {
                                 inner: open_source(&entry.disk)?,
+                                table: crc32_table(),
                                 crc: 0xFFFF_FFFF,
+                                read: 0,
                             };
                             let (_, window) = rar5_compress::dictionary_code(dictionary_size());
                             let packed = rar5_compress::compress_stream(
