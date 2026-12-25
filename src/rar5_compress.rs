@@ -819,14 +819,18 @@ impl<'a> MatchFinder<'a> {
         }
     }
     fn hash(&self, pos: usize) -> usize {
-        let v = (self.data[pos] as u32) << 16
-            | (self.data[pos + 1] as u32) << 8
-            | self.data[pos + 2] as u32;
+        // 4-byte hash: far fewer false candidates than 3-byte.
+        let v = u32::from_le_bytes([
+            self.data[pos],
+            self.data[pos + 1],
+            self.data[pos + 2],
+            self.data[pos + 3],
+        ]);
         ((v.wrapping_mul(0x9E3779B1)) >> (32 - self.hash_bits)) as usize
             & ((1 << self.hash_bits) - 1)
     }
     fn insert(&mut self, pos: usize) {
-        if pos + 2 < self.data.len() {
+        if pos + 3 < self.data.len() {
             let h = self.hash(pos);
             let slot = self.prev_index(pos);
             self.prev[slot] = self.head[h];
@@ -835,7 +839,7 @@ impl<'a> MatchFinder<'a> {
     }
     /// Longest match at `pos` within the window; (len, dist), len 0 if none.
     fn find(&self, pos: usize, end: usize) -> (usize, usize) {
-        if pos + 2 >= end {
+        if pos + 3 >= end {
             return (0, 0);
         }
         let max_len = (end - pos).min(MAX_MATCH + 3);
@@ -850,13 +854,11 @@ impl<'a> MatchFinder<'a> {
             }
             // Quick reject on the byte that would extend the best match.
             if best.0 == 0 || (best.0 < max_len && self.data[cand + best.0] == self.data[pos + best.0]) {
-                let mut len = 0;
-                while len < max_len && self.data[cand + len] == self.data[pos + len] {
-                    len += 1;
-                }
+                let len = match_length(self.data, cand, pos, max_len);
                 if len > best.0 && len >= 2 + length_bonus(dist) {
                     best = (len, dist);
-                    if len >= max_len {
+                    // Nice length: searching deeper rarely pays.
+                    if len >= max_len || len >= 64 {
                         break;
                     }
                 }
@@ -873,6 +875,25 @@ impl<'a> MatchFinder<'a> {
     }
 }
 
+/// Word-at-a-time match length: XOR 8 bytes, first differing
+/// byte is trailing_zeros/8 on little-endian.
+fn match_length(data: &[u8], cand: usize, pos: usize, max_len: usize) -> usize {
+    let mut len = 0;
+    while len + 8 <= max_len {
+        let a = u64::from_le_bytes(data[cand + len..cand + len + 8].try_into().unwrap());
+        let b = u64::from_le_bytes(data[pos + len..pos + len + 8].try_into().unwrap());
+        let diff = a ^ b;
+        if diff != 0 {
+            return len + (diff.trailing_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    while len < max_len && data[cand + len] == data[pos + len] {
+        len += 1;
+    }
+    len
+}
+
 /// Match length at an exact distance (repeat-distance candidate),
 /// capped at what a length slot can express.
 fn match_len_at(segment: &[u8], pos: usize, dist: usize, end: usize) -> usize {
@@ -880,11 +901,7 @@ fn match_len_at(segment: &[u8], pos: usize, dist: usize, end: usize) -> usize {
         return 0;
     }
     let max_len = (end - pos).min(MAX_MATCH);
-    let mut len = 0;
-    while len < max_len && segment[pos - dist + len] == segment[pos + len] {
-        len += 1;
-    }
-    len
+    match_length(segment, pos - dist, pos, max_len)
 }
 
 fn tokenize(
