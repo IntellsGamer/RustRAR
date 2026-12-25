@@ -247,8 +247,6 @@ fn filter_encode(data: &[u8], offset: u64, kind: FilterKind) -> Vec<u8> {
 /// pick filter candidates; the final choice is by actual encoded
 /// block size.
 fn estimate_bits(data: &[u8]) -> f64 {
-    // Sample large segments: judging is heuristic, trial encode decides.
-    let data = if data.len() > 65536 { &data[..65536] } else { data };
     let mut freq = [0u64; 256];
     for &b in data {
         freq[b as usize] += 1;
