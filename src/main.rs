@@ -10179,14 +10179,8 @@ fn list_entry_infos_inner(
             for w in &check.warnings {
                 eprintln!("warning: {w}");
             }
-            if check.corrupt {
-                if strict {
-                    return Err(bad("corrupt 7z archive (Header corrupt)"));
-                }
-                if corrupt_msg.is_none() {
-                    corrupt_msg =
-                        Some("corrupt 7z archive (Header corrupt)".to_string());
-                }
+            if check.corrupt && strict {
+                return Err(bad("corrupt 7z archive (Header corrupt)"));
             }
             let files = match sevenz_open(path) {
                 Ok(reader) => {
@@ -10194,7 +10188,6 @@ fn list_entry_infos_inner(
                         if strict {
                             return Err(e);
                         }
-                        corrupt_msg = Some(e.to_string());
                     }
                     reader.archive().files.clone()
                 }
