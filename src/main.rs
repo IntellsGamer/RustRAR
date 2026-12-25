@@ -120,6 +120,7 @@ fn exit_code_for(e: &io::Error) -> u8 {
     else if has(&["out of memory", "memory limit", "allocation"]) { 8 }
     else if has(&["no files", "no matching", "not found in archive", "no such entry", "nothing to"]) { 10 }
     else if has(&["unknown switch", "unknown command", "needs a", "needs an", "too many arguments", "bad switch", "bad compression", "must be", "only applies", "cannot be combined", "usage"]) { 7 }
+    else if has(&["already exists"]) { 9 }
     else if has(&["bad archive", "corrupt", "not an archive", "invalid archive", "truncated", "unexpected end"]) { 13 }
     else if e.kind() == io::ErrorKind::NotFound { 6 }
     else if has(&["create", "creating"]) { 9 }
@@ -809,7 +810,27 @@ pub fn compression_level() -> i64 {
 }
 
 pub fn force() -> bool {
+    // -y/--force and -o+ (overwrite) both authorize replacing an
+    // existing output (join/convert/create); -o+ was ignored by
+    // join, which then refused with "already exists".
     env::var("RUSTAR_FORCE").map(|v| v == "1").unwrap_or(false)
+        || env::var("RUSTAR_OVERWRITE").map(|v| v == "overwrite").unwrap_or(false)
+}
+
+/// Rename tmp over dest, replacing an existing dest. Plain
+/// fs::rename refuses to overwrite on Windows.
+fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
+    match fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if dest.exists() {
+                fs::remove_file(dest)?;
+                fs::rename(tmp, dest)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Compression method choice: store|deflate|bzip2|xz|zstd|lzma2 (None = format default).
@@ -3037,14 +3058,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
                 || (a.starts_with("-m") && a.len() == 3 && a[2..].chars().all(|c| c.is_ascii_digit()))
                 || (a.starts_with("-p") && a.len() > 2);
-            if is_switch && Path::new(a).exists() {
-                // A file literally named like a switch (e.g. -psecret)
-                // must never be silently swallowed as that switch and
-                // omitted from the archive: force the explicit form.
-                return Err(bad(&format!(
-                    "{a} is both a switch and an existing file; use -- before it to archive the file, or move the switch before the archive"
-                )));
-            }
+            // A switch-shaped token (e.g. -psecret) is a switch even
+            // when a file of that name exists, as in the original:
+            // archive such a file explicitly with -- before it.
+            // Refusing on ambiguity broke password switches whenever
+            // a stale -psecret file sat in the working directory.
             if literal_cmd || !is_switch {
                 owned.push(a.clone());
                 continue;
@@ -4884,6 +4902,13 @@ fn validate_7z_packed(path: &Path, archive: &sevenz_rust::Archive) -> io::Result
     Ok(())
 }
 
+/// Open a 7z archive, mapping decoder failures to a corrupt
+/// Header error (rc13) instead of a generic fatal (rc2).
+fn sevenz_open(path: &Path) -> io::Result<sevenz_rust::SevenZReader<File>> {
+    sevenz_rust::SevenZReader::open(path, sevenz_password())
+        .map_err(|e| bad(&format!("corrupt 7z archive (Header error: {e})")))
+}
+
 /// Entry list for a 7z archive, recovering from header CRC damage:
 /// sevenz-rust refuses to open on a next-header CRC mismatch, but
 /// RustRAR lists such archives with a warning. On open failure with
@@ -4898,7 +4923,9 @@ fn sevenz_archive_files(
         Err(e) => {
             let check = check_7z_header(path)?;
             if !check.corrupt {
-                return Err(io::Error::other(e));
+                // A garbled Header that still passes CRC checks is
+                // a corrupt archive (rc13), not a generic fatal.
+                return Err(bad(&format!("corrupt 7z archive (Header error: {e})")));
             }
             let mut src = File::open(path)?;
             let mut head = [0u8; 32];
@@ -4906,7 +4933,7 @@ fn sevenz_archive_files(
             let next_off = u64::from_le_bytes(head[12..20].try_into().unwrap());
             let next_size = u64::from_le_bytes(head[20..28].try_into().unwrap());
             if next_size > 64 * 1024 * 1024 {
-                return Err(io::Error::other(e));
+                return Err(bad(&format!("corrupt 7z archive (Header error: {e})")));
             }
             src.seek(SeekFrom::Start(32 + next_off))?;
             let mut next = vec![0u8; next_size as usize];
@@ -4921,7 +4948,7 @@ fn sevenz_archive_files(
                 copy_cancel(&mut src, &mut tmp)?;
                 drop(tmp);
                 let reader = sevenz_rust::SevenZReader::open(&tmp_path, sevenz_password())
-                    .map_err(io::Error::other)?;
+                    .map_err(|e| bad(&format!("corrupt 7z archive (Header error: {e})")))?;
                 Ok(reader.archive().files.clone())
             })();
             let _ = fs::remove_file(&tmp_path);
@@ -5843,10 +5870,14 @@ fn tar_reader(path: &Path, f: Format) -> io::Result<Box<dyn Read>> {
 fn check_component(name: &str) -> io::Result<()> {
     // Colon is a drive/ADS separator on Windows (a:b writes stream b
     // of file a there), and <>"|?* plus controls are Windows-illegal.
-    // Reject on every platform: an archive extracted on Linux today
-    // may be extracted on Windows tomorrow, and the GUI/Win32 paths
-    // already refuse these names.
-    if name.chars().any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()) {
+    // On Unix a colon is an ordinary filename character and the
+    // original archives/extracts a:b there, so only Windows refuses
+    // it; a Windows extraction of such an archive still refuses.
+    #[cfg(windows)]
+    let illegal = |c: char| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control();
+    #[cfg(not(windows))]
+    let illegal = |c: char| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control();
+    if name.chars().any(illegal) {
         return Err(bad(&format!("unsafe path in archive: {name}")));
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -6463,8 +6494,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         }
         Format::SevenZ => {
             validate_7z_header(path)?;
-            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
-                .map_err(io::Error::other)?;
+            let mut reader = sevenz_open(path)?;
             let dest_ref = &dest;
             let stats_ref = &mut stats;
             let dir_modes_ref = &mut dir_modes;
@@ -7307,9 +7337,11 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
 /// anything, so a guarantee is never silently false.
 fn validate_create_switches(archive: &Path) -> io::Result<()> {
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let is_rar = ends_with_ci(&name, ".rar");
-    let is_zip = is_zip_name(&name);
-    let is_7z = ends_with_ci(&name, ".7z");
+    // -af<format> overrides the extension's format.
+    let af = env::var("RUSTAR_AF").unwrap_or_default();
+    let is_rar = af == "rar" || (af.is_empty() && ends_with_ci(&name, ".rar"));
+    let is_zip = af == "zip" || (af.is_empty() && is_zip_name(&name));
+    let is_7z = af == "7z" || (af.is_empty() && ends_with_ci(&name, ".7z"));
     // -s solid is honored by the 7z and RAR writers; never silently
     // ignore an explicit -s for ZIP/TAR. (A saved solid setting only
     // applies where supported, as before.)
@@ -7698,8 +7730,16 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     }
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let tar_name = is_tar_name(&name);
-    let is_rar = ends_with_ci(&name, ".rar");
-    if !is_zip_name(&name) && !ends_with_ci(&name, ".7z") && !is_rar && !tar_name {
+    // -af<format> overrides the extension: -afzip on a .rar name
+    // creates ZIP, -afrar on a .zip name creates RAR5.
+    let af = env::var("RUSTAR_AF").unwrap_or_default();
+    if !af.is_empty() && !matches!(af.as_str(), "zip" | "rar" | "7z") {
+        return Err(bad(&format!("unknown -af format {af} (zip|rar|7z)")));
+    }
+    let is_rar = af == "rar" || (af.is_empty() && ends_with_ci(&name, ".rar"));
+    let is_7z = af == "7z" || (af.is_empty() && ends_with_ci(&name, ".7z"));
+    let is_zip = af == "zip" || (af.is_empty() && is_zip_name(&name));
+    if !is_zip && !is_7z && !is_rar && !tar_name {
         return Err(bad("unknown archive extension (use .zip/.jar/.epub/.docx/.apk, .7z, .rar, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst)"));
     }
     validate_create_switches(archive)?;
@@ -7739,7 +7779,18 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             "-ver cannot be combined with -y/--force on an existing archive (force recreates it and drops all previous versions); drop -y to update in place",
         ));
     }
-    if archive.is_file() && !force() && (update_mode || cli_add || false || as_active()) {
+    // Existing file whose actual format differs from the target
+    // format (e.g. ZIP bytes in a .rar name, or -afzip over RAR):
+    // recreate fresh in the target format instead of merging the
+    // stale entries into a rebuilt archive of the new format.
+    let format_mismatch = archive.is_file()
+        && match detect(archive) {
+            Ok(Format::Zip) => !is_zip,
+            Ok(Format::Rar) => !is_rar,
+            Ok(Format::SevenZ) => !is_7z,
+            _ => false,
+        };
+    if archive.is_file() && !force() && !format_mismatch && (update_mode || cli_add || false || as_active()) {
         // Plain `a`/`m` always add/replace the given files, even when
         // their mtime is older than the archived copy; only `u`/`-u`
         // is mtime-gated. (Otherwise `m` deleted unarchived sources.)
@@ -7751,12 +7802,14 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
         }
         return update_archive(archive, inputs, false);
     }
-    check_create_target(archive)?;
+    if !format_mismatch {
+        check_create_target(archive)?;
+    }
     let entries = collect_entries(archive, inputs)?;
     if is_rar {
         return create_rar5(archive, &entries);
     }
-    if ends_with_ci(&name, ".7z") {
+    if is_7z {
         return create_7z(archive, &entries);
     }
     if tar_name {
@@ -9739,8 +9792,7 @@ pub fn test(path: &Path) -> io::Result<()> {
         }
         Format::SevenZ => {
             validate_7z_header(path)?;
-            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
-                .map_err(io::Error::other)?;
+            let mut reader = sevenz_open(path)?;
             let mut files = 0;
             let mut sink = io::sink();
             reader
@@ -9956,7 +10008,7 @@ fn list_entry_infos_inner(
                 }
                 Err(e) => {
                     if strict {
-                        return Err(io::Error::other(e));
+                        return Err(bad(&format!("corrupt 7z archive (Header error: {e})")));
                     }
                     sevenz_archive_files(path)?
                 }
@@ -10170,8 +10222,7 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
             }
         }
         Format::SevenZ => {
-            let reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
-                .map_err(io::Error::other)?;
+            let reader = sevenz_open(path)?;
             for entry in &reader.archive().files {
                 if is_sevenz_pad(entry.name()) {
                     continue;
@@ -11917,7 +11968,7 @@ fn join(first: &Path) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp, &base)?;
+    replace_file(&tmp, Path::new(&base))?;
     println!("joined into {base}");
     Ok(())
 }
@@ -12543,8 +12594,7 @@ pub fn hash_archive(path: &Path) -> io::Result<()> {
         }
         Format::SevenZ => {
             validate_7z_header(path)?;
-            let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_password())
-                .map_err(io::Error::other)?;
+            let mut reader = sevenz_open(path)?;
             let mut collected: Vec<(String, [u8; 32])> = Vec::new();
             reader
                 .for_each_entries(|entry, r| {
@@ -13069,15 +13119,15 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
     } else {
         env::current_dir()?.join(input)
     };
-    if input_abs == output_abs
+    // In-place convert (input == output) is allowed: extraction
+    // completes into a temp dir before the output is recreated,
+    // so the source is never clobbered mid-read.
+    let same_file = input_abs == output_abs
         || (input.exists()
             && output.exists()
             && fs::canonicalize(input).ok() == fs::canonicalize(output).ok()
-            && fs::canonicalize(input).is_ok())
-    {
-        return Err(bad("convert input and output are the same file"));
-    }
-    if fs::symlink_metadata(&output_abs).is_ok() && !force() {
+            && fs::canonicalize(input).is_ok());
+    if !same_file && fs::symlink_metadata(&output_abs).is_ok() && !force() {
         return Err(bad(&format!(
             "{} already exists (use -y to overwrite)",
             output_abs.display()
@@ -14586,8 +14636,7 @@ pub fn copy_entry_by_index(
         }
         Format::SevenZ => {
             validate_7z_header(path)?;
-            let mut reader =
-                sevenz_rust::SevenZReader::open(path, sevenz_password()).map_err(io::Error::other)?;
+            let mut reader = sevenz_open(path)?;
             // for_each_entries does not iterate in archive().files
             // order (streamed entries come first), so resolve the
             // index to (name, occurrence) in listing order and pick
@@ -15947,7 +15996,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
             let _ = fs::remove_file(&tmp_archive);
             return Err(e);
         }
-        fs::rename(&tmp_archive, archive)?;
+        replace_file(&tmp_archive, archive)?;
         Ok(added)
     })();
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -17760,7 +17809,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp, archive)?;
+    replace_file(&tmp, archive)?;
     println!("created {} (RAR5, method -m{}{})", archive.display(), rar_method(), if solid_rar { ", solid" } else { "" });
     Ok(())
 }
@@ -19269,7 +19318,10 @@ mod tests {
         assert_eq!(validate_si_name("").unwrap(), "stdin");
         assert_eq!(validate_si_name("سلام.txt").unwrap(), "سلام.txt");
         assert!(validate_si_name("a/b.txt").is_err());
+        #[cfg(windows)]
         assert!(validate_si_name("a:b.txt").is_err());
+        #[cfg(not(windows))]
+        assert_eq!(validate_si_name("a:b.txt").unwrap(), "a:b.txt");
         assert!(validate_si_name("CON").is_err());
         // -cfg- makes load_settings ignore the config file.
         env::set_var("RUSTAR_CFG_OFF", "1");
@@ -19575,22 +19627,25 @@ mod tests {
         assert_eq!(eocd.total, Some(65536));
         assert_eq!(zip_cd_records(&z64_path).unwrap().len(), 65536);
 
-        // Colon/ADS names are warned+skipped at create time, never
-        // archived into an entry extraction would refuse.
-        let colon = dir.join("a:b.txt");
+        // Colon names archive on Unix (ordinary filename char,
+        // as in the original); Windows refuses them at extract.
         let ok_file = dir.join("ok.txt");
-        fs::write(&colon, b"colon").unwrap();
         fs::write(&ok_file, b"ok").unwrap();
-        let collected = collect_entries(
-            &dir.join("c.zip"),
-            &[
-                colon.to_string_lossy().into_owned(),
-                ok_file.to_string_lossy().into_owned(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].name, "ok.txt");
+        #[cfg(unix)]
+        {
+            let colon = dir.join("a:b.txt");
+            fs::write(&colon, b"colon").unwrap();
+            let collected = collect_entries(
+                &dir.join("c.zip"),
+                &[
+                    colon.to_string_lossy().into_owned(),
+                    ok_file.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(collected.len(), 2);
+            assert!(collected.iter().any(|e| e.name == "a:b.txt"));
+        }
 
         // Update/freshen with --method=lzma2 (and password) appends
         // method 14 / AES-99 entries via the manual rewrite.
