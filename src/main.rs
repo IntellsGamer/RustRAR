@@ -10317,7 +10317,7 @@ fn list_entry_infos_inner(
                     });
                 }
             } else {
-            rar_check_complete(path)?;
+            if strict { rar_check_complete(path)?; }
             let link_targets = rar5_link_targets(path);
             let entry_times = rar5_entry_times(path);
             let blake_hashes = rar5_service::blake_hashes(path);
@@ -10647,12 +10647,11 @@ pub fn rar_list(path: &Path) -> io::Result<(Vec<String>, usize)> {
             return Ok((out, files));
         }
     }
-    rar_check_complete(path)?;
     let archive = rar_open_listing(path)?;
     let mut out = Vec::new();
     let mut files = 0;
     for e in archive {
-        let e = e.map_err(io::Error::other)?;
+        let e = match e { Ok(e) => e, Err(_) if !out.is_empty() => break, Err(e) => return Err(io::Error::other(e)) };
         let name = decode_raw_name(&os_bytes(e.filename.as_os_str()));
         if e.is_directory() {
             out.push(format!("{:>12}  {name}/", 0));
