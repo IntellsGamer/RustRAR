@@ -4276,7 +4276,17 @@ fn set_mtime(path: &Path, unix_secs: i64) {
 /// -tsm-/-ts- leaves the extracted file's current time alone.
 /// Kinds the archive did not store (0) are skipped.
 fn apply_entry_times(path: &Path, mtime: i64, ctime: i64, atime: i64) {
-    let ts = ts_config();
+    thread_local! {
+        static TS: std::cell::Cell<Option<TsConfig>> = const { std::cell::Cell::new(None) };
+    }
+    let ts = TS.with(|c| match c.get() {
+        Some(v) => v,
+        None => {
+            let v = ts_config();
+            c.set(Some(v));
+            v
+        }
+    });
     if ts.c && ctime > 0 {
         set_creation_time(path, ctime);
     }
