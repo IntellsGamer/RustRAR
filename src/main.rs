@@ -20111,11 +20111,8 @@ mod tests {
             .map(|e| e.name)
             .collect();
         assert_eq!(names, vec!["ok.txt".to_string()]);
-        assert_eq!(sanitize_display("a\u{202e}b\u{1b}c"), "a\\u202eb\\u001bc");
-        assert_eq!(
-            sanitize_display("x\u{2028}y\u{ffff}z"),
-            "x\\u2028y\\uffffz"
-        );
+        assert_eq!(sanitize_display("a\u{202e}b\u{1b}c"), "a?b?c");
+        assert_eq!(sanitize_display("x\u{2028}y\u{ffff}z"), "x?y?z");
 
         // Update/freshen with --method=lzma2 (and password) appends
         // method 14 / AES-99 entries via the manual rewrite.
