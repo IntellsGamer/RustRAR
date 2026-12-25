@@ -259,6 +259,21 @@ fn estimate_bits(data: &[u8]) -> f64 {
             bits -= f as f64 * p.log2();
         }
     }
+    // Repeated 4-gram bonus via a fixed open-address table
+    // (HashSet allocation per candidate dominated filter judging).
+    let mut seen = vec![0u32; 1 << 16];
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let gram = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+        let slot = (gram.wrapping_mul(0x9E3779B1) >> 16) as usize & 0xFFFF;
+        if seen[slot] == gram.wrapping_add(1) {
+            bits -= 16.0;
+            i += 4;
+        } else {
+            seen[slot] = gram.wrapping_add(1);
+            i += 1;
+        }
+    }
     bits
 }
 
