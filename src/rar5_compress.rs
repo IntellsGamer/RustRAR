@@ -757,7 +757,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
 /// Positions in the current block are always indexed in full
 /// (subject to the method's insert step), and repeat-distance
 /// tokens still match at any exact distance.
-const HISTORY_INDEX_CAP: usize = 32 * 1024;
+const HISTORY_INDEX_CAP: usize = 8 * 1024;
 /// Hash buckets for 3-byte sequences. At 2^15 buckets a full
 /// dictionary put ~500 indexed positions in each bucket, so a
 /// method-3 chain (64 deep) only ever reached ~2 MiB back and
@@ -793,7 +793,7 @@ impl<'a> MatchFinder<'a> {
         // Head table sized to the segment: a fixed 2 MiB table
         // memset per small file dominated small-file archiving.
         let indexed = prev_base + (data.len() - hist_len);
-        let hash_bits = (usize::BITS - indexed.max(1).leading_zeros() + 1).clamp(12, HASH_BITS);
+        let hash_bits = (indexed.max(2).ilog2()).clamp(12, HASH_BITS);
         Self {
             data,
             head: vec![-1; 1 << hash_bits],
