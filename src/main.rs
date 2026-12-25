@@ -5890,12 +5890,16 @@ fn list(path: &Path) -> io::Result<()> {
         Format::Zip => {
             let records = zip_cd_records(path)?;
             println!("{:>12} {:>12}  Name", "Size", "Packed");
-            let mut files = 0;
+            let mut files = 0u64;
+            let mut total = 0u64;
+            let mut packed_total = 0u64;
             for rec in &records {
                 files += 1;
+                total += rec.uncomp;
+                packed_total += rec.comp;
                 println!("{:>12} {:>12}  {}", rec.uncomp, rec.comp, sanitize_display(&rec.name));
             }
-            println!("{files} files");
+            println!("{:>12} {:>12}  {}", total, packed_total, files);
             verify_zip_payloads(path, &records)?;
         }
         Format::SevenZ => {
