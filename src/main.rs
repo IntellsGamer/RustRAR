@@ -6142,7 +6142,21 @@ fn ensure_no_symlink_escape(dest: &Path, target: &Path) -> io::Result<()> {
     } else {
         dest
     };
-    let dest_canon = fs::canonicalize(dest).unwrap_or_else(|_| canonical_or_abs(dest));
+    thread_local! {
+        static DEST_CANON: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let dest_canon = DEST_CANON.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((d, canon)) = c.as_ref() {
+            if d == dest {
+                return canon.clone();
+            }
+        }
+        let canon = fs::canonicalize(dest).unwrap_or_else(|_| canonical_or_abs(dest));
+        *c = Some((dest.to_path_buf(), canon.clone()));
+        canon
+    });
     let rel = target.strip_prefix(dest).unwrap_or(target);
     let mut cur = dest.to_path_buf();
     for comp in rel.components() {
@@ -6339,7 +6353,17 @@ fn target_for(dest: &Path, name: &str, keep_paths: bool, is_dir: bool) -> io::Re
 fn resolve_target(target: &Path) -> io::Result<Option<PathBuf>> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            thread_local! {
+                static PARENTS: std::cell::RefCell<HashSet<PathBuf>> =
+                    std::cell::RefCell::new(HashSet::new());
+            }
+            let known = PARENTS.with(|p| p.borrow().contains(parent));
+            if !known {
+                fs::create_dir_all(parent)?;
+                PARENTS.with(|p| {
+                    p.borrow_mut().insert(parent.to_path_buf());
+                });
+            }
         }
     }
     match fs::symlink_metadata(target) {
