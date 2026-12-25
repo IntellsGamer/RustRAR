@@ -1057,9 +1057,14 @@ pub fn compress_stream_state<R: Read, W: Write>(
     // One block of lookahead so the last-block flag is exact.
     let mut pending: Option<Vec<u8>> = None;
     loop {
-        let mut chunk = vec![0u8; block_size];
+        // Grow from 64 KiB: a 4 MiB zeroed chunk per tiny solid
+        // file was gigabytes of memset.
+        let mut chunk = vec![0u8; block_size.min(64 * 1024)];
         let mut filled = 0;
         while filled < block_size {
+            if filled == chunk.len() {
+                chunk.resize((chunk.len() * 2).min(block_size), 0);
+            }
             crate::check_cancel()?;
             let n = reader.read(&mut chunk[filled..])?;
             if n == 0 {
@@ -1100,6 +1105,9 @@ pub fn compress_stream_state<R: Read, W: Write>(
 }
 
 fn tail(history: &[u8], chunk: &[u8], window: usize) -> Vec<u8> {
+    // Effective history cap matches write_block; storing more
+    // only copies megabytes per tiny solid file.
+    let window = window.min(256 * 1024);
     if chunk.len() >= window {
         chunk[chunk.len() - window..].to_vec()
     } else {
