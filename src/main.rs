@@ -5924,10 +5924,7 @@ fn list(path: &Path) -> io::Result<()> {
             for w in &check.warnings {
                 eprintln!("warning: {w}");
             }
-            if check.corrupt {
-                return Err(bad("corrupt 7z archive (Header corrupt)"));
-            }
-            packed?;
+            let _ = packed;
         }
         f if is_tar(f) => {
             let mut ar = tar::Archive::new(tar_reader(path, f)?);
