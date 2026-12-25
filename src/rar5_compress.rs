@@ -757,7 +757,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
 /// Positions in the current block are always indexed in full
 /// (subject to the method's insert step), and repeat-distance
 /// tokens still match at any exact distance.
-const HISTORY_INDEX_CAP: usize = 256 * 1024;
+const HISTORY_INDEX_CAP: usize = 32 * 1024;
 /// Hash buckets for 3-byte sequences. At 2^15 buckets a full
 /// dictionary put ~500 indexed positions in each bucket, so a
 /// method-3 chain (64 deep) only ever reached ~2 MiB back and
