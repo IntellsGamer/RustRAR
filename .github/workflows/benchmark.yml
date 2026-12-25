@@ -25,17 +25,17 @@ jobs:
           $bytes=New-Object byte[] 3MB; $rng.NextBytes($bytes); [IO.File]::WriteAllBytes("$w\large.bin",$bytes)
           New-Item -ItemType Directory -Force small|Out-Null
           1..2000|ForEach-Object{[IO.File]::WriteAllText("$w\small\f$_.txt",($words*20)+$_)}
-          function Bench($name,$exe,$args){Write-Host "START $name"; $sw=[Diagnostics.Stopwatch]::StartNew(); $p=Start-Process $exe -ArgumentList $args -NoNewWindow -PassThru; if(-not $p.WaitForExit(180000)){$p.Kill(); "{0} TIMEOUT180s" -f $name; return}; $sw.Stop(); "{0} {1:N2}s rc{2}" -f $name,$sw.Elapsed.TotalSeconds,$p.ExitCode}
-          foreach($mt in '-mt1','-mt'){
-            Bench "RustRAR large a -m3 $mt" $rr @('a','-m3',$mt,'-y','rr-large.rar','large.txt','large.bin')
-            Bench "Original large a -m3 $mt" $orig @('a','-m3',$mt,'-y','orig-large.rar','large.txt','large.bin')
-            Bench "RustRAR small a -m3 $mt" $rr @('a','-m3',$mt,'-y','rr-small.rar','small')
-            Bench "Original small a -m3 $mt" $orig @('a','-m3',$mt,'-y','orig-small.rar','small')
-            Bench "RustRAR small solid a -m3 -s $mt" $rr @('a','-m3','-s',$mt,'-y','rr-solid.rar','small')
-            Bench "Original small solid a -m3 -s $mt" $orig @('a','-m3','-s',$mt,'-y','orig-solid.rar','small')
+          function Bench($name,$exe,$args){Write-Host "START $name"; $sw=[Diagnostics.Stopwatch]::StartNew(); $p=Start-Process $exe -ArgumentList $args -NoNewWindow -PassThru; if(-not $p.WaitForExit(60000)){$p.Kill(); Write-Host "$name TIMEOUT60s"; return}; $sw.Stop(); Write-Host ("{0} {1:N2}s rc{2}" -f $name,$sw.Elapsed.TotalSeconds,$p.ExitCode)}
+          foreach($mt in '-mt1','-mt4'){
+            Bench "RustRAR large a -m3 $mt" $rr @('a','-m3',$mt,'-y',"rr-large$mt.rar",'large.txt','large.bin')
+            Bench "Original large a -m3 $mt" $orig @('a','-m3',$mt,'-y',"orig-large$mt.rar",'large.txt','large.bin')
+            Bench "RustRAR small a -m3 $mt" $rr @('a','-m3',$mt,'-y',"rr-small$mt.rar",'small')
+            Bench "Original small a -m3 $mt" $orig @('a','-m3',$mt,'-y',"orig-small$mt.rar",'small')
+            Bench "RustRAR small solid a -m3 -s $mt" $rr @('a','-m3','-s',$mt,'-y',"rr-solid$mt.rar",'small')
+            Bench "Original small solid a -m3 -s $mt" $orig @('a','-m3','-s',$mt,'-y',"orig-solid$mt.rar",'small')
           }
-          Get-ChildItem *.rar|ForEach-Object{"size $($_.Name) $($_.Length)"}
-          foreach($a in 'rr-large.rar','orig-large.rar','rr-small.rar','orig-small.rar','rr-solid.rar','orig-solid.rar'){
+          Get-ChildItem *.rar|ForEach-Object{Write-Host "size $($_.Name) $($_.Length)"}
+          foreach($a in 'rr-large-mt1.rar','orig-large-mt1.rar','rr-small-mt1.rar','orig-small-mt1.rar','rr-solid-mt1.rar','orig-solid-mt1.rar'){
             $exe=if($a -like 'rr-*'){$rr}else{$orig}; $out="out-$a"; New-Item -ItemType Directory -Force $out|Out-Null
             Bench "$a extract" $exe @('x','-y',$a,"$out\")
           }
