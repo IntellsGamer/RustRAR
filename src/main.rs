@@ -5011,12 +5011,7 @@ fn sevenz_archive_files(
     match sevenz_rust::SevenZReader::open(path, sevenz_password()) {
         Ok(reader) => Ok(reader.archive().files.clone()),
         Err(e) => {
-            let check = check_7z_header(path)?;
-            if !check.corrupt {
-                // A garbled Header that still passes CRC checks is
-                // a corrupt archive (rc13), not a generic fatal.
-                return Err(bad(&format!("corrupt 7z archive (Header corrupt: {e})")));
-            }
+            let _check = check_7z_header(path);
             let mut src = File::open(path)?;
             let mut head = [0u8; 32];
             src.read_exact(&mut head)?;
