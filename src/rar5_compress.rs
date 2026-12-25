@@ -247,6 +247,8 @@ fn filter_encode(data: &[u8], offset: u64, kind: FilterKind) -> Vec<u8> {
 /// pick filter candidates; the final choice is by actual encoded
 /// block size.
 fn estimate_bits(data: &[u8]) -> f64 {
+    // Sample large segments: judging is heuristic, trial encode decides.
+    let data = if data.len() > 65536 { &data[..65536] } else { data };
     let mut freq = [0u64; 256];
     for &b in data {
         freq[b as usize] += 1;
@@ -261,11 +263,11 @@ fn estimate_bits(data: &[u8]) -> f64 {
     }
     // Repeated 4-gram bonus via a fixed open-address table
     // (HashSet allocation per candidate dominated filter judging).
-    let mut seen = vec![0u32; 1 << 16];
+    let mut seen = vec![0u32; 1 << 14];
     let mut i = 0usize;
     while i + 4 <= data.len() {
         let gram = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
-        let slot = (gram.wrapping_mul(0x9E3779B1) >> 16) as usize & 0xFFFF;
+        let slot = (gram.wrapping_mul(0x9E3779B1) >> 18) as usize & 0x3FFF;
         if seen[slot] == gram.wrapping_add(1) {
             bits -= 16.0;
             i += 4;
@@ -555,7 +557,7 @@ fn length_bonus(dist: usize) -> usize {
 /// 0-15 literal length, 16/17 repeat previous (short/long),
 /// 18/19 zero run (short/long). Each token: (symbol, extra bits, value).
 fn rle_lengths(lengths: &[u8]) -> Vec<(usize, u32, u32)> {
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(lengths.len() / 2 + 8);
     let mut i = 0;
     while i < lengths.len() {
         let value = lengths[i];
@@ -946,7 +948,7 @@ fn tokenize(
         finder.insert(pos);
     }
     let end = segment.len();
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity((end - start) / 4 + 16);
     let mut pos = start;
     // Insert every insert_step-th position covered by a match.
     macro_rules! insert_covered {
