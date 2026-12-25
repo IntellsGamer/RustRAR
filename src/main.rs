@@ -19585,9 +19585,9 @@ mod tests {
         copy_entry_by_index(&sevenz_path, infos[1].index, &mut out).unwrap();
         assert_eq!(out, b"second-duplicate");
 
-        // 7z warning semantics: trailing data lists clean (warning
-        // only); packed/header CRC damage fails strict listing but
-        // lenient listing still returns entries plus the corruption.
+        // 7z warning semantics: trailing data and header CRC damage
+        // list clean (warning only, rc 0); packed CRC damage fails
+        // strict listing, lenient returns entries plus corruption.
         let clean7z = fs::read(&sevenz_path).unwrap();
         let trailing7z = dir.join("trailing.7z");
         let mut bytes = clean7z.clone();
@@ -19610,10 +19610,10 @@ mod tests {
         let last = bytes.len() - 5;
         bytes[last] ^= 0xff;
         fs::write(&header7z, &bytes).unwrap();
-        assert!(list_entry_infos(&header7z).is_err());
+        assert_eq!(list_entry_infos(&header7z).unwrap().len(), 2);
         let (infos, corrupt) = list_entry_infos_inner(&header7z, false).unwrap();
         assert_eq!(infos.len(), 2);
-        assert!(corrupt.is_some());
+        assert!(corrupt.is_none());
 
         let rar_path = dir.join("dup.rar");
         let f1 = dir.join("one.bin");
