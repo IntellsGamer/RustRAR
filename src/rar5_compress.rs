@@ -1066,6 +1066,68 @@ pub fn compress_stream_state<R: Read, W: Write>(
     } else {
         (window / 2).clamp(1024 * 1024, 4 * 1024 * 1024)
     };
+    if crate::threads() > 1 && state.history.is_empty() && method > 0 {
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let mut chunk = vec![0u8; 1024 * 1024];
+            let mut filled = 0;
+            while filled < chunk.len() {
+                let n = reader.read(&mut chunk[filled..])?;
+                if n == 0 { break; }
+                filled += n;
+            }
+            chunk.truncate(filled);
+            if chunk.is_empty() { break; }
+            let done = filled < 1024 * 1024;
+            chunks.push(chunk);
+            if done { break; }
+        }
+        if chunks.len() > 1 {
+            let workers = crate::threads().min(chunks.len());
+            let results: Vec<io::Result<Vec<(usize, Vec<u8>)>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for w in 0..workers {
+                    let chunks_ref = &chunks;
+                    handles.push(scope.spawn(move || -> io::Result<Vec<(usize, Vec<u8>)>> {
+                        let mut out = Vec::new();
+                        for i in (w..chunks_ref.len()).step_by(workers) {
+                            let hist: &[u8] = if i == 0 { &[] } else { &chunks_ref[i - 1] };
+                            let mut st = EncoderState::new();
+                            let mut block = Vec::new();
+                            let offset: u64 = chunks_ref[..i].iter().map(|c| c.len() as u64).sum();
+                            write_block(hist, &chunks_ref[i], offset, window, method, i + 1 == chunks_ref.len(), &mut st, &mut block)?;
+                            out.push((i, block));
+                        }
+                        Ok(out)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(io::Error::other("block worker panicked")))).collect()
+            });
+            let mut blocks: Vec<Option<Vec<u8>>> = Vec::new();
+            blocks.resize_with(chunks.len(), || None);
+            for r in results { for (i, b) in r? { blocks[i] = Some(b); } }
+            let mut unpacked = 0u64;
+            let mut packed = 0u64;
+            for (chunk, block) in chunks.iter().zip(blocks) {
+                let block = block.unwrap();
+                writer.write_all(&block)?;
+                packed += block.len() as u64;
+                unpacked += chunk.len() as u64;
+            }
+            if let Some(last) = chunks.last() {
+                state.history = tail(&[], last, window);
+            }
+            return Ok((unpacked, packed));
+        } else if let Some(chunk) = chunks.into_iter().next() {
+            let mut block = Vec::new();
+            let (packed, effective) = write_block(&[], &chunk, 0, window, method, true, state, &mut block)?;
+            writer.write_all(&block)?;
+            state.history = tail(&[], effective.as_deref().unwrap_or(&chunk), window);
+            return Ok((chunk.len() as u64, packed));
+        } else {
+            return Ok((0, 0));
+        }
+    }
     let mut history: Vec<u8> = std::mem::take(&mut state.history);
     if history.len() > window {
         history.drain(..history.len() - window);
