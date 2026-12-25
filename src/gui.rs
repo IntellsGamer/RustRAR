@@ -499,12 +499,36 @@ fn inputs_to_strings(files: &[PathBuf]) -> Result<Vec<String>, String> {
 fn safe_extract_target(dest: &PathBuf, entry_name: &str) -> Option<PathBuf> {
     let mut out = dest.clone();
     let mut pushed = false;
-    for part in entry_name.replace('\\', "/").split('/') {
+    // Backslash separates on Windows, is a literal filename
+    // character on Unix; plain Unix `a:b` is literal too, while
+    // ADS-shaped colons stay refused everywhere.
+    let normalized = if cfg!(windows) {
+        entry_name.replace('\\', "/")
+    } else {
+        entry_name.to_string()
+    };
+    for part in normalized.split('/') {
         if part.is_empty() || part == "." {
             continue;
         }
         let trimmed = part.trim_end_matches(['.', ' ']);
-        if trimmed != part || part == ".." || part.contains(':') {
+        let ads_colon = match part.split_once(':') {
+            Some((file, stream)) => {
+                cfg!(windows)
+                    || file.len() != 1
+                    || stream.is_empty()
+                    || stream.contains(':')
+                    || stream.starts_with(['\\', '/'])
+                    || stream.contains('$')
+            }
+            None => false,
+        };
+        if trimmed != part
+            || part == ".."
+            || ads_colon
+            || part.starts_with('\\')
+            || part.contains("\\..\\")
+        {
             return None;
         }
         let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
