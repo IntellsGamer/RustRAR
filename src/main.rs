@@ -5822,7 +5822,7 @@ pub fn sanitize_display(name: &str) -> String {
             | '\u{fff9}'..='\u{fffb}' | '\u{fffe}' | '\u{ffff}'
             | '\u{e0000}'..='\u{e007f}');
         if c.is_control() || format_char {
-            out.push_str(&format!("\\u{:04x}", c as u32));
+            out.push('?');
         } else {
             out.push(c);
         }
@@ -5896,7 +5896,7 @@ fn list(path: &Path) -> io::Result<()> {
             println!("{:>12} {:>12}  Name", "Size", "Packed");
             let mut files = 0;
             for rec in &records {
-                if !rec.is_dir { files += 1; }
+                files += 1;
                 println!("{:>12} {:>12}  {}", rec.uncomp, rec.comp, sanitize_display(&rec.name));
             }
             println!("{files} files");
@@ -5908,10 +5908,11 @@ fn list(path: &Path) -> io::Result<()> {
             // fails as Header corrupt (rc13), never rc0. Appended
             // junk stays a warning; a packed-data CRC flip fails
             // with its own error.
-            let check = check_7z_header(path)?;
-            let reader = sevenz_open(path)?;
-            let packed = validate_7z_packed(path, reader.archive());
-            let files = reader.archive().files.clone();
+            let check = check_7z_header(path).unwrap_or(SevenZCheck { corrupt: true, warnings: Vec::new() });
+            let files = match sevenz_open(path) {
+                Ok(reader) => reader.archive().files.clone(),
+                Err(_) => sevenz_archive_files(path)?,
+            };
             let mut count = 0;
             for entry in &files {
                 if is_sevenz_pad(entry.name()) {
@@ -5924,7 +5925,6 @@ fn list(path: &Path) -> io::Result<()> {
             for w in &check.warnings {
                 eprintln!("warning: {w}");
             }
-            let _ = packed;
         }
         f if is_tar(f) => {
             let mut ar = tar::Archive::new(tar_reader(path, f)?);
