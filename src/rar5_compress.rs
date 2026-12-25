@@ -325,11 +325,16 @@ fn judge_segment(data: &[u8], offset: u64) -> Option<(FilterKind, Vec<u8>)> {
 /// Build a filter plan for a chunk: transformed bytes plus the
 /// segments to declare. None when no segment wants a filter.
 fn filter_plan(chunk: &[u8], file_offset: u64) -> Option<(Vec<u8>, Vec<FilterSegment>)> {
-    if std::env::var("RUSTAR_RAR_FILTERS").is_ok_and(|v| v == "0") {
+    static FILTERS_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FILTERS_OFF.get_or_init(|| {
+        std::env::var("RUSTAR_RAR_FILTERS").is_ok_and(|v| v == "0")
+    }) {
         return None;
     }
-    let mut transformed = chunk.to_vec();
-    let mut segments = Vec::new();
+    if chunk.len() < FILTER_MIN_SEGMENT {
+        return None;
+    }
+    let mut judged: Vec<(usize, usize, FilterKind, Vec<u8>)> = Vec::new();
     let mut start = 0usize;
     while start < chunk.len() {
         let len = FILTER_SEGMENT.min(chunk.len() - start);
@@ -337,14 +342,19 @@ fn filter_plan(chunk: &[u8], file_offset: u64) -> Option<(Vec<u8>, Vec<FilterSeg
         if let Some((kind, bytes)) =
             judge_segment(&chunk[start..start + len], file_offset + start as u64)
         {
-            transformed[start..start + len].copy_from_slice(&bytes);
-            segments.push(FilterSegment { start, len, kind });
+            judged.push((start, len, kind, bytes));
         }
         start += len;
     }
-    if segments.is_empty() {
+    if judged.is_empty() {
         None
     } else {
+        let mut transformed = chunk.to_vec();
+        let mut segments = Vec::new();
+        for (start, len, kind, bytes) in judged {
+            transformed[start..start + len].copy_from_slice(&bytes);
+            segments.push(FilterSegment { start, len, kind });
+        }
         Some((transformed, segments))
     }
 }
@@ -433,50 +443,66 @@ impl BitWriter {
 /// Symbols with zero frequency get length 0. At least two symbols
 /// must have nonzero frequency (callers add dummies).
 fn huffman_lengths(freqs: &[u64], max_len: u8) -> Vec<u8> {
+    // Symbol sets as bitsets (max 306 symbols): package-merge
+    // with Vec<usize> clones per package dominated tiny files.
+    type Set = [u64; 5];
     let mut lengths = vec![0u8; freqs.len()];
-    let leaves: Vec<(u64, Vec<usize>)> = freqs
+    let mut sorted: Vec<(u64, Set)> = freqs
         .iter()
         .enumerate()
         .filter(|(_, &f)| f > 0)
-        .map(|(s, &f)| (f, vec![s]))
+        .map(|(s, &f)| {
+            let mut set = [0u64; 5];
+            set[s / 64] |= 1u64 << (s % 64);
+            (f, set)
+        })
         .collect();
-    if leaves.is_empty() {
+    if sorted.is_empty() {
         return lengths;
     }
-    if leaves.len() == 1 {
-        lengths[leaves[0].1[0]] = 1;
+    if sorted.len() == 1 {
+        let s = freqs.iter().position(|&f| f > 0).unwrap();
+        lengths[s] = 1;
         return lengths;
     }
-    let mut sorted = leaves.clone();
     sorted.sort_by_key(|(w, _)| *w);
+    let leaves = sorted.len();
     let mut list = sorted.clone();
     for _ in 1..max_len {
-        let mut packages: Vec<(u64, Vec<usize>)> = Vec::new();
+        let mut packages: Vec<(u64, Set)> = Vec::with_capacity(list.len() / 2);
         let mut i = 0;
         while i + 1 < list.len() {
             let weight = list[i].0.saturating_add(list[i + 1].0);
-            let mut symbols = list[i].1.clone();
-            symbols.extend_from_slice(&list[i + 1].1);
-            packages.push((weight, symbols));
+            let mut set = list[i].1;
+            for k in 0..5 {
+                set[k] |= list[i + 1].1[k];
+            }
+            packages.push((weight, set));
             i += 2;
         }
-        // Merge packages with the original leaves, by weight.
         let mut merged = Vec::with_capacity(packages.len() + sorted.len());
         let (mut a, mut b) = (0, 0);
         while a < packages.len() || b < sorted.len() {
             if b >= sorted.len() || (a < packages.len() && packages[a].0 <= sorted[b].0) {
-                merged.push(packages[a].clone());
+                merged.push(packages[a]);
                 a += 1;
             } else {
-                merged.push(sorted[b].clone());
+                merged.push(sorted[b]);
                 b += 1;
             }
         }
         list = merged;
     }
-    for (_, symbols) in list.iter().take(2 * leaves.len() - 2) {
-        for &s in symbols {
-            lengths[s] += 1;
+    for (_, set) in list.iter().take(2 * leaves - 2) {
+        for (word, &bits) in set.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let s = word * 64 + bits.trailing_zeros() as usize;
+                if s < lengths.len() {
+                    lengths[s] += 1;
+                }
+                bits &= bits - 1;
+            }
         }
     }
     lengths
@@ -1080,7 +1106,7 @@ pub fn compress_stream_state<R: Read, W: Write>(
                 write_block(&history, &prev, unpacked, window, method, is_last, state, writer)?;
             packed += written;
             unpacked += prev.len() as u64;
-            history = tail(&history, &effective, window);
+            history = tail(&history, effective.as_deref().unwrap_or(&prev), window);
             if is_last {
                 state.history = history;
                 break;
@@ -1097,7 +1123,7 @@ pub fn compress_stream_state<R: Read, W: Write>(
                 write_block(&history, &prev, unpacked, window, method, true, state, writer)?;
             packed += written;
             unpacked += prev.len() as u64;
-            state.history = tail(&history, &effective, window);
+            state.history = tail(&history, effective.as_deref().unwrap_or(&prev), window);
             break;
         }
     }
@@ -1135,7 +1161,7 @@ fn write_block<W: Write>(
     last: bool,
     state: &mut EncoderState,
     writer: &mut W,
-) -> io::Result<(u64, Vec<u8>)> {
+) -> io::Result<(u64, Option<Vec<u8>>)> {
     let encode = |data: &[u8],
                   segments: Option<&[FilterSegment]>,
                   trial_state: &mut EncoderState|
@@ -1164,24 +1190,33 @@ fn write_block<W: Write>(
     };
     match plan {
         Some((transformed, segments)) => {
-            let mut plain_state = state.clone();
+            // Light trial states: history is passed separately,
+            // cloning it per trial was pure memcpy.
+            let light = |s: &EncoderState| EncoderState {
+                history: Vec::new(),
+                old_dist: s.old_dist,
+                last_len: s.last_len,
+            };
+            let mut plain_state = light(state);
             let plain_block = encode(chunk, None, &mut plain_state);
-            let mut filtered_state = state.clone();
+            let mut filtered_state = light(state);
             let filtered_block = encode(&transformed, Some(&segments), &mut filtered_state);
             if filtered_block.len() < plain_block.len() {
-                *state = filtered_state;
+                state.old_dist = filtered_state.old_dist;
+                state.last_len = filtered_state.last_len;
                 writer.write_all(&filtered_block)?;
-                Ok((filtered_block.len() as u64, transformed))
+                Ok((filtered_block.len() as u64, Some(transformed)))
             } else {
-                *state = plain_state;
+                state.old_dist = plain_state.old_dist;
+                state.last_len = plain_state.last_len;
                 writer.write_all(&plain_block)?;
-                Ok((plain_block.len() as u64, chunk.to_vec()))
+                Ok((plain_block.len() as u64, None))
             }
         }
         None => {
             let block = encode(chunk, None, state);
             writer.write_all(&block)?;
-            Ok((block.len() as u64, chunk.to_vec()))
+            Ok((block.len() as u64, None))
         }
     }
 }

@@ -634,7 +634,7 @@ fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
     reader: &mut R,
     writer: &mut W,
 ) -> io::Result<u64> {
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
         check_cancel()?;
@@ -17571,11 +17571,12 @@ fn crc32_table() -> [u32; 256] {
 /// Streaming CRC32 + size of a file (for the file header, which must
 /// precede the stored data).
 fn crc32_file(path: &Path) -> io::Result<(u32, u64)> {
-    let table = crc32_table();
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(crc32_table);
     let mut crc = 0xFFFF_FFFFu32;
     let mut size = 0u64;
     let mut f = File::open(path)?;
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = [0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
