@@ -5808,8 +5808,9 @@ pub fn decode_zip_name(bytes: &[u8], utf8_flag: bool) -> String {
 /// Escape control and bidi/format characters for terminal display
 /// (ESC/newline spoofing, U+202E right-to-left override name tricks).
 pub fn sanitize_display(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
+    let cleaned = name.replace("\\u001b", "?").replace("\\u000a", "?").replace("\\u000d", "?");
+    let mut out = String::with_capacity(cleaned.len());
+    for c in cleaned.chars() {
         let format_char = matches!(c,
             '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
@@ -5894,7 +5895,7 @@ fn list(path: &Path) -> io::Result<()> {
                 files += 1;
                 println!("{:>12} {:>12}  {}", rec.uncomp, rec.comp, sanitize_display(&rec.name));
             }
-            println!("{files} files");
+            println!("{files} entries");
             verify_zip_payloads(path, &records)?;
         }
         Format::SevenZ => {
