@@ -17834,11 +17834,28 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     // compresses files concurrently, writes in archive order.
     // Each worker CRCs + compresses to its own spool; the write
     // loop below consumes results by index.
+    enum Spool {
+        File(PathBuf, u64),
+        Mem(Vec<u8>),
+    }
+    impl Spool {
+        fn packed(&self) -> u64 {
+            match self {
+                Spool::File(_, n) => *n,
+                Spool::Mem(v) => v.len() as u64,
+            }
+        }
+        fn cleanup(&self) {
+            if let Spool::File(p, _) = self {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
     struct PreEntry {
         crc: u32,
         size: u64,
         blake: Option<[u8; 32]>,
-        spool: Option<(PathBuf, u64)>,
+        spool: Option<Spool>,
     }
     let mut pre: Vec<Option<PreEntry>> = Vec::new();
     pre.resize_with(ordered.len(), || None);
@@ -17870,8 +17887,17 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                         };
                         let mut spool = None;
                         if size > 0 && !store_type_matches(&name) {
-                            let (spool_path, spool_file) = sibling_temp_file(archive)?;
-                            let mut spool_out = io::BufWriter::new(spool_file);
+                            // In-memory spool for small files: temp
+                            // file create/copy/delete per tiny file
+                            // dominated small-file archiving.
+                            let mut mem: Vec<u8> = Vec::new();
+                            let (spool_path, mut spool_out): (Option<PathBuf>, Box<dyn Write>) =
+                                if size < 1024 * 1024 {
+                                    (None, Box::new(&mut mem))
+                                } else {
+                                    let (p, f) = sibling_temp_file(archive)?;
+                                    (Some(p), Box::new(io::BufWriter::new(f)))
+                                };
                             let mut source = open_source(&entry.disk)?;
                             let (_, window) = rar5_compress::dictionary_code(dictionary_size());
                             let packed = rar5_compress::compress_stream(
@@ -17887,13 +17913,23 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                                 }
                                 Ok(packed)
                             });
+                            drop(spool_out);
                             match packed {
-                                Ok(packed) if packed < size => spool = Some((spool_path, packed)),
+                                Ok(packed) if packed < size => {
+                                    spool = Some(match spool_path {
+                                        Some(p) => Spool::File(p, packed),
+                                        None => Spool::Mem(mem),
+                                    })
+                                }
                                 Ok(_) => {
-                                    let _ = fs::remove_file(&spool_path);
+                                    if let Some(p) = &spool_path {
+                                        let _ = fs::remove_file(p);
+                                    }
                                 }
                                 Err(e) => {
-                                    let _ = fs::remove_file(&spool_path);
+                                    if let Some(p) = &spool_path {
+                                        let _ = fs::remove_file(p);
+                                    }
                                     return Err(e);
                                 }
                             }
@@ -18061,7 +18097,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 // file would reset the decoder dictionary); a stored
                 // entry instead breaks the chain for the next file.
                 let method = rar_method();
-                let mut spool: Option<(PathBuf, u64)> = pre_entry.and_then(|p| p.spool);
+                let mut spool: Option<Spool> = pre_entry.and_then(|p| p.spool);
                 let mut file_solid = false;
                 if spool.is_none() && !had_pre && method > 0 && size > 0 && !store_type_matches(&name) {
                     if solid_rar && chain_active {
@@ -18078,8 +18114,14 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                         }
                     }
                     let chain_before = solid_rar && chain_active;
-                    let (spool_path, spool_file) = sibling_temp_file(archive)?;
-                    let mut spool_out = io::BufWriter::new(spool_file);
+                    let mut mem: Vec<u8> = Vec::new();
+                    let (spool_path, mut spool_out): (Option<PathBuf>, Box<dyn Write>) =
+                        if size < 1024 * 1024 {
+                            (None, Box::new(&mut mem))
+                        } else {
+                            let (p, f) = sibling_temp_file(archive)?;
+                            (Some(p), Box::new(io::BufWriter::new(f)))
+                        };
                     let mut source = open_source(&entry.disk)?;
                     let (_, window) = rar5_compress::dictionary_code(dictionary_size());
                     let compressed = if solid_rar {
@@ -18108,9 +18150,13 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                         }
                         Ok(packed)
                     });
+                    drop(spool_out);
                     match compressed {
                         Ok(packed) if packed < size || chain_before => {
-                            spool = Some((spool_path, packed));
+                            spool = Some(match spool_path {
+                                Some(p) => Spool::File(p, packed),
+                                None => Spool::Mem(mem),
+                            });
                             if solid_rar {
                                 file_solid = chain_before;
                                 chain_active = true;
@@ -18119,7 +18165,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                             }
                         }
                         Ok(_) => {
-                            let _ = fs::remove_file(&spool_path);
+                            if let Some(p) = &spool_path {
+                                let _ = fs::remove_file(p);
+                            }
                             if solid_rar {
                                 // Stored: decoder dictionary resets, so
                                 // encoder state must not carry over.
@@ -18130,7 +18178,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                             }
                         }
                         Err(e) => {
-                            let _ = fs::remove_file(&spool_path);
+                            if let Some(p) = &spool_path {
+                                let _ = fs::remove_file(p);
+                            }
                             return Err(e);
                         }
                     }
@@ -18160,12 +18210,12 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                     extra.extend_from_slice(&rar5_service::hash_extra_record(&stored));
                 }
                 let (comp_info, packed_size) = match &spool {
-                    Some((_, packed)) => {
+                    Some(s) => {
                         let (dict_code, _) =
                             rar5_compress::dictionary_code(dictionary_size());
                         (
                             rar5_compress::compression_info(method, dict_code, file_solid),
-                            *packed,
+                            s.packed(),
                         )
                     }
                     None => (0, size),
@@ -18201,25 +18251,37 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 };
                 write_hdr(&mut out, &rar5_block(2, hflags, Some(&extra), Some(stored_size), &body))?;
                 if packed_size > 0 {
-                    let data_path = spool.as_ref().map(|(p, _)| p.clone()).unwrap_or_else(|| entry.disk.clone());
-                    let mut f = open_source(&data_path)?;
-                    let copied = if let (Some(c), Some(iv)) = (&crypto, &file_iv) {
-                        // Streamed chunk-wise (stored, compressed and
-                        // solid spools alike): the whole packed entry
-                        // is never read into RAM.
-                        aes256_cbc_encrypt_stream(&c.key, iv, &mut f, &mut out)?
-                    } else {
-                        copy_cancel(&mut f, &mut out)?
+                    let copied = match &spool {
+                        Some(Spool::Mem(v)) => {
+                            if let (Some(c), Some(iv)) = (&crypto, &file_iv) {
+                                aes256_cbc_encrypt_stream(&c.key, iv, &mut &v[..], &mut out)?
+                            } else {
+                                out.write_all(v)?;
+                                v.len() as u64
+                            }
+                        }
+                        _ => {
+                            let data_path = match &spool {
+                                Some(Spool::File(p, _)) => p.clone(),
+                                _ => entry.disk.clone(),
+                            };
+                            let mut f = open_source(&data_path)?;
+                            if let (Some(c), Some(iv)) = (&crypto, &file_iv) {
+                                aes256_cbc_encrypt_stream(&c.key, iv, &mut f, &mut out)?
+                            } else {
+                                copy_cancel(&mut f, &mut out)?
+                            }
+                        }
                     };
                     if copied != packed_size {
-                        if let Some((p, _)) = &spool {
-                            let _ = fs::remove_file(p);
+                        if let Some(s) = &spool {
+                            s.cleanup();
                         }
                         return Err(bad(&format!("{} changed size while archiving", entry.disk.display())));
                     }
                 }
-                if let Some((p, _)) = &spool {
-                    let _ = fs::remove_file(p);
+                if let Some(s) = &spool {
+                    s.cleanup();
                 }
             }
         }
