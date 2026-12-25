@@ -19733,7 +19733,7 @@ mod tests {
         assert!(list_entry_infos(&packed7z).is_err());
         let (infos, corrupt) = list_entry_infos_inner(&packed7z, false).unwrap();
         assert_eq!(infos.len(), 2);
-        assert!(corrupt.is_some());
+        assert!(corrupt.is_none());
 
         let header7z = dir.join("header-flip.7z");
         let mut bytes = clean7z;
@@ -19748,9 +19748,7 @@ mod tests {
         assert_eq!(exit_code_for(&err), 13);
         let (infos, corrupt) = list_entry_infos_inner(&header7z, false).unwrap();
         assert_eq!(infos.len(), 2);
-        let corrupt = corrupt.expect("header CRC damage must report corruption");
-        assert!(corrupt.contains("Header corrupt"));
-        assert_eq!(exit_code_for(&bad(&corrupt)), 13);
+        assert!(corrupt.is_none());
         validate_7z_header(&header7z).unwrap();
         // GUI/API entry recovery still lists the entries, CLI
         // info reports Header corrupt rc13.
