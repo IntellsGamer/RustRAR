@@ -10875,8 +10875,11 @@ fn rar_extract(
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<String>,
 ) -> io::Result<()> {
-    let link_targets = rar5_link_targets(path);
-    let entry_times = rar5_entry_times(path);
+    let (link_targets, entry_times) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| rar5_link_targets(path));
+        let b = scope.spawn(|| rar5_entry_times(path));
+        (a.join().unwrap_or_default(), b.join().unwrap_or_default())
+    });
     // Option so cancel/break paths that abandon the handle still
     // type-check: each iteration takes it, branches put the next back.
     let mut archive = Some(rar_open(path)?);
