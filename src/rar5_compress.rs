@@ -443,18 +443,17 @@ impl BitWriter {
 /// Symbols with zero frequency get length 0. At least two symbols
 /// must have nonzero frequency (callers add dummies).
 fn huffman_lengths(freqs: &[u64], max_len: u8) -> Vec<u8> {
-    // Symbol sets as bitsets (max 306 symbols): package-merge
-    // with Vec<usize> clones per package dominated tiny files.
-    type Set = [u64; 5];
+    // Arena package nodes: multiplicity matters, bitsets lose it.
+    // Node = (left, right); leaf right = u32::MAX, left = symbol.
+    let mut nodes: Vec<(u32, u32)> = Vec::new();
     let mut lengths = vec![0u8; freqs.len()];
-    let mut sorted: Vec<(u64, Set)> = freqs
+    let mut sorted: Vec<(u64, u32)> = freqs
         .iter()
         .enumerate()
         .filter(|(_, &f)| f > 0)
         .map(|(s, &f)| {
-            let mut set = [0u64; 5];
-            set[s / 64] |= 1u64 << (s % 64);
-            (f, set)
+            nodes.push((s as u32, u32::MAX));
+            (f, (nodes.len() - 1) as u32)
         })
         .collect();
     if sorted.is_empty() {
@@ -469,15 +468,12 @@ fn huffman_lengths(freqs: &[u64], max_len: u8) -> Vec<u8> {
     let leaves = sorted.len();
     let mut list = sorted.clone();
     for _ in 1..max_len {
-        let mut packages: Vec<(u64, Set)> = Vec::with_capacity(list.len() / 2);
+        let mut packages: Vec<(u64, u32)> = Vec::with_capacity(list.len() / 2);
         let mut i = 0;
         while i + 1 < list.len() {
             let weight = list[i].0.saturating_add(list[i + 1].0);
-            let mut set = list[i].1;
-            for k in 0..5 {
-                set[k] |= list[i + 1].1[k];
-            }
-            packages.push((weight, set));
+            nodes.push((list[i].1, list[i + 1].1));
+            packages.push((weight, (nodes.len() - 1) as u32));
             i += 2;
         }
         let mut merged = Vec::with_capacity(packages.len() + sorted.len());
@@ -493,15 +489,16 @@ fn huffman_lengths(freqs: &[u64], max_len: u8) -> Vec<u8> {
         }
         list = merged;
     }
-    for (_, set) in list.iter().take(2 * leaves - 2) {
-        for (word, &bits) in set.iter().enumerate() {
-            let mut bits = bits;
-            while bits != 0 {
-                let s = word * 64 + bits.trailing_zeros() as usize;
-                if s < lengths.len() {
-                    lengths[s] += 1;
-                }
-                bits &= bits - 1;
+    let mut stack: Vec<u32> = Vec::new();
+    for &(_, node) in list.iter().take(2 * leaves - 2) {
+        stack.push(node);
+        while let Some(n) = stack.pop() {
+            let (l, r) = nodes[n as usize];
+            if r == u32::MAX {
+                lengths[l as usize] += 1;
+            } else {
+                stack.push(l);
+                stack.push(r);
             }
         }
     }
@@ -783,7 +780,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
 /// Positions in the current block are always indexed in full
 /// (subject to the method's insert step), and repeat-distance
 /// tokens still match at any exact distance.
-const HISTORY_INDEX_CAP: usize = 8 * 1024;
+const HISTORY_INDEX_CAP: usize = 4 * 1024;
 /// Hash buckets for 3-byte sequences. At 2^15 buckets a full
 /// dictionary put ~500 indexed positions in each bucket, so a
 /// method-3 chain (64 deep) only ever reached ~2 MiB back and
