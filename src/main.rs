@@ -2734,12 +2734,26 @@ pub fn config_path() -> PathBuf {
     PathBuf::from(home).join(".config").join("rustrar").join("config.toml")
 }
 
+static SETTINGS_CACHE: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
+
 pub fn load_settings() -> Settings {
-    // -cfg-: ignore the configuration file for this operation.
-    if env::var("RUSTAR_CFG_OFF").is_ok_and(|v| v == "1") {
-        return Settings::default();
+    // Cached: per-file callers re-read the config file thousands
+    // of times. save_settings clears the cache.
+    if let Ok(cache) = SETTINGS_CACHE.lock() {
+        if let Some(s) = &*cache {
+            return s.clone();
+        }
     }
-    load_settings_from(&config_path())
+    // -cfg-: ignore the configuration file for this operation.
+    let s = if env::var("RUSTAR_CFG_OFF").is_ok_and(|v| v == "1") {
+        Settings::default()
+    } else {
+        load_settings_from(&config_path())
+    };
+    if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+        *cache = Some(s.clone());
+    }
+    s
 }
 
 pub fn load_settings_from(path: &Path) -> Settings {
@@ -2776,6 +2790,9 @@ pub fn load_settings_from(path: &Path) -> Settings {
 }
 
 pub fn save_settings(s: &Settings) -> io::Result<()> {
+    if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+        *cache = None;
+    }
     save_settings_to(s, &config_path())
 }
 
