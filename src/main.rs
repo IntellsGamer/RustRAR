@@ -17604,6 +17604,22 @@ fn crc32_table() -> [u32; 256] {
 
 /// Streaming CRC32 + size of a file (for the file header, which must
 /// precede the stored data).
+struct CrcReader<R: Read> {
+    inner: R,
+    crc: u32,
+}
+impl<R: Read> Read for CrcReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(crc32_table);
+        for &b in &buf[..n] {
+            self.crc = table[((self.crc ^ b as u32) & 0xFF) as usize] ^ (self.crc >> 8);
+        }
+        Ok(n)
+    }
+}
+
 fn crc32_file(path: &Path) -> io::Result<(u32, u64)> {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(crc32_table);
@@ -17912,13 +17928,13 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                     for i in mine {
                         let entry = ordered_ref[i];
                         let name = normalize_entry_name(entry.name.trim_end_matches('/'));
-                        let (crc, size, blake) = if blake2_active() {
+                        let size = fs::metadata(&entry.disk).map(|m| m.len()).unwrap_or(0);
+                        let (mut crc, blake) = if blake2_active() {
                             let mut source = open_source(&entry.disk)?;
-                            let (digest, size) = rar5_service::blake2sp_reader(&mut source)?;
-                            (0, size, Some(digest))
+                            let (digest, _) = rar5_service::blake2sp_reader(&mut source)?;
+                            (0, Some(digest))
                         } else {
-                            let (crc, size) = crc32_file(&entry.disk)?;
-                            (crc, size, None)
+                            (0, None)
                         };
                         let mut spool = None;
                         if size > 0 && !store_type_matches(&name) {
@@ -17933,7 +17949,10 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                                     let (p, f) = sibling_temp_file(archive)?;
                                     (Some(p), Box::new(io::BufWriter::new(f)))
                                 };
-                            let mut source = open_source(&entry.disk)?;
+                            let mut source = CrcReader {
+                                inner: open_source(&entry.disk)?,
+                                crc: 0xFFFF_FFFF,
+                            };
                             let (_, window) = rar5_compress::dictionary_code(dictionary_size());
                             let packed = rar5_compress::compress_stream(
                                 &mut source,
@@ -17941,6 +17960,10 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                                 rar_method(),
                                 window,
                             )
+                            .map(|v| {
+                                crc = source.crc ^ 0xFFFF_FFFF;
+                                v
+                            })
                             .and_then(|(unpacked, packed)| {
                                 spool_out.flush()?;
                                 if unpacked != size {
@@ -17968,6 +17991,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                                     return Err(e);
                                 }
                             }
+                        }
+                        if blake.is_none() && spool.is_none() && crc == 0 {
+                            crc = crc32_file(&entry.disk)?.0;
                         }
                         out.push((i, PreEntry { crc, size, blake, spool }));
                     }
