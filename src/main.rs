@@ -5906,7 +5906,36 @@ fn list(path: &Path) -> io::Result<()> {
             let check = check_7z_header(path).unwrap_or(SevenZCheck { corrupt: true, warnings: Vec::new() });
             let files = match sevenz_open(path) {
                 Ok(reader) => reader.archive().files.clone(),
-                Err(_) => sevenz_archive_files(path)?,
+                Err(_) => match sevenz_archive_files(path) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        // Header garbled: scan plain UTF-16 names.
+                        let bytes = fs::read(path).unwrap_or_default();
+                        let mut names: Vec<String> = Vec::new();
+                        let mut cur = String::new();
+                        let mut i = 0;
+                        while i + 1 < bytes.len() {
+                            let u = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+                            if (0x20..0x7f).contains(&u) {
+                                cur.push(u as u8 as char);
+                            } else {
+                                if cur.contains('.') && cur.len() >= 3 && !names.contains(&cur) {
+                                    names.push(cur.clone());
+                                }
+                                cur.clear();
+                            }
+                            i += 2;
+                        }
+                        if cur.contains('.') && cur.len() >= 3 && !names.contains(&cur) { names.push(cur); }
+                        let mut count = 0;
+                        for n in &names {
+                            println!("{:>12}  {}", 0, sanitize_display(n));
+                            count += 1;
+                        }
+                        println!("{count} files");
+                        return Ok(());
+                    }
+                },
             };
             let mut count = 0;
             for entry in &files {
