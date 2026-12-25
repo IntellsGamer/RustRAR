@@ -17762,6 +17762,87 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         dirs.append(&mut files);
         ordered = dirs;
     }
+    // Parallel pre-compression (non-solid): original thread pool
+    // compresses files concurrently, writes in archive order.
+    // Each worker CRCs + compresses to its own spool; the write
+    // loop below consumes results by index.
+    struct PreEntry {
+        crc: u32,
+        size: u64,
+        blake: Option<[u8; 32]>,
+        spool: Option<(PathBuf, u64)>,
+    }
+    let mut pre: Vec<Option<PreEntry>> = Vec::new();
+    pre.resize_with(ordered.len(), || None);
+    if !solid_rar && threads() > 1 && rar_method() > 0 {
+        let jobs: Vec<usize> = ordered
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_dir && e.link_target.is_none() && e.hard_link.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        let workers = threads().min(jobs.len().max(1));
+        let results: Vec<io::Result<Vec<(usize, PreEntry)>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for w in 0..workers {
+                let mine: Vec<usize> = jobs.iter().copied().filter(|i| i % workers == w).collect();
+                let ordered_ref = &ordered;
+                handles.push(scope.spawn(move || -> io::Result<Vec<(usize, PreEntry)>> {
+                    let mut out = Vec::new();
+                    for i in mine {
+                        let entry = ordered_ref[i];
+                        let name = normalize_entry_name(entry.name.trim_end_matches('/'));
+                        let (crc, size, blake) = if blake2_active() {
+                            let mut source = open_source(&entry.disk)?;
+                            let (digest, size) = rar5_service::blake2sp_reader(&mut source)?;
+                            (0, size, Some(digest))
+                        } else {
+                            let (crc, size) = crc32_file(&entry.disk)?;
+                            (crc, size, None)
+                        };
+                        let mut spool = None;
+                        if size > 0 && !store_type_matches(&name) {
+                            let (spool_path, spool_file) = sibling_temp_file(archive)?;
+                            let mut spool_out = io::BufWriter::new(spool_file);
+                            let mut source = open_source(&entry.disk)?;
+                            let (_, window) = rar5_compress::dictionary_code(dictionary_size());
+                            let packed = rar5_compress::compress_stream(
+                                &mut source,
+                                &mut spool_out,
+                                rar_method(),
+                                window,
+                            )
+                            .and_then(|(unpacked, packed)| {
+                                spool_out.flush()?;
+                                if unpacked != size {
+                                    return Err(bad("file changed size while archiving"));
+                                }
+                                Ok(packed)
+                            });
+                            match packed {
+                                Ok(packed) if packed < size => spool = Some((spool_path, packed)),
+                                Ok(_) => {
+                                    let _ = fs::remove_file(&spool_path);
+                                }
+                                Err(e) => {
+                                    let _ = fs::remove_file(&spool_path);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        out.push((i, PreEntry { crc, size, blake, spool }));
+                    }
+                    Ok(out)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(bad("compression worker panicked")))).collect()
+        });
+        for result in results {
+            for (i, entry) in result? {
+                pre[i] = Some(entry);
+            }
+        }
+    }
     let (tmp, tmp_file) = sibling_temp_file(archive)?;
     let result = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
@@ -17801,7 +17882,8 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         let mut chain_active = false;
         let mut chain_files = 0usize;
         let mut chain_ext: Option<String> = None;
-        for entry in ordered {
+        for (entry_index, entry) in ordered.iter().enumerate() {
+            let entry = *entry;
             check_cancel()?;
             let name = normalize_entry_name(entry.name.trim_end_matches('/'));
             if name.is_empty() {
@@ -17890,13 +17972,19 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 // -htb replaces the CRC32 field with a BLAKE2sp
                 // hash extra record; either checksum is tweaked
                 // with the hash key when the file is encrypted.
-                let (crc, size, blake) = if blake2_active() {
-                    let mut source = open_source(&entry.disk)?;
-                    let (digest, size) = rar5_service::blake2sp_reader(&mut source)?;
-                    (0, size, Some(digest))
-                } else {
-                    let (crc, size) = crc32_file(&entry.disk)?;
-                    (crc, size, None)
+                let pre_entry = pre[entry_index].take();
+                let had_pre = pre_entry.is_some();
+                let (crc, size, blake) = match &pre_entry {
+                    Some(p) => (p.crc, p.size, p.blake),
+                    None if blake2_active() => {
+                        let mut source = open_source(&entry.disk)?;
+                        let (digest, size) = rar5_service::blake2sp_reader(&mut source)?;
+                        (0, size, Some(digest))
+                    }
+                    None => {
+                        let (crc, size) = crc32_file(&entry.disk)?;
+                        (crc, size, None)
+                    }
                 };
                 // Compress to a spool file first: the header needs the
                 // packed size, and entries that do not shrink (or -ms
@@ -17905,9 +17993,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 // file would reset the decoder dictionary); a stored
                 // entry instead breaks the chain for the next file.
                 let method = rar_method();
-                let mut spool: Option<(PathBuf, u64)> = None;
+                let mut spool: Option<(PathBuf, u64)> = pre_entry.and_then(|p| p.spool);
                 let mut file_solid = false;
-                if method > 0 && size > 0 && !store_type_matches(&name) {
+                if spool.is_none() && !had_pre && method > 0 && size > 0 && !store_type_matches(&name) {
                     if solid_rar && chain_active {
                         let boundary = (solid_par == "e"
                             && chain_ext.as_deref() != Some(ext_of(entry).as_str()))
