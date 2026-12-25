@@ -25,7 +25,7 @@ jobs:
           $bytes=New-Object byte[] 3MB; $rng.NextBytes($bytes); [IO.File]::WriteAllBytes("$w\large.bin",$bytes)
           New-Item -ItemType Directory -Force small|Out-Null
           1..2000|ForEach-Object{[IO.File]::WriteAllText("$w\small\f$_.txt",($words*20)+$_)}
-          function Bench($name,$exe,$args){Write-Host "START $name"; $sw=[Diagnostics.Stopwatch]::StartNew(); $p=Start-Process $exe -ArgumentList $args -NoNewWindow -PassThru; if(-not $p.WaitForExit(60000)){$p.Kill(); Write-Host "$name TIMEOUT60s"; return}; $sw.Stop(); Write-Host ("{0} {1:N2}s rc{2}" -f $name,$sw.Elapsed.TotalSeconds,$p.ExitCode)}
+          function Bench($name,$exe,$args){Write-Host "START $name"; $sw=[Diagnostics.Stopwatch]::StartNew(); $p=Start-Process $exe -ArgumentList $args -WorkingDirectory $w -RedirectStandardInput NUL -NoNewWindow -PassThru; if(-not $p.WaitForExit(60000)){$p.Kill(); Write-Host "$name TIMEOUT60s"; return}; $sw.Stop(); Write-Host ("{0} {1:N2}s rc{2}" -f $name,$sw.Elapsed.TotalSeconds,$p.ExitCode)}
           foreach($mt in '-mt1','-mt4'){
             Bench "RustRAR large a -m3 $mt" $rr @('a','-m3',$mt,'-y',"rr-large$mt.rar",'large.txt','large.bin')
             Bench "Original large a -m3 $mt" $orig @('a','-m3',$mt,'-y',"orig-large$mt.rar",'large.txt','large.bin')
