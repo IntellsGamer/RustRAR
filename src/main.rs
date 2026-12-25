@@ -4819,12 +4819,12 @@ fn check_7z_header(path: &Path) -> io::Result<SevenZCheck> {
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
     if len < 32 {
-        return Err(bad("corrupt 7z archive (truncated signature header)"));
+        return Err(bad("corrupt 7z archive (Header corrupt: truncated signature header)"));
     }
     let mut head = [0u8; 32];
     f.read_exact(&mut head)?;
     if !head.starts_with(b"7z\xbc\xaf\x27\x1c") {
-        return Err(bad("not a 7z archive"));
+        return Err(bad("corrupt 7z archive (Header corrupt: bad signature)"));
     }
     let mut check = SevenZCheck { warnings: Vec::new(), corrupt: false };
     if head[6] != 0 || head[7] > 4 {
@@ -4838,13 +4838,13 @@ fn check_7z_header(path: &Path) -> io::Result<SevenZCheck> {
     let next_off = u64::from_le_bytes(head[12..20].try_into().unwrap());
     let next_size = u64::from_le_bytes(head[20..28].try_into().unwrap());
     let next_crc = u32::from_le_bytes(head[28..32].try_into().unwrap());
-    let start = 32u64.checked_add(next_off).ok_or_else(|| bad("corrupt 7z archive (header offset overflow)"))?;
-    let end = start.checked_add(next_size).ok_or_else(|| bad("corrupt 7z archive (header size overflow)"))?;
+    let start = 32u64.checked_add(next_off).ok_or_else(|| bad("corrupt 7z archive (Header corrupt: header offset overflow)"))?;
+    let end = start.checked_add(next_size).ok_or_else(|| bad("corrupt 7z archive (Header corrupt: header size overflow)"))?;
     if end > len {
-        return Err(bad("corrupt 7z archive (next header past end of file)"));
+        return Err(bad("corrupt 7z archive (Header corrupt: next header past end of file)"));
     }
     if next_size > 512 * 1024 * 1024 {
-        return Err(bad("corrupt 7z archive (next header implausibly large)"));
+        return Err(bad("corrupt 7z archive (Header corrupt: next header implausibly large)"));
     }
     f.seek(SeekFrom::Start(start))?;
     let mut next = vec![0u8; next_size as usize];
@@ -4864,8 +4864,8 @@ fn check_7z_header(path: &Path) -> io::Result<SevenZCheck> {
 }
 
 /// Gate for operations other than listing (test/extract/hash):
-/// header CRC damage is corruption there (rc13, Header corrupt),
-/// even though listing the same archive only warns and proceeds.
+/// header CRC damage is corruption there (rc13, Header corrupt).
+/// Listing prints the entries first, then fails the same way.
 fn validate_7z_header(path: &Path) -> io::Result<()> {
     let check = check_7z_header(path)?;
     for w in &check.warnings {
@@ -4970,7 +4970,7 @@ fn sevenz_open(path: &Path) -> io::Result<sevenz_rust::SevenZReader<SevenZPatche
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len < 32 {
-        return Err(bad("corrupt 7z archive (truncated signature header)"));
+        return Err(bad("corrupt 7z archive (Header corrupt: truncated signature header)"));
     }
     let mut head = [0u8; 32];
     file.read_exact(&mut head)?;
@@ -5901,9 +5901,11 @@ fn list(path: &Path) -> io::Result<()> {
             verify_zip_payloads(path, &records)?;
         }
         Format::SevenZ => {
-            // List first, warn after: header CRC damage is a
-            // warning (rc 0) when the header still parses; a
-            // packed-data CRC flip still fails.
+            // List first, fail after: entries are shown even when
+            // the header CRC is damaged, but the listing then
+            // fails as Header corrupt (rc13), never rc0. Appended
+            // junk stays a warning; a packed-data CRC flip fails
+            // with its own error.
             let check = check_7z_header(path)?;
             let reader = sevenz_open(path)?;
             let packed = validate_7z_packed(path, reader.archive());
@@ -5919,6 +5921,9 @@ fn list(path: &Path) -> io::Result<()> {
             println!("{count} files");
             for w in &check.warnings {
                 eprintln!("warning: {w}");
+            }
+            if check.corrupt {
+                return Err(bad("corrupt 7z archive (Header corrupt)"));
             }
             packed?;
         }
@@ -5970,18 +5975,21 @@ fn normalize_entry_name(name: &str) -> String {
 }
 
 fn check_component(name: &str) -> io::Result<()> {
-    // Windows: colon is a drive/ADS separator and backslash a path
-    // separator, so both are refused inside a component (only -os
-    // may restore a stream entry, check_component_maybe_stream).
-    // Unix: colon/backslash are ordinary filename characters, so a
-    // plain `a:b` or `a\b` extracts literally; ADS-shaped names
-    // (`file.txt:stream`, `:$DATA`, a second colon, drive forms
-    // `C:\evil`) and backslash traversal (`..\evil`, leading `\`)
-    // are still refused on every platform.
+    // Archive-internal / extraction-side check, every platform:
+    // colon is a drive/ADS separator (`a:b` writes stream b of
+    // file a on Windows, `C:` is a drive), so any colon component
+    // is refused here even on Unix, where a local `a:b` file may
+    // still be archived under that name (check_component_create)
+    // and listed back; only -os on Windows may restore a stream
+    // entry (check_component_maybe_stream). Backslash splits the
+    // other way: a separator on Windows, an ordinary filename
+    // character on Unix (`a\b` extracts literally there), with
+    // backslash traversal (`..\evil`, leading `\`) refused on
+    // every platform.
     #[cfg(windows)]
     let illegal = |c: char| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\\') || c.is_control();
     #[cfg(not(windows))]
-    let illegal = |c: char| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control();
+    let illegal = |c: char| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control();
     if name.chars().any(illegal) {
         return Err(bad(&format!("unsafe path in archive: {name}")));
     }
@@ -5995,19 +6003,6 @@ fn check_component(name: &str) -> io::Result<()> {
         {
             return Err(bad(&format!("unsafe path in archive: {name}")));
         }
-        if let Some((file, stream)) = name.split_once(':') {
-            // Plain Unix colon name: single-character base, plain
-            // stream text (`a:b`, `a:b.txt`). Anything else is an
-            // ADS/drive form and stays refused.
-            if file.len() != 1
-                || stream.is_empty()
-                || stream.contains(':')
-                || stream.starts_with(['\\', '/'])
-                || stream.contains('$')
-            {
-                return Err(bad(&format!("unsafe path in archive: {name}")));
-            }
-        }
     }
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(bad(&format!("unsafe path in archive (trailing dot/space): {name}")));
@@ -6019,18 +6014,38 @@ fn check_component(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Create-side component check for an explicitly named local file:
-/// same rules as extraction, so a local Unix `a:b`/`a\b` archives
-/// and extracts literally, ADS-shaped names are refused both ways,
-/// and on Windows a stream is archived only under -os.
+/// Create-side component check for an explicitly named local file.
+/// Split from the extraction check on purpose: on Unix colon and
+/// backslash are ordinary filename characters, so a local `a:b`
+/// or `a\b` archives (and the archive reopens/lists) under that
+/// literal name, even though extracting a colon entry is refused
+/// as an ADS name on every platform (check_component). On
+/// Windows `a:b` is a stream: only archived under -os, as a
+/// stream entry.
 fn check_component_create(name: &str) -> io::Result<()> {
-    #[cfg(windows)]
-    if os_active() {
-        if let Some((file, _stream)) = stream_entry_parts(name) {
-            return check_component(file);
+    #[cfg(not(windows))]
+    {
+        if name.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()) {
+            return Err(bad(&format!("unsafe path in archive: {name}")));
         }
+        if name.ends_with('.') || name.ends_with(' ') {
+            return Err(bad(&format!("unsafe path in archive (trailing dot/space): {name}")));
+        }
+        let stem = name.split('.').next().unwrap_or("").trim().trim_end_matches(['.', ' ']).to_uppercase();
+        if ["CON","PRN","AUX","NUL","CONIN$","CONOUT$","COM0","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT0","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9","COM\u{00b9}","COM\u{00b2}","COM\u{00b3}","LPT\u{00b9}","LPT\u{00b2}","LPT\u{00b3}"].contains(&stem.as_str()) {
+            return Err(bad(&format!("reserved name in archive: {name}")));
+        }
+        Ok(())
     }
-    check_component(name)
+    #[cfg(windows)]
+    {
+        if os_active() {
+            if let Some((file, _stream)) = stream_entry_parts(name) {
+                return check_component(file);
+            }
+        }
+        check_component(name)
+    }
 }
 
 /// Component check that also accepts a final `file:stream` NTFS
@@ -7913,18 +7928,23 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             "-ver cannot be combined with -y/--force on an existing archive (force recreates it and drops all previous versions); drop -y to update in place",
         ));
     }
-    // Existing archive whose actual format differs from the name
-    // (ZIP bytes in a .rar name): `a`/`m` create the named format
-    // fresh (RAR5 for .rar) and stale entries are not carried into
-    // the product; `u`/`f` update keeps the existing format and its
-    // entries. An explicit -af<format> also recreates fresh.
+    // Existing file whose actual format differs from the name
+    // (ZIP/tar/stream bytes in a .rar name, or a stale garbage /
+    // empty placeholder that detects as nothing): `a`/`m` create
+    // the named format fresh (RAR5 for .rar) and stale entries are
+    // not carried into the product; `u`/`f` update keeps the
+    // existing format and its entries. An explicit -af<format>
+    // also recreates fresh. Same-format archives still update in
+    // place, preserving their other entries.
     let format_mismatch = (!af.is_empty() || (cli_add && !update_mode))
         && archive.is_file()
         && match detect(archive) {
             Ok(Format::Zip) => !is_zip,
             Ok(Format::Rar) => !is_rar,
             Ok(Format::SevenZ) => !is_7z,
-            _ => false,
+            Ok(f) if is_tar(f) => !tar_name,
+            Ok(_) => true,
+            Err(_) => true,
         };
     if archive.is_file() && !force() && !format_mismatch && (update_mode || cli_add || false || as_active()) {
         // Plain `a`/`m` always add/replace the given files, even when
@@ -10119,12 +10139,19 @@ fn list_entry_infos_inner(
             }
         }
         Format::SevenZ => {
-            // Header CRC damage is a warning when the header still
-            // parses; packed-stream CRC damage still fails (strict
-            // immediately, lenient after listing).
+            // Header CRC damage: entries still parse and are
+            // returned, but lenient listing reports Header corrupt
+            // (rc13) after printing them, never rc0; packed-stream
+            // CRC damage fails strict immediately, lenient after
+            // listing. Strict callers (info/rename/update/GUI)
+            // keep the recovered entry list.
             let check = check_7z_header(path)?;
             for w in &check.warnings {
                 eprintln!("warning: {w}");
+            }
+            if check.corrupt && !strict && corrupt_msg.is_none() {
+                corrupt_msg =
+                    Some("corrupt 7z archive (Header corrupt)".to_string());
             }
             let files = match sevenz_open(path) {
                 Ok(reader) => {
@@ -10352,6 +10379,7 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
             }
         }
         Format::SevenZ => {
+            validate_7z_header(path)?;
             let reader = sevenz_open(path)?;
             for entry in &reader.archive().files {
                 if is_sevenz_pad(entry.name()) {
@@ -14078,10 +14106,12 @@ pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
     if old.is_empty() || new.is_empty() || old == new {
         return Err(bad("unsafe entry name"));
     }
-    // Validate every component of the target: ADS-shaped colons,
+    // Validate every component of the target with the
+    // archive-internal check: any colon (ADS/drive, `a:b`
+    // included) is rejected on every platform, as are
     // Windows-illegal characters, reserved device names, trailing
-    // dot/space, traversal, empty/dot components. Plain Unix
-    // `a:b`/`a\b` names stay legal there.
+    // dot/space, traversal and empty/dot components. A plain Unix
+    // `a\b` target stays legal there (literal backslash).
     for part in new.split('/') {
         check_component(part)
             .map_err(|_| bad(&format!("unsafe new entry name: {new}")))?;
@@ -19619,9 +19649,11 @@ mod tests {
         copy_entry_by_index(&sevenz_path, infos[1].index, &mut out).unwrap();
         assert_eq!(out, b"second-duplicate");
 
-        // 7z warning semantics: trailing data and header CRC damage
-        // list clean (warning only, rc 0); packed CRC damage fails
-        // strict listing, lenient returns entries plus corruption.
+        // 7z semantics: trailing data is a warning only; header
+        // CRC damage returns entries but lenient listing reports
+        // Header corrupt (rc13), never rc0; packed CRC damage
+        // fails strict listing, lenient returns entries plus
+        // corruption.
         let clean7z = fs::read(&sevenz_path).unwrap();
         let trailing7z = dir.join("trailing.7z");
         let mut bytes = clean7z.clone();
@@ -19647,8 +19679,10 @@ mod tests {
         assert_eq!(list_entry_infos(&header7z).unwrap().len(), 2);
         let (infos, corrupt) = list_entry_infos_inner(&header7z, false).unwrap();
         assert_eq!(infos.len(), 2);
-        assert!(corrupt.is_none());
-        // Listing warns (rc0); test/extract gate is Header corrupt rc13.
+        let corrupt = corrupt.expect("header CRC damage must report corruption");
+        assert!(corrupt.contains("Header corrupt"));
+        assert_eq!(exit_code_for(&bad(&corrupt)), 13);
+        // Test/extract gate is Header corrupt rc13 too.
         let err = validate_7z_header(&header7z).unwrap_err();
         assert!(err.to_string().contains("Header corrupt"));
         assert_eq!(exit_code_for(&err), 13);
@@ -19831,6 +19865,27 @@ mod tests {
             .map(|e| e.name)
             .collect();
         assert_eq!(names, vec!["ok.txt".to_string()]);
+        // Same for a stale garbage / empty placeholder in a .rar
+        // name: `a` creates RAR5 fresh instead of failing to
+        // update a non-archive.
+        for (file, junk) in [("garbage.rar", &b"stale junk"[..]), ("empty.rar", &b""[..])] {
+            let stale = dir.join(file);
+            fs::write(&stale, junk).unwrap();
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let created = create_archive_inner(
+                &stale,
+                &[ok_file.to_string_lossy().into_owned()],
+            );
+            env::remove_var("RUSTAR_CLI_ADD");
+            created.unwrap();
+            assert_eq!(detect(&stale).unwrap(), Format::Rar);
+            let names: Vec<String> = list_entry_infos(&stale)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            assert_eq!(names, vec!["ok.txt".to_string()]);
+        }
         #[cfg(unix)]
         {
             let colon = dir.join("a:b.txt");
@@ -19846,12 +19901,15 @@ mod tests {
             assert_eq!(collected.len(), 2);
             assert!(collected.iter().any(|e| e.name == "a:b.txt"));
         }
-        // Crafted ADS/drive/absolute entries never extract. Plain
-        // Unix colon/backslash names extract literally there
-        // (`a:b`, `a\b` as single files, never `a/b`); Windows
-        // refuses/splits them as separators.
+        // Crafted ADS/drive/absolute entries never extract: any
+        // colon entry (`a:b` included) is refused on every
+        // platform, while the plain `good` entry beside it still
+        // extracts. Backslash splits the other way: literal on
+        // Unix (`a\b` as one file, never `a/b`), separator on
+        // Windows.
         let dest = Path::new("/tmp/rustrar-ads-dest");
         assert!(safe_join(dest, "good").is_ok());
+        assert!(safe_join(dest, "a:b").is_err());
         assert!(safe_join(dest, "file.txt:stream").is_err());
         assert!(safe_join(dest, "file:$DATA").is_err());
         assert!(safe_join(dest, "C:\\win\\evil").is_err());
@@ -19861,17 +19919,43 @@ mod tests {
         assert!(safe_join(dest, "..\\evil").is_err());
         #[cfg(not(windows))]
         {
-            assert_eq!(safe_join(dest, "a:b").unwrap(), dest.join("a:b"));
             assert_eq!(safe_join(dest, "a\\b").unwrap(), dest.join("a\\b"));
         }
         #[cfg(windows)]
         {
-            assert!(safe_join(dest, "a:b").is_err());
             assert_eq!(
                 safe_join(dest, "dir\\file.txt").unwrap(),
                 dest.join("dir").join("file.txt")
             );
         }
+        // Renaming an entry to a colon name is rejected outright
+        // (never rc0), on every platform.
+        let rn_zip = dir.join("rename-colon.zip");
+        create_zip_entries(
+            &rn_zip,
+            &[CollectEntry {
+                disk: ok_file.clone(),
+                name: "ok.txt".into(),
+                is_dir: false,
+                mode: 0o644,
+                mtime: 0,
+                ctime: 0,
+                atime: 0,
+                link_target: None,
+                uid: 0,
+                gid: 0,
+                hard_link: None,
+            }],
+        )
+        .unwrap();
+        assert!(rename_entry(&rn_zip, "ok.txt", "a:b").is_err());
+        assert!(rename_entry(&rn_zip, "ok.txt", "file.txt:stream").is_err());
+        let names: Vec<String> = list_entry_infos(&rn_zip)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec!["ok.txt".to_string()]);
         assert_eq!(sanitize_display("a\u{202e}b\u{1b}c"), "a\\u202eb\\u001bc");
         assert_eq!(
             sanitize_display("x\u{2028}y\u{ffff}z"),
