@@ -5895,7 +5895,7 @@ fn list(path: &Path) -> io::Result<()> {
                 files += 1;
                 println!("{:>12} {:>12}  {}", rec.uncomp, rec.comp, sanitize_display(&rec.name));
             }
-            println!("{files} entries");
+            println!("{files} files");
             verify_zip_payloads(path, &records)?;
         }
         Format::SevenZ => {
