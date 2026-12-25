@@ -1132,11 +1132,15 @@ fn write_block<W: Write>(
                   segments: Option<&[FilterSegment]>,
                   trial_state: &mut EncoderState|
      -> Vec<u8> {
-        let mut segment = Vec::with_capacity(history.len() + data.len());
-        segment.extend_from_slice(history);
+        // Cap effective history: copying the whole solid history
+        // per small file was gigabytes of memcpy. Distances stay
+        // valid, far matches beyond cap are simply not found.
+        let hist = &history[history.len().saturating_sub(256 * 1024)..];
+        let mut segment = Vec::with_capacity(hist.len() + data.len());
+        segment.extend_from_slice(hist);
         segment.extend_from_slice(data);
         let initial_last_len = trial_state.last_len;
-        let tokens = tokenize(&segment, history.len(), window, method, trial_state);
+        let tokens = tokenize(&segment, hist.len(), window, method, trial_state);
         let tokens = match segments {
             Some(segments) => insert_filter_tokens(tokens, segments, initial_last_len),
             None => tokens,
