@@ -843,12 +843,7 @@ impl<'a> MatchFinder<'a> {
     }
     fn hash(&self, pos: usize) -> usize {
         // 4-byte hash: far fewer false candidates than 3-byte.
-        let v = u32::from_le_bytes([
-            self.data[pos],
-            self.data[pos + 1],
-            self.data[pos + 2],
-            self.data[pos + 3],
-        ]);
+        let v = u32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap());
         ((v.wrapping_mul(0x9E3779B1)) >> (32 - self.hash_bits)) as usize
             & ((1 << self.hash_bits) - 1)
     }
@@ -937,7 +932,7 @@ fn tokenize(
     let (chain_limit, lazy, insert_step) = match method {
         1 => (4, false, 4),
         2 => (16, false, 2),
-        3 => (32, false, 1),
+        3 => (16, false, 1),
         4 => (256, true, 1),
         _ => (1024, true, 1),
     };
