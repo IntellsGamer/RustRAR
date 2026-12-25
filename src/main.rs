@@ -649,13 +649,14 @@ fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
         writer.write_all(&buf[..n])?;
         total += n as u64;
         progress_add(n as u64);
-        // -ri<p>:<sleep>: throttle between chunks.
-        if let Ok(ms) = env::var("RUSTAR_RI_SLEEP") {
-            if let Ok(ms) = ms.parse::<u64>() {
-                if ms > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                }
-            }
+        // -ri<p>:<sleep>: throttle between chunks. Cached: env
+        // lookup per chunk is a lock + allocation on Windows.
+        static RI_SLEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let ms = *RI_SLEEP.get_or_init(|| {
+            env::var("RUSTAR_RI_SLEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        });
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
         }
     }
     check_cancel()?;

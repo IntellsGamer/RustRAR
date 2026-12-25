@@ -259,20 +259,6 @@ fn estimate_bits(data: &[u8]) -> f64 {
             bits -= f as f64 * p.log2();
         }
     }
-    let mut seen = std::collections::HashSet::with_capacity(data.len() / 2);
-    let mut i = 0usize;
-    while i + 4 <= data.len() {
-        let gram = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
-        if seen.contains(&gram) {
-            // A repeated 4-gram usually becomes part of a match:
-            // credit roughly the literal bits it replaces.
-            bits -= 16.0;
-            i += 4;
-        } else {
-            seen.insert(gram);
-            i += 1;
-        }
-    }
     bits
 }
 
@@ -756,7 +742,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
 /// Positions in the current block are always indexed in full
 /// (subject to the method's insert step), and repeat-distance
 /// tokens still match at any exact distance.
-const HISTORY_INDEX_CAP: usize = 16 * 1024 * 1024;
+const HISTORY_INDEX_CAP: usize = 256 * 1024;
 /// Hash buckets for 3-byte sequences. At 2^15 buckets a full
 /// dictionary put ~500 indexed positions in each bucket, so a
 /// method-3 chain (64 deep) only ever reached ~2 MiB back and
@@ -781,6 +767,7 @@ struct MatchFinder<'a> {
     hist_step: usize,
     /// prev index of the first current-block position.
     prev_base: usize,
+    hash_bits: u32,
 }
 
 impl<'a> MatchFinder<'a> {
@@ -788,15 +775,20 @@ impl<'a> MatchFinder<'a> {
         debug_assert!(hist_len <= data.len());
         let hist_step = hist_len.div_ceil(HISTORY_INDEX_CAP).max(1);
         let prev_base = hist_len.div_ceil(hist_step);
+        // Head table sized to the segment: a fixed 2 MiB table
+        // memset per small file dominated small-file archiving.
+        let indexed = prev_base + (data.len() - hist_len);
+        let hash_bits = (usize::BITS - indexed.max(1).leading_zeros() + 1).clamp(12, HASH_BITS);
         Self {
             data,
-            head: vec![-1; 1 << HASH_BITS],
+            head: vec![-1; 1 << hash_bits],
             prev: vec![-1; prev_base + (data.len() - hist_len)],
             window,
             chain_limit,
             hist_len,
             hist_step,
             prev_base,
+            hash_bits,
         }
     }
     /// prev slot for an indexed position. History positions are
@@ -815,8 +807,8 @@ impl<'a> MatchFinder<'a> {
         let v = (self.data[pos] as u32) << 16
             | (self.data[pos + 1] as u32) << 8
             | self.data[pos + 2] as u32;
-        ((v.wrapping_mul(0x9E3779B1)) >> (32 - HASH_BITS)) as usize
-            & ((1 << HASH_BITS) - 1)
+        ((v.wrapping_mul(0x9E3779B1)) >> (32 - self.hash_bits)) as usize
+            & ((1 << self.hash_bits) - 1)
     }
     fn insert(&mut self, pos: usize) {
         if pos + 2 < self.data.len() {
@@ -890,7 +882,7 @@ fn tokenize(
     let (chain_limit, lazy, insert_step) = match method {
         1 => (4, false, 4),
         2 => (16, false, 2),
-        3 => (64, false, 1),
+        3 => (32, false, 1),
         4 => (256, true, 1),
         _ => (1024, true, 1),
     };
