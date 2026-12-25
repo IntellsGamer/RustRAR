@@ -932,7 +932,7 @@ fn tokenize(
     let (chain_limit, lazy, insert_step) = match method {
         1 => (4, false, 4),
         2 => (16, false, 2),
-        3 => (16, false, 1),
+        3 => (8, false, 2),
         4 => (256, true, 1),
         _ => (1024, true, 1),
     };
