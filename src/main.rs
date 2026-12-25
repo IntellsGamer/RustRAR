@@ -10980,6 +10980,57 @@ fn rar_extract(
                     }
                 }
             }
+        } else if target_for(dest, &name, keep_paths, false)
+            .is_ok_and(|t| t.to_string_lossy().is_ascii())
+        {
+            // Direct extract: temp file + copy per entry dominated
+            // small-file extraction. ASCII targets go straight
+            // through UnRAR; non-ASCII keeps the temp path below.
+            let target = target_for(dest, &name, keep_paths, false).unwrap();
+            if !claim_target(seen_targets, &target, &name) {
+                match header.skip() {
+                    Ok(a) => archive = Some(a),
+                    Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
+                }
+                stats.skipped += 1;
+            } else {
+                match resolve_target(&target).and_then(|t| match t {
+                    Some(t) => ensure_no_symlink_escape(dest, &t).map(|_| Some(t)),
+                    None => Ok(None),
+                }) {
+                    Ok(Some(target)) => match header.extract_to(&target) {
+                        Ok(next) => {
+                            archive = Some(next);
+                            apply_mode(&target, mode);
+                            apply_entry_times(&target, mtime, ctime, atime);
+                            println!("{}", target.display());
+                            stats.ok += 1;
+                        }
+                        Err(e) => {
+                            remove_partial(&target);
+                            stats.fail(&name, &io::Error::other(e));
+                            match rar_reopen_skip(path, index + 1) {
+                                Ok(a) => archive = Some(a),
+                                Err(_) => break,
+                            }
+                        }
+                    },
+                    Ok(None) => {
+                        match header.skip() {
+                            Ok(a) => archive = Some(a),
+                            Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
+                        }
+                        stats.skipped += 1;
+                    }
+                    Err(e) => {
+                        stats.fail(&name, &e);
+                        match header.skip() {
+                            Ok(a) => archive = Some(a),
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
         } else {
             // Stream via a unique ASCII temp file: extract_to passes
             // the target path through UnRAR's narrow-char API, which
