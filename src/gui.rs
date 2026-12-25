@@ -500,8 +500,12 @@ fn safe_extract_target(dest: &PathBuf, entry_name: &str) -> Option<PathBuf> {
     let mut out = dest.clone();
     let mut pushed = false;
     // Backslash separates on Windows, is a literal filename
-    // character on Unix; a colon entry (`a:b` included) is an
-    // ADS/drive name and stays refused on every platform.
+    // character on Unix. Colon: any colon is ADS/drive on
+    // Windows and stays refused there; on Unix a plain colon
+    // name (`a:b`, `a:b.txt`, colon before any dot) extracts
+    // literally so our own archives round-trip, while ADS-shaped
+    // forms (`file.txt:stream`, `:$DATA`, second colon, drive
+    // forms) stay refused on every platform.
     let normalized = if cfg!(windows) {
         entry_name.replace('\\', "/")
     } else {
@@ -512,9 +516,21 @@ fn safe_extract_target(dest: &PathBuf, entry_name: &str) -> Option<PathBuf> {
             continue;
         }
         let trimmed = part.trim_end_matches(['.', ' ']);
+        let ads_colon = match part.split_once(':') {
+            Some((file, stream)) => {
+                cfg!(windows)
+                    || file.is_empty()
+                    || file.contains('.')
+                    || stream.is_empty()
+                    || stream.contains(':')
+                    || stream.contains('$')
+                    || stream.starts_with(['\\', '/'])
+            }
+            None => false,
+        };
         if trimmed != part
             || part == ".."
-            || part.contains(':')
+            || ads_colon
             || part.starts_with('\\')
             || part.contains("\\..\\")
         {
