@@ -18009,6 +18009,12 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             .map(|(i, _)| i)
             .collect();
         let workers = threads().min((jobs.len() / 25).max(1));
+        // Hoisted once: per-file env lookups and CRC table
+        // rebuilds were pure overhead in every worker job.
+        let method_v = rar_method();
+        let (_, window_v) = rar5_compress::dictionary_code(dictionary_size());
+        let blake_v = blake2_active();
+        let table_v = crc32_table();
         let results: Vec<io::Result<Vec<(usize, PreEntry)>>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for w in 0..workers {
@@ -18020,7 +18026,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                         let entry = ordered_ref[i];
                         let name = normalize_entry_name(entry.name.trim_end_matches('/'));
                         let size = fs::metadata(&entry.disk).map(|m| m.len()).unwrap_or(0);
-                        let (mut crc, blake) = if blake2_active() {
+                        let (mut crc, blake) = if blake_v {
                             let mut source = open_source(&entry.disk)?;
                             let (digest, _) = rar5_service::blake2sp_reader(&mut source)?;
                             (0, Some(digest))
@@ -18042,16 +18048,15 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                                 };
                             let mut source = CrcReader {
                                 inner: open_source(&entry.disk)?,
-                                table: crc32_table(),
+                                table: table_v,
                                 crc: 0xFFFF_FFFF,
                                 read: 0,
                             };
-                            let (_, window) = rar5_compress::dictionary_code(dictionary_size());
                             let packed = rar5_compress::compress_stream(
                                 &mut source,
                                 &mut spool_out,
-                                rar_method(),
-                                window,
+                                method_v,
+                                window_v,
                             )
                             .map(|v| {
                                 crc = source.crc ^ 0xFFFF_FFFF;
