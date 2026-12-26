@@ -11123,10 +11123,9 @@ fn rar_extract(
                 }
                 stats.skipped += 1;
             } else {
-                match resolve_target(&target).and_then(|t| match t {
-                    Some(t) => ensure_no_symlink_escape(dest, &t).map(|_| Some(t)),
-                    None => Ok(None),
-                }) {
+                // target_for already ran ensure_no_symlink_escape;
+                // resolve only removes/renames the final component.
+                match resolve_target(&target) {
                     Ok(Some(target)) => match header.extract_to(&target) {
                         Ok(next) => {
                             archive = Some(next);
@@ -11179,7 +11178,6 @@ fn rar_extract(
                         let Some(target) = resolve_target(&target)? else {
                             return Ok(false);
                         };
-                        ensure_no_symlink_escape(dest, &target)?;
                         let mut out = create_new_file(&target)?;
                         let mut src = File::open(&tmp_file)?;
                         if let Err(err) = copy_cancel(&mut src, &mut out) {
