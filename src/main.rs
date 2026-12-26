@@ -56,7 +56,18 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // shadow println!/eprintln! for the whole of this file so every CLI
 // message site honors the switches; data written straight to stdout
 // (the p/cat command) is not a message and is never suppressed.
+static QUIET_LEVEL: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(u8::MAX);
+
 pub fn quiet_level() -> u8 {
+    // Set once by main() from argv/env so the per-file println! path
+    // does not re-read two environment variables for every entry.
+    // Unset (tests, library-style calls) falls back to the env, so
+    // flipping the variables mid-process still works there.
+    let cached = QUIET_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != u8::MAX {
+        return cached;
+    }
     if env::var("RUSTAR_INUL").is_ok_and(|v| v == "1") {
         2
     } else if env::var("RUSTAR_QUIET").is_ok_and(|v| v == "1") {
@@ -64,6 +75,20 @@ pub fn quiet_level() -> u8 {
     } else {
         0
     }
+}
+
+fn init_quiet_level(args: &[String]) {
+    let mut level = quiet_level();
+    for a in args {
+        if a == "-inul" {
+            level = 2;
+        } else if let Some(flags) = a.strip_prefix("-id") {
+            if flags.contains('q') {
+                level = level.max(1);
+            }
+        }
+    }
+    QUIET_LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
 }
 
 macro_rules! println {
@@ -342,6 +367,7 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|a| decode_raw_name(&os_bytes(&a)))
         .collect();
+    init_quiet_level(&args);
     if args.iter().any(|a| a == "-ibck") && env::var("RUSTAR_IBCK_CHILD").is_err() {
         let child_args: Vec<String> = args.iter().filter(|a| *a != "-ibck").cloned().collect();
         match env::current_exe().and_then(|exe| {
