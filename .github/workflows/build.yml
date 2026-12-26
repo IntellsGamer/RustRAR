@@ -170,8 +170,14 @@ jobs:
           Assert-Manifest 'target\release\rustrar.exe' @(
             'Microsoft.Windows.Common-Controls', 'PerMonitorV2',
             'longPathAware', 'supportedOS')
-          Assert-Manifest 'target\release\RustRARExt.dll' @(
-            'Microsoft.Windows.Common-Controls')
+          # Shell DLL deliberately has NO manifest (SxS activation
+          # inside Explorer is a crash suspect; it creates no windows).
+          $dll = [Text.Encoding]::ASCII.GetString(
+            [IO.File]::ReadAllBytes('target\release\RustRARExt.dll'))
+          if ($dll.Contains('Microsoft.Windows.Common-Controls')) {
+            throw 'RustRARExt.dll must not carry a Common-Controls manifest'
+          }
+          Write-Host 'manifest ok: RustRARExt.dll (none, by design)'
           Assert-Manifest '.\RustRAR-Setup.exe' @(
             'Microsoft.Windows.Common-Controls', 'dpiAware',
             'longPathAware', 'supportedOS')
@@ -254,6 +260,8 @@ jobs:
                 Marshal.FreeCoTaskMem(st);
                 uint ss; shr = sub.GetState(IntPtr.Zero, 0, out ss);
                 if (shr != 0) return "sub GetState hr=" + shr;
+                shr = sub.Invoke(IntPtr.Zero, IntPtr.Zero);
+                if (shr != 0) return "sub Invoke hr=" + shr;
                 Marshal.ReleaseComObject(sub);
                 n++;
                 if (n > 20) return "too many subcommands";
@@ -363,6 +371,21 @@ jobs:
             Select-Object -ExpandProperty PSChildName |
             Out-File gui-evidence\context-menu-verbs.txt
           $alive | Stop-Process -Force
+          # Real Explorer right-click repro (Ilya): open Explorer on
+          # a file, open its context menu, screenshot, Explorer must
+          # still be alive afterwards.
+          $sel = Join-Path $PWD 'gui-evidence\test.rar'
+          Start-Process explorer.exe -ArgumentList "/select,`"$sel`""
+          Start-Sleep -Seconds 6
+          [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
+          Start-Sleep -Seconds 4
+          Save-Shot 'explorer-context-menu'
+          if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
+            throw 'Explorer died opening the context menu'
+          }
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Seconds 1
+          Write-Host 'explorer context menu: alive'
           Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
       - uses: actions/upload-artifact@v4
         with:
