@@ -57,13 +57,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // message site honors the switches; data written straight to stdout
 // (the p/cat command) is not a message and is never suppressed.
 pub fn quiet_level() -> u8 {
-    if env::var("RUSTAR_INUL").is_ok_and(|v| v == "1") {
-        2
-    } else if env::var("RUSTAR_QUIET").is_ok_and(|v| v == "1") {
-        1
-    } else {
-        0
-    }
+    thread_local! { static Q: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) }; }
+    Q.with(|q| q.get().unwrap_or_else(|| { let v = if env::var("RUSTAR_INUL").is_ok_and(|v| v == "1") { 2 } else if env::var("RUSTAR_QUIET").is_ok_and(|v| v == "1") { 1 } else { 0 }; q.set(Some(v)); v }))
 }
 
 macro_rules! println {
