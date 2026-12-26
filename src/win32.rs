@@ -1135,6 +1135,14 @@ fn extra_flag_default_on(key: &str) -> bool {
     extra_get(key).as_deref() != Some("0")
 }
 fn dark_theme() -> bool {
+    if let Ok(v) = std::env::var("RUSTRAR_THEME") {
+        if v == "dark" {
+            return true;
+        }
+        if v == "light" {
+            return false;
+        }
+    }
     match extra_get("theme").as_deref() {
         Some("dark") => true,
         Some("light") => false,

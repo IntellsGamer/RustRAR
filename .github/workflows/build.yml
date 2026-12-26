@@ -262,6 +262,28 @@ jobs:
           }
           $alive = Get-Process rustrar -ErrorAction SilentlyContinue
           if (-not $alive) { throw "GUI exited early: $($proc.ExitCode)" }
+          # Dark pass: same dialogs with the dark theme forced, so
+          # white leftovers / dark-on-dark text are caught in CI.
+          $alive | Stop-Process -Force
+          Start-Sleep -Seconds 1
+          $env:RUSTRAR_THEME = 'dark'
+          $proc = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList 'gui-evidence\test.rar' -PassThru
+          Start-Sleep -Seconds 12
+          Save-Shot 'gui-dark-main'
+          $main = $proc.MainWindowHandle
+          foreach ($d in @(@('gui-dark-add', 9101), @('gui-dark-settings', 1070), @('gui-dark-extract', 9107))) {
+            if ($proc.HasExited) { throw "dark GUI exited before $($d[0])" }
+            [WinMsg]::SetForegroundWindow($main) | Out-Null
+            [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Seconds 3
+            Save-Shot $d[0]
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Start-Sleep -Seconds 1
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Start-Sleep -Seconds 1
+          }
+          $alive = Get-Process rustrar -ErrorAction SilentlyContinue
+          if (-not $alive) { throw "dark GUI exited early: $($proc.ExitCode)" }
           Get-ChildItem 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell' |
             Select-Object -ExpandProperty PSChildName |
             Out-File gui-evidence\context-menu-verbs.txt
