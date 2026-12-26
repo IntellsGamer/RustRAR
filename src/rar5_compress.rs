@@ -708,7 +708,7 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
                          dist_lengths: &[u8],
                          length_lengths: &[u8],
                          with_header: bool|
-     -> (Vec<u8>, usize) {
+     -> (Vec<u8>, u64) {
         let main_codes = canonical_codes(main_lengths);
         let dist_codes = canonical_codes(dist_lengths);
         let length_codes = canonical_codes(length_lengths);
