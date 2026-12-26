@@ -798,7 +798,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
 /// Positions in the current block are always indexed in full
 /// (subject to the method's insert step), and repeat-distance
 /// tokens still match at any exact distance.
-const HISTORY_INDEX_CAP: usize = 16 * 1024;
+const HISTORY_INDEX_CAP: usize = 2 * 1024;
 /// Effective solid history reach per chunk. Shrinking it to
 /// 32/64 KiB sped solid up but cost ~5% archive size (far
 /// matches lost), so reach stays 256 KiB and the copy cost is
@@ -888,7 +888,7 @@ impl<'a> MatchFinder<'a> {
         // Head table sized to the segment: a fixed 2 MiB table
         // memset per small file dominated small-file archiving.
         let indexed = prev_base + (data.len() - hist_len);
-        let hash_bits = (indexed.max(2).ilog2()).clamp(10, if hist_len > 0 { 15 } else { 13 });
+        let hash_bits = (indexed.max(2).ilog2()).clamp(10, 13);
         head.clear();
         head.resize(1 << hash_bits, -1);
         Self {
@@ -955,7 +955,7 @@ impl<'a> MatchFinder<'a> {
             // Quick reject on the byte that would extend the best match.
             if best.0 == 0 || (best.0 < max_len && self.data.byte(cand + best.0) == self.data.byte(pos + best.0)) {
                 let len = match_length(self.data, cand, pos, max_len);
-                if len > best.0 && len >= 2 + length_bonus(dist) {
+                if len > best.0 && len >= 3 + length_bonus(dist) {
                     best = (len, dist);
                     // Nice length: searching deeper rarely pays.
                     if len >= max_len || len >= 16 {
