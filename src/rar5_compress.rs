@@ -1115,6 +1115,12 @@ fn tokenize(
     let (chain_limit, lazy, insert_step) = match method {
         1 => (4, false, 4),
         2 => (16, false, 2),
+        // Method 3 on small chunks (tiny solid/small files):
+        // chain 1 / insert 8 is tuned for large data speed; on a
+        // few-KiB chunk a deeper search costs almost nothing
+        // and closes ratio (solid +5%, small +0.5% vs original,
+        // benchmark 2026-12-26).
+        3 if segment.data.len() < 64 * 1024 => (16, false, 2),
         3 => (1, false, 8),
         4 => (256, true, 1),
         _ => (1024, true, 1),
