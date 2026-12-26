@@ -303,7 +303,38 @@ const TCM_INSERTITEMW: u32 = TCM_FIRST + 62;
 const TCM_GETCURSEL: u32 = TCM_FIRST + 11;
 const TCM_SETCURSEL: u32 = TCM_FIRST + 12;
 const TCM_ADJUSTRECT: u32 = TCM_FIRST + 40;
-const TCN_SELCHANGE: u32 = 0xFFFF_FDDB; // -525
+const TCN_SELCHANGE: u32 = 0xFFFF_FDD9; // -551 (TCN_FIRST-1); -525 never fires
+const TCS_OWNERDRAWFIXED: u32 = 0x2000;
+const WM_DRAWITEM: u32 = 0x002B;
+const CDIS_DISABLED: u32 = 0x0000_0004;
+// Undocumented menu-bar painting (Explorer dark menu bar).
+const WM_UAHDRAWMENU: u32 = 0x0091;
+const WM_UAHDRAWMENUITEM: u32 = 0x0092;
+#[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    hdc: HDC,
+    rc_item: RECT,
+    item_data: usize,
+}
+#[repr(C)]
+struct UahMenu {
+    hmenu: HMENU,
+    hdc: HDC,
+    dw_flags: u32,
+}
+#[repr(C)]
+struct UahDrawMenuItem {
+    dis: DrawItemStruct,
+    um: UahMenu,
+    // UAHMENUITEM: iPosition + metrics; only dis/um are read.
+    umi: [u32; 12],
+}
 // Toolbar
 const TB_BUTTONSTRUCTSIZE: u32 = WM_USER + 30;
 const TB_ADDBUTTONSW: u32 = WM_USER + 68;
@@ -2983,7 +3014,27 @@ fn create_child_str(
     font: HFONT,
 ) -> HWND {
     let class_w = wide(class);
-    create_child(parent, pcw(&class_w), text, style, ex_style, id, font)
+    let hwnd = create_child(parent, pcw(&class_w), text, style, ex_style, id, font);
+    if !hwnd.is_invalid()
+        && dark_theme()
+        && matches!(
+            class,
+            "BUTTON" | "EDIT" | "COMBOBOX" | "LISTBOX" | "msctls_updown32"
+        )
+    {
+        // DarkMode_Explorer leaves combo/edit/button faces white;
+        // the common-file-dialog sub-app is the one with dark
+        // faces for these classes.
+        #[link(name = "uxtheme")]
+        extern "system" {
+            fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
+        }
+        let theme = wide("DarkMode_CFD");
+        unsafe {
+            let _ = SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+        }
+    }
+    hwnd
 }
 
 // ---------------------------------------------------------------------------
@@ -3765,6 +3816,16 @@ impl App {
         unsafe {
             let _ = SetWindowTheme(self.list, theme.as_ptr(), std::ptr::null());
             let _ = SetWindowTheme(header, theme.as_ptr(), std::ptr::null());
+            if ORIG_HEADER_PROC.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                let orig = SetWindowLongPtrW(
+                    header,
+                    GWLP_WNDPROC,
+                    header_subclass_proc as *const () as isize,
+                );
+                if orig != 0 {
+                    ORIG_HEADER_PROC.store(orig, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let _ = InvalidateRect(header, None, true);
         }
     }
@@ -4375,6 +4436,11 @@ impl App {
         send(self.list, LVM_SETBKCOLOR, 0, bg);
         send(self.list, LVM_SETTEXTBKCOLOR, 0, bg);
         send(self.list, LVM_SETTEXTCOLOR, 0, fg);
+        if !self.tree.is_invalid() {
+            send(self.tree, 0x111D, 0, bg); // TVM_SETBKCOLOR
+            send(self.tree, 0x111E, 0, fg); // TVM_SETTEXTCOLOR
+            send(self.tree, 0x1128, 0, if dark { 0x0050_5050 } else { -1 }); // TVM_SETLINECOLOR
+        }
         self.style_header();
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, true);
@@ -5075,6 +5141,121 @@ unsafe fn main_wndproc_inner(
             let _ = DeleteObject(brush);
             LRESULT(1)
         },
+        WM_CTLCOLORSTATIC | WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
+        | WM_CTLCOLORLISTBOX | WM_CTLCOLORSCROLLBAR => unsafe {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let edit_face = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
+            let bg = if dark_theme() {
+                if edit_face { DARK_CTL } else { DARK_DLG }
+            } else if edit_face {
+                0x00FF_FFFF
+            } else {
+                GetSysColor(COLOR_BTNFACE)
+            };
+            SetTextColor(
+                hdc,
+                COLORREF(if dark_theme() {
+                    0x00F0_F0F0
+                } else {
+                    GetSysColor(COLOR_WINDOWTEXT)
+                }),
+            );
+            SetBkColor(hdc, COLORREF(bg));
+            LRESULT(solid_brush(bg))
+        },
+        WM_UAHDRAWMENU => unsafe {
+            if dark_theme() && lparam.0 != 0 {
+                let um = &*(lparam.0 as *const UahMenu);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                // Menu bar sits above the client area; rc from the
+                // window rect in menu coordinates: paint a strip
+                // across the top of the provided DC clip by using
+                // the window width and system menu height.
+                let mut wrc = RECT::default();
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetWindowRect(hwnd: HWND, rc: *mut RECT) -> i32;
+                    fn GetSystemMetrics(index: i32) -> i32;
+                }
+                let _ = GetWindowRect(hwnd, &mut wrc);
+                let mh = GetSystemMetrics(15); // SM_CYMENU
+                let bar = RECT {
+                    left: 0,
+                    top: 0,
+                    right: wrc.right - wrc.left,
+                    bottom: mh,
+                };
+                let _ = FillRect(
+                    um.hdc,
+                    &bar,
+                    HBRUSH(solid_brush(DARK_DLG) as *mut c_void),
+                );
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        },
+        WM_UAHDRAWMENUITEM => unsafe {
+            if dark_theme() && lparam.0 != 0 {
+                let item = &*(lparam.0 as *const UahDrawMenuItem);
+                let dis = &item.dis;
+                let hot = dis.item_state & (0x0040 | 0x0001) != 0;
+                let bg = if hot { DARK_CTL } else { DARK_DLG };
+                let _ = FillRect(
+                    dis.hdc,
+                    &dis.rc_item,
+                    HBRUSH(solid_brush(bg) as *mut c_void),
+                );
+                // Menu text by position.
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetMenuStringW(
+                        menu: HMENU,
+                        id: u32,
+                        buf: *mut u16,
+                        max: i32,
+                        flags: u32,
+                    ) -> i32;
+                    fn DrawTextW(
+                        hdc: HDC,
+                        text: *const u16,
+                        count: i32,
+                        rc: *mut RECT,
+                        format: u32,
+                    ) -> i32;
+                }
+                let mut buf = [0u16; 128];
+                let n = GetMenuStringW(
+                    item.um.hmenu,
+                    dis.item_id,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    0x0400, // MF_BYPOSITION
+                );
+                if n > 0 {
+                    let app = app_from(hwnd);
+                    if !app.is_null() && !(*app).font.is_invalid() {
+                        let _ = SelectObject(dis.hdc, (*app).font);
+                    }
+                    let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                    let disabled = dis.item_state & 0x0004 != 0;
+                    let _ = SetTextColor(
+                        dis.hdc,
+                        COLORREF(if disabled { 0x0080_8080 } else { 0x00F0_F0F0 }),
+                    );
+                    let mut rc = dis.rc_item;
+                    let _ = DrawTextW(
+                        dis.hdc,
+                        buf.as_ptr(),
+                        n,
+                        &mut rc,
+                        0x0001 | 0x0004 | 0x0020, // CENTER|VCENTER|SINGLELINE
+                    );
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        },
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -5264,6 +5445,56 @@ unsafe extern "system" fn list_subclass_proc(
 /// set by the worker dialog), so real percent drives the fill.
 static ORIG_PROGRESS_PROC: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
+static ORIG_TAB_PROC: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+static ORIG_HEADER_PROC: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+/// Dark tab strip / list header: erase with the dark face instead
+/// of the themed white page / empty header area. Item painting is
+/// owner/custom draw; this only kills the white leftover.
+unsafe extern "system" fn tab_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND && dark_theme() {
+        let hdc = HDC(wparam.0 as *mut c_void);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
+        return LRESULT(1);
+    }
+    let orig = ORIG_TAB_PROC.load(std::sync::atomic::Ordering::Relaxed);
+    if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+unsafe extern "system" fn header_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        let hdc = HDC(wparam.0 as *mut c_void);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let bg = if dark_theme() { DARK_LIST } else { 0x00FF_FFFF };
+        let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(bg) as *mut c_void));
+        return LRESULT(1);
+    }
+    let orig = ORIG_HEADER_PROC.load(std::sync::atomic::Ordering::Relaxed);
+    if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
 unsafe extern "system" fn progress_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -5521,6 +5752,26 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
         // Flat header painting. Background matches the list (white /
         // #202020), text matches the rows, one hairline under the
         // header, near-invisible column separators, no bevels.
+        if hdr.code == NM_CUSTOMDRAW && hdr.hwndFrom == (*app).toolbar {
+            // Enabled toolbar labels painted near-black on the dark
+            // toolbar. NMTBCUSTOMDRAW clrText follows NMCUSTOMDRAW.
+            let cd = &*(lparam as *const NmCustomDraw);
+            match cd.draw_stage {
+                CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW,
+                CDDS_ITEMPREPAINT => {
+                    if dark_theme() {
+                        let base = lparam as *mut u8;
+                        let clr = base.add(std::mem::size_of::<NmCustomDraw>()) as *mut u32;
+                        let disabled = cd.item_state & CDIS_DISABLED != 0;
+                        *clr = if disabled { 0x0080_8080 } else { 0x00F0_F0F0 };
+                        *clr.add(1) = 0x00FF_FFFF; // clrTextHighlight
+                        *clr.add(2) = DARK_DLG; // clrBtnFace
+                    }
+                    return CDRF_DODEFAULT;
+                }
+                _ => return CDRF_DODEFAULT,
+            }
+        }
         if hdr.code == NM_CUSTOMDRAW {
             let header = HWND(send((*app).list, LVM_GETHEADER, 0, 0) as *mut c_void);
             if !header.is_invalid() && hdr.hwndFrom == header {
@@ -7019,6 +7270,45 @@ unsafe fn dlg_wndproc_inner(
             }
             LRESULT(0)
         }
+        WM_DRAWITEM => {
+            // Owner-drawn dark tab strip.
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
+            if !state.is_null() && lparam.0 != 0 && dark_theme() {
+                let dis = &*(lparam.0 as *const DrawItemStruct);
+                if dis.hwnd_item == (*state).tab_ctrl {
+                    let selected = dis.item_state & 0x0001 != 0; // ODS_SELECTED
+                    let bg = if selected { DARK_CTL } else { DARK_DLG };
+                    let _ = FillRect(
+                        dis.hdc,
+                        &dis.rc_item,
+                        HBRUSH(solid_brush(bg) as *mut c_void),
+                    );
+                    if let Some(title) = (*state).spec.tabs.get(dis.item_id as usize) {
+                        if !(*state).font.is_invalid() {
+                            let _ = SelectObject(dis.hdc, (*state).font);
+                        }
+                        let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                        let _ = SetTextColor(dis.hdc, COLORREF(0x00F0_F0F0));
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn DrawTextW(
+                                hdc: HDC,
+                                text: *const u16,
+                                count: i32,
+                                rc: *mut RECT,
+                                format: u32,
+                            ) -> i32;
+                        }
+                        let text = wide(title);
+                        let mut rc = dis.rc_item;
+                        // DT_CENTER | DT_VCENTER | DT_SINGLELINE
+                        let _ = DrawTextW(dis.hdc, text.as_ptr(), -1, &mut rc, 0x0001 | 0x0004 | 0x0020);
+                    }
+                    return LRESULT(1);
+                }
+            }
+            LRESULT(0)
+        }
         WM_NOTIFY => {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
             if !state.is_null() && lparam.0 != 0 {
@@ -7233,14 +7523,36 @@ fn dlg_create_controls(state: *mut DlgState) {
                 hwnd,
                 WC_TABCONTROLW,
                 "",
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_CLIPCHILDREN.0,
+                WS_CHILD.0
+                    | WS_VISIBLE.0
+                    | WS_TABSTOP.0
+                    | WS_CLIPCHILDREN.0
+                    | if dark_theme() { TCS_OWNERDRAWFIXED } else { 0 },
                 WINDOW_EX_STYLE::default(),
                 9000,
                 font,
             );
             (*state).tab_ctrl = tab;
+            if dark_theme() && !tab.is_invalid() {
+                // The tab control has no dark theme: its page paints
+                // white under every control. In dark it is only the
+                // strip (owner-drawn below, dark erase subclass);
+                // the dialog face paints the page area.
+                let orig = SetWindowLongPtrW(
+                    tab,
+                    GWLP_WNDPROC,
+                    tab_subclass_proc as *const () as isize,
+                );
+                if orig != 0 {
+                    ORIG_TAB_PROC.store(orig, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let w = du_x((*state).spec.w_du - 8, dpi);
-            let h = du_y((*state).spec.h_du - 26, dpi);
+            let h = if dark_theme() {
+                du_y(21, dpi)
+            } else {
+                du_y((*state).spec.h_du - 26, dpi)
+            };
             let _ = MoveWindow(tab, du_x(4, dpi), du_y(3, dpi), w, h, true);
             for (i, title) in (*state).spec.tabs.clone().iter().enumerate() {
                 let mut text = wide(title);
@@ -7356,7 +7668,7 @@ fn dlg_create_controls(state: *mut DlgState) {
             if child.is_invalid() {
                 continue;
             }
-            if matches!(c.kind, CtlKind::Group) && !dark_theme() {
+            if matches!(c.kind, CtlKind::Group) {
                 // Themed groupbox paints a white-ish interior unlike
                 // dialog/tab face; unthemed interior is transparent
                 // over the uniform face, border+caption remain.
