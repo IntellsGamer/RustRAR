@@ -10640,6 +10640,7 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
         // RAR5
         let mut pos = payload_off + 8;
         let mut seen_block = false;
+        let mut header: Vec<u8> = Vec::new();
         loop {
             if pos >= file_len {
                 if seen_block && pos == file_len {
@@ -10665,7 +10666,8 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
             if header_end > file_len {
                 return Err(bad("truncated RAR archive (block past EOF)"));
             }
-            let mut header = vec![0u8; hsize as usize];
+            header.clear();
+            header.resize(hsize as usize, 0);
             read_at(&mut file, header_start, &mut header)?;
             let mut hp = 0usize;
             let Some(htype) = vint(&header, &mut hp) else { return Ok(()) };
