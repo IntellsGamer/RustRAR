@@ -403,9 +403,22 @@ mod imp {
                 self.index.set(i + 1);
                 let cmd: IExplorerCommand = Command::new(SUBCOMMANDS[i]).into();
                 unsafe {
-                    *pelt.add(fetched as usize) = Some(cmd);
+                    // ptr::write, never assignment: the caller's
+                    // array slots are uninitialized, and assigning
+                    // would drop (Release) whatever garbage Option
+                    // was there. That crashed Explorer in SHELL32
+                    // on menu teardown (reproduced live 2026-12-26:
+                    // expand cascade, Esc, Esc -> 0xc0000005).
+                    std::ptr::write(pelt.add(fetched as usize), Some(cmd));
                 }
                 fetched += 1;
+            }
+            // Null the unfilled slots; caller may Release the whole
+            // array without checking pceltfetched first.
+            for j in fetched..celt {
+                unsafe {
+                    std::ptr::write(pelt.add(j as usize), None);
+                }
             }
             if !pceltfetched.is_null() {
                 unsafe {
