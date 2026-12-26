@@ -677,6 +677,18 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
             }
         }
     };
+    // Small blocks (tiny solid files): code EVERY symbol in the
+    // fresh tables. Table reuse only saved ~1 byte/file without
+    // this, because each file's digit literals differ and the
+    // previous tables lacked them, forcing fresh tables anyway
+    // (benchmark 2026-12-26: 150,049 -> 147,979 only). A
+    // full-alphabet table costs a little on the first file and
+    // makes every following solid file headerless.
+    if tokens.len() < 65_536 {
+        for f in main_freq.iter_mut().chain(dist_freq.iter_mut()).chain(length_freq.iter_mut()) {
+            *f = (*f).max(1);
+        }
+    }
     ensure_two(&mut main_freq);
     ensure_two(&mut dist_freq);
     ensure_two(&mut length_freq);
