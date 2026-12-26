@@ -1128,12 +1128,22 @@ pub fn compress_stream_state<R: Read, W: Write>(
     if crate::threads() > 1 && state.history.is_empty() && method > 0 {
         let mut chunks: Vec<Vec<u8>> = Vec::new();
         loop {
-            let mut chunk = vec![0u8; 1024 * 1024];
+            // Start small: parallel prepass calls this per tiny
+            // file, and zeroing 1 MiB each time dominated mt4.
+            let mut chunk = vec![0u8; 64 * 1024];
             let mut filled = 0;
             while filled < chunk.len() {
                 let n = reader.read(&mut chunk[filled..])?;
                 if n == 0 { break; }
                 filled += n;
+            }
+            if filled == chunk.len() {
+                chunk.resize(1024 * 1024, 0);
+                while filled < chunk.len() {
+                    let n = reader.read(&mut chunk[filled..])?;
+                    if n == 0 { break; }
+                    filled += n;
+                }
             }
             chunk.truncate(filled);
             if chunk.is_empty() { break; }

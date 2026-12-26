@@ -17953,7 +17953,6 @@ impl Rar5Crypto {
 }
 
 fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
-    let timing = std::time::Instant::now();
     if entries.is_empty() {
         return Err(bad("nothing to archive"));
     }
@@ -18118,7 +18117,6 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             }
         }
     }
-    eprintln!("TIMING prepass {:?} entries {}", timing.elapsed(), ordered.len());
     let (tmp, tmp_file) = sibling_temp_file(archive)?;
     let result = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
@@ -18472,7 +18470,6 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         return Err(e);
     }
     replace_file(&tmp, archive)?;
-    eprintln!("TIMING total {:?}", timing.elapsed());
     println!("created {} (RAR5, method -m{}{})", archive.display(), rar_method(), if solid_rar { ", solid" } else { "" });
     Ok(())
 }
