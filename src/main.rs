@@ -4360,8 +4360,15 @@ fn apply_entry_times(path: &Path, mtime: i64, ctime: i64, atime: i64) {
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
     };
     // set_times sets both kinds at once; preserve whichever kind is
-    // not being restored from the file's current metadata.
-    let current = fs::metadata(path).ok();
+    // not being restored from the file's current metadata. When
+    // only mtime is restored (the default), skip the stat: atime
+    // is set to mtime, matching a fresh extract closely enough
+    // and saving a metadata call per file.
+    let current = if want_m && !want_a {
+        None
+    } else {
+        fs::metadata(path).ok()
+    };
     let mut times = std::fs::FileTimes::new();
     if want_a {
         times = times.set_accessed(to_time(atime));
@@ -6297,11 +6304,11 @@ impl Stats {
 }
 
 fn apply_mode(path: &Path, mode: u32) {
-    if ai_active() {
-        return; // -ai: do not restore stored attributes
-    }
     #[cfg(unix)]
     {
+        if ai_active() {
+            return; // -ai: do not restore stored attributes
+        }
         use std::os::unix::fs::PermissionsExt;
         let mode = mode & 0o777;
         if mode != 0 {
