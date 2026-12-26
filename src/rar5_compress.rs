@@ -781,6 +781,13 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
 /// (subject to the method's insert step), and repeat-distance
 /// tokens still match at any exact distance.
 const HISTORY_INDEX_CAP: usize = 2 * 1024;
+/// Effective solid history kept/copied per chunk. At 256 KiB a
+/// 1 KiB solid file paid two 256 KiB copies (segment build and
+/// tail) -- half a gigabyte of memcpy over 2,000 files. Matches
+/// beyond 32 KiB back are rare in solid chains and the index
+/// only samples HISTORY_INDEX_CAP positions anyway, so a
+/// smaller history also indexes it more densely.
+const EFFECTIVE_HISTORY_CAP: usize = 32 * 1024;
 /// Hash buckets for 3-byte sequences. At 2^15 buckets a full
 /// dictionary put ~500 indexed positions in each bucket, so a
 /// method-3 chain (64 deep) only ever reached ~2 MiB back and
@@ -1187,7 +1194,7 @@ pub fn compress_stream_state<R: Read, W: Write>(
 fn tail(history: &[u8], chunk: &[u8], window: usize) -> Vec<u8> {
     // Effective history cap matches write_block; storing more
     // only copies megabytes per tiny solid file.
-    let window = window.min(256 * 1024);
+    let window = window.min(EFFECTIVE_HISTORY_CAP);
     if chunk.len() >= window {
         chunk[chunk.len() - window..].to_vec()
     } else {
@@ -1223,7 +1230,7 @@ fn write_block<W: Write>(
         // Cap effective history: copying the whole solid history
         // per small file was gigabytes of memcpy. Distances stay
         // valid, far matches beyond cap are simply not found.
-        let hist = &history[history.len().saturating_sub(256 * 1024)..];
+        let hist = &history[history.len().saturating_sub(EFFECTIVE_HISTORY_CAP)..];
         let mut segment = Vec::with_capacity(hist.len() + data.len());
         segment.extend_from_slice(hist);
         segment.extend_from_slice(data);
