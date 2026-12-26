@@ -796,8 +796,55 @@ const EFFECTIVE_HISTORY_CAP: usize = 256 * 1024;
 /// fastest, which trades reach for speed by design.
 const HASH_BITS: u32 = 19;
 
-struct MatchFinder<'a> {
+/// History + current block as one virtual segment, without
+/// copying history into a joined buffer per chunk (that copy
+/// was 256 KiB per tiny solid file). Word reads that cross
+/// the boundary assemble bytewise; all others slice directly.
+#[derive(Clone, Copy)]
+struct Seg<'a> {
+    hist: &'a [u8],
     data: &'a [u8],
+}
+
+impl Seg<'_> {
+    fn len(&self) -> usize {
+        self.hist.len() + self.data.len()
+    }
+    fn byte(&self, pos: usize) -> u8 {
+        if pos < self.hist.len() {
+            self.hist[pos]
+        } else {
+            self.data[pos - self.hist.len()]
+        }
+    }
+    fn u32_at(&self, pos: usize) -> u32 {
+        if pos + 4 <= self.hist.len() {
+            u32::from_le_bytes(self.hist[pos..pos + 4].try_into().unwrap())
+        } else if pos >= self.hist.len() {
+            let p = pos - self.hist.len();
+            u32::from_le_bytes(self.data[p..p + 4].try_into().unwrap())
+        } else {
+            u32::from_le_bytes([self.byte(pos), self.byte(pos + 1), self.byte(pos + 2), self.byte(pos + 3)])
+        }
+    }
+    fn u64_at(&self, pos: usize) -> u64 {
+        if pos + 8 <= self.hist.len() {
+            u64::from_le_bytes(self.hist[pos..pos + 8].try_into().unwrap())
+        } else if pos >= self.hist.len() {
+            let p = pos - self.hist.len();
+            u64::from_le_bytes(self.data[p..p + 8].try_into().unwrap())
+        } else {
+            let mut b = [0u8; 8];
+            for (i, slot) in b.iter_mut().enumerate() {
+                *slot = self.byte(pos + i);
+            }
+            u64::from_le_bytes(b)
+        }
+    }
+}
+
+struct MatchFinder<'a> {
+    data: Seg<'a>,
     head: Vec<i32>,
     /// Chain links, one per indexed position: sampled history
     /// positions first, then every position of the current
@@ -815,7 +862,7 @@ struct MatchFinder<'a> {
 }
 
 impl<'a> MatchFinder<'a> {
-    fn new(data: &'a [u8], window: usize, chain_limit: usize, hist_len: usize) -> Self {
+    fn new(data: Seg<'a>, window: usize, chain_limit: usize, hist_len: usize) -> Self {
         debug_assert!(hist_len <= data.len());
         let hist_step = hist_len.div_ceil(HISTORY_INDEX_CAP).max(1);
         let prev_base = hist_len.div_ceil(hist_step);
@@ -849,7 +896,7 @@ impl<'a> MatchFinder<'a> {
     }
     fn hash(&self, pos: usize) -> usize {
         // 4-byte hash: far fewer false candidates than 3-byte.
-        let v = u32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap());
+        let v = self.data.u32_at(pos);
         ((v.wrapping_mul(0x9E3779B1)) >> (32 - self.hash_bits)) as usize
             & ((1 << self.hash_bits) - 1)
     }
@@ -877,7 +924,7 @@ impl<'a> MatchFinder<'a> {
                 break;
             }
             // Quick reject on the byte that would extend the best match.
-            if best.0 == 0 || (best.0 < max_len && self.data[cand + best.0] == self.data[pos + best.0]) {
+            if best.0 == 0 || (best.0 < max_len && self.data.byte(cand + best.0) == self.data.byte(pos + best.0)) {
                 let len = match_length(self.data, cand, pos, max_len);
                 if len > best.0 && len >= 2 + length_bonus(dist) {
                     best = (len, dist);
@@ -901,18 +948,16 @@ impl<'a> MatchFinder<'a> {
 
 /// Word-at-a-time match length: XOR 8 bytes, first differing
 /// byte is trailing_zeros/8 on little-endian.
-fn match_length(data: &[u8], cand: usize, pos: usize, max_len: usize) -> usize {
+fn match_length(data: Seg, cand: usize, pos: usize, max_len: usize) -> usize {
     let mut len = 0;
     while len + 8 <= max_len {
-        let a = u64::from_le_bytes(data[cand + len..cand + len + 8].try_into().unwrap());
-        let b = u64::from_le_bytes(data[pos + len..pos + len + 8].try_into().unwrap());
-        let diff = a ^ b;
+        let diff = data.u64_at(cand + len) ^ data.u64_at(pos + len);
         if diff != 0 {
             return len + (diff.trailing_zeros() / 8) as usize;
         }
         len += 8;
     }
-    while len < max_len && data[cand + len] == data[pos + len] {
+    while len < max_len && data.byte(cand + len) == data.byte(pos + len) {
         len += 1;
     }
     len
@@ -920,7 +965,7 @@ fn match_length(data: &[u8], cand: usize, pos: usize, max_len: usize) -> usize {
 
 /// Match length at an exact distance (repeat-distance candidate),
 /// capped at what a length slot can express.
-fn match_len_at(segment: &[u8], pos: usize, dist: usize, end: usize) -> usize {
+fn match_len_at(segment: Seg, pos: usize, dist: usize, end: usize) -> usize {
     if dist == 0 || dist > pos {
         return 0;
     }
@@ -929,12 +974,12 @@ fn match_len_at(segment: &[u8], pos: usize, dist: usize, end: usize) -> usize {
 }
 
 fn tokenize(
-    segment: &[u8],
-    start: usize,
+    segment: Seg,
     window: usize,
     method: u64,
     state: &mut EncoderState,
 ) -> Vec<Token> {
+    let start = segment.hist.len();
     let (chain_limit, lazy, insert_step) = match method {
         1 => (4, false, 4),
         2 => (16, false, 2),
@@ -1015,7 +1060,7 @@ fn tokenize(
                 finder.insert(pos);
                 let (next_len, _) = finder.find(pos + 1, end);
                 if next_len > len + 1 {
-                    tokens.push(Token::Literal(segment[pos]));
+                    tokens.push(Token::Literal(segment.byte(pos)));
                     pos += 1;
                     continue;
                 }
@@ -1037,7 +1082,7 @@ fn tokenize(
             pos += len;
         } else {
             finder.insert(pos);
-            tokens.push(Token::Literal(segment[pos]));
+            tokens.push(Token::Literal(segment.byte(pos)));
             pos += 1;
         }
     }
@@ -1248,11 +1293,8 @@ fn write_block<W: Write>(
         // per small file was gigabytes of memcpy. Distances stay
         // valid, far matches beyond cap are simply not found.
         let hist = &history[history.len().saturating_sub(EFFECTIVE_HISTORY_CAP)..];
-        let mut segment = Vec::with_capacity(hist.len() + data.len());
-        segment.extend_from_slice(hist);
-        segment.extend_from_slice(data);
         let initial_last_len = trial_state.last_len;
-        let tokens = tokenize(&segment, hist.len(), window, method, trial_state);
+        let tokens = tokenize(Seg { hist, data }, window, method, trial_state);
         let tokens = match segments {
             Some(segments) => insert_filter_tokens(tokens, segments, initial_last_len),
             None => tokens,
@@ -1412,8 +1454,7 @@ mod tests {
         segment.extend_from_slice(&head);
         let mut state = EncoderState::new();
         let tokens = tokenize(
-            &segment,
-            hist_len,
+            Seg { hist: &segment[..hist_len], data: &segment[hist_len..] },
             MAX_WINDOW as usize,
             3,
             &mut state,
@@ -1429,7 +1470,7 @@ mod tests {
         );
         // The same block under the old cap cannot use that match.
         let mut state = EncoderState::new();
-        let tokens = tokenize(&segment, hist_len, 16 * 1024 * 1024, 3, &mut state);
+        let tokens = tokenize(Seg { hist: &segment[..hist_len], data: &segment[hist_len..] }, 16 * 1024 * 1024, 3, &mut state);
         assert!(
             !tokens.iter().any(|t| matches!(
                 t,
@@ -1473,7 +1514,7 @@ mod tests {
             segment.push(i);
         }
         let mut state = EncoderState::new();
-        let tokens = tokenize(&segment, 0, 128 * 1024, 5, &mut state);
+        let tokens = tokenize(Seg { hist: &[], data: &segment }, 128 * 1024, 5, &mut state);
         assert!(
             tokens.iter().any(|t| matches!(
                 t,
