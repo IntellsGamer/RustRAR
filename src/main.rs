@@ -2184,7 +2184,7 @@ fn retry_deferred_hard_links(
     dest: &Path,
     keep_paths: bool,
     deferred: Vec<(String, String)>,
-    seen_targets: &mut HashSet<String>,
+    seen_targets: &mut HashSet<u64>,
     stats: &mut Stats,
 ) {
     for (name, link) in deferred {
@@ -6259,9 +6259,16 @@ fn ensure_no_symlink_escape(dest: &Path, target: &Path) -> io::Result<()> {
 
 /// Claim an extraction target; duplicate / case-colliding / flat-colliding
 /// entries warn and skip instead of silently overwriting.
-fn claim_target(seen: &mut HashSet<String>, target: &Path, name: &str) -> bool {
-    let key = target.to_string_lossy().to_lowercase();
-    if !seen.insert(key) {
+fn claim_target(seen: &mut HashSet<u64>, target: &Path, name: &str) -> bool {
+    // Hash the lowercased path streaming, no allocation per entry.
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for ch in target.to_string_lossy().chars() {
+        for lower in ch.to_lowercase() {
+            lower.hash(&mut hasher);
+        }
+    }
+    if !seen.insert(hasher.finish()) {
         eprintln!("warning: duplicate/colliding entry skipped: {}", sanitize_display(name));
         return false;
     }
@@ -6659,7 +6666,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
     let mut stats = Stats::default();
     let mut dir_modes: Vec<(PathBuf, u32, i64, i64, i64)> = Vec::new();
-    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut seen_targets: HashSet<u64> = HashSet::new();
     match format {
         Format::Zip => {
             // Walk central-directory records in order (legacy CP1256/
@@ -10974,7 +10981,7 @@ fn rar_extract(
     keep_paths: bool,
     stats: &mut Stats,
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
-    seen_targets: &mut HashSet<String>,
+    seen_targets: &mut HashSet<u64>,
 ) -> io::Result<()> {
     let (link_targets, entry_times) = rar5_scan_metadata(path);
     // Option so cancel/break paths that abandon the handle still
@@ -15662,7 +15669,7 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
     fs::create_dir_all(&dest)
         .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
     let mut stats = Stats::default();
-    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut seen_targets: HashSet<u64> = HashSet::new();
     let mut deferred_hard_links: Vec<(String, String)> = Vec::new();
     for entry in selected {
         if entry.hard_link && ol_mode().as_deref() != Some("skip") {
