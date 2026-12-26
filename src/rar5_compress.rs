@@ -941,7 +941,7 @@ fn tokenize(
         finder.insert(pos);
     }
     let end = segment.len();
-    let mut tokens = Vec::with_capacity((end - start) / 4 + 16);
+    let mut tokens = Vec::with_capacity((end - start) / 8 + 16);
     let mut pos = start;
     // Insert every insert_step-th position covered by a match.
     macro_rules! insert_covered {
