@@ -281,10 +281,26 @@ fn estimate_bits(data: &[u8]) -> f64 {
 
 /// Judge one segment: returns the winning filter and transformed
 /// bytes when a candidate clearly beats the plain segment.
+/// Sample gate first: full judging scans the segment ~11 times
+/// (plain + every delta channel), which dominated large-file
+/// archiving when no filter ever won. A 64 KiB sample decides
+/// whether the full judge is worth running; the full judge
+/// still makes the final call, so winners are unchanged when
+/// the sample shows a clear win.
 fn judge_segment(data: &[u8], offset: u64) -> Option<(FilterKind, Vec<u8>)> {
     if data.len() < FILTER_MIN_SEGMENT {
         return None;
     }
+    if data.len() > 64 * 1024 {
+        let sample = &data[..64 * 1024];
+        if judge_segment_full(sample, offset).is_none() {
+            return None;
+        }
+    }
+    judge_segment_full(data, offset)
+}
+
+fn judge_segment_full(data: &[u8], offset: u64) -> Option<(FilterKind, Vec<u8>)> {
     let plain = estimate_bits(data);
     let mut best: Option<(f64, FilterKind, Vec<u8>)> = None;
     let mut consider = |kind: FilterKind, transformed: Vec<u8>| {
