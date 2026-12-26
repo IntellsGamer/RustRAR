@@ -10966,8 +10966,14 @@ fn rar_extract(
         };
         seen_any = true;
         let entry = header.entry();
-        let filename = entry.filename.clone();
-        let name = normalize_entry_name(&decode_raw_name(&os_bytes(filename.as_os_str())));
+        // ASCII fast path: one allocation instead of clone +
+        // bytes + decode + normalize (four) per entry.
+        let raw_name = entry.filename.to_string_lossy();
+        let name = if raw_name.is_ascii() && !raw_name.contains('\\') {
+            raw_name.into_owned()
+        } else {
+            normalize_entry_name(&decode_raw_name(&os_bytes(entry.filename.as_os_str())))
+        };
         let is_dir = entry.is_directory();
         let unpacked_size = entry.unpacked_size;
         let mode = rar_mode(entry.file_attr);
