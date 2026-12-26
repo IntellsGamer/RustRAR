@@ -18163,11 +18163,13 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         write_vint(&mut main_body, if solid_rar { 0x0004 } else { 0 });
         write_hdr(&mut out, &rar5_block(1, 0, None, None, &main_body))?;
         let mut solid_state = rar5_compress::EncoderState::new();
+        let mut serial_state = rar5_compress::EncoderState::new();
         let mut chain_active = false;
         let mut chain_files = 0usize;
         let mut chain_ext: Option<String> = None;
         let ts = ts_config();
         let method_loop = rar_method();
+        let window_loop = rar5_compress::dictionary_code(dictionary_size()).1;
         for (entry_index, entry) in ordered.iter().enumerate() {
             let entry = *entry;
             check_cancel()?;
@@ -18304,7 +18306,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                             (Some(p), Box::new(io::BufWriter::new(f)))
                         };
                     let mut source = open_source(&entry.disk)?;
-                    let (_, window) = rar5_compress::dictionary_code(dictionary_size());
+                    let window = window_loop;
                     let compressed = if solid_rar {
                         rar5_compress::compress_stream_state(
                             &mut source,
@@ -18314,11 +18316,13 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                             &mut solid_state,
                         )
                     } else {
-                        rar5_compress::compress_stream(
+                        serial_state.reset();
+                        rar5_compress::compress_stream_state(
                             &mut source,
                             &mut spool_out,
                             method,
                             window,
+                            &mut serial_state,
                         )
                     }
                     .and_then(|(unpacked, packed)| {
