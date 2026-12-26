@@ -1810,6 +1810,10 @@ fn toolbar_png(id: u32, size_set: u32) -> &'static [u8] {
 }
 const BANNER_PNG: &[u8] = include_bytes!("../assets/PNG_101_1033.png"); // 256x64
 const LOGO_PNG: &[u8] = include_bytes!("../assets/rustrar-logo.png");
+/// Simplified flat rendering for tiny sizes (window/taskbar small
+/// icon), matching the .ico 16/20/24 entries: the glossy logo
+/// scaled to 16px turns to mush.
+const LOGO_SMALL_PNG: &[u8] = include_bytes!("../assets/rustrar-logo-small.png");
 
 /// Which artwork size set to use for a DPI. The 48x36 set is the
 /// default at 96 dpi; larger sets take over as DPI grows, smaller
@@ -1905,7 +1909,8 @@ fn png_to_hbitmap_mode(png: &[u8], faded: bool) -> Option<(HBITMAP, i32, i32)> {
 
 /// App icon from the logo PNG (CreateIconIndirect over the DIB + mask).
 fn logo_icon(size: i32) -> HICON {
-    let Some((bmp, w, h)) = png_to_hbitmap(LOGO_PNG) else {
+    let png = if size <= 24 { LOGO_SMALL_PNG } else { LOGO_PNG };
+    let Some((bmp, w, h)) = png_to_hbitmap(png) else {
         return HICON::default();
     };
     unsafe {
