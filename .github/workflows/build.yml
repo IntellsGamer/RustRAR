@@ -203,7 +203,7 @@ jobs:
           Add-Type -TypeDefinition @'
           using System;
           using System.Runtime.InteropServices;
-          [ComImport, Guid("a88826f8-186f-4987-a427-87dd1fa8388c"),
+          [ComImport, Guid("d949ce54-6844-4cae-9159-c8e346a3b76d"),
            InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
           public interface IExplorerCommand {
             [PreserveSig] int GetTitle(IntPtr psi, out IntPtr name);
@@ -239,7 +239,7 @@ jobs:
               uint ctx, ref Guid iid, out IntPtr ppv);
             static string RunSta() {
               var clsid = new Guid("b7e1c4a2-5d3f-4a9b-8e6c-1f2d3a4b5c6d");
-              var iid = new Guid("a88826f8-186f-4987-a427-87dd1fa8388c");
+              var iid = new Guid("d949ce54-6844-4cae-9159-c8e346a3b76d");
               IntPtr ppv;
               int chr = CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out ppv);
               if (chr != 0) return "CoCreate hr=0x" + chr.ToString("X8");
