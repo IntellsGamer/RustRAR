@@ -335,6 +335,42 @@ struct UahDrawMenuItem {
     // UAHMENUITEM: iPosition + metrics; only dis/um are read.
     umi: [u32; 12],
 }
+const MENU_BAR_CAPTIONS: [&str; 6] =
+    ["&File", "&Commands", "Tool&s", "Fav&orites", "Optio&ns", "&Help"];
+#[repr(C)]
+struct MenuItemInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    f_type: u32,
+    f_state: u32,
+    w_id: u32,
+    h_sub_menu: HMENU,
+    hbmp_checked: isize,
+    hbmp_unchecked: isize,
+    dw_item_data: usize,
+    dw_type_data: *mut u16,
+    cch: u32,
+    hbmp_item: isize,
+}
+#[repr(C)]
+struct MenuInfo {
+    cb_size: u32,
+    f_mask: u32,
+    dw_style: u32,
+    cy_max: u32,
+    hbr_back: isize,
+    dw_context_help_id: u32,
+    dw_menu_data: usize,
+}
+#[repr(C)]
+struct MeasureItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
+    item_data: usize,
+}
 // Toolbar
 const TB_BUTTONSTRUCTSIZE: u32 = WM_USER + 30;
 const TB_ADDBUTTONSW: u32 = WM_USER + 68;
@@ -3023,23 +3059,26 @@ fn create_child_str(
 ) -> HWND {
     let class_w = wide(class);
     let hwnd = create_child(parent, pcw(&class_w), text, style, ex_style, id, font);
-    if !hwnd.is_invalid()
-        && dark_theme()
-        && matches!(
-            class,
-            "BUTTON" | "EDIT" | "COMBOBOX" | "LISTBOX" | "msctls_updown32"
-        )
-    {
-        // DarkMode_Explorer leaves combo/edit/button faces white;
-        // the common-file-dialog sub-app is the one with dark
-        // faces for these classes.
+    if !hwnd.is_invalid() && dark_theme() {
         #[link(name = "uxtheme")]
         extern "system" {
             fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
         }
-        let theme = wide("DarkMode_CFD");
-        unsafe {
-            let _ = SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+        if class == "BUTTON" {
+            // Themed buttons ignore WM_CTLCOLORBTN: white faces,
+            // dark check/radio text on dark. Unthemed, the parent
+            // color handler paints face + light text.
+            let empty = wide("");
+            unsafe {
+                let _ = SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
+            }
+        } else if matches!(class, "EDIT" | "COMBOBOX" | "LISTBOX" | "msctls_updown32") {
+            // DarkMode_Explorer leaves combo/edit faces white; the
+            // common-file-dialog sub-app has dark faces for these.
+            let theme = wide("DarkMode_CFD");
+            unsafe {
+                let _ = SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+            }
         }
     }
     hwnd
@@ -3221,6 +3260,48 @@ fn build_main_menu(app: &mut App) -> HMENU {
             let c = wide(caption);
             if AppendMenuW(bar, MF_STRING | MF_POPUP, sub.0 as usize, pcw(&c)).is_err() {
                 let _ = DestroyMenu(sub);
+            }
+        }
+        if dark_theme() {
+            // Menu bar has no dark theme (white strip, black text).
+            // Dark background brush for the bar + owner-drawn top
+            // items with light text.
+            #[link(name = "user32")]
+            extern "system" {
+                fn SetMenuInfo(menu: HMENU, info: *const MenuInfo) -> i32;
+                fn SetMenuItemInfoW(
+                    menu: HMENU,
+                    item: u32,
+                    by_position: i32,
+                    info: *const MenuItemInfoW,
+                ) -> i32;
+            }
+            let info = MenuInfo {
+                cb_size: std::mem::size_of::<MenuInfo>() as u32,
+                f_mask: 0x0000_0002, // MIM_BACKGROUND
+                dw_style: 0,
+                cy_max: 0,
+                hbr_back: solid_brush(DARK_DLG),
+                dw_context_help_id: 0,
+                dw_menu_data: 0,
+            };
+            let _ = SetMenuInfo(bar, &info);
+            for pos in 0..6u32 {
+                let item = MenuItemInfoW {
+                    cb_size: std::mem::size_of::<MenuItemInfoW>() as u32,
+                    f_mask: 0x0000_0100 | 0x0000_0020, // MIIM_FTYPE|MIIM_DATA
+                    f_type: 0x0000_0100,               // MFT_OWNERDRAW
+                    f_state: 0,
+                    w_id: 0,
+                    h_sub_menu: HMENU::default(),
+                    hbmp_checked: 0,
+                    hbmp_unchecked: 0,
+                    dw_item_data: pos as usize,
+                    dw_type_data: std::ptr::null_mut(),
+                    cch: 0,
+                    hbmp_item: 0,
+                };
+                let _ = SetMenuItemInfoW(bar, pos, 1, &item);
             }
         }
         // Remember dynamic submenus: File>Change drive (pos 4), File>Recent
@@ -3552,6 +3633,18 @@ impl App {
             2001,
             self.font,
         );
+        if dark_theme() && !self.toolbar.is_invalid() {
+            // Themed toolbar ignores custom-draw clrText (dark
+            // labels on dark). Unthemed honors it.
+            #[link(name = "uxtheme")]
+            extern "system" {
+                fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
+            }
+            let empty = wide("");
+            unsafe {
+                let _ = SetWindowTheme(self.toolbar, empty.as_ptr(), empty.as_ptr());
+            }
+        }
         self.up_btn = create_child_str(
             hwnd,
             "BUTTON",
@@ -5171,6 +5264,63 @@ unsafe fn main_wndproc_inner(
             SetBkColor(hdc, COLORREF(bg));
             LRESULT(solid_brush(bg))
         },
+        0x002C => unsafe {
+            // WM_MEASUREITEM: owner-drawn dark menu bar items.
+            if dark_theme() && lparam.0 != 0 {
+                let mis = &mut *(lparam.0 as *mut MeasureItemStruct);
+                if mis.ctl_type == 1 {
+                    // ODT_MENU
+                    let widths = [34u32, 78, 44, 68, 60, 42];
+                    mis.item_width = *widths.get(mis.item_data).unwrap_or(&60);
+                    mis.item_height = 22;
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        },
+        WM_DRAWITEM => unsafe {
+            if dark_theme() && lparam.0 != 0 {
+                let dis = &*(lparam.0 as *const DrawItemStruct);
+                if dis.ctl_type == 1 {
+                    let hot = dis.item_state & (0x0040 | 0x0001) != 0;
+                    let bg = if hot { DARK_CTL } else { DARK_DLG };
+                    let _ = FillRect(
+                        dis.hdc,
+                        &dis.rc_item,
+                        HBRUSH(solid_brush(bg) as *mut c_void),
+                    );
+                    if let Some(caption) = MENU_BAR_CAPTIONS.get(dis.item_data) {
+                        let app = app_from(hwnd);
+                        if !app.is_null() && !(*app).font.is_invalid() {
+                            let _ = SelectObject(dis.hdc, (*app).font);
+                        }
+                        let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                        let _ = SetTextColor(dis.hdc, COLORREF(0x00F0_F0F0));
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn DrawTextW(
+                                hdc: HDC,
+                                text: *const u16,
+                                count: i32,
+                                rc: *mut RECT,
+                                format: u32,
+                            ) -> i32;
+                        }
+                        let text = wide(caption);
+                        let mut rc = dis.rc_item;
+                        let _ = DrawTextW(
+                            dis.hdc,
+                            text.as_ptr(),
+                            -1,
+                            &mut rc,
+                            0x0001 | 0x0004 | 0x0020,
+                        );
+                    }
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        },
         WM_UAHDRAWMENU => unsafe {
             if dark_theme() && lparam.0 != 0 {
                 let um = &*(lparam.0 as *const UahMenu);
@@ -5474,12 +5624,37 @@ unsafe extern "system" fn tab_subclass_proc(
         return LRESULT(1);
     }
     let orig = ORIG_TAB_PROC.load(std::sync::atomic::Ordering::Relaxed);
-    if orig != 0 {
+    let result = if orig != 0 {
         let proc: WNDPROC = std::mem::transmute(orig);
         CallWindowProcW(proc, hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+    if msg == WM_PAINT && dark_theme() {
+        // Themed frame around the strip paints white; cover the
+        // outer edge and bottom line with the dialog face.
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDC(hwnd: HWND) -> HDC;
+            fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        }
+        let hdc = GetDC(hwnd);
+        if !hdc.is_invalid() {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let brush = HBRUSH(solid_brush(DARK_DLG) as *mut c_void);
+            for edge in [
+                RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + 1 },
+                RECT { left: rc.left, top: rc.bottom - 3, right: rc.right, bottom: rc.bottom },
+                RECT { left: rc.left, top: rc.top, right: rc.left + 1, bottom: rc.bottom },
+                RECT { left: rc.right - 1, top: rc.top, right: rc.right, bottom: rc.bottom },
+            ] {
+                let _ = FillRect(hdc, &edge, brush);
+            }
+            let _ = ReleaseDC(hwnd, hdc);
+        }
     }
+    result
 }
 unsafe extern "system" fn header_subclass_proc(
     hwnd: HWND,
@@ -5496,12 +5671,53 @@ unsafe extern "system" fn header_subclass_proc(
         return LRESULT(1);
     }
     let orig = ORIG_HEADER_PROC.load(std::sync::atomic::Ordering::Relaxed);
-    if orig != 0 {
+    let result = if orig != 0 {
         let proc: WNDPROC = std::mem::transmute(orig);
         CallWindowProcW(proc, hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+    if msg == WM_PAINT {
+        // Themed header repaints the area past the last column
+        // white after erase/custom-draw. Cover exactly that area.
+        let app = main_app();
+        if !app.is_null() {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetDC(hwnd: HWND) -> HDC;
+                fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+            }
+            let hdc = GetDC(hwnd);
+            if !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let mut used = 0isize;
+                for i in 0..10usize {
+                    used += send((*app).list, LVM_GETCOLUMNWIDTH, i, 0);
+                }
+                if (used as i32) < rc.right {
+                    let bg = if dark_theme() { DARK_LIST } else { 0x00FF_FFFF };
+                    let area = RECT {
+                        left: used as i32,
+                        top: rc.top,
+                        right: rc.right,
+                        bottom: rc.bottom,
+                    };
+                    let _ = FillRect(hdc, &area, HBRUSH(solid_brush(bg) as *mut c_void));
+                    let line = RECT {
+                        left: used as i32,
+                        top: rc.bottom - 1,
+                        right: rc.right,
+                        bottom: rc.bottom,
+                    };
+                    let line_bg = if dark_theme() { 0x003A_3A3A } else { 0x00D9_D9D9 };
+                    let _ = FillRect(hdc, &line, HBRUSH(solid_brush(line_bg) as *mut c_void));
+                }
+                let _ = ReleaseDC(hwnd, hdc);
+            }
+        }
     }
+    result
 }
 unsafe extern "system" fn progress_subclass_proc(
     hwnd: HWND,
