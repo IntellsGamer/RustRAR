@@ -91,15 +91,48 @@ fn init_quiet_level(args: &[String]) {
     QUIET_LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    /// Per-file messages to a pipe/file: one write syscall per
+    /// entry dominated small extract/create. Buffer 64 KiB when
+    /// stdout is not a terminal; interactive use stays unbuffered
+    /// so prompts appear in order. Flushed at main() exit.
+    static STDOUT_BUF: std::cell::RefCell<Option<io::BufWriter<io::Stdout>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn stdout_line(msg: &str) {
+    use io::IsTerminal;
+    if io::stdout().is_terminal() {
+        std::println!("{msg}");
+        return;
+    }
+    STDOUT_BUF.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let writer = slot.get_or_insert_with(|| {
+            io::BufWriter::with_capacity(64 * 1024, io::stdout())
+        });
+        let _ = writer.write_all(msg.as_bytes());
+        let _ = writer.write_all(b"\n");
+    });
+}
+
+fn flush_stdout() {
+    STDOUT_BUF.with(|cell| {
+        if let Some(writer) = cell.borrow_mut().as_mut() {
+            let _ = writer.flush();
+        }
+    });
+}
+
 macro_rules! println {
     () => {
         if quiet_level() == 0 {
-            std::println!()
+            stdout_line("")
         }
     };
     ($($arg:tt)*) => {
         if quiet_level() == 0 {
-            std::println!($($arg)*)
+            stdout_line(&format!($($arg)*))
         }
     };
 }
@@ -381,6 +414,7 @@ fn main() -> ExitCode {
         }) {
             Ok(child) => {
                 println!("running in background (pid {})", child.id());
+                flush_stdout();
                 return ExitCode::SUCCESS;
             }
             Err(e) => {
@@ -400,6 +434,7 @@ fn main() -> ExitCode {
         play_done_sound();
     }
     write_ilog(&args, &result);
+    flush_stdout();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -11877,6 +11912,7 @@ fn expand_sfx_vars(value: &str) -> String {
 /// but y/yes is a no: a license/question must never auto-accept
 /// because stdin was closed.
 fn sfx_console_confirm(question: &str) -> bool {
+    flush_stdout();
     print!("{question} [y/N] ");
     let _ = io::stdout().flush();
     let mut line = String::new();
@@ -16568,6 +16604,7 @@ fn cw_cmd(path: &Path, out: Option<&Path>) -> io::Result<()> {
         None => {
             // Comment data, not a message: written raw even under
             // -idq/-inul, in the -scc charset when given.
+            flush_stdout();
             io::stdout().write_all(&bytes)?;
             io::stdout().flush()?;
             Ok(())
