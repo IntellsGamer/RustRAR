@@ -7234,7 +7234,11 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                 return;
             }
         }
-        if !is_dir && link_target.is_none() && canonical_or_abs(&disk) == archive_abs {
+        if !is_dir
+            && link_target.is_none()
+            && disk.file_name() == archive_abs.file_name()
+            && canonical_or_abs(&disk) == archive_abs
+        {
             eprintln!("warning: excluding the output archive itself: {}", disk.display());
             return;
         }
@@ -7242,21 +7246,48 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             eprintln!("warning: duplicate input skipped: {name}");
             return;
         }
-        let (mode, mtime) = if link_target.is_some() {
-            let mtime = fs::symlink_metadata(&disk)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            // Full symlink mode: ZIP/7z encode the type in the mode
-            // bits; TAR/RAR mask to permissions and add their own.
-            (0o120777, mtime)
+        // One stat for mode/mtime/ctime/atime/owner (was four).
+        let meta = if link_target.is_some() {
+            fs::symlink_metadata(&disk)
         } else {
-            (disk_mode(&disk), disk_mtime_unix(&disk))
+            fs::metadata(&disk)
+        }
+        .ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mode = if link_target.is_some() {
+            0o120777
+        } else if ai_active() {
+            if is_dir { 0o755 } else { 0o644 }
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                meta.as_ref().map(|m| m.mode() & 0o7777).unwrap_or(0o644)
+            }
+            #[cfg(not(unix))]
+            {
+                if is_dir { 0o755 } else { 0o644 }
+            }
         };
-        let (ctime, atime) = disk_ctime_atime(&disk, link_target.is_some());
-        let (uid, gid) = disk_owner(&disk);
+        let (ctime, atime) = match &meta {
+            Some(m) => (
+                m.created().map(system_time_unix).unwrap_or(0),
+                m.accessed().map(system_time_unix).unwrap_or(0),
+            ),
+            None => (0, 0),
+        };
+        #[cfg(unix)]
+        let (uid, gid) = {
+            use std::os::unix::fs::MetadataExt;
+            meta.as_ref().map(|m| (m.uid(), m.gid())).unwrap_or((0, 0))
+        };
+        #[cfg(not(unix))]
+        let (uid, gid) = (0, 0);
         out.push(CollectEntry { disk, name, is_dir, mode, mtime, ctime, atime, link_target, uid, gid, hard_link: None });
     }
 
