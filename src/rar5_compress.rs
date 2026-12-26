@@ -798,7 +798,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
 /// Positions in the current block are always indexed in full
 /// (subject to the method's insert step), and repeat-distance
 /// tokens still match at any exact distance.
-const HISTORY_INDEX_CAP: usize = 2 * 1024;
+const HISTORY_INDEX_CAP: usize = 4 * 1024;
 /// Effective solid history reach per chunk. Shrinking it to
 /// 32/64 KiB sped solid up but cost ~5% archive size (far
 /// matches lost), so reach stays 256 KiB and the copy cost is
@@ -1011,18 +1011,13 @@ fn tokenize(
     state: &mut EncoderState,
 ) -> Vec<Token> {
     let start = segment.hist.len();
-    let (chain_limit, lazy, mut insert_step) = match method {
+    let (chain_limit, lazy, insert_step) = match method {
         1 => (4, false, 4),
         2 => (16, false, 2),
         3 => (1, false, 8),
         4 => (256, true, 1),
         _ => (1024, true, 1),
     };
-    // Solid/history blocks: denser insertion pays in ratio and
-    // decode speed; archive margin can afford it.
-    if method == 3 && start > 0 {
-        insert_step = 2;
-    }
     let head = std::mem::take(&mut state.head_scratch);
     let mut finder = MatchFinder::new(segment, window, chain_limit, start, head);
     for pos in (0..start).step_by(finder.hist_step) {
