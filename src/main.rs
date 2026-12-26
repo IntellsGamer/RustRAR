@@ -10944,6 +10944,7 @@ fn rar_extract(
     let mut seen_any = false;
     let mut cancel_err: Option<io::Error> = None;
     let mut deferred_hard_links: Vec<(String, String)> = Vec::new();
+    let mes_v = mes_active();
     'entries: loop {
         check_cancel()?;
         let header = match archive.take().expect("archive handle").read_header() {
@@ -10976,7 +10977,19 @@ fn rar_extract(
                 0,
             ),
         };
-        if mes_active() && !is_dir && entry.is_encrypted() {
+        // Direct-extract target computed once (was target_for
+        // twice per file: condition + unwrap).
+        let direct_target = if !is_dir
+            && !link_targets.get(&name).is_some_and(|(_, hard)| *hard)
+            && full_mode & 0o170000 != 0o120000
+        {
+            target_for(dest, &name, keep_paths, false)
+                .ok()
+                .filter(|t| t.to_string_lossy().is_ascii())
+        } else {
+            None
+        };
+        if mes_v && !is_dir && entry.is_encrypted() {
             // -mes: skip encrypted entries instead of failing.
             println!("skipping encrypted entry {name}");
             stats.skipped += 1;
@@ -11091,13 +11104,11 @@ fn rar_extract(
                     }
                 }
             }
-        } else if target_for(dest, &name, keep_paths, false)
-            .is_ok_and(|t| t.to_string_lossy().is_ascii())
-        {
+        } else if direct_target.is_some() {
             // Direct extract: temp file + copy per entry dominated
             // small-file extraction. ASCII targets go straight
             // through UnRAR; non-ASCII keeps the temp path below.
-            let target = target_for(dest, &name, keep_paths, false).unwrap();
+            let target = direct_target.unwrap();
             if !claim_target(seen_targets, &target, &name) {
                 match header.skip() {
                     Ok(a) => archive = Some(a),
