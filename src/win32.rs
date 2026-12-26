@@ -7283,7 +7283,13 @@ unsafe fn dlg_wndproc_inner(
                         &dis.rc_item,
                         HBRUSH(solid_brush(bg) as *mut c_void),
                     );
-                    if let Some(title) = (*state).spec.tabs.get(dis.item_id as usize) {
+                    let title = (*state)
+                        .spec
+                        .tabs
+                        .clone()
+                        .get(dis.item_id as usize)
+                        .copied();
+                    if let Some(title) = title {
                         if !(*state).font.is_invalid() {
                             let _ = SelectObject(dis.hdc, (*state).font);
                         }
