@@ -18019,7 +18019,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             .filter(|(_, e)| !e.is_dir && e.link_target.is_none() && e.hard_link.is_none())
             .map(|(i, _)| i)
             .collect();
-        let workers = threads().min((jobs.len() / 1000).max(1));
+        let workers = threads().min((jobs.len() / 25).max(1));
         // Hoisted once: per-file env lookups and CRC table
         // rebuilds were pure overhead in every worker job.
         let method_v = rar_method();
@@ -18156,6 +18156,8 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         let mut chain_active = false;
         let mut chain_files = 0usize;
         let mut chain_ext: Option<String> = None;
+        let ts = ts_config();
+        let method_loop = rar_method();
         for (entry_index, entry) in ordered.iter().enumerate() {
             let entry = *entry;
             check_cancel()?;
@@ -18168,7 +18170,6 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             // flags bit0 mtime, bit1 ctime, bit2 atime, bit3 Unix
             // time. Kinds not enabled are omitted entirely, and
             // -tsm- also drops the body mtime field below.
-            let ts = ts_config();
             let mut extra = Vec::new();
             let mut time_flags = 0x08u64;
             let mut time_values: Vec<u32> = Vec::new();
@@ -18266,7 +18267,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 // chain there is no store fallback mid-chain (a stored
                 // file would reset the decoder dictionary); a stored
                 // entry instead breaks the chain for the next file.
-                let method = rar_method();
+                let method = method_loop;
                 let mut spool: Option<Spool> = pre_entry.and_then(|p| p.spool);
                 let mut file_solid = false;
                 if spool.is_none() && !had_pre && method > 0 && size > 0 && !store_type_matches(&name) {
