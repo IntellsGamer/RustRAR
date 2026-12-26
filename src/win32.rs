@@ -1686,6 +1686,59 @@ fn write_shell_registry_values() -> Result<(), String> {
             return Err(format!("reg.exe failed writing {name}"));
         }
     }
+    // Cascaded menus are either/or, like the original: cascaded on
+    // means one RustRAR submenu and no flattened items; off means
+    // the flat verbs and no cascade (the DLL hides its root when
+    // CascadedMenus=0). The installer registers flat verbs in HKCR,
+    // so hide them per-user with ProgrammaticAccessOnly under
+    // HKCU\Software\Classes, which overrides HKCR. When cascaded is
+    // off, remove the hide value and (re)write the full flat verbs
+    // per-user so they exist even if HKCR registration is absent.
+    let cascaded = flag("cascaded_menus") == "1";
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string().replace('\\', "\\\\"))
+        .unwrap_or_else(|_| "rustrar.exe".into());
+    const EXTS: [&str; 22] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
+        "iso","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","txz","tzst"];
+    const VERBS: [(&str, &str, &str); 6] = [
+        ("RustRAR.Open", "Open with RustRAR", ""),
+        ("RustRAR.ExtractHere", "Extract Here", "extract-here "),
+        ("RustRAR.ExtractTo", "Extract to folder", "extract-to "),
+        ("RustRAR.ExtractFiles", "Extract files...", "gui-extract "),
+        ("RustRAR.Test", "Test archive", "gui-test "),
+        ("RustRAR.Convert", "Convert archive...", "gui-convert "),
+    ];
+    let mut reg = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
+    let mut verb_key = |reg: &mut String, base: &str, verb: &str, title: &str, cmd: &str| {
+        if cascaded {
+            reg.push_str(&format!(
+                "[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\{verb}]\r\n\"ProgrammaticAccessOnly\"=\"\"\r\n\r\n"));
+        } else {
+            reg.push_str(&format!(
+                "[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\{verb}]\r\n@=\"{title}\"\r\n\"Icon\"=\"{exe},0\"\r\n\"ProgrammaticAccessOnly\"=-\r\n\r\n\
+                 [HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\{verb}\\command]\r\n@=\"\\\"{exe}\\\" {cmd}\\\"%1\\\"\"\r\n\r\n"));
+        }
+    };
+    for ext in EXTS {
+        for (verb, title, cmd) in VERBS {
+            verb_key(&mut reg, &format!("SystemFileAssociations\\.{ext}"), verb, title, cmd);
+        }
+    }
+    for base in ["*", "Directory"] {
+        verb_key(&mut reg, base, "RustRAR.AddToZip", "Add to ZIP archive", "add-to-zip ");
+        verb_key(&mut reg, base, "RustRAR.AddDialog", "Add to archive...", "gui-add ");
+    }
+    let tmp = std::env::temp_dir().join("rustrar-shell-verbs.reg");
+    std::fs::write(&tmp, reg).map_err(|e| format!("shell verbs reg write: {e}"))?;
+    let status = std::process::Command::new("reg.exe")
+        .args(["import", &tmp.display().to_string()])
+        .env_remove("RUSTAR_PASSWORD")
+        .status()
+        .map_err(|e| format!("reg.exe import failed: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    if !status.success() {
+        return Err("reg.exe import failed writing shell verbs".into());
+    }
     Ok(())
 }
 fn apply_priority() -> Result<(), String> {

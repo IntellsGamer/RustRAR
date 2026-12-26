@@ -11,7 +11,7 @@
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "10.6.0"
+  !define VERSION "10.6.1"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"
@@ -114,6 +114,15 @@ Var PrevDefault
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Test" "Icon" "$INSTDIR\rustrar.exe,0"
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Convert" "Icon" "$INSTDIR\rustrar.exe,0"
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open" "MultiSelectModel" "Single"
+  ; Cascaded menus are the default (like the original): hide the
+  ; flat verbs per-user so only the RustRAR submenu shows. Settings
+  ; "Cascaded context menus" off removes these hide values.
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Open" "ProgrammaticAccessOnly" ""
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere" "ProgrammaticAccessOnly" ""
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo" "ProgrammaticAccessOnly" ""
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles" "ProgrammaticAccessOnly" ""
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Test" "ProgrammaticAccessOnly" ""
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Convert" "ProgrammaticAccessOnly" ""
   WriteRegStr HKCR ".${EXT}" "PerceivedType" "compressed"
   WriteRegStr HKCR "RustRAR.${EXT}" "" "${EXT} archive"
   WriteRegStr HKCR "RustRAR.${EXT}" "FriendlyTypeName" "${EXT} archive"
@@ -308,6 +317,10 @@ Section "RustRAR" SecMain
   WriteRegStr HKCR "*\shell\RustRAR.AddDialog" "" "Add to archive..."
   WriteRegStr HKCR "*\shell\RustRAR.AddDialog\command" "" '"$INSTDIR\rustrar.exe" gui-add "%1"'
   WriteRegStr HKCR "*\shell\RustRAR.AddDialog" "Icon" "$INSTDIR\rustrar.exe,0"
+  WriteRegStr HKCU "Software\Classes\*\shell\RustRAR.AddToZip" "ProgrammaticAccessOnly" ""
+  WriteRegStr HKCU "Software\Classes\*\shell\RustRAR.AddDialog" "ProgrammaticAccessOnly" ""
+  WriteRegStr HKCU "Software\Classes\Directory\shell\RustRAR.AddToZip" "ProgrammaticAccessOnly" ""
+  WriteRegStr HKCU "Software\Classes\Directory\shell\RustRAR.AddDialog" "ProgrammaticAccessOnly" ""
   WriteRegStr HKCR "Directory\Background\shell\RustRAR" "MUIVerb" "RustRAR"
   WriteRegStr HKCR "Directory\Background\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
   WriteRegStr HKCR "Directory\Background\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
