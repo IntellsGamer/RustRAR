@@ -873,7 +873,13 @@ impl<'a> MatchFinder<'a> {
         Self {
             data,
             head: vec![-1; 1 << hash_bits],
-            prev: vec![-1; prev_base + (data.len() - hist_len)],
+            // Chain-1 (method 3) never follows prev links, so the
+            // per-position table is pure memset: skip it entirely.
+            prev: if chain_limit <= 1 {
+                Vec::new()
+            } else {
+                vec![-1; prev_base + (data.len() - hist_len)]
+            },
             window,
             chain_limit,
             hist_len,
@@ -903,8 +909,10 @@ impl<'a> MatchFinder<'a> {
     fn insert(&mut self, pos: usize) {
         if pos + 3 < self.data.len() {
             let h = self.hash(pos);
-            let slot = self.prev_index(pos);
-            self.prev[slot] = self.head[h];
+            if !self.prev.is_empty() {
+                let slot = self.prev_index(pos);
+                self.prev[slot] = self.head[h];
+            }
             self.head[h] = pos as i32;
         }
     }
@@ -933,6 +941,9 @@ impl<'a> MatchFinder<'a> {
                         break;
                     }
                 }
+            }
+            if self.prev.is_empty() {
+                break;
             }
             candidate = self.prev[self.prev_index(cand)];
             chain += 1;
