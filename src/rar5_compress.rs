@@ -876,7 +876,7 @@ impl<'a> MatchFinder<'a> {
                 if len > best.0 && len >= 2 + length_bonus(dist) {
                     best = (len, dist);
                     // Nice length: searching deeper rarely pays.
-                    if len >= max_len || len >= 64 {
+                    if len >= max_len || len >= 32 {
                         break;
                     }
                 }
