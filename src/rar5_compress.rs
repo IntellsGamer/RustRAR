@@ -807,49 +807,62 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
     }
         bw.finish()
     };
-    let (fresh_payload, fresh_bits) =
-        build_payload(&main_lengths, &dist_lengths, &length_lengths, true);
-    // Table reuse trial: previous tables, no header, flag bit 7
-    // clear. Only when every symbol this block uses is coded in
-    // the previous tables (nonzero length). Keep the smaller.
-    let reusable = state.prev_tables.as_ref().filter(|prev| {
-        tokens.iter().all(|token| match *token {
-            Token::Literal(b) => prev.main[b as usize] > 0,
-            Token::Filter { .. } => prev.main[256] > 0,
-            Token::Match { len, dist } => {
-                let encoder_len = len as usize - length_bonus(dist as usize);
-                prev.main[262 + length_slot(encoder_len).0] > 0
-                    && prev.dist[distance_slot(dist as usize).0] > 0
-            }
-            Token::RepeatLast => prev.main[257] > 0,
-            Token::RepeatDist { index, len } => {
-                prev.main[258 + index as usize] > 0
-                    && prev.length[length_slot(len as usize).0] > 0
-            }
-        })
-    });
-    let (payload, payload_bits, tables_present) = match reusable {
-        Some(prev) => {
-            let (reuse_payload, reuse_bits) =
-                build_payload(&prev.main, &prev.dist, &prev.length, false);
-            if reuse_payload.len() < fresh_payload.len() {
-                (reuse_payload, reuse_bits, false)
-            } else {
-                state.prev_tables = Some(PrevTables {
-                    main: main_lengths,
-                    dist: dist_lengths,
-                    length: length_lengths,
-                });
-                (fresh_payload, fresh_bits, true)
+    // Table reuse choice by exact bit cost, building only the
+    // winner: trial-encoding both payloads doubled encode work
+    // on every solid file. Extra/filter bits are identical
+    // either way and cancel; fresh adds the table header.
+    let token_cost = |main: &[u8], dist: &[u8], length: &[u8]| -> Option<u64> {
+        let mut bits = 0u64;
+        for token in tokens {
+            let add = |bits: &mut u64, len: u8| -> Option<()> {
+                if len == 0 {
+                    return None;
+                }
+                *bits += len as u64;
+                Some(())
+            };
+            match *token {
+                Token::Literal(b) => add(&mut bits, main[b as usize])?,
+                Token::Filter { .. } => add(&mut bits, main[256])?,
+                Token::Match { len, dist: d } => {
+                    let encoder_len = len as usize - length_bonus(d as usize);
+                    add(&mut bits, main[262 + length_slot(encoder_len).0])?;
+                    add(&mut bits, dist[distance_slot(d as usize).0])?;
+                }
+                Token::RepeatLast => add(&mut bits, main[257])?,
+                Token::RepeatDist { index, len } => {
+                    add(&mut bits, main[258 + index as usize])?;
+                    add(&mut bits, length[length_slot(len as usize).0])?;
+                }
             }
         }
-        None => {
+        Some(bits)
+    };
+    let header_bits = (level_lengths.len() * 4) as u64
+        + rle.iter()
+            .map(|&(symbol, extra_bits, _)| level_lengths[symbol] as u64 + extra_bits as u64)
+            .sum::<u64>();
+    let fresh_cost = token_cost(&main_lengths, &dist_lengths, &length_lengths)
+        .unwrap_or(u64::MAX)
+        + header_bits;
+    let reuse_cost = state
+        .prev_tables
+        .as_ref()
+        .and_then(|prev| token_cost(&prev.main, &prev.dist, &prev.length));
+    let (payload, payload_bits, tables_present) = match (state.prev_tables.as_ref(), reuse_cost) {
+        (Some(prev), Some(cost)) if cost < fresh_cost => {
+            let (payload, bits) = build_payload(&prev.main, &prev.dist, &prev.length, false);
+            (payload, bits, false)
+        }
+        _ => {
+            let (payload, bits) =
+                build_payload(&main_lengths, &dist_lengths, &length_lengths, true);
             state.prev_tables = Some(PrevTables {
                 main: main_lengths,
                 dist: dist_lengths,
                 length: length_lengths,
             });
-            (fresh_payload, fresh_bits, true)
+            (payload, bits, true)
         }
     };
     debug_assert!(payload_bits > 0);
