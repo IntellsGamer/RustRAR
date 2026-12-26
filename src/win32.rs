@@ -282,8 +282,10 @@ const HDM_GETITEMW: u32 = HDM_FIRST + 11;
 const NM_CUSTOMDRAW: u32 = 0xFFFF_FFF4; // -12
 const CDDS_PREPAINT: u32 = 0x0000_0001;
 const CDDS_ITEMPREPAINT: u32 = 0x0001_0001;
+const CDDS_ITEMPOSTPAINT: u32 = 0x0001_0002;
 const CDRF_DODEFAULT: isize = 0x0000_0000;
 const CDRF_NOTIFYITEMDRAW: isize = 0x0000_0020;
+const CDRF_NOTIFYPOSTPAINT: isize = 0x0000_0010;
 const CDRF_SKIPDEFAULT: isize = 0x0000_0004;
 const CDIS_HOT: u32 = 0x0000_0040;
 const CDIS_SELECTED: u32 = 0x0000_0001;
@@ -3072,6 +3074,21 @@ fn create_child_str(
             unsafe {
                 let _ = SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
             }
+            // Push/default buttons get the dark overpaint subclass
+            // (check/radio/group keep classic + ctlcolor text).
+            if style & 0x000F <= 1 {
+                unsafe {
+                    let prev = SetWindowLongPtrW(
+                        hwnd,
+                        GWLP_WNDPROC,
+                        dark_button_proc as *const () as isize,
+                    );
+                    if prev != 0 {
+                        ORIG_BUTTON_PROC
+                            .store(prev, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
         } else if matches!(class, "EDIT" | "COMBOBOX" | "LISTBOX" | "msctls_updown32") {
             // DarkMode_Explorer leaves combo/edit faces white; the
             // common-file-dialog sub-app has dark faces for these.
@@ -5605,6 +5622,85 @@ static ORIG_PROGRESS_PROC: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 static ORIG_TAB_PROC: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
+static ORIG_BUTTON_PROC: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+/// Dark push buttons: classic painting ignores the parent color
+/// brush (light face). Overpaint face, border and light text
+/// after the original paint; behavior/default handling untouched.
+unsafe extern "system" fn dark_button_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig = ORIG_BUTTON_PROC.load(std::sync::atomic::Ordering::Relaxed);
+    let result = if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+    if msg == WM_PAINT && dark_theme() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDC(hwnd: HWND) -> HDC;
+            fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+            fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+            fn DrawTextW(hdc: HDC, text: *const u16, count: i32, rc: *mut RECT, format: u32) -> i32;
+            fn IsWindowEnabled(hwnd: HWND) -> i32;
+            fn FrameRect(hdc: HDC, rc: *const RECT, brush: HBRUSH) -> i32;
+            fn DrawFocusRect(hdc: HDC, rc: *const RECT) -> i32;
+        }
+        let hdc = GetDC(hwnd);
+        if !hdc.is_invalid() {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let state = send(hwnd, 0x00F2, 0, 0); // BM_GETSTATE
+            let pushed = state & 0x0004 != 0;
+            let focused = state & 0x0008 != 0;
+            let face = if pushed { 0x0045_4545 } else { DARK_CTL };
+            let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(face) as *mut c_void));
+            let _ = FrameRect(hdc, &rc, HBRUSH(solid_brush(0x005A_5A5A) as *mut c_void));
+            let font = send(hwnd, 0x0031, 0, 0); // WM_GETFONT
+            if font != 0 {
+                let _ = SelectObject(hdc, HGDIOBJ(font as *mut c_void));
+            }
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let enabled = IsWindowEnabled(hwnd) != 0;
+            let _ = SetTextColor(
+                hdc,
+                COLORREF(if enabled { 0x00F0_F0F0 } else { 0x0080_8080 }),
+            );
+            let mut buf = [0u16; 128];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
+            if len > 0 {
+                let mut text_rc = rc;
+                if pushed {
+                    text_rc.left += 1;
+                    text_rc.top += 1;
+                }
+                let _ = DrawTextW(
+                    hdc,
+                    buf.as_ptr(),
+                    len,
+                    &mut text_rc,
+                    0x0001 | 0x0004 | 0x0020,
+                );
+            }
+            if focused {
+                let focus = RECT {
+                    left: rc.left + 3,
+                    top: rc.top + 3,
+                    right: rc.right - 3,
+                    bottom: rc.bottom - 3,
+                };
+                let _ = DrawFocusRect(hdc, &focus);
+            }
+            let _ = ReleaseDC(hwnd, hdc);
+        }
+    }
+    result
+}
 static ORIG_HEADER_PROC: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 /// Dark tab strip / list header: erase with the dark face instead
@@ -5981,15 +6077,68 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
             // toolbar. NMTBCUSTOMDRAW clrText follows NMCUSTOMDRAW.
             let cd = &*(lparam as *const NmCustomDraw);
             match cd.draw_stage {
-                CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW,
+                CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT,
                 CDDS_ITEMPREPAINT => {
                     if dark_theme() {
                         let base = lparam as *mut u8;
                         let clr = base.add(std::mem::size_of::<NmCustomDraw>()) as *mut u32;
                         let disabled = cd.item_state & CDIS_DISABLED != 0;
                         *clr = if disabled { 0x0080_8080 } else { 0x00F0_F0F0 };
-                        *clr.add(1) = 0x00FF_FFFF; // clrTextHighlight
-                        *clr.add(2) = DARK_DLG; // clrBtnFace
+                        *clr.add(1) = DARK_DLG; // clrBtnFace
+                        *clr.add(2) = DARK_CTL; // clrBtnHighlight
+                    }
+                    return CDRF_NOTIFYPOSTPAINT;
+                }
+                CDDS_ITEMPOSTPAINT => {
+                    // clrText is ignored by both themed and classic
+                    // toolbar painting here; redraw the label light
+                    // over the dark-painted black one.
+                    if dark_theme() {
+                        if let Some((_, _, label)) = TOOLBAR_BUTTONS
+                            .iter()
+                            .find(|(_, id, _)| *id as usize == cd.item_spec)
+                        {
+                            let text_h = scale(16, (*app).dpi);
+                            let area = RECT {
+                                left: cd.rc.left,
+                                top: cd.rc.bottom - text_h,
+                                right: cd.rc.right,
+                                bottom: cd.rc.bottom,
+                            };
+                            let _ = FillRect(
+                                cd.hdc,
+                                &area,
+                                HBRUSH(solid_brush(DARK_DLG) as *mut c_void),
+                            );
+                            if !(*app).font.is_invalid() {
+                                let _ = SelectObject(cd.hdc, (*app).font);
+                            }
+                            let _ = SetBkMode(cd.hdc, TRANSPARENT);
+                            let disabled = cd.item_state & CDIS_DISABLED != 0;
+                            let _ = SetTextColor(
+                                cd.hdc,
+                                COLORREF(if disabled { 0x0080_8080 } else { 0x00F0_F0F0 }),
+                            );
+                            #[link(name = "user32")]
+                            extern "system" {
+                                fn DrawTextW(
+                                    hdc: HDC,
+                                    text: *const u16,
+                                    count: i32,
+                                    rc: *mut RECT,
+                                    format: u32,
+                                ) -> i32;
+                            }
+                            let text = wide(label);
+                            let mut rc = area;
+                            let _ = DrawTextW(
+                                cd.hdc,
+                                text.as_ptr(),
+                                -1,
+                                &mut rc,
+                                0x0001 | 0x0004 | 0x0020,
+                            );
+                        }
                     }
                     return CDRF_DODEFAULT;
                 }
