@@ -816,7 +816,7 @@ impl<'a> MatchFinder<'a> {
         // Head table sized to the segment: a fixed 2 MiB table
         // memset per small file dominated small-file archiving.
         let indexed = prev_base + (data.len() - hist_len);
-        let hash_bits = (indexed.max(2).ilog2()).clamp(10, 13);
+        let hash_bits = (indexed.max(2).ilog2()).clamp(10, 15);
         Self {
             data,
             head: vec![-1; 1 << hash_bits],
