@@ -218,7 +218,10 @@ jobs:
           [ComImport, Guid("a88826f8-186f-4987-aade-ea0cef8fbfe8"),
            InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
           public interface IEnumExplorerCommand {
-            [PreserveSig] int Next(uint celt, [Out] IntPtr[] elt, out uint fetched);
+            // out IntPtr, not IntPtr[]: .NET marshals arrays to COM
+            // as SAFEARRAY by default, and the DLL writing the
+            // command pointer into the SAFEARRAY header AVs.
+            [PreserveSig] int Next(uint celt, out IntPtr elt, out uint fetched);
             [PreserveSig] int Skip(uint celt);
             [PreserveSig] int Reset();
             [PreserveSig] int Clone(out IntPtr e);
@@ -257,10 +260,10 @@ jobs:
               var en = (IEnumExplorerCommand)Marshal.GetObjectForIUnknown(ep);
               int n = 0;
               while (true) {
-                var arr = new IntPtr[1]; uint fetched;
-                hr = en.Next(1, arr, out fetched);
+                IntPtr one; uint fetched;
+                hr = en.Next(1, out one, out fetched);
                 if (fetched == 0) break;
-                var sub = (IExplorerCommand)Marshal.GetObjectForIUnknown(arr[0]);
+                var sub = (IExplorerCommand)Marshal.GetObjectForIUnknown(one);
                 IntPtr st; int shr = sub.GetTitle(IntPtr.Zero, out st);
                 if (shr != 0) return "sub GetTitle hr=" + shr;
                 Marshal.FreeCoTaskMem(st);
