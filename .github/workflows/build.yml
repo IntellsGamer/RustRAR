@@ -234,10 +234,16 @@ jobs:
               th.Start(); th.Join();
               return result;
             }
+            [DllImport("ole32.dll")]
+            static extern int CoCreateInstance(ref Guid clsid, IntPtr outer,
+              uint ctx, ref Guid iid, out IntPtr ppv);
             static string RunSta() {
-              var t = Type.GetTypeFromCLSID(
-                new Guid("b7e1c4a2-5d3f-4a9b-8e6c-1f2d3a4b5c6d"), true);
-              var root = (IExplorerCommand)Activator.CreateInstance(t);
+              var clsid = new Guid("b7e1c4a2-5d3f-4a9b-8e6c-1f2d3a4b5c6d");
+              var iid = new Guid("a88826f8-186f-4987-a427-87dd1fa8388c");
+              IntPtr ppv;
+              int chr = CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out ppv);
+              if (chr != 0) return "CoCreate hr=0x" + chr.ToString("X8");
+              var root = (IExplorerCommand)Marshal.GetObjectForIUnknown(ppv);
               IntPtr title; int hr = root.GetTitle(IntPtr.Zero, out title);
               if (hr != 0) return "GetTitle hr=" + hr;
               string s = Marshal.PtrToStringUni(title);
