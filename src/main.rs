@@ -11031,10 +11031,11 @@ fn rar_extract(
                 false,
             ),
         };
+        let link_entry = link_targets.get(&name);
         // Direct-extract target computed once (was target_for
         // twice per file: condition + unwrap).
         let direct_target = if !is_dir
-            && !link_targets.get(&name).is_some_and(|(_, hard)| *hard)
+            && !link_entry.is_some_and(|(_, hard)| *hard)
             && full_mode & 0o170000 != 0o120000
         {
             target_for(dest, &name, keep_paths, false)
@@ -11068,11 +11069,11 @@ fn rar_extract(
                 Ok(a) => archive = Some(a),
                 Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
             }
-        } else if link_targets.get(&name).is_some_and(|(_, hard)| *hard) {
+        } else if link_entry.is_some_and(|(_, hard)| *hard) {
             // Hard-link entry (RAR5 redirection type 4): recreate
             // the link to the already-extracted source entry; the
             // stored data area is empty, so just skip it.
-            let link = link_targets.get(&name).map(|(t, _)| t.clone()).unwrap_or_default();
+            let link = link_entry.map(|(t, _)| t.clone()).unwrap_or_default();
             match header.skip() {
                 Ok(a) => archive = Some(a),
                 Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
@@ -11100,7 +11101,7 @@ fn rar_extract(
             // or the stored bytes (small, hard-capped; a huge stored
             // "symlink" is never loaded into RAM).
             const SYMLINK_CAP: u64 = 64 * 1024;
-            let known_link = link_targets.get(&name).map(|(t, _)| t.clone());
+            let known_link = link_entry.map(|(t, _)| t.clone());
             let stored: io::Result<Option<Vec<u8>>> = if known_link.is_some() {
                 match header.skip() {
                     Ok(a) => { archive = Some(a); Ok(None) }
