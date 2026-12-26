@@ -18040,6 +18040,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 let ordered_ref = &ordered;
                 handles.push(scope.spawn(move || -> io::Result<Vec<(usize, PreEntry)>> {
                     let mut out = Vec::new();
+                    let mut enc_state = rar5_compress::EncoderState::new();
                     for i in mine {
                         let entry = ordered_ref[i];
                         let name = normalize_entry_name(entry.name.trim_end_matches('/'));
@@ -18070,11 +18071,13 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                                 crc: 0xFFFF_FFFF,
                                 read: 0,
                             };
-                            let packed = rar5_compress::compress_stream(
+                            enc_state.reset();
+                            let packed = rar5_compress::compress_stream_state(
                                 &mut source,
                                 &mut spool_out,
                                 method_v,
                                 window_v,
+                                &mut enc_state,
                             )
                             .map(|v| {
                                 crc = source.crc ^ 0xFFFF_FFFF;

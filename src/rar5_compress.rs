@@ -126,6 +126,8 @@ pub struct EncoderState {
     history: Vec<u8>,
     old_dist: [usize; 4],
     last_len: usize,
+    /// Reused match-finder head table (scratch, not decoder state).
+    head_scratch: Vec<i32>,
 }
 
 impl EncoderState {
@@ -862,7 +864,7 @@ struct MatchFinder<'a> {
 }
 
 impl<'a> MatchFinder<'a> {
-    fn new(data: Seg<'a>, window: usize, chain_limit: usize, hist_len: usize) -> Self {
+    fn new(data: Seg<'a>, window: usize, chain_limit: usize, hist_len: usize, mut head: Vec<i32>) -> Self {
         debug_assert!(hist_len <= data.len());
         let hist_step = hist_len.div_ceil(HISTORY_INDEX_CAP).max(1);
         let prev_base = hist_len.div_ceil(hist_step);
@@ -870,9 +872,11 @@ impl<'a> MatchFinder<'a> {
         // memset per small file dominated small-file archiving.
         let indexed = prev_base + (data.len() - hist_len);
         let hash_bits = (indexed.max(2).ilog2()).clamp(10, 13);
+        head.clear();
+        head.resize(1 << hash_bits, -1);
         Self {
             data,
-            head: vec![-1; 1 << hash_bits],
+            head,
             // Chain-1 (method 3) never follows prev links, so the
             // per-position table is pure memset: skip it entirely.
             prev: if chain_limit <= 1 {
@@ -998,7 +1002,8 @@ fn tokenize(
         4 => (256, true, 1),
         _ => (1024, true, 1),
     };
-    let mut finder = MatchFinder::new(segment, window, chain_limit, start);
+    let head = std::mem::take(&mut state.head_scratch);
+    let mut finder = MatchFinder::new(segment, window, chain_limit, start, head);
     for pos in (0..start).step_by(finder.hist_step) {
         finder.insert(pos);
     }
@@ -1105,6 +1110,7 @@ fn tokenize(
             pos += 1;
         }
     }
+    state.head_scratch = finder.head;
     tokens
 }
 
