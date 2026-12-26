@@ -955,9 +955,7 @@ impl<'a> MatchFinder<'a> {
             // Quick reject on the byte that would extend the best match.
             if best.0 == 0 || (best.0 < max_len && self.data.byte(cand + best.0) == self.data.byte(pos + best.0)) {
                 let len = match_length(self.data, cand, pos, max_len);
-                if len > best.0
-                    && len >= 2 + length_bonus(dist) + (self.hist_len > 0 && dist > 8192) as usize
-                {
+                if len > best.0 && len >= 2 + length_bonus(dist) {
                     best = (len, dist);
                     // Nice length: searching deeper rarely pays.
                     if len >= max_len || len >= 16 {
