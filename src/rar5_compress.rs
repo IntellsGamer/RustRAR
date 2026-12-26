@@ -146,7 +146,7 @@ impl EncoderState {
 const FILTER_SEGMENT: usize = 256 * 1024;
 /// Segments smaller than this are never filtered (record and
 /// table overhead cannot pay off reliably).
-const FILTER_MIN_SEGMENT: usize = 32 * 1024;
+const FILTER_MIN_SEGMENT: usize = 64 * 1024;
 /// Decoder cancels filter blocks longer than this; segments are
 /// far below it.
 const FILTER_MAX_BLOCK: usize = 0x40_0000;
