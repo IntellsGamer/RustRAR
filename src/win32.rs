@@ -5663,7 +5663,7 @@ unsafe extern "system" fn dark_button_proc(
             let _ = FrameRect(hdc, &rc, HBRUSH(solid_brush(0x005A_5A5A) as *mut c_void));
             let font = send(hwnd, 0x0031, 0, 0); // WM_GETFONT
             if font != 0 {
-                let _ = SelectObject(hdc, HGDIOBJ(font as *mut c_void));
+                let _ = SelectObject(hdc, HFONT(font as *mut c_void));
             }
             let _ = SetBkMode(hdc, TRANSPARENT);
             let enabled = IsWindowEnabled(hwnd) != 0;
