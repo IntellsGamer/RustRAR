@@ -148,6 +148,15 @@ Var PrevDefault
 ; uninstall deleted RustRAR.Archive but left .zip/.rar/.7z defaults
 ; dangling at it, breaking double-click after uninstall.
 !macro UnregisterExt EXT
+  ; Delete HKLM explicitly: DeleteRegKey HKCR removes the HKCU copy
+  ; first when the per-user hide key exists, leaving HKLM behind.
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Open"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Test"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Convert"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR"
   DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open"
   DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere"
   DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo"
@@ -407,6 +416,11 @@ Section "Uninstall"
   !insertmacro UnregisterExt "txz"
   !insertmacro UnregisterExt "tzst"
 
+  DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR.AddToZip"
+  DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR.AddDialog"
+  DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR.AddToZip"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR"
   DeleteRegKey HKCR "*\shell\RustRAR.AddToZip"
   DeleteRegKey HKCR "*\shell\RustRAR.AddDialog"
   DeleteRegKey HKCR "*\shell\RustRAR"
