@@ -653,7 +653,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
     }
     // Every table needs at least two coded symbols for a complete code.
     let ensure_two = |freq: &mut [u64]| {
-        if freq.iter().filter(|&&f| f > 0).count() < 2 {
+        while freq.iter().filter(|&&f| f > 0).count() < 2 {
             for f in freq.iter_mut() {
                 if *f == 0 {
                     *f = 1;
