@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Gdi::{
     DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetSysColor, InvalidateRect, ReleaseDC,
     ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor,
     UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE, COLOR_WINDOWTEXT,
-    DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
+    DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HPEN, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
@@ -3088,6 +3088,18 @@ fn create_child_str(
                             .store(prev, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+            } else {
+                unsafe {
+                    let prev = SetWindowLongPtrW(
+                        hwnd,
+                        GWLP_WNDPROC,
+                        dark_check_proc as *const () as isize,
+                    );
+                    if prev != 0 {
+                        ORIG_CHECK_PROC
+                            .store(prev, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
         } else if matches!(class, "EDIT" | "COMBOBOX" | "LISTBOX" | "msctls_updown32") {
             // DarkMode_Explorer leaves combo/edit faces white; the
@@ -5701,6 +5713,132 @@ unsafe extern "system" fn dark_button_proc(
     }
     result
 }
+static ORIG_CHECK_PROC: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+/// Dark check/radio/group: classic glyphs and group borders paint
+/// white/bright. Overpaint glyph and border dark; text already
+/// light via the parent color handler.
+unsafe extern "system" fn dark_check_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig = ORIG_CHECK_PROC.load(std::sync::atomic::Ordering::Relaxed);
+    let result = if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+    if msg == WM_PAINT && dark_theme() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDC(hwnd: HWND) -> HDC;
+            fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+            fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+            fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+            fn DrawTextW(hdc: HDC, text: *const u16, count: i32, rc: *mut RECT, format: u32) -> i32;
+            fn FrameRect(hdc: HDC, rc: *const RECT, brush: HBRUSH) -> i32;
+            fn IsWindowEnabled(hwnd: HWND) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn Ellipse(hdc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32;
+            fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+            fn DeleteObject(obj: isize) -> i32;
+            fn MoveToEx(hdc: HDC, x: i32, y: i32, pt: *mut c_void) -> i32;
+            fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
+        }
+        let hdc = GetDC(hwnd);
+        if !hdc.is_invalid() {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let style = GetWindowLongPtrW(hwnd, -16) as u32; // GWL_STYLE
+            let kind = style & 0x000F;
+            let checked = send(hwnd, 0x00F0, 0, 0) == 1; // BM_GETCHECK
+            let enabled = IsWindowEnabled(hwnd) != 0;
+            let glyph_fg = if enabled { 0x00F0_F0F0 } else { 0x0080_8080 };
+            if kind == 7 {
+                // Group box: dark border, title over the top edge.
+                let frame = RECT {
+                    left: rc.left,
+                    top: rc.top + 7,
+                    right: rc.right,
+                    bottom: rc.bottom,
+                };
+                let _ = FrameRect(hdc, &frame, HBRUSH(solid_brush(0x0044_4444) as *mut c_void));
+                let mut buf = [0u16; 128];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
+                if len > 0 {
+                    let font = send(hwnd, 0x0031, 0, 0);
+                    if font != 0 {
+                        let _ = SelectObject(hdc, HFONT(font as *mut c_void));
+                    }
+                    let title_bg = RECT {
+                        left: rc.left + 6,
+                        top: rc.top,
+                        right: rc.left + 6 + len as i32 * 8,
+                        bottom: rc.top + 14,
+                    };
+                    let _ = FillRect(hdc, &title_bg, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
+                    let _ = SetBkMode(hdc, TRANSPARENT);
+                    let _ = SetTextColor(hdc, COLORREF(glyph_fg));
+                    let mut text_rc = RECT {
+                        left: rc.left + 8,
+                        top: rc.top,
+                        right: rc.right,
+                        bottom: rc.top + 14,
+                    };
+                    let _ = DrawTextW(hdc, buf.as_ptr(), len, &mut text_rc, 0x0000 | 0x0020);
+                }
+            } else {
+                let cy = (rc.top + rc.bottom) / 2;
+                let glyph = RECT {
+                    left: rc.left,
+                    top: cy - 6,
+                    right: rc.left + 13,
+                    bottom: cy + 7,
+                };
+                let _ = FillRect(hdc, &glyph, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
+                let pen = CreatePen(0, 1, 0x0066_6666);
+                let old_pen = SelectObject(hdc, HPEN(pen as *mut c_void));
+                let brush = solid_brush(DARK_CTL);
+                let old_brush = SelectObject(hdc, HBRUSH(brush as *mut c_void));
+                if kind == 4 || kind == 9 {
+                    let _ = Ellipse(hdc, glyph.left, glyph.top, glyph.right, glyph.bottom);
+                    if checked {
+                        let dot = solid_brush(glyph_fg);
+                        let _ = SelectObject(hdc, HBRUSH(dot as *mut c_void));
+                        let _ = Ellipse(hdc, glyph.left + 4, glyph.top + 4, glyph.right - 4, glyph.bottom - 4);
+                    }
+                } else {
+                    let _ = FrameRect(hdc, &glyph, HBRUSH(solid_brush(0x0066_6666) as *mut c_void));
+                    let inner = RECT {
+                        left: glyph.left + 1,
+                        top: glyph.top + 1,
+                        right: glyph.right - 1,
+                        bottom: glyph.bottom - 1,
+                    };
+                    let _ = FillRect(hdc, &inner, HBRUSH(solid_brush(DARK_CTL) as *mut c_void));
+                    if checked {
+                        let check_pen = CreatePen(0, 2, glyph_fg);
+                        let _ = SelectObject(hdc, HPEN(check_pen as *mut c_void));
+                        let _ = MoveToEx(hdc, glyph.left + 3, cy, std::ptr::null_mut());
+                        let _ = LineTo(hdc, glyph.left + 5, cy + 3);
+                        let _ = LineTo(hdc, glyph.left + 10, cy - 3);
+                        let _ = DeleteObject(check_pen);
+                    }
+                }
+                let _ = SelectObject(hdc, old_pen);
+                let _ = SelectObject(hdc, old_brush);
+                let _ = DeleteObject(pen);
+            }
+            let _ = ReleaseDC(hwnd, hdc);
+        }
+    }
+    result
+}
 static ORIG_HEADER_PROC: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 /// Dark tab strip / list header: erase with the dark face instead
@@ -5728,7 +5866,33 @@ unsafe extern "system" fn tab_subclass_proc(
     };
     if msg == WM_PAINT && dark_theme() {
         // Themed frame around the strip paints white; cover the
-        // outer edge and bottom line with the dialog face.
+        // outer edge, bottom line and area below the tab row.
+        #[link(name = "user32")]
+        extern "system" {
+            fn SendMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
+        }
+        let mut item_rc = RECT::default();
+        let has_item = SendMessageW(hwnd, 0x130A, 0, &mut item_rc as *mut RECT as isize) != 0;
+        if has_item {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetDC(hwnd: HWND) -> HDC;
+                fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+            }
+            let hdc = GetDC(hwnd);
+            if !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let below = RECT {
+                    left: rc.left,
+                    top: item_rc.bottom,
+                    right: rc.right,
+                    bottom: rc.bottom,
+                };
+                let _ = FillRect(hdc, &below, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
+                let _ = ReleaseDC(hwnd, hdc);
+            }
+        }
         #[link(name = "user32")]
         extern "system" {
             fn GetDC(hwnd: HWND) -> HDC;
