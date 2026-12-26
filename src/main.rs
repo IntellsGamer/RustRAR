@@ -18019,7 +18019,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             .filter(|(_, e)| !e.is_dir && e.link_target.is_none() && e.hard_link.is_none())
             .map(|(i, _)| i)
             .collect();
-        let workers = threads().min((jobs.len() / 25).max(1));
+        let workers = threads().min((jobs.len() / 1000).max(1));
         // Hoisted once: per-file env lookups and CRC table
         // rebuilds were pure overhead in every worker job.
         let method_v = rar_method();
