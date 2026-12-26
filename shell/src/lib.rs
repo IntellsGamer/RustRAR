@@ -118,13 +118,22 @@ mod imp {
     ];
 
     fn archive_stem(path: &std::path::Path) -> String {
+        // Never slice by indices from a lowercased copy: Unicode
+        // lowercasing changes byte lengths, and a panic here aborts
+        // Explorer. Suffixes are ASCII, so compare ASCII-insensitively
+        // on the original and strip by char count.
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let lower = name.to_lowercase();
         for suf in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"] {
-            if lower.ends_with(suf) { return name[..name.len() - suf.len()].to_string(); }
+            if name.len() > suf.len()
+                && name[name.len() - suf.len()..].eq_ignore_ascii_case(suf)
+            {
+                return name[..name.len() - suf.len()].to_string();
+            }
         }
-        if let Some(i) = lower.find(".part") {
-            if lower[i..].ends_with(".rar") { return name[..i].to_string(); }
+        if name.to_ascii_lowercase().ends_with(".rar") {
+            if let Some(i) = name.to_ascii_lowercase().find(".part") {
+                return name[..i].to_string();
+            }
         }
         path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
     }
@@ -194,7 +203,7 @@ mod imp {
         out
     }
 
-    fn is_archive(path: &std::path::Path) -> bool {
+    fn is_archive_ext(path: &std::path::Path) -> bool {
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
         // Keep in sync with the installer's extension set (flat verbs,
         // cascade verb, OpenWithProgids, Capabilities).
@@ -203,7 +212,12 @@ mod imp {
          ".001", ".tbz2", ".txz", ".tzst"]
             .iter()
             .any(|ext| name.ends_with(ext))
-            || (name.ends_with(".exe") && is_sfx(path))
+    }
+
+    fn is_archive(path: &std::path::Path) -> bool {
+        is_archive_ext(path)
+            || (path.file_name().unwrap_or_default().to_string_lossy()
+                .to_lowercase().ends_with(".exe") && is_sfx(path))
     }
 
     /// SFX exe: contains ZIP EOCD or RAR signature in tail/head scan.
@@ -260,7 +274,7 @@ mod imp {
         fn GetCanonicalName(&self) -> Result<GUID> {
             Ok(self.kind.canonical())
         }
-        fn GetState(&self, array: Option<&IShellItemArray>, _slow: BOOL) -> Result<u32> {
+        fn GetState(&self, array: Option<&IShellItemArray>, slow: BOOL) -> Result<u32> {
             if self.kind == Kind::Root && !shell_setting("CascadedMenus") {
                 return Ok(ECS_HIDDEN.0 as u32);
             }
@@ -270,7 +284,12 @@ mod imp {
             if self.kind.archive_only() {
                 let paths = selection_paths(array);
                 // Mixed selection: show if any archive present.
-                if paths.is_empty() || !paths.iter().any(|p| is_archive(p)) {
+                // Fast call (fOkToBeSlow false): extension check
+                // only, never the 1 MiB SFX content scan per item.
+                let any = paths.iter().any(|p| {
+                    if slow.as_bool() { is_archive(p) } else { is_archive_ext(p) }
+                });
+                if paths.is_empty() || !any {
                     return Ok(ECS_HIDDEN.0 as u32);
                 }
             }
@@ -368,6 +387,9 @@ mod imp {
             pelt: *mut Option<IExplorerCommand>,
             pceltfetched: *mut u32,
         ) -> HRESULT {
+            if pelt.is_null() {
+                return E_POINTER;
+            }
             let mut fetched = 0u32;
             while fetched < celt {
                 let i = self.index.get();
@@ -439,7 +461,9 @@ mod imp {
             if flock.as_bool() {
                 OBJECTS.fetch_add(1, Ordering::SeqCst);
             } else {
-                OBJECTS.fetch_sub(1, Ordering::SeqCst);
+                let _ = OBJECTS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    Some(n.saturating_sub(1))
+                });
             }
             Ok(())
         }
