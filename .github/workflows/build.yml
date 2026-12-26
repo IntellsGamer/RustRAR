@@ -203,7 +203,7 @@ jobs:
           Add-Type -TypeDefinition @'
           using System;
           using System.Runtime.InteropServices;
-          [ComImport, Guid("d949ce54-6844-4cae-9159-c8e346a3b76d"),
+          [ComImport, Guid("a08ce4d0-fa25-44ab-b57c-c7b1c323e0b9"),
            InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
           public interface IExplorerCommand {
             [PreserveSig] int GetTitle(IntPtr psi, out IntPtr name);
@@ -215,7 +215,7 @@ jobs:
             [PreserveSig] int GetFlags(out uint flags);
             [PreserveSig] int EnumSubCommands(out IntPtr e);
           }
-          [ComImport, Guid("a88826f7-186f-4987-a427-87dd1fa8388c"),
+          [ComImport, Guid("a88826f8-186f-4987-aade-ea0cef8fbfe8"),
            InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
           public interface IEnumExplorerCommand {
             [PreserveSig] int Next(uint celt, [Out] IntPtr[] elt, out uint fetched);
@@ -239,7 +239,7 @@ jobs:
               uint ctx, ref Guid iid, out IntPtr ppv);
             static string RunSta() {
               var clsid = new Guid("b7e1c4a2-5d3f-4a9b-8e6c-1f2d3a4b5c6d");
-              var iid = new Guid("d949ce54-6844-4cae-9159-c8e346a3b76d");
+              var iid = new Guid("a08ce4d0-fa25-44ab-b57c-c7b1c323e0b9");
               IntPtr ppv;
               int chr = CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out ppv);
               if (chr != 0) return "CoCreate hr=0x" + chr.ToString("X8");
