@@ -121,11 +121,25 @@ enum Token {
 /// Decoder-visible encoder state: dictionary tail plus repeat
 /// state. Reset for a new solid group; carried across files in a
 /// solid chain exactly as the decoder carries it.
+/// Previous block's Huffman code lengths, for table reuse
+/// (block flag bit 7 clear). The decoder keeps the last tables
+/// across blocks and across solid files; re-emitting them per
+/// tiny solid file cost ~25-35 bytes/file and was essentially
+/// the whole solid ratio gap vs the original (150,049 vs
+/// 109,395 on 2,000 small files, benchmark 2026-12-26).
+#[derive(Clone)]
+struct PrevTables {
+    main: Vec<u8>,
+    dist: Vec<u8>,
+    length: Vec<u8>,
+}
+
 #[derive(Clone, Default)]
 pub struct EncoderState {
     history: Vec<u8>,
     old_dist: [usize; 4],
     last_len: usize,
+    prev_tables: Option<PrevTables>,
     /// Reused match-finder head table (scratch, not decoder state).
     head_scratch: Vec<i32>,
 }
@@ -138,6 +152,7 @@ impl EncoderState {
         self.history.clear();
         self.old_dist = [0; 4];
         self.last_len = 0;
+        self.prev_tables = None;
     }
     fn insert_dist(&mut self, dist: usize) {
         self.old_dist = [dist, self.old_dist[0], self.old_dist[1], self.old_dist[2]];
@@ -628,7 +643,7 @@ fn rle_lengths(lengths: &[u8]) -> Vec<(usize, u32, u32)> {
     tokens
 }
 
-fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
+fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mut Vec<u8>) {
     // Frequencies.
     let mut main_freq = [0u64; MAIN_SYMBOLS];
     let mut dist_freq = [0u64; DIST_SYMBOLS];
@@ -686,19 +701,28 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
     // Cap at 14 so no level length needs the 15 escape in the nibbles.
     let level_lengths = huffman_lengths(&level_freq, 14);
     let level_codes = canonical_codes(&level_lengths);
-    let main_codes = canonical_codes(&main_lengths);
-    let dist_codes = canonical_codes(&dist_lengths);
-    let length_codes = canonical_codes(&length_lengths);
 
-    let mut bw = BitWriter::new();
-    for &len in &level_lengths {
-        bw.write_bits(len as u32, 4);
-    }
-    for &(symbol, extra_bits, extra) in &rle {
-        let (code, len) = level_codes[symbol];
-        bw.write_bits(code, len as u32);
-        bw.write_bits(extra, extra_bits);
-    }
+    // Payload writer for a given table set; header included only
+    // when fresh tables are emitted.
+    let build_payload = |main_lengths: &[u8],
+                         dist_lengths: &[u8],
+                         length_lengths: &[u8],
+                         with_header: bool|
+     -> (Vec<u8>, usize) {
+        let main_codes = canonical_codes(main_lengths);
+        let dist_codes = canonical_codes(dist_lengths);
+        let length_codes = canonical_codes(length_lengths);
+        let mut bw = BitWriter::new();
+        if with_header {
+            for &len in &level_lengths {
+                bw.write_bits(len as u32, 4);
+            }
+            for &(symbol, extra_bits, extra) in &rle {
+                let (code, len) = level_codes[symbol];
+                bw.write_bits(code, len as u32);
+                bw.write_bits(extra, extra_bits);
+            }
+        }
     // Filter record field: 2 bits give byte count minus 1, then
     // that many bytes little-endian, each byte 8 raw bits.
     let write_filter_field = |bw: &mut BitWriter, value: usize| {
@@ -764,7 +788,53 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
             }
         }
     }
-    let (payload, payload_bits) = bw.finish();
+        bw.finish()
+    };
+    let (fresh_payload, fresh_bits) =
+        build_payload(&main_lengths, &dist_lengths, &length_lengths, true);
+    // Table reuse trial: previous tables, no header, flag bit 7
+    // clear. Only when every symbol this block uses is coded in
+    // the previous tables (nonzero length). Keep the smaller.
+    let reusable = state.prev_tables.as_ref().filter(|prev| {
+        tokens.iter().all(|token| match *token {
+            Token::Literal(b) => prev.main[b as usize] > 0,
+            Token::Filter { .. } => prev.main[256] > 0,
+            Token::Match { len, dist } => {
+                let encoder_len = len as usize - length_bonus(dist as usize);
+                prev.main[262 + length_slot(encoder_len).0] > 0
+                    && prev.dist[distance_slot(dist as usize).0] > 0
+            }
+            Token::RepeatLast => prev.main[257] > 0,
+            Token::RepeatDist { index, len } => {
+                prev.main[258 + index as usize] > 0
+                    && prev.length[length_slot(len as usize).0] > 0
+            }
+        })
+    });
+    let (payload, payload_bits, tables_present) = match reusable {
+        Some(prev) => {
+            let (reuse_payload, reuse_bits) =
+                build_payload(&prev.main, &prev.dist, &prev.length, false);
+            if reuse_payload.len() < fresh_payload.len() {
+                (reuse_payload, reuse_bits, false)
+            } else {
+                state.prev_tables = Some(PrevTables {
+                    main: main_lengths,
+                    dist: dist_lengths,
+                    length: length_lengths,
+                });
+                (fresh_payload, fresh_bits, true)
+            }
+        }
+        None => {
+            state.prev_tables = Some(PrevTables {
+                main: main_lengths,
+                dist: dist_lengths,
+                length: length_lengths,
+            });
+            (fresh_payload, fresh_bits, true)
+        }
+    };
     debug_assert!(payload_bits > 0);
     let num_size_bytes = if payload.len() <= 0xFF {
         0
@@ -776,7 +846,7 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
     let flags = ((payload_bits - 1) & 7) as u8
         | (num_size_bytes << 3)
         | if last { 0x40 } else { 0 }
-        | 0x80; // tables present
+        | if tables_present { 0x80 } else { 0 };
     let size_bytes = (payload.len() as u32).to_le_bytes();
     let mut checksum = 0x5Au8 ^ flags;
     for &b in &size_bytes[..num_size_bytes as usize + 1] {
@@ -1352,7 +1422,7 @@ fn write_block<W: Write>(
             None => tokens,
         };
         let mut block = Vec::new();
-        encode_block(&tokens, last, &mut block);
+        encode_block(&tokens, last, trial_state, &mut block);
         block
     };
     let plan = if method >= 3 {
@@ -1368,6 +1438,7 @@ fn write_block<W: Write>(
                 history: Vec::new(),
                 old_dist: s.old_dist,
                 last_len: s.last_len,
+                prev_tables: s.prev_tables.clone(),
                 head_scratch: Vec::new(),
             };
             let mut plain_state = light(state);
@@ -1377,11 +1448,13 @@ fn write_block<W: Write>(
             if filtered_block.len() < plain_block.len() {
                 state.old_dist = filtered_state.old_dist;
                 state.last_len = filtered_state.last_len;
+                state.prev_tables = filtered_state.prev_tables;
                 writer.write_all(&filtered_block)?;
                 Ok((filtered_block.len() as u64, Some(transformed)))
             } else {
                 state.old_dist = plain_state.old_dist;
                 state.last_len = plain_state.last_len;
+                state.prev_tables = plain_state.prev_tables;
                 writer.write_all(&plain_block)?;
                 Ok((plain_block.len() as u64, None))
             }
