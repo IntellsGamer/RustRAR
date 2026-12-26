@@ -219,6 +219,16 @@ jobs:
           }
           public static class ComProbe {
             public static string Run() {
+              string result = null;
+              var th = new System.Threading.Thread(() => {
+                try { result = RunSta(); }
+                catch (Exception ex) { result = "EX " + ex.Message; }
+              });
+              th.SetApartmentState(System.Threading.ApartmentState.STA);
+              th.Start(); th.Join();
+              return result;
+            }
+            static string RunSta() {
               var t = Type.GetTypeFromCLSID(
                 new Guid("b7e1c4a2-5d3f-4a9b-8e6c-1f2d3a4b5c6d"), true);
               var root = (IExplorerCommand)Activator.CreateInstance(t);

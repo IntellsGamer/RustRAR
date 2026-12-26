@@ -265,7 +265,7 @@ mod imp {
             if shell_setting("MenuIcons") {
                 alloc_pwstr(&format!("{},0", exe_path().display()))
             } else {
-                alloc_pwstr("")
+                Err(Error::from_hresult(HRESULT(0x80004001u32 as i32))) // E_NOTIMPL
             }
         }
         fn GetToolTip(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
