@@ -156,8 +156,15 @@ Var PrevDefault
   DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Convert"
   DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR"
   DeleteRegKey HKCR "RustRAR.${EXT}"
-  ; Settings-created per-user ProgId/default (HKCU classes)
+  ; Settings-created per-user ProgId/default (HKCU classes), plus
+  ; per-user flat-verb hide/full keys (cascaded-menus toggle).
   DeleteRegKey HKCU "Software\Classes\RustRAR.${EXT}"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Open"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Test"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Convert"
   ReadRegStr $PrevDefault HKCU "Software\Classes\.${EXT}" ""
   StrCmp $PrevDefault "RustRAR.${EXT}" 0 +2
   DeleteRegValue HKCU "Software\Classes\.${EXT}" ""
@@ -405,6 +412,10 @@ Section "Uninstall"
   DeleteRegKey HKCR "*\shell\RustRAR"
   DeleteRegKey HKCR "*\shellex\ContextMenuHandlers\RustRAR"
   DeleteRegKey HKCR "Directory\shell\RustRAR.AddToZip"
+  DeleteRegKey HKCU "Software\Classes\*\shell\RustRAR.AddToZip"
+  DeleteRegKey HKCU "Software\Classes\*\shell\RustRAR.AddDialog"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\RustRAR.AddToZip"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\RustRAR.AddDialog"
   DeleteRegKey HKCR "Directory\shell\RustRAR"
   DeleteRegKey HKCR "Directory\Background\shell\RustRAR"
   DeleteRegKey HKCR "Drive\shell\RustRAR"
