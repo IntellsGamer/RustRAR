@@ -140,6 +140,11 @@ pub struct EncoderState {
     old_dist: [usize; 4],
     last_len: usize,
     prev_tables: Option<PrevTables>,
+    /// True when this state carries across files (solid chain):
+    /// only then do full-alphabet tables pay off. Non-solid
+    /// small files regressed 289,352 -> 320,606 with them
+    /// (benchmark 2026-12-26), solid improved 147,979 -> 114,771.
+    pub solid_chain: bool,
     /// Reused match-finder head table (scratch, not decoder state).
     head_scratch: Vec<i32>,
 }
@@ -684,7 +689,7 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
     // (benchmark 2026-12-26: 150,049 -> 147,979 only). A
     // full-alphabet table costs a little on the first file and
     // makes every following solid file headerless.
-    if tokens.len() < 65_536 {
+    if state.solid_chain && tokens.len() < 65_536 {
         for f in main_freq.iter_mut().chain(dist_freq.iter_mut()).chain(length_freq.iter_mut()) {
             *f = (*f).max(1);
         }
@@ -1451,6 +1456,7 @@ fn write_block<W: Write>(
                 old_dist: s.old_dist,
                 last_len: s.last_len,
                 prev_tables: s.prev_tables.clone(),
+                solid_chain: s.solid_chain,
                 head_scratch: Vec::new(),
             };
             let mut plain_state = light(state);

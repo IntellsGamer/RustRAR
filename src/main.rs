@@ -18214,6 +18214,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         write_vint(&mut main_body, if solid_rar { 0x0004 } else { 0 });
         write_hdr(&mut out, &rar5_block(1, 0, None, None, &main_body))?;
         let mut solid_state = rar5_compress::EncoderState::new();
+        solid_state.solid_chain = true;
         let mut serial_state = rar5_compress::EncoderState::new();
         let mut chain_active = false;
         let mut chain_files = 0usize;
