@@ -124,8 +124,12 @@ mod imp {
         // on the original and strip by char count.
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         for suf in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"] {
+            // Byte compare, never str slicing: len-suf.len() can land
+            // inside a multibyte char and slicing there panics, which
+            // aborts Explorer across the COM boundary.
             if name.len() > suf.len()
-                && name[name.len() - suf.len()..].eq_ignore_ascii_case(suf)
+                && name.as_bytes()[name.len() - suf.len()..]
+                    .eq_ignore_ascii_case(suf.as_bytes())
             {
                 return name[..name.len() - suf.len()].to_string();
             }
