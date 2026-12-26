@@ -787,7 +787,7 @@ const HISTORY_INDEX_CAP: usize = 2 * 1024;
 /// beyond 32 KiB back are rare in solid chains and the index
 /// only samples HISTORY_INDEX_CAP positions anyway, so a
 /// smaller history also indexes it more densely.
-const EFFECTIVE_HISTORY_CAP: usize = 32 * 1024;
+const EFFECTIVE_HISTORY_CAP: usize = 64 * 1024;
 /// Hash buckets for 3-byte sequences. At 2^15 buckets a full
 /// dictionary put ~500 indexed positions in each bucket, so a
 /// method-3 chain (64 deep) only ever reached ~2 MiB back and
