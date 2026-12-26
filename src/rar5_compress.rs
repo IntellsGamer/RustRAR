@@ -1081,7 +1081,11 @@ fn tokenize(
             state.last_len = len;
             pos += len;
         } else {
-            finder.insert(pos);
+            // Sparse literal insertion at fast methods: indexing
+            // every literal byte dominated incompressible data.
+            if insert_step <= 1 || pos % insert_step == 0 {
+                finder.insert(pos);
+            }
             tokens.push(Token::Literal(segment.byte(pos)));
             pos += 1;
         }
