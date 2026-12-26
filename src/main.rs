@@ -11019,8 +11019,8 @@ fn rar_extract(
         // The RAR5 time record is authoritative when present
         // (no mtime there = -tsm- omitted it); UnRAR only exposes
         // the DOS mtime.
-        let (mtime, ctime, atime) = match entry_times.get(&name) {
-            Some(&(m, c, a)) => (m, c, a),
+        let (mtime, ctime, atime, precise_times) = match entry_times.get(&name) {
+            Some(&(m, c, a)) => (m, c, a, true),
             None => (
                 dos_to_unix(
                     (entry.file_time & 0xffff) as u16,
@@ -11028,6 +11028,7 @@ fn rar_extract(
                 ),
                 0,
                 0,
+                false,
             ),
         };
         // Direct-extract target computed once (was target_for
@@ -11176,7 +11177,12 @@ fn rar_extract(
                         Ok(next) => {
                             archive = Some(next);
                             apply_mode(&target, mode);
-                            apply_entry_times(&target, mtime, ctime, atime);
+                            // UnRAR already set the DOS mtime on
+                            // its own handle; reopening every file
+                            // only matters for precise RAR5 times.
+                            if precise_times {
+                                apply_entry_times(&target, mtime, ctime, atime);
+                            }
                             println!("{}", target.display());
                             stats.ok += 1;
                         }
