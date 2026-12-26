@@ -10055,10 +10055,10 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
         let ts = ts_config();
         header.set_mtime(if ts.m { entry.mtime.max(0) as u64 } else { 0 });
         if let Some(gnu) = header.as_gnu_mut() {
-            if ts.a && entry.atime > 0 {
+            if ts.specified && ts.a && entry.atime > 0 {
                 gnu.set_atime(entry.atime as u64);
             }
-            if ts.c && entry.ctime > 0 {
+            if ts.specified && ts.c && entry.ctime > 0 {
                 gnu.set_ctime(entry.ctime as u64);
             }
         }
@@ -18237,15 +18237,19 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             let mut extra = Vec::new();
             let mut time_flags = 0x08u64;
             let mut time_values: Vec<u32> = Vec::new();
-            if ts.m {
+            // Extra time record only when -ts was specified: the
+            // body mtime field already carries mtime, so emitting
+            // the record by default duplicated it at ~8 bytes per
+            // file (solid size gap root cause, 2026-12-27).
+            if ts.specified && ts.m {
                 time_flags |= 0x01;
                 time_values.push(mtime);
             }
-            if ts.c && entry.ctime > 0 {
+            if ts.specified && ts.c && entry.ctime > 0 {
                 time_flags |= 0x02;
                 time_values.push(entry.ctime.min(u32::MAX as i64) as u32);
             }
-            if ts.a && entry.atime > 0 {
+            if ts.specified && ts.a && entry.atime > 0 {
                 time_flags |= 0x04;
                 time_values.push(entry.atime.min(u32::MAX as i64) as u32);
             }
