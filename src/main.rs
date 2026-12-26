@@ -17904,7 +17904,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             .filter(|(_, e)| !e.is_dir && e.link_target.is_none() && e.hard_link.is_none())
             .map(|(i, _)| i)
             .collect();
-        let workers = threads().min((jobs.len() / 100).max(1));
+        let workers = threads().min((jobs.len() / 50).max(1));
         let results: Vec<io::Result<Vec<(usize, PreEntry)>>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for w in 0..workers {
