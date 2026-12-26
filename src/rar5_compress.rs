@@ -882,7 +882,8 @@ struct MatchFinder<'a> {
 impl<'a> MatchFinder<'a> {
     fn new(data: Seg<'a>, window: usize, chain_limit: usize, hist_len: usize, mut head: Vec<i32>) -> Self {
         debug_assert!(hist_len <= data.len());
-        let hist_step = hist_len.div_ceil(HISTORY_INDEX_CAP).max(1);
+        let cap = if hist_len <= 512 * 1024 { HISTORY_INDEX_CAP } else { 2 * 1024 };
+        let hist_step = hist_len.div_ceil(cap).max(1);
         let prev_base = hist_len.div_ceil(hist_step);
         // Head table sized to the segment: a fixed 2 MiB table
         // memset per small file dominated small-file archiving.
