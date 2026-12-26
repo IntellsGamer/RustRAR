@@ -1028,7 +1028,11 @@ fn tokenize(
         // a new match of similar length. Length has no bonus.
         let mut repeat: Option<(usize, usize)> = None;
         for (index, &rdist) in state.old_dist.iter().enumerate() {
-            if rdist == 0 || rdist > window {
+            if rdist == 0 || rdist > window || rdist > pos {
+                continue;
+            }
+            // Quick reject: first byte must match.
+            if segment.byte(pos - rdist) != segment.byte(pos) {
                 continue;
             }
             let rlen = match_len_at(segment, pos, rdist, end);
