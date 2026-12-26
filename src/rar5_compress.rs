@@ -781,13 +781,12 @@ fn encode_block(tokens: &[Token], last: bool, out: &mut Vec<u8>) {
 /// (subject to the method's insert step), and repeat-distance
 /// tokens still match at any exact distance.
 const HISTORY_INDEX_CAP: usize = 2 * 1024;
-/// Effective solid history kept/copied per chunk. At 256 KiB a
-/// 1 KiB solid file paid two 256 KiB copies (segment build and
-/// tail) -- half a gigabyte of memcpy over 2,000 files. Matches
-/// beyond 32 KiB back are rare in solid chains and the index
-/// only samples HISTORY_INDEX_CAP positions anyway, so a
-/// smaller history also indexes it more densely.
-const EFFECTIVE_HISTORY_CAP: usize = 64 * 1024;
+/// Effective solid history reach per chunk. Shrinking it to
+/// 32/64 KiB sped solid up but cost ~5% archive size (far
+/// matches lost), so reach stays 256 KiB and the copy cost is
+/// attacked instead: push_tail is amortized, segment build is
+/// the remaining copy.
+const EFFECTIVE_HISTORY_CAP: usize = 256 * 1024;
 /// Hash buckets for 3-byte sequences. At 2^15 buckets a full
 /// dictionary put ~500 indexed positions in each bucket, so a
 /// method-3 chain (64 deep) only ever reached ~2 MiB back and
@@ -1167,7 +1166,7 @@ pub fn compress_stream_state<R: Read, W: Write>(
                 write_block(&history, &prev, unpacked, window, method, is_last, state, writer)?;
             packed += written;
             unpacked += prev.len() as u64;
-            history = tail(&history, effective.as_deref().unwrap_or(&prev), window);
+            push_tail(&mut history, effective.as_deref().unwrap_or(&prev), window);
             if is_last {
                 state.history = history;
                 break;
@@ -1184,11 +1183,29 @@ pub fn compress_stream_state<R: Read, W: Write>(
                 write_block(&history, &prev, unpacked, window, method, true, state, writer)?;
             packed += written;
             unpacked += prev.len() as u64;
-            state.history = tail(&history, effective.as_deref().unwrap_or(&prev), window);
+            push_tail(&mut history, effective.as_deref().unwrap_or(&prev), window);
+            state.history = history;
             break;
         }
     }
     Ok((unpacked, packed))
+}
+
+/// Append chunk to history in place, draining back to the cap
+/// only when it doubles: amortized O(chunk) instead of copying
+/// the whole cap per tiny solid file. write_block slices the
+/// last cap bytes, so holding up to 2x cap is invisible.
+fn push_tail(history: &mut Vec<u8>, chunk: &[u8], window: usize) {
+    let cap = window.min(EFFECTIVE_HISTORY_CAP);
+    if chunk.len() >= cap {
+        history.clear();
+        history.extend_from_slice(&chunk[chunk.len() - cap..]);
+        return;
+    }
+    history.extend_from_slice(chunk);
+    if history.len() > cap * 2 {
+        history.drain(..history.len() - cap);
+    }
 }
 
 fn tail(history: &[u8], chunk: &[u8], window: usize) -> Vec<u8> {
