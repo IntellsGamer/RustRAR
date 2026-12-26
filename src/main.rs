@@ -10901,11 +10901,7 @@ fn rar_extract(
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<String>,
 ) -> io::Result<()> {
-    let (link_targets, entry_times) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| rar5_link_targets(path));
-        let b = scope.spawn(|| rar5_entry_times(path));
-        (a.join().unwrap_or_default(), b.join().unwrap_or_default())
-    });
+    let (link_targets, entry_times) = rar5_scan_metadata(path);
     // Option so cancel/break paths that abandon the handle still
     // type-check: each iteration takes it, branches put the next back.
     let mut archive = Some(rar_open(path)?);
@@ -16740,13 +16736,26 @@ fn rar5_headers(data: &[u8]) -> Vec<Rar5Header> {
 /// redirection extra records (type 5; redirection type 4 = hard
 /// link, 1/2/3 = symlink/junction). Reads only headers, seeking
 /// over data areas.
-fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
-    let mut out = HashMap::new();
-    let Ok(mut f) = File::open(path) else { return out };
+/// One merged header scan for redirection (type 5) and time
+/// (type 3) extra records. Extract used to walk every header
+/// twice (two seeks + allocation per header per scan); this is
+/// one walk, reused header buffer, no re-seek for the header body.
+fn rar5_scan_metadata(
+    path: &Path,
+) -> (
+    HashMap<String, (String, bool)>,
+    HashMap<String, (i64, i64, i64)>,
+) {
+    let mut links = HashMap::new();
+    let mut times = HashMap::new();
+    let Ok(mut f) = File::open(path) else {
+        return (links, times);
+    };
     let mut sig = [0u8; 8];
     if f.read_exact(&mut sig).is_err() || &sig != b"Rar!\x1a\x07\x01\x00" {
-        return out;
+        return (links, times);
     }
+    let mut header: Vec<u8> = Vec::new();
     let mut pos: u64 = 8;
     loop {
         if f.seek(SeekFrom::Start(pos)).is_err() {
@@ -16764,9 +16773,13 @@ fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
             break;
         }
         let header_start = pos + p as u64;
-        let mut header = vec![0u8; hsize as usize];
-        if f.seek(SeekFrom::Start(header_start)).is_err()
-            || f.read_exact(&mut header).is_err()
+        header.clear();
+        header.resize(hsize as usize, 0);
+        // Prefix already holds the first n-p header bytes.
+        let have = (n - p).min(header.len());
+        header[..have].copy_from_slice(&prefix[p..p + have]);
+        if f.seek(SeekFrom::Start(header_start + have as u64)).is_err()
+            || f.read_exact(&mut header[have..]).is_err()
         {
             break;
         }
@@ -16821,7 +16834,32 @@ fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
                 }
                 let mut rp = rec_start;
                 if let Some(rec_type) = read_vint(extra, &mut rp) {
-                    if rec_type == 5 {
+                    if rec_type == 3 {
+                        // Time record: flags, then m/c/a values.
+                        let parsed = (|| -> Option<(i64, i64, i64)> {
+                            let flags = read_vint(extra, &mut rp)?;
+                            let unix = flags & 0x08 != 0;
+                            let mut take = |bit: u64| -> Option<i64> {
+                                if flags & bit == 0 {
+                                    return Some(0);
+                                }
+                                if unix {
+                                    let b = extra.get(rp..rp + 4)?;
+                                    rp += 4;
+                                    Some(u32::from_le_bytes(b.try_into().unwrap()) as i64)
+                                } else {
+                                    let b = extra.get(rp..rp + 8)?;
+                                    rp += 8;
+                                    let raw = u64::from_le_bytes(b.try_into().unwrap());
+                                    Some(((raw / 10_000_000).saturating_sub(11644473600)) as i64)
+                                }
+                            };
+                            Some((take(0x01)?, take(0x02)?, take(0x04)?))
+                        })();
+                        if let (Some(name), Some(t)) = (&name, parsed) {
+                            times.entry(name.clone()).or_insert(t);
+                        }
+                    } else if rec_type == 5 {
                         // Redirection: type, flags, name length, name.
                         let parsed = (|| -> Option<(String, bool)> {
                             let redir_type = read_vint(extra, &mut rp)?;
@@ -16831,7 +16869,7 @@ fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
                             Some((decode_raw_name(bytes), redir_type == 4))
                         })();
                         if let (Some(name), Some(target)) = (&name, parsed) {
-                            out.entry(name.clone()).or_insert(target);
+                            links.entry(name.clone()).or_insert(target);
                         }
                     }
                 }
@@ -16847,9 +16885,12 @@ fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
         }
         pos = next;
     }
-    out
+    (links, times)
 }
 
+fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
+    rar5_scan_metadata(path).0
+}
 
 /// -tsc/-tsa: entry name -> (mtime, ctime, atime) from RAR5
 /// extra-area time records (type 3), unix seconds, 0 = not stored.

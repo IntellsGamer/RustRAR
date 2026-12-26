@@ -5775,10 +5775,21 @@ unsafe extern "system" fn dark_check_proc(
                     if font != 0 {
                         let _ = SelectObject(hdc, HFONT(font as *mut c_void));
                     }
+                    #[link(name = "gdi32")]
+                    extern "system" {
+                        fn GetTextExtentPoint32W(
+                            hdc: HDC,
+                            text: *const u16,
+                            len: i32,
+                            size: *mut [i32; 2],
+                        ) -> i32;
+                    }
+                    let mut extent = [0i32; 2];
+                    let _ = GetTextExtentPoint32W(hdc, buf.as_ptr(), len, &mut extent);
                     let title_bg = RECT {
                         left: rc.left + 6,
                         top: rc.top,
-                        right: rc.left + 6 + len as i32 * 8,
+                        right: rc.left + 10 + extent[0],
                         bottom: rc.top + 14,
                     };
                     let _ = FillRect(hdc, &title_bg, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
