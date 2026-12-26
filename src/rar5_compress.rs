@@ -1351,6 +1351,7 @@ fn write_block<W: Write>(
                 history: Vec::new(),
                 old_dist: s.old_dist,
                 last_len: s.last_len,
+                head_scratch: Vec::new(),
             };
             let mut plain_state = light(state);
             let plain_block = encode(chunk, None, &mut plain_state);
