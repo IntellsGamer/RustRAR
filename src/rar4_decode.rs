@@ -1,14 +1,18 @@
-//! Native RAR4 (RAR 1.5-4.x format) decoder, batch 5:
-//! container parsing (main/file/comment/AV/subblock/end
-//! blocks), listing metadata, store extraction, LZSS
-//! decompression for UNP_VER 29/36 methods 1-5 (Huffman
-//! tables with delta-coded lengths, literals, matches,
-//! repeat distances, low-distance nibble table, solid
-//! state), Unicode-encoded names, extended times, split
-//! volumes (old `.rar`+`.r00` naming and `.partN.rar`),
-//! AES-128 encryption (file data and header encryption,
-//! SHA-1 key derivation), and archive comments (CMT
-//! subblock, old comment block when stored).
+//! Native RAR4 (RAR 1.5-4.x format) decoder, batches
+//! 5-6: container parsing (main/file/comment/AV/
+//! subblock/end blocks), listing metadata, store
+//! extraction, LZSS decompression for UNP_VER 29/36
+//! methods 1-5 (Huffman tables with delta-coded
+//! lengths, literals, matches, repeat distances,
+//! low-distance nibble table, solid state), PPMd
+//! compression blocks (variant-H order model, SEE
+//! escape estimation, binary contexts, range coder,
+//! solid model state), Unicode-encoded names, extended
+//! times, split volumes (old `.rar`+`.r00` naming and
+//! `.partN.rar`), AES-128 encryption (file data and
+//! header encryption, SHA-1 key derivation), and
+//! archive comments (CMT subblock, old comment block
+//! when stored).
 //!
 //! Clean-room basis: the published RAR4 format layout
 //! (block framing, file header fields, Unicode name
@@ -19,8 +23,6 @@
 //!
 //! Explicitly unsupported for now (clear errors, never
 //! wrong bytes; later batches):
-//! - PPMd compression blocks (batch 6): the block-type bit
-//!   is recognized and reported.
 //! - VM filter programs (batch 7): symbol 257 is parsed
 //!   and reported. The standard filter transforms (delta,
 //!   E8, E8E9, RGB) are implemented below for that batch;
@@ -39,8 +41,17 @@
 //! length bonus, VM filter header encoding, header
 //! encryption salt placement, split-entry header field
 //! repetition, ext-time remainder scaling, versioned
-//! name suffix handling. Every such assumption is marked
-//! ORACLE-CONFIRM at its site.
+//! name suffix handling, and the whole PPMd surface
+//! (block header layout, order/memory encoding, escape
+//! character convention, model update constants, SEE
+//! and binary-context indexing, range-coder framing,
+//! memory-exhaustion behavior). PPMd bit-exactness is
+//! only provable against original-created PPMd
+//! fixtures; until then the PPMd path is self-consistent
+//! (mirrored test encoder) but unproven, and a mismatch
+//! surfaces as a CRC failure, never silent wrong bytes
+//! past the entry check. Every such assumption is
+//! marked ORACLE-CONFIRM at its site.
 //!
 //! Wiring: only used when `RUSTRAR_NATIVE_DECODE=1`; the
 //! default extraction path is unchanged.
@@ -460,6 +471,7 @@ struct BitStream<'r> {
     /// zeros but consuming past the real bits errors.
     eof: bool,
     real_bits_left: u64,
+    total_bits: u64,
 }
 
 impl<'r> BitStream<'r> {
@@ -470,7 +482,21 @@ impl<'r> BitStream<'r> {
             count: 0,
             eof: false,
             real_bits_left: packed_len.saturating_mul(8),
+            total_bits: packed_len.saturating_mul(8),
         }
+    }
+
+    /// Discard bits up to the next byte boundary (the
+    /// PPMd range coder is byte-oriented).
+    /// ORACLE-CONFIRM that PPMd data starts byte-aligned
+    /// after its block header.
+    fn align_to_byte(&mut self) -> io::Result<()> {
+        let consumed = self.total_bits - self.real_bits_left;
+        let rem = (consumed % 8) as u32;
+        if rem != 0 {
+            self.skip(8 - rem)?;
+        }
+        Ok(())
     }
 
     fn fill(&mut self, want: u32) {
@@ -844,10 +870,713 @@ fn rgb_decode(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// PPMd block interface (batch 6). Recognized at the
-/// block-type bit; never silently skipped.
-fn ppmd_unsupported() -> io::Error {
-    unsupported("PPMd compression")
+// ---- PPMd (batch 6) ----
+//
+// Clean-room PPMd variant-H model from the published
+// algorithm description (Shkarin): order contexts with
+// suffix links, per-context symbol frequencies with an
+// escape frequency, SEE (secondary escape estimation)
+// contexts for escape probability after the first
+// escape, binary contexts for single-symbol contexts,
+// successor contexts created on update, frequency
+// rescaling, and a byte-oriented range coder.
+//
+// ORACLE-CONFIRM, heavily: every constant and formula
+// below (frequency increments, rescale rule, SEE table
+// shape/init/indexing/update, binary-context indexing
+// and probability update, successor-context initial
+// state, new-symbol frequency in escaped contexts,
+// order capping, memory-exhaustion restart, range
+// coder framing) is the published variant-H shape as
+// recalled, not yet proven bit-exact against
+// original-created PPMd fixtures. The mirrored test
+// encoder proves self-consistency only. A mismatch
+// against the original surfaces as a corrupt-stream or
+// CRC error at the entry check, never as silently
+// accepted wrong bytes.
+
+const PPMD_MAX_ORDER: usize = 16;
+const PPMD_MAX_FREQ: u16 = 124;
+const PPMD_BIN_SCALE: u32 = 1 << 14;
+const PPMD_RANGE_TOP: u32 = 1 << 24;
+/// Published variant-H initial binary escape estimates,
+/// one per group of 16 binary-context rows.
+/// ORACLE-CONFIRM.
+const PPMD_INIT_BIN_ESC: [u32; 8] = [
+    0x3CDD, 0x1F3F, 0x59BF, 0x48F3, 0x64A1, 0x5ABC, 0x6632, 0x6051,
+];
+
+/// Byte-oriented range decoder. `code` is primed with
+/// the first five stream bytes; normalization shifts in
+/// one byte at a time while `range` is below the top
+/// threshold. Reading a few bytes past the packed data
+/// (encoder flush tail) yields zeros; more than that is
+/// a truncated stream. ORACLE-CONFIRM framing.
+struct PpmdRangeDecoder {
+    low: u32,
+    code: u32,
+    range: u32,
+    overread: usize,
+}
+
+impl PpmdRangeDecoder {
+    fn new(br: &mut BitStream) -> io::Result<PpmdRangeDecoder> {
+        let mut dec = PpmdRangeDecoder {
+            low: 0,
+            code: 0,
+            range: 0xFFFF_FFFF,
+            overread: 0,
+        };
+        for _ in 0..5 {
+            let byte = dec.next_byte(br)?;
+            dec.code = (dec.code << 8) | byte as u32;
+        }
+        Ok(dec)
+    }
+
+    fn next_byte(&mut self, br: &mut BitStream) -> io::Result<u8> {
+        match br.read(8) {
+            Ok(byte) => Ok(byte as u8),
+            Err(_) => {
+                self.overread += 1;
+                if self.overread > 16 {
+                    Err(corrupt("PPMd stream truncated"))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+    }
+
+    fn normalize(&mut self, br: &mut BitStream) -> io::Result<()> {
+        while self.range < PPMD_RANGE_TOP {
+            let byte = self.next_byte(br)?;
+            self.code = (self.code << 8) | byte as u32;
+            self.low <<= 8;
+            self.range <<= 8;
+        }
+        Ok(())
+    }
+
+    /// Scale `range` by `total` and return the cumulative
+    /// count the code value falls into.
+    fn get_count(&mut self, total: u32) -> u32 {
+        debug_assert!(total > 0);
+        self.range /= total.max(1);
+        if self.range == 0 {
+            self.range = 1;
+        }
+        let count = self.code.wrapping_sub(self.low) / self.range;
+        count.min(total.saturating_sub(1))
+    }
+
+    fn decode(
+        &mut self,
+        br: &mut BitStream,
+        cum: u32,
+        freq: u32,
+    ) -> io::Result<()> {
+        self.low = self.low.wrapping_add(self.range.wrapping_mul(cum));
+        self.range = self.range.wrapping_mul(freq.max(1));
+        self.normalize(br)
+    }
+}
+
+/// Mirrored range encoder. Only the test encoder uses
+/// it; it exists so PPMd tests can build streams the
+/// decoder must reproduce byte-exactly.
+#[allow(dead_code)]
+struct PpmdRangeEncoder {
+    low: u64,
+    range: u32,
+    cache: u8,
+    cache_size: u64,
+    out: Vec<u8>,
+}
+
+#[allow(dead_code)]
+impl PpmdRangeEncoder {
+    fn new() -> PpmdRangeEncoder {
+        PpmdRangeEncoder {
+            low: 0,
+            range: 0xFFFF_FFFF,
+            cache: 0,
+            cache_size: 1,
+            out: Vec::new(),
+        }
+    }
+
+    fn shift_low(&mut self) {
+        if self.low < 0xFF00_0000 || (self.low >> 32) != 0 {
+            let carry = (self.low >> 32) as u8;
+            self.out.push(self.cache.wrapping_add(carry));
+            while self.cache_size > 1 {
+                self.out.push(0xFFu8.wrapping_add(carry));
+                self.cache_size -= 1;
+            }
+            self.cache = (self.low >> 24) as u8;
+        }
+        self.cache_size += 1;
+        self.low = (self.low & 0x00FF_FFFF) << 8;
+    }
+
+    fn encode(&mut self, cum: u32, freq: u32, total: u32) {
+        self.range /= total.max(1);
+        self.low += self.range as u64 * cum as u64;
+        self.range = self.range.wrapping_mul(freq.max(1));
+        while self.range < PPMD_RANGE_TOP {
+            self.shift_low();
+            self.range <<= 8;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for _ in 0..5 {
+            self.shift_low();
+        }
+        self.out
+    }
+}
+
+#[derive(Clone)]
+struct PpmdState {
+    symbol: u8,
+    freq: u8,
+    /// Context for (this context + symbol), created on
+    /// demand during model update.
+    successor: Option<usize>,
+}
+
+#[derive(Clone)]
+struct PpmdContext {
+    /// States sorted by descending frequency (new
+    /// symbols append at the end). Cumulative order is
+    /// part of the wire format: encoder and decoder must
+    /// maintain identical ordering. ORACLE-CONFIRM.
+    stats: Vec<PpmdState>,
+    /// Sum of state frequencies plus the escape
+    /// frequency. ORACLE-CONFIRM escape accounting.
+    summ_freq: u16,
+    /// Context one order shorter (None only at root).
+    suffix: Option<usize>,
+    /// Context order (root = 0), capped at max_order.
+    depth: usize,
+}
+
+impl PpmdContext {
+    fn find(&self, symbol: u8) -> Option<usize> {
+        self.stats.iter().position(|s| s.symbol == symbol)
+    }
+    fn freq_sum(&self) -> u32 {
+        self.stats.iter().map(|s| s.freq as u32).sum()
+    }
+}
+
+/// Secondary escape estimation context: `summ >> shift`
+/// estimates the escape frequency; `count` decays the
+/// estimate and periodically raises `shift`.
+/// ORACLE-CONFIRM shape, init, and update.
+#[derive(Clone, Copy)]
+struct PpmdSee2 {
+    summ: u16,
+    shift: u8,
+    count: u8,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)] // order_fall/run_length tracked for oracle tuning
+struct PpmdModel {
+    contexts: Vec<PpmdContext>,
+    root: usize,
+    /// Longest current context; decoding starts here and
+    /// escapes along suffix links.
+    max_context: usize,
+    max_order: usize,
+    /// Escapes taken for the last symbol (order fall).
+    order_fall: usize,
+    prev_success: bool,
+    run_length: i32,
+    init_rl: i32,
+    bin_summ: [[u16; 64]; 128],
+    see2: [[PpmdSee2; 16]; 25],
+    char_mask: [bool; 256],
+    esc_count: usize,
+    /// Approximate model memory accounting against the
+    /// header-declared cap. ORACLE-CONFIRM accounting
+    /// and exhaustion behavior (restart vs restore).
+    approx_used: usize,
+    mem_cap: usize,
+    escape_char: u8,
+}
+
+impl PpmdModel {
+    fn new(max_order: usize, mem_cap: usize, escape_char: u8) -> PpmdModel {
+        let max_order = max_order.clamp(1, PPMD_MAX_ORDER);
+        let mut bin_summ = [[0u16; 64]; 128];
+        for (i, row) in bin_summ.iter_mut().enumerate() {
+            for (k, cell) in row.iter_mut().enumerate() {
+                let esc = PPMD_INIT_BIN_ESC[i >> 4] / (k as u32 + 1);
+                *cell = (PPMD_BIN_SCALE - esc.min(PPMD_BIN_SCALE - 1)) as u16;
+            }
+        }
+        let mut see2 = [[PpmdSee2 { summ: 0, shift: 0, count: 7 }; 16]; 25];
+        for (i, row) in see2.iter_mut().enumerate() {
+            for (k, cell) in row.iter_mut().enumerate() {
+                cell.summ = (((i as u32 + 3) << (k as u32 + 4)).min(0xFFFF)) as u16;
+                cell.shift = k as u8 + 4;
+                cell.count = 7;
+            }
+        }
+        let mut model = PpmdModel {
+            contexts: Vec::new(),
+            root: 0,
+            max_context: 0,
+            max_order,
+            order_fall: max_order,
+            prev_success: false,
+            run_length: -(max_order as i32) - 1,
+            init_rl: -(max_order as i32) - 1,
+            bin_summ,
+            see2,
+            char_mask: [false; 256],
+            esc_count: 0,
+            approx_used: 0,
+            mem_cap: mem_cap.max(1 << 20),
+            escape_char,
+        };
+        model.restart();
+        model
+    }
+
+    /// Fresh model: one root context holding all 256
+    /// symbols at frequency 1 with escape frequency 1.
+    /// ORACLE-CONFIRM initial frequencies.
+    fn restart(&mut self) {
+        let stats = (0..=255u8)
+            .map(|symbol| PpmdState { symbol, freq: 1, successor: None })
+            .collect();
+        self.contexts = vec![PpmdContext {
+            stats,
+            summ_freq: 257,
+            suffix: None,
+            depth: 0,
+        }];
+        self.root = 0;
+        self.max_context = 0;
+        self.order_fall = self.max_order;
+        self.prev_success = false;
+        self.run_length = self.init_rl;
+        self.char_mask = [false; 256];
+        self.esc_count = 0;
+        self.approx_used = 96 + 256 * 16;
+    }
+
+    fn see_index(&self, ctx: usize) -> (usize, usize) {
+        // ORACLE-CONFIRM: row from symbol count, column
+        // from mean frequency.
+        let context = &self.contexts[ctx];
+        let num = context.stats.len();
+        let row = num.saturating_sub(2).min(24);
+        let avg = (context.summ_freq as usize) / num.max(1);
+        let col = if avg == 0 {
+            0
+        } else {
+            (31 - avg.leading_zeros() as usize).min(15)
+        };
+        (row, col)
+    }
+
+    /// Escape frequency estimate for a context reached
+    /// after at least one escape; decays the SEE
+    /// estimate. Returns (freq, see index).
+    fn see_escape_freq(&mut self, ctx: usize) -> (u32, (usize, usize)) {
+        let index = self.see_index(ctx);
+        let see = &mut self.see2[index.0][index.1];
+        let mean = ((see.summ >> see.shift) as u32).max(1);
+        see.summ = see.summ.saturating_sub(mean as u16);
+        see.count = see.count.saturating_sub(1);
+        if see.count == 0 {
+            see.count = 7;
+            see.shift = (see.shift + 1).min(12);
+            see.summ = see.summ.max(1u16 << see.shift);
+        }
+        (mean, index)
+    }
+
+    fn see_update(&mut self, index: (usize, usize), found: bool, esc_freq: u32, total: u32) {
+        // ORACLE-CONFIRM: found adds back the estimate,
+        // escape adds the whole total, so escapes raise
+        // future escape estimates.
+        let add = if found { esc_freq } else { total };
+        let see = &mut self.see2[index.0][index.1];
+        see.summ = see.summ.saturating_add(add.min(0xFFFF) as u16);
+    }
+
+    fn bin_index(&self, ctx: usize) -> (usize, usize) {
+        // ORACLE-CONFIRM: row from state frequency and
+        // previous success, column from suffix symbol
+        // count.
+        let context = &self.contexts[ctx];
+        let freq = context.stats[0].freq.min(64) as usize;
+        let row = ((freq - 1) << 1) | self.prev_success as usize;
+        let suffix_stats = context
+            .suffix
+            .map(|s| self.contexts[s].stats.len())
+            .unwrap_or(256);
+        let col = suffix_stats.saturating_sub(1).min(63);
+        (row.min(127), col)
+    }
+
+    fn bin_prob_update(&mut self, index: (usize, usize), matched: bool) -> u32 {
+        let cell = &mut self.bin_summ[index.0][index.1];
+        let prob = *cell as u32;
+        let updated = if matched {
+            prob + ((PPMD_BIN_SCALE - prob) >> 7)
+        } else {
+            prob - (prob >> 7)
+        };
+        *cell = updated.clamp(1, PPMD_BIN_SCALE - 1) as u16;
+        prob
+    }
+
+    fn add_state(&mut self, ctx: usize, symbol: u8) {
+        // New symbol in a context it escaped from (or a
+        // suffix context needing a successor): frequency
+        // 1, summ grows by 2 (symbol + escape).
+        // ORACLE-CONFIRM.
+        if self.contexts[ctx].stats.len() >= 256 {
+            return;
+        }
+        self.contexts[ctx].stats.push(PpmdState {
+            symbol,
+            freq: 1,
+            successor: None,
+        });
+        self.contexts[ctx].summ_freq =
+            self.contexts[ctx].summ_freq.saturating_add(2);
+        self.approx_used += 16;
+    }
+
+    /// Successor context for (ctx + symbol), creating it
+    /// (and the suffix chain) on demand. A fresh
+    /// successor starts as a binary context whose single
+    /// state is the symbol that created it, frequency 1.
+    /// At max order the successor is the capped context
+    /// from the suffix chain. ORACLE-CONFIRM all of this.
+    fn ensure_successor(&mut self, ctx: usize, symbol: u8) -> usize {
+        if let Some(pos) = self.contexts[ctx].find(symbol) {
+            if let Some(succ) = self.contexts[ctx].stats[pos].successor {
+                return succ;
+            }
+        } else {
+            self.add_state(ctx, symbol);
+        }
+        let depth = self.contexts[ctx].depth;
+        let suffix = self.contexts[ctx].suffix;
+        let succ = if depth >= self.max_order {
+            match suffix {
+                Some(s) => self.ensure_successor(s, symbol),
+                None => self.root,
+            }
+        } else {
+            let suffix_succ = match suffix {
+                Some(s) => self.ensure_successor(s, symbol),
+                None => self.root,
+            };
+            let id = self.contexts.len();
+            self.contexts.push(PpmdContext {
+                stats: vec![PpmdState { symbol, freq: 1, successor: None }],
+                summ_freq: 1,
+                suffix: Some(suffix_succ),
+                depth: depth + 1,
+            });
+            self.approx_used += 96 + 16;
+            id
+        };
+        if let Some(pos) = self.contexts[ctx].find(symbol) {
+            self.contexts[ctx].stats[pos].successor = Some(succ);
+        }
+        succ
+    }
+
+    fn rescale(&mut self, ctx: usize) {
+        // Halve frequencies (rounding up), keep order by
+        // descending frequency, halve the escape too.
+        // ORACLE-CONFIRM.
+        let context = &mut self.contexts[ctx];
+        let escape = (context.summ_freq as u32)
+            .saturating_sub(context.freq_sum());
+        for state in &mut context.stats {
+            state.freq = ((state.freq as u16 + 1) >> 1).max(1) as u8;
+        }
+        context
+            .stats
+            .sort_by(|a, b| b.freq.cmp(&a.freq));
+        let sum = context.freq_sum();
+        context.summ_freq =
+            (sum + ((escape + 1) >> 1).max(1)).min(0xFFFF) as u16;
+    }
+
+    /// Shared post-symbol update for decoder and the
+    /// mirrored test encoder: learn the symbol in every
+    /// escaped context, bump its frequency where found,
+    /// advance to the successor context.
+    fn update_model(
+        &mut self,
+        found_ctx: usize,
+        symbol: u8,
+        binary: bool,
+        visited: &[usize],
+    ) {
+        for &ctx in visited {
+            if self.contexts[ctx].find(symbol).is_none() {
+                self.add_state(ctx, symbol);
+            }
+        }
+        if binary {
+            let state = &mut self.contexts[found_ctx].stats[0];
+            if state.freq < 32 {
+                state.freq += 1;
+            }
+            let freq = self.contexts[found_ctx].stats[0].freq;
+            self.contexts[found_ctx].summ_freq = freq as u16 + 1;
+        } else {
+            let pos = self.contexts[found_ctx]
+                .find(symbol)
+                .expect("found symbol present");
+            let context = &mut self.contexts[found_ctx];
+            context.stats[pos].freq =
+                context.stats[pos].freq.saturating_add(4);
+            context.summ_freq = context.summ_freq.saturating_add(4);
+            let freq = context.stats[pos].freq as u16;
+            if freq > PPMD_MAX_FREQ {
+                self.rescale(found_ctx);
+            } else {
+                // Bubble up past lower-frequency states.
+                let context = &mut self.contexts[found_ctx];
+                let mut pos = pos;
+                while pos > 0
+                    && context.stats[pos - 1].freq < context.stats[pos].freq
+                {
+                    context.stats.swap(pos - 1, pos);
+                    pos -= 1;
+                }
+            }
+        }
+        let succ = self.ensure_successor(found_ctx, symbol);
+        self.prev_success = visited.is_empty();
+        self.run_length = if binary && visited.is_empty() {
+            self.run_length + 1
+        } else {
+            self.init_rl
+        };
+        self.order_fall = visited.len();
+        self.max_context = succ;
+        if self.approx_used > self.mem_cap {
+            // Memory exhausted: restart the model rather
+            // than grow without bound on hostile input.
+            // ORACLE-CONFIRM original restore behavior
+            // and accounting; a mismatch desyncs into a
+            // CRC failure, never silent wrong output.
+            self.restart();
+        }
+    }
+
+    fn decode_symbol(
+        &mut self,
+        br: &mut BitStream,
+        rc: &mut PpmdRangeDecoder,
+    ) -> io::Result<u8> {
+        self.char_mask = [false; 256];
+        self.esc_count = 0;
+        let mut visited: Vec<usize> = Vec::new();
+        let mut ctx = self.max_context;
+        loop {
+            let num_stats = self.contexts[ctx].stats.len();
+            if num_stats == 1 {
+                let (symbol, _freq) = {
+                    let state = &self.contexts[ctx].stats[0];
+                    (state.symbol, state.freq)
+                };
+                if self.char_mask[symbol as usize] {
+                    self.esc_count = self.esc_count.max(1);
+                    visited.push(ctx);
+                    ctx = self.contexts[ctx]
+                        .suffix
+                        .ok_or_else(|| corrupt("PPMd escape past root context"))?;
+                    continue;
+                }
+                let index = self.bin_index(ctx);
+                let prob = self.bin_summ[index.0][index.1] as u32;
+                let count = rc.get_count(PPMD_BIN_SCALE);
+                if count < prob {
+                    rc.decode(br, 0, prob)?;
+                    self.bin_prob_update(index, true);
+                    self.update_model(ctx, symbol, true, &visited);
+                    return Ok(symbol);
+                }
+                rc.decode(br, prob, PPMD_BIN_SCALE - prob)?;
+                self.bin_prob_update(index, false);
+                self.char_mask[symbol as usize] = true;
+                self.esc_count = 1;
+                visited.push(ctx);
+                ctx = self.contexts[ctx]
+                    .suffix
+                    .ok_or_else(|| corrupt("PPMd escape past root context"))?;
+                continue;
+            }
+            if num_stats <= self.esc_count {
+                // Every symbol here is already masked.
+                visited.push(ctx);
+                ctx = self.contexts[ctx]
+                    .suffix
+                    .ok_or_else(|| corrupt("PPMd escape past root context"))?;
+                continue;
+            }
+            let unmasked: Vec<(u8, u32)> = self.contexts[ctx]
+                .stats
+                .iter()
+                .filter(|s| !self.char_mask[s.symbol as usize])
+                .map(|s| (s.symbol, s.freq as u32))
+                .collect();
+            let unmasked_sum: u32 = unmasked.iter().map(|(_, f)| f).sum();
+            let (esc_freq, see_index) = if self.esc_count == 0 {
+                let summ = self.contexts[ctx].summ_freq as u32;
+                let esc = summ
+                    .saturating_sub(self.contexts[ctx].freq_sum())
+                    .max(1);
+                (esc, None)
+            } else {
+                let (freq, index) = self.see_escape_freq(ctx);
+                (freq, Some(index))
+            };
+            let total = unmasked_sum + esc_freq;
+            let count = rc.get_count(total);
+            if count < unmasked_sum {
+                let mut cum = 0u32;
+                let mut found = None;
+                for (symbol, freq) in &unmasked {
+                    if count < cum + freq {
+                        found = Some((*symbol, cum, *freq));
+                        break;
+                    }
+                    cum += freq;
+                }
+                let (symbol, cum, freq) =
+                    found.ok_or_else(|| corrupt("PPMd symbol lookup failed"))?;
+                rc.decode(br, cum, freq)?;
+                if let Some(index) = see_index {
+                    self.see_update(index, true, esc_freq, total);
+                }
+                self.update_model(ctx, symbol, false, &visited);
+                return Ok(symbol);
+            }
+            rc.decode(br, unmasked_sum, esc_freq)?;
+            if let Some(index) = see_index {
+                self.see_update(index, false, esc_freq, total);
+            }
+            for state in &self.contexts[ctx].stats {
+                self.char_mask[state.symbol as usize] = true;
+            }
+            self.esc_count = num_stats;
+            visited.push(ctx);
+            ctx = self.contexts[ctx]
+                .suffix
+                .ok_or_else(|| corrupt("PPMd escape past root context"))?;
+        }
+    }
+
+    /// Mirrored encoder for tests; must make identical
+    /// context, masking, SEE, binary, and update choices
+    /// to `decode_symbol`.
+    #[allow(dead_code)]
+    fn encode_symbol(&mut self, enc: &mut PpmdRangeEncoder, symbol: u8) {
+        self.char_mask = [false; 256];
+        self.esc_count = 0;
+        let mut visited: Vec<usize> = Vec::new();
+        let mut ctx = self.max_context;
+        loop {
+            let num_stats = self.contexts[ctx].stats.len();
+            if num_stats == 1 {
+                let state_symbol = self.contexts[ctx].stats[0].symbol;
+                if self.char_mask[state_symbol as usize] {
+                    self.esc_count = self.esc_count.max(1);
+                    visited.push(ctx);
+                    ctx = self.contexts[ctx].suffix.expect("suffix exists");
+                    continue;
+                }
+                let index = self.bin_index(ctx);
+                let prob = self.bin_summ[index.0][index.1] as u32;
+                if state_symbol == symbol {
+                    enc.encode(0, prob, PPMD_BIN_SCALE);
+                    self.bin_prob_update(index, true);
+                    self.update_model(ctx, symbol, true, &visited);
+                    return;
+                }
+                enc.encode(prob, PPMD_BIN_SCALE - prob, PPMD_BIN_SCALE);
+                self.bin_prob_update(index, false);
+                self.char_mask[state_symbol as usize] = true;
+                self.esc_count = 1;
+                visited.push(ctx);
+                ctx = self.contexts[ctx].suffix.expect("suffix exists");
+                continue;
+            }
+            if num_stats <= self.esc_count {
+                visited.push(ctx);
+                ctx = self.contexts[ctx].suffix.expect("suffix exists");
+                continue;
+            }
+            let unmasked: Vec<(u8, u32)> = self.contexts[ctx]
+                .stats
+                .iter()
+                .filter(|s| !self.char_mask[s.symbol as usize])
+                .map(|s| (s.symbol, s.freq as u32))
+                .collect();
+            let unmasked_sum: u32 = unmasked.iter().map(|(_, f)| f).sum();
+            let (esc_freq, see_index) = if self.esc_count == 0 {
+                let summ = self.contexts[ctx].summ_freq as u32;
+                let esc = summ
+                    .saturating_sub(self.contexts[ctx].freq_sum())
+                    .max(1);
+                (esc, None)
+            } else {
+                let (freq, index) = self.see_escape_freq(ctx);
+                (freq, Some(index))
+            };
+            let total = unmasked_sum + esc_freq;
+            let mut cum = 0u32;
+            let mut found = None;
+            for (sym, freq) in &unmasked {
+                if *sym == symbol {
+                    found = Some((cum, *freq));
+                    break;
+                }
+                cum += freq;
+            }
+            match found {
+                Some((cum, freq)) => {
+                    enc.encode(cum, freq, total);
+                    if let Some(index) = see_index {
+                        self.see_update(index, true, esc_freq, total);
+                    }
+                    self.update_model(ctx, symbol, false, &visited);
+                    return;
+                }
+                None => {
+                    enc.encode(unmasked_sum, esc_freq, total);
+                    if let Some(index) = see_index {
+                        self.see_update(index, false, esc_freq, total);
+                    }
+                    for state in &self.contexts[ctx].stats {
+                        self.char_mask[state.symbol as usize] = true;
+                    }
+                    self.esc_count = num_stats;
+                    visited.push(ctx);
+                    ctx = self.contexts[ctx].suffix.expect("suffix exists");
+                }
+            }
+        }
+    }
 }
 
 /// VM filter interface (batch 7). The filter program
@@ -1018,6 +1747,10 @@ struct DecodeState {
     old_dist: [usize; 4],
     last_len: usize,
     old_lengths: [u8; TABLE_SIZE],
+    /// PPMd model, persisting across solid entries and
+    /// across PPMd blocks until a reset header or a
+    /// non-solid entry clears it.
+    ppmd: Option<PpmdModel>,
 }
 
 impl Default for DecodeState {
@@ -1028,6 +1761,7 @@ impl Default for DecodeState {
             old_dist: [0; 4],
             last_len: 0,
             old_lengths: [0u8; TABLE_SIZE],
+            ppmd: None,
         }
     }
 }
@@ -1038,6 +1772,7 @@ impl DecodeState {
         self.old_dist = [0; 4];
         self.last_len = 0;
         self.old_lengths = [0u8; TABLE_SIZE];
+        self.ppmd = None;
     }
     fn push_window(&mut self, bytes: &[u8]) {
         self.window.extend_from_slice(bytes);
@@ -1778,9 +2513,19 @@ impl Archive {
                 }
                 // Block-type bit: 1 = PPMd block, 0 = LZ
                 // block with fresh tables. ORACLE-CONFIRM
-                // block framing.
+                // block framing. A PPMd block decodes to
+                // the end of the entry (any following
+                // blocks would need an end marker we do
+                // not yet model; ORACLE-CONFIRM).
                 if br.read_bit()? {
-                    return Err(ppmd_unsupported());
+                    self.flush_literals(&mut literals, &mut sink)?;
+                    self.decode_ppmd_block(
+                        &mut br,
+                        quota,
+                        &mut literals,
+                        &mut sink,
+                    )?;
+                    break;
                 }
                 let tables = parse_tables(&mut br, &mut self.state.old_lengths)?;
                 self.decode_block(&tables, &mut br, quota, &mut literals, &mut sink)?;
@@ -1798,6 +2543,84 @@ impl Archive {
         }
         self.state.trim_window();
         Ok(sink.written)
+    }
+
+    /// Decode one PPMd block to the entry quota.
+    ///
+    /// Block header layout as implemented (every field
+    /// ORACLE-CONFIRM against original-created PPMd
+    /// fixtures): one flags byte (bits 0-4 order, 0
+    /// meaning 16; bit 5 escape character follows; bit 6
+    /// reset model; bit 7 unused), one memory byte
+    /// (cap = (byte + 1) MiB, clamped to 256 MiB), an
+    /// optional escape-character byte (default 2), then
+    /// byte alignment and the range-coded symbol stream.
+    /// In the symbol stream the escape character quotes
+    /// the next symbol: 0 = end of block, 1 = literal
+    /// escape character. ORACLE-CONFIRM the whole
+    /// convention, including whether the header is
+    /// present on non-reset solid continuation blocks.
+    fn decode_ppmd_block(
+        &mut self,
+        br: &mut BitStream,
+        quota: u64,
+        literals: &mut Vec<u8>,
+        sink: &mut Sink,
+    ) -> io::Result<()> {
+        let flags = br.read(8)? as u8;
+        let order_raw = flags & 0x1F;
+        let order = if order_raw == 0 {
+            PPMD_MAX_ORDER
+        } else {
+            (order_raw as usize).min(PPMD_MAX_ORDER)
+        };
+        let reset = flags & 0x40 != 0;
+        let escape_present = flags & 0x20 != 0;
+        let mem_byte = br.read(8)? as usize;
+        let mem_cap = ((mem_byte + 1) << 20).min(256 << 20);
+        let escape_char = if escape_present {
+            br.read(8)? as u8
+        } else {
+            2
+        };
+        br.align_to_byte()?;
+        if reset || self.state.ppmd.is_none() {
+            self.state.ppmd = Some(PpmdModel::new(order, mem_cap, escape_char));
+        } else if let Some(model) = &mut self.state.ppmd {
+            model.escape_char = escape_char;
+        }
+        let mut model = self.state.ppmd.take().expect("model initialized");
+        let result = (|| -> io::Result<()> {
+            let mut rc = PpmdRangeDecoder::new(br)?;
+            while sink.written + literals.len() as u64 < quota {
+                let symbol = model.decode_symbol(br, &mut rc)?;
+                let byte = if symbol == model.escape_char {
+                    let next = model.decode_symbol(br, &mut rc)?;
+                    match next {
+                        0 => {
+                            return Err(corrupt(
+                                "PPMd end marker before unpacked size",
+                            ))
+                        }
+                        1 => model.escape_char,
+                        _ => {
+                            return Err(corrupt(
+                                "invalid PPMd escape sequence",
+                            ))
+                        }
+                    }
+                } else {
+                    symbol
+                };
+                literals.push(byte);
+                if literals.len() >= 64 * 1024 {
+                    self.flush_literals(literals, sink)?;
+                }
+            }
+            Ok(())
+        })();
+        self.state.ppmd = Some(model);
+        result
     }
 
     fn decode_block(
@@ -2591,14 +3414,136 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn ppmd_and_vm_and_old_generation_unsupported() {
-        let dir = temp_dir("unsup");
-        // PPMd block bit set.
-        let path = lz_entry_archive(&dir, "ppmd.rar", &[0x80], b"0123456789");
-        let err = extract_all(&path, None).unwrap_err();
-        assert!(err.to_string().contains("PPMd"), "{err}");
+    /// Mirrored PPMd test encoder: builds a packed entry
+    /// stream (block bit, header bytes, alignment, range
+    /// bytes) exactly as `decode_ppmd_block` expects.
+    /// Self-consistency only; ORACLE-CONFIRM against
+    /// original-created PPMd fixtures.
+    struct PpmdTestEncoder {
+        model: PpmdModel,
+    }
 
+    impl PpmdTestEncoder {
+        fn new(order: usize, escape_char: u8) -> PpmdTestEncoder {
+            PpmdTestEncoder {
+                model: PpmdModel::new(order, 16 << 20, escape_char),
+            }
+        }
+
+        fn encode_entry(&mut self, plain: &[u8], reset: bool) -> Vec<u8> {
+            if reset {
+                self.model.restart();
+            }
+            let escape_char = self.model.escape_char;
+            let mut enc = PpmdRangeEncoder::new();
+            for &byte in plain {
+                if byte == escape_char {
+                    self.model.encode_symbol(&mut enc, escape_char);
+                    self.model.encode_symbol(&mut enc, 1);
+                } else {
+                    self.model.encode_symbol(&mut enc, byte);
+                }
+            }
+            let range_bytes = enc.finish();
+            let mut bw = BitWriter::new();
+            bw.write(1, 1); // PPMd block
+            let flags = (self.model.max_order as u32)
+                | 0x20
+                | if reset { 0x40 } else { 0 };
+            bw.write(flags, 8);
+            bw.write(15, 8); // memory byte: 16 MiB cap
+            bw.write(escape_char as u32, 8);
+            let mut packed = bw.finish();
+            packed.extend_from_slice(&range_bytes);
+            packed
+        }
+    }
+
+    #[test]
+    fn ppmd_roundtrip_text_and_escape() {
+        let dir = temp_dir("ppmd");
+        // Repetitive text exercises contexts, escapes,
+        // SEE and binary paths; embedded escape bytes
+        // (2) exercise the quoting convention; a tail of
+        // every byte value exercises the root context.
+        let mut plain: Vec<u8> = Vec::new();
+        for i in 0..60 {
+            plain.extend_from_slice(
+                format!("the quick brown fox {i} jumps over the lazy dog. ")
+                    .as_bytes(),
+            );
+        }
+        plain.extend_from_slice(&[2, 2, 0, 1, 2, 255, 2]);
+        plain.extend(0..=255u8);
+        let mut encoder = PpmdTestEncoder::new(8, 2);
+        let packed = encoder.encode_entry(&plain, true);
+        assert!(packed.len() < plain.len(), "PPMd should compress text");
+        let path = lz_entry_archive(&dir, "ppmd.rar", &packed, &plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ppmd_solid_chain_and_reset() {
+        let dir = temp_dir("ppmd-solid");
+        let plain1 = b"solid ppmd context carries over, solid ppmd context "
+            .repeat(20);
+        let plain2 = b"carries over into the second entry, solid ppmd!"
+            .repeat(20);
+        let mut encoder = PpmdTestEncoder::new(8, 2);
+        let packed1 = encoder.encode_entry(&plain1, true);
+        // No reset: decoder model must persist (solid).
+        let packed2 = encoder.encode_entry(&plain2, false);
+        let solid = FileOpts {
+            flags: 0x00c0 | 0x0010,
+            method: 0x33,
+            ..Default::default()
+        };
+        let path = write_archive(
+            &dir,
+            "solid-ppmd.rar",
+            &[
+                main_block(0x0008),
+                file_block(
+                    "one.txt",
+                    &packed1,
+                    &FileOpts {
+                        unpacked: Some(plain1.len() as u64),
+                        crc: Some(crc32(&plain1)),
+                        ..solid.clone()
+                    },
+                ),
+                file_block(
+                    "two.txt",
+                    &packed2,
+                    &FileOpts {
+                        unpacked: Some(plain2.len() as u64),
+                        crc: Some(crc32(&plain2)),
+                        ..solid
+                    },
+                ),
+                end_block(0),
+            ],
+        );
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain1);
+        assert_eq!(files[1].1, plain2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ppmd_truncated_header_errors() {
+        let dir = temp_dir("ppmd-trunc");
+        // PPMd block bit set, header bytes missing.
+        let path = lz_entry_archive(&dir, "ppmd.rar", &[0x80], b"0123456789");
+        assert!(extract_all(&path, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm_and_old_generation_unsupported() {
+        let dir = temp_dir("unsup");
         // VM filter symbol 257.
         let mut lengths = [0u8; TABLE_SIZE];
         lengths[65] = 1;
