@@ -1690,6 +1690,12 @@ fn write_shell_registry_values() -> Result<(), String> {
         ("ItemCompressEmail", item_flag("ctx_compress_email", true)),
         ("ItemTest", item_flag("ctx_test", false)),
         ("ItemConvert", item_flag("ctx_convert", false)),
+        ("DragAdd", item_flag("ctx_drag_add", true)),
+        ("DragExtract", item_flag("ctx_drag_extract", true)),
+        ("SfxCheckLocal", item_flag("ctx_sfx_local", true)),
+        ("SfxCheckNetwork", item_flag("ctx_sfx_network", true)),
+        ("SfxCheckOther", item_flag("ctx_sfx_other", true)),
+        ("SfxCheckCloud", item_flag("ctx_sfx_cloud", false)),
     ] {
         let status = std::process::Command::new("reg.exe")
             .args([
@@ -14855,7 +14861,7 @@ fn context_items_dialog(owner: HWND) {
     // Persisted as ctx_* flags for the shell extension.
     // (key, label, default on). Add to ZIP defaults off: the
     // original shows one "Add to <name>" item, not both formats.
-    let items: [(&str, &str, bool); 12] = [
+    let items: [(&str, &str, bool); 18] = [
         ("ctx_extract_files", "Extract &files...", true),
         ("ctx_extract_here", "Extract &here", true),
         ("ctx_extract_to", "Extract to &folder\\", true),
@@ -14868,8 +14874,14 @@ fn context_items_dialog(owner: HWND) {
         ("ctx_compress_email", "Compress and email...", true),
         ("ctx_test", "&Test archive", false),
         ("ctx_convert", "Convert archive...", false),
+        ("ctx_drag_add", "Drag and drop: display archiving items", true),
+        ("ctx_drag_extract", "Drag and drop: display extraction items", true),
+        ("ctx_sfx_local", "Check for SFX archives: local disks", true),
+        ("ctx_sfx_network", "Check for SFX archives: network disks", true),
+        ("ctx_sfx_other", "Check for SFX archives: other disks", true),
+        ("ctx_sfx_cloud", "Check for SFX archives: cloud files", false),
     ];
-    let mut spec = DlgSpec::new("Context menu items", 280, 232);
+    let mut spec = DlgSpec::new("Context menu items", 280, 316);
     spec.controls = items
         .iter()
         .enumerate()
@@ -14878,11 +14890,11 @@ fn context_items_dialog(owner: HWND) {
     spec.controls.push(label(
         ALWAYS,
         8,
-        180,
+        264,
         264,
         "Always display archiving items for (masks, * = all):",
     ));
-    spec.controls.push(edit(201, ALWAYS, 8, 194, 264));
+    spec.controls.push(edit(201, ALWAYS, 8, 278, 264));
     let mut initial = DlgResult::default();
     for (i, (key, _, default_on)) in items.iter().enumerate() {
         initial.checked.insert(

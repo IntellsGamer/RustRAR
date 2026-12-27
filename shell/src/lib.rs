@@ -27,6 +27,7 @@ mod imp {
     use windows::Win32::Foundation::*;
     use windows::Win32::System::Com::*;
     use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
     use windows::Win32::System::Registry::*;
     use windows::Win32::UI::Shell::*;
 
@@ -311,8 +312,39 @@ mod imp {
                 .to_lowercase().ends_with(".exe") && is_sfx(path))
     }
 
+    /// Where to check for SFX archives (original defaults:
+    /// local/network/other on, cloud off).
+    fn sfx_check_allowed(path: &std::path::Path) -> bool {
+        let text = path.to_string_lossy().to_lowercase();
+        for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+            if let Ok(root) = std::env::var(var) {
+                if !root.is_empty() && text.starts_with(&root.to_lowercase()) {
+                    return shell_setting_default("SfxCheckCloud", false);
+                }
+            }
+        }
+        if text.starts_with("\\\\") {
+            return shell_setting("SfxCheckNetwork");
+        }
+        let root: Vec<u16> = text
+            .chars()
+            .take(3)
+            .collect::<String>()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        match unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } {
+            3 => shell_setting("SfxCheckLocal"),   // DRIVE_FIXED
+            4 => shell_setting("SfxCheckNetwork"), // DRIVE_REMOTE
+            _ => shell_setting("SfxCheckOther"),
+        }
+    }
+
     /// SFX exe: contains ZIP EOCD or RAR signature in tail/head scan.
     fn is_sfx(path: &std::path::Path) -> bool {
+        if !sfx_check_allowed(path) {
+            return false;
+        }
         use std::io::{Read, Seek, SeekFrom};
         let Ok(mut f) = std::fs::File::open(path) else { return false };
         let Ok(len) = f.seek(SeekFrom::End(0)) else { return false };
