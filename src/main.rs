@@ -10884,9 +10884,9 @@ fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, u
     result
 }
 
-/// Native decoder (batch 1) is opt-in via RUSTRAR_NATIVE_DECODE=1
-/// and only for plain RAR5 (no SFX prefix). Default path below is
-/// unchanged when the flag is off.
+/// Native decoder (batches 1-2: container, store, LZ) is opt-in
+/// via RUSTRAR_NATIVE_DECODE=1 and only for plain RAR5 (no SFX
+/// prefix). Default path below is unchanged when the flag is off.
 fn native_decode_applies(path: &Path) -> bool {
     rar5_decode::enabled() && rar5_decode::is_rar5(path)
 }
