@@ -200,7 +200,7 @@ mod imp {
     /// "Always display archiving items for" masks: space-separated
     /// wildcards ("*", "*.rar", "backup*") matched against the
     /// file name, case-insensitive, like the original.
-    fn always_archiving_for(path: &Path) -> bool {
+    fn always_archiving_for(path: &std::path::Path) -> bool {
         // Original default masks: "*.iso" (REA 7.30). An
         // explicitly empty setting means no override; absent
         // setting falls back to the original default. The
