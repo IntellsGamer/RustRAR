@@ -3553,7 +3553,7 @@ impl Archive {
         if quota > 0 {
             let mut br = BitStream::new(reader, entry.packed_size);
             let mut literals: Vec<u8> = Vec::with_capacity(4096);
-            while sink.produced + literals.len() as u64 < quota {
+            while sink.produced + (literals.len() as u64) < quota {
                 if self.state.block_open {
                     // Solid continuation: the previous
                     // entry ended mid-block, so this
