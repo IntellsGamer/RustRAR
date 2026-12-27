@@ -1709,6 +1709,26 @@ fn write_shell_registry_values() -> Result<(), String> {
             return Err(format!("reg.exe failed writing {name}"));
         }
     }
+    // "Always display archiving items for" masks (string value).
+    let masks = extra_get("ctx_always_archiving").unwrap_or_default();
+    let status = std::process::Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKCU\Software\RustRAR\Shell",
+            "/v",
+            "AlwaysArchivingFor",
+            "/t",
+            "REG_SZ",
+            "/d",
+            masks.trim(),
+            "/f",
+        ])
+        .env_remove("RUSTAR_PASSWORD")
+        .status()
+        .map_err(|e| format!("reg.exe failed: {e}"))?;
+    if !status.success() {
+        return Err("reg.exe failed writing AlwaysArchivingFor".into());
+    }
     // Cascaded menus are either/or, like the original: cascaded on
     // means one RustRAR submenu and no flattened items; off means
     // the flat verbs and no cascade (the DLL hides its root when
@@ -14832,12 +14852,20 @@ fn context_items_dialog(owner: HWND) {
         ("ctx_test", "&Test archive", true),
         ("ctx_convert", "Convert archive...", true),
     ];
-    let mut spec = DlgSpec::new("Context menu items", 280, 200);
+    let mut spec = DlgSpec::new("Context menu items", 280, 232);
     spec.controls = items
         .iter()
         .enumerate()
         .map(|(i, (_, text, _))| check(101 + i as i32, ALWAYS, 8, 8 + 14 * i as i32, 264, text))
         .collect();
+    spec.controls.push(label(
+        ALWAYS,
+        8,
+        180,
+        264,
+        "Always display archiving items for (masks, * = all):",
+    ));
+    spec.controls.push(edit(201, ALWAYS, 8, 194, 264));
     let mut initial = DlgResult::default();
     for (i, (key, _, default_on)) in items.iter().enumerate() {
         initial.checked.insert(
@@ -14849,7 +14877,11 @@ fn context_items_dialog(owner: HWND) {
             },
         );
     }
+    initial
+        .text
+        .insert(201, extra_get("ctx_always_archiving").unwrap_or_default());
     if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
+        extra_set(&[("ctx_always_archiving", result.get(201).trim())]);
         let pairs: Vec<(&str, &str)> = items
             .iter()
             .enumerate()

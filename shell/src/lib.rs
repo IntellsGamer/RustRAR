@@ -164,6 +164,82 @@ mod imp {
         }
     }
 
+    fn shell_setting_string(name: &str) -> String {
+        unsafe {
+            let mut key = HKEY::default();
+            let sub: Vec<u16> = "Software\\RustRAR\\Shell\0".encode_utf16().collect();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut key).is_err() {
+                return String::new();
+            }
+            let val: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let mut buf = [0u16; 512];
+            let mut len = (buf.len() * 2) as u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            let ok = RegQueryValueExW(
+                key,
+                PCWSTR(val.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut len),
+            )
+            .is_ok();
+            let _ = RegCloseKey(key);
+            if !ok {
+                return String::new();
+            }
+            let n = (len as usize / 2).min(buf.len());
+            String::from_utf16_lossy(&buf[..n])
+                .trim_end_matches('\0')
+                .to_string()
+        }
+    }
+
+    /// "Always display archiving items for" masks: space-separated
+    /// wildcards ("*", "*.rar", "backup*") matched against the
+    /// file name, case-insensitive, like the original.
+    fn always_archiving_for(path: &Path) -> bool {
+        let masks = shell_setting_string("AlwaysArchivingFor");
+        if masks.trim().is_empty() {
+            return false;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        masks.split_whitespace().any(|mask| {
+            let mask = mask.to_lowercase();
+            if mask == "*" {
+                return true;
+            }
+            // Simple wildcard match: split on '*', anchor ends.
+            let parts: Vec<&str> = mask.split('*').collect();
+            if parts.len() == 1 {
+                return name == mask || name.ends_with(&format!(".{mask}"));
+            }
+            let mut pos = 0usize;
+            for (i, part) in parts.iter().enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                if i == 0 {
+                    if !name[pos..].starts_with(part) {
+                        return false;
+                    }
+                    pos += part.len();
+                } else if i == parts.len() - 1 {
+                    return name[pos..].ends_with(part);
+                } else {
+                    match name[pos..].find(part) {
+                        Some(at) => pos += at + part.len(),
+                        None => return false,
+                    }
+                }
+            }
+            true
+        })
+    }
+
     fn alloc_pwstr(s: &str) -> Result<PWSTR> {
         let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
         unsafe {
@@ -289,7 +365,7 @@ mod imp {
             // Add to ZIP is opt-in: the original shows one
             // "Add to <name>" item (profile format), not both
             // RAR and ZIP variants (Ilya, 2026-12-27: menu had
-            // too many items vs WinRAR).
+            // too many items vs the original).
             let item_on = if self.kind == Kind::AddToZip {
                 shell_setting_default(self.kind.setting_name(), false)
             } else {
@@ -323,7 +399,11 @@ mod imp {
                 // right-clicked archive shows only extraction
                 // commands; archiving items return for groups
                 // and mixed selections.
-                if !self.kind.archive_only() && paths.len() == 1 && archive_count == 1 {
+                if !self.kind.archive_only()
+                    && paths.len() == 1
+                    && archive_count == 1
+                    && !always_archiving_for(&paths[0])
+                {
                     return Ok(ECS_HIDDEN.0 as u32);
                 }
             }
