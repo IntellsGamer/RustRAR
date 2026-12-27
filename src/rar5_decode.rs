@@ -21,8 +21,8 @@
 //! - Original-created archives may use block splits, table
 //!   reuse, level-table zero escapes and filter placements our
 //!   encoder never emits; those paths are implemented from the
-//!   format layout but still need oracle-fixture confirmation
-//!   (see DECODER-HARNESS.md) before the flag defaults on.
+//!   format layout and oracle-fixture confirmed 2026-12-27
+//!   (solid/audio/encrypted/volume fixtures).
 //!
 //! Wiring: only used when `RUSTRAR_NATIVE_DECODE=1`; the default
 //! extraction path is unchanged.
@@ -164,6 +164,53 @@ mod lz_tests {
             let archive = build_archive(&dir, &[("t.bin", data, &packed, 3, false, 0)]);
             assert_eq!(extract_all(&archive)[0].1, data);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lz_empty_file_tables_only_block_empty_main() {
+        // Oracle rar5-enc empty.txt: an encrypted empty file
+        // still carries a compressed block, tables only, with
+        // every code length zero (empty main table). Hand-build
+        // that block: level lengths all zero except symbol 19
+        // (zero-run long) at length 1, then zero runs covering
+        // all 430 lengths. Extraction must yield zero bytes,
+        // not "empty main Huffman table".
+        let dir = temp_dir("lz-empty-main");
+        let mut bits: Vec<bool> = Vec::new();
+        let mut push = |bits: &mut Vec<bool>, value: u32, count: u32| {
+            for i in (0..count).rev() {
+                bits.push(value >> i & 1 != 0);
+            }
+        };
+        // Nibbles: escape 15 + 15 (17 zero lengths, symbols
+        // 0-16), 0, 0 (symbols 17, 18), 1 (symbol 19).
+        for nibble in [15u32, 15, 0, 0, 1] {
+            push(&mut bits, nibble, 4);
+        }
+        // Symbol 19 has the only level code (0, length 1);
+        // each token is that bit plus a 7-bit run extra.
+        for rep in [138u32, 138, 138, 16] {
+            push(&mut bits, 0, 1);
+            push(&mut bits, rep - 11, 7);
+        }
+        assert_eq!(bits.len(), 52);
+        let mut payload = vec![0u8; bits.len().div_ceil(8)];
+        for (i, bit) in bits.iter().enumerate() {
+            if *bit {
+                payload[i / 8] |= 1 << (7 - i % 8);
+            }
+        }
+        // Block header: last + tables, 4 valid bits in the
+        // final payload byte, 1 size byte.
+        let flags = 0xC0u8 | 3;
+        let mut packed = vec![flags, 0x5A ^ flags ^ payload.len() as u8];
+        packed.push(payload.len() as u8);
+        packed.extend_from_slice(&payload);
+        let archive = build_archive(&dir, &[("empty.txt", b"", &packed, 3, false, 0)]);
+        let got = extract_all(&archive);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1270,29 +1317,81 @@ impl Archive {
             let last = entry.portions.last_mut().unwrap();
             last.packed_crc32 = entry.data_crc32;
             last.packed_blake2sp = entry.blake2sp;
-            // The portion is the last block of its volume: an
-            // end header with the more-volumes flag follows
-            // (tolerate a bare EOF boundary too).
-            if self.pos < self.file_len {
-                let end = self.read_block()?;
-                if end.htype != 5 {
-                    return Err(corrupt(
-                        "split entry portion not followed by end header",
-                    ));
+            // The portion is the last file block of its volume,
+            // but service blocks still follow it before the end
+            // header: the original writes the volume's QO
+            // (quick-open) record there, after the split portion
+            // and before the end header, then zero padding to
+            // the volume size (oracle rar5-vol part1: portion,
+            // QO, end, 8 zero bytes). Skip service blocks (a
+            // split one resolves recursively, landing in the
+            // volume that then holds our continuation) and
+            // skip-if-unknown blocks until the end header with
+            // the more-volumes flag (tolerate a bare EOF
+            // boundary too).
+            let mut need_advance = true;
+            loop {
+                if self.pos >= self.file_len {
+                    break;
                 }
-                let mut p = 0usize;
-                let flags = read_vint(&end.body, &mut p).unwrap_or(0);
-                if flags & 0x0001 == 0 {
-                    return Err(corrupt(
-                        "split entry continues but archive end header says no more volumes",
-                    ));
+                let block = self.read_block()?;
+                match block.htype {
+                    5 => {
+                        let mut p = 0usize;
+                        let flags = read_vint(&block.body, &mut p).unwrap_or(0);
+                        if flags & 0x0001 == 0 {
+                            return Err(corrupt(
+                                "split entry continues but archive end header says no more volumes",
+                            ));
+                        }
+                        self.pos = block.data_end;
+                        break;
+                    }
+                    3 => {
+                        let mut svc = parse_file_header(&block)?;
+                        self.pos = block.data_end;
+                        if svc.split_before {
+                            return Err(corrupt(
+                                "split entry portion followed by unexpected continuation header",
+                            ));
+                        }
+                        if svc.split_after {
+                            self.resolve_split(&mut svc)?;
+                            if svc.name_bytes == b"CMT" {
+                                let data = self.read_service_data(&svc)?;
+                                self.comment = Some(
+                                    String::from_utf8_lossy(&data).into_owned(),
+                                );
+                            }
+                            need_advance = false;
+                            break;
+                        }
+                        if svc.name_bytes == b"CMT" {
+                            let data = self.read_service_data(&svc)?;
+                            self.comment =
+                                Some(String::from_utf8_lossy(&data).into_owned());
+                        }
+                    }
+                    _ if block.hflags & 0x0004 != 0
+                        && !matches!(block.htype, 1 | 2 | 4) =>
+                    {
+                        self.pos = block.data_end;
+                    }
+                    _ => {
+                        return Err(corrupt(
+                            "split entry portion not followed by end header",
+                        ));
+                    }
                 }
-                self.pos = end.data_end;
             }
-            self.advance_volume()?;
-            // Read this volume's headers until the continuation
-            // file/service header. Empty volumes (end header
-            // with more-volumes, no portion) chain onward.
+            if need_advance {
+                self.advance_volume()?;
+            }
+            // Read headers until the continuation file/service
+            // header. Empty volumes (end header with
+            // more-volumes, no portion) chain onward, and
+            // interleaved service blocks are skipped the same
+            // way as before the end header above.
             let cont = loop {
                 if self.pos >= self.file_len {
                     return Err(corrupt(
@@ -1322,8 +1421,26 @@ impl Archive {
                         if !self.main_seen {
                             return Err(corrupt("file block before main header"));
                         }
+                        let mut cand = parse_file_header(&block)?;
                         self.pos = block.data_end;
-                        break parse_file_header(&block)?;
+                        if cand.is_service && !cand.split_before {
+                            if cand.split_after {
+                                self.resolve_split(&mut cand)?;
+                                if cand.name_bytes == b"CMT" {
+                                    let data = self.read_service_data(&cand)?;
+                                    self.comment = Some(
+                                        String::from_utf8_lossy(&data).into_owned(),
+                                    );
+                                }
+                            } else if cand.name_bytes == b"CMT" {
+                                let data = self.read_service_data(&cand)?;
+                                self.comment = Some(
+                                    String::from_utf8_lossy(&data).into_owned(),
+                                );
+                            }
+                            continue;
+                        }
+                        break cand;
                     }
                     5 => {
                         let mut p = 0usize;
@@ -1785,17 +1902,19 @@ impl Archive {
 // payload byte minus 1, bits 3-4: payload-size byte count minus 1,
 // bit 6: last block, bit 7: Huffman tables present), checksum byte
 // (0x5A ^ flags ^ size bytes), payload size little-endian, then the
-// MSB-first bit payload. Tables: 19 level code lengths as nibbles
-// (15 = zero-run escape; level symbols 0-14 literal length,
-// 15/16 repeat previous, 17/18 zero run; oracle-confirmed
-// 2026-12-27 against original-created fixtures), RLE lengths for
-// Main 306 / Distance 64 / Align 16 / Length 44.
+// MSB-first bit payload. Tables: 20 level code lengths as nibbles
+// (15 = zero-run escape, next nibble + 2 zero lengths; level
+// symbols 0-15 literal length, 16/17 repeat previous, 18/19 zero
+// run; oracle-confirmed 2026-12-27 against original-created
+// fixtures — a 19-symbol renumbering is isomorphic on tables
+// without a length-15 literal, which is how it hid), RLE lengths
+// for Main 306 / Distance 64 / Align 16 / Length 44.
 
 const MAIN_SYMBOLS: usize = 306;
 const DIST_SYMBOLS: usize = 64;
 const ALIGN_SYMBOLS: usize = 16;
 const LENGTH_SYMBOLS: usize = 44;
-const LEVEL_SYMBOLS: usize = 19;
+const LEVEL_SYMBOLS: usize = 20;
 const TABLE_SIZE: usize = MAIN_SYMBOLS + DIST_SYMBOLS + ALIGN_SYMBOLS + LENGTH_SYMBOLS;
 /// Filter blocks longer than this are cancelled by decoders
 /// (encoder never plans above 256 KiB segments).
@@ -2192,16 +2311,15 @@ fn length_bonus(dist: usize) -> usize {
 }
 
 fn parse_tables(br: &mut BitReader) -> io::Result<Tables> {
-    // 19 level code lengths, 4 bits each. 15 is a zero-run
-    // escape: the next nibble counts additional zero lengths.
-    // Our encoder caps level lengths at 14 and never emits it;
-    // original-created fixtures must confirm this reading.
+    // 20 level code lengths, 4 bits each. 15 is a zero-run
+    // escape: the next nibble + 2 counts zero lengths. Our
+    // encoder caps level lengths at 14 and never emits it.
     let mut level_lengths = [0u8; LEVEL_SYMBOLS];
     let mut i = 0usize;
     while i < LEVEL_SYMBOLS {
         let value = br.read(4)? as u8;
         if value == 15 {
-            let zeros = 1 + br.read(4)? as usize;
+            let zeros = 2 + br.read(4)? as usize;
             if i + zeros > LEVEL_SYMBOLS {
                 return Err(corrupt("level table zero run overruns table"));
             }
@@ -2220,16 +2338,16 @@ fn parse_tables(br: &mut BitReader) -> io::Result<Tables> {
     while filled < TABLE_SIZE {
         let symbol = level.decode(br)? as usize;
         match symbol {
-            0..=14 => {
+            0..=15 => {
                 lengths[filled] = symbol as u8;
                 filled += 1;
             }
-            15 | 16 => {
+            16 | 17 => {
                 if filled == 0 {
                     return Err(corrupt("code length repeat with no previous length"));
                 }
                 let prev = lengths[filled - 1];
-                let repeat = if symbol == 15 {
+                let repeat = if symbol == 16 {
                     3 + br.read(3)? as usize
                 } else {
                     11 + br.read(7)? as usize
@@ -2248,8 +2366,8 @@ fn parse_tables(br: &mut BitReader) -> io::Result<Tables> {
                 }
                 filled += repeat;
             }
-            17 | 18 => {
-                let repeat = if symbol == 17 {
+            18 | 19 => {
+                let repeat = if symbol == 18 {
                     3 + br.read(3)? as usize
                 } else {
                     11 + br.read(7)? as usize
@@ -2262,16 +2380,18 @@ fn parse_tables(br: &mut BitReader) -> io::Result<Tables> {
     let (main, rest) = lengths.split_at(MAIN_SYMBOLS);
     let (dist, rest) = rest.split_at(DIST_SYMBOLS);
     let (align, length) = rest.split_at(ALIGN_SYMBOLS);
-    let tables = Tables {
+    // An empty main table is not corrupt per se: an encrypted
+    // empty file carries a tables-only block whose lengths are
+    // all zero (oracle rar5-enc empty.txt), and a solid empty
+    // file's block exists only to establish tables. Decoding a
+    // symbol from it still errors in Huffman::decode, and a
+    // zero quota never asks for one.
+    Ok(Tables {
         main: Huffman::build(main)?,
         dist: Huffman::build(dist)?,
         align: Huffman::build(align)?,
         length: Huffman::build(length)?,
-    };
-    if tables.main.max_len == 0 {
-        return Err(corrupt("empty main Huffman table"));
-    }
-    Ok(tables)
+    })
 }
 
 impl Archive {
@@ -2423,6 +2543,12 @@ impl Archive {
         br: &mut BitReader,
         sink: &mut OutputSink,
     ) -> io::Result<()> {
+        // Zero declared output: the block carries tables only
+        // (empty file, possibly establishing solid tables);
+        // remaining bits are padding, never symbols.
+        if sink.quota == 0 {
+            return Ok(());
+        }
         let mut literals: Vec<u8> = Vec::with_capacity(4096);
         while br.bitpos < br.total_bits && sink.pos + literals.len() as u64 <= sink.quota {
             // Stop exactly at the declared output size; padding
@@ -3084,11 +3210,15 @@ mod tests {
     }
 
     #[test]
-    fn oracle_table_grammar_19_level_symbols() {
+    fn oracle_table_grammar_20_level_symbols() {
         // Block payload of an original-created RAR5 -m3 archive
         // (oracle fixture rar5-m3, text.txt). Level alphabet is
-        // 19 symbols: 0-14 literal lengths, 15/16 repeat previous,
-        // 17/18 zero runs. All four tables must parse complete.
+        // 20 symbols: 0-15 literal lengths, 16/17 repeat previous,
+        // 18/19 zero runs, nibble escape 15 = next nibble + 2
+        // zero lengths. All four tables must parse complete.
+        // (A 19-symbol renumbering parses this payload to the
+        // same bit position and literals — the isomorphism that
+        // hid the bug until random/audio tables desynced.)
         let hex = "24554333f65053a5556a9c6c6d91f821c70212fbc90893a0a51fa096ee86f865519ffde74e1ca7727a5329caec399cb19ebad637e1a5abc29e33d37da5efab1d7f9cbf79ef68779d29f6d2b95d7d65af996d5f7ace5beb9f6e2daa56ae32de55df8db9ab956dc7f800000001f19c8ff0000000011fe0000000023fc0000000047f8000000008ff0000000011fe0000000023fc0000000047f8000000008ff0000000011fe0000000023fc000000007f400";
         let payload: Vec<u8> = (0..hex.len())
             .step_by(2)
@@ -3111,6 +3241,49 @@ mod tests {
             first.push(tables.main.decode(&mut br).unwrap() as u8);
         }
         assert_eq!(&first, b"alpha");
+    }
+
+    #[test]
+    fn oracle_table_grammar_random_and_audio_blocks() {
+        // Table headers of original-created blocks that the
+        // 19-symbol reading desynced on (oversubscribed level
+        // table): rar5-m3-solid random.bin block 0 and
+        // rar5-audio-m5 tone.wav block 1. Both must parse to
+        // Kraft-complete tables at the exact bit position.
+        let cases: &[(&str, usize, [usize; 4])] = &[
+            (
+                "3052f2454f34333c7fdb3fe3551eed56242080e14d824788480a86952d39a115",
+                214,
+                [10, 3, 3, 0],
+            ),
+            (
+                "4064533334466660456569a6b0b69e04d626d2693d9bac975b4575b217582eb635ec7a79536b03589a69b49b5963cbbbec177df9f7def027bef03a88b8b8834594502083ad4ea6674785885d206483240ea7168022041ff0e08f64cda4d63a6f",
+                716,
+                [14, 10, 7, 6],
+            ),
+        ];
+        for (hex, bitpos, max_lens) in cases {
+            let payload: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            let mut br = BitReader {
+                data: &payload,
+                bitpos: 0,
+                total_bits: payload.len() * 8,
+            };
+            let tables = parse_tables(&mut br).unwrap();
+            assert_eq!(br.bitpos, *bitpos);
+            assert_eq!(
+                [
+                    tables.main.max_len as usize,
+                    tables.dist.max_len as usize,
+                    tables.align.max_len as usize,
+                    tables.length.max_len as usize,
+                ],
+                *max_lens
+            );
+        }
     }
 
     #[test]
@@ -3523,6 +3696,80 @@ mod vol_tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].1, stored);
         assert_eq!(got[1].1, data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_entry_with_qo_service_before_end_header() {
+        // Oracle rar5-vol / rar5-solid-vol / rar5-henc-vol:
+        // the original writes the volume's QO service block
+        // after a split entry's portion and before the end
+        // header, then zero padding to the volume size. That
+        // layout must resolve, not error with "split entry
+        // portion not followed by end header".
+        let dir = temp_dir("split-qo");
+        let data = compressible(120_000);
+        let tail = compressible(5_000);
+        let mut state = crate::rar5_compress::EncoderState::new();
+        let packed = compress_state(&data, 3, &mut state);
+        let first = build_volumes(
+            &dir,
+            "qo",
+            &[
+                Spec {
+                    name: "packed.bin",
+                    data: &data,
+                    packed: &packed,
+                    method: 3,
+                    solid: false,
+                    cuts: &[packed.len() / 2],
+                    encrypted: false,
+                },
+                Spec {
+                    name: "tail.bin",
+                    data: &tail,
+                    packed: &tail,
+                    method: 0,
+                    solid: false,
+                    cuts: &[],
+                    encrypted: false,
+                },
+            ],
+            false,
+            false,
+        );
+        // Splice a QO service block into part 1 just before
+        // its end header, plus 8 zero padding bytes after it.
+        let qo_data = [0xA5u8; 55];
+        let mut qo_body = Vec::new();
+        crate::write_vint(&mut qo_body, 0); // file flags
+        crate::write_vint(&mut qo_body, qo_data.len() as u64);
+        crate::write_vint(&mut qo_body, 0); // attributes
+        crate::write_vint(&mut qo_body, 0); // compression info
+        crate::write_vint(&mut qo_body, 0); // host OS
+        crate::write_vint(&mut qo_body, 2);
+        qo_body.extend_from_slice(b"QO");
+        let mut qo = crate::rar5_block(
+            3,
+            0x0006, // data area + skip if unknown, as written
+            None,
+            Some(qo_data.len() as u64),
+            &qo_body,
+        );
+        qo.extend_from_slice(&qo_data);
+        let end = crate::rar_end_volume_header(true);
+        let mut part1 = fs::read(&first).unwrap();
+        assert!(part1.ends_with(&end[..]));
+        part1.truncate(part1.len() - end.len());
+        part1.extend_from_slice(&qo);
+        part1.extend_from_slice(&end);
+        part1.extend_from_slice(&[0u8; 8]);
+        fs::write(&first, &part1).unwrap();
+
+        let got = extract_all(&first, None).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1, data);
+        assert_eq!(got[1].1, tail);
         let _ = fs::remove_dir_all(&dir);
     }
 

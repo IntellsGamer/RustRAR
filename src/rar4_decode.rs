@@ -325,15 +325,17 @@ fn dos_to_unix(dos: u32) -> Option<u32> {
 
 /// Parse the EXT_TIME field: a flags u16 with one nibble
 /// per time (mtime, ctime, atime, arctime from the top
-/// nibble down); nibble bit 3 = present, low bits = count
-/// of sub-second remainder bytes. The mtime DOS part is
-/// the FTIME field, so only its remainder bytes follow;
-/// the other times carry a full DOS u32 plus remainder.
-/// Returns (mtime_unix, bytes_consumed). The remainder
-/// only refines below one second for our purposes except
-/// the odd second DOS time cannot express: a remainder
-/// of at least half the 2-second span adds one second.
-/// ORACLE-CONFIRM: remainder byte order/scaling.
+/// nibble down); nibble bit 3 = present, bit 2 = the odd
+/// second DOS time cannot express, low 2 bits = count of
+/// sub-second remainder bytes (0-3). Verified against
+/// original-created fixtures: every file header carries
+/// a 5-byte field, flags 0xB000 or 0xF000 (mtime present,
+/// 3 remainder bytes, odd-second bit clear or set). The
+/// mtime DOS part is the FTIME field, so only its
+/// remainder bytes follow; the other times carry a full
+/// DOS u32 plus remainder. Returns (mtime_unix,
+/// bytes_consumed); the remainder is sub-second and does
+/// not affect the whole-second mtime.
 fn parse_ext_time(d: &[u8], ftime_dos: u32) -> io::Result<(Option<u32>, usize)> {
     let flags = u16le(d, 0).ok_or_else(|| corrupt("ext time flags truncated"))?;
     let mut pos = 2usize;
@@ -343,10 +345,7 @@ fn parse_ext_time(d: &[u8], ftime_dos: u32) -> io::Result<(Option<u32>, usize)> 
         if nibble & 0x8 == 0 {
             continue;
         }
-        let extra = (nibble & 0x7) as usize;
-        if extra > 3 {
-            return Err(corrupt("ext time remainder count out of range"));
-        }
+        let extra = (nibble & 0x3) as usize;
         if i > 0 {
             // ctime/atime/arctime: full DOS time present.
             if d.get(pos..pos + 4).is_none() {
@@ -354,21 +353,12 @@ fn parse_ext_time(d: &[u8], ftime_dos: u32) -> io::Result<(Option<u32>, usize)> 
             }
             pos += 4;
         }
-        let rem = d
-            .get(pos..pos + extra)
-            .ok_or_else(|| corrupt("ext time remainder truncated"))?;
+        if d.get(pos..pos + extra).is_none() {
+            return Err(corrupt("ext time remainder truncated"));
+        }
         pos += extra;
-        if i == 0 && extra > 0 {
-            // Remainder as a big-endian fraction of the
-            // 2-second DOS span.
-            let mut value: u64 = 0;
-            for &b in rem {
-                value = (value << 8) | b as u64;
-            }
-            let span = 1u64 << (8 * extra);
-            if value * 2 >= span {
-                mtime = mtime.map(|t| t + 1);
-            }
+        if i == 0 && nibble & 0x4 != 0 {
+            mtime = mtime.map(|t| t + 1);
         }
     }
     Ok((mtime, pos))
@@ -660,15 +650,18 @@ impl Huffman {
     }
 }
 
-// RAR 2.9/3.6 LZ tables: Main 299 (256 literals, 256 =
-// end of block, 257 = VM filter, 258 = repeat last match,
-// 259-262 = repeat distance, 263-298 = length slots),
-// Distance 60, LowDist 16 (low nibble of large
-// distances), Rep 28 (repeat-distance lengths).
-// ORACLE-CONFIRM: table sizes against original fixtures.
+// RAR 2.9/3.6 LZ tables, verified black-box against
+// original-created fixtures (Kraft sums exactly 1 for
+// every table, CRC-exact decode): Main 299 (256 literals,
+// 256 = end of block, 257 = VM filter, 258 = repeat last
+// match, 259-262 = repeat distance, 263-270 = short
+// length-2 matches, 271-298 = length slots 0-27),
+// Distance 60, LowDist 17 (low nibble of large distances
+// plus symbol 16 = repeat previous low nibble), Rep 28
+// (repeat-distance length slots). Total 404 lengths.
 const MAIN_SYMBOLS: usize = 299;
 const DIST_SYMBOLS: usize = 60;
-const LOWDIST_SYMBOLS: usize = 16;
+const LOWDIST_SYMBOLS: usize = 17;
 const REP_SYMBOLS: usize = 28;
 const LEVEL_SYMBOLS: usize = 20;
 const TABLE_SIZE: usize = MAIN_SYMBOLS + DIST_SYMBOLS + LOWDIST_SYMBOLS + REP_SYMBOLS;
@@ -709,16 +702,21 @@ fn length_bonus(dist: usize) -> usize {
     (dist >= 0x2000) as usize + (dist >= 0x40000) as usize
 }
 
-/// Read one block's Huffman tables. A reset bit clears
-/// the previous code lengths; the 20 level-code lengths
-/// follow as nibbles (15 = zero-run escape, as in RAR5);
-/// then TABLE_SIZE lengths are level-coded: symbols
-/// 0-15 are deltas added to the previous length modulo
-/// 16, 16/17 repeat the previous length, 18/19 are zero
-/// runs (short/long forms). ORACLE-CONFIRM: reset bit,
-/// delta semantics, and run-symbol assignment.
+/// Read one block's Huffman tables. The first bit is
+/// 0 for fresh tables (lengths coded against zero) and
+/// 1 for lengths delta-coded against the previous
+/// block's lengths; every original-created first block
+/// carries 0 here. The 20 level-code lengths follow as
+/// nibbles (15 = zero-run escape: 2 + next nibble zero
+/// lengths; the +2 is what makes the level table's Kraft
+/// sum exactly 1 on the fixtures, including the audio
+/// block whose 20th symbol is used). Then TABLE_SIZE
+/// lengths are level-coded: symbols 0-15 are deltas
+/// added to the old length modulo 16, 16/17 repeat the
+/// previous length (3+3 bits / 11+7 bits), 18/19 are
+/// zero runs (same count forms).
 fn parse_tables(br: &mut BitStream, old_lengths: &mut [u8; TABLE_SIZE]) -> io::Result<Tables> {
-    if br.read_bit()? {
+    if !br.read_bit()? {
         *old_lengths = [0u8; TABLE_SIZE];
     }
     let mut level_lengths = [0u8; LEVEL_SYMBOLS];
@@ -726,7 +724,7 @@ fn parse_tables(br: &mut BitStream, old_lengths: &mut [u8; TABLE_SIZE]) -> io::R
     while i < LEVEL_SYMBOLS {
         let value = br.read(4)? as u8;
         if value == 15 {
-            let zeros = 1 + br.read(4)? as usize;
+            let zeros = 2 + br.read(4)? as usize;
             if i + zeros > LEVEL_SYMBOLS {
                 return Err(corrupt("level table zero run overruns table"));
             }
@@ -2624,7 +2622,18 @@ struct DecodeState {
     window_cap: usize,
     old_dist: [usize; 4],
     last_len: usize,
+    /// Previous LowDist nibble, repeated by LowDist
+    /// symbol 16.
+    prev_low: usize,
     old_lengths: [u8; TABLE_SIZE],
+    /// Tables of the currently open LZ block. A solid
+    /// entry whose predecessor ended mid-block (quota
+    /// reached without an end-of-block symbol) continues
+    /// the symbol stream directly with these tables and
+    /// no block header; verified on the solid fixtures
+    /// (8-byte continuation chunks decode CRC-exact).
+    tables: Option<Tables>,
+    block_open: bool,
     /// PPMd model, persisting across solid entries and
     /// across PPMd blocks until a reset header or a
     /// non-solid entry clears it.
@@ -2643,7 +2652,10 @@ impl Default for DecodeState {
             window_cap: 4 * 1024 * 1024,
             old_dist: [0; 4],
             last_len: 0,
+            prev_low: 0,
             old_lengths: [0u8; TABLE_SIZE],
+            tables: None,
+            block_open: false,
             ppmd: None,
             vm_programs: Vec::new(),
             vm_prev_block_len: 0,
@@ -2657,7 +2669,10 @@ impl DecodeState {
         self.window.clear();
         self.old_dist = [0; 4];
         self.last_len = 0;
+        self.prev_low = 0;
         self.old_lengths = [0u8; TABLE_SIZE];
+        self.tables = None;
+        self.block_open = false;
         self.ppmd = None;
         self.vm_programs.clear();
         self.vm_prev_block_len = 0;
@@ -3538,16 +3553,32 @@ impl Archive {
         if quota > 0 {
             let mut br = BitStream::new(reader, entry.packed_size);
             let mut literals: Vec<u8> = Vec::with_capacity(4096);
-            while sink.produced + literals.len() as u64 <= quota {
-                if sink.produced + literals.len() as u64 == quota {
-                    break;
+            while sink.produced + literals.len() as u64 < quota {
+                if self.state.block_open {
+                    // Solid continuation: the previous
+                    // entry ended mid-block, so this
+                    // entry's packed data is a bare symbol
+                    // stream under the open block's tables.
+                    let tables = self
+                        .state
+                        .tables
+                        .clone()
+                        .ok_or_else(|| corrupt("solid continuation without tables"))?;
+                    let ended =
+                        self.decode_block(&tables, &mut br, quota, &mut literals, &mut sink)?;
+                    if ended {
+                        self.state.block_open = false;
+                        self.state.tables = None;
+                    }
+                    continue;
                 }
                 // Block-type bit: 1 = PPMd block, 0 = LZ
-                // block with fresh tables. ORACLE-CONFIRM
-                // block framing. A PPMd block decodes to
-                // the end of the entry (any following
-                // blocks would need an end marker we do
-                // not yet model; ORACLE-CONFIRM).
+                // block (tables follow). A PPMd block
+                // decodes to the end of the entry.
+                // ORACLE-CONFIRM PPMd framing: no fixture
+                // in the current oracle set exercises a
+                // true PPMd block (the -mct fixtures are
+                // LZ blocks).
                 if br.read_bit()? {
                     self.flush_literals(&mut literals, &mut sink)?;
                     self.decode_ppmd_block(
@@ -3559,7 +3590,14 @@ impl Archive {
                     break;
                 }
                 let tables = parse_tables(&mut br, &mut self.state.old_lengths)?;
-                self.decode_block(&tables, &mut br, quota, &mut literals, &mut sink)?;
+                self.state.tables = Some(tables.clone());
+                self.state.block_open = true;
+                let ended =
+                    self.decode_block(&tables, &mut br, quota, &mut literals, &mut sink)?;
+                if ended {
+                    self.state.block_open = false;
+                    self.state.tables = None;
+                }
             }
             self.flush_literals(&mut literals, &mut sink)?;
             if sink.produced != quota {
@@ -3660,6 +3698,10 @@ impl Archive {
         result
     }
 
+    /// Decode symbols until the entry quota is reached
+    /// (returns false; the block stays open for a solid
+    /// continuation) or an end-of-block symbol is read
+    /// (returns true).
     fn decode_block(
         &mut self,
         tables: &Tables,
@@ -3667,10 +3709,10 @@ impl Archive {
         quota: u64,
         literals: &mut Vec<u8>,
         sink: &mut Sink,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         loop {
             if sink.produced + literals.len() as u64 >= quota {
-                return Ok(());
+                return Ok(false);
             }
             let symbol = tables.main.decode(br)? as usize;
             match symbol {
@@ -3682,7 +3724,7 @@ impl Archive {
                 }
                 256 => {
                     self.flush_literals(literals, sink)?;
-                    return Ok(());
+                    return Ok(true);
                 }
                 257 => {
                     self.flush_literals(literals, sink)?;
@@ -3722,19 +3764,50 @@ impl Archive {
                     self.state.old_dist[0] = dist;
                     self.state.last_len = len;
                 }
-                263..=298 => {
+                263..=270 => {
+                    // Short match: length 2, distance in
+                    // raw bits. Symbol 263 covers dist
+                    // 1-4 (2 bits, value+1); symbols
+                    // 264-270 cover dist 5-8, 9-16, ...,
+                    // 257-512 (k = symbol-262 bits,
+                    // dist = 2^k + value + 1). Verified
+                    // against fixture plaintext (e.g. the
+                    // comment block, whose dist/rep/low
+                    // tables are empty, decodes CRC-exact
+                    // with only these matches).
                     self.flush_literals(literals, sink)?;
-                    let slot = symbol - 263;
+                    let dist = if symbol == 263 {
+                        br.read(2)? as usize + 1
+                    } else {
+                        let k = (symbol - 262) as u32;
+                        (1usize << k) + br.read(k)? as usize + 1
+                    };
+                    self.copy_match(dist, 2, quota, sink)?;
+                    self.state.old_dist = [
+                        dist,
+                        self.state.old_dist[0],
+                        self.state.old_dist[1],
+                        self.state.old_dist[2],
+                    ];
+                    self.state.last_len = 2;
+                }
+                271..=298 => {
+                    self.flush_literals(literals, sink)?;
+                    let slot = symbol - 271;
                     let (extra_bits, base) = length_slot_decode(slot);
-                    let encoder_len = base + br.read(extra_bits)? as usize;
+                    // Main length slots run one higher
+                    // than rep length slots (slot 0 = len
+                    // 3 here, len 2 via the rep table).
+                    let encoder_len = base + 1 + br.read(extra_bits)? as usize;
                     let dslot = tables.dist.decode(br)? as usize;
                     if dslot >= DIST_SYMBOLS {
                         return Err(corrupt("distance slot out of range"));
                     }
                     let (dextra_bits, dbase) = distance_slot_decode(dslot);
                     // Large distances: high bits raw, low
-                    // nibble Huffman-coded via LowDist.
-                    // ORACLE-CONFIRM condition.
+                    // nibble Huffman-coded via LowDist;
+                    // LowDist symbol 16 repeats the
+                    // previous low nibble.
                     let dextra = if dextra_bits < 4 {
                         br.read(dextra_bits)? as usize
                     } else {
@@ -3743,6 +3816,12 @@ impl Archive {
                         if low >= LOWDIST_SYMBOLS {
                             return Err(corrupt("low-distance symbol out of range"));
                         }
+                        let low = if low == 16 {
+                            self.state.prev_low
+                        } else {
+                            self.state.prev_low = low;
+                            low
+                        };
                         (high << 4) | low
                     };
                     let dist = dbase + dextra;
@@ -4410,10 +4489,10 @@ mod tests {
     }
 
     /// Emit a tables section mirroring the decoder's
-    /// assumptions (reset bit, level nibbles, delta/RLE
-    /// lengths). Level lengths: 0->2, 1/2/18/19->3.
+    /// grammar (fresh/delta bit: 0 = fresh, 1 = delta;
+    /// level nibbles; delta/RLE lengths).
     fn write_tables(bw: &mut BitWriter, lengths: &[u8; TABLE_SIZE], reset: bool) {
-        bw.write(reset as u32, 1);
+        bw.write((!reset) as u32, 1);
         // Level codes for every symbol this helper emits:
         // 0, the literal lengths present, and 18/19 runs.
         // (Symbol 3 was missing before, so its code was
@@ -4503,35 +4582,30 @@ mod tests {
         lengths[65] = 2; // 'A'
         lengths[66] = 2; // 'B'
         lengths[256] = 2; // end of block
-        lengths[263] = 2; // length slot 0 (len 2)
-        lengths[MAIN_SYMBOLS] = 1; // dist slot 0 (dist 1)
-        lengths[MAIN_SYMBOLS + 1] = 1; // dist slot 1 (dist 2)
+        lengths[263] = 2; // short match (len 2, dist 1-4)
         let main_codes = canonical_codes(&lengths[..MAIN_SYMBOLS]);
-        let dist_codes = canonical_codes(&lengths[MAIN_SYMBOLS..MAIN_SYMBOLS + DIST_SYMBOLS]);
         let mut bw = BitWriter::new();
-        // Block 1: A B match(len2,dist1) end -> "ABBB"
+        // Block 1: A B short(len2,dist1) end -> "ABBB"
         bw.write(0, 1); // LZ block
         write_tables(&mut bw, &lengths, true);
         for sym in [65usize, 66, 263] {
             let (code, len) = main_codes[sym];
             bw.write(code, len as u32);
             if sym == 263 {
-                let (dcode, dlen) = dist_codes[0];
-                bw.write(dcode, dlen as u32);
+                bw.write(0, 2); // dist = 0 + 1
             }
         }
         let (code, len) = main_codes[256];
         bw.write(code, len as u32);
         // Block 2: same tables via delta-zero lengths:
-        // A match(len2,dist2) -> +"ABA"
+        // A short(len2,dist2) -> +"ABA"
         bw.write(0, 1);
         write_tables(&mut bw, &lengths, false);
         let (code, len) = main_codes[65];
         bw.write(code, len as u32);
         let (code, len) = main_codes[263];
         bw.write(code, len as u32);
-        let (dcode, dlen) = dist_codes[1];
-        bw.write(dcode, dlen as u32);
+        bw.write(1, 2); // dist = 1 + 1
         let packed = bw.finish();
         let plain = b"ABBBABA";
         let path = lz_entry_archive(&dir, "lz.rar", &packed, plain);
@@ -4541,24 +4615,55 @@ mod tests {
     }
 
     #[test]
+    fn original_comment_block_decodes() {
+        // Packed bytes of the CMT subblock from an
+        // original-created RAR4 archive (oracle fixture
+        // rar4-comment): 20-symbol level table with the
+        // +2 zero escape, 404 code lengths, and short
+        // matches only (dist/rep/low tables empty).
+        let packed: [u8; 40] = [
+            0x08, 0x01, 0x48, 0xbe, 0x14, 0x10, 0xfb, 0xd8, 0x53, 0x9a, 0xc3, 0x7a, 0x04, 0x1f,
+            0x80, 0x66, 0x0b, 0x7c, 0xba, 0x56, 0xff, 0x13, 0x73, 0x50, 0x59, 0x4e, 0x56, 0xe7,
+            0xd9, 0xc3, 0x30, 0x7a, 0xb6, 0x87, 0xcb, 0xe0, 0x95, 0x1c, 0x5b, 0xa8,
+        ];
+        let dir = temp_dir("origcmt");
+        let plain = b"oracle fixture comment\nsecond line\n";
+        let path = lz_entry_archive(&dir, "cmt.rar", &packed, plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn solid_chain_match_into_previous_entry() {
         let dir = temp_dir("solid");
-        // Entry 2: match(len5, dist6) into "hello ".
+        // Entry 1 ends mid-block (quota reached, no end
+        // symbol); entry 2 is a bare symbol continuation
+        // under entry 1's tables: match(len5, dist6) into
+        // "hello ", as in the original solid fixtures.
         let mut lengths = [0u8; TABLE_SIZE];
-        lengths[256] = 1;
-        lengths[263 + 3] = 1; // length slot 3 -> len 5
+        for sym in [32usize, 101, 104, 108, 111, 256] {
+            lengths[sym] = 3;
+        }
+        lengths[273] = 2; // length slot 2 -> len 5
         lengths[MAIN_SYMBOLS + 4] = 1; // dist slot 4, base 5, 1 extra bit
         let main_codes = canonical_codes(&lengths[..MAIN_SYMBOLS]);
         let dist_codes = canonical_codes(&lengths[MAIN_SYMBOLS..MAIN_SYMBOLS + DIST_SYMBOLS]);
         let mut bw = BitWriter::new();
         bw.write(0, 1);
         write_tables(&mut bw, &lengths, true);
-        let (code, len) = main_codes[266];
+        for sym in [104usize, 101, 108, 108, 111, 32] {
+            let (code, len) = main_codes[sym];
+            bw.write(code, len as u32);
+        }
+        let packed_one = bw.finish();
+        let mut bw = BitWriter::new();
+        let (code, len) = main_codes[273];
         bw.write(code, len as u32);
         let (dcode, dlen) = dist_codes[4];
         bw.write(dcode, dlen as u32);
         bw.write(1, 1); // extra: dist 5+1=6
-        let packed = bw.finish();
+        let packed_two = bw.finish();
         let path = write_archive(
             &dir,
             "solid.rar",
@@ -4566,12 +4671,18 @@ mod tests {
                 main_block(0x0008),
                 file_block(
                     "one.txt",
-                    b"hello ",
-                    &FileOpts { flags: 0x00c0 | 0x0010, ..Default::default() },
+                    &packed_one,
+                    &FileOpts {
+                        flags: 0x00c0 | 0x0010,
+                        method: 0x33,
+                        unpacked: Some(6),
+                        crc: Some(crc32(b"hello ")),
+                        ..Default::default()
+                    },
                 ),
                 file_block(
                     "two.txt",
-                    &packed,
+                    &packed_two,
                     &FileOpts {
                         flags: 0x00c0 | 0x0010,
                         method: 0x33,
@@ -5031,8 +5142,14 @@ mod tests {
 
     #[test]
     fn ext_time_and_versioned_name() {
-        // mtime remainder all-ones adds the odd second.
-        let (mtime, consumed) = parse_ext_time(&[0x00, 0xB0, 0xFF, 0xFF, 0xFF], dos_time())
+        // Original-fixture shape: flags 0xB000/0xF000,
+        // 3 remainder bytes; bit 2 of the nibble is the
+        // odd second, not part of the remainder count.
+        let (mtime, consumed) = parse_ext_time(&[0x00, 0xB0, 0xA9, 0xFC, 0x1C], dos_time())
+            .unwrap();
+        assert_eq!(consumed, 5);
+        assert_eq!(mtime, dos_to_unix(dos_time()));
+        let (mtime, consumed) = parse_ext_time(&[0x00, 0xF0, 0x33, 0x1F, 0x3A], dos_time())
             .unwrap();
         assert_eq!(consumed, 5);
         assert_eq!(mtime, dos_to_unix(dos_time()).map(|t| t + 1));
