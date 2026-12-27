@@ -13,7 +13,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#download)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-DEA584.svg)](https://www.rust-lang.org/)
 
-[Download](#download) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [Features](#features) · [CLI](#command-line) · [License](#license-and-assets)
+[Download](#download) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [Features](#features) · [CLI](#command-line) · [License](#license)
 
 </div>
 
@@ -35,7 +35,7 @@ smaller files than the original in **every single test case**.
 > RustRAR is an independent, clean-room implementation. It is not affiliated
 > with, endorsed by, or derived from the code of any other archiver. All
 > artwork is original to this project; the vendored UnRAR source keeps its
-> own license and attribution (see [License and assets](#license-and-assets)).
+> own license and attribution (see [License](#license)).
 
 ## Download
 
@@ -378,21 +378,10 @@ uncompressed contents plus a combined digest.
   (payload format follows Archive format) and Convert archive
   to SFX, prefilled from a script already in the archive.
 
-## License and assets
+## License
 
-RustRAR's source code is MIT-licensed; see `LICENSE` (also installed
-and shipped in the portable package). The version is single-sourced
-from `Cargo.toml`: the exe/DLL version resources, the installer and
-this README all derive from or are checked against it in CI.
-
-`assets/` holds the 103 artwork files referenced by the code, build
-or installer: the 100 toolbar PNGs (20 buttons x 5 sizes), the banner
-and logo PNGs, and `rustrar.ico`. All of it is original artwork made
-for this project — no third-party or copyrighted assets are included —
-and it is covered by the same MIT license as the source code. Product
-names and branding text say RustRAR throughout. The only separately
-licensed component is the vendored UnRAR source under `vendor/`,
-which keeps its own license and attribution.
+MIT — see `LICENSE`. Free for everyone, forever. The vendored UnRAR
+source under `vendor/` keeps its own license and attribution.
 
 Interoperability is cross-checked against independent readers
 (7-Zip, libarchive, unar, rarpar) by `tests/crosscheck.sh`, which
