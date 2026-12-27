@@ -10837,6 +10837,15 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
             let flags = u16::from_le_bytes([head[3], head[4]]);
             let hsize = u16::from_le_bytes([head[5], head[6]]) as u64;
             if btype == 0x7b { return Ok(()); } // end block
+            if btype == 0x73 && flags & 0x0080 != 0 {
+                // Header-encrypted archive: every following
+                // header is salt + AES-CBC, so a plain walk
+                // reads ciphertext as sizes and reports a
+                // phantom truncation after a clean extract
+                // (oracle rar4-henc). The decoder itself
+                // validates the decrypted end block.
+                return Ok(());
+            }
             let mut total = hsize;
             if flags & 0x8000 != 0 {
                 if pos + 11 > file_len { return Err(bad("truncated RAR archive")); }
@@ -20416,6 +20425,18 @@ mod tests {
         fs::write(vdir.join("one.part2.rar"), b"Rar!").unwrap();
         assert!(is_volume_set(&part1));
         let _ = fs::remove_dir_all(&vdir);
+        // Header-encrypted RAR4: the completeness walk must
+        // not read ciphertext headers as plain sizes
+        // (oracle rar4-henc phantom truncation).
+        let hdir = unique_temp_dir("rustrar-henc").unwrap();
+        let henc = hdir.join("henc.rar");
+        let mut hbytes = b"Rar!\x1a\x07\x00".to_vec();
+        hbytes.extend_from_slice(&[0, 0, 0x73, 0x80, 0x00, 13, 0]);
+        hbytes.extend_from_slice(&[0u8; 6]);
+        hbytes.extend_from_slice(&[0xa5u8; 64]);
+        fs::write(&henc, &hbytes).unwrap();
+        assert!(rar_check_complete(&henc).is_ok());
+        let _ = fs::remove_dir_all(&hdir);
         assert_eq!(parse_dict_size("64").unwrap(), 64*1024*1024);
         assert!(parse_id_flags("n").is_ok());
         assert_eq!(split_time_selector("c20260101"), ("c", "20260101"));

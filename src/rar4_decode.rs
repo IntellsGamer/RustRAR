@@ -3164,9 +3164,11 @@ fn parse_file_header(block: &Block, path: &Path) -> io::Result<Entry> {
         64 * 1024u64 << dict_bits
     };
     // The data area size is ADD_SIZE; it must agree with
-    // PACK_SIZE for this portion. ORACLE-CONFIRM: split
-    // portions repeat total UNP_SIZE/FILE_CRC and carry
-    // their own PACK_SIZE.
+    // PACK_SIZE for this portion. Split portions repeat
+    // total UNP_SIZE and carry their own PACK_SIZE; their
+    // FILE_CRC is the packed-portion CRC except on the
+    // final portion, where it is the unpacked-data CRC
+    // (see resolve_split).
     if block.data_size != pack_size {
         return Err(corrupt("file packed size disagrees with block add-size"));
     }
@@ -3337,6 +3339,15 @@ impl Archive {
                     }
                     entry.packed_size += portion.packed_size;
                     entry.split_after = portion.split_after;
+                    // Each portion header's FILE_CRC is the
+                    // packed-portion CRC32 while another
+                    // portion follows; only the final
+                    // portion carries the unpacked-data CRC
+                    // (oracle rar4-vol: first header CRC ==
+                    // crc32 of its packed bytes exactly).
+                    // Adopting each continuation's CRC leaves
+                    // the final portion's value in place.
+                    entry.data_crc32 = portion.data_crc32;
                     entry.portions.extend(portion.portions);
                 }
                 _ => {
@@ -4411,10 +4422,14 @@ mod tests {
     fn split_volumes_old_and_part_naming() {
         let dir = temp_dir("split");
         let full = b"0123456789";
+        // Oracle layout: a non-final portion header's
+        // FILE_CRC is the CRC32 of that portion's packed
+        // bytes; only the final portion carries the
+        // unpacked-data CRC.
         let opts1 = FileOpts {
             flags: 0x00c0 | 0x0002,
             unpacked: Some(10),
-            crc: Some(crc32(full)),
+            crc: Some(crc32(&full[..5])),
             ..Default::default()
         };
         let opts2 = FileOpts {
