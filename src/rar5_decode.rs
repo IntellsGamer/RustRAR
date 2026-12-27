@@ -2137,7 +2137,7 @@ impl DecodeState {
     fn push_window(&mut self, bytes: &[u8]) {
         self.window.extend_from_slice(bytes);
         let cap = self.window_cap.max(128 * 1024);
-        if self.window.len() > cap + 4 * 1024 * 1024 {
+        if self.window.len() > cap + 16 * 1024 * 1024 {
             let excess = self.window.len() - cap;
             self.window.drain(..excess);
         }
@@ -2760,10 +2760,11 @@ impl Archive {
             self.state.window.extend_from_within(start..start + run);
             produced += run;
         }
-        let chunk = self.state.window[start_len..start_len + len].to_vec();
-        sink.push(&chunk)?;
+        // Borrow the produced slice directly: allocating a
+        // Vec per match dominated solid decode at scale.
+        sink.push(&self.state.window[start_len..start_len + len])?;
         let cap = self.state.window_cap.max(128 * 1024);
-        if self.state.window.len() > cap + 4 * 1024 * 1024 {
+        if self.state.window.len() > cap + 16 * 1024 * 1024 {
             let excess = self.state.window.len() - cap;
             self.state.window.drain(..excess);
         }

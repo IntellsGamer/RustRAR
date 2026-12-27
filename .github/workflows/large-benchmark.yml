@@ -255,6 +255,8 @@ jobs:
                       }
                       if ($r.Rc -ne 0) {
                         Write-Host "FAIL $cfg $phase $who run$run rc=$($r.Rc)"
+                        Get-Content "$w\last-err.txt" -Tail 20 -ErrorAction SilentlyContinue |
+                          ForEach-Object { Write-Host "  err: $_" }
                         $failures++
                       } else {
                         $times[$who] += $r.Sec
