@@ -319,10 +319,11 @@ mod imp {
                 {
                     return Ok(ECS_HIDDEN.0 as u32);
                 }
-                if !self.kind.archive_only()
-                    && !paths.is_empty()
-                    && archive_count == paths.len()
-                {
+                // Original rule (5.60 changelog/help): a single
+                // right-clicked archive shows only extraction
+                // commands; archiving items return for groups
+                // and mixed selections.
+                if !self.kind.archive_only() && paths.len() == 1 && archive_count == 1 {
                     return Ok(ECS_HIDDEN.0 as u32);
                 }
             }
