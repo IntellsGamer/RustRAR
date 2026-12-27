@@ -501,10 +501,10 @@ impl<'r> BitStream<'r> {
         }
     }
 
-    /// Discard bits up to the next byte boundary (the
-    /// PPMd range coder is byte-oriented).
-    /// ORACLE-CONFIRM that PPMd data starts byte-aligned
-    /// after its block header.
+    /// Discard bits up to the next byte boundary.
+    /// Used after an EOB "more blocks" bit (the next
+    /// block-type bit starts a fresh byte) and before
+    /// the byte-oriented PPMd header.
     fn align_to_byte(&mut self) -> io::Result<()> {
         let consumed = self.total_bits - self.real_bits_left;
         let rem = (consumed % 8) as u32;
@@ -691,10 +691,17 @@ fn length_slot_decode(slot: usize) -> (u32, usize) {
 }
 
 /// Distance slot inverse: (extra bits, base distance).
-/// ORACLE-CONFIRM slot formula.
+/// Extra bits grow every two slots up to slot 35
+/// (16 bits, base 196609), then stay capped at 16:
+/// slots 36+ are consecutive 65536-wide ranges from
+/// base 262145. Oracle-verified on the rar4-audio-m5
+/// fixture (slots 36-47, CRC-exact); slots 48-59 use
+/// the same stepping by extrapolation.
 fn distance_slot_decode(slot: usize) -> (u32, usize) {
     if slot < 4 {
         (0, slot + 1)
+    } else if slot >= 36 {
+        (16, 262_145 + (slot - 36) * 65_536)
     } else {
         let num_bits = ((slot >> 1) - 1) as u32;
         (num_bits, (((2 | (slot & 1)) << num_bits) + 1) as usize)
@@ -3590,17 +3597,24 @@ impl Archive {
         if quota > 0 {
             let mut br = BitStream::new(reader, entry.packed_size);
             let mut literals: Vec<u8> = Vec::with_capacity(4096);
-            // Block framing (oracle-derived 2026-12-27):
-            // after an end-of-block symbol, 2 trailer bits
-            // follow: [1][x] PPMd header, [0][1] new LZ
-            // header, [0][0] continue under same tables.
-            // At entry end (quota reached) the tail holds
-            // EOB + trailer; trailer bit2=1 means the next
-            // solid entry starts a new block header, 0 =
-            // bare continuation under the open tables.
+            // Block framing (oracle-verified on
+            // rar4-audio-m5, 34 block boundaries,
+            // CRC-exact): a block starts with a type
+            // bit (0 = LZ tables follow, 1 = PPMd).
+            // After an end-of-block symbol, one
+            // "more blocks" bit follows: 1 = align to
+            // the next byte boundary, then the next
+            // block's type bit; 0 = stream end (only
+            // valid at entry end, in the tail after
+            // the quota). There is no same-tables
+            // continuation after an EOB; bare
+            // continuation is only the solid case
+            // where the previous entry ended
+            // mid-block with no EOB.
             #[derive(PartialEq, Clone, Copy)]
             enum Pending {
                 Header,
+                LzTables,
                 Ppmd,
                 Continue,
             }
@@ -3622,7 +3636,9 @@ impl Archive {
                         .ok_or_else(|| corrupt("solid continuation without tables"))?
                 } else {
                     // Block-type bit: 1 = PPMd, 0 = LZ.
-                    if br.read_bit()? {
+                    // LzTables means that bit was already
+                    // consumed after the previous EOB.
+                    if pending == Pending::Header && br.read_bit()? {
                         pending = Pending::Ppmd;
                         continue;
                     }
@@ -3636,31 +3652,38 @@ impl Archive {
                     self.decode_block(&tables, &mut br, quota, &mut literals, &mut sink)?;
                 self.flush_literals(&mut literals, &mut sink)?;
                 if sink.produced >= quota {
-                    // Entry-end tail: EOB + 2 trailer bits
-                    // when present. Fallback keeps the
-                    // block open (hand-built streams).
-                    if let Ok(sym) = tables.main.decode(&mut br) {
-                        if sym == 256 {
-                            if let Ok(trailer) = br.read(2) {
-                                if trailer & 1 != 0 {
-                                    self.state.block_open = false;
-                                    self.state.tables = None;
-                                }
+                    // Entry-end tail (oracle-verified,
+                    // 622/622 CRC-exact): EOB + 2 trailer
+                    // bits. First bit is 0; second bit
+                    // predicts the next solid entry:
+                    // 1 = fresh header, 0 = bare
+                    // continuation under open tables.
+                    // No EOB keeps the block open.
+                    if let Ok(256) = tables.main.decode(&mut br) {
+                        if let Ok(trailer) = br.read(2) {
+                            if trailer & 1 != 0 {
+                                self.state.block_open = false;
+                                self.state.tables = None;
                             }
                         }
                     }
                     break;
                 }
                 if ended {
-                    let trailer = br.read(2)?;
-                    pending = if trailer & 2 != 0 {
+                    // "More blocks" bit, byte alignment,
+                    // then the next block-type bit.
+                    if !br.read_bit()? {
+                        return Err(corrupt(
+                            "end of block before unpacked size",
+                        ));
+                    }
+                    br.align_to_byte()?;
+                    self.state.block_open = false;
+                    self.state.tables = None;
+                    pending = if br.read_bit()? {
                         Pending::Ppmd
-                    } else if trailer & 1 != 0 {
-                        self.state.block_open = false;
-                        self.state.tables = None;
-                        Pending::Header
                     } else {
-                        Pending::Continue
+                        Pending::LzTables
                     };
                 } else {
                     pending = Pending::Continue;
@@ -3709,8 +3732,13 @@ impl Archive {
         literals: &mut Vec<u8>,
         sink: &mut Sink,
     ) -> io::Result<()> {
-        // Header starts byte-aligned (oracle: aligned
-        // bytes ab 1d 20 = order 11, 30 MiB, escape 0x20).
+        // Header starts byte-aligned. NOTE: the
+        // rar4-m3/m5-solid fixtures contain no PPMd
+        // block at all (black-box trace: every block
+        // is LZ, all entry CRCs exact); the aligned
+        // bytes ab 1d 20 at random.bin packed offset
+        // 18554 are LZ symbol data, not a PPMd header,
+        // so they confirm nothing about this layout.
         br.align_to_byte()?;
         let flags = br.read(8)? as u8;
         let order_raw = flags & 0x1F;
@@ -3853,22 +3881,24 @@ impl Archive {
                 }
                 263..=270 => {
                     // Short match: length 2, distance in
-                    // raw bits. Symbol 263 covers dist
-                    // 1-4 (2 bits, value+1); symbols
-                    // 264-270 cover dist 5-8, 9-16, ...,
-                    // 257-512 (k = symbol-262 bits,
-                    // dist = 2^k + value + 1). Verified
-                    // against fixture plaintext (e.g. the
-                    // comment block, whose dist/rep/low
-                    // tables are empty, decodes CRC-exact
-                    // with only these matches).
+                    // raw bits. Ranges partition dist
+                    // 1-256: 263 = 1-4, 264 = 5-8,
+                    // 265 = 9-16, 266 = 17-32,
+                    // 267 = 33-64, then extra bits cap
+                    // at 6 for 268 = 65-128,
+                    // 269 = 129-192, 270 = 193-256.
+                    // Oracle-verified on rar4-audio-m5
+                    // (first 270 at output 1899 is dist
+                    // 217 in 6 bits, not dist 355 in 8;
+                    // the 8-bit reading desyncs the
+                    // stream and later trips the
+                    // distance-beyond-data check).
                     self.flush_literals(literals, sink)?;
-                    let dist = if symbol == 263 {
-                        br.read(2)? as usize + 1
-                    } else {
-                        let k = (symbol - 262) as u32;
-                        (1usize << k) + br.read(k)? as usize + 1
-                    };
+                    const SHORT_BASE: [usize; 8] =
+                        [1, 5, 9, 17, 33, 65, 129, 193];
+                    const SHORT_BITS: [u32; 8] = [2, 2, 3, 4, 5, 6, 6, 6];
+                    let dist = SHORT_BASE[symbol - 263]
+                        + br.read(SHORT_BITS[symbol - 263])? as usize;
                     self.copy_match(dist, 2, quota, sink)?;
                     self.state.old_dist = [
                         dist,
@@ -4552,6 +4582,11 @@ mod tests {
                 }
             }
         }
+        fn align_zero(&mut self) {
+            while self.count != 0 {
+                self.write(0, 1);
+            }
+        }
         fn finish(mut self) -> Vec<u8> {
             if self.count > 0 {
                 self.bytes.push((self.cur << (8 - self.count)) as u8);
@@ -4597,8 +4632,26 @@ mod tests {
         for sym in needed {
             level_lengths[sym] = level_len;
         }
-        for &l in &level_lengths {
-            bw.write(l as u32, 4);
+        // Level lengths as nibbles; zero runs use the
+        // 15 escape (2 + next nibble zeros), as in the
+        // true 20-symbol level grammar.
+        let mut i = 0usize;
+        while i < LEVEL_SYMBOLS {
+            if level_lengths[i] == 0 {
+                let mut run = 0usize;
+                while i + run < LEVEL_SYMBOLS && level_lengths[i + run] == 0 {
+                    run += 1;
+                }
+                if run >= 2 {
+                    let take = run.min(17);
+                    bw.write(15, 4);
+                    bw.write((take - 2) as u32, 4);
+                    i += take;
+                    continue;
+                }
+            }
+            bw.write(level_lengths[i] as u32, 4);
+            i += 1;
         }
         let codes = canonical_codes(&level_lengths);
         let mut emit = |bw: &mut BitWriter, sym: usize| {
@@ -4686,18 +4739,82 @@ mod tests {
         }
         let (code, len) = main_codes[256];
         bw.write(code, len as u32);
+        // After EOB: "more blocks" bit, byte alignment,
+        // then the next block-type bit.
+        bw.write(1, 1);
+        bw.align_zero();
         // Block 2: same tables via delta-zero lengths:
         // A short(len2,dist2) -> +"ABA"
-        bw.write(0, 1);
+        bw.write(0, 1); // LZ block
         write_tables(&mut bw, &lengths, false);
         let (code, len) = main_codes[65];
         bw.write(code, len as u32);
         let (code, len) = main_codes[263];
         bw.write(code, len as u32);
         bw.write(1, 2); // dist = 1 + 1
+        // Entry-end tail: EOB + "more blocks" 0 closes
+        // the block (next entry would start a header).
+        let (code, len) = main_codes[256];
+        bw.write(code, len as u32);
+        bw.write(0, 1);
         let packed = bw.finish();
         let plain = b"ABBBABA";
         let path = lz_entry_archive(&dir, "lz.rar", &packed, plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_match_and_distance_slot_caps() {
+        // Distance extra bits cap at 16 from slot 36:
+        // consecutive 65536-wide ranges from 262145
+        // (rar4-audio-m5, slots 36-47 CRC-exact).
+        assert_eq!(distance_slot_decode(35), (16, 196_609));
+        assert_eq!(distance_slot_decode(36), (16, 262_145));
+        assert_eq!(distance_slot_decode(37), (16, 327_681));
+        assert_eq!(distance_slot_decode(47), (16, 983_041));
+
+        // Short-match extra bits cap at 6: 269 covers
+        // dist 129-192 and 270 covers 193-256, not
+        // 7/8-bit ranges past 256. Build an AB window,
+        // then copy at dist 217 (270, value 24) and
+        // dist 190 (269, value 61); the old 8-bit
+        // reading of 270 desynced the stream.
+        let dir = temp_dir("shortcap");
+        let mut lengths = [0u8; TABLE_SIZE];
+        for sym in [65usize, 66, 256, 269, 270, 298] {
+            lengths[sym] = 3;
+        }
+        lengths[MAIN_SYMBOLS + 1] = 1; // dist slot 1: dist 2
+        let main_codes = canonical_codes(&lengths[..MAIN_SYMBOLS]);
+        let dist_codes =
+            canonical_codes(&lengths[MAIN_SYMBOLS..MAIN_SYMBOLS + DIST_SYMBOLS]);
+        let mut bw = BitWriter::new();
+        bw.write(0, 1); // LZ block
+        write_tables(&mut bw, &lengths, true);
+        let mut emit = |bw: &mut BitWriter, sym: usize| {
+            let (code, len) = main_codes[sym];
+            bw.write(code, len as u32);
+        };
+        emit(&mut bw, 65);
+        emit(&mut bw, 66);
+        // Length slot 27: enc_len 227 + 27 = 254 at
+        // dist 2 fills the window to 256 bytes.
+        emit(&mut bw, 298);
+        bw.write(27, 5);
+        let (dcode, dlen) = dist_codes[1];
+        bw.write(dcode, dlen as u32);
+        emit(&mut bw, 270);
+        bw.write(24, 6); // dist 193 + 24 = 217 -> "BA"
+        emit(&mut bw, 269);
+        bw.write(61, 6); // dist 129 + 61 = 190 -> "AB"
+        emit(&mut bw, 256);
+        bw.write(0, 1); // no more blocks
+        let packed = bw.finish();
+        let mut plain = b"AB".repeat(128);
+        plain.extend_from_slice(b"BAAB");
+        let path = lz_entry_archive(&dir, "shortcap.rar", &packed, &plain);
         let files = extract_all(&path, None).unwrap();
         assert_eq!(files[0].1, plain);
         let _ = fs::remove_dir_all(&dir);
@@ -4822,6 +4939,11 @@ mod tests {
             let range_bytes = enc.finish();
             let mut bw = BitWriter::new();
             bw.write(1, 1); // PPMd block
+            // Header is byte-aligned: pad the block-type
+            // bit out to a byte boundary, then flags /
+            // memory / escape bytes, then the range
+            // stream starts on the next boundary.
+            bw.write(0, 7);
             let flags = (self.model.max_order as u32)
                 | 0x20
                 | if reset { 0x40 } else { 0 };
@@ -4933,12 +5055,14 @@ mod tests {
         bw.write(code, len as u32);
         let (code, len) = main_codes[257];
         bw.write(code, len as u32);
-        // Definition: start 0, block length 0 (malformed).
+        // Definition: program index 0 (new), start 0,
+        // block length 0 (malformed).
         let mut def = BitWriter::new();
         write_vm_data(&mut def, 0);
         write_vm_data(&mut def, 0);
+        write_vm_data(&mut def, 0);
         let def_bytes = def.finish();
-        bw.write(0x20 | (def_bytes.len() as u32 - 1), 8);
+        bw.write(0x80 | 0x20 | (def_bytes.len() as u32 - 1), 8);
         for &b in &def_bytes {
             bw.write(b as u32, 8);
         }
@@ -5083,10 +5207,20 @@ mod tests {
         prog.write(0b000, 3); // direct
         write_vm_data(&mut prog, 0);
         let code = vm_code(prog);
-        // Definition: start 0, block len 4, new program.
+        // Definition (flags 0x80|0x20|0x10): program
+        // index 0 (== program count, so code follows and
+        // defines slot 0), start delta 0, block len 4,
+        // register mask 1<<0 with an r0 initial value
+        // (unused by the program; proves mask parsing
+        // does not desync the code), then code len+code.
+        // Without 0x80 the definition would reuse the
+        // most recent program and carry no code.
         let mut def = BitWriter::new();
-        write_vm_data(&mut def, 0);
-        write_vm_data(&mut def, 4);
+        write_vm_data(&mut def, 0); // program index
+        write_vm_data(&mut def, 0); // start delta
+        write_vm_data(&mut def, 4); // block length
+        def.write(1 << 0, 7); // register mask: r0
+        write_vm_data(&mut def, 0x1234);
         write_vm_data(&mut def, code.len() as u32);
         for &b in &code {
             def.write(b as u32, 8);
@@ -5105,9 +5239,9 @@ mod tests {
         let (code257, len257) = main_codes[257];
         bw.write(code257, len257 as u32);
         if def_bytes.len() <= 6 {
-            bw.write(0x20 | (def_bytes.len() as u32 - 1), 8);
+            bw.write(0x80 | 0x20 | 0x10 | (def_bytes.len() as u32 - 1), 8);
         } else {
-            bw.write(0x20 | 6, 8);
+            bw.write(0x80 | 0x20 | 0x10 | 6, 8);
             bw.write(def_bytes.len() as u32 - 7, 8);
         }
         for &b in &def_bytes {
