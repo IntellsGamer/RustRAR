@@ -6779,18 +6779,19 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                             .iter()
                             .find(|(_, id, _)| *id as usize == cd.item_spec)
                         {
-                            // Cover the native label fully: it sits
-                            // higher than our redraw, so a 16px fill
-                            // left the black original peeking above
-                            // (duplicated offset text in dark mode).
-                            // 28px reached into the icon and chopped
-                            // its bottom; the button now carries 8px
-                            // extra height, so 24px covers the label
-                            // and stays clear of the artwork.
-                            let text_h = scale(24, (*app).dpi);
+                            // Cover the native label fully and redraw
+                            // at the native position: right below the
+                            // icon. Anchoring to the button bottom
+                            // pushed dark labels ~8px lower than
+                            // light ones once the button grew.
+                            // Button height is icon + 36px; the fill
+                            // starts 2px below the icon so it never
+                            // reaches the artwork.
+                            let icon_h = (cd.rc.bottom - cd.rc.top) - scale(36, (*app).dpi);
+                            let label_top = cd.rc.top + icon_h + scale(2, (*app).dpi);
                             let area = RECT {
                                 left: cd.rc.left,
-                                top: cd.rc.bottom - text_h,
+                                top: label_top,
                                 right: cd.rc.right,
                                 bottom: cd.rc.bottom,
                             };
@@ -6820,7 +6821,8 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                             }
                             let text = wide(label);
                             let mut rc = area;
-                            rc.top = rc.bottom - scale(18, (*app).dpi);
+                            rc.top = label_top + scale(1, (*app).dpi);
+                            rc.bottom = rc.top + scale(18, (*app).dpi);
                             let _ = DrawTextW(
                                 cd.hdc,
                                 text.as_ptr(),
