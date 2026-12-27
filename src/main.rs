@@ -9,6 +9,7 @@ mod legacy;
 mod mainui;
 mod passwords;
 mod rar5_compress;
+mod rar5_decode;
 mod rar5_service;
 mod rev_rar5;
 mod wizard_settings;
@@ -10883,8 +10884,174 @@ fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, u
     result
 }
 
+/// Native decoder (batch 1) is opt-in via RUSTRAR_NATIVE_DECODE=1
+/// and only for plain RAR5 (no SFX prefix). Default path below is
+/// unchanged when the flag is off.
+fn native_decode_applies(path: &Path) -> bool {
+    rar5_decode::enabled() && rar5_decode::is_rar5(path)
+}
+
+fn rar_list_native(path: &Path) -> io::Result<(Vec<String>, usize)> {
+    let mut archive = rar5_decode::Archive::open(path)?;
+    let mut out = Vec::new();
+    let mut files = 0;
+    loop {
+        match archive.next_entry() {
+            Ok(Some(e)) => {
+                let name = decode_raw_name(&e.name_bytes);
+                if e.is_dir {
+                    out.push(format!("{:>12}  {name}/", 0));
+                } else {
+                    files += 1;
+                    out.push(format!("{:>12}  {name}", e.unpacked_size));
+                }
+            }
+            Ok(None) => break,
+            Err(e) if !out.is_empty() => {
+                eprintln!("error: archive header: {e}");
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if out.is_empty() {
+        return Err(bad("no entries found (corrupt or empty RAR archive)"));
+    }
+    Ok((out, files))
+}
+
+fn rar_test_native(path: &Path) -> io::Result<usize> {
+    rar_check_complete(path)?;
+    let mut archive = rar5_decode::Archive::open(path)?;
+    let mut files = 0;
+    let mut seen_any = false;
+    let mut stats = Stats::default();
+    loop {
+        check_cancel()?;
+        match archive.next_entry() {
+            Ok(Some(e)) => {
+                seen_any = true;
+                let name = decode_raw_name(&e.name_bytes);
+                match archive.test_entry(&e) {
+                    Ok(()) => {
+                        if !e.is_dir {
+                            files += 1;
+                        }
+                        stats.ok += 1;
+                    }
+                    Err(err) => stats.fail(&name, &err),
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                stats.fail("archive header", &e);
+                break;
+            }
+        }
+    }
+    if !seen_any && stats.failed == 0 {
+        return Err(bad("no entries found (corrupt or empty RAR archive)"));
+    }
+    stats.finish("test")?;
+    Ok(files)
+}
+
+fn rar_extract_native(
+    path: &Path,
+    dest: &Path,
+    keep_paths: bool,
+    stats: &mut Stats,
+    dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
+    seen_targets: &mut HashSet<u64>,
+) -> io::Result<()> {
+    let (link_targets, entry_times) = rar5_scan_metadata(path);
+    let mut archive = rar5_decode::Archive::open(path)?;
+    let mut seen_any = false;
+    loop {
+        check_cancel()?;
+        let e = match archive.next_entry() {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(err) => {
+                stats.fail("archive header", &err);
+                break;
+            }
+        };
+        seen_any = true;
+        let name = normalize_entry_name(&decode_raw_name(&e.name_bytes));
+        let mode = rar_mode(e.attributes as u32);
+        let full_mode = rar_full_mode(e.attributes as u32);
+        if link_targets.contains_key(&name) || full_mode & 0o170000 == 0o120000 {
+            stats.fail(
+                &name,
+                &bad("link entries are not supported by the native decoder yet (bad archive)"),
+            );
+            continue;
+        }
+        if e.is_dir {
+            match target_for(dest, &name, keep_paths, true)
+                .and_then(|target| {
+                    fs::create_dir_all(&target)?;
+                    Ok(target)
+                }) {
+                Ok(target) => {
+                    if target != dest {
+                        let (m, c, a) = entry_times
+                            .get(&name)
+                            .copied()
+                            .unwrap_or((e.mtime.unwrap_or(0) as i64, 0, 0));
+                        dir_modes.push((target, mode, m, c, a));
+                    }
+                    stats.ok += 1;
+                }
+                Err(err) => stats.fail(&name, &err),
+            }
+            continue;
+        }
+        let result = (|| -> io::Result<bool> {
+            let target = target_for(dest, &name, keep_paths, false)?;
+            if !claim_target(seen_targets, &target, &name) {
+                return Ok(false);
+            }
+            let Some(target) = resolve_target(&target)? else {
+                return Ok(false);
+            };
+            let mut out = create_new_file(&target)?;
+            if let Err(err) = archive.extract_to(&e, &mut out) {
+                drop(out);
+                remove_partial(&target);
+                return Err(err);
+            }
+            drop(out);
+            apply_mode(&target, mode);
+            let (m, c, a) = entry_times
+                .get(&name)
+                .copied()
+                .unwrap_or((e.mtime.unwrap_or(0) as i64, 0, 0));
+            apply_entry_times(&target, m, c, a);
+            println!("{}", target.display());
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => stats.ok += 1,
+            Ok(false) => stats.skipped += 1,
+            Err(err) => stats.fail(&name, &err),
+        }
+    }
+    if !seen_any && stats.failed == 0 {
+        return Err(bad("no entries found (corrupt or empty RAR archive)"));
+    }
+    if let Err(e) = rar_check_complete(path) {
+        stats.fail("archive", &e);
+    }
+    Ok(())
+}
+
 /// Returns (display lines, file count). Directories are shown but not counted.
 pub fn rar_list(path: &Path) -> io::Result<(Vec<String>, usize)> {
+    if native_decode_applies(path) {
+        return rar_list_native(path);
+    }
     // Quick-open listing, same record extraction trusts.
     if let Some(qo) = rar5_service::qo_entries(path) {
         let mut out = Vec::new();
@@ -11043,6 +11210,9 @@ fn rar_extract(
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<u64>,
 ) -> io::Result<()> {
+    if native_decode_applies(path) {
+        return rar_extract_native(path, dest, keep_paths, stats, dir_modes, seen_targets);
+    }
     let (link_targets, entry_times) = rar5_scan_metadata(path);
     // Option so cancel/break paths that abandon the handle still
     // type-check: each iteration takes it, branches put the next back.
@@ -11347,6 +11517,9 @@ fn rar_extract(
 }
 
 fn rar_test(path: &Path) -> io::Result<usize> {
+    if native_decode_applies(path) {
+        return rar_test_native(path);
+    }
     rar_check_complete(path)?;
     let mut archive = rar_open(path)?;
     let mut files = 0;
