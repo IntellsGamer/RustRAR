@@ -10,6 +10,9 @@
 //! - IDropTarget + IPersistFile drop handler: files dropped on
 //!   an archive icon are added to it (`add-to` hidden command),
 //!   gated by DragAdd.
+//! - IShellExtInit + IShellPropSheetExt property pages
+//!   (Archive / Comment tabs in Explorer Properties), parsed
+//!   with a small bounded header reader in this DLL.
 //! Registration is done by the NSIS installer or
 //! DllRegisterServer; both must write/delete the same keys.
 //!
@@ -37,11 +40,18 @@ mod imp {
     };
     use windows::Win32::System::Registry::*;
     use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+    use windows::Win32::UI::Controls::{
+        CreatePropertySheetPageW, DestroyPropertySheetPage, LPFNSVADDPROPSHEETPAGE, PROPSHEETPAGEW,
+        PROPSHEETPAGEW_0, PSPCB_MESSAGE, PSPCB_RELEASE, PSP_DLGINDIRECT, PSP_USECALLBACK,
+        PSP_USETITLE,
+    };
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, DestroyMenu, InsertMenuW, HMENU, MF_BYPOSITION, MF_POPUP, MF_SEPARATOR,
-        MF_STRING,
+        CreatePopupMenu, CreateWindowExW, DestroyMenu, GetClientRect, GetDlgItem,
+        GetWindowLongPtrW, InsertMenuW, MoveWindow, SendMessageW, SetWindowLongPtrW, DLGTEMPLATE,
+        GWLP_USERDATA, HMENU, MF_BYPOSITION, MF_POPUP, MF_SEPARATOR, MF_STRING, WINDOW_EX_STYLE,
+        WINDOW_STYLE,
     };
 
     /// CLSID of the root RustRAR explorer command.
@@ -53,6 +63,9 @@ mod imp {
     /// CLSID of the drop-onto-archive handler.
     pub const CLSID_DROP: GUID = GUID::from_u128(0xb7e1c4a2_5d3f_4a9b_8e6c_1f2d3a4b5c6f);
     pub const DROP_CLSID_STR: &str = "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}";
+    /// CLSID of the Archive/Comment property-sheet extension.
+    pub const CLSID_PROPS: GUID = GUID::from_u128(0xb7e1c4a2_5d3f_4a9b_8e6c_1f2d3a4b5c6a);
+    pub const PROPS_CLSID_STR: &str = "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}";
 
     static MODULE: AtomicUsize = AtomicUsize::new(0);
     /// Live COM objects + LockServer count. DllCanUnloadNow must not
@@ -1196,11 +1209,1059 @@ mod imp {
         }
     }
 
+    // ---- property pages (IShellExtInit + IShellPropSheetExt) ----
+    //
+    // Archive / Comment tabs in Explorer Properties, matching the
+    // original's EXTARCINFODLG / EXTCMTARCINFODLG field set. The
+    // header reader below is deliberately small and bounded: it
+    // walks block headers only (never decompresses), caps entries
+    // and bytes read, and every entry point is catch_unwind
+    // guarded, because this code runs inside Explorer.
+
+    #[derive(Clone)]
+    struct ArchiveInfo {
+        header: String,
+        version: String,
+        host_os: String,
+        folders: Option<u64>,
+        files: Option<u64>,
+        total_size: Option<u64>,
+        packed_size: Option<u64>,
+        sfx_size: u64,
+        comment: Option<String>,
+        encryption: String,
+        dictionary: Option<u64>,
+        recovery: String,
+        lock: String,
+        original_name: String,
+        original_time: String,
+    }
+
+    impl ArchiveInfo {
+        fn unknown(path: &std::path::Path) -> Self {
+            Self {
+                header: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                version: "Unknown".into(),
+                host_os: "Unknown".into(),
+                folders: None,
+                files: None,
+                total_size: None,
+                packed_size: std::fs::metadata(path).ok().map(|m| m.len()),
+                sfx_size: 0,
+                comment: None,
+                encryption: "Unknown".into(),
+                dictionary: None,
+                recovery: "Unknown".into(),
+                lock: "Unknown".into(),
+                original_name: "Unknown".into(),
+                original_time: "Unknown".into(),
+            }
+        }
+        fn ratio(&self) -> String {
+            match (self.packed_size, self.total_size) {
+                (Some(p), Some(t)) if t > 0 => {
+                    format!("{}%", (p.saturating_mul(100) + t / 2) / t)
+                }
+                _ => "Unknown".into(),
+            }
+        }
+        fn rows(&self) -> Vec<(String, String)> {
+            let num = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or("Unknown".into());
+            let size = |v: Option<u64>| v.map(fmt_size).unwrap_or("Unknown".into());
+            vec![
+                (String::new(), self.header.clone()),
+                ("Version to extract".into(), self.version.clone()),
+                ("Host OS".into(), self.host_os.clone()),
+                ("Total folders".into(), num(self.folders)),
+                ("Total files".into(), num(self.files)),
+                ("Total size".into(), size(self.total_size)),
+                ("Packed size".into(), size(self.packed_size)),
+                ("Ratio".into(), self.ratio()),
+                ("SFX module size".into(), fmt_size(self.sfx_size)),
+                (
+                    "Main comment".into(),
+                    if self.comment.is_some() {
+                        "Present".into()
+                    } else {
+                        "Absent".into()
+                    },
+                ),
+                ("Encryption".into(), self.encryption.clone()),
+                ("Dictionary size".into(), size(self.dictionary)),
+                ("Recovery record".into(), self.recovery.clone()),
+                ("Archive lock".into(), self.lock.clone()),
+                ("Original name".into(), self.original_name.clone()),
+                ("Original time".into(), self.original_time.clone()),
+            ]
+        }
+    }
+
+    fn fmt_size(n: u64) -> String {
+        const UNITS: [&str; 6] = ["bytes", "KB", "MB", "GB", "TB", "PB"];
+        if n < 1024 {
+            return format!("{n} bytes");
+        }
+        let mut v = n as f64;
+        let mut u = 0;
+        while v >= 1024.0 && u < UNITS.len() - 1 {
+            v /= 1024.0;
+            u += 1;
+        }
+        if v >= 100.0 {
+            format!("{v:.0} {}", UNITS[u])
+        } else {
+            format!("{v:.1} {}", UNITS[u])
+        }
+    }
+
+    /// Bounded random-access reader over the archive file.
+    struct Bounded {
+        file: std::fs::File,
+        len: u64,
+    }
+
+    impl Bounded {
+        fn open(path: &std::path::Path) -> Option<Self> {
+            let file = std::fs::File::open(path).ok()?;
+            let len = file.metadata().ok()?.len();
+            Some(Self { file, len })
+        }
+        fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Option<usize> {
+            use std::io::{Read, Seek, SeekFrom};
+            if off >= self.len {
+                return Some(0);
+            }
+            self.file.seek(SeekFrom::Start(off)).ok()?;
+            let want = buf.len().min((self.len - off) as usize);
+            let mut got = 0;
+            while got < want {
+                match self.file.read(&mut buf[got..want]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(_) => return None,
+                }
+            }
+            Some(got)
+        }
+        fn bytes(&mut self, off: u64, n: usize) -> Option<Vec<u8>> {
+            let mut buf = vec![0u8; n.min(1 << 20)];
+            let got = self.read_at(off, &mut buf)?;
+            buf.truncate(got);
+            Some(buf)
+        }
+        /// Offset of `magic` in the first `cap` bytes (SFX stub).
+        fn find_magic(&mut self, magic: &[u8], cap: u64) -> Option<u64> {
+            let data = self.bytes(0, cap.min(self.len) as usize)?;
+            if data.len() < magic.len() {
+                return None;
+            }
+            data.windows(magic.len())
+                .position(|w| w == magic)
+                .map(|p| p as u64)
+        }
+    }
+
+    fn vint(data: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut value: u64 = 0;
+        let mut shift = 0u32;
+        loop {
+            let byte = *data.get(*pos)?;
+            *pos += 1;
+            if shift >= 63 {
+                return None;
+            }
+            value |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift += 7;
+        }
+    }
+
+    fn le16(data: &[u8], off: usize) -> Option<u16> {
+        Some(u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]))
+    }
+    fn le32(data: &[u8], off: usize) -> Option<u32> {
+        Some(u32::from_le_bytes([
+            *data.get(off)?,
+            *data.get(off + 1)?,
+            *data.get(off + 2)?,
+            *data.get(off + 3)?,
+        ]))
+    }
+
+    fn comment_text(raw: &[u8]) -> String {
+        // Comments are UTF-8 in RAR5/ZIP; RAR4 may be ANSI. Lossy
+        // UTF-8 keeps Explorer safe either way; cap the length.
+        let text = String::from_utf8_lossy(raw);
+        text.chars().take(64 * 1024).collect()
+    }
+
+    fn unix_time_text(secs: u64) -> String {
+        // Civil-from-days conversion, UTC, no libc dependency.
+        let days = (secs / 86_400) as i64;
+        let tod = secs % 86_400;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!(
+            "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+            tod / 3600,
+            (tod % 3600) / 60,
+            tod % 60
+        )
+    }
+
+    fn archive_info(path: &std::path::Path) -> ArchiveInfo {
+        let mut info = ArchiveInfo::unknown(path);
+        let Some(mut f) = Bounded::open(path) else {
+            return info;
+        };
+        let head = f.bytes(0, 8).unwrap_or_default();
+        if head.starts_with(b"Rar!\x1a\x07\x01\x00")
+            || f.find_magic(b"Rar!\x1a\x07\x01\x00", 2 << 20).is_some()
+        {
+            parse_rar5(&mut f, &mut info);
+        } else if head.starts_with(b"Rar!\x1a\x07\x00")
+            || f.find_magic(b"Rar!\x1a\x07\x00", 2 << 20).is_some()
+        {
+            parse_rar4(&mut f, &mut info);
+        } else if head.starts_with(b"7z\xbc\xaf\x27\x1c")
+            || f.find_magic(b"7z\xbc\xaf\x27\x1c", 2 << 20).is_some()
+        {
+            if let Some(off) = f.find_magic(b"7z\xbc\xaf\x27\x1c", 2 << 20) {
+                info.sfx_size = off;
+                let sig = f.bytes(off, 8).unwrap_or_default();
+                if sig.len() >= 8 {
+                    info.version = format!("{}.{}", sig[6], sig[7]);
+                }
+                info.header = format!("{} (7z archive)", info.header);
+            }
+        } else {
+            parse_zip(&mut f, &mut info);
+        }
+        info
+    }
+
+    fn parse_rar5(f: &mut Bounded, info: &mut ArchiveInfo) {
+        let Some(base) = f.find_magic(b"Rar!\x1a\x07\x01\x00", 2 << 20) else {
+            return;
+        };
+        info.sfx_size = base;
+        info.version = "5.0".into();
+        info.header = format!("{} (RAR archive)", info.header);
+        info.encryption = "Absent".into();
+        info.recovery = "Absent".into();
+        info.lock = "Absent".into();
+        let (mut folders, mut files, mut total, mut packed) = (0u64, 0u64, 0u64, 0u64);
+        let mut pos = base + 8;
+        for _ in 0..100_000 {
+            if pos + 6 > f.len {
+                break;
+            }
+            // Header: crc32(4), header size vint, then that many
+            // bytes of header fields; data area follows.
+            let Some(probe) = f.bytes(pos + 4, 10) else {
+                break;
+            };
+            let mut p = 0usize;
+            let Some(header_size) = vint(&probe, &mut p) else {
+                break;
+            };
+            let fields_off = pos + 4 + p as u64;
+            if header_size > (1 << 20) || fields_off + header_size > f.len {
+                break;
+            }
+            let Some(hdr) = f.bytes(fields_off, header_size as usize) else {
+                break;
+            };
+            let mut q = 0usize;
+            let (Some(htype), Some(hflags)) = (vint(&hdr, &mut q), vint(&hdr, &mut q)) else {
+                break;
+            };
+            let extra_size = if hflags & 0x0001 != 0 {
+                vint(&hdr, &mut q).unwrap_or(0)
+            } else {
+                0
+            };
+            let data_size = if hflags & 0x0002 != 0 {
+                vint(&hdr, &mut q).unwrap_or(0)
+            } else {
+                0
+            };
+            let data_off = fields_off + header_size;
+            match htype {
+                1 => {
+                    // Main header: archive flags, [volume number],
+                    // extra records (locator / metadata).
+                    if let Some(aflags) = vint(&hdr, &mut q) {
+                        if aflags & 0x0008 != 0 {
+                            info.recovery = "Present".into();
+                        }
+                        if aflags & 0x0010 != 0 {
+                            info.lock = "Present".into();
+                        }
+                        if aflags & 0x0002 != 0 {
+                            let _ = vint(&hdr, &mut q);
+                        }
+                    }
+                    parse_rar5_extra(&hdr, q, extra_size, info, None);
+                }
+                2 | 3 => {
+                    // File / service header.
+                    let file_flags = vint(&hdr, &mut q).unwrap_or(0);
+                    let unpacked = vint(&hdr, &mut q).unwrap_or(0);
+                    let _attrs = vint(&hdr, &mut q);
+                    if file_flags & 0x0002 != 0 {
+                        q = q.saturating_add(4); // mtime
+                    }
+                    if file_flags & 0x0004 != 0 {
+                        q = q.saturating_add(4); // data crc
+                    }
+                    let comp_info = vint(&hdr, &mut q).unwrap_or(0);
+                    let host = vint(&hdr, &mut q).unwrap_or(0);
+                    let name_len = vint(&hdr, &mut q).unwrap_or(0) as usize;
+                    let name = hdr
+                        .get(q..q.saturating_add(name_len).min(hdr.len()))
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    q = q.saturating_add(name_len);
+                    if htype == 2 {
+                        if file_flags & 0x0001 != 0 {
+                            folders += 1;
+                        } else {
+                            files += 1;
+                            total = total.saturating_add(unpacked);
+                            packed = packed.saturating_add(data_size);
+                        }
+                        let dict_code = (comp_info >> 10) & 0x3f;
+                        let dict = (128u64 * 1024).checked_shl(dict_code.min(20) as u32);
+                        if let Some(d) = dict {
+                            info.dictionary = Some(info.dictionary.unwrap_or(0).max(d));
+                        }
+                        if info.host_os == "Unknown" {
+                            info.host_os = match host {
+                                0 => "Windows".into(),
+                                1 => "Unix".into(),
+                                _ => "Unknown".into(),
+                            };
+                        }
+                        parse_rar5_extra(&hdr, q, extra_size, info, Some(&name));
+                    } else {
+                        match name.as_str() {
+                            "CMT" => {
+                                let raw = f
+                                    .bytes(data_off, data_size.min(256 * 1024) as usize)
+                                    .unwrap_or_default();
+                                info.comment = Some(comment_text(&raw));
+                            }
+                            "RR" => info.recovery = "Present".into(),
+                            _ => {}
+                        }
+                    }
+                }
+                4 => {
+                    info.encryption = "Names and data".into();
+                    break; // remaining headers are encrypted
+                }
+                5 => break, // end of archive
+                _ => {}
+            }
+            let next = data_off.saturating_add(data_size);
+            if next <= pos {
+                break;
+            }
+            pos = next;
+        }
+        info.folders = Some(folders);
+        info.files = Some(files);
+        info.total_size = Some(total);
+        if packed > 0 {
+            info.packed_size = Some(packed);
+        }
+    }
+
+    fn parse_rar5_extra(
+        hdr: &[u8],
+        mut q: usize,
+        extra_size: u64,
+        info: &mut ArchiveInfo,
+        _file_name: Option<&str>,
+    ) {
+        // Extra records: size vint, type vint, payload. Bounded by
+        // the header slice itself.
+        let end = q.saturating_add(extra_size as usize).min(hdr.len());
+        while q < end {
+            let Some(rec_size) = vint(hdr, &mut q) else {
+                break;
+            };
+            let rec_start = q;
+            let Some(rec_type) = vint(hdr, &mut q) else {
+                break;
+            };
+            let rec_end = rec_start.saturating_add(rec_size as usize).min(hdr.len());
+            match rec_type {
+                // File encryption record.
+                0x01 if _file_name.is_some() => {
+                    if info.encryption == "Absent" {
+                        info.encryption = "Present".into();
+                    }
+                }
+                // Main-header metadata record: flags, [name],
+                // [original time as Unix seconds]. Best effort.
+                0x02 if _file_name.is_none() => {
+                    if let Some(mflags) = vint(hdr, &mut q) {
+                        if mflags & 0x0001 != 0 {
+                            if let Some(nlen) = vint(hdr, &mut q) {
+                                let nlen = nlen as usize;
+                                if let Some(raw) = hdr.get(q..q.saturating_add(nlen).min(rec_end)) {
+                                    info.original_name = String::from_utf8_lossy(raw).into_owned();
+                                }
+                                q = q.saturating_add(nlen);
+                            }
+                        }
+                        if mflags & 0x0002 != 0 {
+                            if let Some(raw) = hdr.get(q..q.saturating_add(4).min(rec_end)) {
+                                if raw.len() == 4 {
+                                    let secs = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                                    if secs > 0 {
+                                        info.original_time = unix_time_text(secs as u64);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if rec_end <= q {
+                break;
+            }
+            q = rec_end;
+        }
+    }
+
+    fn parse_rar4(f: &mut Bounded, info: &mut ArchiveInfo) {
+        let Some(base) = f.find_magic(b"Rar!\x1a\x07\x00", 2 << 20) else {
+            return;
+        };
+        info.sfx_size = base;
+        info.header = format!("{} (RAR archive)", info.header);
+        info.encryption = "Absent".into();
+        info.recovery = "Absent".into();
+        info.lock = "Absent".into();
+        let (mut folders, mut files, mut total, mut packed) = (0u64, 0u64, 0u64, 0u64);
+        let mut max_ver = 0u8;
+        let mut pos = base + 7;
+        for _ in 0..100_000 {
+            let Some(hdr) = f.bytes(pos, 7) else { break };
+            if hdr.len() < 7 {
+                break;
+            }
+            let htype = hdr[2];
+            let hflags = le16(&hdr, 3).unwrap_or(0);
+            let hsize = le16(&hdr, 5).unwrap_or(0) as u64;
+            if hsize < 7 || pos + hsize > f.len {
+                break;
+            }
+            let add_size = if hflags & 0x8000 != 0 {
+                f.bytes(pos + 7, 4).and_then(|b| le32(&b, 0)).unwrap_or(0) as u64
+            } else {
+                0
+            };
+            match htype {
+                0x73 => {
+                    // Main header flags live in the generic flags.
+                    if hflags & 0x0004 != 0 {
+                        info.lock = "Present".into();
+                    }
+                    if hflags & 0x0040 != 0 {
+                        info.recovery = "Present".into();
+                    }
+                    if hflags & 0x0080 != 0 {
+                        info.encryption = "Names and data".into();
+                        break;
+                    }
+                }
+                0x74 | 0x7a => {
+                    // File / subblock header body.
+                    let Some(body) = f.bytes(pos + 7, 25) else {
+                        break;
+                    };
+                    if body.len() < 25 {
+                        break;
+                    }
+                    let mut pack = le32(&body, 0).unwrap_or(0) as u64;
+                    let mut unp = le32(&body, 4).unwrap_or(0) as u64;
+                    let host = body[8];
+                    let unp_ver = body[17];
+                    let name_size = le16(&body, 19).unwrap_or(0) as usize;
+                    let mut name_off = pos + 32;
+                    if hflags & 0x0100 != 0 {
+                        if let Some(hi) = f.bytes(pos + 32, 8) {
+                            pack |= (le32(&hi, 0).unwrap_or(0) as u64) << 32;
+                            unp |= (le32(&hi, 4).unwrap_or(0) as u64) << 32;
+                        }
+                        name_off += 8;
+                    }
+                    let name = f
+                        .bytes(name_off, name_size.min(4096))
+                        .map(|b| {
+                            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                            String::from_utf8_lossy(&b[..end]).into_owned()
+                        })
+                        .unwrap_or_default();
+                    if htype == 0x74 {
+                        max_ver = max_ver.max(unp_ver);
+                        if hflags & 0xe000 == 0xe000 {
+                            folders += 1;
+                        } else {
+                            files += 1;
+                            total = total.saturating_add(unp);
+                            packed = packed.saturating_add(pack);
+                        }
+                        if hflags & 0x0400 != 0 && info.encryption == "Absent" {
+                            info.encryption = "Present".into();
+                        }
+                        let dict_bits = (hflags >> 5) & 0x7;
+                        if dict_bits < 7 {
+                            let dict = (64u64 * 1024) << dict_bits;
+                            info.dictionary = Some(info.dictionary.unwrap_or(0).max(dict));
+                        }
+                        if info.host_os == "Unknown" {
+                            info.host_os = match host {
+                                0 => "MS-DOS".into(),
+                                1 => "OS/2".into(),
+                                2 => "Windows".into(),
+                                3 => "Unix".into(),
+                                4 => "Mac OS".into(),
+                                5 => "BeOS".into(),
+                                _ => "Unknown".into(),
+                            };
+                        }
+                    } else {
+                        match name.as_str() {
+                            "CMT" => {
+                                let raw = f
+                                    .bytes(pos + hsize, add_size.min(256 * 1024) as usize)
+                                    .unwrap_or_default();
+                                info.comment = Some(comment_text(&raw));
+                            }
+                            "RR" => info.recovery = "Present".into(),
+                            _ => {}
+                        }
+                    }
+                }
+                0x75 => {
+                    // Old-style comment block.
+                    let raw = f
+                        .bytes(pos + hsize, add_size.min(256 * 1024) as usize)
+                        .unwrap_or_default();
+                    if !raw.is_empty() {
+                        info.comment = Some(comment_text(&raw));
+                    }
+                }
+                0x78 => info.recovery = "Present".into(),
+                0x7b => break, // end of archive
+                _ => {}
+            }
+            let next = pos.saturating_add(hsize).saturating_add(add_size);
+            if next <= pos {
+                break;
+            }
+            pos = next;
+        }
+        info.version = match max_ver {
+            0 => "Unknown".into(),
+            15 => "1.5".into(),
+            20 => "2.0".into(),
+            26 => "2.6".into(),
+            29 => "2.9".into(),
+            36 => "3.6".into(),
+            v => format!("{}.{}", v / 10, v % 10),
+        };
+        info.folders = Some(folders);
+        info.files = Some(files);
+        info.total_size = Some(total);
+        if packed > 0 {
+            info.packed_size = Some(packed);
+        }
+    }
+
+    fn parse_zip(f: &mut Bounded, info: &mut ArchiveInfo) {
+        // End of central directory in the tail (comment <= 64 KiB).
+        let tail_len = f.len.min(66_000);
+        let Some(tail) = f.bytes(f.len - tail_len, tail_len as usize) else {
+            return;
+        };
+        let mut eocd = None;
+        if tail.len() >= 22 {
+            for i in (0..=tail.len() - 22).rev() {
+                if &tail[i..i + 4] == b"PK\x05\x06" {
+                    let comment_len = le16(&tail, i + 20).unwrap_or(0) as usize;
+                    if i + 22 + comment_len == tail.len() {
+                        eocd = Some(i);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(i) = eocd else { return };
+        let entries = le16(&tail, i + 10).unwrap_or(0) as u64;
+        let cd_size = le32(&tail, i + 12).unwrap_or(0) as u64;
+        let cd_off = le32(&tail, i + 16).unwrap_or(0) as u64;
+        let comment_len = le16(&tail, i + 20).unwrap_or(0) as usize;
+        if comment_len > 0 {
+            if let Some(raw) = tail.get(i + 22..i + 22 + comment_len) {
+                info.comment = Some(comment_text(raw));
+            }
+        }
+        let eocd_abs = f.len - tail_len + i as u64;
+        // Prepended stub (SFX) shifts every stored offset.
+        let stub = eocd_abs.saturating_sub(cd_size).saturating_sub(cd_off);
+        info.sfx_size = stub;
+        info.header = format!("{} (ZIP archive)", info.header);
+        info.encryption = "Absent".into();
+        info.recovery = "Absent".into();
+        info.lock = "Absent".into();
+        let (mut folders, mut files, mut total, mut packed) = (0u64, 0u64, 0u64, 0u64);
+        let mut max_ver = 0u16;
+        let mut pos = cd_off.saturating_add(stub);
+        for _ in 0..entries.min(100_000) {
+            let Some(hdr) = f.bytes(pos, 46) else { break };
+            if hdr.len() < 46 || &hdr[0..4] != b"PK\x01\x02" {
+                break;
+            }
+            let host = hdr[5];
+            max_ver = max_ver.max(le16(&hdr, 6).unwrap_or(0));
+            let flags = le16(&hdr, 8).unwrap_or(0);
+            let comp = le32(&hdr, 20).unwrap_or(0) as u64;
+            let uncomp = le32(&hdr, 24).unwrap_or(0) as u64;
+            let name_len = le16(&hdr, 28).unwrap_or(0) as u64;
+            let extra_len = le16(&hdr, 30).unwrap_or(0) as u64;
+            let entry_comment = le16(&hdr, 32).unwrap_or(0) as u64;
+            let name = f
+                .bytes(pos + 46, name_len.min(4096) as usize)
+                .unwrap_or_default();
+            if flags & 0x0001 != 0 && info.encryption == "Absent" {
+                info.encryption = "Present".into();
+            }
+            if info.host_os == "Unknown" {
+                info.host_os = match host {
+                    0 => "MS-DOS".into(),
+                    3 => "Unix".into(),
+                    10 => "Windows NTFS".into(),
+                    14 => "VFAT".into(),
+                    19 => "OS X".into(),
+                    _ => "Unknown".into(),
+                };
+            }
+            if name.last() == Some(&b'/') || name.last() == Some(&b'\\') {
+                folders += 1;
+            } else {
+                files += 1;
+                total = total.saturating_add(uncomp);
+                packed = packed.saturating_add(comp);
+            }
+            pos = pos
+                .saturating_add(46)
+                .saturating_add(name_len)
+                .saturating_add(extra_len)
+                .saturating_add(entry_comment);
+        }
+        if max_ver > 0 {
+            info.version = format!("{}.{}", max_ver / 10, max_ver % 10);
+        }
+        if cd_off == 0xffff_ffff || entries == 0xffff {
+            return; // ZIP64 locator not parsed; leave Unknown
+        }
+        info.folders = Some(folders);
+        info.files = Some(files);
+        info.total_size = Some(total);
+        if packed > 0 {
+            info.packed_size = Some(packed);
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum PageKind {
+        Archive,
+        Comment,
+    }
+
+    /// Heap state handed to a property page through
+    /// PROPSHEETPAGEW.lParam. Freed by the PSPCB_RELEASE
+    /// callback, which the sheet calls exactly once per created
+    /// page (including DestroyPropertySheetPage on a page the
+    /// shell refused). OBJECTS is held from AddPages until then,
+    /// so the DLL cannot unload under a live page.
+    struct PropPageData {
+        kind: PageKind,
+        info: ArchiveInfo,
+        /// In-memory DLGTEMPLATE (PSP_DLGINDIRECT); must outlive
+        /// the page, hence stored here. u32 backing = DWORD
+        /// alignment the template format requires.
+        template: Vec<u32>,
+        title: Vec<u16>,
+    }
+
+    fn page_template(cx: i16, cy: i16) -> Vec<u32> {
+        // DLGTEMPLATE + menu(0) + class(0) + title(0) +
+        // DS_SETFONT pointsize/typeface. No template controls:
+        // the dialog proc creates them in WM_INITDIALOG.
+        const DS_SETFONT: u32 = 0x0000_0040;
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+        let mut words: Vec<u16> = Vec::new();
+        let style = WS_CHILD | WS_CLIPSIBLINGS | DS_SETFONT;
+        words.push((style & 0xffff) as u16);
+        words.push((style >> 16) as u16);
+        words.extend([0, 0]); // dwExtendedStyle
+        words.push(0); // cdit
+        words.push(0); // x
+        words.push(0); // y
+        words.push(cx as u16);
+        words.push(cy as u16);
+        words.push(0); // menu
+        words.push(0); // window class
+        words.push(0); // title
+        words.push(8); // point size
+        words.extend("MS Shell Dlg".encode_utf16());
+        words.push(0);
+        if words.len() % 2 != 0 {
+            words.push(0);
+        }
+        words
+            .chunks_exact(2)
+            .map(|c| (c[0] as u32) | ((c[1] as u32) << 16))
+            .collect()
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    fn create_control(
+        parent: HWND,
+        class: &str,
+        text: &str,
+        style: u32,
+        id: i32,
+        font: isize,
+    ) -> HWND {
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        let class_w = wide_z(class);
+        let text_w = wide_z(text);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR(text_w.as_ptr()),
+                WINDOW_STYLE(WS_CHILD | WS_VISIBLE | style),
+                0,
+                0,
+                0,
+                0,
+                parent,
+                HMENU(id as isize as *mut core::ffi::c_void),
+                HINSTANCE(MODULE.load(Ordering::SeqCst) as *mut core::ffi::c_void),
+                None,
+            )
+        }
+        .unwrap_or_default();
+        if !hwnd.is_invalid() && font != 0 {
+            unsafe {
+                SendMessageW(hwnd, 0x0030, WPARAM(font as usize), LPARAM(1)); // WM_SETFONT
+            }
+        }
+        hwnd
+    }
+
+    const IDC_FIRST: i32 = 1000;
+
+    fn layout_page(hwnd: HWND, data: &PropPageData) {
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+            return;
+        }
+        let w = (rc.right - rc.left).max(0);
+        let h = (rc.bottom - rc.top).max(0);
+        let margin = 8;
+        match data.kind {
+            PageKind::Comment => {
+                if let Ok(edit) = unsafe { GetDlgItem(hwnd, IDC_FIRST) } {
+                    let _ = unsafe {
+                        MoveWindow(
+                            edit,
+                            margin,
+                            margin,
+                            (w - margin * 2).max(0),
+                            (h - margin * 2).max(0),
+                            TRUE,
+                        )
+                    };
+                }
+            }
+            PageKind::Archive => {
+                // Original rows: label x=51 w=93, value x=145
+                // w=75 (of 225 DU); header row spans full width.
+                // Proportions, not pixels, so DPI scaling holds.
+                let rows = data.info.rows();
+                let row_h = if rows.is_empty() {
+                    16
+                } else {
+                    (h - margin * 2).max(0) / rows.len() as i32
+                };
+                let label_x = margin + w * 51 / 225;
+                let label_w = (w * 93 / 225).max(0);
+                let value_x = margin + w * 145 / 225;
+                let value_w = (w - value_x - margin).max(0);
+                for (i, (label, _)) in rows.iter().enumerate() {
+                    let y = margin + row_h * i as i32;
+                    if label.is_empty() {
+                        if let Ok(c) = unsafe { GetDlgItem(hwnd, IDC_FIRST + 1) } {
+                            let _ = unsafe {
+                                MoveWindow(c, margin, y, (w - margin * 2).max(0), row_h, TRUE)
+                            };
+                        }
+                        continue;
+                    }
+                    let id = IDC_FIRST + 2 + (i as i32 - 1) * 2;
+                    if let Ok(c) = unsafe { GetDlgItem(hwnd, id) } {
+                        let _ = unsafe { MoveWindow(c, label_x, y, label_w, row_h, TRUE) };
+                    }
+                    if let Ok(c) = unsafe { GetDlgItem(hwnd, id + 1) } {
+                        let _ = unsafe { MoveWindow(c, value_x, y, value_w, row_h, TRUE) };
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn prop_page_proc(
+        hwnd: HWND,
+        msg: u32,
+        _wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> isize {
+        // No panic may cross into Explorer's dialog manager.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            const WM_INITDIALOG: u32 = 0x0110;
+            const WM_SIZE: u32 = 0x0005;
+            match msg {
+                WM_INITDIALOG => {
+                    // lParam points at the PROPSHEETPAGEW copy.
+                    let page = &*(lparam.0 as *const PROPSHEETPAGEW);
+                    let data = &*(page.lParam.0 as *const PropPageData);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, page.lParam.0);
+                    let font = SendMessageW(hwnd, 0x0031, WPARAM(0), LPARAM(0)).0; // WM_GETFONT
+                    match data.kind {
+                        PageKind::Comment => {
+                            const ES_MULTILINE: u32 = 0x0004;
+                            const ES_READONLY: u32 = 0x0800;
+                            const ES_AUTOVSCROLL: u32 = 0x0040;
+                            const WS_VSCROLL: u32 = 0x0020_0000;
+                            const WS_BORDER: u32 = 0x0080_0000;
+                            const WS_TABSTOP: u32 = 0x0001_0000;
+                            let text = data
+                                .info
+                                .comment
+                                .clone()
+                                .unwrap_or_default()
+                                .replace('\n', "\r\n")
+                                .replace("\r\r\n", "\r\n");
+                            create_control(
+                                hwnd,
+                                "EDIT",
+                                &text,
+                                ES_MULTILINE
+                                    | ES_READONLY
+                                    | ES_AUTOVSCROLL
+                                    | WS_VSCROLL
+                                    | WS_BORDER
+                                    | WS_TABSTOP,
+                                IDC_FIRST,
+                                font,
+                            );
+                        }
+                        PageKind::Archive => {
+                            const SS_LEFT: u32 = 0x0000;
+                            const SS_CENTER: u32 = 0x0001;
+                            const SS_ENDELLIPSIS: u32 = 0x4000;
+                            for (i, (label, value)) in data.info.rows().iter().enumerate() {
+                                if label.is_empty() {
+                                    create_control(
+                                        hwnd,
+                                        "STATIC",
+                                        value,
+                                        SS_CENTER | SS_ENDELLIPSIS,
+                                        IDC_FIRST + 1,
+                                        font,
+                                    );
+                                    continue;
+                                }
+                                let id = IDC_FIRST + 2 + (i as i32 - 1) * 2;
+                                create_control(hwnd, "STATIC", label, SS_LEFT, id, font);
+                                create_control(
+                                    hwnd,
+                                    "STATIC",
+                                    value,
+                                    SS_LEFT | SS_ENDELLIPSIS,
+                                    id + 1,
+                                    font,
+                                );
+                            }
+                        }
+                    }
+                    layout_page(hwnd, data);
+                    1 // TRUE: let the sheet set focus
+                }
+                WM_SIZE => {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                    if ptr != 0 {
+                        layout_page(hwnd, &*(ptr as *const PropPageData));
+                    }
+                    0
+                }
+                _ => 0,
+            }
+        }));
+        result.unwrap_or(0)
+    }
+
+    unsafe extern "system" fn prop_page_callback(
+        _hwnd: HWND,
+        msg: PSPCB_MESSAGE,
+        page: *mut PROPSHEETPAGEW,
+    ) -> u32 {
+        if msg == PSPCB_RELEASE && !page.is_null() {
+            let ptr = (*page).lParam.0 as *mut PropPageData;
+            if !ptr.is_null() {
+                // Balance the OBJECTS hold taken in AddPages and
+                // free the page state exactly once.
+                drop(Box::from_raw(ptr));
+                OBJECTS.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        1
+    }
+
+    #[implement(IShellExtInit, IShellPropSheetExt)]
+    struct PropSheetExt {
+        path: RefCell<Option<PathBuf>>,
+    }
+
+    impl PropSheetExt {
+        fn new() -> Self {
+            OBJECTS.fetch_add(1, Ordering::SeqCst);
+            Self {
+                path: RefCell::new(None),
+            }
+        }
+    }
+    impl Drop for PropSheetExt {
+        fn drop(&mut self) {
+            OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl IShellExtInit_Impl for PropSheetExt_Impl {
+        fn Initialize(
+            &self,
+            _pidlfolder: *const ITEMIDLIST,
+            pdtobj: Option<&IDataObject>,
+            _hkeyprogid: HKEY,
+        ) -> Result<()> {
+            guard(|| {
+                *self.path.borrow_mut() = pdtobj.and_then(|d| hdrop_paths(d).into_iter().next());
+                Ok(())
+            })
+        }
+    }
+
+    impl IShellPropSheetExt_Impl for PropSheetExt_Impl {
+        fn AddPages(&self, pfnaddpage: LPFNSVADDPROPSHEETPAGE, lparam: LPARAM) -> Result<()> {
+            guard(|| unsafe {
+                let Some(add_page) = pfnaddpage else {
+                    return Err(Error::from_hresult(E_POINTER));
+                };
+                let Some(path) = self.path.borrow().clone() else {
+                    return Ok(());
+                };
+                let info = archive_info(&path);
+                for (kind, title, cy) in [
+                    (PageKind::Archive, "Archive", 194i16),
+                    (PageKind::Comment, "Comment", 220i16),
+                ] {
+                    let data = Box::new(PropPageData {
+                        kind,
+                        info: info.clone(),
+                        template: page_template(225, cy),
+                        title: wide_z(title),
+                    });
+                    let data_ptr = Box::into_raw(data);
+                    // Held until PSPCB_RELEASE frees the box.
+                    OBJECTS.fetch_add(1, Ordering::SeqCst);
+                    let mut page = PROPSHEETPAGEW {
+                        dwSize: std::mem::size_of::<PROPSHEETPAGEW>() as u32,
+                        dwFlags: PSP_DLGINDIRECT | PSP_USETITLE | PSP_USECALLBACK,
+                        hInstance: HINSTANCE(
+                            MODULE.load(Ordering::SeqCst) as *mut core::ffi::c_void
+                        ),
+                        Anonymous1: PROPSHEETPAGEW_0 {
+                            pResource: (*data_ptr).template.as_ptr() as *mut DLGTEMPLATE,
+                        },
+                        pszTitle: PCWSTR((*data_ptr).title.as_ptr()),
+                        pfnDlgProc: Some(prop_page_proc),
+                        lParam: LPARAM(data_ptr as isize),
+                        pfnCallback: Some(prop_page_callback),
+                        ..Default::default()
+                    };
+                    let handle = CreatePropertySheetPageW(&mut page);
+                    if handle.is_invalid() {
+                        // No page exists, so no release callback
+                        // will fire: free here.
+                        drop(Box::from_raw(data_ptr));
+                        OBJECTS.fetch_sub(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    if !add_page(handle, lparam).as_bool() {
+                        // Sheet refused the page; destroying it
+                        // fires PSPCB_RELEASE, freeing the box.
+                        let _ = DestroyPropertySheetPage(handle);
+                    }
+                }
+                Ok(())
+            })
+        }
+        fn ReplacePage(
+            &self,
+            _upageid: u32,
+            _pfnreplacewith: LPFNSVADDPROPSHEETPAGE,
+            _lparam: LPARAM,
+        ) -> Result<()> {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum ClassKind {
         Explorer,
         Legacy,
         Drop,
+        Props,
     }
 
     #[implement(IClassFactory)]
@@ -1243,6 +2304,10 @@ mod imp {
                     ClassKind::Drop => {
                         let target: IDropTarget = DropTarget::new().into();
                         target.query(riid, ppvobject).ok()
+                    }
+                    ClassKind::Props => {
+                        let ext: IShellPropSheetExt = PropSheetExt::new().into();
+                        ext.query(riid, ppvobject).ok()
                     }
                 }
             }
@@ -1309,10 +2374,11 @@ mod imp {
 
     const APPROVED_KEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved";
-    const CLASSES: [(&str, &str); 3] = [
+    const CLASSES: [(&str, &str); 4] = [
         (CLSID_STR, "RustRAR Explorer Command"),
         (LEGACY_CLSID_STR, "RustRAR Legacy Context Menu"),
         (DROP_CLSID_STR, "RustRAR Drop Handler"),
+        (PROPS_CLSID_STR, "RustRAR Property Pages"),
     ];
 
     fn delete_approved_value(clsid: &str) {
@@ -1391,6 +2457,21 @@ mod imp {
         v
     }
 
+    /// Property-sheet handler keys: default value is the props
+    /// CLSID, per archive extension plus the archive ProgId
+    /// (original registers under its ProgIds; per-extension
+    /// SystemFileAssociations also covers archives whose default
+    /// ProgId belongs to another app).
+    fn props_keys() -> Vec<String> {
+        let mut v = vec![r"RustRAR.Archive\shellex\PropertySheetHandlers\RustRAR".to_string()];
+        for e in EXTS {
+            v.push(format!(
+                r"SystemFileAssociations\.{e}\shellex\PropertySheetHandlers\RustRAR"
+            ));
+        }
+        v
+    }
+
     pub fn register() -> Result<()> {
         for (clsid, name) in CLASSES {
             let clsid_key = format!(r"CLSID\{clsid}");
@@ -1420,6 +2501,9 @@ mod imp {
         for key in drop_keys() {
             set_reg_string(&key, None, DROP_CLSID_STR)?;
         }
+        for key in props_keys() {
+            set_reg_string(&key, None, PROPS_CLSID_STR)?;
+        }
         Ok(())
     }
 
@@ -1429,6 +2513,7 @@ mod imp {
             .chain(legacy_keys().iter())
             .chain(drag_keys().iter())
             .chain(drop_keys().iter())
+            .chain(props_keys().iter())
         {
             delete_reg_tree(key);
         }
@@ -1469,6 +2554,8 @@ mod imp {
                 ClassKind::Legacy
             } else if *rclsid == CLSID_DROP {
                 ClassKind::Drop
+            } else if *rclsid == CLSID_PROPS {
+                ClassKind::Props
             } else {
                 return HRESULT(0x80040111u32 as i32); // CLASS_E_CLASSNOTAVAILABLE
             };
@@ -1502,4 +2589,4 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{CLSID_STR, DROP_CLSID_STR, LEGACY_CLSID_STR};
+pub use imp::{CLSID_STR, DROP_CLSID_STR, LEGACY_CLSID_STR, PROPS_CLSID_STR};
