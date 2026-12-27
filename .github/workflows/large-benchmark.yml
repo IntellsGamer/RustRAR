@@ -1,0 +1,312 @@
+name: large-benchmark
+# Large-corpus head-to-head: ~600 MB mixed corpus (big
+# compressible, big random, exe-like, audio-like, 5000 small
+# files in nested dirs) archived and extracted by RustRAR and
+# by the original archiver (choco, black-box only), -mt1/-mt4,
+# solid and non-solid, median of N runs. Reports time, MB/s,
+# archive size and sampled peak working set. Manual only: this
+# is deliberately too heavy for push CI.
+# The original's name is built dynamically below, matching the
+# branding guard convention in build.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Timed runs per cell (median reported)
+        type: number
+        default: 3
+      rar4:
+        description: Also benchmark RAR4 creation (pins original 6.24)
+        type: boolean
+        default: false
+      native_decode:
+        description: Extract with RustRAR native decoder (RUSTRAR_NATIVE_DECODE=1)
+        type: boolean
+        default: false
+jobs:
+  large:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Install original
+        shell: pwsh
+        env:
+          WANT_RAR4: ${{ inputs.rar4 }}
+        run: |
+          $pkg = 'win' + 'rar'
+          if ($env:WANT_RAR4 -eq 'true') {
+            # 7.00 removed RAR 4.x archive creation (-ma4).
+            choco install $pkg --version=6.24.0 -y --no-progress
+          } else {
+            choco install $pkg -y --no-progress
+          }
+      - name: Large benchmark
+        shell: pwsh
+        env:
+          RUNS: ${{ inputs.runs }}
+          WANT_RAR4: ${{ inputs.rar4 }}
+          NATIVE_DECODE: ${{ inputs.native_decode }}
+        run: |
+          $rr = (Resolve-Path .\target\release\rustrar.exe).Path
+          $brand = 'Win' + 'RAR'
+          $orig = "C:\Program Files\$brand\Rar.exe"
+          if (-not (Test-Path $orig)) { $orig = "C:\Program Files (x86)\$brand\Rar.exe" }
+          if (-not (Test-Path $orig)) { throw "original Rar.exe not found" }
+          Write-Host "orig=$orig"
+          & $orig -? 2>&1 | Select-Object -First 3
+          $runs = [int]$env:RUNS
+          if ($runs -lt 1) { $runs = 1 }
+
+          $w = Join-Path $env:RUNNER_TEMP 'large-bench'
+          $corpus = Join-Path $w 'corpus'
+          New-Item -ItemType Directory -Force $corpus | Out-Null
+          [IO.File]::WriteAllText("$w\empty-stdin.txt", '')
+
+          # ---- Seeded ~600 MB corpus ---------------------------
+          # Built from 1 MiB pattern blocks written in a stream:
+          # per-byte PowerShell loops over hundreds of MB would
+          # take longer than the benchmark itself.
+          $genSw = [Diagnostics.Stopwatch]::StartNew()
+          $rng = [Random]::new(20261227)
+          $words = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau '
+
+          function Write-Repeated($path, [byte[]]$block, [int]$blocks, $vary) {
+            $fs = [IO.File]::Create($path)
+            try {
+              for ($i = 0; $i -lt $blocks; $i++) {
+                if ($vary) {
+                  # Cheap per-block variation so the data is not
+                  # one identical period: stamp block index and
+                  # a seeded byte run into the head of the block.
+                  $stamp = [BitConverter]::GetBytes($i)
+                  [Array]::Copy($stamp, 0, $block, 0, 4)
+                  $noise = New-Object byte[] 256
+                  $rng.NextBytes($noise)
+                  [Array]::Copy($noise, 0, $block, 4096, 256)
+                }
+                $fs.Write($block, 0, $block.Length)
+              }
+            } finally { $fs.Dispose() }
+          }
+
+          # Big compressible text: 200 MiB.
+          $textBlock = [Text.Encoding]::UTF8.GetBytes($words * 12000)
+          $textBlock = $textBlock[0..(1MB - 1)]
+          Write-Repeated "$corpus\big-text.txt" $textBlock 200 $true
+
+          # Big incompressible random: 150 MiB, streamed chunks.
+          $fs = [IO.File]::Create("$corpus\big-random.bin")
+          try {
+            $chunk = New-Object byte[] 4MB
+            for ($i = 0; $i -lt [Math]::Floor(150MB / 4MB); $i++) {
+              $rng.NextBytes($chunk); $fs.Write($chunk, 0, $chunk.Length)
+            }
+            $tail = New-Object byte[] (150MB % 4MB)
+            $rng.NextBytes($tail); $fs.Write($tail, 0, $tail.Length)
+          } finally { $fs.Dispose() }
+
+          # Exe-like: 50 MiB of E8/E9 call/jump patterns.
+          $exe = New-Object byte[] 1MB
+          for ($i = 0; $i -lt $exe.Length - 16; $i += 16) {
+            $exe[$i] = 0xE8
+            $target = ($i * 7) % 65536
+            $exe[$i+1] = $target -band 0xFF
+            $exe[$i+2] = ($target -shr 8) -band 0xFF
+            $exe[$i+5] = 0xE9
+            $exe[$i+6] = ($target -shr 4) -band 0xFF
+            $exe[$i+7] = 0x55; $exe[$i+8] = 0x8B; $exe[$i+9] = 0xEC
+            $exe[$i+10] = 0x83; $exe[$i+11] = 0xEC; $exe[$i+12] = 0x40
+          }
+          Write-Repeated "$corpus\prog.exe" $exe 50 $true
+
+          # Audio-like: 50 MiB 16-bit stereo PCM sine sweep.
+          $pcm = New-Object byte[] 1MB
+          for ($i = 0; $i -lt $pcm.Length / 4; $i++) {
+            $v = [int](12000 * [Math]::Sin($i / 40.0) + 6000 * [Math]::Sin($i / 7.0))
+            $pcm[$i*4]   = $v -band 0xFF
+            $pcm[$i*4+1] = ($v -shr 8) -band 0xFF
+            $pcm[$i*4+2] = ($v + 300) -band 0xFF
+            $pcm[$i*4+3] = (($v + 300) -shr 8) -band 0xFF
+          }
+          Write-Repeated "$corpus\tone.wav" $pcm 50 $true
+
+          # 5000 small files, ~20 KiB each (~100 MiB), nested
+          # 50 dirs x 100 files, content seeded per file.
+          $smallBase = [Text.Encoding]::UTF8.GetBytes($words * 220)
+          for ($d = 0; $d -lt 50; $d++) {
+            $dir = Join-Path $corpus ("small\d{0:d2}" -f $d)
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            for ($f = 0; $f -lt 100; $f++) {
+              $body = $smallBase.Clone()
+              $stamp = [BitConverter]::GetBytes($d * 1000 + $f)
+              [Array]::Copy($stamp, 0, $body, 0, 4)
+              if (($d + $f) % 7 -eq 0) {
+                # Every 7th file incompressible-ish.
+                $noise = New-Object byte[] 4096
+                $rng.NextBytes($noise)
+                [Array]::Copy($noise, 0, $body, 8192, 4096)
+              }
+              [IO.File]::WriteAllBytes((Join-Path $dir "f$f.txt"), $body)
+            }
+          }
+          $genSw.Stop()
+          $corpusFiles = Get-ChildItem -Recurse -File $corpus
+          $corpusBytes = ($corpusFiles | Measure-Object Length -Sum).Sum
+          $corpusMB = $corpusBytes / 1MB
+          Write-Host ("corpus: {0} files, {1:N1} MiB, generated in {2:N1}s" -f `
+            $corpusFiles.Count, $corpusMB, $genSw.Elapsed.TotalSeconds)
+          Get-PSDrive -Name $w.Substring(0, 1) |
+            ForEach-Object { Write-Host ("free disk: {0:N1} GiB" -f ($_.Free / 1GB)) }
+
+          # ---- Timed process helper with peak-memory sampling --
+          function Invoke-Timed($exePath, [string[]]$argv, $cwd, $native) {
+            if ($native) { $env:RUSTRAR_NATIVE_DECODE = '1' }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
+              -RedirectStandardInput "$w\empty-stdin.txt" `
+              -RedirectStandardOutput "$w\last-out.txt" `
+              -RedirectStandardError "$w\last-err.txt" `
+              -NoNewWindow -PassThru
+            $peak = 0L
+            $timedOut = $false
+            while (-not $p.HasExited) {
+              try {
+                $p.Refresh()
+                if ($p.WorkingSet64 -gt $peak) { $peak = $p.WorkingSet64 }
+              } catch { }
+              if ($sw.Elapsed.TotalSeconds -gt 900) {
+                $p.Kill(); $timedOut = $true; break
+              }
+              Start-Sleep -Milliseconds 100
+            }
+            $p.WaitForExit()
+            $sw.Stop()
+            if ($native) { Remove-Item Env:RUSTRAR_NATIVE_DECODE -ErrorAction SilentlyContinue }
+            return [pscustomobject]@{
+              Rc = $(if ($timedOut) { -999 } else { $p.ExitCode })
+              Sec = $sw.Elapsed.TotalSeconds
+              PeakMB = $peak / 1MB
+            }
+          }
+
+          function Get-Median($values) {
+            $s = @($values | Sort-Object)
+            $n = $s.Count
+            if ($n % 2 -eq 1) { return $s[[int]($n / 2)] }
+            return ($s[$n / 2 - 1] + $s[$n / 2]) / 2
+          }
+
+          # ---- Matrix -------------------------------------------
+          # Archive each config with both binaries (alternating
+          # order per run to spread cache/thermal bias), keep the
+          # last archive per binary, then extract own archive.
+          # Peak disk: corpus + 2 archives + 1 extracted tree,
+          # roughly 600 + 2x250 + 600 MiB; outputs deleted
+          # between runs.
+          $formats = @(@{ Name = 'rar5'; Switches = @() })
+          if ($env:WANT_RAR4 -eq 'true') {
+            $formats += @{ Name = 'rar4'; Switches = @('-ma4') }
+          }
+          $rows = @()
+          $failures = 0
+          foreach ($fmt in $formats) {
+            foreach ($mt in '-mt1', '-mt4') {
+              foreach ($solid in $false, $true) {
+                $cfg = "$($fmt.Name) $mt $(if ($solid) { 'solid' } else { 'non-solid' })"
+                $switches = @('-m3', $mt, '-y', '-r') + $fmt.Switches
+                if ($solid) { $switches += '-s' }
+                $archives = @{}
+                foreach ($phase in 'archive', 'extract') {
+                  $times = @{ rustrar = @(); original = @() }
+                  $peaks = @{ rustrar = @(); original = @() }
+                  foreach ($run in 1..$runs) {
+                    $order = if ($run % 2 -eq 1) { 'rustrar', 'original' }
+                             else { 'original', 'rustrar' }
+                    foreach ($who in $order) {
+                      $exe = if ($who -eq 'rustrar') { $rr } else { $orig }
+                      if ($phase -eq 'archive') {
+                        $arc = Join-Path $w "bench-$who.rar"
+                        Remove-Item $arc -Force -ErrorAction SilentlyContinue
+                        $r = Invoke-Timed $exe (@('a') + $switches + @($arc, '.')) $corpus $false
+                        if ($r.Rc -eq 0 -and (Test-Path $arc)) {
+                          $archives[$who] = $arc
+                        }
+                      } else {
+                        $arc = $archives[$who]
+                        if (-not $arc) { continue }
+                        $out = Join-Path $w "extract-$who"
+                        Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+                        New-Item -ItemType Directory -Force $out | Out-Null
+                        $native = ($who -eq 'rustrar') -and ($env:NATIVE_DECODE -eq 'true')
+                        $r = Invoke-Timed $exe @('x', '-y', $arc, "$out\") $w $native
+                        if ($r.Rc -eq 0) {
+                          $got = Get-ChildItem -Recurse -File $out
+                          $gotBytes = ($got | Measure-Object Length -Sum).Sum
+                          if ($got.Count -ne $corpusFiles.Count -or
+                              $gotBytes -ne $corpusBytes) {
+                            Write-Host "VERIFY-FAIL $cfg $who files=$($got.Count) bytes=$gotBytes"
+                            $r.Rc = -1
+                          }
+                        }
+                        Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+                      }
+                      if ($r.Rc -ne 0) {
+                        Write-Host "FAIL $cfg $phase $who run$run rc=$($r.Rc)"
+                        $failures++
+                      } else {
+                        $times[$who] += $r.Sec
+                        $peaks[$who] += $r.PeakMB
+                        Write-Host ("{0} {1} {2} run{3}: {4:N2}s peak {5:N0} MiB" -f `
+                          $cfg, $phase, $who, $run, $r.Sec, $r.PeakMB)
+                      }
+                    }
+                  }
+                  foreach ($who in 'rustrar', 'original') {
+                    if ($times[$who].Count -eq 0) { continue }
+                    $median = Get-Median $times[$who]
+                    $arcMB = if ($archives[$who]) {
+                      (Get-Item $archives[$who]).Length / 1MB
+                    } else { 0 }
+                    $rows += [pscustomobject]@{
+                      Config = $cfg; Phase = $phase; Binary = $who
+                      MedianSec = [Math]::Round($median, 2)
+                      MinSec = [Math]::Round(($times[$who] | Measure-Object -Minimum).Minimum, 2)
+                      MBps = [Math]::Round($corpusMB / $median, 1)
+                      ArchiveMiB = [Math]::Round($arcMB, 1)
+                      PeakMiB = [Math]::Round((Get-Median $peaks[$who]), 0)
+                    }
+                  }
+                }
+                foreach ($who in 'rustrar', 'original') {
+                  if ($archives[$who]) {
+                    Remove-Item $archives[$who] -Force -ErrorAction SilentlyContinue
+                  }
+                }
+              }
+            }
+          }
+
+          # ---- Report -------------------------------------------
+          $summary = @()
+          $summary += "## Large benchmark: $($corpusFiles.Count) files, $([Math]::Round($corpusMB, 1)) MiB corpus, median of $runs"
+          $summary += ''
+          $summary += '| Config | Phase | Binary | Median s | Min s | MiB/s | Archive MiB | Peak MiB |'
+          $summary += '|---|---|---|---|---|---|---|---|'
+          foreach ($r in $rows) {
+            $summary += "| $($r.Config) | $($r.Phase) | $($r.Binary) | $($r.MedianSec) | $($r.MinSec) | $($r.MBps) | $($r.ArchiveMiB) | $($r.PeakMiB) |"
+          }
+          $summary += ''
+          $summary += 'Peak MiB is sampled working set (100 ms poll), median across runs; treat as approximate.'
+          $summary -join "`n" | Out-File -Append $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $rows | Export-Csv (Join-Path $PWD 'large-benchmark.csv') -NoTypeInformation
+          $rows | Format-Table | Out-String | Write-Host
+          if ($failures -gt 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: large-benchmark-results
+          path: large-benchmark.csv
+          if-no-files-found: ignore
