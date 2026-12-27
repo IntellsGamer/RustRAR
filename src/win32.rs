@@ -36,7 +36,8 @@ use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetSysColor, InvalidateRect, ReleaseDC,
     ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor,
-    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE, COLOR_WINDOWTEXT,
+    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE, COLOR_GRAYTEXT,
+    COLOR_WINDOWTEXT,
     DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HPEN, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
@@ -5383,9 +5384,18 @@ unsafe fn main_wndproc_inner(
             } else {
                 GetSysColor(COLOR_BTNFACE)
             };
+            // Disabled controls must read disabled (audit
+            // 2026-12-27: full-bright disabled text).
+            let ctl_enabled = IsWindowEnabled(HWND(lparam.0 as *mut c_void)).as_bool();
             SetTextColor(
                 hdc,
-                COLORREF(if dark_theme() {
+                COLORREF(if !ctl_enabled {
+                    if dark_theme() {
+                        0x0080_8080
+                    } else {
+                        GetSysColor(COLOR_GRAYTEXT)
+                    }
+                } else if dark_theme() {
                     0x00F0_F0F0
                 } else {
                     GetSysColor(COLOR_WINDOWTEXT)
@@ -8138,9 +8148,16 @@ unsafe fn dlg_wndproc_inner(
             } else {
                 dlg_face(tabbed)
             };
+            let ctl_enabled = IsWindowEnabled(HWND(lparam.0 as *mut c_void)).as_bool();
             SetTextColor(
                 hdc,
-                COLORREF(if dark_theme() {
+                COLORREF(if !ctl_enabled {
+                    if dark_theme() {
+                        0x0080_8080
+                    } else {
+                        GetSysColor(COLOR_GRAYTEXT)
+                    }
+                } else if dark_theme() {
                     0x00F0_F0F0
                 } else {
                     GetSysColor(COLOR_WINDOWTEXT)

@@ -49,7 +49,7 @@ const MAX_MATCH: usize = 4097;
 /// 16 bytes per input byte of a 4 MiB block). Roughly 300 MiB
 /// worst case, and only once the dictionary has actually filled;
 /// smaller inputs and windows scale down from there.
-pub const MAX_WINDOW: u64 = 64 * 1024 * 1024;
+pub const MAX_WINDOW: u64 = 1024 * 1024 * 1024;
 pub const MIN_WINDOW: u64 = 128 * 1024;
 
 /// Dictionary code for the compression-info field: window = 128 KiB
@@ -1539,7 +1539,7 @@ mod tests {
         ] {
             let (slot, bits, extra) = distance_slot(dist);
             assert!(slot < DIST_SYMBOLS, "dist {dist} slot {slot}");
-            assert!(bits <= 24, "dist {dist} bits {bits}");
+            assert!(bits <= 28, "dist {dist} bits {bits}");
             let num_bits = (slot - 2) >> 1;
             assert_eq!(num_bits as u32, bits);
             assert_eq!(((2 | (slot & 1)) << num_bits) + extra as usize + 1, dist);
@@ -1570,7 +1570,7 @@ mod tests {
     fn solid_info_and_window_cap() {
         assert_eq!(compression_info(5, 7, true), (5 << 7) | (7 << 10) | 0x40);
         assert_eq!(compression_info(5, 7, false) & 0x40, 0);
-        assert_eq!(MAX_WINDOW, 64 * 1024 * 1024);
+        assert_eq!(MAX_WINDOW, 1024 * 1024 * 1024);
         // -md requests up to the cap are honored in full: the
         // 32 MiB default and 64 MiB both declare themselves.
         assert_eq!(
@@ -1581,12 +1581,16 @@ mod tests {
             dictionary_code(64 * 1024 * 1024),
             (9, 64 * 1024 * 1024)
         );
-        // Larger requests cap at 64 MiB and declare the cap, so
-        // the header never promises a dictionary the encoder did
-        // not use.
-        for requested in [128 * 1024 * 1024, 1024 * 1024 * 1024] {
+        // Larger requests are honored up to the 1 GiB cap and
+        // declare the cap, so the header never promises a
+        // dictionary the encoder did not use.
+        assert_eq!(
+            dictionary_code(128 * 1024 * 1024),
+            (10, 128 * 1024 * 1024)
+        );
+        for requested in [1024 * 1024 * 1024, 64 * 1024 * 1024 * 1024] {
             let (code, window) = dictionary_code(requested);
-            assert_eq!((code, window), (9, MAX_WINDOW as usize));
+            assert_eq!((code, window), (13, MAX_WINDOW as usize));
             assert_eq!(128 * 1024usize << code, window);
         }
         assert_eq!(dictionary_code(128 * 1024), (0, 128 * 1024));

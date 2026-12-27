@@ -11389,11 +11389,15 @@ fn info(path: &Path) -> io::Result<()> {
 }
 
 /// Dictionary size from -md<size> (RAR switch), default 32 MiB.
+/// GUI/Add dialog export RUSTAR_DICTIONARY; CLI -md sets
+/// RUSTAR_DICT. Both must be read or the GUI choice is dead
+/// (audit 2026-12-27).
 pub fn dictionary_size() -> u64 {
     env::var("RUSTAR_DICT")
+        .or_else(|_| env::var("RUSTAR_DICTIONARY"))
         .ok()
         .and_then(|v| v.parse().ok())
-        .filter(|&n| (64 * 1024..=1024 * 1024 * 1024).contains(&n))
+        .filter(|&n| (64 * 1024..=64 * 1024 * 1024 * 1024).contains(&n))
         .unwrap_or(32 * 1024 * 1024)
 }
 
