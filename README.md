@@ -118,7 +118,7 @@ same right-click cascade, same CLI switches your scripts use — except:
 
 - 🚫 **No trial. No nag screens. No "please purchase" countdown.** Ever.
 - ⚡ **Faster in every benchmarked case**, and smaller archives too (table above).
-- 🌙 **Real dark mode**, native Win32 — menus, dialogs, context menu, all of it.
+- 🌙 **Light + dark themes**, native Win32 throughout.
 - 🔓 **Open source, MIT.** Read it, fork it, ship it. Your archiver answers to you.
 - 🛡️ **Safety built in**: archive-bomb guard on actual decompressed bytes,
   path-traversal protection, hostile-archive hardening.
