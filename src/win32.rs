@@ -1461,7 +1461,11 @@ fn dlg_face(tabbed: bool) -> u32 {
 /// Explicit in-app dark/light still forces that mode.
 fn apply_dark_chrome(hwnd: HWND) {
     let dark = dark_theme();
-    let explicit = matches!(extra_get("theme").as_deref(), Some("dark") | Some("light"));
+    let explicit = matches!(extra_get("theme").as_deref(), Some("dark") | Some("light"))
+        || matches!(
+            std::env::var("RUSTRAR_THEME").as_deref(),
+            Ok("dark") | Ok("light")
+        );
     let mode: i32 = if !explicit {
         1 // AllowDark: follow Windows preference
     } else if dark {
