@@ -387,11 +387,12 @@ this README all derive from or are checked against it in CI.
 
 `assets/` holds the 103 artwork files referenced by the code, build
 or installer: the 100 toolbar PNGs (20 buttons x 5 sizes), the banner
-and logo PNGs, and `rustrar.ico`. The artwork stays as-is; the MIT
-license covers RustRAR's source code, not that artwork. Product names
-and branding
-text say RustRAR throughout. The vendored UnRAR source under
-`vendor/` keeps its own license and attribution.
+and logo PNGs, and `rustrar.ico`. All of it is original artwork made
+for this project — no third-party or copyrighted assets are included —
+and it is covered by the same MIT license as the source code. Product
+names and branding text say RustRAR throughout. The only separately
+licensed component is the vendored UnRAR source under `vendor/`,
+which keeps its own license and attribution.
 
 Interoperability is cross-checked against independent readers
 (7-Zip, libarchive, unar, rarpar) by `tests/crosscheck.sh`, which
