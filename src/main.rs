@@ -10987,7 +10987,7 @@ trait NativeEntry: Clone + Send {
 }
 
 trait NativeArchive {
-    type Entry: NativeEntry;
+    type Entry: NativeEntry + Sync;
     fn next_entry(&mut self) -> io::Result<Option<Self::Entry>>;
     fn extract_to(&mut self, entry: &Self::Entry, out: &mut dyn Write) -> io::Result<u64>;
     fn test_entry(&mut self, entry: &Self::Entry) -> io::Result<()>;
