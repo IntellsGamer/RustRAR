@@ -1218,6 +1218,80 @@ fn dark_theme() -> bool {
         }
     }
 }
+/// Runtime theme flip: re-theme every descendant control.
+/// Creation-time theming alone left buttons/combo/edit in the
+/// old mode (audit 2026-12-27). Dark subclasses gate on
+/// dark_theme() at paint time, so installing them once is
+/// enough; light restores the default theme (NULL sub-app).
+fn retheme_children(root: HWND) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumChildWindows(
+            parent: HWND,
+            proc: unsafe extern "system" fn(HWND, LPARAM) -> i32,
+            param: LPARAM,
+        ) -> i32;
+        fn GetClassNameW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+    }
+    #[link(name = "uxtheme")]
+    extern "system" {
+        fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
+    }
+    unsafe extern "system" fn visit(child: HWND, _param: LPARAM) -> i32 {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(child, buf.as_mut_ptr(), 64);
+        if n <= 0 {
+            return 1;
+        }
+        let class = String::from_utf16_lossy(&buf[..n as usize]).to_uppercase();
+        if dark_theme() {
+            if class == "BUTTON" {
+                let empty = wide("");
+                let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
+                let style = GetWindowLongPtrW(child, -16) as u32; // GWL_STYLE
+                let proc = if style & 0x000F <= 1 {
+                    dark_button_proc as *const () as isize
+                } else {
+                    dark_check_proc as *const () as isize
+                };
+                let cur = GetWindowLongPtrW(child, GWLP_WNDPROC);
+                if cur != proc {
+                    let prev = SetWindowLongPtrW(child, GWLP_WNDPROC, proc);
+                    if prev != 0 {
+                        let store = if style & 0x000F <= 1 {
+                            &ORIG_BUTTON_PROC
+                        } else {
+                            &ORIG_CHECK_PROC
+                        };
+                        if store.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                            store.store(prev, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else if matches!(class.as_str(), "EDIT" | "COMBOBOX" | "LISTBOX" | "MSCTLS_UPDOWN32")
+            {
+                let theme = wide("DarkMode_CFD");
+                let _ = SetWindowTheme(child, theme.as_ptr(), std::ptr::null());
+            } else if class == "TOOLBARWINDOW32" {
+                let empty = wide("");
+                let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
+            } else {
+                let theme = wide("DarkMode_Explorer");
+                let _ = SetWindowTheme(child, theme.as_ptr(), std::ptr::null());
+            }
+        } else {
+            // Restore default v6 theme; ("","") would leave
+            // classic beveled controls in light mode.
+            let _ = SetWindowTheme(child, std::ptr::null(), std::ptr::null());
+        }
+        let _ = InvalidateRect(child, None, true);
+        1
+    }
+    unsafe {
+        let _ = EnumChildWindows(root, visit, LPARAM(0));
+    }
+}
+
 /// Cached solid brush for a COLORREF (0x00BBGGRR).
 fn solid_brush(color: u32) -> isize {
     thread_local! {
@@ -4668,6 +4742,8 @@ impl App {
     }
     fn apply_theme_colors(&mut self) {
         apply_dark_chrome(self.hwnd);
+        retheme_children(self.hwnd);
+        self.build_toolbar();
         let dark = dark_theme();
         let bg: isize = if dark { DARK_LIST as isize } else { 0x00FF_FFFF };
         let fg: isize = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
