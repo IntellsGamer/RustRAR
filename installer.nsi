@@ -136,9 +136,11 @@ Var PrevDefault
   WriteRegStr HKCR ".${EXT}\OpenWithProgids" "RustRAR.Archive" ""
   WriteRegStr HKLM "Software\RustRAR\Capabilities\FileAssociations" ".${EXT}" "RustRAR.Archive"
   WriteRegStr HKCR "Applications\rustrar.exe\SupportedTypes" ".${EXT}" ""
-  ; Legacy shellex handler from <=1.1.1: the DLL has no IContextMenu,
-  ; so that key could never load. Remove it on upgrade.
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR"
+  ; Legacy IContextMenu (gated by LegacyContextMenus setting,
+  ; default off) + drop-onto-archive handler.
+  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  WriteRegStr HKCR "RustRAR.${EXT}\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
   ReadRegStr $PrevDefault HKCR ".${EXT}" ""
   StrCmp $PrevDefault "" 0 +2
   WriteRegStr HKCR ".${EXT}" "" "RustRAR.Archive"
@@ -180,6 +182,9 @@ Var PrevDefault
   StrCmp $PrevDefault "RustRAR.${EXT}" 0 +2
   DeleteRegValue HKCU "Software\Classes\.${EXT}" ""
   DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shellex\DropHandler"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shellex\DropHandler"
   DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.Archive"
   ReadRegStr $PrevDefault HKCR ".${EXT}" ""
   StrCmp $PrevDefault "RustRAR.Archive" 0 +2
@@ -280,6 +285,16 @@ Section "RustRAR" SecMain
   WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "" "RustRAR Explorer Command"
   WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}\InprocServer32" "" "$INSTDIR\RustRARExt.dll"
   WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}\InprocServer32" "ThreadingModel" "Apartment"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}" "" "RustRAR Legacy Context Menu"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}\InprocServer32" "" "$INSTDIR\RustRARExt.dll"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}\InprocServer32" "ThreadingModel" "Apartment"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}" "" "RustRAR Drop Handler"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}\InprocServer32" "" "$INSTDIR\RustRARExt.dll"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}\InprocServer32" "ThreadingModel" "Apartment"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "RustRAR Explorer Command"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}" "RustRAR Legacy Context Menu"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}" "RustRAR Drop Handler"
+  WriteRegStr HKCR "RustRAR.Archive\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
 
   ; ProgId + Open with / Default apps registration.
   WriteRegStr HKCR "RustRAR.Archive" "" "Archive"
@@ -355,8 +370,10 @@ Section "RustRAR" SecMain
   ; ShellNew: New > RustRAR archive / ZIP archive (empty file)
   WriteRegStr HKCR ".rar\ShellNew" "NullFile" ""
   WriteRegStr HKCR ".zip\ShellNew" "NullFile" ""
-  DeleteRegKey HKCR "*\shellex\ContextMenuHandlers\RustRAR"
-  DeleteRegKey HKCR "Directory\shellex\ContextMenuHandlers\RustRAR"
+  WriteRegStr HKCR "*\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  WriteRegStr HKCR "Directory\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  WriteRegStr HKCR "Folder\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  WriteRegStr HKCR "Drive\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
   skip_shell:
   ; App Paths: Win+R rustrar
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\App Paths\rustrar.exe" "" "$INSTDIR\rustrar.exe"
@@ -448,7 +465,21 @@ Section "Uninstall"
   DeleteRegKey HKCR ".zip\ShellNew"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\App Paths\rustrar.exe"
   DeleteRegKey HKCU "Software\RustRAR\Shell"
+  DeleteRegKey HKCR "Folder\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKCR "Drive\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Folder\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Drive\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\*\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Directory\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
   DeleteRegKey HKCR "RustRAR.Archive"
   DeleteRegKey HKCR "Applications\rustrar.exe"
   DeleteRegValue HKLM "Software\RegisteredApplications" "RustRAR"

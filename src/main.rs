@@ -4,6 +4,8 @@
 //! public Rust crates implementing the open format specifications,
 //! plus the vendored UnRAR source for RAR extraction (its own license).
 
+#[allow(dead_code)] // legacy formats not yet wired into dispatch
+mod legacy;
 mod mainui;
 mod passwords;
 mod rar5_compress;
@@ -4066,6 +4068,23 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             let out = unique_out(parent.join(format!("{stem}.rar")));
             create_archive(&out, &args[1..])
         }
+        "add-to" => {
+            // Hidden shell command: files dropped on an archive
+            // icon are added to that existing archive (same
+            // in-place update path as `a <existing> <files...>`).
+            if args.len() < 3 {
+                return Err(bad("add-to needs an archive and at least one file"));
+            }
+            let archive = Path::new(&args[1]);
+            if !archive.is_file() {
+                return Err(bad(&format!(
+                    "add-to target {} does not exist",
+                    archive.display()
+                )));
+            }
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            create_archive(archive, &args[2..])
+        }
         "compress-email" | "compress-rar-email" => {
             let first = Path::new(req(args, 1)?);
             let stem = if first.is_dir() {
@@ -6617,6 +6636,7 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
         Ok(match method {
         0 => copy_cancel_limited(&mut { limited }, &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?,
         8 => copy_cancel_limited(&mut flate2::read::DeflateDecoder::new(limited), &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?,
+        9 => copy_cancel_limited(&mut legacy::Deflate64Decoder::new(limited), &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?,
         12 => copy_cancel_limited(&mut bzip2::read::BzDecoder::new(limited), &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?,
         14 => {
             // ZIP LZMA: version(2) + props-size(2)=5 + props(5) +
@@ -10305,7 +10325,7 @@ fn fmt_dos_time(time: u16, date: u16) -> String {
 /// unsupported methods are metadata-only, as in RustRAR.
 fn verify_zip_payloads(path: &Path, records: &[ZipCdRecord]) -> io::Result<()> {
     for rec in records {
-        if rec.is_dir || !matches!(rec.method, 0 | 8 | 12 | 14 | 93 | 95 | 99) {
+        if rec.is_dir || !matches!(rec.method, 0 | 8 | 9 | 12 | 14 | 93 | 95 | 99) {
             continue;
         }
         if rec.flags & 0x01 != 0 && !(rec.method == 99 && password().is_some()) {
@@ -13481,11 +13501,15 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                             }
                         }
                     }
-                    12 | 14 | 93 | 95 if sizes_known => {
+                    9 | 12 | 14 | 93 | 95 if sizes_known => {
                         let n = comp_size.min(avail);
                         src.seek(SeekFrom::Start(data_start))?;
                         let limited = Read::by_ref(src).take(n);
                         let r = match method {
+                            9 => copy_cancel(
+                                &mut legacy::Deflate64Decoder::new(limited),
+                                &mut crc_out,
+                            ),
                             12 => copy_cancel(
                                 &mut bzip2::read::BzDecoder::new(limited),
                                 &mut crc_out,
@@ -21051,6 +21075,61 @@ mod tests {
             assert!(lw.write_all(&[0u8; 100]).is_err());
         }
         assert_eq!(bytes.len(), 4);
+    }
+
+    #[test]
+    fn zip_deflate64_method9_extracts() {
+        // Hand-built ZIP with a method-9 (Deflate64) entry:
+        // fixed block "abc" + match(len 300 via code 285,
+        // dist 3) = "abc" x 101.
+        let payload: [u8; 8] = [75, 76, 74, 30, 77, 9, 64, 0];
+        let expected: Vec<u8> = b"abc".iter().copied().cycle().take(303).collect();
+        let name = b"deflate64.txt";
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&9u16.to_le_bytes()); // method 9
+        zip.extend_from_slice(&0u16.to_le_bytes()); // time
+        zip.extend_from_slice(&0x21u16.to_le_bytes()); // date
+        zip.extend_from_slice(&crc32(&expected).to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(expected.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&payload);
+        let cd_start = zip.len() as u32;
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&9u16.to_le_bytes()); // method 9
+        zip.extend_from_slice(&0u16.to_le_bytes()); // time
+        zip.extend_from_slice(&0x21u16.to_le_bytes()); // date
+        zip.extend_from_slice(&crc32(&expected).to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(expected.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&[0u8; 12]); // extra/comment/disk/attrs
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local offset
+        zip.extend_from_slice(name);
+        let cd_size = zip.len() as u32 - cd_start;
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&[0u8; 4]); // disk numbers
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_start.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        let dir = unique_temp_dir("rustrar-deflate64-test").unwrap();
+        let path = dir.join("method9.zip");
+        fs::write(&path, &zip).unwrap();
+        let mut out = Vec::new();
+        copy_entry_by_index(&path, 0, &mut out).unwrap();
+        assert_eq!(out, expected);
+        // Payload verification (list path) accepts method 9 too.
+        assert_eq!(list_entry_infos_verified(&path).unwrap().len(), 1);
     }
 
     #[test]

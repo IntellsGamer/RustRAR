@@ -3,9 +3,11 @@
 //!
 //! These formats are read-only here, matching the original's
 //! unpack-only support. Every parser is a real decoder; a
-//! compression method we cannot decode (CAB Quantum, ARJ methods
-//! 1-4, LZH dynamic-Huffman -lh1-/-lh2-/-lh3-, ...) is a clear
-//! error, never a silent empty success.
+//! compression method we cannot decode (CAB Quantum, LZH
+//! dynamic-Huffman -lh1-/-lh2-/-lh3-, ...) is a clear error,
+//! never a silent empty success. Also hosts the Deflate64
+//! decoder (ZIP method 9), which is not a legacy container but
+//! shares the Huffman machinery.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -303,7 +305,11 @@ impl<R: Read> BitReaderMsb<R> {
             }
         }
         self.bits -= n;
-        Ok((self.buf >> self.bits) & ((1u32 << n) - 1))
+        let value = (self.buf >> self.bits) & ((1u32 << n) - 1);
+        // Drop the consumed bits: leaving them in buf makes
+        // the next refill shift them back into the window.
+        self.buf &= (1u32 << self.bits) - 1;
+        Ok(value)
     }
     fn getbit(&mut self) -> io::Result<u32> {
         self.getbits(1)
@@ -368,6 +374,448 @@ impl<'a> BitReaderLzx<'a> {
     }
     fn exhausted(&self) -> bool {
         self.pos >= self.data.len() + 2 && self.bits == 0
+    }
+}
+
+// ---- Deflate64 (ZIP method 9, "enhanced deflate") ----
+//
+// Like RFC 1951 deflate, with a 64 KiB window: distance codes
+// 30 and 31 exist (bases 32769 and 49153, 14 extra bits, max
+// distance 65536), length code 284 covers 227..=258 (5 extra
+// bits) and length code 285 is followed by 16 extra bits with
+// length = 3 + extra (max match 65538). Block framing, stored
+// blocks, fixed trees and the dynamic header are unchanged.
+
+struct BitReaderLsb<R: Read> {
+    inner: R,
+    buf: u32,
+    cnt: u32,
+}
+
+impl<R: Read> BitReaderLsb<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, buf: 0, cnt: 0 }
+    }
+    fn bits(&mut self, n: u32) -> io::Result<u32> {
+        while self.cnt < n {
+            let mut b = [0u8; 1];
+            if self.inner.read(&mut b)? == 0 {
+                return Err(bad("truncated Deflate64 stream"));
+            }
+            self.buf |= (b[0] as u32) << self.cnt;
+            self.cnt += 8;
+        }
+        let v = if n == 32 { self.buf } else { self.buf & ((1u32 << n) - 1) };
+        self.buf >>= n;
+        self.cnt -= n;
+        Ok(v)
+    }
+    fn align_byte(&mut self) {
+        let drop = self.cnt % 8;
+        self.buf >>= drop;
+        self.cnt -= drop;
+    }
+    /// Read bytes at a byte boundary (stored block payload),
+    /// draining buffered whole bytes first.
+    fn read_aligned(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        debug_assert_eq!(self.cnt % 8, 0);
+        let mut done = 0;
+        while done < out.len() && self.cnt >= 8 {
+            out[done] = (self.buf & 0xff) as u8;
+            self.buf >>= 8;
+            self.cnt -= 8;
+            done += 1;
+        }
+        if done < out.len() {
+            done += self.inner.read(&mut out[done..])?;
+        }
+        Ok(done)
+    }
+}
+
+/// Canonical Huffman decoder for deflate-family streams. Codes
+/// are read bit by bit, most-significant bit first, matching
+/// how they are packed into the LSB-first stream.
+struct DeflateHuffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+    /// Exactly one coded symbol: its code must be all zero
+    /// bits (the one-distance-code case).
+    single: Option<(u16, u8)>,
+}
+
+impl DeflateHuffman {
+    fn from_lengths(lengths: &[u8]) -> io::Result<Self> {
+        let mut counts = [0u16; 16];
+        let mut nonzero = 0usize;
+        let mut last = (0u16, 0u8);
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 15 {
+                return Err(bad("Deflate64 Huffman code length over 15"));
+            }
+            counts[l as usize] += 1;
+            if l != 0 {
+                nonzero += 1;
+                last = (sym as u16, l);
+            }
+        }
+        counts[0] = 0;
+        // Over-subscription is corrupt; incompleteness is
+        // tolerated (encoders emit it for the distance tree).
+        let mut left: i32 = 1;
+        for len in 1..16 {
+            left <<= 1;
+            left -= counts[len] as i32;
+            if left < 0 {
+                return Err(bad("over-subscribed Deflate64 Huffman tree"));
+            }
+        }
+        if nonzero == 1 {
+            return Ok(Self { counts, symbols: Vec::new(), single: Some(last) });
+        }
+        let mut offsets = [0u16; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + counts[len];
+        }
+        let mut symbols = vec![0u16; nonzero];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                symbols[offsets[l as usize] as usize] = sym as u16;
+                offsets[l as usize] += 1;
+            }
+        }
+        Ok(Self { counts, symbols, single: None })
+    }
+
+    fn decode<R: Read>(&self, br: &mut BitReaderLsb<R>) -> io::Result<u16> {
+        if let Some((sym, len)) = self.single {
+            if br.bits(len as u32)? != 0 {
+                return Err(bad("invalid Deflate64 Huffman code"));
+            }
+            return Ok(sym);
+        }
+        if self.symbols.is_empty() {
+            return Err(bad("Deflate64 stream uses a missing Huffman tree"));
+        }
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for len in 1..16 {
+            code = (code << 1) | br.bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - first < count {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+        }
+        Err(bad("invalid Deflate64 Huffman code"))
+    }
+}
+
+const DEFLATE64_LEN_BASE: [u32; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 3,
+];
+const DEFLATE64_LEN_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 16,
+];
+const DEFLATE64_DIST_BASE: [u32; 32] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 32769, 49153,
+];
+const DEFLATE64_DIST_EXTRA: [u32; 32] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13, 14, 14,
+];
+
+enum Deflate64State {
+    Header,
+    Stored(u32),
+    Compressed { lit: DeflateHuffman, dist: DeflateHuffman },
+    Done,
+}
+
+/// Streaming Deflate64 decoder (ZIP compression method 9).
+/// Memory is bounded: a 64 KiB window plus one pending match
+/// (at most 65538 bytes).
+pub struct Deflate64Decoder<R: Read> {
+    /// True: Deflate64 length/distance extensions. False:
+    /// plain RFC 1951 deflate with a preset window (MSZIP).
+    enhanced: bool,
+    br: BitReaderLsb<R>,
+    window: Vec<u8>,
+    wpos: usize,
+    produced: u64,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    state: Deflate64State,
+    final_block: bool,
+    failed: Option<String>,
+}
+
+impl<R: Read> Deflate64Decoder<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            enhanced: true,
+            br: BitReaderLsb::new(inner),
+            window: vec![0u8; 65536],
+            wpos: 0,
+            produced: 0,
+            pending: Vec::new(),
+            pending_pos: 0,
+            state: Deflate64State::Header,
+            final_block: false,
+            failed: None,
+        }
+    }
+
+    /// Plain deflate with a preset dictionary (CAB MSZIP
+    /// blocks carry the previous 32 KiB as history). The
+    /// bundled flate2 backend has no set_dictionary, and this
+    /// decoder already has the window machinery.
+    pub(crate) fn plain_with_history(inner: R, history: &[u8]) -> Self {
+        let mut dec = Self::new(inner);
+        dec.enhanced = false;
+        let tail = &history[history.len().saturating_sub(65536)..];
+        dec.window[..tail.len()].copy_from_slice(tail);
+        dec.wpos = tail.len() & 0xFFFF;
+        dec.produced = tail.len() as u64;
+        dec
+    }
+
+    fn push_byte(&mut self, b: u8) {
+        self.window[self.wpos] = b;
+        self.wpos = (self.wpos + 1) & 0xFFFF;
+        self.pending.push(b);
+        self.produced += 1;
+    }
+
+    fn dynamic_trees(&mut self) -> io::Result<(DeflateHuffman, DeflateHuffman)> {
+        let hlit = self.br.bits(5)? as usize + 257;
+        if hlit > 286 {
+            return Err(bad("corrupt Deflate64 dynamic header (HLIT)"));
+        }
+        let hdist = self.br.bits(5)? as usize + 1;
+        let hclen = self.br.bits(4)? as usize + 4;
+        const ORDER: [usize; 19] = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
+        let mut clen = [0u8; 19];
+        for &idx in &ORDER[..hclen] {
+            clen[idx] = self.br.bits(3)? as u8;
+        }
+        let ctree = DeflateHuffman::from_lengths(&clen)?;
+        let total = hlit + hdist;
+        let mut lengths = vec![0u8; total];
+        let mut i = 0usize;
+        while i < total {
+            let sym = ctree.decode(&mut self.br)?;
+            match sym {
+                0..=15 => {
+                    lengths[i] = sym as u8;
+                    i += 1;
+                }
+                16 => {
+                    if i == 0 {
+                        return Err(bad("corrupt Deflate64 dynamic header (repeat)"));
+                    }
+                    let prev = lengths[i - 1];
+                    let rep = 3 + self.br.bits(2)? as usize;
+                    if i + rep > total {
+                        return Err(bad("corrupt Deflate64 dynamic header (overflow)"));
+                    }
+                    lengths[i..i + rep].fill(prev);
+                    i += rep;
+                }
+                17 => {
+                    let rep = 3 + self.br.bits(3)? as usize;
+                    if i + rep > total {
+                        return Err(bad("corrupt Deflate64 dynamic header (overflow)"));
+                    }
+                    i += rep;
+                }
+                18 => {
+                    let rep = 11 + self.br.bits(7)? as usize;
+                    if i + rep > total {
+                        return Err(bad("corrupt Deflate64 dynamic header (overflow)"));
+                    }
+                    i += rep;
+                }
+                _ => return Err(bad("corrupt Deflate64 dynamic header (symbol)")),
+            }
+        }
+        if lengths[256] == 0 {
+            return Err(bad("corrupt Deflate64 dynamic header (no end code)"));
+        }
+        let lit = DeflateHuffman::from_lengths(&lengths[..hlit])?;
+        let dist = DeflateHuffman::from_lengths(&lengths[hlit..])?;
+        Ok((lit, dist))
+    }
+
+    /// Decode until `pending` holds output, the stream ends,
+    /// or an error occurs.
+    fn fill(&mut self) -> io::Result<()> {
+        loop {
+            match &mut self.state {
+                Deflate64State::Done => return Ok(()),
+                Deflate64State::Header => {
+                    self.final_block = self.br.bits(1)? != 0;
+                    match self.br.bits(2)? {
+                        0 => {
+                            self.br.align_byte();
+                            let len = self.br.bits(16)?;
+                            let nlen = self.br.bits(16)?;
+                            if len != (!nlen & 0xFFFF) {
+                                return Err(bad("corrupt Deflate64 stored block length"));
+                            }
+                            self.state = Deflate64State::Stored(len);
+                        }
+                        1 => {
+                            let mut lit_len = [0u8; 288];
+                            lit_len[..144].fill(8);
+                            lit_len[144..256].fill(9);
+                            lit_len[256..280].fill(7);
+                            lit_len[280..].fill(8);
+                            let lit = DeflateHuffman::from_lengths(&lit_len)?;
+                            let dist = DeflateHuffman::from_lengths(&[5u8; 32])?;
+                            self.state = Deflate64State::Compressed { lit, dist };
+                        }
+                        2 => {
+                            let (lit, dist) = self.dynamic_trees()?;
+                            self.state = Deflate64State::Compressed { lit, dist };
+                        }
+                        _ => return Err(bad("corrupt Deflate64 block type")),
+                    }
+                }
+                Deflate64State::Stored(remaining) => {
+                    if *remaining == 0 {
+                        self.state = if self.final_block {
+                            Deflate64State::Done
+                        } else {
+                            Deflate64State::Header
+                        };
+                        continue;
+                    }
+                    let want = (*remaining).min(8192) as usize;
+                    let start = self.pending.len();
+                    self.pending.resize(start + want, 0);
+                    let n = self.br.read_aligned(&mut self.pending[start..])?;
+                    self.pending.truncate(start + n);
+                    if n == 0 {
+                        return Err(bad("truncated Deflate64 stored block"));
+                    }
+                    for i in start..start + n {
+                        let b = self.pending[i];
+                        self.window[self.wpos] = b;
+                        self.wpos = (self.wpos + 1) & 0xFFFF;
+                    }
+                    self.produced += n as u64;
+                    if let Deflate64State::Stored(remaining) = &mut self.state {
+                        *remaining -= n as u32;
+                    }
+                    return Ok(());
+                }
+                Deflate64State::Compressed { .. } => {
+                    // Take the trees out to satisfy the borrow
+                    // checker while mutating the window.
+                    let state = std::mem::replace(&mut self.state, Deflate64State::Header);
+                    let Deflate64State::Compressed { lit, dist } = state else {
+                        unreachable!()
+                    };
+                    let result = self.decode_symbol(&lit, &dist);
+                    match result {
+                        Ok(true) => {
+                            // End of block.
+                            self.state = if self.final_block {
+                                Deflate64State::Done
+                            } else {
+                                Deflate64State::Header
+                            };
+                            if self.pending.is_empty() {
+                                continue;
+                            }
+                            return Ok(());
+                        }
+                        Ok(false) => {
+                            self.state = Deflate64State::Compressed { lit, dist };
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            self.state = Deflate64State::Done;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decode one literal or match. Returns true at end of block.
+    fn decode_symbol(
+        &mut self,
+        lit: &DeflateHuffman,
+        dist_tree: &DeflateHuffman,
+    ) -> io::Result<bool> {
+        let sym = lit.decode(&mut self.br)?;
+        if sym < 256 {
+            self.push_byte(sym as u8);
+            return Ok(false);
+        }
+        if sym == 256 {
+            return Ok(true);
+        }
+        if sym > 285 {
+            return Err(bad("corrupt Deflate64 length symbol"));
+        }
+        let idx = (sym - 257) as usize;
+        let length = if self.enhanced {
+            DEFLATE64_LEN_BASE[idx] + self.br.bits(DEFLATE64_LEN_EXTRA[idx])?
+        } else if sym == 285 {
+            258
+        } else {
+            DEFLATE64_LEN_BASE[idx] + self.br.bits(DEFLATE64_LEN_EXTRA[idx])?
+        };
+        let dsym = dist_tree.decode(&mut self.br)?;
+        if dsym > if self.enhanced { 31 } else { 29 } {
+            return Err(bad("corrupt Deflate64 distance symbol"));
+        }
+        let dist = DEFLATE64_DIST_BASE[dsym as usize]
+            + self.br.bits(DEFLATE64_DIST_EXTRA[dsym as usize])?;
+        if dist as u64 > self.produced.min(65536) {
+            return Err(bad("corrupt Deflate64 distance too far back"));
+        }
+        for _ in 0..length {
+            let b = self.window[(self.wpos + 65536 - dist as usize) & 0xFFFF];
+            self.push_byte(b);
+        }
+        Ok(false)
+    }
+}
+
+impl<R: Read> Read for Deflate64Decoder<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if let Some(msg) = &self.failed {
+            return Err(bad(msg.clone()));
+        }
+        if self.pending_pos >= self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+            if let Err(e) = self.fill() {
+                self.failed = Some(e.to_string());
+                return Err(e);
+            }
+            if self.pending.is_empty() {
+                return Ok(0);
+            }
+        }
+        let n = (self.pending.len() - self.pending_pos).min(out.len());
+        out[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+        self.pending_pos += n;
+        Ok(n)
     }
 }
 
@@ -532,7 +980,7 @@ fn copy_parsed(path: &Path, kind: Kind, entry: &Parsed, out: &mut dyn Write) -> 
             let mut total = 0u64;
             for &(off, size) in extents {
                 file.seek(SeekFrom::Start(off))?;
-                total += io::copy(&mut file.by_ref().take(size), out)?;
+                total += io::copy(&mut Read::by_ref(&mut file).take(size), out)?;
             }
             total
         }
@@ -933,23 +1381,19 @@ fn cab_copy(
                 if payload.len() < 2 || &payload[0..2] != b"CK" {
                     return Err(corrupt(Kind::Cab, "MSZIP block missing CK signature"));
                 }
-                let mut decoder = flate2::Decompress::new(false);
-                if !history.is_empty() {
-                    decoder
-                        .set_dictionary(&history)
-                        .map_err(|e| corrupt(Kind::Cab, &format!("MSZIP dictionary: {e}")))?;
-                }
-                let mut chunk = vec![0u8; *cb_uncomp as usize];
-                let status = decoder
-                    .decompress(
-                        &payload[2..],
-                        &mut chunk,
-                        flate2::FlushDecompress::Finish,
-                    )
+                // Plain deflate with preset history; the
+                // bundled flate2 backend cannot set a
+                // dictionary, so use the in-tree decoder.
+                // Bounded by the declared block size.
+                let mut decoder =
+                    Deflate64Decoder::plain_with_history(&payload[2..], &history);
+                let mut chunk = Vec::new();
+                decoder
+                    .by_ref()
+                    .take(*cb_uncomp as u64 + 1)
+                    .read_to_end(&mut chunk)
                     .map_err(|e| corrupt(Kind::Cab, &format!("MSZIP deflate error: {e}")))?;
-                if decoder.total_out() != *cb_uncomp as u64
-                    || status != flate2::Status::StreamEnd
-                {
+                if chunk.len() != *cb_uncomp as usize {
                     return Err(corrupt(Kind::Cab, "MSZIP block size mismatch"));
                 }
                 sink.write_all(&chunk)?;
@@ -1405,29 +1849,52 @@ fn arj_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64>
     if entry.info.size == 0 {
         return Ok(0);
     }
-    if method != 0 {
-        return Err(bad(format!(
-            "ARJ compression method {method} for {} is not supported (stored method 0 is)",
-            entry.info.name
-        )));
-    }
-    if comp != entry.info.size {
-        return Err(corrupt(Kind::Arj, "stored entry size mismatch"));
-    }
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
-    let mut reader = file.take(comp);
+    let reader = file.take(comp);
     let mut crc = Crc32::new();
-    let mut buf = [0u8; 65536];
     let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let mut write_chunk = |chunk: &[u8], out: &mut dyn Write| -> io::Result<()> {
+        crc.update(chunk);
+        out.write_all(chunk)?;
+        total += chunk.len() as u64;
+        Ok(())
+    };
+    match method {
+        0 => {
+            if comp != entry.info.size {
+                return Err(corrupt(Kind::Arj, "stored entry size mismatch"));
+            }
+            let mut reader = reader;
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                write_chunk(&buf[..n], out)?;
+            }
         }
-        crc.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
-        total += n as u64;
+        // Methods 1-4 share the static-Huffman LZSS coding
+        // (510 character/length symbols, 17 position symbols,
+        // 64 KiB dictionary, space-filled); they differ in
+        // encoder search effort and effective window, neither
+        // of which changes the bitstream grammar. Decoding
+        // with the full 64 KiB window is exact for the smaller
+        // method-4 window too: the encoder never references
+        // past its own window, and the space-filled prefix
+        // reads identically at any window size.
+        1..=4 => {
+            static_huffman_decode(reader, Kind::Arj, 16, entry.info.size, &mut |chunk| {
+                write_chunk(chunk, out)
+            })?;
+        }
+        _ => {
+            return Err(bad(format!(
+                "ARJ compression method {method} for {} is not supported (stored method 0 and methods 1-4 are)",
+                entry.info.name
+            )))
+        }
     }
     if let Some(expected) = entry.info.crc {
         if crc.finish() != expected {
@@ -1683,7 +2150,7 @@ fn lzh_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64>
                 b"-lh6-" => 15,
                 _ => 16,
             };
-            lzh_static_decode(reader, dicbit, entry.info.size, &mut |chunk| {
+            static_huffman_decode(reader, Kind::Lzh, dicbit, entry.info.size, &mut |chunk| {
                 write_chunk(chunk, out)
             })?;
         }
@@ -1703,9 +2170,11 @@ fn lzh_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64>
     Ok(total)
 }
 
-/// Static-Huffman LZH decoder (-lh4-/-lh5-/-lh6-/-lh7-).
-fn lzh_static_decode<R: Read>(
+/// Static-Huffman LZSS decoder shared by LZH -lh4- to -lh7-
+/// and ARJ methods 1-4 (dicbit 16).
+fn static_huffman_decode<R: Read>(
     reader: R,
+    kind: Kind,
     dicbit: u32,
     expected: u64,
     emit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
@@ -1728,6 +2197,7 @@ fn lzh_static_decode<R: Read>(
 
     fn read_pt_len<R: Read>(
         br: &mut BitReaderMsb<R>,
+        kind: Kind,
         nn: usize,
         nbit: u32,
         i_special: i32,
@@ -1741,14 +2211,14 @@ fn lzh_static_decode<R: Read>(
         let mut i = 0usize;
         while i < n {
             if i >= nn {
-                return Err(corrupt(Kind::Lzh, "position tree length overflow"));
+                return Err(corrupt(kind, "position tree length overflow"));
             }
             let mut c = br.getbits(3)?;
             if c == 7 {
                 while br.getbit()? != 0 {
                     c += 1;
                     if c > 15 {
-                        return Err(corrupt(Kind::Lzh, "tree length over 15"));
+                        return Err(corrupt(kind, "tree length over 15"));
                     }
                 }
             }
@@ -1766,9 +2236,9 @@ fn lzh_static_decode<R: Read>(
         if block_remaining == 0 {
             block_remaining = br.getbits(16)?;
             if block_remaining == 0 {
-                return Err(corrupt(Kind::Lzh, "empty Huffman block"));
+                return Err(corrupt(kind, "empty Huffman block"));
             }
-            let pt_tree = read_pt_len(&mut br, NT, 5, 3)?;
+            let pt_tree = read_pt_len(&mut br, kind, NT, 5, 3)?;
             // Character/length tree lengths, coded with pt_tree.
             let n = br.getbits(9)? as usize;
             if n == 0 {
@@ -1779,7 +2249,7 @@ fn lzh_static_decode<R: Read>(
                 let mut i = 0usize;
                 while i < n {
                     if i >= NC {
-                        return Err(corrupt(Kind::Lzh, "character tree length overflow"));
+                        return Err(corrupt(kind, "character tree length overflow"));
                     }
                     let sym = pt_tree.decode(&mut || br.getbit())?;
                     if sym <= 2 {
@@ -1790,7 +2260,7 @@ fn lzh_static_decode<R: Read>(
                         };
                         i += run;
                         if i > NC {
-                            return Err(corrupt(Kind::Lzh, "character tree zero run overflow"));
+                            return Err(corrupt(kind, "character tree zero run overflow"));
                         }
                     } else {
                         lengths[i] = (sym - 2) as u8;
@@ -1799,7 +2269,7 @@ fn lzh_static_decode<R: Read>(
                 }
                 c_tree = Huffman::from_lengths(&lengths)?;
             }
-            p_tree = read_pt_len(&mut br, np, pbit, -1)?;
+            p_tree = read_pt_len(&mut br, kind, np, pbit, -1)?;
         }
         block_remaining -= 1;
         let sym = c_tree.decode(&mut || br.getbit())?;
@@ -1817,10 +2287,10 @@ fn lzh_static_decode<R: Read>(
                 ((1u32 << (p_sym - 1)) + br.getbits(p_sym - 1)?) as usize
             };
             if offset >= dic_size {
-                return Err(corrupt(Kind::Lzh, "match position out of range"));
+                return Err(corrupt(kind, "match position out of range"));
             }
             if produced + length as u64 > expected {
-                return Err(corrupt(Kind::Lzh, "match overflows declared size"));
+                return Err(corrupt(kind, "match overflows declared size"));
             }
             for _ in 0..length {
                 let byte = window[(pos + dic_size - offset - 1) & (dic_size - 1)];
@@ -1835,7 +2305,7 @@ fn lzh_static_decode<R: Read>(
             out_buf.clear();
         }
         if br.eof && produced < expected && block_remaining == 0 {
-            return Err(corrupt(Kind::Lzh, "truncated compressed data"));
+            return Err(corrupt(kind, "truncated compressed data"));
         }
     }
     if !out_buf.is_empty() {
@@ -1874,7 +2344,7 @@ fn uue_parse_begin(line: &[u8]) -> Option<(u32, String, bool)> {
 fn uue_begin_offset(path: &Path, scan_limit: u64) -> Option<u64> {
     let mut file = File::open(path).ok()?;
     let mut data = Vec::new();
-    file.by_ref().take(scan_limit).read_to_end(&mut data).ok()?;
+    Read::by_ref(&mut file).take(scan_limit).read_to_end(&mut data).ok()?;
     let limit = data.len();
     let mut pos = 0;
     while pos < limit {
@@ -2475,15 +2945,53 @@ mod tests {
     }
 
     fn mszip_block(data: &[u8], dictionary: &[u8]) -> Vec<u8> {
-        let mut compressor =
-            flate2::Compress::new(flate2::Compression::best(), false);
-        if !dictionary.is_empty() {
-            compressor.set_dictionary(dictionary).unwrap();
-        }
-        let mut compressed = Vec::new();
-        compressor
-            .compress_vec(data, &mut compressed, flate2::FlushCompress::Finish)
-            .unwrap();
+        let compressed = if dictionary.is_empty() {
+            let mut compressor =
+                flate2::Compress::new(flate2::Compression::best(), false);
+            // compress_vec writes into spare capacity only.
+            let mut compressed = Vec::with_capacity(data.len() + 1024);
+            compressor
+                .compress_vec(data, &mut compressed, flate2::FlushCompress::Finish)
+                .unwrap();
+            compressed
+        } else {
+            // The bundled flate2 backend cannot set a
+            // dictionary; hand-encode fixed-Huffman matches at
+            // distance 8, which only decode if the decoder
+            // really carries the history over. Fixture data is
+            // an 8-byte period continuing the dictionary.
+            assert!(data.iter().enumerate().all(|(i, &b)| b == data[i % 8]));
+            assert_eq!(&dictionary[dictionary.len() - 8..], &data[..8]);
+            let mut w = LsbWriter::new();
+            w.write(1, 1);
+            w.write(1, 2); // fixed
+            let mut remaining = data.len();
+            while remaining > 0 {
+                let len = remaining.min(258);
+                if len == 258 {
+                    fixed_lit(&mut w, 285);
+                } else {
+                    // Length symbol via the plain-deflate bases.
+                    let mut sym = 257u32;
+                    while sym < 284
+                        && DEFLATE64_LEN_BASE[(sym - 256) as usize] as usize <= len
+                    {
+                        sym += 1;
+                    }
+                    let idx = (sym - 257) as usize;
+                    fixed_lit(&mut w, sym);
+                    w.write(
+                        (len - DEFLATE64_LEN_BASE[idx] as usize) as u32,
+                        DEFLATE64_LEN_EXTRA[idx],
+                    );
+                }
+                w.code(5, 5); // distance symbol 5, base 7
+                w.write(1, 1); // +1 = distance 8
+                remaining -= len;
+            }
+            fixed_lit(&mut w, 256);
+            w.finish()
+        };
         let mut payload = b"CK".to_vec();
         payload.extend_from_slice(&compressed);
         cab_block(&payload, data.len() as u16)
@@ -2700,6 +3208,221 @@ mod tests {
         assert!(err.contains("continued"), "{err}");
     }
 
+    // -- Deflate64 --
+
+    struct LsbWriter {
+        bytes: Vec<u8>,
+        buf: u32,
+        bits: u32,
+    }
+
+    impl LsbWriter {
+        fn new() -> Self {
+            Self { bytes: Vec::new(), buf: 0, bits: 0 }
+        }
+        /// Extra/header bits, LSB-first.
+        fn write(&mut self, value: u32, n: u32) {
+            self.buf |= (value & ((1u32 << n) - 1)) << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.bytes.push((self.buf & 0xff) as u8);
+                self.buf >>= 8;
+                self.bits -= 8;
+            }
+        }
+        /// Huffman code, most-significant bit first.
+        fn code(&mut self, code: u32, n: u32) {
+            let reversed = code.reverse_bits() >> (32 - n);
+            self.write(reversed, n);
+        }
+        fn align(&mut self) {
+            if self.bits > 0 {
+                self.bytes.push((self.buf & 0xff) as u8);
+                self.buf = 0;
+                self.bits = 0;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            self.align();
+            self.bytes
+        }
+    }
+
+    fn fixed_lit(w: &mut LsbWriter, sym: u32) {
+        match sym {
+            0..=143 => w.code(0x30 + sym, 8),
+            144..=255 => w.code(0x190 + (sym - 144), 9),
+            256..=279 => w.code(sym - 256, 7),
+            _ => w.code(0xC0 + (sym - 280), 8),
+        }
+    }
+
+    fn deflate64_read(data: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        Deflate64Decoder::new(data).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn deflate64_fixed_long_match() {
+        // "abc" + match(len 300 via code 285, dist 3) + end.
+        let mut w = LsbWriter::new();
+        w.write(1, 1); // final
+        w.write(1, 2); // fixed
+        for b in b"abc" {
+            fixed_lit(&mut w, *b as u32);
+        }
+        fixed_lit(&mut w, 285);
+        w.write(300 - 3, 16);
+        w.code(2, 5); // distance symbol 2 = distance 3
+        fixed_lit(&mut w, 256);
+        let expected: Vec<u8> = b"abc".iter().copied().cycle().take(303).collect();
+        assert_eq!(deflate64_read(&w.finish()).unwrap(), expected);
+
+        // Length 258 via code 284 with all 5 extra bits set,
+        // maximum length 65538 via code 285.
+        let mut w = LsbWriter::new();
+        w.write(1, 1);
+        w.write(1, 2);
+        fixed_lit(&mut w, b'z' as u32);
+        fixed_lit(&mut w, 284);
+        w.write(31, 5);
+        w.code(0, 5); // distance 1
+        fixed_lit(&mut w, 285);
+        w.write(65535, 16);
+        w.code(0, 5);
+        fixed_lit(&mut w, 256);
+        let out = deflate64_read(&w.finish()).unwrap();
+        assert_eq!(out.len(), 1 + 258 + 65538);
+        assert!(out.iter().all(|&b| b == b'z'));
+    }
+
+    #[test]
+    fn deflate64_stored_and_max_distance() {
+        // 65536 stored bytes, then a match at distance 65536
+        // (symbol 31, 14 extra bits).
+        let data: Vec<u8> = (0..65536u32).map(|i| (i * 31 + i / 251) as u8).collect();
+        let mut w = LsbWriter::new();
+        for chunk in [&data[..65535], &data[65535..]] {
+            w.write(0, 1);
+            w.write(0, 2);
+            w.align();
+            w.bytes.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            w.bytes.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+            w.bytes.extend_from_slice(chunk);
+        }
+        w.write(1, 1);
+        w.write(1, 2);
+        fixed_lit(&mut w, 264); // length 10 (base 10, no extra)
+        w.code(31, 5);
+        w.write(65536 - 49153, 14);
+        fixed_lit(&mut w, 256);
+        let out = deflate64_read(&w.finish()).unwrap();
+        assert_eq!(out.len(), 65546);
+        assert_eq!(&out[..65536], &data[..]);
+        assert_eq!(&out[65536..], &data[..10]);
+    }
+
+    #[test]
+    fn deflate64_dynamic_header() {
+        // Lit tree: 285 len 1 (code 0), 'x' len 2 (code 10),
+        // 256 len 2 (code 11). Dist tree: symbol 0 len 1.
+        let mut w = LsbWriter::new();
+        w.write(1, 1);
+        w.write(2, 2); // dynamic
+        w.write(286 - 257, 5); // HLIT
+        w.write(0, 5); // HDIST = 1
+        w.write(18 - 4, 4); // HCLEN = 18
+        // Code-length lengths in ORDER; symbols 0,1,2,18 get
+        // length 2 (codes 00,01,10,11 by symbol order).
+        const ORDER: [usize; 19] = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
+        for &idx in &ORDER[..18] {
+            w.write(if matches!(idx, 0 | 1 | 2 | 18) { 2 } else { 0 }, 3);
+        }
+        // Lengths: 120 zeros, 'x'=2, 135 zeros, 256=2,
+        // 28 zeros, 285=1, dist0=1.
+        w.code(3, 2); // symbol 18
+        w.write(120 - 11, 7);
+        w.code(2, 2); // symbol 2
+        w.code(3, 2);
+        w.write(135 - 11, 7);
+        w.code(2, 2);
+        w.code(3, 2);
+        w.write(28 - 11, 7);
+        w.code(1, 2); // symbol 1
+        w.code(1, 2);
+        // Data: 'x', match(len 100 via 285, dist 1), end.
+        w.code(2, 2);
+        w.code(0, 1); // 285
+        w.write(100 - 3, 16);
+        w.write(0, 1); // single distance code, zero bit
+        w.code(3, 2); // 256
+        assert_eq!(deflate64_read(&w.finish()).unwrap(), vec![b'x'; 101]);
+    }
+
+    #[test]
+    fn deflate64_corrupt_and_truncated() {
+        assert!(deflate64_read(&[]).is_err());
+        // Reserved block type.
+        let mut w = LsbWriter::new();
+        w.write(1, 1);
+        w.write(3, 2);
+        assert!(deflate64_read(&w.finish()).is_err());
+        // Distance too far back.
+        let mut w = LsbWriter::new();
+        w.write(1, 1);
+        w.write(1, 2);
+        fixed_lit(&mut w, b'a' as u32);
+        fixed_lit(&mut w, 257);
+        w.code(5, 5); // distance 7, only 1 byte produced
+        fixed_lit(&mut w, 256);
+        assert!(deflate64_read(&w.finish()).is_err());
+        // Stored NLEN mismatch.
+        let mut w = LsbWriter::new();
+        w.write(1, 1);
+        w.write(0, 2);
+        w.align();
+        w.bytes.extend_from_slice(&4u16.to_le_bytes());
+        w.bytes.extend_from_slice(&0u16.to_le_bytes());
+        w.bytes.extend_from_slice(b"junk");
+        assert!(deflate64_read(&w.finish()).is_err());
+        // Every truncation of a valid stream: error or the
+        // exact bytes, never a panic or wrong output.
+        let mut w = LsbWriter::new();
+        w.write(1, 1);
+        w.write(1, 2);
+        for b in b"hello hello" {
+            fixed_lit(&mut w, *b as u32);
+        }
+        fixed_lit(&mut w, 256);
+        let full = w.finish();
+        for cut in 0..full.len() {
+            if let Ok(out) = deflate64_read(&full[..cut]) {
+                assert_eq!(out, b"hello hello", "cut {cut}");
+            }
+        }
+        // Byte flips: error or exact bytes, never panic.
+        for i in 0..full.len() {
+            let mut bad = full.clone();
+            bad[i] ^= 0x40;
+            let _ = deflate64_read(&bad);
+        }
+        // Small reads through the streaming interface.
+        let mut dec = Deflate64Decoder::new(&full[..]);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 3];
+        loop {
+            let n = dec.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out, b"hello hello");
+    }
+
     // -- ARJ fixture builder --
 
     fn arj_header(
@@ -2750,7 +3473,7 @@ mod tests {
             crc32(data),
         ));
         arj.extend_from_slice(data);
-        arj.extend_from_slice(&arj_header("packed.bin", 1, 0, 0, 4, 100, 0));
+        arj.extend_from_slice(&arj_header("packed.bin", 9, 0, 0, 4, 100, 0));
         arj.extend_from_slice(b"junk");
         arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
         let path = temp_file("test.arj", &arj);
@@ -2759,12 +3482,148 @@ mod tests {
         assert!(entries[0].is_dir);
         assert_eq!(copy_bytes(&path, Kind::Arj, 1).unwrap(), data);
         let err = copy_bytes(&path, Kind::Arj, 2).unwrap_err().to_string();
-        assert!(err.contains("method 1"), "{err}");
+        assert!(err.contains("method 9"), "{err}");
         // SFX prefix is skipped by content search.
         let mut sfx = b"MZ fake dos stub bytes....".to_vec();
         sfx.extend_from_slice(&arj);
         let sfx_path = temp_file("sfx.arj", &sfx);
         assert_eq!(list(&sfx_path, Kind::Arj).unwrap().len(), 3);
+    }
+
+    /// ARJ methods 1-4 block: 510 c-symbols of 9 bits, 17
+    /// p-symbols of 5 bits (canonical codes = symbol values).
+    fn arj_encode(symbols: &[(Option<u8>, usize, usize)]) -> Vec<u8> {
+        let mut w = MsbWriter::new();
+        w.write(symbols.len() as u32, 16);
+        // pt tree (NT=19, TBIT=5, special 3): lengths[0]=1, [11]=1
+        w.write(12, 5);
+        for len in [1, 0, 0, 0, 0, 0, 0, 0, 0, 1] {
+            w.write(len, 3);
+        }
+        // c tree lengths: 510 entries of 9, coded as pt symbol 11
+        w.write(510, 9);
+        for _ in 0..510 {
+            w.write(1, 1);
+        }
+        // p tree (NP=17, PBIT=5): all lengths 5
+        w.write(17, 5);
+        for _ in 0..17 {
+            w.write(5, 3);
+        }
+        for &(literal, match_len, match_offset) in symbols {
+            if let Some(b) = literal {
+                w.write(b as u32, 9);
+            } else {
+                w.write((256 + match_len - 3) as u32, 9);
+                let p = match_offset - 1;
+                if p == 0 {
+                    w.write(0, 5);
+                } else {
+                    let j = 32 - (p as u32).leading_zeros();
+                    w.write(j, 5);
+                    w.write((p - (1usize << (j - 1))) as u32, j - 1);
+                }
+            }
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn arj_methods_1_to_4() {
+        // "hello " + match(11, 6) + "world", plus a leading
+        // space-fill match and a maximum-length 256 match.
+        let mut symbols: Vec<(Option<u8>, usize, usize)> =
+            b"hello ".iter().map(|&b| (Some(b), 0, 0)).collect();
+        symbols.push((None, 11, 6));
+        symbols.extend(b" world".iter().map(|&b| (Some(b), 0, 0)));
+        let expected = b"hello hello hello world";
+        let comp = arj_encode(&symbols);
+        for method in 1..=4u8 {
+            let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+            arj.extend_from_slice(&arj_header(
+                "packed.txt",
+                method,
+                0,
+                0,
+                comp.len() as u32,
+                expected.len() as u32,
+                crc32(expected),
+            ));
+            arj.extend_from_slice(&comp);
+            let spaces = [b' '; 10];
+            let comp2 = arj_encode(&[(None, 10, 1), (Some(b'x'), 0, 0), (None, 256, 1)]);
+            let mut expected2 = spaces.to_vec();
+            expected2.extend_from_slice(&[b'x'; 257]);
+            arj.extend_from_slice(&arj_header(
+                "spaces.txt",
+                method,
+                0,
+                0,
+                comp2.len() as u32,
+                expected2.len() as u32,
+                crc32(&expected2),
+            ));
+            arj.extend_from_slice(&comp2);
+            arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            let path = temp_file(&format!("methods{method}.arj"), &arj);
+            assert_eq!(copy_bytes(&path, Kind::Arj, 0).unwrap(), expected, "method {method}");
+            assert_eq!(copy_bytes(&path, Kind::Arj, 1).unwrap(), expected2, "method {method}");
+            assert_eq!(test_all(&path, Kind::Arj).unwrap(), 2);
+        }
+        // Garbled and multi-volume stay clear errors.
+        for (flags, needle) in [(1u8, "garbled"), (2, "volume")] {
+            let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+            arj.extend_from_slice(&arj_header(
+                "packed.txt",
+                1,
+                0,
+                flags,
+                comp.len() as u32,
+                expected.len() as u32,
+                crc32(expected),
+            ));
+            arj.extend_from_slice(&comp);
+            arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            let path = temp_file(&format!("flags{flags}.arj"), &arj);
+            let err = copy_bytes(&path, Kind::Arj, 0).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err}");
+        }
+        // Truncated/corrupt payloads: error, never panic, and
+        // never wrong bytes (CRC guards the zero-padding).
+        for cut in 0..comp.len() {
+            let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+            arj.extend_from_slice(&arj_header(
+                "packed.txt",
+                1,
+                0,
+                0,
+                cut as u32,
+                expected.len() as u32,
+                crc32(expected),
+            ));
+            arj.extend_from_slice(&comp[..cut]);
+            arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            let path = temp_file("trunc.arj", &arj);
+            if let Ok(bytes) = copy_bytes(&path, Kind::Arj, 0) {
+                assert_eq!(bytes, expected, "cut {cut}");
+            }
+        }
+        let mut bad = comp.clone();
+        bad[3] ^= 0xFF;
+        let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+        arj.extend_from_slice(&arj_header(
+            "packed.txt",
+            1,
+            0,
+            0,
+            bad.len() as u32,
+            expected.len() as u32,
+            crc32(expected),
+        ));
+        arj.extend_from_slice(&bad);
+        arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let path = temp_file("corrupt.arj", &arj);
+        assert!(copy_bytes(&path, Kind::Arj, 0).is_err());
     }
 
     // -- LZH fixture builders --
@@ -2866,7 +3725,7 @@ mod tests {
         let mut symbols: Vec<(Option<u8>, usize, usize)> =
             b"hello ".iter().map(|&b| (Some(b), 0, 0)).collect();
         symbols.push((None, 11, 6));
-        symbols.extend(b"world".iter().map(|&b| (Some(b), 0, 0)));
+        symbols.extend(b" world".iter().map(|&b| (Some(b), 0, 0)));
         let expected = b"hello hello hello world";
         let comp = lh5_encode(&symbols);
         lzh.extend_from_slice(&lzh_level0(
@@ -3027,6 +3886,8 @@ mod tests {
         let mut ent = data[0] as u32;
         for &c in &data[1..] {
             if block_mode && !cleared && clear_after == Some(outputs) {
+                // Pending string first, then the clear code.
+                output!(ent);
                 output!(256);
                 flush_full!();
                 width = 9;
@@ -3071,7 +3932,11 @@ mod tests {
             let encoded = z_encode(&data, 16, block_mode, clear_after);
             let path = temp_file("data.Z", &encoded);
             let entries = list(&path, Kind::Z).unwrap();
-            assert_eq!(entries[0].size, data.len() as u64);
+            assert_eq!(
+                entries[0].size,
+                data.len() as u64,
+                "block_mode={block_mode} clear_after={clear_after:?}"
+            );
             assert_eq!(copy_bytes(&path, Kind::Z, 0).unwrap(), data);
         }
         // Small maxbits: table fills completely.
