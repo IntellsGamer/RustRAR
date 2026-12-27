@@ -230,7 +230,7 @@ jobs:
 
           # ---- Process helper: timed, stdin closed, captured ----
           function Invoke-Tool($exePath, [string[]]$argv, $cwd, $native) {
-            if ($native) { $env:RUSTRAR_NATIVE_DECODE = '1' }
+            $env:RUSTRAR_NATIVE_DECODE = if ($native) { '1' } else { '0' }
             $outLog = Join-Path $w 'last-stdout.txt'
             $errLog = Join-Path $w 'last-stderr.txt'
             $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -242,7 +242,7 @@ jobs:
             if (-not $p.WaitForExit(120000)) { $p.Kill(); $timedOut = $true }
             $p.WaitForExit()
             $sw.Stop()
-            if ($native) { Remove-Item Env:RUSTRAR_NATIVE_DECODE -ErrorAction SilentlyContinue }
+            Remove-Item Env:RUSTRAR_NATIVE_DECODE -ErrorAction SilentlyContinue
             $log = ''
             if (Test-Path $outLog) { $log += Get-Content $outLog -Raw }
             if (Test-Path $errLog) { $log += Get-Content $errLog -Raw }

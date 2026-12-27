@@ -24,8 +24,8 @@
 //!   format layout and oracle-fixture confirmed 2026-12-27
 //!   (solid/audio/encrypted/volume fixtures).
 //!
-//! Wiring: only used when `RUSTRAR_NATIVE_DECODE=1`; the default
-//! extraction path is unchanged.
+//! Wiring: default extraction path;
+//! `RUSTRAR_NATIVE_DECODE=0` falls back to the vendored path.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -410,8 +410,14 @@ const MAX_HEADER_SIZE: u64 = 2 * 1024 * 1024;
 /// Real paths are far below this.
 const MAX_NAME_SIZE: u64 = 64 * 1024;
 
+/// Native decoder is the default. Set
+/// `RUSTRAR_NATIVE_DECODE=0` (or `false`/`off`) to fall
+/// back to the vendored extraction path.
 pub fn enabled() -> bool {
-    std::env::var("RUSTRAR_NATIVE_DECODE").is_ok_and(|v| v == "1")
+    !matches!(
+        std::env::var("RUSTRAR_NATIVE_DECODE").as_deref(),
+        Ok("0" | "false" | "off")
+    )
 }
 
 /// True when the file starts with the RAR5 signature (no SFX

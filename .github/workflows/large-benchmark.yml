@@ -163,7 +163,7 @@ jobs:
 
           # ---- Timed process helper with peak-memory sampling --
           function Invoke-Timed($exePath, [string[]]$argv, $cwd, $native) {
-            if ($native) { $env:RUSTRAR_NATIVE_DECODE = '1' }
+            $env:RUSTRAR_NATIVE_DECODE = if ($native) { '1' } else { '0' }
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
               -RedirectStandardInput "$w\empty-stdin.txt" `
@@ -184,7 +184,7 @@ jobs:
             }
             $p.WaitForExit()
             $sw.Stop()
-            if ($native) { Remove-Item Env:RUSTRAR_NATIVE_DECODE -ErrorAction SilentlyContinue }
+            Remove-Item Env:RUSTRAR_NATIVE_DECODE -ErrorAction SilentlyContinue
             return [pscustomobject]@{
               Rc = $(if ($timedOut) { -999 } else { $p.ExitCode })
               Sec = $sw.Elapsed.TotalSeconds

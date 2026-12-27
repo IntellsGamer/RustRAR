@@ -2,9 +2,11 @@ RustRAR — MIT licensed, see LICENSE.
 RustRAR is an independent implementation, not affiliated with any other archiver.
 All artwork in assets/ is original to this project.
 
-Vendored UnRAR source (vendor/unrar_sys) is used for RAR extraction
-and listing only. The RAR encoder is an independent Rust
-implementation that shares no code with UnRAR. Per the UnRAR license,
+RAR extraction and listing use the built-in native decoder by
+default. Vendored UnRAR source (vendor/unrar_sys) remains only as
+an opt-out fallback (RUSTRAR_NATIVE_DECODE=0). The RAR encoder and
+native decoder are independent Rust implementations that share no
+code with UnRAR. Per the UnRAR license,
 its paragraph 2 is reproduced in full:
 
 UnRAR source code may be used in any software to handle

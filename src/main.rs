@@ -10947,11 +10947,11 @@ fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, u
 /// Native decoder (batches 1-7: RAR5 container/LZ/
 /// encryption/volumes/BLAKE2sp/redirection, RAR4
 /// container/LZSS/PPMd/VM filters/AES/volumes/comments)
-/// is opt-in via RUSTRAR_NATIVE_DECODE=1. SFX prefixes
-/// are located with the same validated offset scan the
-/// vendored path uses. Volume sets chain inside the
-/// decoder from the first volume's name. Default path
-/// below is unchanged when the flag is off.
+/// is the default; RUSTRAR_NATIVE_DECODE=0 falls back
+/// to the vendored path. SFX prefixes are located with
+/// the same validated offset scan the vendored path
+/// uses. Volume sets chain inside the decoder from the
+/// first volume's name.
 fn native_format(path: &Path) -> Option<(bool, u64)> {
     let offset = rar_offset(path)?;
     if rar4_decode::is_rar4_at(path, offset) {

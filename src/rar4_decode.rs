@@ -55,8 +55,8 @@
 //! past the entry check. Every such assumption is
 //! marked ORACLE-CONFIRM at its site.
 //!
-//! Wiring: only used when `RUSTRAR_NATIVE_DECODE=1`; the
-//! default extraction path is unchanged.
+//! Wiring: default extraction path;
+//! `RUSTRAR_NATIVE_DECODE=0` falls back to the vendored path.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
