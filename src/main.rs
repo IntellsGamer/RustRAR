@@ -4097,6 +4097,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             send_archive_email(&out, "")
         }
         "gui-extract" => run_gui_action("extract", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-extract-here" => run_gui_action("extract-here", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-extract-to" => run_gui_action("extract-to", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-extract-each" => run_gui_action("extract-each", args[1..].iter().map(PathBuf::from).collect()),
         "gui-add" => run_gui_action("add", args[1..].iter().map(PathBuf::from).collect()),
         "gui-convert" => run_gui_action("convert", args[1..].iter().map(PathBuf::from).collect()),
         "gui-test" => run_gui_action("test", args[1..].iter().map(PathBuf::from).collect()),

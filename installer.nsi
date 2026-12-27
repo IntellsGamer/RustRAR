@@ -11,7 +11,7 @@
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "10.7.2"
+  !define VERSION "10.7.3"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"
@@ -100,9 +100,9 @@ Var PrevDefault
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open" "" "Open with RustRAR"
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere" "" "Extract Here"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere\command" "" '"$INSTDIR\rustrar.exe" extract-here "%1"'
+  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere\command" "" '"$INSTDIR\rustrar.exe" gui-extract-here "%1"'
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo" "" "Extract to folder"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo\command" "" '"$INSTDIR\rustrar.exe" extract-to "%1"'
+  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo\command" "" '"$INSTDIR\rustrar.exe" gui-extract-to "%1"'
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles" "" "Extract files..."
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles\command" "" '"$INSTDIR\rustrar.exe" gui-extract "%1"'
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Test" "" "Test archive"

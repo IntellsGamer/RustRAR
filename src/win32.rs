@@ -1844,8 +1844,8 @@ fn write_shell_registry_values() -> Result<(), String> {
         "iso","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","txz","tzst"];
     const VERBS: [(&str, &str, &str); 6] = [
         ("RustRAR.Open", "Open with RustRAR", ""),
-        ("RustRAR.ExtractHere", "Extract Here", "extract-here "),
-        ("RustRAR.ExtractTo", "Extract to folder", "extract-to "),
+        ("RustRAR.ExtractHere", "Extract Here", "gui-extract-here "),
+        ("RustRAR.ExtractTo", "Extract to folder", "gui-extract-to "),
         ("RustRAR.ExtractFiles", "Extract files...", "gui-extract "),
         ("RustRAR.Test", "Test archive", "gui-test "),
         ("RustRAR.Convert", "Convert archive...", "gui-convert "),
@@ -3132,6 +3132,38 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
             "add" => add_dialog(app_ptr, files),
             "convert" => convert_dialog(app_ptr),
             "test" => do_test(app_ptr),
+            // Shell Extract Here / to folder / each: progress dialog
+            // immediately, never silent detached CLI extraction.
+            "extract-here" | "extract-to" | "extract-each" => {
+                for f in &files {
+                    open_archive(app_ptr, f.clone());
+                    let dest = if action == "extract-here" {
+                        f.parent().map(|d| d.to_path_buf()).unwrap_or_default()
+                    } else {
+                        let stem = crate::shell_stem(f);
+                        f.parent()
+                            .map(|d| d.join(&stem))
+                            .unwrap_or_else(|| PathBuf::from(&stem))
+                    };
+                    do_extract(
+                        app_ptr,
+                        ExtractOpts {
+                            dest,
+                            update_mode: 0,
+                            overwrite: "ask".into(),
+                            keep_paths: true,
+                            absolute_paths: false,
+                            keep_broken: false,
+                            display_explorer: false,
+                            selected_only: false,
+                            selected_indices: None,
+                            password: None,
+                            ts: "1,0,0".into(),
+                        },
+                    );
+                }
+                let _ = DestroyWindow(hwnd);
+            }
             _ => {}
         }
 

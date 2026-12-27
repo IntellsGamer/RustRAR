@@ -607,9 +607,9 @@ mod imp {
                 }
             }
             Kind::ExtractFiles => batch("gui-extract", &archives),
-            Kind::ExtractHere => batch("extract-here-batch", &archives),
-            Kind::ExtractTo => batch("extract-to", &archives),
-            Kind::ExtractEach => batch("extract-each", &archives),
+            Kind::ExtractHere => batch("gui-extract-here", &archives),
+            Kind::ExtractTo => batch("gui-extract-to", &archives),
+            Kind::ExtractEach => batch("gui-extract-each", &archives),
             Kind::AddDialog => batch("gui-add", &all),
             Kind::AddToRar => batch("add-to-rar", &all),
             Kind::AddToZip => batch("add-to-zip", &all),
