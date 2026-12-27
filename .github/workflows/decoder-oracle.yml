@@ -1,0 +1,357 @@
+name: decoder-oracle
+# Differential decoder test: the original archiver (installed via
+# choco, used purely as a black-box oracle) creates fixture
+# archives across formats/methods/features; each fixture is then
+# extracted by the original and by RustRAR's native decoder
+# (RUSTRAR_NATIVE_DECODE=1) and the output trees are byte-diffed
+# (relative paths + SHA-256) with exit codes compared. A decode
+# benchmark leg times both binaries on identical archives.
+# The original's name is built dynamically below, matching the
+# branding guard convention in build.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      benchmark:
+        description: Run the decode benchmark leg
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - 'src/rar5_decode.rs'
+      - 'src/rar4_decode.rs'
+      - '.github/workflows/decoder-oracle.yml'
+jobs:
+  oracle:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Install original
+        shell: pwsh
+        run: |
+          $pkg = 'win' + 'rar'
+          choco install $pkg -y --no-progress
+      - name: Oracle matrix and decode benchmark
+        shell: pwsh
+        env:
+          RUN_BENCH: ${{ github.event_name != 'workflow_dispatch' || inputs.benchmark }}
+        run: |
+          $rr = (Resolve-Path .\target\release\rustrar.exe).Path
+          $brand = 'Win' + 'RAR'
+          $orig = "C:\Program Files\$brand\Rar.exe"
+          if (-not (Test-Path $orig)) { $orig = "C:\Program Files (x86)\$brand\Rar.exe" }
+          if (-not (Test-Path $orig)) { throw "original Rar.exe not found" }
+          Write-Host "orig=$orig"
+          & $orig -? 2>&1 | Select-Object -First 3
+
+          $w = Join-Path $env:RUNNER_TEMP 'oracle'
+          $corpus = Join-Path $w 'corpus'
+          $fixDir = Join-Path $w 'fixtures'
+          $failDir = Join-Path $PWD 'oracle-failures'
+          New-Item -ItemType Directory -Force $corpus, $fixDir, $failDir | Out-Null
+
+          # ---- Seeded corpus -------------------------------------
+          $rng = [Random]::new(20261227)
+          $words = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau '
+          $sb = [Text.StringBuilder]::new()
+          while ($sb.Length -lt 1536KB) { [void]$sb.Append($words) }
+          [IO.File]::WriteAllText("$corpus\text.txt", $sb.ToString())
+          $bin = New-Object byte[] 512KB; $rng.NextBytes($bin)
+          [IO.File]::WriteAllBytes("$corpus\random.bin", $bin)
+          # Exe-like: repeated x86 CALL/JMP rel32 patterns (E8/E9
+          # filter bait) interleaved with structured bytes.
+          $exe = New-Object byte[] 512KB
+          for ($i = 0; $i -lt $exe.Length - 16; $i += 16) {
+            $exe[$i] = 0xE8
+            $target = ($i * 7) % 65536
+            $exe[$i+1] = $target -band 0xFF
+            $exe[$i+2] = ($target -shr 8) -band 0xFF
+            $exe[$i+3] = 0; $exe[$i+4] = 0
+            $exe[$i+5] = 0xE9
+            $exe[$i+6] = ($target -shr 4) -band 0xFF
+            $exe[$i+7] = 0x55; $exe[$i+8] = 0x8B; $exe[$i+9] = 0xEC
+            $exe[$i+10] = 0x83; $exe[$i+11] = 0xEC; $exe[$i+12] = 0x40
+          }
+          [IO.File]::WriteAllBytes("$corpus\prog.exe", $exe)
+          # Audio-like: 16-bit stereo PCM sine sweep (delta /
+          # audio filter bait).
+          $pcm = New-Object byte[] 1MB
+          for ($i = 0; $i -lt $pcm.Length / 4; $i++) {
+            $v = [int](12000 * [Math]::Sin($i / 40.0) + 6000 * [Math]::Sin($i / 7.0))
+            $pcm[$i*4]   = $v -band 0xFF
+            $pcm[$i*4+1] = ($v -shr 8) -band 0xFF
+            $pcm[$i*4+2] = ($v + 300) -band 0xFF
+            $pcm[$i*4+3] = (($v + 300) -shr 8) -band 0xFF
+          }
+          [IO.File]::WriteAllBytes("$corpus\tone.wav", $pcm)
+          New-Item -ItemType Directory -Force "$corpus\small" | Out-Null
+          1..200 | ForEach-Object {
+            [IO.File]::WriteAllText("$corpus\small\f$_.txt", ($words * 10) + $_)
+          }
+          New-Item -ItemType Directory -Force "$corpus\nested\deep" | Out-Null
+          [IO.File]::WriteAllText("$corpus\nested\deep\leaf.txt", $words * 100)
+          [IO.File]::WriteAllText("$corpus\empty.txt", '')
+          $fa = [char]0x0633 + [char]0x0644 + [char]0x0627 + [char]0x0645 + '.txt'
+          [IO.File]::WriteAllText("$corpus\$fa", $words * 50)
+          [IO.File]::WriteAllText("$corpus\café-ü.txt", $words * 50)
+          [IO.File]::WriteAllText("$w\comment.txt", "oracle fixture comment`nsecond line`n")
+          [IO.File]::WriteAllText("$w\empty-stdin.txt", '')
+
+          # ---- Process helper: timed, stdin closed, captured ----
+          function Invoke-Tool($exePath, [string[]]$argv, $cwd, $native) {
+            if ($native) { $env:RUSTRAR_NATIVE_DECODE = '1' }
+            $outLog = Join-Path $w 'last-stdout.txt'
+            $errLog = Join-Path $w 'last-stderr.txt'
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
+              -RedirectStandardInput "$w\empty-stdin.txt" `
+              -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
+              -NoNewWindow -PassThru
+            $timedOut = $false
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); $timedOut = $true }
+            $p.WaitForExit()
+            $sw.Stop()
+            if ($native) { Remove-Item Env:RUSTRAR_NATIVE_DECODE -ErrorAction SilentlyContinue }
+            $log = ''
+            if (Test-Path $outLog) { $log += Get-Content $outLog -Raw }
+            if (Test-Path $errLog) { $log += Get-Content $errLog -Raw }
+            return [pscustomobject]@{
+              Rc = $(if ($timedOut) { -999 } else { $p.ExitCode })
+              Sec = $sw.Elapsed.TotalSeconds
+              Log = $log
+            }
+          }
+
+          function Get-TreeMap($root) {
+            $map = @{}
+            if (-not (Test-Path $root)) { return $map }
+            Get-ChildItem -Recurse -File $root | ForEach-Object {
+              $rel = $_.FullName.Substring($root.Length).TrimStart('\')
+              $map[$rel] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            }
+            return $map
+          }
+
+          function Compare-Trees($a, $b) {
+            $ma = Get-TreeMap $a; $mb = Get-TreeMap $b
+            $diffs = @()
+            foreach ($k in $ma.Keys) {
+              if (-not $mb.ContainsKey($k)) { $diffs += "missing-in-native:$k" }
+              elseif ($ma[$k] -ne $mb[$k]) { $diffs += "bytes-differ:$k" }
+            }
+            foreach ($k in $mb.Keys) {
+              if (-not $ma.ContainsKey($k)) { $diffs += "extra-in-native:$k" }
+            }
+            return $diffs
+          }
+
+          # ---- Fixture matrix ------------------------------------
+          # Name, create switches, corpus entries, password ('' =
+          # none; switch form -p/-hp lives in the switches).
+          $pw = 'oracle-pw-42'
+          $base = @('text.txt', 'random.bin', 'small', 'nested', 'empty.txt')
+          $fixtures = @()
+          foreach ($m in 0..5) {
+            $fixtures += ,@("rar5-m$m", @("-m$m"), $base, '')
+            $fixtures += ,@("rar4-m$m", @('-ma4', "-m$m"), $base, '')
+          }
+          $fixtures += ,@('rar5-m3-solid', @('-m3', '-s'), $base, '')
+          $fixtures += ,@('rar5-m5-solid', @('-m5', '-s'), $base, '')
+          $fixtures += ,@('rar4-m3-solid', @('-ma4', '-m3', '-s'), $base, '')
+          $fixtures += ,@('rar4-m5-solid', @('-ma4', '-m5', '-s'), $base, '')
+          foreach ($d in '64k', '1m', '64m') {
+            $fixtures += ,@("rar5-m3-dict$d", @('-m3', "-md$d"), @('text.txt'), '')
+          }
+          foreach ($d in '64k', '4m') {
+            $fixtures += ,@("rar4-m3-dict$d", @('-ma4', '-m3', "-md$d"), @('text.txt'), '')
+          }
+          # PPMd text mode (RAR4) and filter bait.
+          $fixtures += ,@('rar4-ppmd-m3', @('-ma4', '-m3', '-mct'), @('text.txt'), '')
+          $fixtures += ,@('rar4-ppmd-m5', @('-ma4', '-m5', '-mct'), @('text.txt'), '')
+          $fixtures += ,@('rar5-exe-m5', @('-m5'), @('prog.exe'), '')
+          $fixtures += ,@('rar4-exe-m5', @('-ma4', '-m5', '-mce'), @('prog.exe'), '')
+          $fixtures += ,@('rar5-audio-m5', @('-m5'), @('tone.wav'), '')
+          $fixtures += ,@('rar4-audio-m5', @('-ma4', '-m5', '-mca'), @('tone.wav'), '')
+          # Encryption: data-only and header, both formats.
+          $fixtures += ,@('rar5-enc', @('-m3', "-p$pw"), $base, $pw)
+          $fixtures += ,@('rar5-henc', @('-m3', "-hp$pw"), $base, $pw)
+          $fixtures += ,@('rar5-henc-solid', @('-m3', '-s', "-hp$pw"), $base, $pw)
+          $fixtures += ,@('rar4-enc', @('-ma4', '-m3', "-p$pw"), $base, $pw)
+          $fixtures += ,@('rar4-henc', @('-ma4', '-m3', "-hp$pw"), $base, $pw)
+          # Volumes (first part path is what extraction opens).
+          $fixtures += ,@('rar5-vol', @('-m3', '-v300k'), $base, '')
+          $fixtures += ,@('rar4-vol', @('-ma4', '-m3', '-v300k'), $base, '')
+          $fixtures += ,@('rar5-henc-vol', @('-m3', "-hp$pw", '-v300k'), $base, $pw)
+          $fixtures += ,@('rar5-solid-vol', @('-m3', '-s', '-v300k'), $base, '')
+          # Comments and unicode names.
+          $fixtures += ,@('rar5-comment', @('-m3', "-z$w\comment.txt"), @('text.txt'), '')
+          $fixtures += ,@('rar4-comment', @('-ma4', '-m3', "-z$w\comment.txt"), @('text.txt'), '')
+          $fixtures += ,@('rar5-unicode', @('-m3'), @($fa, 'café-ü.txt'), '')
+          $fixtures += ,@('rar4-unicode', @('-ma4', '-m3'), @($fa, 'café-ü.txt'), '')
+
+          $results = @()
+          foreach ($fx in $fixtures) {
+            $name, $switches, $entries, $password = $fx
+            $arc = Join-Path $fixDir "$name.rar"
+            $createArgs = @('a', '-y', '-r') + $switches + @($arc) + $entries
+            $created = Invoke-Tool $orig $createArgs $corpus $false
+            # Volume sets: first part may be name.part1.rar.
+            $openPath = $arc
+            if (-not (Test-Path $openPath)) {
+              $part = Get-ChildItem $fixDir -Filter "$name.part*.rar" |
+                Sort-Object Name | Select-Object -First 1
+              if ($part) { $openPath = $part.FullName }
+            }
+            if ($created.Rc -ne 0 -or -not (Test-Path $openPath)) {
+              $results += [pscustomobject]@{ Fixture = $name; Status = 'CREATE-FAIL'
+                OrigRc = $created.Rc; NativeRc = ''; Detail = 'oracle could not create fixture' }
+              Write-Host "CREATE-FAIL $name rc=$($created.Rc)"
+              continue
+            }
+            $pwArgs = @()
+            if ($password) { $pwArgs = @("-p$password") }
+            $outOrig = Join-Path $w "out-orig-$name"
+            $outNative = Join-Path $w "out-native-$name"
+            New-Item -ItemType Directory -Force $outOrig, $outNative | Out-Null
+            $rOrig = Invoke-Tool $orig (@('x', '-y') + $pwArgs + @($openPath, "$outOrig\")) $w $false
+            $rNative = Invoke-Tool $rr (@('x', '-y') + $pwArgs + @($openPath, "$outNative\")) $w $true
+            $diffs = Compare-Trees $outOrig $outNative
+            $ok = ($rOrig.Rc -eq 0) -and ($rNative.Rc -eq 0) -and ($diffs.Count -eq 0)
+            $detail = ($diffs | Select-Object -First 5) -join '; '
+            if ($rNative.Rc -ne 0) { $detail = "native extract failed; $detail" }
+            $status = if ($ok) { 'PASS' } else { 'FAIL' }
+            $results += [pscustomobject]@{ Fixture = $name; Status = $status
+              OrigRc = $rOrig.Rc; NativeRc = $rNative.Rc; Detail = $detail }
+            Write-Host "$status $name origRc=$($rOrig.Rc) nativeRc=$($rNative.Rc) $detail"
+            if (-not $ok) {
+              $dest = Join-Path $failDir $name
+              New-Item -ItemType Directory -Force $dest | Out-Null
+              Get-ChildItem $fixDir -Filter "$name*.rar" |
+                Copy-Item -Destination $dest -Force
+              [IO.File]::WriteAllText("$dest\orig.log", $rOrig.Log)
+              [IO.File]::WriteAllText("$dest\native.log", $rNative.Log)
+              [IO.File]::WriteAllText("$dest\diff.txt", ($diffs -join "`n"))
+            }
+            Remove-Item -Recurse -Force $outOrig, $outNative -ErrorAction SilentlyContinue
+          }
+
+          # ---- Negative fixtures: exit-code class must agree -----
+          # Wrong password and truncated archive: both binaries
+          # must fail (non-zero); exact codes are reported.
+          $negatives = @()
+          $encArc = Join-Path $fixDir 'rar5-henc.rar'
+          if (Test-Path $encArc) { $negatives += ,@('wrong-password', $encArc, @('-pwrong-pw')) }
+          $plainArc = Join-Path $fixDir 'rar5-m3.rar'
+          if (Test-Path $plainArc) {
+            $bytes = [IO.File]::ReadAllBytes($plainArc)
+            $trunc = Join-Path $fixDir 'truncated.rar'
+            [IO.File]::WriteAllBytes($trunc, $bytes[0..([int]($bytes.Length * 0.6))])
+            $negatives += ,@('truncated', $trunc, @())
+          }
+          foreach ($neg in $negatives) {
+            $name, $arcPath, $extra = $neg
+            $o1 = Join-Path $w "neg-orig-$name"; $o2 = Join-Path $w "neg-native-$name"
+            New-Item -ItemType Directory -Force $o1, $o2 | Out-Null
+            $r1 = Invoke-Tool $orig (@('x', '-y') + $extra + @($arcPath, "$o1\")) $w $false
+            $r2 = Invoke-Tool $rr (@('x', '-y') + $extra + @($arcPath, "$o2\")) $w $true
+            $agree = (($r1.Rc -ne 0) -eq ($r2.Rc -ne 0))
+            $status = if ($agree) { 'PASS' } else { 'FAIL' }
+            $results += [pscustomobject]@{ Fixture = "neg-$name"; Status = $status
+              OrigRc = $r1.Rc; NativeRc = $r2.Rc
+              Detail = 'both must fail; exact codes shown' }
+            Write-Host "$status neg-$name origRc=$($r1.Rc) nativeRc=$($r2.Rc)"
+            Remove-Item -Recurse -Force $o1, $o2 -ErrorAction SilentlyContinue
+          }
+
+          # ---- Decode benchmark leg ------------------------------
+          $benchRows = @()
+          if ($env:RUN_BENCH -eq 'true') {
+            $benchCorpus = Join-Path $w 'bench-corpus'
+            New-Item -ItemType Directory -Force $benchCorpus | Out-Null
+            $big = [Text.StringBuilder]::new()
+            while ($big.Length -lt 8MB) { [void]$big.Append($words) }
+            [IO.File]::WriteAllText("$benchCorpus\big.txt", $big.ToString())
+            $bb = New-Object byte[] 2MB; $rng.NextBytes($bb)
+            [IO.File]::WriteAllBytes("$benchCorpus\big.bin", $bb)
+            $benchSets = @(
+              @('rar5-m3', @('-m3')),
+              @('rar5-m3-solid', @('-m3', '-s')),
+              @('rar4-m3', @('-ma4', '-m3')),
+              @('rar4-ppmd', @('-ma4', '-m3', '-mct'))
+            )
+            foreach ($set in $benchSets) {
+              $bname, $bswitches = $set
+              $barc = Join-Path $w "bench-$bname.rar"
+              $made = Invoke-Tool $orig (@('a', '-y') + $bswitches +
+                @($barc, 'big.txt', 'big.bin')) $benchCorpus $false
+              if ($made.Rc -ne 0) {
+                Write-Host "BENCH-SKIP $bname create rc=$($made.Rc)"; continue
+              }
+              $arcSize = (Get-Item $barc).Length
+              foreach ($who in 'orig', 'native') {
+                $times = @()
+                foreach ($run in 1..5) {
+                  $out = Join-Path $w "bench-out-$bname-$who-$run"
+                  New-Item -ItemType Directory -Force $out | Out-Null
+                  if ($who -eq 'orig') {
+                    $r = Invoke-Tool $orig @('x', '-y', $barc, "$out\") $w $false
+                  } else {
+                    $r = Invoke-Tool $rr @('x', '-y', $barc, "$out\") $w $true
+                  }
+                  if ($r.Rc -ne 0) { $times = @(); break }
+                  $times += $r.Sec
+                  Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+                }
+                if ($times.Count -eq 5) {
+                  $sorted = $times | Sort-Object
+                  $median = $sorted[2]
+                  $benchRows += [pscustomobject]@{
+                    Archive = $bname; Binary = $who; ArcBytes = $arcSize
+                    MedianSec = [Math]::Round($median, 3)
+                    MinSec = [Math]::Round($sorted[0], 3) }
+                  Write-Host ("BENCH {0} {1} median {2:N3}s min {3:N3}s arc {4}B" -f `
+                    $bname, $who, $median, $sorted[0], $arcSize)
+                } else {
+                  Write-Host "BENCH-FAIL $bname $who"
+                }
+              }
+            }
+          }
+
+          # ---- Report --------------------------------------------
+          $pass = @($results | Where-Object Status -eq 'PASS').Count
+          $fail = @($results | Where-Object Status -ne 'PASS').Count
+          $summary = @()
+          $summary += "## Decoder oracle: $pass pass, $fail fail"
+          $summary += ''
+          $summary += '| Fixture | Status | Orig rc | Native rc | Detail |'
+          $summary += '|---|---|---|---|---|'
+          foreach ($r in $results) {
+            $summary += "| $($r.Fixture) | $($r.Status) | $($r.OrigRc) | $($r.NativeRc) | $($r.Detail) |"
+          }
+          if ($benchRows.Count) {
+            $summary += ''
+            $summary += '## Decode benchmark (median of 5, same archive)'
+            $summary += ''
+            $summary += '| Archive | Binary | Archive bytes | Median s | Min s |'
+            $summary += '|---|---|---|---|---|'
+            foreach ($b in $benchRows) {
+              $summary += "| $($b.Archive) | $($b.Binary) | $($b.ArcBytes) | $($b.MedianSec) | $($b.MinSec) |"
+            }
+          }
+          $summary -join "`n" | Out-File -Append $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $results | Export-Csv (Join-Path $failDir 'matrix.csv') -NoTypeInformation
+          if ($benchRows.Count) {
+            $benchRows | Export-Csv (Join-Path $failDir 'decode-bench.csv') -NoTypeInformation
+          }
+          Write-Host "oracle matrix: $pass pass, $fail fail"
+          if ($fail -gt 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: decoder-oracle-results
+          path: oracle-failures/
+          if-no-files-found: ignore
