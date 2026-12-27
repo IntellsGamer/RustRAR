@@ -2706,11 +2706,19 @@ struct DecodeState {
     vm_programs: Vec<VmProgram>,
     vm_prev_block_len: u32,
     vm_exec_count: u32,
-    /// Dictionary-derived encoder block size and produced
-    /// bytes within the current block (block-fill rule,
-    /// oracle-derived: clamp(dict/4, 16384, 131072)).
+    /// Dictionary-derived encoder block size
+    /// (clamp(dict/4, 16384, 131072)) and total produced
+    /// bytes in the current stream (reset with the
+    /// dictionary, cumulative across solid entries and
+    /// across Huffman blocks). The block-fill boundary
+    /// is this absolute position modulo block_size:
+    /// resetting it at each new Huffman block lost the
+    /// alignment after the first end-of-block in the
+    /// 8 MiB bench entry (dict 4 MiB, EOB at produced
+    /// 4184536, residue 121304) and every later implicit
+    /// copy was missed.
     block_size: usize,
-    block_produced: usize,
+    stream_produced: u64,
 }
 
 impl Default for DecodeState {
@@ -2729,7 +2737,7 @@ impl Default for DecodeState {
             vm_prev_block_len: 0,
             vm_exec_count: 0,
             block_size: 131072,
-            block_produced: 0,
+            stream_produced: 0,
         }
     }
 }
@@ -2747,12 +2755,10 @@ impl DecodeState {
         self.vm_programs.clear();
         self.vm_prev_block_len = 0;
         self.vm_exec_count = 0;
-        self.block_produced = 0;
+        self.stream_produced = 0;
     }
     fn note_produced(&mut self, n: usize) {
-        if self.block_size > 0 {
-            self.block_produced = (self.block_produced + n) % self.block_size;
-        }
+        self.stream_produced += n as u64;
     }
     fn push_window(&mut self, bytes: &[u8]) {
         self.window.extend_from_slice(bytes);
@@ -3602,6 +3608,11 @@ impl Archive {
                 return Err(corrupt("truncated stored data"));
             }
             crc.update(&buf[..n]);
+            // Stored bytes count toward the stream
+            // position for block-fill alignment (solid
+            // streams mix store and LZ entries; non-solid
+            // state resets before the next entry anyway).
+            self.state.note_produced(n);
             if entry.solid {
                 self.state.push_window(&buf[..n]);
             }
@@ -3690,7 +3701,10 @@ impl Archive {
                     let tables = parse_tables(&mut br, &mut self.state.old_lengths)?;
                     self.state.tables = Some(tables.clone());
                     self.state.block_open = true;
-                    self.state.block_produced = 0;
+                    // stream_produced is NOT reset here:
+                    // the block-fill boundary is absolute
+                    // stream position, not Huffman-block
+                    // position (see DecodeState).
                     tables
                 };
                 let ended =
@@ -3908,14 +3922,29 @@ impl Archive {
                     self.state.old_dist[0] = dist;
                     self.state.last_len = len;
                     // Block-fill rule (oracle-derived,
-                    // dict64k CRC-exact in simulation): when
-                    // a rep-dist match leaves exactly
-                    // prev_last bytes to the dictionary-
-                    // derived block boundary, the encoder
-                    // omitted one rep-last copy; emit it.
+                    // dict64k and 8 MiB bench CRC-exact in
+                    // simulation): when a rep-dist match
+                    // leaves exactly prev_last bytes to the
+                    // next dictionary-derived block
+                    // boundary in absolute stream position
+                    // (stream_produced modulo block_size),
+                    // the encoder omitted one rep-last
+                    // copy; emit it. The boundary does not
+                    // restart at Huffman blocks: in the
+                    // bench entry 30 of 64 block cycles omit
+                    // the copy, 15 before and 15 after the
+                    // first end-of-block, and only absolute
+                    // alignment catches both halves.
+                    let residue = if self.state.block_size > 0 {
+                        (self.state.stream_produced
+                            % self.state.block_size as u64)
+                            as usize
+                    } else {
+                        0
+                    };
                     if prev_last > 0
-                        && self.state.block_size > self.state.block_produced
-                        && self.state.block_size - self.state.block_produced == prev_last
+                        && self.state.block_size > residue
+                        && self.state.block_size - residue == prev_last
                         && sink.produced + prev_last as u64 <= quota
                     {
                         let d0 = self.state.old_dist[0];
@@ -4824,6 +4853,91 @@ mod tests {
         let packed = bw.finish();
         let plain = b"ABBBABA";
         let path = lz_entry_archive(&dir, "lz.rar", &packed, plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_fill_boundary_is_absolute_across_eob() {
+        // Regression (8 MiB bench entry, dict 4 MiB): the
+        // block-fill boundary is absolute stream position
+        // modulo block_size, not position within the
+        // current Huffman block. Resetting at each new
+        // table block missed every implicit rep-last copy
+        // after the first end-of-block (15 of 30), leaving
+        // the entry 3855 bytes short at the final EOB.
+        // Here dict 64 KiB gives block_size 16384; block 1
+        // ends at produced 10004, and in block 2 a rep-dist
+        // match ends at 16382, leaving prev_last (2) bytes
+        // to the absolute boundary, so one implicit
+        // rep-last copy must be emitted. Block-relative
+        // accounting (residue 6378) would miss it and the
+        // entry would end 2 bytes short.
+        let dir = temp_dir("blockfill");
+        let mut lengths = [0u8; TABLE_SIZE];
+        for sym in [65usize, 256, 258, 259, 263] {
+            lengths[sym] = 3;
+        }
+        lengths[MAIN_SYMBOLS + DIST_SYMBOLS + LOWDIST_SYMBOLS] = 1; // rep slot 0: len 2
+        let main_codes = canonical_codes(&lengths[..MAIN_SYMBOLS]);
+        let rep_codes = canonical_codes(
+            &lengths[MAIN_SYMBOLS + DIST_SYMBOLS + LOWDIST_SYMBOLS..],
+        );
+        let mut bw = BitWriter::new();
+        let mut emit = |bw: &mut BitWriter, sym: usize| {
+            let (code, len) = main_codes[sym];
+            bw.write(code, len as u32);
+        };
+        // Block 1: A, short(len2, dist1), 5000 rep-last,
+        // A -> produced 10004, then EOB + more blocks.
+        bw.write(0, 1); // LZ block
+        write_tables(&mut bw, &lengths, true);
+        emit(&mut bw, 65);
+        emit(&mut bw, 263);
+        bw.write(0, 2); // dist = 0 + 1
+        for _ in 0..5000 {
+            emit(&mut bw, 258);
+        }
+        emit(&mut bw, 65);
+        emit(&mut bw, 256);
+        bw.write(1, 1); // more blocks
+        bw.align_zero();
+        // Block 2 (delta tables): 3188 rep-last -> 16380,
+        // rep-dist len2 -> 16382, implicit rep-last -> the
+        // 16384 boundary, one more rep-last -> 16386.
+        bw.write(0, 1); // LZ block
+        write_tables(&mut bw, &lengths, false);
+        for _ in 0..3188 {
+            emit(&mut bw, 258);
+        }
+        emit(&mut bw, 259);
+        let (code, len) = rep_codes[0];
+        bw.write(code, len as u32);
+        emit(&mut bw, 258);
+        emit(&mut bw, 256);
+        bw.write(0, 1); // no more blocks
+        let packed = bw.finish();
+        let plain = vec![b'A'; 16386];
+        let path = write_archive(
+            &dir,
+            "blockfill.rar",
+            &[
+                main_block(0),
+                file_block(
+                    "data.bin",
+                    &packed,
+                    &FileOpts {
+                        flags: 0, // dictionary 64 KiB
+                        method: 0x33,
+                        unpacked: Some(plain.len() as u64),
+                        crc: Some(crc32(&plain)),
+                        ..Default::default()
+                    },
+                ),
+                end_block(0),
+            ],
+        );
         let files = extract_all(&path, None).unwrap();
         assert_eq!(files[0].1, plain);
         let _ = fs::remove_dir_all(&dir);
