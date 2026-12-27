@@ -1294,38 +1294,74 @@ pub fn compress_stream_state<R: Read, W: Write>(
         }
         if chunks.len() > 1 {
             let workers = crate::threads().min(chunks.len());
-            let results: Vec<io::Result<Vec<(usize, Vec<u8>)>>> = std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for w in 0..workers {
-                    let chunks_ref = &chunks;
-                    handles.push(scope.spawn(move || -> io::Result<Vec<(usize, Vec<u8>)>> {
-                        let mut out = Vec::new();
-                        for i in (w..chunks_ref.len()).step_by(workers) {
-                            let hist: &[u8] = if i == 0 { &[] } else { &chunks_ref[i - 1] };
-                            let mut st = EncoderState::new();
-                            let mut block = Vec::new();
-                            let offset: u64 = chunks_ref[..i].iter().map(|c| c.len() as u64).sum();
-                            write_block(hist, &chunks_ref[i], offset, window, method, i + 1 == chunks_ref.len(), &mut st, &mut block)?;
-                            out.push((i, block));
-                        }
-                        Ok(out)
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(io::Error::other("block worker panicked")))).collect()
-            });
-            let mut blocks: Vec<Option<Vec<u8>>> = Vec::new();
+            // No cross-chunk history: the decoder window holds
+            // filter-transformed bytes, but a parallel worker
+            // cannot know whether the previous chunk's filtered
+            // or plain form won its trial encode, so plain
+            // previous-chunk history made matches copy the
+            // wrong bytes (mt4 prog.exe CRC failure, large
+            // benchmark 2026-12-28). Matches restart at each
+            // 1 MiB chunk; the ratio cost is only the matches
+            // that would have crossed a chunk boundary.
+            let results: Vec<io::Result<Vec<(usize, Vec<u8>, Option<Vec<u8>>)>>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for w in 0..workers {
+                        let chunks_ref = &chunks;
+                        handles.push(scope.spawn(
+                            move || -> io::Result<Vec<(usize, Vec<u8>, Option<Vec<u8>>)>> {
+                                let mut out = Vec::new();
+                                for i in (w..chunks_ref.len()).step_by(workers) {
+                                    let mut st = EncoderState::new();
+                                    let mut block = Vec::new();
+                                    let offset: u64 =
+                                        chunks_ref[..i].iter().map(|c| c.len() as u64).sum();
+                                    let (_, effective) = write_block(
+                                        &[],
+                                        &chunks_ref[i],
+                                        offset,
+                                        window,
+                                        method,
+                                        i + 1 == chunks_ref.len(),
+                                        &mut st,
+                                        &mut block,
+                                    )?;
+                                    out.push((i, block, effective));
+                                }
+                                Ok(out)
+                            },
+                        ));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err(io::Error::other("block worker panicked")))
+                        })
+                        .collect()
+                });
+            let mut blocks: Vec<Option<(Vec<u8>, Option<Vec<u8>>)>> = Vec::new();
             blocks.resize_with(chunks.len(), || None);
-            for r in results { for (i, b) in r? { blocks[i] = Some(b); } }
+            for r in results {
+                for (i, b, effective) in r? {
+                    blocks[i] = Some((b, effective));
+                }
+            }
             let mut unpacked = 0u64;
             let mut packed = 0u64;
+            let mut last_effective: Option<Vec<u8>> = None;
             for (chunk, block) in chunks.iter().zip(blocks) {
-                let block = block.unwrap();
+                let (block, effective) = block.unwrap();
                 writer.write_all(&block)?;
                 packed += block.len() as u64;
                 unpacked += chunk.len() as u64;
+                last_effective = effective;
             }
             if let Some(last) = chunks.last() {
-                state.history = tail(&[], last, window);
+                // Solid continuation history must be the
+                // effective (transformed) bytes the decoder
+                // window holds, not the plain chunk.
+                state.history = tail(&[], last_effective.as_deref().unwrap_or(last), window);
             }
             return Ok((unpacked, packed));
         } else if let Some(chunk) = chunks.into_iter().next() {

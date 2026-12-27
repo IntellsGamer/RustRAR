@@ -287,6 +287,35 @@ mod lz_tests {
     }
 
     #[test]
+    fn lz_parallel_chunks_filtered_roundtrip() {
+        // Regression (large benchmark 2026-12-28): mt4-created
+        // prog.exe failed native CRC. Parallel 1 MiB chunks
+        // used the plain previous chunk as match history while
+        // the decoder window holds filter-transformed bytes.
+        // Exe-like period-16 data is delta-16 filter bait and
+        // spans several parallel chunks at method 3.
+        let dir = temp_dir("lz-par-chunks");
+        let mut code = vec![0u8; 3 * 1024 * 1024 + 12345];
+        for i in (0..code.len() - 16).step_by(16) {
+            code[i] = 0xE8;
+            let target = ((i * 7) % 65536) as u32;
+            code[i + 1] = target as u8;
+            code[i + 2] = (target >> 8) as u8;
+            code[i + 5] = 0xE9;
+            code[i + 6] = (target >> 4) as u8;
+            code[i + 7..i + 13].copy_from_slice(&[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x40]);
+        }
+        // threads() reads the env per call; forcing 4 makes
+        // compress_stream_state take the chunk-parallel path.
+        std::env::set_var("RUSTAR_THREADS", "4");
+        let packed = compress(&code, 3, 32 * 1024 * 1024);
+        std::env::remove_var("RUSTAR_THREADS");
+        let archive = build_archive(&dir, &[("prog.exe", &code, &packed, 3, false, 8)]);
+        assert_eq!(extract_all(&archive)[0].1, code);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn filter_inverse_transforms() {
         // Delta: hand-encoded planes for channels=2.
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
@@ -2064,7 +2093,29 @@ impl<'a> BitReader<'a> {
         BitReader { data, bitpos: 0, total_bits, acc: 0, acc_bits: 0, bytepos: 0 }
     }
     fn refill(&mut self) {
-        while self.acc_bits <= 56 && self.bytepos < self.data.len() {
+        // Unaligned 64-bit load instead of a byte loop: solid
+        // decode is one Huffman symbol at a time, so refill
+        // cost is per-symbol. acc holds acc_bits valid low
+        // bits; top it up from the next bytes big-endian.
+        if self.acc_bits > 56 || self.bytepos >= self.data.len() {
+            return;
+        }
+        let want = ((64 - self.acc_bits) / 8) as usize;
+        let avail = (self.data.len() - self.bytepos).min(want);
+        if self.data.len() - self.bytepos >= 8 {
+            let v = u64::from_be_bytes(
+                self.data[self.bytepos..self.bytepos + 8].try_into().unwrap(),
+            );
+            self.acc = if avail == 8 {
+                v
+            } else {
+                (self.acc << (avail * 8)) | (v >> (64 - avail * 8))
+            };
+            self.acc_bits += (avail * 8) as u32;
+            self.bytepos += avail;
+            return;
+        }
+        for _ in 0..avail {
             self.acc = (self.acc << 8) | self.data[self.bytepos] as u64;
             self.bytepos += 1;
             self.acc_bits += 8;
@@ -2136,15 +2187,20 @@ impl DecodeState {
     }
     fn push_window(&mut self, bytes: &[u8]) {
         self.window.extend_from_slice(bytes);
-        let cap = self.window_cap.max(128 * 1024);
-        if self.window.len() > cap + 16 * 1024 * 1024 {
-            let excess = self.window.len() - cap;
-            self.window.drain(..excess);
-        }
+        self.trim_window();
     }
     fn trim_window(&mut self) {
+        // Amortized drain: only when the window exceeds the
+        // dictionary cap by a full slack band, drain back to
+        // the cap. Trimming to the cap at every entry end
+        // memmoved the whole retained window (32 MiB) for
+        // every small solid file after the big ones — 5000
+        // files x 32 MiB dominated solid extraction at scale
+        // (14.0s vs 7.3s, large benchmark 2026-12-28).
+        // Retaining up to cap+slack is safe: copy_match still
+        // rejects distances past the declared dictionary.
         let cap = self.window_cap.max(128 * 1024);
-        if self.window.len() > cap {
+        if self.window.len() > cap + 32 * 1024 * 1024 {
             let excess = self.window.len() - cap;
             self.window.drain(..excess);
         }
@@ -2763,11 +2819,7 @@ impl Archive {
         // Borrow the produced slice directly: allocating a
         // Vec per match dominated solid decode at scale.
         sink.push(&self.state.window[start_len..start_len + len])?;
-        let cap = self.state.window_cap.max(128 * 1024);
-        if self.state.window.len() > cap + 16 * 1024 * 1024 {
-            let excess = self.state.window.len() - cap;
-            self.state.window.drain(..excess);
-        }
+        self.state.trim_window();
         Ok(())
     }
 }

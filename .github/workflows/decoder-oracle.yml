@@ -79,6 +79,31 @@ jobs:
             $exe[$i+10] = 0x83; $exe[$i+11] = 0xEC; $exe[$i+12] = 0x40
           }
           [IO.File]::WriteAllBytes("$corpus\prog.exe", $exe)
+          # Big exe-like (>4 MiB): spans several parallel
+          # encoder chunks; per-MiB stamp + noise like the
+          # large benchmark corpus that exposed the mt4
+          # prog.exe CRC failure (2026-12-28).
+          $bigExe = [IO.File]::Create("$corpus\big-prog.exe")
+          try {
+            for ($blk = 0; $blk -lt 8; $blk++) {
+              $chunk = New-Object byte[] 1MB
+              for ($i = 0; $i -lt $chunk.Length - 16; $i += 16) {
+                $chunk[$i] = 0xE8
+                $target = (($blk * 1MB + $i) * 7) % 65536
+                $chunk[$i+1] = $target -band 0xFF
+                $chunk[$i+2] = ($target -shr 8) -band 0xFF
+                $chunk[$i+5] = 0xE9
+                $chunk[$i+6] = ($target -shr 4) -band 0xFF
+                $chunk[$i+7] = 0x55; $chunk[$i+8] = 0x8B; $chunk[$i+9] = 0xEC
+                $chunk[$i+10] = 0x83; $chunk[$i+11] = 0xEC; $chunk[$i+12] = 0x40
+              }
+              [Array]::Copy([BitConverter]::GetBytes($blk), 0, $chunk, 0, 4)
+              $noise = New-Object byte[] 256
+              $rng.NextBytes($noise)
+              [Array]::Copy($noise, 0, $chunk, 4096, 256)
+              $bigExe.Write($chunk, 0, $chunk.Length)
+            }
+          } finally { $bigExe.Dispose() }
           # Audio-like: 16-bit stereo PCM sine sweep (delta /
           # audio filter bait).
           $pcm = New-Object byte[] 1MB
@@ -388,6 +413,40 @@ jobs:
               if ($ppmdKnown.ContainsKey($name)) {
                 Copy-Item (Join-Path $corpus $ppmdKnown[$name]) $dest -Force
               }
+              [IO.File]::WriteAllText("$dest\orig.log", $rOrig.Log)
+              [IO.File]::WriteAllText("$dest\native.log", $rNative.Log)
+              [IO.File]::WriteAllText("$dest\diff.txt", ($diffs -join "`n"))
+            }
+            Remove-Item -Recurse -Force $outOrig, $outNative -ErrorAction SilentlyContinue
+          }
+
+          # ---- Self-created parallel-encoder fixtures -----------
+          # Created by RustRAR itself (the matrix above is
+          # original-created): chunk-parallel encoding of a
+          # >4 MiB filter-bait file must extract byte-exact
+          # under both the original and the native decoder.
+          foreach ($mt in '-mt1', '-mt4') {
+            $name = "self-big-prog$mt"
+            $arc = Join-Path $fixDir "$name.rar"
+            $created = Invoke-Tool $rr @('a', '-y', '-m3', $mt, $arc, 'big-prog.exe') $corpus $false
+            $outOrig = Join-Path $w "out-orig-$name"
+            $outNative = Join-Path $w "out-native-$name"
+            New-Item -ItemType Directory -Force $outOrig, $outNative | Out-Null
+            $rOrig = Invoke-Tool $orig @('x', '-y', $arc, "$outOrig\") $w $false
+            $rNative = Invoke-Tool $rr @('x', '-y', $arc, "$outNative\") $w $true
+            $diffs = Compare-Trees $outOrig $outNative
+            $ok = ($created.Rc -eq 0) -and ($rOrig.Rc -eq 0) -and
+                  ($rNative.Rc -eq 0) -and ($diffs.Count -eq 0)
+            $detail = ($diffs | Select-Object -First 5) -join '; '
+            $status = if ($ok) { 'PASS' } else { 'FAIL' }
+            $results += [pscustomobject]@{ Fixture = $name; Status = $status
+              OrigRc = $rOrig.Rc; NativeRc = $rNative.Rc; Detail = $detail }
+            Write-Host "$status $name createRc=$($created.Rc) origRc=$($rOrig.Rc) nativeRc=$($rNative.Rc) $detail"
+            if (-not $ok) {
+              $dest = Join-Path $failDir $name
+              New-Item -ItemType Directory -Force $dest | Out-Null
+              if (Test-Path $arc) { Copy-Item $arc $dest -Force }
+              [IO.File]::WriteAllText("$dest\create.log", $created.Log)
               [IO.File]::WriteAllText("$dest\orig.log", $rOrig.Log)
               [IO.File]::WriteAllText("$dest\native.log", $rNative.Log)
               [IO.File]::WriteAllText("$dest\diff.txt", ($diffs -join "`n"))
