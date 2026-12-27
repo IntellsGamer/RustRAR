@@ -3060,13 +3060,20 @@ fn toolbar_button(
         egui::pos2(rect.min.x + 5.0, rect.min.y + 3.0),
         egui::pos2(rect.max.x - 5.0, rect.min.y + 50.0),
     );
+    let dark = ui.visuals().dark_mode;
     let tile_fill = if enabled && resp.hovered() {
-        HOVER_BG
+        if dark { DARK_HOVER } else { HOVER_BG }
+    } else if dark {
+        DARK_BG
     } else {
         egui::Color32::WHITE
     };
     painter.rect_filled(tile, 12.0, tile_fill);
-    painter.rect_stroke(tile, 12.0, egui::Stroke::new(1.0_f32, CHROME_LINE));
+    painter.rect_stroke(
+        tile,
+        12.0,
+        egui::Stroke::new(1.0_f32, if dark { DARK_LINE } else { CHROME_LINE }),
+    );
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.center().x, rect.min.y + 27.0),
         egui::vec2(46.0, 35.0),
@@ -3080,7 +3087,13 @@ fn toolbar_button(
             egui::Color32::WHITE,
         );
     }
-    let color = if enabled { TEXT } else { egui::Color32::from_rgb(0x6D, 0x6D, 0x6D) };
+    let color = if enabled {
+        if dark { DARK_TEXT } else { TEXT }
+    } else if dark {
+        egui::Color32::from_rgb(0x9A, 0x9A, 0x9A)
+    } else {
+        egui::Color32::from_rgb(0x6D, 0x6D, 0x6D)
+    };
     painter.text(
         egui::pos2(rect.center().x, rect.max.y - 8.0),
         egui::Align2::CENTER_CENTER,
@@ -3699,7 +3712,11 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 if hovering {
                     ui.colored_label(
-                        if self.dark_theme { DARK_SELECT } else { SELECT_BG },
+                        if self.dark_theme {
+                            egui::Color32::from_rgb(0xA8, 0xC7, 0xFA)
+                        } else {
+                            egui::Color32::from_rgb(0x0B, 0x57, 0xD0)
+                        },
                         "Drop to open archive, or create a new one from these files",
                     );
                 }
