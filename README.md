@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.2-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.3-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -53,9 +53,9 @@ smaller files than the original in **every single test case**.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.2-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.2/RustRAR-10.8.2-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.2-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.2/RustRAR-10.8.2-Portable.zip) |
-| **Source** | [RustRAR-10.8.2-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.2/RustRAR-10.8.2-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.3-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.3/RustRAR-10.8.3-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.3-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.3/RustRAR-10.8.3-Portable.zip) |
+| **Source** | [RustRAR-10.8.3-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.3/RustRAR-10.8.3-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -405,4 +405,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.2.
+Version 10.8.3.

@@ -3897,7 +3897,9 @@ impl App {
             }
             // Button: icon plus label underneath (no TBSTYLE_LIST).
             let bw = iw + scale(16, self.dpi);
-            let bh = ih + scale(28, self.dpi);
+            // +8 over the label strip: dark-mode label redraw fills
+            // the bottom 24px and must not reach the icon.
+            let bh = ih + scale(36, self.dpi);
             send(
                 self.toolbar,
                 TB_SETBUTTONSIZE,
@@ -6777,7 +6779,11 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                             // higher than our redraw, so a 16px fill
                             // left the black original peeking above
                             // (duplicated offset text in dark mode).
-                            let text_h = scale(28, (*app).dpi);
+                            // 28px reached into the icon and chopped
+                            // its bottom; the button now carries 8px
+                            // extra height, so 24px covers the label
+                            // and stays clear of the artwork.
+                            let text_h = scale(24, (*app).dpi);
                             let area = RECT {
                                 left: cd.rc.left,
                                 top: cd.rc.bottom - text_h,
