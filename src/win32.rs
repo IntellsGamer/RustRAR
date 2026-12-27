@@ -4240,7 +4240,7 @@ impl App {
             };
             let (_, ih) = toolbar_icon_px(size_set);
             let show_labels = extra_get("toolbar_labels").as_deref() != Some("0");
-            let toolbar_h = ih + scale(if show_labels { 28 } else { 12 }, dpi);
+            let toolbar_h = ih + scale(if show_labels { 38 } else { 12 }, dpi);
             let addr_h = scale(28, dpi);
             let status_h = scale(22, dpi);
             let _ = MoveWindow(self.toolbar, 0, 0, w, toolbar_h, true);
