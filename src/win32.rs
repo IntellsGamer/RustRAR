@@ -8620,15 +8620,8 @@ fn dlg_create_controls(state: *mut DlgState) {
                 let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
             }
             if matches!(c.kind, CtlKind::Progress) {
-                // Native Win32 themed progress bar, no custom paint.
-                #[link(name = "uxtheme")]
-                extern "system" {
-                    fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
-                }
-                if dark_theme() {
-                    let theme = wide("DarkMode_Explorer");
-                    let _ = SetWindowTheme(child, theme.as_ptr(), std::ptr::null());
-                }
+                // Native Win32 themed progress bar, no custom paint,
+                // default theme (DarkMode_Explorer fill is invisible).
                 send(child, 0x0410, 1, 0); // PBM_SETSTATE PBST_NORMAL
                 send(child, 0x0406, 0, 100 << 16); // PBM_SETRANGE 0..100
             }
