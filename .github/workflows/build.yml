@@ -370,7 +370,7 @@ jobs:
           Start-Sleep -Seconds 12
           Save-Shot 'gui-dark-main'
           $main = $proc.MainWindowHandle
-          foreach ($d in @(@('gui-dark-add', 9101), @('gui-dark-settings', 1070), @('gui-dark-extract', 9107))) {
+          foreach ($d in @(@('gui-dark-add', 9101), @('gui-dark-password', 9102), @('gui-dark-extract', 9107), @('gui-dark-error', 9103), @('gui-dark-warning', 9104), @('gui-dark-log', 9105), @('gui-dark-info', 9109), @('gui-dark-settings', 1070), @('gui-dark-find', 9108), @('gui-dark-wizard', 1040), @('gui-dark-menu', 9110), @('gui-dark-progress', 9106))) {
             if ($proc.HasExited) { throw "dark GUI exited before $($d[0])" }
             [WinMsg]::SetForegroundWindow($main) | Out-Null
             [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero) | Out-Null
@@ -398,6 +398,15 @@ jobs:
           Save-Shot 'explorer-context-menu'
           if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
             throw 'Explorer died opening the context menu'
+          }
+          # Expand the RustRAR cascade by its mnemonic and capture
+          # the submenu too (Open / Extract files / Extract here /
+          # Extract to folder).
+          [System.Windows.Forms.SendKeys]::SendWait('r')
+          Start-Sleep -Seconds 3
+          Save-Shot 'explorer-context-menu-rustrar'
+          if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
+            throw 'Explorer died expanding the RustRAR cascade'
           }
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
           Start-Sleep -Seconds 1
