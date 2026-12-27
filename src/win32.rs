@@ -8092,7 +8092,7 @@ fn run_dialog_inner(
             let _ = SetTimer(hwnd, 77, 250, 0);
             for bar in [9007, 9012] {
                 if let Some(h) = (*state_ptr).controls.get(&bar) {
-                    send(*h, 0x0406, 0, 100 << 16); // PBM_SETRANGE 0..100
+                    send(*h, 0x0406, 0, 100); // PBM_SETRANGE32 0..100
                     send(*h, 0x0402, 0, 0); // PBM_SETPOS
                 }
             }
@@ -8649,7 +8649,7 @@ fn dlg_create_controls(state: *mut DlgState) {
                 // Native Win32 themed progress bar, no custom paint,
                 // default theme (DarkMode_Explorer fill is invisible).
                 send(child, 0x0410, 1, 0); // PBM_SETSTATE PBST_NORMAL
-                send(child, 0x0406, 0, 100 << 16); // PBM_SETRANGE 0..100
+                send(child, 0x0406, 0, 100); // PBM_SETRANGE32 0..100
             }
             let x = du_x(c.x, dpi);
             let y = du_y(c.y + if c.tab == ALWAYS { 0 } else { origin_y }, dpi);
