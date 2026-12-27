@@ -143,12 +143,16 @@ mod imp {
     }
 
     fn shell_setting(name: &str) -> bool {
+        shell_setting_default(name, true)
+    }
+
+    fn shell_setting_default(name: &str, default: bool) -> bool {
         // HKCU\Software\RustRAR\Shell DWORDs written by Settings.
         unsafe {
             let mut key = HKEY::default();
             let sub: Vec<u16> = "Software\\RustRAR\\Shell\0".encode_utf16().collect();
             if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut key).is_err() {
-                return true;
+                return default;
             }
             let val: Vec<u16> = name.encode_utf16().chain([0]).collect();
             let mut data = 1u32;
@@ -156,7 +160,7 @@ mod imp {
             let mut ty = REG_VALUE_TYPE::default();
             let ok = RegQueryValueExW(key, PCWSTR(val.as_ptr()), None, Some(&mut ty), Some(&mut data as *mut u32 as *mut u8), Some(&mut len)).is_ok();
             let _ = RegCloseKey(key);
-            !ok || data != 0
+            if ok { data != 0 } else { default }
         }
     }
 
@@ -282,18 +286,43 @@ mod imp {
             if self.kind == Kind::Root && !shell_setting("CascadedMenus") {
                 return Ok(ECS_HIDDEN.0 as u32);
             }
-            if self.kind != Kind::Root && !shell_setting(self.kind.setting_name()) {
+            // Add to ZIP is opt-in: the original shows one
+            // "Add to <name>" item (profile format), not both
+            // RAR and ZIP variants (Ilya, 2026-12-27: menu had
+            // too many items vs WinRAR).
+            let item_on = if self.kind == Kind::AddToZip {
+                shell_setting_default(self.kind.setting_name(), false)
+            } else {
+                shell_setting(self.kind.setting_name())
+            };
+            if self.kind != Kind::Root && !item_on {
                 return Ok(ECS_HIDDEN.0 as u32);
             }
-            if self.kind.archive_only() {
+            if self.kind != Kind::Root {
+                // Context-sensitive like the original: archive
+                // selections get open/extract/test/convert,
+                // common files/folders get add/email, mixed
+                // selections get both. Extract-each only for a
+                // group of archives. Fast call (fOkToBeSlow
+                // false): extension check only, never the 1 MiB
+                // SFX content scan per item.
                 let paths = selection_paths(array);
-                // Mixed selection: show if any archive present.
-                // Fast call (fOkToBeSlow false): extension check
-                // only, never the 1 MiB SFX content scan per item.
-                let any = paths.iter().any(|p| {
-                    if slow.as_bool() { is_archive(p) } else { is_archive_ext(p) }
-                });
-                if paths.is_empty() || !any {
+                let archive_count = paths
+                    .iter()
+                    .filter(|p| {
+                        if slow.as_bool() { is_archive(p) } else { is_archive_ext(p) }
+                    })
+                    .count();
+                if self.kind.archive_only()
+                    && (archive_count == 0
+                        || (self.kind == Kind::ExtractEach && archive_count < 2))
+                {
+                    return Ok(ECS_HIDDEN.0 as u32);
+                }
+                if !self.kind.archive_only()
+                    && !paths.is_empty()
+                    && archive_count == paths.len()
+                {
                     return Ok(ECS_HIDDEN.0 as u32);
                 }
             }

@@ -1661,11 +1661,34 @@ fn write_shell_registry_values() -> Result<(), String> {
             "0"
         }
     };
+    let item_flag = |k: &str, default_on: bool| match extra_get(k).as_deref() {
+        Some("0") => "0",
+        Some(_) => "1",
+        None => {
+            if default_on {
+                "1"
+            } else {
+                "0"
+            }
+        }
+    };
     for (name, value) in [
         ("CascadedMenus", flag("cascaded_menus")),
         ("MenuIcons", flag("menu_icons")),
         ("LegacyContextMenus", flag("legacy_context_menus")),
         ("ShellIntegration", flag("shell_integration")),
+        ("ItemExtractFiles", item_flag("ctx_extract_files", true)),
+        ("ItemExtractHere", item_flag("ctx_extract_here", true)),
+        ("ItemExtractTo", item_flag("ctx_extract_to", true)),
+        ("ItemExtractEach", item_flag("ctx_extract_each", true)),
+        ("ItemOpen", item_flag("ctx_open", true)),
+        ("ItemAddDialog", item_flag("ctx_add", true)),
+        ("ItemAddToRar", item_flag("ctx_add_rar", true)),
+        ("ItemAddToZip", item_flag("ctx_add_zip", false)),
+        ("ItemCompressRarEmail", item_flag("ctx_compress_rar_email", true)),
+        ("ItemCompressEmail", item_flag("ctx_compress_email", true)),
+        ("ItemTest", item_flag("ctx_test", true)),
+        ("ItemConvert", item_flag("ctx_convert", true)),
     ] {
         let status = std::process::Command::new("reg.exe")
             .args([
@@ -14793,30 +14816,44 @@ fn define_volume_dialog(owner: HWND) {
 fn context_items_dialog(owner: HWND) {
     // "Context menu items..." - which shell verbs are offered.
     // Persisted as ctx_* flags for the shell extension.
-    let items: [(&str, &str); 5] = [
-        ("ctx_add", "&Add to archive..."),
-        ("ctx_extract_here", "Extract &here"),
-        ("ctx_extract_to", "Extract to &folder..."),
-        ("ctx_test", "&Test archive"),
-        ("ctx_open", "&Open with RustRAR"),
+    // (key, label, default on). Add to ZIP defaults off: the
+    // original shows one "Add to <name>" item, not both formats.
+    let items: [(&str, &str, bool); 12] = [
+        ("ctx_extract_files", "Extract &files...", true),
+        ("ctx_extract_here", "Extract &here", true),
+        ("ctx_extract_to", "Extract to &folder\\", true),
+        ("ctx_extract_each", "Extract each archive to separate folder", true),
+        ("ctx_open", "&Open with RustRAR", true),
+        ("ctx_add", "&Add to archive...", true),
+        ("ctx_add_rar", "Add to <archive name>.rar", true),
+        ("ctx_add_zip", "Add to <archive name>.zip", false),
+        ("ctx_compress_rar_email", "Compress to <archive name>.rar and email", true),
+        ("ctx_compress_email", "Compress and email...", true),
+        ("ctx_test", "&Test archive", true),
+        ("ctx_convert", "Convert archive...", true),
     ];
-    let mut spec = DlgSpec::new("Context menu items", 240, 130);
+    let mut spec = DlgSpec::new("Context menu items", 280, 200);
     spec.controls = items
         .iter()
         .enumerate()
-        .map(|(i, (_, text))| check(101 + i as i32, ALWAYS, 8, 8 + 14 * i as i32, 224, text))
+        .map(|(i, (_, text, _))| check(101 + i as i32, ALWAYS, 8, 8 + 14 * i as i32, 264, text))
         .collect();
     let mut initial = DlgResult::default();
-    for (i, (key, _)) in items.iter().enumerate() {
-        initial
-            .checked
-            .insert(101 + i as i32, extra_get(key).as_deref() != Some("0"));
+    for (i, (key, _, default_on)) in items.iter().enumerate() {
+        initial.checked.insert(
+            101 + i as i32,
+            match extra_get(key).as_deref() {
+                Some("0") => false,
+                Some(_) => true,
+                None => *default_on,
+            },
+        );
     }
     if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
         let pairs: Vec<(&str, &str)> = items
             .iter()
             .enumerate()
-            .map(|(i, (key, _))| {
+            .map(|(i, (key, _, _))| {
                 (
                     *key,
                     if result.is_checked(101 + i as i32) {
