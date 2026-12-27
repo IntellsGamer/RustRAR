@@ -935,9 +935,97 @@ fn set_text(hwnd: HWND, s: &str) {
     }
 }
 fn msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> i32 {
+    // Native MessageBoxW always renders light, even with dark
+    // chrome allowed for the app (verified live: Test result in
+    // dark mode). In dark theme use our own dialog, which follows
+    // the theme; light theme keeps the native box like the
+    // original.
+    if dark_theme() {
+        if let Some(r) = dark_msg_box(owner, text, caption, style) {
+            return r;
+        }
+    }
     let t = wide(text);
     let c = wide(caption);
     unsafe { MessageBoxW(valid_owner(owner), pcw(&t), pcw(&c), MESSAGEBOX_STYLE(style)).0 }
+}
+
+/// Dark-theme message box on the dialog framework. Returns None
+/// for styles we do not model, so the caller falls back native.
+/// Esc/close maps like native: OK box -> IDOK, Yes/No -> IDNO,
+/// Yes/No/Cancel -> IDCANCEL.
+fn dark_msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> Option<i32> {
+    let buttons: &[(i32, &str)] = match style & 0xF {
+        0 => &[(IDOK, "&OK")],
+        4 => &[(IDYES, "&Yes"), (IDNO, "&No")],
+        3 => &[(IDYES, "&Yes"), (IDNO, "&No"), (IDCANCEL, "Cancel")],
+        _ => return None,
+    };
+    let esc_result = match style & 0xF {
+        0 => IDOK,
+        4 => IDNO,
+        _ => IDCANCEL,
+    };
+    // Height from wrapped lines at ~52 chars per line in 210 DU.
+    let lines: usize = text
+        .lines()
+        .map(|l| (l.chars().count() / 52).max(1) + usize::from(l.chars().count() % 52 > 0 && l.chars().count() > 52))
+        .sum::<usize>()
+        .clamp(1, 18);
+    let text_h = (lines as i32) * 9 + 4;
+    let mut spec = DlgSpec::new(caption, 226, text_h + 34);
+    spec.no_buttons = true;
+    spec.controls.push(ctl(
+        0,
+        ALWAYS,
+        CtlKind::WrapLabel,
+        8,
+        8,
+        210,
+        text_h,
+        text,
+    ));
+    let bw = 50;
+    let total = buttons.len() as i32 * bw + (buttons.len() as i32 - 1) * 6;
+    let mut x = 226 - 8 - total;
+    for (i, (id, label_text)) in buttons.iter().enumerate() {
+        // Custom ids: IDOK/IDCANCEL are intercepted by dlg_command
+        // before the callback, so offset and map back.
+        spec.controls.push(button(
+            9201 + i as i32,
+            ALWAYS,
+            x,
+            text_h + 16,
+            bw,
+            label_text,
+        ));
+        let _ = id;
+        x += bw + 6;
+    }
+    let choice = std::rc::Rc::new(std::cell::Cell::new(esc_result));
+    let choice_cb = choice.clone();
+    let ids: Vec<i32> = buttons.iter().map(|(id, _)| *id).collect();
+    let result = run_dialog(
+        owner,
+        spec,
+        DlgResult::default(),
+        HashMap::new(),
+        Some(Box::new(move |_ctx, id| {
+            if (9201..9201 + ids.len() as i32).contains(&id) {
+                choice_cb.set(ids[(id - 9201) as usize]);
+                DlgAction::CloseOk
+            } else {
+                DlgAction::Stay
+            }
+        })),
+    );
+    // Enter reaches dlg_command as IDOK and closes with a result
+    // without touching the callback: that is the default button
+    // (first), like native. Esc/close yields no result.
+    if result.is_some() && choice.get() == esc_result && buttons.len() > 1 {
+        choice.set(buttons[0].0);
+    }
+    Some(choice.get())
 }
 fn err_box(owner: HWND, text: &str) {
     msg_box(owner, text, "RustRAR", MB_OK | MB_ICONERROR);
