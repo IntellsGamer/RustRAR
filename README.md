@@ -77,7 +77,7 @@ the file-associations component. Windows 11 may still show its one-time
 
 **Main window — light**
 
-<img src="docs/images/main-light.png" alt="RustRAR main window, light theme" width="820">
+<img src="docs/images/main-light-v2.png" alt="RustRAR main window, light theme" width="820">
 
 **Archive name and parameters**
 
