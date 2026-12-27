@@ -95,7 +95,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetForegroundWindow, SetMenu, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TrackPopupMenu, UnregisterClassW,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC,
+    HICON, HMENU,
     ICONINFO,
     IDC_ARROW, MESSAGEBOX_STYLE, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SET_WINDOW_POS_FLAGS,
@@ -1265,7 +1266,7 @@ fn retheme_children(root: HWND) {
             if class == "BUTTON" {
                 let empty = wide("");
                 let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
-                let style = GetWindowLongPtrW(child, -16) as u32; // GWL_STYLE
+                let style = GetWindowLongPtrW(child, GWL_STYLE) as u32;
                 let proc = if style & 0x000F <= 1 {
                     dark_button_proc as *const () as isize
                 } else {
