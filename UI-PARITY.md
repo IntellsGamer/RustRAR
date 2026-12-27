@@ -1,12 +1,44 @@
 # UI parity map — classic archive-manager layout -> RustRAR
 
-Rule: layout and artwork match the classic original, only logic and
-function implementation is Rust, and all product names/branding text
-say RustRAR. Artwork stays as extracted; assets were extracted from
-PE resources with a written parser (pefile + custom
-MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
+Rule: layout follows the classic archive-manager conventions, logic
+and function implementation is Rust, and all product names/branding
+text say RustRAR. Layout, captions, dimensions and behavior were
+measured from the classic original for interoperability (clean-room
+style: measurements and observed behavior, no copied code).
 
-## Extracted resources (originally 379 files; assets/ now holds only the 103 referenced files, unreferenced dumps removed in 1.8.0)
+## Artwork provenance
+
+All artwork shipped in `assets/` is original to this project. The
+102 toolbar/banner PNGs were regenerated as new artwork in v10.4.0
+(2026-12-24), replacing every earlier file; the logo, small icon and
+`rustrar.ico` are likewise original. File names keep the classic
+resource-id scheme (`PNG_<id><size>_1033.png`) purely so the size
+sets stay easy to map. No extracted or third-party artwork is
+distributed. Same subjects (books, folder, clipboard, trash,
+magnifier) are functional conventions, drawn from scratch.
+
+## Current state (10.8.x)
+
+- Native Win32 GUI on Windows (`src/win32.rs`), light + dark theme;
+  egui is the non-Windows fallback only.
+- RAR creation is real: `create_rar5()` writes native RAR5 archives
+  (store + compressed, solid, volumes, recovery record). The Add
+  dialog's RAR format option creates RAR, not a ZIP payload.
+- RAR extraction/listing uses the vendored UnRAR source (see
+  `NOTICE` for its license paragraph); the encoder is an independent
+  Rust implementation and shares no code with UnRAR.
+- Screenshot verification runs in CI on every build: the Windows job
+  installs the app, captures the main window and every dialog in
+  light and dark theme, right-clicks in Explorer to capture the
+  context menu and RustRAR cascade, and uploads them as the
+  `gui-evidence/` artifact.
+
+## Historical resource survey (early development, not shipped)
+
+Early layout work surveyed the classic resource layout (menu/dialog
+template dimensions, string ids, icon id mapping). That survey
+informed the measurements below; none of those resources ship in
+the product.
 
 | Type | Count | Notes |
 |---|---|---|
@@ -25,7 +57,7 @@ MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
 | Element | Original source | Port |
 |---|---|---|
 | Menu bar | MAIN_MENU resource | Exact popups File/Commands/Tools/Favorites/Options/Help, exact captions, order, accelerators, separators, submenus (Change drive, Import and export, File list, Folder tree, Themes, Name encoding). Unimplemented items shown disabled-or-status, never removed. |
-| Toolbar | PNG ids 1003/1073/1163/1143/1043/1083/1193/1133... (48x36 set) | Original artwork embedded via include_bytes, decoded PNG -> egui texture. Default buttons Add/Extract To/Test/View/Delete/Find/Wizard/Info. Labels string table 180-199, tooltips 140-161. Button 64x58, icon 48x36, label 12px, hot #E5F3FF/#99D1FF, disabled gray tint. Icon id mapping verified visually: 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit, 106 Extract, 107 Extract To, 108 Find, 109 Info, 110 Lock, 111 Print, 112 Protect, 113 Repair, 114 View, 115 SFX, 116 Test, 117 Help, 118 VirusScan, 119 Wizard. |
+| Toolbar | PNG ids 1003/1073/1163/1143/1043/1083/1193/1133... (48x36 set) | Regenerated original artwork embedded via include_bytes, decoded PNG -> imagelist (Win32) / egui texture (fallback). Default buttons Add/Extract To/Test/View/Delete/Find/Wizard/Info. Labels string table 180-199, tooltips 140-161. Button 64x58, icon 48x36, label 12px, hot #E5F3FF/#99D1FF, disabled gray tint. Icon id mapping verified visually: 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit, 106 Extract, 107 Extract To, 108 Find, 109 Info, 110 Lock, 111 Print, 112 Protect, 113 Repair, 114 View, 115 SFX, 116 Test, 117 Help, 118 VirusScan, 119 Wizard. |
 | App/window icon | PNG 112 (130x130) | eframe viewport icon. Title "RustRAR" / "<archive> - RustRAR". |
 | Address bar | main window layout, string 170 "Up one level" | Up button + drive/archive icon + editable combo with persisted dropdown history, backslash archive path. |
 | File list columns | strings 120-132, FILELISTCOLUMNS dialog | Ten columns Name/Size/Packed/Type/Modified/Created/Accessed/Attributes/Checksum/Path, separate inside/outside sets, header drag reorder, header right-click column chooser (active set), widths/order/visibility persisted, selection/focus/scroll preserved on same-location refresh (sort/F5), thousands separators, right-aligned Size/Packed, header #F5F6F7, row 21px, selection #CCE8FF black text (Win32 ListView), white rows. |
@@ -43,26 +75,20 @@ MENUITEMTEMPLATE / DLGTEMPLATEEX / string-table parsers).
 
 ## Remaining deltas (honest)
 
-- egui rendering vs Win32: no native ListView header sort arrow, menu
-  checkmarks/radio glyphs, dialog group-box etching, or ClearType text.
-  Layout/captions/artwork match; rasterization differs.
-- Dialog positions are template-ordered and grouped, not placed at exact
-  dialog-unit coordinates (egui flow layout). Sizes approximate du*1.9.
-- Settings/Wizard pages are template-placed in the Win32 build; some
-  persisted options (shortcut creation, context-item verbs in the shell
-  DLL, MOTW/prohibited-types enforcement, viewer type variants) are not
-  yet consumed by their subsystems.
-- Add/Extract secondary tabs (Advanced/Options/Files/...) are tab strips;
-  their template controls are extracted but not all rendered.
-- File-list row icons are drawn folder/file glyphs, not shell icons;
-  RustRAR uses Explorer shell icons there, which are not in RustRAR.exe.
-- Menu items with no logic yet (Change drive list, Print, Rename, themes,
-  favorites organize, import/export) are present with exact captions and
-  report status; they do not fake success.
-- RAR format creation remains impossible (UnRAR is extraction-only);
-  Archive format RAR radio creates ZIP payload. Documented, not hidden.
-- No screenshot verification possible on headless VM (no libxkbcommon-x11);
-  visual confirmation needs the Windows build on a real desktop.
+- egui fallback (non-Windows) rendering differs from Win32: no native
+  ListView header sort arrow, menu checkmarks/radio glyphs, dialog
+  group-box etching, or ClearType text. The Windows build is native
+  Win32 and does not have these deltas.
+- Some persisted options (shortcut creation, MOTW/prohibited-types
+  enforcement, viewer type variants) are not yet consumed by their
+  subsystems.
+- File-list row icons are Explorer shell icons on Windows.
+- Menu items with no logic yet (themes, favorites organize,
+  import/export) are present with exact captions and report status;
+  they do not fake success.
+- Visual verification: CI screenshots (light + dark, every dialog,
+  Explorer context menu) on every build, plus manual review of the
+  captures before release.
 
 ## 1.1.0 native Win32
 Windows GUI is native Win32 (src/win32.rs): real menu/ToolbarWindow32/ListView/status bar, Segoe UI 9pt, shell icons, dialog-unit dialogs all tabs working, HiDPI PNG size sets. egui remains non-Windows fallback only. Wine+Xvfb screenshot-verified main window, Extract dialog, Add dialog (screenshots in workspace rustrar-rust/screenshots). RAR5 store writer creates real .rar. CLI ch/cw/m/rc/rr/rv/la/va/lb/lt/vb/vt/s/i and switches -mt/-kb/-z/-t/-u/-rr/-sfx/-y/-r/@list/-v units implemented; -hp refuses false header-encryption guarantees.
