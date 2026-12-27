@@ -153,11 +153,12 @@ jobs:
           }
           [IO.File]::WriteAllText("$corpus\natural.txt", $nat.ToString())
           Write-Host "natural.txt words=$wordCount bytes=$($nat.Length)"
-          # Small known-plaintext PPMd probe: 1000 chars is
-          # just above the observed PPMd selection threshold,
-          # so header/model bugs can be pinned on a tiny stream
-          # instead of the full natural corpus.
-          $ppmdSmall = $nat.ToString().Substring(0, 1000)
+          # Small known-plaintext PPMd probe: 5000 chars.
+          # At 1000 chars PPMd was not selected (ppmd=731
+          # lz=731), so use a larger slice that clears the
+          # selection threshold while staying tiny enough to
+          # pin header/model bugs against known plaintext.
+          $ppmdSmall = $nat.ToString().Substring(0, 5000)
           [IO.File]::WriteAllText("$corpus\ppmd-small.txt", $ppmdSmall)
           Write-Host "ppmd-small.txt chars=$($ppmdSmall.Length)"
           $w = Join-Path $env:RUNNER_TEMP 'oracle'
