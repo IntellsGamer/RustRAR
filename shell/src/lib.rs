@@ -2065,7 +2065,7 @@ mod imp {
                     // lParam points at the PROPSHEETPAGEW copy.
                     let page = &*(lparam.0 as *const PROPSHEETPAGEW);
                     let data = &*(page.lParam.0 as *const PropPageData);
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, page.lParam.0);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, page.lParam.0 as _);
                     let font = SendMessageW(hwnd, 0x0031, WPARAM(0), LPARAM(0)).0; // WM_GETFONT
                     match data.kind {
                         PageKind::Comment => {
