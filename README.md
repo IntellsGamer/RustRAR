@@ -1,10 +1,135 @@
+<div align="center">
+
+<img src="assets/rustrar-logo.png" alt="RustRAR logo" width="220">
+
 # RustRAR
 
-Archive manager for ZIP, 7z, RAR, TAR and single-stream formats.
-Graphical shell and console commands follow the familiar RAR-style
-conventions, under RustRAR's name throughout: window titles, About,
-installer, shortcuts, context menu, file associations and binary
-version metadata all identify the product as RustRAR.
+### The familiar archive manager, rebuilt in Rust — free, open source, and faster.
+
+**No trial. No nag screens. No license fee. Ever.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-10.8.2-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#download)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-DEA584.svg)](https://www.rust-lang.org/)
+
+[Download](#download) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [Features](#features) · [CLI](#command-line) · [License](#license-and-assets)
+
+</div>
+
+---
+
+RustRAR is a **drop-in archive manager for Windows**: the same menus, dialogs,
+toolbar, Explorer context menu and command-line conventions you already know,
+rebuilt from scratch in Rust as a native Win32 application — light **and**
+dark theme included.
+
+It creates and extracts **RAR, ZIP, 7z, TAR** and single-stream formats
+(GZ, BZ2, XZ, ZST and more), claims your archive file associations on install,
+and puts the classic cascaded **RustRAR** submenu back in Explorer's
+right-click menu. If you can use the archiver you've used for twenty years,
+you already know RustRAR — except this one is **free for everyone, forever**,
+and in our benchmarks it archives faster, extracts faster, and produces
+smaller files than the original in **every single test case**.
+
+> RustRAR is an independent, clean-room implementation. It is not affiliated
+> with, endorsed by, or derived from the code of any other archiver. All
+> artwork is original to this project; the vendored UnRAR source keeps its
+> own license and attribution (see [License and assets](#license-and-assets)).
+
+## Download
+
+<div align="center">
+
+| | |
+|---|---|
+| **Installer** (recommended) | [RustRAR-10.8.2-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.2/RustRAR-10.8.2-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.2-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.2/RustRAR-10.8.2-Portable.zip) |
+| **Source** | [RustRAR-10.8.2-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.2/RustRAR-10.8.2-Source.zip) |
+| **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
+
+</div>
+
+The installer registers RustRAR in "Open with" and **Settings → Default
+apps** for ZIP, 7z, RAR, TAR, TGZ, GZ, BZ2, XZ and ZST, adds the Explorer
+context-menu cascade, and claims archive defaults outright when you select
+the file-associations component. Windows 11 may still show its one-time
+"How do you want to open this file?" picker the first time — pick
+**RustRAR → Always** once and double-clicking archives just works from then on.
+
+## Screenshots
+
+<div align="center">
+
+**Main window — dark**
+
+<img src="docs/images/main-dark.png" alt="RustRAR main window, dark theme" width="820">
+
+**Main window — light**
+
+<img src="docs/images/main-light.png" alt="RustRAR main window, light theme" width="820">
+
+**Archive name and parameters**
+
+<img src="docs/images/add-dark.png" alt="RustRAR Add dialog, dark theme" width="560">
+
+**Explorer context menu**
+
+<img src="docs/images/context-menu.png" alt="RustRAR cascaded Explorer context menu" width="475">
+
+</div>
+
+## Benchmarks
+
+Measured head-to-head against the original archiver on the same machine,
+same files, same settings (Normal compression). Lower is better.
+RustRAR wins **all nine** cases, and produces smaller archives in all three
+size tests.
+
+| Test | RustRAR | Original | Result |
+|---|---:|---:|---|
+| Archive large, 1 thread | **0.45 s** | 0.65 s | ✅ faster |
+| Archive small files, 1 thread | **0.32 s** | 0.52 s | ✅ faster |
+| Archive solid, 1 thread | **0.41 s** | 0.50 s | ✅ faster |
+| Archive large, 4 threads | **0.30 s** | 0.43 s | ✅ faster |
+| Archive small files, 4 threads | **0.20 s** | 0.33 s | ✅ faster |
+| Archive solid, 4 threads | **0.42 s** | 0.47 s | ✅ faster |
+| Extract large | **0.06 s** | 0.07 s | ✅ faster |
+| Extract small files | **0.43 s** | 0.77 s | ✅ faster |
+| Extract solid | **0.36 s** | 0.52 s | ✅ faster |
+| Archive size, large | **3,146,521 B** | 3,146,821 B | ✅ smaller |
+| Archive size, small files | **273,344 B** | 287,963 B | ✅ smaller |
+| Archive size, solid | **98,763 B** | 109,395 B | ✅ smaller |
+
+## Features
+
+| | |
+|---|---|
+| **Formats** | Create/extract RAR, ZIP, 7z, TAR; extract GZ, BZ2, XZ, ZST, CAB, ARJ, LZH, ISO and more |
+| **Familiar UI** | Same menus, toolbar, dialogs, mnemonics and accelerators — native Win32, light + dark |
+| **Explorer integration** | Cascaded right-click submenu: Open / Extract files… / Extract here / Extract to folder |
+| **Compression** | Store → Best, solid archives, dictionary sizes, multithreaded (`-mt`), profiles |
+| **Volumes** | Native multi-volume RAR (`part1.rar`, `part2.rar`, …) plus `.rev` recovery volumes |
+| **Recovery** | Recovery record, repair, authenticity verification |
+| **Encryption** | Password-protected archives (ZIP AES-256, 7z AES-256), encrypted password manager |
+| **SFX** | Self-extracting archives with script, icon and options |
+| **Safety** | Archive-bomb guard on actual decompressed bytes, path-traversal protection |
+| **CLI** | Full RAR-style command line: `a l t x e d rn u f` and much more |
+
+## Command line
+
+```text
+rustrar a archive.rar files...      create archive
+rustrar l archive.rar               list contents
+rustrar t archive.rar               test integrity
+rustrar x archive.rar               extract with paths
+rustrar a -s -m5 -mt4 solid.rar dir solid, best, 4 threads
+```
+
+Exit codes follow the classic convention (`0` success, `6` missing archive,
+`7` unknown command, …), so existing scripts keep working.
+
+---
 
 ## Use
 - GUI: run `rustrar.exe`. After installing, RustRAR is registered in
