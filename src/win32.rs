@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Gdi::{
     ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor,
     UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLOR_BTNFACE, COLOR_GRAYTEXT,
     COLOR_WINDOWTEXT,
-    DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HPEN, PAINTSTRUCT, TRANSPARENT,
+    DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
@@ -6215,15 +6215,70 @@ unsafe extern "system" fn progress_subclass_proc(
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let track: u32 = if dark_theme() { 0x0067_6767 } else { 0x00E6_E6E6 };
-        let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(track) as *mut c_void));
-        // PBM_GETPOS = WM_USER+8; range is 0..100.
-        let pos = send(hwnd, 0x0408, 0, 0).clamp(0, 100);
-        if pos > 0 {
-            let mut fill = rc;
-            fill.right = rc.left + (rc.right - rc.left) * pos as i32 / 100;
-            // Green #06B025 (COLORREF 0x00BBGGRR).
-            let _ = FillRect(hdc, &fill, HBRUSH(solid_brush(0x0025_B006) as *mut c_void));
+        // Modern bar: dialog-face background, rounded track with a
+        // hairline border, two-tone green fill. The old flat square
+        // fill on a full-bleed grey track read as Windows XP.
+        let dark = dark_theme();
+        let face: u32 = if dark { DARK_DLG } else { 0x00F0_F0F0 };
+        let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(face) as *mut c_void));
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> i32;
+            fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+        }
+        let track: u32 = if dark { 0x003A_3A3A } else { 0x00E6_E6E6 };
+        let border: u32 = if dark { 0x0055_5555 } else { 0x00C8_C8C8 };
+        let radius = (rc.bottom - rc.top).min(8);
+        unsafe {
+            let pen = CreatePen(0, 1, border);
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen));
+            let old_brush = SelectObject(
+                hdc,
+                HGDIOBJ(solid_brush(track) as *mut c_void),
+            );
+            RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+            // PBM_GETPOS = WM_USER+8; range is 0..100.
+            let pos = send(hwnd, 0x0408, 0, 0).clamp(0, 100);
+            if pos > 0 {
+                let fw = ((rc.right - rc.left - 2) * pos as i32 / 100).max(radius);
+                let green_pen = CreatePen(0, 1, 0x0025_B006);
+                SelectObject(hdc, HGDIOBJ(green_pen));
+                SelectObject(
+                    hdc,
+                    HGDIOBJ(solid_brush(0x0025_B006) as *mut c_void),
+                );
+                RoundRect(
+                    hdc,
+                    rc.left + 1,
+                    rc.top + 1,
+                    rc.left + 1 + fw,
+                    rc.bottom - 1,
+                    radius,
+                    radius,
+                );
+                // Top sheen half, lighter green.
+                SelectObject(
+                    hdc,
+                    HGDIOBJ(solid_brush(0x0040_C828) as *mut c_void),
+                );
+                let sheen = RECT {
+                    left: rc.left + 2,
+                    top: rc.top + 2,
+                    right: rc.left + fw - 1,
+                    bottom: rc.top + (rc.bottom - rc.top) / 2,
+                };
+                if sheen.right > sheen.left {
+                    let _ = FillRect(
+                        hdc,
+                        &sheen,
+                        HBRUSH(solid_brush(0x0040_C828) as *mut c_void),
+                    );
+                }
+                DeleteObject(HGDIOBJ(green_pen));
+            }
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+            DeleteObject(HGDIOBJ(pen));
         }
         let _ = EndPaint(hwnd, &ps);
         return LRESULT(0);
