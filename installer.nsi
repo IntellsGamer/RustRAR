@@ -47,6 +47,8 @@ VIAddVersionKey "FileDescription" "RustRAR Setup"
 VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 RustRAR contributors"
 VIAddVersionKey "OriginalFilename" "RustRAR-Setup.exe"
 
+LicenseData "LICENSE"
+Page license
 Page components
 Page directory
 Page instfiles
@@ -193,6 +195,8 @@ Section "File associations" SecAssoc
 SectionEnd
 Section "Explorer context menu" SecShell
 SectionEnd
+Section "Send to shortcut" SecSendTo
+SectionEnd
 
 Section "RustRAR" SecMain
   SectionIn RO
@@ -266,6 +270,11 @@ Section "RustRAR" SecMain
   StrCmp $0 0 skip_desktop
   CreateShortcut "$DESKTOP\RustRAR.lnk" "$INSTDIR\rustrar.exe" "" "$INSTDIR\rustrar.exe" 0 SW_SHOWNORMAL "" "RustRAR archive manager"
   skip_desktop:
+  SectionGetFlags ${SecSendTo} $0
+  IntOp $0 $0 & 1
+  StrCmp $0 0 skip_sendto
+  CreateShortcut "$APPDATA\Microsoft\Windows\SendTo\RustRAR.lnk" "$INSTDIR\rustrar.exe" "" "$INSTDIR\rustrar.exe" 0 SW_SHOWNORMAL "" "Add to archive with RustRAR"
+  skip_sendto:
 
   ; Cascading Explorer menu (IExplorerCommand in RustRARExt.dll).
   WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "" "RustRAR Explorer Command"
@@ -387,6 +396,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\RustRAR\Uninstall RustRAR.lnk"
   RMDir "$SMPROGRAMS\RustRAR"
   Delete "$DESKTOP\RustRAR.lnk"
+  Delete "$APPDATA\Microsoft\Windows\SendTo\RustRAR.lnk"
 
   ; Archive extensions: exact inverse of install, including clearing
   ; a default ProgId that points at RustRAR.Archive and removing the
