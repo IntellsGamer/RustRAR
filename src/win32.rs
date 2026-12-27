@@ -16413,32 +16413,37 @@ fn about_dialog(app: *mut App) {
     }
 }
 fn help_dialog(owner: HWND) {
-    let text = [
-        "RustRAR help topics",
-        "",
-        "Open archive (Ctrl+O) - open an archive file and show its contents.",
-        "Add files to archive (Alt+A) - pack files into a new or existing archive.",
-        "Extract to a specified folder (Alt+E) - unpack with destination and overwrite options.",
-        "Extract without confirmation (Alt+W) - unpack next to the archive.",
-        "Test archived files (Alt+T) - verify archive integrity.",
-        "View file (F3 / Alt+V) - open the selected file.",
-        "Delete files (Del), Rename file (F2), Print file (Ctrl+I).",
-        "Find files (F3) - find by name mask, string or hexadecimal search in files and archives.",
-        "Show information (Alt+I) - archive, comment, file, options and SFX pages.",
-        "Select group (Numpad +), Deselect group (Numpad -), Invert selection (Numpad *).",
-        "Flat folders view (Ctrl+H) - show all files without folders.",
-        "Set default password (Ctrl+P) - password for encrypted archives.",
-        "Protect archive from damage (Alt+P) - add a recovery record.",
-        "Repair archive (Alt+R) - rebuild a damaged archive.",
-        "Convert archives (Alt+Q), Convert archive to SFX (Alt+X).",
-        "Scan archive for viruses (Alt+D) - uses the scan command from Settings > Security.",
-        "Settings (Ctrl+S) - compression, paths, viewer, integration, security.",
-        "Favorites (Ctrl+F) - remember archives for quick opening.",
-        "Wizard - create or extract an archive step by step.",
-    ]
-    .join("\r\n");
-    let mut spec = DlgSpec::new("Help topics", 400, 280);
+    // Topic list + text pane (own wording). F1/Help buttons
+    // open here; per-dialog topics share this table.
+    const TOPICS: &[(&str, &str)] = &[
+        ("Getting started", "RustRAR opens RAR, ZIP, 7z and many other archives, and creates RAR and ZIP archives.\r\n\r\nOpen archive: Ctrl+O. Add files: Alt+A. Extract: Alt+E. Test: Alt+T."),
+        ("Creating archives", "Add files to archive (Alt+A) packs files into a new or existing archive.\r\n\r\nChoose format, compression level, dictionary size, solid archiving, volumes, password and recovery record in the Add dialog. Normal level is the default."),
+        ("Extracting archives", "Extract to a specified folder (Alt+E) unpacks with destination and overwrite options.\r\n\r\nExtract without confirmation (Alt+W) unpacks next to the archive. Keep broken files, absolute paths and update modes are in the Extract dialog."),
+        ("Testing archives", "Test archived files (Alt+T) verifies archive integrity without extracting.\r\n\r\nErrors name the damaged file and volume when known."),
+        ("Viewing and editing", "View file (F3 / Alt+V), Delete (Del), Rename (F2), Print (Ctrl+I).\r\n\r\nFiles opened from an archive can be edited and updated back when the editor closes."),
+        ("Finding files", "Find files searches by name mask, text string or hexadecimal pattern in folders and archives."),
+        ("Archive information", "Show information (Alt+I): archive, comment, file, options and SFX pages, including dictionary size, recovery record, lock and encryption state."),
+        ("Selecting files", "Select group (Numpad +), Deselect group (Numpad -), Invert selection (Numpad *). Flat folders view: Ctrl+H."),
+        ("Passwords", "Set default password (Ctrl+P) for encrypted archives. Encrypt file names hides the file list until the password is entered."),
+        ("Recovery record", "Protect archive from damage (Alt+P) adds a recovery record. Repair archive (Alt+R) rebuilds a damaged archive using it."),
+        ("Converting archives", "Convert archives (Alt+Q) changes format or options. Convert to SFX (Alt+X) makes a self-extracting archive."),
+        ("Volumes", "Split to volumes by size in the Add dialog. Extraction asks for the next volume when needed; -v sets the size on the command line."),
+        ("Solid archives", "Solid archiving treats files as one stream: smaller archives, slower random access. Best for many similar files."),
+        ("Dictionary size", "Larger dictionaries find matches further back. -md sets the size (128 KB to 1 GB used; larger requests declare the cap). Extraction can refuse oversized dictionaries with -mdx."),
+        ("Compression levels", "Store, Fastest, Fast, Normal, Good, Best. Normal is the default. Higher levels search harder for matches."),
+        ("Profiles", "Compression profiles remember Add dialog settings. A profile can also appear in the Explorer context menu."),
+        ("Context menus", "Settings > Integration chooses cascaded or flat Explorer menus and which items appear. Test and Convert are off by default. Single archives show extraction items; groups also show archiving items."),
+        ("Settings", "Settings (Ctrl+S): general, compression, paths, file list, viewer, security and integration pages."),
+        ("Favorites", "Favorites (Ctrl+F) remember archives and folders for quick opening."),
+        ("Wizard", "The Wizard creates or extracts an archive step by step."),
+        ("Command line", "a add, x extract with paths, e extract flat, t test, l list, v verbose list, d delete, u update, f freshen, c comment, k lock, rr recovery record, s convert to SFX, cw write comment.\r\n\r\nSwitches include -r recurse, -ep paths, -p password, -hp encrypt names, -m level, -md dictionary, -v volumes, -s solid, -o overwrite, -y assume yes, -ts timestamps."),
+        ("Virus scan", "Scan archive for viruses (Alt+D) uses the scan command from Settings > Security."),
+        ("Benchmark", "Tools > Benchmark measures compression speed and dictionary behavior on this machine."),
+        ("Keyboard shortcuts", "Ctrl+O open, Alt+A add, Alt+E extract, Alt+W extract here, Alt+T test, Alt+I information, Ctrl+P password, Ctrl+S settings, Ctrl+F favorites, F3 view/find, F2 rename, Del delete."),
+    ];
+    let mut spec = DlgSpec::new("Help topics", 460, 300);
     spec.controls = vec![
+        ctl(103, ALWAYS, CtlKind::ListBox { multi: false }, 8, 8, 150, 240, ""),
         ctl(
             101,
             ALWAYS,
@@ -16447,25 +16452,39 @@ fn help_dialog(owner: HWND) {
                 multiline: true,
                 readonly: true,
             },
+            166,
             8,
-            8,
-            384,
-            220,
+            286,
+            240,
             "",
         ),
-        button(102, ALWAYS, 8, 234, 90, "Home page"),
+        button(102, ALWAYS, 8, 256, 90, "Home page"),
     ];
     spec.ok_text = "Close";
     spec.cancel_text = None;
     let mut initial = DlgResult::default();
-    initial.text.insert(101, text);
+    initial.text.insert(101, TOPICS[0].1.into());
+    let mut lists: HashMap<i32, Vec<String>> = HashMap::new();
+    lists.insert(
+        103,
+        TOPICS.iter().map(|(name, _)| name.to_string()).collect(),
+    );
     let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
         if id == 102 {
             let _ = shell_open_url(ctx.hwnd, "https://github.com/IntellsGamer/RustRAR/issues");
+        } else if id == 103 {
+            if let Some(h) = ctx.controls.get(&103) {
+                let sel = send(*h, 0x0188, 0, 0); // LB_GETCURSEL
+                if sel >= 0 {
+                    if let Some((_, text)) = TOPICS.get(sel as usize) {
+                        ctx.set(101, text);
+                    }
+                }
+            }
         }
         DlgAction::Stay
     });
-    let _ = run_dialog(owner, spec, initial, HashMap::new(), Some(callback));
+    let _ = run_dialog(owner, spec, initial, lists, Some(callback));
 }
 /// profile_use sets process env itself; snapshot/restore around it,
 /// then apply the profile settings deliberately via apply_settings_env.
