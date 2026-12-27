@@ -3086,7 +3086,7 @@ pub fn shell_stem(p: &Path) -> String {
     }
     p.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
-fn unique_out(mut out: PathBuf) -> PathBuf {
+pub fn unique_out(mut out: PathBuf) -> PathBuf {
     if !out.exists() { return out; }
     let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let ext = out.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
@@ -4101,6 +4101,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "gui-extract-to" => run_gui_action("extract-to", args[1..].iter().map(PathBuf::from).collect()),
         "gui-extract-each" => run_gui_action("extract-each", args[1..].iter().map(PathBuf::from).collect()),
         "gui-add" => run_gui_action("add", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-add-to-rar" => run_gui_action("add-to-rar", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-add-to-zip" => run_gui_action("add-to-zip", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-compress-email" => run_gui_action("compress-email", args[1..].iter().map(PathBuf::from).collect()),
+        "gui-compress-rar-email" => run_gui_action("compress-rar-email", args[1..].iter().map(PathBuf::from).collect()),
         "gui-convert" => run_gui_action("convert", args[1..].iter().map(PathBuf::from).collect()),
         "gui-test" => run_gui_action("test", args[1..].iter().map(PathBuf::from).collect()),
         "bench" | "b" => { exact(0)?; bench() }
@@ -8055,7 +8059,7 @@ fn send_error_email(addr: &str, error: &str) -> io::Result<()> {
     }
 }
 
-fn send_archive_email(archive: &Path, addr: &str) -> io::Result<()> {
+pub fn send_archive_email(archive: &Path, addr: &str) -> io::Result<()> {
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let subject = format!("Archive {name}");
     let body = format!("Archive created: {}", archive.display());

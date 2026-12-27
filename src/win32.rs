@@ -3121,7 +3121,16 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
             log_line(&e);
         }
         (*app_ptr).apply_theme_colors();
-        let shell_extract = matches!(action, "extract-here" | "extract-to" | "extract-each");
+        let shell_extract = matches!(
+            action,
+            "extract-here"
+                | "extract-to"
+                | "extract-each"
+                | "add-to-rar"
+                | "add-to-zip"
+                | "compress-email"
+                | "compress-rar-email"
+        );
         if let Some(path) = initial {
             if !shell_extract {
                 open_archive(app_ptr, path);
@@ -3165,6 +3174,52 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
                                 .map_err(|e| e.to_string())
                         },
                     );
+                    if let Some(Err(e)) = outcome {
+                        err_box(HWND::default(), &e);
+                    }
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+            // Original Add to name.rar/zip + Compress and email:
+            // progress dialog only, no main window, no dialog.
+            "add-to-rar" | "add-to-zip" | "compress-email" | "compress-rar-email" => {
+                if let Some(first) = files.first() {
+                    let ext = if action.contains("rar") { "rar" } else { "zip" };
+                    let stem = if first.is_dir() {
+                        first
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        crate::shell_stem(first)
+                    };
+                    let parent = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                    let out = crate::unique_out(parent.join(format!("{stem}.{ext}")));
+                    let inputs: Vec<String> =
+                        files.iter().map(|f| f.display().to_string()).collect();
+                    let email = action.contains("email");
+                    let title = format!(
+                        "Creating archive {}",
+                        out.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                    let outcome = run_worker(HWND::default(), &title, move |_cancel| {
+                        crate::progress_begin(0, "Creating");
+                        let r = if ext == "rar" {
+                            crate::create_archive(&out, &inputs)
+                        } else {
+                            crate::create_zip(&out, &inputs)
+                        };
+                        r.and_then(|_| {
+                            if email {
+                                crate::send_archive_email(&out, "")
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map(|_| String::new())
+                        .map_err(|e| e.to_string())
+                    });
                     if let Some(Err(e)) = outcome {
                         err_box(HWND::default(), &e);
                     }
