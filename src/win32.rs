@@ -1173,7 +1173,24 @@ fn extra_flag(key: &str) -> bool {
 fn extra_flag_default_on(key: &str) -> bool {
     extra_get(key).as_deref() != Some("0")
 }
+fn high_contrast() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut u8, winini: u32) -> i32;
+    }
+    // HIGHCONTRASTW { cbSize, dwFlags, lpszDefaultScheme }
+    let mut hc = [0u8; 24];
+    hc[0..4].copy_from_slice(&24u32.to_ne_bytes());
+    let ok = unsafe { SystemParametersInfoW(0x0042, 24, hc.as_mut_ptr(), 0) };
+    ok != 0 && u32::from_ne_bytes(hc[4..8].try_into().unwrap()) & 1 != 0 // HCF_HIGHCONTRASTON
+}
+
 fn dark_theme() -> bool {
+    // High Contrast: system colors must win; custom dark
+    // palettes can make text invisible (audit 2026-12-27).
+    if high_contrast() {
+        return false;
+    }
     if let Ok(v) = std::env::var("RUSTRAR_THEME") {
         if v == "dark" {
             return true;
@@ -8784,34 +8801,16 @@ fn dlg_command(state: *mut DlgState, id: i32, notify: u32) {
                 }
             }
             9014 if (*state).worker_cancel.is_some() => {
-                // Pause/Resume worker thread.
-                #[link(name = "kernel32")]
-                extern "system" {
-                    fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
-                    fn SuspendThread(h: isize) -> u32;
-                    fn ResumeThread(h: isize) -> u32;
-                    fn CloseHandle(h: isize) -> i32;
-                }
-                let tid = (*state).worker_tid.lock().map(|t| *t).unwrap_or(0);
-                if tid != 0 {
-                    let h = OpenThread(0x0002, 0, tid); // THREAD_SUSPEND_RESUME
-                    if h != 0 {
-                        if (*state).worker_paused {
-                            ResumeThread(h);
-                            (*state).worker_paused = false;
-                        } else {
-                            SuspendThread(h);
-                            (*state).worker_paused = true;
-                        }
-                        CloseHandle(h);
-                        let ctx = DlgCtx {
-                            hwnd: (*state).hwnd,
-                            controls: (*state).controls.clone(),
-                        };
-                        ctx.set(9014, if (*state).worker_paused { "&Resume" } else { "&Pause" });
-                        ctx.set(9004, if (*state).worker_paused { "paused" } else { "working" });
-                    }
-                }
+                // Cooperative pause: all worker threads wait at
+                // check_cancel; cancel clears it and aborts.
+                (*state).worker_paused = !(*state).worker_paused;
+                crate::set_paused((*state).worker_paused);
+                let ctx = DlgCtx {
+                    hwnd: (*state).hwnd,
+                    controls: (*state).controls.clone(),
+                };
+                ctx.set(9014, if (*state).worker_paused { "&Resume" } else { "&Pause" });
+                ctx.set(9004, if (*state).worker_paused { "paused" } else { "working" });
             }
             9015 if (*state).worker_cancel.is_some() => {
                 // Mode...: compression settings dialog.

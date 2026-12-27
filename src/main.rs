@@ -627,7 +627,16 @@ static CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static PASSWORD_STORE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+static PAUSE_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_paused(paused: bool) {
+    PAUSE_REQUESTED.store(paused, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn request_cancel() {
+    // Cancel wakes paused workers so they can abort.
+    PAUSE_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
     CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -682,6 +691,15 @@ pub fn progress_percent(done: u64, total: u64) -> u64 {
 }
 
 pub fn check_cancel() -> io::Result<()> {
+    // Cooperative pause: every worker/child thread polling
+    // here waits; cancel clears pause and aborts. Replaces
+    // SuspendThread (partial under -mt, cancel-while-paused
+    // hang, frozen locks).
+    while PAUSE_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
+        && !cancel_requested()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     if cancel_requested() {
         Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
     } else {
