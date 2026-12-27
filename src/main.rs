@@ -10884,15 +10884,18 @@ fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, u
     result
 }
 
-/// Native decoder (batches 1-2: container, store, LZ) is opt-in
-/// via RUSTRAR_NATIVE_DECODE=1 and only for plain RAR5 (no SFX
-/// prefix). Default path below is unchanged when the flag is off.
+/// Native decoder (batches 1-4: container, store, LZ,
+/// encryption, multi-volume) is opt-in via
+/// RUSTRAR_NATIVE_DECODE=1 and only for plain RAR5 (no SFX
+/// prefix). Volume sets chain inside the decoder from the
+/// first volume's name. Default path below is unchanged when
+/// the flag is off.
 fn native_decode_applies(path: &Path) -> bool {
     rar5_decode::enabled() && rar5_decode::is_rar5(path)
 }
 
 fn rar_list_native(path: &Path) -> io::Result<(Vec<String>, usize)> {
-    let mut archive = rar5_decode::Archive::open(path)?;
+    let mut archive = rar5_decode::Archive::open_with_password(path, password())?;
     let mut out = Vec::new();
     let mut files = 0;
     loop {
@@ -10922,7 +10925,7 @@ fn rar_list_native(path: &Path) -> io::Result<(Vec<String>, usize)> {
 
 fn rar_test_native(path: &Path) -> io::Result<usize> {
     rar_check_complete(path)?;
-    let mut archive = rar5_decode::Archive::open(path)?;
+    let mut archive = rar5_decode::Archive::open_with_password(path, password())?;
     let mut files = 0;
     let mut seen_any = false;
     let mut stats = Stats::default();
@@ -10965,7 +10968,7 @@ fn rar_extract_native(
     seen_targets: &mut HashSet<u64>,
 ) -> io::Result<()> {
     let (link_targets, entry_times) = rar5_scan_metadata(path);
-    let mut archive = rar5_decode::Archive::open(path)?;
+    let mut archive = rar5_decode::Archive::open_with_password(path, password())?;
     let mut seen_any = false;
     loop {
         check_cancel()?;

@@ -1,15 +1,17 @@
-//! Native RAR5 decoder, batches 1-2: container parsing, listing
-//! metadata, store-method extraction, and LZ decompression for
+//! Native RAR5 decoder, batches 1-4: container parsing, listing
+//! metadata, store-method extraction, LZ decompression for
 //! compressed methods 1-5 (Huffman tables, literals, matches,
-//! repeat distances, delta/E8/E8E9/ARM filters, solid state).
+//! repeat distances, delta/E8/E8E9/ARM filters, solid state),
+//! AES-256 encryption (file data, header encryption, PBKDF2
+//! key derivation, password check, tweaked checksums), and
+//! multi-volume sets (split entries chained across volumes,
+//! solid/encrypted state persisting, missing-volume errors).
 //!
 //! Clean-room basis: our own encoder (`create_rar5`,
 //! `rar5_compress`), the published RAR5 format layout, and
 //! observed behavior. No UnRAR source was read for this module.
 //!
 //! Scope limits (explicit errors, never wrong bytes):
-//! - Encrypted entries / header encryption: not yet (batch 3).
-//! - Split/volume continuation: not yet (batch 4).
 //! - BLAKE2sp checksum verification: digest is surfaced on the
 //!   entry but not yet verified (CRC32 is verified).
 //! - Original-created archives may use block splits, table
@@ -23,6 +25,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 
 #[cfg(test)]
 mod lz_tests {
@@ -442,11 +445,38 @@ pub struct Entry {
     pub dictionary_size: u64,
     pub host_os: u64,
     pub is_encrypted: bool,
+    /// Encryption extra record, when present.
+    pub encryption: Option<Encryption>,
     /// Header flags: data continues from previous volume (0x0008)
-    /// / in next volume (0x0010).
+    /// / in next volume (0x0010). After `next_entry` resolves a
+    /// split entry these describe the first portion only;
+    /// `portions` holds the full chain.
     pub split_before: bool,
     pub split_after: bool,
+    /// Data portions in volume order. One portion for an
+    /// unsplit entry; `packed_size` is the sum of portion
+    /// lengths. Non-final portions carry the packed-portion
+    /// checksum from their repeated header.
+    pub portions: Vec<Portion>,
     data_offset: u64,
+}
+
+/// One volume's slice of an entry's packed data.
+#[derive(Debug, Clone)]
+pub struct Portion {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub len: u64,
+    /// Packed-portion CRC32 from a non-final portion header
+    /// (the header checksum field holds the packed portion
+    /// checksum there instead of the unpacked-data CRC;
+    /// tweaked with the hash key when the encryption record
+    /// says so). None on the final portion, whose header
+    /// carries the unpacked-data checksum.
+    pub packed_crc32: Option<u32>,
+    /// Packed-portion BLAKE2sp from a non-final portion header
+    /// in hash mode. Surfaced, not yet verified.
+    pub packed_blake2sp: Option<[u8; 32]>,
 }
 
 impl Entry {
@@ -455,11 +485,326 @@ impl Entry {
     }
 }
 
+/// File-data encryption parameters from the encryption extra
+/// record (type 1): version, flags (0x0001 password check
+/// present, 0x0002 checksums tweaked with the hash key), KDF
+/// count byte (iterations = 2^kdf), salt, IV, password check.
+#[derive(Debug, Clone)]
+pub struct Encryption {
+    pub flags: u64,
+    pub kdf: u8,
+    pub salt: [u8; 16],
+    pub iv: [u8; 16],
+    pub check: Option<[u8; 12]>,
+}
+
+/// Derived keys for one (salt, kdf) pair: AES key, hash key for
+/// tweaked checksums, password check value.
+#[derive(Clone)]
+struct Keys {
+    key: [u8; 32],
+    hash_key: [u8; 32],
+    check: [u8; 12],
+}
+
+fn wrong_password() -> io::Error {
+    bad("wrong password: password is incorrect for this archive")
+}
+
+fn password_required() -> io::Error {
+    bad("password required: this archive is encrypted")
+}
+
+/// AES-256-CBC decrypt one block in place chain.
+fn decrypt_cbc_block(
+    cipher: &aes::Aes256,
+    prev: &mut [u8; 16],
+    block: &mut [u8; 16],
+) {
+    use aes::cipher::BlockDecrypt;
+    let cipher_block = *block;
+    let mut ga = aes::cipher::generic_array::GenericArray::clone_from_slice(block);
+    cipher.decrypt_block(&mut ga);
+    for i in 0..16 {
+        block[i] = ga[i] ^ prev[i];
+    }
+    *prev = cipher_block;
+}
+
+fn aes_cipher(key: &[u8; 32]) -> aes::Aes256 {
+    use aes::cipher::KeyInit;
+    aes::Aes256::new_from_slice(key).expect("32-byte key")
+}
+
+/// Streaming AES-256-CBC decryptor over a bounded ciphertext
+/// reader. Yields the zero-padded plaintext; the caller knows
+/// the true plaintext length (store) or parses self-terminating
+/// blocks and validates the padding tail (LZ).
+struct CbcDecryptReader<R: Read> {
+    inner: R,
+    cipher: aes::Aes256,
+    prev: [u8; 16],
+    plain: [u8; 16],
+    plain_pos: usize,
+    plain_len: usize,
+    cipher_left: u64,
+}
+
+impl<R: Read> CbcDecryptReader<R> {
+    fn new(inner: R, key: &[u8; 32], iv: &[u8; 16], cipher_len: u64) -> Self {
+        CbcDecryptReader {
+            inner,
+            cipher: aes_cipher(key),
+            prev: *iv,
+            plain: [0u8; 16],
+            plain_pos: 0,
+            plain_len: 0,
+            cipher_left: cipher_len,
+        }
+    }
+}
+
+impl<R: Read> Read for CbcDecryptReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.plain_pos >= self.plain_len {
+            if self.cipher_left == 0 {
+                return Ok(0);
+            }
+            if self.cipher_left < 16 {
+                return Err(corrupt("encrypted data is not a whole number of blocks"));
+            }
+            let mut block = [0u8; 16];
+            self.inner.read_exact(&mut block)?;
+            self.cipher_left -= 16;
+            decrypt_cbc_block(&self.cipher, &mut self.prev, &mut block);
+            self.plain = block;
+            self.plain_pos = 0;
+            self.plain_len = 16;
+        }
+        let n = (self.plain_len - self.plain_pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.plain[self.plain_pos..self.plain_pos + n]);
+        self.plain_pos += n;
+        Ok(n)
+    }
+}
+
+/// Parse `name.part<digits>.rar` (case-insensitive markers):
+/// returns (prefix incl. ".part", number, digit width, suffix).
+fn parse_part_name(name: &str) -> Option<(String, u32, usize, String)> {
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".rar") {
+        return None;
+    }
+    let idx = lower.rfind(".part")?;
+    let rest = &name[idx + 5..name.len() - 4];
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((
+        name[..idx + 5].to_string(),
+        rest.parse().ok()?,
+        rest.len(),
+        name[name.len() - 4..].to_string(),
+    ))
+}
+
+/// Stem for old naming / recovery volumes: `name.rar` -> `name`,
+/// `name.part3.rar` -> `name`.
+fn volume_stem(name: &str) -> String {
+    if let Some((prefix, _, _, _)) = parse_part_name(name) {
+        return prefix[..prefix.len() - 5].to_string();
+    }
+    match name.rfind('.') {
+        Some(idx) => name[..idx].to_string(),
+        None => name.to_string(),
+    }
+}
+
+/// Candidate paths for volume `n` (>1) beside the first volume,
+/// in preference order, honouring an already-chosen scheme.
+/// Writer naming is unpadded `.partN.rar`; padded sets
+/// (`part01`..`part09`, `part10`) are tried too. A plain
+/// `name.rar` first volume may be old naming (`name.r00`) or a
+/// renamed part 1 (`name.part2.rar`); both are candidates
+/// until one exists and fixes the scheme.
+fn volume_candidates(first: &Path, n: u32, old_naming: Option<bool>) -> Vec<(PathBuf, bool)> {
+    let dir = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let name = first
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
+    let mut push = |p: PathBuf, old: bool| {
+        if !out.iter().any(|(q, _)| *q == p) {
+            out.push((p, old));
+        }
+    };
+    if let Some((prefix, _num, width, suffix)) = parse_part_name(&name) {
+        if old_naming != Some(true) {
+            push(dir.join(format!("{prefix}{n:0width$}{suffix}")), false);
+            push(dir.join(format!("{prefix}{n}{suffix}")), false);
+        }
+        return out;
+    }
+    let stem = volume_stem(&name);
+    if old_naming != Some(false) {
+        // Old naming: volume 2 is .r00, 3 is .r01, width grows.
+        push(dir.join(format!("{stem}.r{:02}", n - 2)), true);
+    }
+    if old_naming != Some(true) {
+        push(dir.join(format!("{stem}.part{n}.rar")), false);
+    }
+    out
+}
+
+/// First-volume path to name when a later part was opened.
+fn first_volume_path(first: &Path) -> PathBuf {
+    let dir = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let name = first
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some((prefix, _num, width, suffix)) = parse_part_name(&name) {
+        return dir.join(format!("{prefix}{:0width$}{suffix}", 1));
+    }
+    // Old-naming part (.r00 etc.) or plain name: first is .rar.
+    dir.join(format!("{}.rar", volume_stem(&name)))
+}
+
+/// Recovery volumes (`.rev`) beside the set, if any. Recovery
+/// itself lives outside the decoder (`rc` rebuilds missing
+/// volumes before extraction); the decoder only surfaces their
+/// presence in missing-volume errors.
+fn recovery_volumes_present(first: &Path) -> bool {
+    let dir = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let name = first
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = volume_stem(&name);
+    dir.join(format!("{stem}.part1.rev")).is_file()
+        || dir.join(format!("{stem}.rev")).is_file()
+}
+
+/// Chained reader over an entry's portions in volume order.
+/// Verifies each non-final portion's packed CRC32 as its last
+/// byte is consumed (tweaked when the encryption record says
+/// checksums are tweaked); a mismatch errors at the boundary,
+/// so no bytes from a corrupt portion's successor are emitted.
+/// The final portion is covered by the unpacked-data checksum
+/// in the extraction paths.
+struct PortionReader {
+    portions: std::vec::IntoIter<Portion>,
+    cur: Option<(File, u64, Option<u32>)>,
+    crc: Crc32,
+    hash_key: Option<[u8; 32]>,
+    name: String,
+}
+
+impl PortionReader {
+    fn new(entry: &Entry, keys: Option<&Keys>) -> PortionReader {
+        let tweaked = entry
+            .encryption
+            .as_ref()
+            .is_some_and(|e| e.flags & 0x0002 != 0);
+        PortionReader {
+            portions: entry.portions.clone().into_iter(),
+            cur: None,
+            crc: Crc32::new(),
+            hash_key: if tweaked {
+                keys.map(|k| k.hash_key)
+            } else {
+                None
+            },
+            name: entry.name_lossy(),
+        }
+    }
+
+    fn open_next(&mut self) -> io::Result<bool> {
+        match self.portions.next() {
+            None => Ok(false),
+            Some(p) => {
+                let mut file = File::open(&p.path).map_err(|e| {
+                    bad(format!(
+                        "missing volume {}: cannot open volume part for {} ({e}) (bad archive)",
+                        p.path.display(),
+                        self.name
+                    ))
+                })?;
+                file.seek(SeekFrom::Start(p.offset))?;
+                self.crc = Crc32::new();
+                self.cur = Some((file, p.len, p.packed_crc32));
+                Ok(true)
+            }
+        }
+    }
+}
+
+impl Read for PortionReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.cur.is_none() && !self.open_next()? {
+                return Ok(0);
+            }
+            let (file, left, expected) = self.cur.as_mut().unwrap();
+            if *left == 0 {
+                let expected = *expected;
+                self.cur = None;
+                if let Some(stored) = expected {
+                    let computed = match &self.hash_key {
+                        Some(key) => crate::tweak_crc32(key, self.crc.finish()),
+                        None => self.crc.finish(),
+                    };
+                    if computed != stored {
+                        return Err(bad(format!(
+                            "CRC failed for {} (packed portion checksum mismatch)",
+                            self.name
+                        )));
+                    }
+                }
+                continue;
+            }
+            let want = (*left).min(buf.len() as u64) as usize;
+            let n = file.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(corrupt("truncated volume portion data"));
+            }
+            self.crc.update(&buf[..n]);
+            *left -= n as u64;
+            return Ok(n);
+        }
+    }
+}
+
 pub struct Archive {
     file: File,
     file_len: u64,
     pos: u64,
+    /// Path of the first volume opened; volume discovery for
+    /// later parts derives from its name.
+    first_path: PathBuf,
+    /// Path of the volume currently being read.
+    cur_path: PathBuf,
+    /// Current volume number, 1-based.
+    volume: u32,
+    /// Naming scheme once a second volume has been located:
+    /// true = old naming (`name.rar`, `name.r00`, ...),
+    /// false = `.partN.rar`. None until first advance (or when
+    /// the first name already fixes the scheme).
+    old_naming: Option<bool>,
+    /// Main header seen in the current volume.
     main_seen: bool,
+    /// Any volume's main header seen (first-volume checks).
+    any_main_seen: bool,
+    /// First volume used header encryption; every later volume
+    /// must carry its own encryption header too.
+    header_encrypted: bool,
     pub archive_flags: u64,
     /// Archive comment from a CMT service block, when seen while
     /// iterating. Iteration must reach the block to populate it.
@@ -475,10 +820,27 @@ pub struct Archive {
     /// dictionary for the rest of the chain.
     pending: Option<Entry>,
     extraction_begun: bool,
+    /// Password supplied by the caller, if any. Held only for
+    /// key derivation; never logged.
+    password: Option<String>,
+    /// Header-encryption key, set after the encryption header
+    /// (type 4) password check passes. Every following block
+    /// header is IV + AES-CBC ciphertext.
+    header_key: Option<[u8; 32]>,
+    /// Derived-key cache by (salt, kdf): solid/encrypted chains
+    /// share one salt in practice, PBKDF2 is deliberately slow.
+    key_cache: Vec<([u8; 16], u8, Keys)>,
 }
 
 impl Archive {
     pub fn open(path: &Path) -> io::Result<Archive> {
+        Self::open_with_password(path, None)
+    }
+
+    pub fn open_with_password(
+        path: &Path,
+        password: Option<String>,
+    ) -> io::Result<Archive> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
         let mut sig = [0u8; 8];
@@ -491,14 +853,48 @@ impl Archive {
             file,
             file_len,
             pos: 8,
+            first_path: path.to_path_buf(),
+            cur_path: path.to_path_buf(),
+            volume: 1,
+            old_naming: None,
             main_seen: false,
+            any_main_seen: false,
+            header_encrypted: false,
             archive_flags: 0,
             comment: None,
             finished: false,
             state: DecodeState::default(),
             pending: None,
             extraction_begun: false,
+            password,
+            header_key: None,
+            key_cache: Vec::new(),
         })
+    }
+
+    /// Derive (or fetch cached) keys for a salt/kdf pair.
+    /// Password check is the caller's job: file entries check
+    /// before any plaintext is produced, the encryption header
+    /// checks before any header is decrypted.
+    fn keys_for(&mut self, salt: &[u8; 16], kdf: u8) -> io::Result<Keys> {
+        if kdf > 24 {
+            // 2^24 PBKDF2 rounds is already far beyond any real
+            // archive (encoder writes 15); a forged count must
+            // not hang extraction.
+            return Err(corrupt("encryption KDF count out of range"));
+        }
+        if let Some((_, _, keys)) = self
+            .key_cache
+            .iter()
+            .find(|(s, k, _)| s == salt && *k == kdf)
+        {
+            return Ok(keys.clone());
+        }
+        let password = self.password.as_deref().ok_or_else(password_required)?;
+        let (key, hash_key, check) = crate::rar5_keys(password, salt, kdf);
+        let keys = Keys { key, hash_key, check };
+        self.key_cache.push((*salt, kdf, keys.clone()));
+        Ok(keys)
     }
 
     pub fn is_solid_archive(&self) -> bool {
@@ -509,45 +905,64 @@ impl Archive {
         self.archive_flags & 0x0010 != 0
     }
 
+    /// Recovery record present (main flag 0x0008). The RR
+    /// service block itself is skipped during iteration;
+    /// repair lives outside the decoder.
+    pub fn has_recovery_record(&self) -> bool {
+        self.archive_flags & 0x0008 != 0
+    }
+
+    /// Current volume number (1-based) being read.
+    pub fn volume_number(&self) -> u32 {
+        self.volume
+    }
+
     fn read_exact_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(off))?;
         self.file.read_exact(buf)
     }
 
-    /// Next file entry, skipping main/service/end blocks.
-    /// Service CMT data is captured into `self.comment`.
-    /// Returns Ok(None) at the end header or at a clean EOF on a
-    /// block boundary (archives written without an end block).
+    /// Next file entry, skipping main/service/end blocks and
+    /// chaining volumes as needed. Split entries are resolved
+    /// across volumes before being handed out, so `portions`
+    /// always holds the full data chain and iteration resumes
+    /// after the final portion. Service CMT data is captured
+    /// into `self.comment`; RR/QO/AV service blocks are skipped
+    /// (split ones included). Returns Ok(None) at the final
+    /// end header or at a clean EOF on a block boundary
+    /// (archives written without an end block).
     pub fn next_entry(&mut self) -> io::Result<Option<Entry>> {
         loop {
-            if self.finished || self.pos >= self.file_len {
+            if self.finished {
+                return Ok(None);
+            }
+            if self.pos >= self.file_len {
                 self.finished = true;
                 return Ok(None);
             }
             let block = self.read_block()?;
             match block.htype {
                 1 => {
-                    if self.main_seen {
-                        return Err(corrupt("second main header"));
-                    }
-                    self.main_seen = true;
-                    let mut p = 0usize;
-                    self.archive_flags = read_vint(&block.body, &mut p)
-                        .ok_or_else(|| corrupt("main header flags"))?;
-                    // Volume-number field / locator extra: parsed
-                    // by later batches; skip the data area (main
-                    // headers carry none in practice).
+                    self.handle_main_header(&block)?;
                     self.pos = block.data_end;
                 }
                 2 | 3 => {
                     if !self.main_seen {
                         return Err(corrupt("file block before main header"));
                     }
-                    let entry = parse_file_header(&block)?;
+                    let mut entry = parse_file_header(&block)?;
                     self.pos = block.data_end;
+                    if entry.split_before {
+                        // A continuation header only ever appears
+                        // inside resolve_split; surfacing here
+                        // means a later volume was opened directly
+                        // or the set is malformed.
+                        return Err(self.need_first_volume());
+                    }
+                    self.resolve_split(&mut entry)?;
                     if block.htype == 3 {
                         if entry.name_bytes == b"CMT" {
-                            let data = self.read_data(&entry)?;
+                            let data = self.read_service_data(&entry)?;
                             self.comment =
                                 Some(String::from_utf8_lossy(&data).into_owned());
                         }
@@ -569,14 +984,29 @@ impl Archive {
                     return Ok(Some(entry));
                 }
                 4 => {
-                    return Err(bad(
-                        "password required: header-encrypted RAR5 archive \
-                         is not supported by the native decoder yet",
-                    ));
+                    if self.main_seen
+                        || self.header_key.is_some()
+                        || (self.volume > 1 && !self.header_encrypted)
+                    {
+                        return Err(corrupt("misplaced encryption header"));
+                    }
+                    self.handle_encryption_header(&block)?;
+                    self.pos = block.data_end;
                 }
                 5 => {
-                    self.finished = true;
+                    // End header: flags vint, 0x0001 = more
+                    // volumes follow, 0x0002 = volume-number
+                    // field present. A more-volumes end chains
+                    // into the next volume even when no entry
+                    // is split across the boundary.
+                    let mut p = 0usize;
+                    let flags = read_vint(&block.body, &mut p).unwrap_or(0);
                     self.pos = block.data_end;
+                    if flags & 0x0001 != 0 {
+                        self.advance_volume()?;
+                        continue;
+                    }
+                    self.finished = true;
                     return Ok(None);
                 }
                 _ => {
@@ -594,7 +1024,323 @@ impl Archive {
         }
     }
 
+    /// Encryption header (type 4): version vint, flags vint
+    /// (0x0001 password check present), KDF count byte, salt,
+    /// optional password check. Every following header in this
+    /// volume is encrypted; verify the password here so a wrong
+    /// one fails before any name or plaintext is exposed.
+    fn handle_encryption_header(&mut self, block: &Block) -> io::Result<()> {
+        let body = &block.body;
+        let mut p = 0usize;
+        let version = read_vint(body, &mut p)
+            .ok_or_else(|| corrupt("encryption header version"))?;
+        if version != 0 {
+            return Err(corrupt("unknown encryption version"));
+        }
+        let flags = read_vint(body, &mut p)
+            .ok_or_else(|| corrupt("encryption header flags"))?;
+        let kdf = *body
+            .get(p)
+            .ok_or_else(|| corrupt("encryption header KDF count"))?;
+        p += 1;
+        let salt: [u8; 16] = body
+            .get(p..p + 16)
+            .ok_or_else(|| corrupt("encryption header salt"))?
+            .try_into()
+            .unwrap();
+        p += 16;
+        let keys = self.keys_for(&salt, kdf)?;
+        if flags & 0x0001 != 0 {
+            let check: [u8; 12] = body
+                .get(p..p + 12)
+                .ok_or_else(|| corrupt("encryption header password check"))?
+                .try_into()
+                .unwrap();
+            if check != keys.check {
+                return Err(wrong_password());
+            }
+        }
+        self.header_key = Some(keys.key);
+        self.header_encrypted = true;
+        Ok(())
+    }
+
+    fn need_first_volume(&self) -> io::Error {
+        bad(format!(
+            "this is not the first volume; open the first volume {} instead (bad archive)",
+            first_volume_path(&self.first_path).display()
+        ))
+    }
+
+    fn missing_volume(&self, n: u32, candidates: &[(PathBuf, bool)]) -> io::Error {
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect();
+        let mut msg = format!(
+            "missing volume {}: volume {n} is required to continue",
+            names.join(" (also tried ")
+        );
+        if names.len() > 1 {
+            msg.push(')');
+        }
+        if recovery_volumes_present(&self.first_path) {
+            msg.push_str(
+                "; recovery volumes (.rev) are present and rc can rebuild the missing volume",
+            );
+        }
+        msg.push_str(" (bad archive)");
+        bad(msg)
+    }
+
+    /// Main header of one volume: archive flags vint, then the
+    /// volume-number field (volume index - 1) when flag 0x0002
+    /// is set. Locator extra area is ignored (never trusted).
+    /// Validates volume sequence: opening a later part directly
+    /// and wrong-part substitution both error here.
+    fn handle_main_header(&mut self, block: &Block) -> io::Result<()> {
+        if self.main_seen {
+            return Err(corrupt("second main header"));
+        }
+        if self.header_encrypted && self.header_key.is_none() {
+            return Err(corrupt(
+                "volume is missing its encryption header",
+            ));
+        }
+        let mut p = 0usize;
+        let flags = read_vint(&block.body, &mut p)
+            .ok_or_else(|| corrupt("main header flags"))?;
+        let volume_number = if flags & 0x0002 != 0 {
+            Some(
+                read_vint(&block.body, &mut p)
+                    .ok_or_else(|| corrupt("main header volume number"))?,
+            )
+        } else {
+            None
+        };
+        if !self.any_main_seen {
+            if let Some(n) = volume_number {
+                if n > 0 {
+                    return Err(self.need_first_volume());
+                }
+            }
+        } else if let Some(n) = volume_number {
+            if n != (self.volume - 1) as u64 {
+                return Err(bad(format!(
+                    "wrong volume {}: expected volume {} of the set (bad archive)",
+                    self.cur_path.display(),
+                    self.volume
+                )));
+            }
+        }
+        self.main_seen = true;
+        self.any_main_seen = true;
+        self.archive_flags = flags;
+        Ok(())
+    }
+
+    /// Open the next volume in the set and reset per-volume
+    /// state. Solid dictionary/repeat/table state, derived
+    /// keys and the password deliberately persist.
+    fn advance_volume(&mut self) -> io::Result<()> {
+        let n = self.volume + 1;
+        if n > 10000 {
+            return Err(corrupt("too many volumes"));
+        }
+        let candidates = volume_candidates(&self.first_path, n, self.old_naming);
+        let mut chosen = None;
+        for (path, old) in &candidates {
+            if path.is_file() {
+                chosen = Some((path.clone(), *old));
+                break;
+            }
+        }
+        let Some((path, old)) = chosen else {
+            return Err(self.missing_volume(n, &candidates));
+        };
+        let mut file = File::open(&path).map_err(|e| {
+            bad(format!(
+                "missing volume {}: cannot open volume {n} ({e}) (bad archive)",
+                path.display()
+            ))
+        })?;
+        let file_len = file.metadata()?.len();
+        let mut sig = [0u8; 8];
+        file.read_exact(&mut sig)
+            .map_err(|_| corrupt("truncated signature in next volume"))?;
+        if &sig != SIGNATURE {
+            return Err(bad(format!(
+                "wrong volume {}: not a RAR5 volume (bad archive)",
+                path.display()
+            )));
+        }
+        self.file = file;
+        self.file_len = file_len;
+        self.pos = 8;
+        self.cur_path = path;
+        self.volume = n;
+        self.old_naming = Some(old);
+        self.main_seen = false;
+        self.header_key = None;
+        Ok(())
+    }
+
+    /// Resolve a possibly split entry: follow split-after
+    /// portions through end headers into following volumes,
+    /// consuming each continuation header, until the final
+    /// portion. Fills `entry.portions`, sets `packed_size` to
+    /// the total, and takes the unpacked-data checksum from
+    /// the final portion header (non-final headers carry the
+    /// packed-portion checksum instead).
+    fn resolve_split(&mut self, entry: &mut Entry) -> io::Result<()> {
+        entry.portions.push(Portion {
+            path: self.cur_path.clone(),
+            offset: entry.data_offset,
+            len: entry.packed_size,
+            packed_crc32: None,
+            packed_blake2sp: None,
+        });
+        let mut split_after = entry.split_after;
+        while split_after {
+            // Non-final portion: its header checksum field is
+            // the packed-portion checksum.
+            let last = entry.portions.last_mut().unwrap();
+            last.packed_crc32 = entry.data_crc32;
+            last.packed_blake2sp = entry.blake2sp;
+            // The portion is the last block of its volume: an
+            // end header with the more-volumes flag follows
+            // (tolerate a bare EOF boundary too).
+            if self.pos < self.file_len {
+                let end = self.read_block()?;
+                if end.htype != 5 {
+                    return Err(corrupt(
+                        "split entry portion not followed by end header",
+                    ));
+                }
+                let mut p = 0usize;
+                let flags = read_vint(&end.body, &mut p).unwrap_or(0);
+                if flags & 0x0001 == 0 {
+                    return Err(corrupt(
+                        "split entry continues but archive end header says no more volumes",
+                    ));
+                }
+                self.pos = end.data_end;
+            }
+            self.advance_volume()?;
+            // Read this volume's headers until the continuation
+            // file/service header. Empty volumes (end header
+            // with more-volumes, no portion) chain onward.
+            let cont = loop {
+                if self.pos >= self.file_len {
+                    return Err(corrupt(
+                        "volume ends before split entry continuation",
+                    ));
+                }
+                let block = self.read_block()?;
+                match block.htype {
+                    1 => {
+                        self.handle_main_header(&block)?;
+                        self.pos = block.data_end;
+                    }
+                    4 => {
+                        // Per-volume encryption header, same
+                        // handling as in next_entry: verify
+                        // before any header is decrypted.
+                        if self.main_seen
+                            || self.header_key.is_some()
+                            || !self.header_encrypted
+                        {
+                            return Err(corrupt("misplaced encryption header"));
+                        }
+                        self.handle_encryption_header(&block)?;
+                        self.pos = block.data_end;
+                    }
+                    2 | 3 => {
+                        if !self.main_seen {
+                            return Err(corrupt("file block before main header"));
+                        }
+                        self.pos = block.data_end;
+                        break parse_file_header(&block)?;
+                    }
+                    5 => {
+                        let mut p = 0usize;
+                        let flags = read_vint(&block.body, &mut p).unwrap_or(0);
+                        if flags & 0x0001 == 0 {
+                            return Err(corrupt(
+                                "split entry continues but archive end header says no more volumes",
+                            ));
+                        }
+                        self.pos = block.data_end;
+                        self.advance_volume()?;
+                    }
+                    _ => {
+                        if block.hflags & 0x0004 == 0 {
+                            return Err(corrupt(&format!(
+                                "unknown header type {}",
+                                block.htype
+                            )));
+                        }
+                        self.pos = block.data_end;
+                    }
+                }
+            };
+            if !cont.split_before {
+                return Err(corrupt(
+                    "split entry continuation header lacks split-before flag",
+                ));
+            }
+            if cont.name_bytes != entry.name_bytes
+                || cont.is_service != entry.is_service
+                || cont.unpacked_size != entry.unpacked_size
+                || cont.method != entry.method
+                || cont.solid != entry.solid
+            {
+                return Err(corrupt(
+                    "split entry continuation header does not match first portion",
+                ));
+            }
+            // Encryption record repeats on continuation headers
+            // in our writer's layout; when present it must agree
+            // (the CBC stream is continuous across portions).
+            // When absent, the first portion's record stands.
+            if let Some(enc) = &cont.encryption {
+                match &entry.encryption {
+                    Some(first)
+                        if first.salt == enc.salt
+                            && first.iv == enc.iv
+                            && first.kdf == enc.kdf
+                            && first.flags == enc.flags => {}
+                    _ => {
+                        return Err(corrupt(
+                            "split entry continuation encryption record differs",
+                        ))
+                    }
+                }
+            }
+            split_after = cont.split_after;
+            // This portion header's checksum field becomes the
+            // entry checksum: packed-portion CRC if another
+            // portion follows (moved onto the portion at the
+            // top of the loop), unpacked-data CRC on the final
+            // portion.
+            entry.data_crc32 = cont.data_crc32;
+            entry.blake2sp = cont.blake2sp;
+            entry.portions.push(Portion {
+                path: self.cur_path.clone(),
+                offset: cont.data_offset,
+                len: cont.packed_size,
+                packed_crc32: None,
+                packed_blake2sp: None,
+            });
+        }
+        entry.packed_size = entry.portions.iter().map(|p| p.len).sum();
+        Ok(())
+    }
+
     fn read_block(&mut self) -> io::Result<Block> {
+        if let Some(key) = self.header_key {
+            return self.read_encrypted_block(&key);
+        }
         let start = self.pos;
         // Header CRC (4) + size vint (<=10 bytes) + header.
         let avail = self.file_len - start;
@@ -624,6 +1370,63 @@ impl Archive {
         if crc.finish() != stored_crc {
             return Err(corrupt("header CRC mismatch"));
         }
+        self.finish_block(&header, header_end)
+    }
+
+    /// Header-encrypted block: IV (16) + AES-256-CBC ciphertext
+    /// of the whole plain block header (CRC + size + header),
+    /// zero-padded to a block boundary. The data area follows
+    /// the ciphertext and is encrypted separately per file.
+    fn read_encrypted_block(&mut self, key: &[u8; 32]) -> io::Result<Block> {
+        let start = self.pos;
+        if self.file_len - start < 32 {
+            return Err(corrupt("truncated encrypted header"));
+        }
+        let mut iv = [0u8; 16];
+        self.read_exact_at(start, &mut iv)?;
+        let cipher = aes_cipher(key);
+        let mut prev = iv;
+        let mut first = [0u8; 16];
+        self.read_exact_at(start + 16, &mut first)?;
+        decrypt_cbc_block(&cipher, &mut prev, &mut first);
+        // Plain layout: header CRC (4) + size vint + header.
+        let mut p = 4usize;
+        let hsize = read_vint(&first, &mut p)
+            .ok_or_else(|| corrupt("encrypted header size"))?;
+        if hsize > MAX_HEADER_SIZE {
+            return Err(corrupt("header too large"));
+        }
+        let plain_len = p as u64 + hsize;
+        let cipher_len = plain_len.div_ceil(16) * 16;
+        let data_offset = start
+            .checked_add(16 + cipher_len)
+            .filter(|&e| e <= self.file_len)
+            .ok_or_else(|| corrupt("truncated encrypted header"))?;
+        let mut plain = Vec::with_capacity(plain_len as usize);
+        plain.extend_from_slice(&first[..plain_len.min(16) as usize]);
+        let mut offset = start + 32;
+        while (plain.len() as u64) < plain_len {
+            let mut block = [0u8; 16];
+            self.read_exact_at(offset, &mut block)?;
+            offset += 16;
+            decrypt_cbc_block(&cipher, &mut prev, &mut block);
+            let take = (plain_len - plain.len() as u64).min(16) as usize;
+            if block[take..].iter().any(|&b| b != 0) {
+                return Err(corrupt("encrypted header padding is not zero"));
+            }
+            plain.extend_from_slice(&block[..take]);
+        }
+        if plain_len < 16 && first[plain_len as usize..].iter().any(|&b| b != 0) {
+            return Err(corrupt("encrypted header padding is not zero"));
+        }
+        let stored_crc = u32::from_le_bytes(plain[..4].try_into().unwrap());
+        if crc32(&plain[4..]) != stored_crc {
+            return Err(corrupt("header CRC mismatch"));
+        }
+        self.finish_block(&plain[p..], data_offset)
+    }
+
+    fn finish_block(&self, header: &[u8], data_offset: u64) -> io::Result<Block> {
         let mut hp = 0usize;
         let htype = read_vint(&header, &mut hp)
             .ok_or_else(|| corrupt("header type"))?;
@@ -645,7 +1448,7 @@ impl Archive {
             return Err(corrupt("extra area overruns header"));
         }
         let body_end = header.len() - extra_size as usize;
-        let data_end = header_end
+        let data_end = data_offset
             .checked_add(data_size)
             .filter(|&e| e <= self.file_len)
             .ok_or_else(|| corrupt("truncated data area"))?;
@@ -654,20 +1457,46 @@ impl Archive {
             hflags,
             body: header[hp..body_end].to_vec(),
             extra: header[body_end..].to_vec(),
-            data_offset: header_end,
+            data_offset,
             data_size,
             data_end,
         })
     }
 
-    fn read_data(&mut self, entry: &Entry) -> io::Result<Vec<u8>> {
+    fn read_service_data(&mut self, entry: &Entry) -> io::Result<Vec<u8>> {
         // Only for small service data (comment). Cap hard.
         if entry.packed_size > 16 * 1024 * 1024 {
             return Err(corrupt("service data too large"));
         }
-        let mut buf = vec![0u8; entry.packed_size as usize];
-        self.read_exact_at(entry.data_offset, &mut buf)?;
-        Ok(buf)
+        let keys = match &entry.encryption {
+            Some(enc) => {
+                let keys = self.keys_for(&enc.salt, enc.kdf)?;
+                if let Some(check) = enc.check {
+                    if check != keys.check {
+                        return Err(wrong_password());
+                    }
+                }
+                Some(keys)
+            }
+            None => None,
+        };
+        let mut raw = Vec::new();
+        PortionReader::new(entry, keys.as_ref()).read_to_end(&mut raw)?;
+        match (&entry.encryption, &keys) {
+            (Some(enc), Some(keys)) => {
+                let mut reader = CbcDecryptReader::new(
+                    &raw[..],
+                    &keys.key,
+                    &enc.iv,
+                    raw.len() as u64,
+                );
+                let mut plain = Vec::new();
+                reader.read_to_end(&mut plain)?;
+                plain.truncate(entry.unpacked_size as usize);
+                Ok(plain)
+            }
+            _ => Ok(raw),
+        }
     }
 
     /// Extract an entry (store or compressed methods 1-5) to
@@ -678,23 +1507,12 @@ impl Archive {
     /// extracted in archive order; a solid entry depends on the
     /// state left by its predecessors.
     pub fn extract_to(&mut self, entry: &Entry, out: &mut dyn Write) -> io::Result<u64> {
-        if entry.is_encrypted {
-            return Err(bad(
-                "password required: encrypted RAR5 entry is not \
-                 supported by the native decoder yet",
-            ));
-        }
-        if entry.split_before || entry.split_after {
-            return Err(bad(
-                "unsupported split/volume RAR5 entry in native decoder yet (bad archive)",
-            ));
-        }
         self.extraction_begun = true;
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.data_offset == entry.data_offset)
-        {
+        if self.pending.as_ref().is_some_and(|p| {
+            p.data_offset == entry.data_offset
+                && p.portions.first().map(|x| &x.path)
+                    == entry.portions.first().map(|x| &x.path)
+        }) {
             self.pending = None;
         }
         if entry.is_dir {
@@ -707,10 +1525,39 @@ impl Archive {
         // window itself only grows with bytes actually decoded,
         // so a forged 1 GiB dictionary allocates nothing upfront.
         self.state.window_cap = (entry.dictionary_size as usize).max(128 * 1024);
-        let written = if entry.method == 0 {
-            self.extract_store(entry, out)?
-        } else {
-            self.extract_lz(entry, out)?
+        // Resolve encryption before producing any plaintext: a
+        // wrong password fails on the check value here, so no
+        // partial plaintext is ever written for it.
+        let keys = match &entry.encryption {
+            Some(enc) => {
+                let keys = self.keys_for(&enc.salt, enc.kdf)?;
+                if let Some(check) = enc.check {
+                    if check != keys.check {
+                        return Err(wrong_password());
+                    }
+                }
+                Some(keys)
+            }
+            None => None,
+        };
+        // Packed data may span volumes; the portion reader
+        // chains them and verifies packed-portion checksums.
+        // For encrypted entries the CBC stream is continuous
+        // across portions (only the total is block-aligned).
+        let bounded = PortionReader::new(entry, keys.as_ref());
+        let written = match (&entry.encryption, &keys) {
+            (Some(enc), Some(keys)) => {
+                if entry.packed_size % 16 != 0 {
+                    return Err(corrupt("encrypted data is not block aligned"));
+                }
+                let mut reader =
+                    CbcDecryptReader::new(bounded, &keys.key, &enc.iv, entry.packed_size);
+                self.extract_entry_data(entry, &mut reader, Some(keys), out)?
+            }
+            _ => {
+                let mut reader = bounded;
+                self.extract_entry_data(entry, &mut reader, None, out)?
+            }
         };
         if entry.method == 0 && !entry.solid {
             // A stored entry breaks the solid chain (the encoder
@@ -723,17 +1570,71 @@ impl Archive {
         Ok(written)
     }
 
-    fn extract_store(&mut self, entry: &Entry, out: &mut dyn Write) -> io::Result<u64> {
-        if !entry.unknown_unpacked_size && entry.unpacked_size != entry.packed_size {
+    fn extract_entry_data(
+        &mut self,
+        entry: &Entry,
+        reader: &mut dyn Read,
+        keys: Option<&Keys>,
+        out: &mut dyn Write,
+    ) -> io::Result<u64> {
+        if entry.method == 0 {
+            self.extract_store(entry, reader, keys, out)
+        } else {
+            self.extract_lz(entry, reader, keys, out)
+        }
+    }
+
+    /// Stored CRC32, untweaked when the encryption record says
+    /// checksums are tweaked with the hash key: compare the
+    /// tweak of the computed CRC against the stored value.
+    fn crc_matches(entry: &Entry, keys: Option<&Keys>, computed: u32) -> bool {
+        match entry.data_crc32 {
+            None => true,
+            Some(stored) => {
+                let tweaked = entry
+                    .encryption
+                    .as_ref()
+                    .is_some_and(|e| e.flags & 0x0002 != 0);
+                match (tweaked, keys) {
+                    (true, Some(keys)) => {
+                        crate::tweak_crc32(&keys.hash_key, computed) == stored
+                    }
+                    _ => computed == stored,
+                }
+            }
+        }
+    }
+
+    fn extract_store(
+        &mut self,
+        entry: &Entry,
+        reader: &mut dyn Read,
+        keys: Option<&Keys>,
+        out: &mut dyn Write,
+    ) -> io::Result<u64> {
+        // Plaintext length: unpacked size when known. Encrypted
+        // packed size is padded to a block boundary, so it only
+        // equals the plaintext length for unencrypted entries.
+        let plain_len = if entry.unknown_unpacked_size {
+            entry.packed_size
+        } else {
+            entry.unpacked_size
+        };
+        if entry.encryption.is_none()
+            && !entry.unknown_unpacked_size
+            && entry.unpacked_size != entry.packed_size
+        {
             return Err(corrupt("stored entry size mismatch"));
         }
-        self.file.seek(SeekFrom::Start(entry.data_offset))?;
-        let mut remaining = entry.packed_size;
+        if plain_len > entry.packed_size {
+            return Err(corrupt("stored entry size mismatch"));
+        }
+        let mut remaining = plain_len;
         let mut crc = Crc32::new();
         let mut buf = [0u8; 64 * 1024];
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
-            let n = self.file.read(&mut buf[..want])?;
+            let n = reader.read(&mut buf[..want])?;
             if n == 0 {
                 return Err(corrupt("truncated stored data"));
             }
@@ -744,15 +1645,21 @@ impl Archive {
             out.write_all(&buf[..n])?;
             remaining -= n as u64;
         }
-        if let Some(expected) = entry.data_crc32 {
-            if crc.finish() != expected {
-                return Err(bad(format!(
-                    "CRC failed for {} (checksum mismatch)",
-                    entry.name_lossy()
-                )));
+        // Encrypted padding tail must be zero bytes.
+        if entry.encryption.is_some() {
+            let mut tail = Vec::new();
+            reader.read_to_end(&mut tail)?;
+            if tail.len() >= 16 || tail.iter().any(|&b| b != 0) {
+                return Err(corrupt("encrypted padding is not zero"));
             }
         }
-        Ok(entry.packed_size)
+        if !Self::crc_matches(entry, keys, crc.finish()) {
+            return Err(bad(format!(
+                "CRC failed for {} (checksum mismatch)",
+                entry.name_lossy()
+            )));
+        }
+        Ok(plain_len)
     }
 
     /// Verify an entry without writing it out.
@@ -1252,7 +2159,13 @@ fn parse_tables(br: &mut BitReader) -> io::Result<Tables> {
 }
 
 impl Archive {
-    fn extract_lz(&mut self, entry: &Entry, out: &mut dyn Write) -> io::Result<u64> {
+    fn extract_lz(
+        &mut self,
+        entry: &Entry,
+        reader: &mut dyn Read,
+        keys: Option<&Keys>,
+        out: &mut dyn Write,
+    ) -> io::Result<u64> {
         let quota = if entry.unknown_unpacked_size {
             // No declared size: bound output by a generous
             // multiple of the packed data so a forged stream
@@ -1274,23 +2187,33 @@ impl Archive {
             last_filter_end: 0,
         };
         let mut packed_left = entry.packed_size;
-        let mut offset = entry.data_offset;
         let mut saw_last = false;
         while packed_left > 0 {
             if saw_last {
+                // Encrypted entries carry a zero padding tail of
+                // less than one block after the last compressed
+                // block; anything else is trailing garbage.
+                if entry.encryption.is_some() && packed_left < 16 {
+                    let mut tail = vec![0u8; packed_left as usize];
+                    reader.read_exact(&mut tail)?;
+                    if tail.iter().any(|&b| b != 0) {
+                        return Err(corrupt("encrypted padding is not zero"));
+                    }
+                    break;
+                }
                 return Err(corrupt("data after last compressed block"));
             }
             if packed_left < 3 {
                 return Err(corrupt("truncated compressed block header"));
             }
             let mut head = [0u8; 6];
-            let head_want = (packed_left.min(6)) as usize;
-            self.read_exact_at(offset, &mut head[..head_want])?;
-            let flags = head[0];
-            let size_bytes = ((flags >> 3) & 0x3) as usize + 1;
+            reader.read_exact(&mut head[..1])?;
+            let size_bytes = ((head[0] >> 3) & 0x3) as usize + 1;
             if packed_left < 2 + size_bytes as u64 {
                 return Err(corrupt("truncated compressed block header"));
             }
+            reader.read_exact(&mut head[1..2 + size_bytes])?;
+            let flags = head[0];
             let mut payload_size: u64 = 0;
             for i in 0..size_bytes {
                 payload_size |= (head[2 + i] as u64) << (8 * i);
@@ -1313,11 +2236,10 @@ impl Archive {
             // bytes actually present in the file.
             let mut payload = Vec::with_capacity((payload_size.min(8 * 1024 * 1024)) as usize);
             let mut read_left = payload_size;
-            self.file.seek(SeekFrom::Start(offset + 2 + size_bytes as u64))?;
             let mut chunk = [0u8; 64 * 1024];
             while read_left > 0 {
                 let want = read_left.min(chunk.len() as u64) as usize;
-                let n = self.file.read(&mut chunk[..want])?;
+                let n = reader.read(&mut chunk[..want])?;
                 if n == 0 {
                     return Err(corrupt("truncated compressed block payload"));
                 }
@@ -1332,7 +2254,6 @@ impl Archive {
             }
             let total_bits = payload.len() * 8 - padding;
             self.decode_block(&payload, total_bits, tables_present, &mut sink)?;
-            offset += block_total;
             packed_left -= block_total;
         }
         if !entry.unknown_unpacked_size && sink.pos != entry.unpacked_size {
@@ -1342,13 +2263,11 @@ impl Archive {
             return Err(corrupt("compressed stream ended without last block"));
         }
         let (written, crc) = sink.finish()?;
-        if let Some(expected) = entry.data_crc32 {
-            if crc != expected {
-                return Err(bad(format!(
-                    "CRC failed for {} (checksum mismatch)",
-                    entry.name_lossy()
-                )));
-            }
+        if !Self::crc_matches(entry, keys, crc) {
+            return Err(bad(format!(
+                "CRC failed for {} (checksum mismatch)",
+                entry.name_lossy()
+            )));
         }
         self.state.trim_window();
         Ok(written)
@@ -1607,7 +2526,7 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
 
     // Extra records: size vint (covers type + body), type vint.
     let mut blake2sp = None;
-    let mut is_encrypted = false;
+    let mut encryption = None;
     let extra = &block.extra;
     let mut ep = 0usize;
     while ep < extra.len() {
@@ -1623,10 +2542,51 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
             .ok_or_else(|| corrupt("extra record type"))?;
         match rec_type {
             // Encryption record (file extra namespace type 1):
-            // presence means the data area is encrypted. Exact
-            // field layout is batch 3; oracle-confirm type
-            // numbering against original-created archives.
-            1 => is_encrypted = true,
+            // version vint (0 = AES-256), flags vint (0x0001
+            // password check present, 0x0002 tweaked checksums),
+            // KDF count byte, salt (16), IV (16), optional
+            // password check (12). Oracle-confirm type numbering
+            // against original-created archives.
+            1 => {
+                let version = read_vint(extra, &mut rp)
+                    .ok_or_else(|| corrupt("encryption record version"))?;
+                if version != 0 {
+                    return Err(corrupt("unknown encryption version"));
+                }
+                let flags = read_vint(extra, &mut rp)
+                    .ok_or_else(|| corrupt("encryption record flags"))?;
+                let kdf = *extra
+                    .get(rp)
+                    .filter(|_| rp < rec_end)
+                    .ok_or_else(|| corrupt("encryption record KDF count"))?;
+                rp += 1;
+                let salt: [u8; 16] = extra
+                    .get(rp..rp + 16)
+                    .filter(|_| rp + 16 <= rec_end)
+                    .ok_or_else(|| corrupt("encryption record salt"))?
+                    .try_into()
+                    .unwrap();
+                rp += 16;
+                let iv: [u8; 16] = extra
+                    .get(rp..rp + 16)
+                    .filter(|_| rp + 16 <= rec_end)
+                    .ok_or_else(|| corrupt("encryption record IV"))?
+                    .try_into()
+                    .unwrap();
+                rp += 16;
+                let check = if flags & 0x0001 != 0 {
+                    let check: [u8; 12] = extra
+                        .get(rp..rp + 12)
+                        .filter(|_| rp + 12 <= rec_end)
+                        .ok_or_else(|| corrupt("encryption record password check"))?
+                        .try_into()
+                        .unwrap();
+                    Some(check)
+                } else {
+                    None
+                };
+                encryption = Some(Encryption { flags, kdf, salt, iv, check });
+            }
             // Hash record: type vint (0 = BLAKE2sp) + digest.
             2 => {
                 let hash_type = read_vint(extra, &mut rp)
@@ -1661,11 +2621,273 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
         solid: comp_info & 0x40 != 0,
         dictionary_size: 128 * 1024u64 << dict_code,
         host_os,
-        is_encrypted,
+        is_encrypted: encryption.is_some(),
+        encryption,
         split_before: block.hflags & 0x0008 != 0,
         split_after: block.hflags & 0x0010 != 0,
+        portions: Vec::new(),
         data_offset: block.data_offset,
     })
+}
+
+#[cfg(test)]
+mod enc_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const PW: &str = "correct horse battery staple";
+    const SALT: [u8; 16] = [7u8; 16];
+    const KDF: u8 = 12;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustrar-rar5-enc-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn compressible(n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            out.extend_from_slice(b"encrypted solid chain data 0123456789 ");
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// Hand-built encrypted archive mirroring our encoder:
+    /// one salt for the archive, per-file IV, password check +
+    /// tweaked CRC32, optional header encryption (type 4 block
+    /// then IV + ciphertext per header).
+    /// Entries: (name, unpacked, packed-plain, method, solid).
+    fn build_encrypted(
+        dir: &Path,
+        entries: &[(&str, &[u8], &[u8], u64, bool)],
+        header_encrypt: bool,
+    ) -> PathBuf {
+        let (key, hash_key, check) = crate::rar5_keys(PW, &SALT, KDF);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SIGNATURE);
+        if header_encrypt {
+            let mut body = Vec::new();
+            crate::write_vint(&mut body, 0); // version
+            crate::write_vint(&mut body, 1); // check present
+            body.push(KDF);
+            body.extend_from_slice(&SALT);
+            body.extend_from_slice(&check);
+            bytes.extend_from_slice(&crate::rar5_block(4, 0, None, None, &body));
+        }
+        let mut iv_counter = 1u8;
+        let mut write_hdr = |bytes: &mut Vec<u8>, block: &[u8]| {
+            if header_encrypt {
+                let iv = [iv_counter; 16];
+                iv_counter += 1;
+                bytes.extend_from_slice(&iv);
+                bytes.extend_from_slice(&crate::aes256_cbc_encrypt(&key, &iv, block));
+            } else {
+                bytes.extend_from_slice(block);
+            }
+        };
+        let solid_any = entries.iter().any(|e| e.4);
+        let mut main_body = Vec::new();
+        crate::write_vint(&mut main_body, if solid_any { 0x0004 } else { 0 });
+        let main = crate::rar5_block(1, 0, None, None, &main_body);
+        write_hdr(&mut bytes, &main);
+        for (i, (name, data, packed, method, solid)) in entries.iter().enumerate() {
+            let file_iv = [0xA0 + i as u8; 16];
+            // Encryption extra record.
+            let mut record = Vec::new();
+            crate::write_vint(&mut record, 1);
+            crate::write_vint(&mut record, 0);
+            crate::write_vint(&mut record, 1 | 2);
+            record.push(KDF);
+            record.extend_from_slice(&SALT);
+            record.extend_from_slice(&file_iv);
+            record.extend_from_slice(&check);
+            let mut extra = Vec::new();
+            crate::write_vint(&mut extra, record.len() as u64);
+            extra.extend_from_slice(&record);
+            let cipher = crate::aes256_cbc_encrypt(&key, &file_iv, packed);
+            let mut body = Vec::new();
+            crate::write_vint(&mut body, 0x0004); // CRC present
+            crate::write_vint(&mut body, data.len() as u64);
+            crate::write_vint(&mut body, 0o100644);
+            let stored_crc = crate::tweak_crc32(&hash_key, crc32(data));
+            body.extend_from_slice(&stored_crc.to_le_bytes());
+            crate::write_vint(
+                &mut body,
+                crate::rar5_compress::compression_info(*method, 0, *solid),
+            );
+            crate::write_vint(&mut body, 1);
+            crate::write_vint(&mut body, name.len() as u64);
+            body.extend_from_slice(name.as_bytes());
+            let header = crate::rar5_block(
+                2,
+                0x0002 | 0x0001,
+                Some(&extra),
+                Some(cipher.len() as u64),
+                &body,
+            );
+            write_hdr(&mut bytes, &header);
+            bytes.extend_from_slice(&cipher);
+        }
+        let end = crate::rar_end_volume_header(false);
+        write_hdr(&mut bytes, &end);
+        let archive = dir.join("enc.rar");
+        fs::write(&archive, &bytes).unwrap();
+        archive
+    }
+
+    fn extract_all(archive: &Path, pw: Option<&str>) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let mut ar =
+            Archive::open_with_password(archive, pw.map(str::to_string))?;
+        let mut out = Vec::new();
+        while let Some(e) = ar.next_entry()? {
+            assert!(e.is_encrypted);
+            let mut buf = Vec::new();
+            ar.extract_to(&e, &mut buf)?;
+            out.push((e.name_lossy(), buf));
+        }
+        Ok(out)
+    }
+
+    fn compress(data: &[u8], method: u64) -> Vec<u8> {
+        let mut state = crate::rar5_compress::EncoderState::new();
+        let mut packed = Vec::new();
+        let mut reader: &[u8] = data;
+        crate::rar5_compress::compress_stream_state(
+            &mut reader,
+            &mut packed,
+            method,
+            128 * 1024,
+            &mut state,
+        )
+        .unwrap();
+        packed
+    }
+
+    #[test]
+    fn encrypted_store_and_compressed_roundtrip() {
+        let dir = temp_dir("roundtrip");
+        // Store: length not a block multiple, padding tail.
+        let stored = compressible(5003);
+        // Compressed method 3.
+        let packed_data = compressible(200_000);
+        let packed = compress(&packed_data, 3);
+        // Empty encrypted file: zero packed bytes.
+        let archive = build_encrypted(
+            &dir,
+            &[
+                ("stored.bin", &stored, &stored, 0, false),
+                ("packed.bin", &packed_data, &packed, 3, false),
+                ("empty.bin", b"", b"", 0, false),
+            ],
+            false,
+        );
+        let got = extract_all(&archive, Some(PW)).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].1, stored);
+        assert_eq!(got[1].1, packed_data);
+        assert!(got[2].1.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_solid_chain() {
+        let dir = temp_dir("solid");
+        let first = compressible(80_000);
+        let mut second = first.clone();
+        second.extend_from_slice(b"solid tail");
+        let mut state = crate::rar5_compress::EncoderState::new();
+        state.solid_chain = true;
+        let mut pack = |data: &[u8]| {
+            let mut packed = Vec::new();
+            let mut reader: &[u8] = data;
+            crate::rar5_compress::compress_stream_state(
+                &mut reader,
+                &mut packed,
+                3,
+                128 * 1024,
+                &mut state,
+            )
+            .unwrap();
+            packed
+        };
+        let packed1 = pack(&first);
+        let packed2 = pack(&second);
+        let archive = build_encrypted(
+            &dir,
+            &[
+                ("one.bin", &first, &packed1, 3, false),
+                ("two.bin", &second, &packed2, 3, true),
+            ],
+            false,
+        );
+        let got = extract_all(&archive, Some(PW)).unwrap();
+        assert_eq!(got[0].1, first);
+        assert_eq!(got[1].1, second);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_encrypted_listing_and_extract() {
+        let dir = temp_dir("headers");
+        let data = compressible(60_000);
+        let packed = compress(&data, 3);
+        let stored = compressible(1234);
+        let archive = build_encrypted(
+            &dir,
+            &[
+                ("secret-name.bin", &data, &packed, 3, false),
+                ("stored.bin", &stored, &stored, 0, false),
+            ],
+            true,
+        );
+        // Listing needs the password and reveals names only then.
+        let got = extract_all(&archive, Some(PW)).unwrap();
+        assert_eq!(got[0].0, "secret-name.bin");
+        assert_eq!(got[0].1, data);
+        assert_eq!(got[1].1, stored);
+        // No password: password-required class (11), no names.
+        let err = extract_all(&archive, None).unwrap_err();
+        assert_eq!(crate::exit_code_for(&err), 11, "{err}");
+        // Wrong password: fails at the encryption header check.
+        let err = extract_all(&archive, Some("wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert_eq!(crate::exit_code_for(&err), 11);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_password_no_plaintext() {
+        let dir = temp_dir("wrongpw");
+        let data = compressible(10_000);
+        let archive =
+            build_encrypted(&dir, &[("a.bin", &data, &data, 0, false)], false);
+        // Listing plain headers works without a password...
+        let mut ar = Archive::open(&archive).unwrap();
+        let e = ar.next_entry().unwrap().unwrap();
+        // ...extraction without one is password-required...
+        let mut out = Vec::new();
+        let err = ar.extract_to(&e, &mut out).unwrap_err();
+        assert_eq!(crate::exit_code_for(&err), 11, "{err}");
+        assert!(out.is_empty());
+        // ...and a wrong one fails on the check value before a
+        // single plaintext byte is written.
+        let mut ar =
+            Archive::open_with_password(&archive, Some("nope".to_string())).unwrap();
+        let e = ar.next_entry().unwrap().unwrap();
+        let mut out = Vec::new();
+        let err = ar.extract_to(&e, &mut out).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert_eq!(crate::exit_code_for(&err), 11);
+        assert!(out.is_empty(), "no partial plaintext on wrong password");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -1840,6 +3062,412 @@ mod tests {
         let err = ar.extract_to(&e, &mut out).unwrap_err();
         assert!(err.to_string().contains("CRC"), "{err}");
         assert_eq!(crate::exit_code_for(&err), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod vol_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const PW: &str = "volume password";
+    const SALT: [u8; 16] = [9u8; 16];
+    const KDF: u8 = 12;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustrar-rar5-vol-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn compressible(n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            out.extend_from_slice(b"multi volume solid chain data 0123456789 ");
+        }
+        out.truncate(n);
+        out
+    }
+
+    fn compress_state(
+        data: &[u8],
+        method: u64,
+        state: &mut crate::rar5_compress::EncoderState,
+    ) -> Vec<u8> {
+        let mut packed = Vec::new();
+        let mut reader: &[u8] = data;
+        crate::rar5_compress::compress_stream_state(
+            &mut reader,
+            &mut packed,
+            method,
+            128 * 1024,
+            state,
+        )
+        .unwrap();
+        packed
+    }
+
+    /// One entry to place, possibly split: packed data is cut
+    /// into `cuts` portions (byte lengths, last takes the rest).
+    struct Spec<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        packed: &'a [u8],
+        method: u64,
+        solid: bool,
+        cuts: &'a [usize],
+        encrypted: bool,
+    }
+
+    /// Hand-built volume set mirroring our volume writer:
+    /// per volume signature + main header (volume flag, volume
+    /// number field from part 2), repeated portion headers
+    /// (split flags, packed-portion CRC on non-final parts,
+    /// unpacked CRC on the final), end header more-volumes
+    /// flag. Entries flow across volumes in order; a volume
+    /// boundary falls at every portion cut and between entries
+    /// when `break_between` is set. Returns first volume path.
+    fn build_volumes(
+        dir: &Path,
+        stem: &str,
+        specs: &[Spec],
+        break_between: bool,
+        header_encrypt: bool,
+    ) -> PathBuf {
+        let (key, hash_key, check) = crate::rar5_keys(PW, &SALT, KDF);
+        // Flatten to (spec index, portion bytes, first, last).
+        let mut portions: Vec<(usize, &[u8], bool, bool)> = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let mut off = 0usize;
+            let mut bounds: Vec<usize> = spec.cuts.to_vec();
+            bounds.push(spec.packed.len() - off - spec.cuts.iter().sum::<usize>());
+            let total = bounds.len();
+            for (j, len) in bounds.into_iter().enumerate() {
+                portions.push((i, &spec.packed[off..off + len], j == 0, j + 1 == total));
+                off += len;
+            }
+        }
+        // Group portions into volumes.
+        let mut volumes: Vec<Vec<(usize, &[u8], bool, bool)>> = vec![Vec::new()];
+        for (k, portion) in portions.iter().enumerate() {
+            if k > 0 && (!portion.2 || break_between) {
+                volumes.push(Vec::new());
+            }
+            volumes.last_mut().unwrap().push(*portion);
+        }
+        let solid_any = specs.iter().any(|s| s.solid);
+        let nvol = volumes.len();
+        for (v, vol_portions) in volumes.iter().enumerate() {
+            let part = v + 1;
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(SIGNATURE);
+            if header_encrypt {
+                let mut body = Vec::new();
+                crate::write_vint(&mut body, 0);
+                crate::write_vint(&mut body, 1);
+                body.push(KDF);
+                body.extend_from_slice(&SALT);
+                body.extend_from_slice(&check);
+                bytes.extend_from_slice(&crate::rar5_block(4, 0, None, None, &body));
+            }
+            let mut iv_counter = (part * 16) as u8;
+            let mut write_hdr = |bytes: &mut Vec<u8>, block: &[u8]| {
+                if header_encrypt {
+                    let iv = [iv_counter; 16];
+                    iv_counter += 1;
+                    bytes.extend_from_slice(&iv);
+                    bytes.extend_from_slice(&crate::aes256_cbc_encrypt(&key, &iv, block));
+                } else {
+                    bytes.extend_from_slice(block);
+                }
+            };
+            let mut main_body = Vec::new();
+            let mut flags = 0x0001u64; // volume
+            if solid_any {
+                flags |= 0x0004;
+            }
+            if part > 1 {
+                flags |= 0x0002;
+            }
+            crate::write_vint(&mut main_body, flags);
+            if part > 1 {
+                crate::write_vint(&mut main_body, (part - 1) as u64);
+            }
+            let main = crate::rar5_block(1, 0, None, None, &main_body);
+            write_hdr(&mut bytes, &main);
+            for (i, portion, first, last) in vol_portions {
+                let spec = &specs[*i];
+                let extra = if spec.encrypted {
+                    let mut record = Vec::new();
+                    crate::write_vint(&mut record, 1);
+                    crate::write_vint(&mut record, 0);
+                    crate::write_vint(&mut record, 1 | 2);
+                    record.push(KDF);
+                    record.extend_from_slice(&SALT);
+                    record.extend_from_slice(&[0xB0 + *i as u8; 16]);
+                    record.extend_from_slice(&check);
+                    let mut extra = Vec::new();
+                    crate::write_vint(&mut extra, record.len() as u64);
+                    extra.extend_from_slice(&record);
+                    Some(extra)
+                } else {
+                    None
+                };
+                let stored_crc = if *last {
+                    let crc = crc32(spec.data);
+                    if spec.encrypted {
+                        crate::tweak_crc32(&hash_key, crc)
+                    } else {
+                        crc
+                    }
+                } else {
+                    let crc = crc32(portion);
+                    if spec.encrypted {
+                        crate::tweak_crc32(&hash_key, crc)
+                    } else {
+                        crc
+                    }
+                };
+                let mut body = Vec::new();
+                crate::write_vint(&mut body, 0x0004);
+                crate::write_vint(&mut body, spec.data.len() as u64);
+                crate::write_vint(&mut body, 0o100644);
+                body.extend_from_slice(&stored_crc.to_le_bytes());
+                crate::write_vint(
+                    &mut body,
+                    crate::rar5_compress::compression_info(spec.method, 0, spec.solid),
+                );
+                crate::write_vint(&mut body, 1);
+                crate::write_vint(&mut body, spec.name.len() as u64);
+                body.extend_from_slice(spec.name.as_bytes());
+                let mut hflags = 0x0002u64;
+                if !first {
+                    hflags |= 0x0008;
+                }
+                if !last {
+                    hflags |= 0x0010;
+                }
+                if extra.is_some() {
+                    hflags |= 0x0001;
+                }
+                let header = crate::rar5_block(
+                    2,
+                    hflags,
+                    extra.as_deref(),
+                    Some(portion.len() as u64),
+                    &body,
+                );
+                write_hdr(&mut bytes, &header);
+                bytes.extend_from_slice(portion);
+            }
+            let end = crate::rar_end_volume_header(part < nvol);
+            write_hdr(&mut bytes, &end);
+            fs::write(dir.join(format!("{stem}.part{part}.rar")), &bytes).unwrap();
+        }
+        dir.join(format!("{stem}.part1.rar"))
+    }
+
+    fn extract_all(first: &Path, pw: Option<&str>) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let mut ar =
+            Archive::open_with_password(first, pw.map(str::to_string))?;
+        let mut out = Vec::new();
+        while let Some(e) = ar.next_entry()? {
+            let mut buf = Vec::new();
+            ar.extract_to(&e, &mut buf)?;
+            out.push((e.name_lossy(), buf));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn split_store_and_compressed_across_volumes() {
+        let dir = temp_dir("split-basic");
+        let stored = compressible(50_000);
+        let data = compressible(200_000);
+        let mut state = crate::rar5_compress::EncoderState::new();
+        let packed = compress_state(&data, 3, &mut state);
+        let third = packed.len() / 3;
+        let first = build_volumes(
+            &dir,
+            "set",
+            &[
+                Spec {
+                    name: "stored.bin",
+                    data: &stored,
+                    packed: &stored,
+                    method: 0,
+                    solid: false,
+                    cuts: &[10_000, 25_000],
+                    encrypted: false,
+                },
+                Spec {
+                    name: "packed.bin",
+                    data: &data,
+                    packed: &packed,
+                    method: 3,
+                    solid: false,
+                    cuts: &[third, third],
+                    encrypted: false,
+                },
+            ],
+            false,
+            false,
+        );
+        let got = extract_all(&first, None).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1, stored);
+        assert_eq!(got[1].1, data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whole_entries_per_volume_and_solid_across_volumes() {
+        let dir = temp_dir("solid-vol");
+        let first_data = compressible(80_000);
+        let mut second_data = first_data.clone();
+        second_data.extend_from_slice(b"solid tail across volumes");
+        let mut state = crate::rar5_compress::EncoderState::new();
+        state.solid_chain = true;
+        let packed1 = compress_state(&first_data, 3, &mut state);
+        let packed2 = compress_state(&second_data, 3, &mut state);
+        // Entry 1 whole in volume 1, entry 2 (solid) split
+        // across volumes 2-3: dictionary must persist.
+        let first = build_volumes(
+            &dir,
+            "solid",
+            &[
+                Spec {
+                    name: "one.txt",
+                    data: &first_data,
+                    packed: &packed1,
+                    method: 3,
+                    solid: false,
+                    cuts: &[],
+                    encrypted: false,
+                },
+                Spec {
+                    name: "two.txt",
+                    data: &second_data,
+                    packed: &packed2,
+                    method: 3,
+                    solid: true,
+                    cuts: &[packed2.len() / 2],
+                    encrypted: false,
+                },
+            ],
+            true,
+            false,
+        );
+        let got = extract_all(&first, None).unwrap();
+        assert_eq!(got[0].1, first_data);
+        assert_eq!(got[1].1, second_data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_and_header_encrypted_volumes() {
+        let dir = temp_dir("enc-vol");
+        let data = compressible(60_000);
+        let mut state = crate::rar5_compress::EncoderState::new();
+        let plain = compress_state(&data, 3, &mut state);
+        let (key, _, _) = crate::rar5_keys(PW, &SALT, KDF);
+        let cipher = crate::aes256_cbc_encrypt(&key, &[0xB0; 16], &plain);
+        // Split mid-ciphertext at a non-block boundary: the CBC
+        // stream is continuous across portions.
+        let cut = cipher.len() / 2 + 3;
+        let first = build_volumes(
+            &dir,
+            "enc",
+            &[Spec {
+                name: "secret.bin",
+                data: &data,
+                packed: &cipher,
+                method: 3,
+                solid: false,
+                cuts: &[cut],
+                encrypted: true,
+            }],
+            false,
+            true,
+        );
+        let got = extract_all(&first, Some(PW)).unwrap();
+        assert_eq!(got[0].1, data);
+        // Wrong password fails at the first volume's
+        // encryption header check.
+        let err = extract_all(&first, Some("nope")).unwrap_err();
+        assert_eq!(crate::exit_code_for(&err), 11, "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_wrong_and_later_volume_errors() {
+        let dir = temp_dir("missing");
+        let data = compressible(30_000);
+        let first = build_volumes(
+            &dir,
+            "gone",
+            &[Spec {
+                name: "a.bin",
+                data: &data,
+                packed: &data,
+                method: 0,
+                solid: false,
+                cuts: &[10_000, 10_000],
+                encrypted: false,
+            }],
+            false,
+            false,
+        );
+        // Opening part 2 directly names the first volume.
+        let err = extract_all(&dir.join("gone.part2.rar"), None).unwrap_err();
+        assert!(err.to_string().contains("gone.part1.rar"), "{err}");
+        // Missing middle volume names the expected file; a
+        // .rev beside the set is mentioned.
+        fs::remove_file(dir.join("gone.part2.rar")).unwrap();
+        fs::write(dir.join("gone.part1.rev"), b"rev").unwrap();
+        let err = extract_all(&first, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("missing volume"), "{msg}");
+        assert!(msg.contains("gone.part2.rar"), "{msg}");
+        assert!(msg.contains(".rev"), "{msg}");
+        assert_eq!(crate::exit_code_for(&err), 13, "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_portion_crc_errors() {
+        let dir = temp_dir("portion-crc");
+        let data = compressible(30_000);
+        let first = build_volumes(
+            &dir,
+            "bad",
+            &[Spec {
+                name: "a.bin",
+                data: &data,
+                packed: &data,
+                method: 0,
+                solid: false,
+                cuts: &[10_000],
+                encrypted: false,
+            }],
+            false,
+            false,
+        );
+        // Flip a byte inside volume 1's portion data.
+        let part1 = dir.join("bad.part1.rar");
+        let mut bytes = fs::read(&part1).unwrap();
+        let pos = bytes.len() - 5_000;
+        bytes[pos] ^= 0xff;
+        fs::write(&part1, &bytes).unwrap();
+        let err = extract_all(&first, None).unwrap_err();
+        assert!(err.to_string().contains("CRC"), "{err}");
+        assert_eq!(crate::exit_code_for(&err), 3, "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
