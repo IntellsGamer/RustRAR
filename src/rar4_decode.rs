@@ -1744,11 +1744,13 @@ const PPMD_INIT_BIN_ESC: [u32; 8] = [
 ];
 
 /// Byte-oriented range decoder. `code` is primed with
-/// the first five stream bytes; normalization shifts in
-/// one byte at a time while `range` is below the top
-/// threshold. Reading a few bytes past the packed data
-/// (encoder flush tail) yields zeros; more than that is
-/// a truncated stream. ORACLE-CONFIRM framing.
+/// the first four stream bytes (oracle fixture: stream
+/// `4b 26 10 4e ...` decodes root symbol 75 = 'K' only
+/// with a 4-byte prime; 5 bytes shifts it out);
+/// normalization shifts in one byte at a time while
+/// `range` is below the top threshold. Reading a few
+/// bytes past the packed data (encoder flush tail)
+/// yields zeros; more than that is a truncated stream.
 struct PpmdRangeDecoder {
     low: u32,
     code: u32,
@@ -1764,7 +1766,7 @@ impl PpmdRangeDecoder {
             range: 0xFFFF_FFFF,
             overread: 0,
         };
-        for _ in 0..5 {
+        for _ in 0..4 {
             let byte = dec.next_byte(br)?;
             dec.code = (dec.code << 8) | byte as u32;
         }
@@ -1838,7 +1840,12 @@ impl PpmdRangeEncoder {
             low: 0,
             range: 0xFFFF_FFFF,
             cache: 0,
-            cache_size: 1,
+            // No pending cache byte at stream start: the
+            // original stream begins with the first real
+            // range byte, matching the decoder's 4-byte
+            // prime. A pending initial cache would emit
+            // a leading zero byte.
+            cache_size: 0,
             out: Vec::new(),
         }
     }
@@ -1846,7 +1853,9 @@ impl PpmdRangeEncoder {
     fn shift_low(&mut self) {
         if self.low < 0xFF00_0000 || (self.low >> 32) != 0 {
             let carry = (self.low >> 32) as u8;
-            self.out.push(self.cache.wrapping_add(carry));
+            if self.cache_size > 0 {
+                self.out.push(self.cache.wrapping_add(carry));
+            }
             while self.cache_size > 1 {
                 self.out.push(0xFFu8.wrapping_add(carry));
                 self.cache_size -= 1;
@@ -2169,7 +2178,26 @@ impl PpmdModel {
         binary: bool,
         visited: &[usize],
     ) {
-        for &ctx in visited {
+        // Learn the symbol in every context on the
+        // suffix chain from the longest escaped context
+        // down to (excluding) the found context, not
+        // just the contexts actually visited: masked
+        // binary contexts on the chain are skipped
+        // during decode but still learn the symbol and
+        // gain a successor, so the next symbol starts
+        // in the longest successor context.
+        let mut chain: Vec<usize> = Vec::new();
+        if let Some(&longest) = visited.first() {
+            let mut ctx = Some(longest);
+            while let Some(id) = ctx {
+                if id == found_ctx {
+                    break;
+                }
+                chain.push(id);
+                ctx = self.contexts[id].suffix;
+            }
+        }
+        for &ctx in &chain {
             if self.contexts[ctx].find(symbol).is_none() {
                 self.add_state(ctx, symbol);
             }
@@ -2204,8 +2232,11 @@ impl PpmdModel {
                 }
             }
         }
-        let succ = self.ensure_successor(found_ctx, symbol);
-        self.prev_success = visited.is_empty();
+        let mut succ = self.ensure_successor(found_ctx, symbol);
+        for &ctx in chain.iter().rev() {
+            succ = self.ensure_successor(ctx, symbol);
+        }
+        self.prev_success = binary && visited.is_empty();
         self.run_length = if binary && visited.is_empty() {
             self.run_length + 1
         } else {
