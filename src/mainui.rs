@@ -564,11 +564,11 @@ mod tests {
         let anc = vec![
             "C:\\".to_string(),
             "C:\\Users".to_string(),
-            "C:\\Users\\ilya".to_string(),
+            "C:\\Users\\user".to_string(),
         ];
         let nodes = disk_tree_nodes(&drives, &anc);
         let vals: Vec<&str> = nodes.iter().map(|n| n.value.as_str()).collect();
-        assert_eq!(vals, ["C:\\", "C:\\Users", "C:\\Users\\ilya", "D:\\"]);
+        assert_eq!(vals, ["C:\\", "C:\\Users", "C:\\Users\\user", "D:\\"]);
         assert_eq!(nodes[2].depth, 2);
     }
 

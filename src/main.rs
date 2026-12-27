@@ -200,8 +200,8 @@ const MAX_VOLUME_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 /// RAR -v size: no unit=1000s, K=1000s,k=KiB,M=millions,m=MiB,
 /// G=10^9,g=GiB,T=10^12,t=TiB, decimals allowed. Exact decimal
 /// arithmetic, never f64: an overflowing size must be an error,
-/// not a saturating cast that silently creates one huge volume
-/// (Morty: volume overflow rc0). Exponents, signs, inf/nan and
+/// not a saturating cast that silently creates one huge volume.
+/// Exponents, signs, inf/nan and
 /// sub-byte results are rejected too.
 fn parse_volume_size(s: &str) -> io::Result<u64> {
     let s = s.trim();
@@ -5355,7 +5355,7 @@ fn is_volume_set(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
     if is_rar_volume_name(&name) {
         // A lone part1 is a complete single-volume archive and
-        // must stay modifiable (Morty: 1-volume reject); only a
+        // must stay modifiable; only a
         // set with another part present (or a later part opened
         // directly) is a volume set.
         let Some((prefix, num, _width, suffix, _base)) = parse_volume_name(&name) else {
@@ -19957,7 +19957,7 @@ mod tests {
         assert_eq!(parse_volume_size("100").unwrap(), 100_000);
         assert_eq!(parse_volume_size("1.5M").unwrap(), 1_500_000);
         assert_eq!(parse_volume_size("1m").unwrap(), 1048576);
-        // Morty regressions: overflow must error, never saturate
+        // Regression: overflow must error, never saturate
         // into one huge volume with rc0; sub-byte/exponent/inf
         // forms must not silently become no volumes either.
         assert!(parse_volume_size("999999999999999999999T").is_err());

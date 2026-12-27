@@ -86,7 +86,7 @@ use crate::EntryInfo;
 
 const CHROME: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEC, 0xF0);
 const CHROME_LINE: egui::Color32 = egui::Color32::from_rgb(0xE3, 0xE3, 0xE6);
-// Soft light theme (Ilya's preferred Mac-like look): near-white chrome,
+// Soft light theme: near-white chrome,
 // gentle selection/hover blues, no harsh grey or square corners.
 const SELECT_BG: egui::Color32 = egui::Color32::from_rgb(0xD6, 0xE9, 0xFF);
 const HOVER_BG: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xF3, 0xFE);
