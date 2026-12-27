@@ -111,6 +111,19 @@ size tests.
 | Archive size, small files | **273,344 B** | 287,963 B | ✅ smaller |
 | Archive size, solid | **98,763 B** | 109,395 B | ✅ smaller |
 
+## Why switch?
+
+You already know this program. Same menus, same toolbar, same dialogs,
+same right-click cascade, same CLI switches your scripts use — except:
+
+- 🚫 **No trial. No nag screens. No "please purchase" countdown.** Ever.
+- ⚡ **Faster in every benchmarked case**, and smaller archives too (table above).
+- 🌙 **Real dark mode**, native Win32 — menus, dialogs, context menu, all of it.
+- 🔓 **Open source, MIT.** Read it, fork it, ship it. Your archiver answers to you.
+- 🛡️ **Safety built in**: archive-bomb guard on actual decompressed bytes,
+  path-traversal protection, hostile-archive hardening.
+- 🦀 **Written in Rust**, memory-safe by construction, single small binary.
+
 ## Features
 
 | | |
@@ -121,7 +134,7 @@ size tests.
 | **Compression** | Store → Best, solid archives, dictionary sizes, multithreaded (`-mt`), profiles |
 | **Volumes** | Native multi-volume RAR (`part1.rar`, `part2.rar`, …) plus `.rev` recovery volumes |
 | **Recovery** | Recovery record, repair, authenticity verification |
-| **Encryption** | Password-protected archives (ZIP AES-256, 7z AES-256), encrypted password manager |
+| **Encryption** | Password-protected archives (ZIP AES-256, 7z AES-256, RAR AES), encrypted password manager |
 | **SFX** | Self-extracting archives with script, icon and options |
 | **Safety** | Archive-bomb guard on actual decompressed bytes, path-traversal protection |
 | **CLI** | Full RAR-style command line: `a l t x e d rn u f` and much more |
@@ -138,6 +151,21 @@ rustrar a -s -m5 -mt4 solid.rar dir solid, best, 4 threads
 
 Exit codes follow the classic convention (`0` success, `6` missing archive,
 `7` unknown command, …), so existing scripts keep working.
+
+## Join us ⭐
+
+RustRAR is built in the open and moving fast — new releases land
+constantly, every dialog screenshot-tested in CI, every format
+byte-checked against reference archives.
+
+- ⭐ **Star the repo** so more people find a free, faster alternative.
+- 🐛 **Found a bug or a weird archive?** Open an issue — hostile test
+  files are especially welcome.
+- 🔧 **Want to contribute?** The codebase is plain Rust, CI builds
+  everything, and the CLI/GUI/format layers are cleanly separated.
+- 📣 **Tell a friend** who's still clicking through trial dialogs.
+
+The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
 
 ---
 
