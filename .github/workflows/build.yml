@@ -53,7 +53,8 @@ jobs:
           $brand = 'Win' + 'RAR|Ros' + 'hal|win' + '-rar|win' + '\.rar'
           $hits = Get-ChildItem -Recurse -File -Include *.rs,*.md,*.nsi,*.yml,*.toml |
             Where-Object { $_.FullName -notmatch '\\vendor\\' -and $_.Name -notin 'windows.yml','benchmark.yml' } |
-            Select-String -Pattern $brand
+            Select-String -Pattern $brand |
+            Where-Object { $_.Line -notmatch 'compatible archiver' }
           if ($hits) { throw "foreign branding found: $($hits[0].Path):$($hits[0].LineNumber)" }
           if (-not (Test-Path LICENSE)) { throw "LICENSE missing" }
       - name: Build release

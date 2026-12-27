@@ -10848,7 +10848,7 @@ fn rar_unstage(staged: &Path, original: &Path) {
 }
 
 // RAR extraction/listing uses the vendored UnRAR source. Per its
-// license, paragraph 2 in full:
+// license, paragraph 2 in full (also in NOTICE):
 //
 // UnRAR source code may be used in any software to handle
 // RAR archives without limitations free of charge, but cannot be
@@ -10861,7 +10861,7 @@ fn rar_unstage(staged: &Path, original: &Path) {
 // is not available, and in source code comments of resulting package.
 //
 // The RAR encoder (create_rar5) is an independent Rust implementation
-// and shares no code with UnRAR. See NOTICE.
+// and shares no code with UnRAR.
 fn rar_open(path: &Path) -> io::Result<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>> {
     let staged = rar_stage(path)?;
     let result = match password() {
