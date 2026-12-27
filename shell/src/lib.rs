@@ -102,17 +102,19 @@ mod imp {
         }
     }
 
+    // Original menu order (REA 7.30): open group, archiving
+    // group, extraction group, test/convert group.
     const SUBCOMMANDS: [Kind; 12] = [
         Kind::Open,
-        Kind::ExtractFiles,
-        Kind::ExtractHere,
-        Kind::ExtractTo,
-        Kind::ExtractEach,
         Kind::AddDialog,
         Kind::AddToRar,
         Kind::AddToZip,
-        Kind::CompressRarEmail,
         Kind::CompressEmail,
+        Kind::CompressRarEmail,
+        Kind::ExtractFiles,
+        Kind::ExtractHere,
+        Kind::ExtractEach,
+        Kind::ExtractTo,
         Kind::Test,
         Kind::Convert,
     ];
@@ -199,6 +201,11 @@ mod imp {
     /// wildcards ("*", "*.rar", "backup*") matched against the
     /// file name, case-insensitive, like the original.
     fn always_archiving_for(path: &Path) -> bool {
+        // Original default masks: "*.iso" (REA 7.30). An
+        // explicitly empty setting means no override; absent
+        // setting falls back to the original default. The
+        // settings writer always writes the value, seeding
+        // "*.iso" when unset, so empty here is explicit.
         let masks = shell_setting_string("AlwaysArchivingFor");
         if masks.trim().is_empty() {
             return false;
@@ -366,7 +373,9 @@ mod imp {
             // "Add to <name>" item (profile format), not both
             // RAR and ZIP variants (Ilya, 2026-12-27: menu had
             // too many items vs the original).
-            let item_on = if self.kind == Kind::AddToZip {
+            // Original defaults (REA 7.30): Test and Convert
+            // default OFF; Add to ZIP is our opt-in extra.
+            let item_on = if matches!(self.kind, Kind::AddToZip | Kind::Test | Kind::Convert) {
                 shell_setting_default(self.kind.setting_name(), false)
             } else {
                 shell_setting(self.kind.setting_name())

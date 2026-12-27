@@ -1687,8 +1687,8 @@ fn write_shell_registry_values() -> Result<(), String> {
         ("ItemAddToZip", item_flag("ctx_add_zip", false)),
         ("ItemCompressRarEmail", item_flag("ctx_compress_rar_email", true)),
         ("ItemCompressEmail", item_flag("ctx_compress_email", true)),
-        ("ItemTest", item_flag("ctx_test", true)),
-        ("ItemConvert", item_flag("ctx_convert", true)),
+        ("ItemTest", item_flag("ctx_test", false)),
+        ("ItemConvert", item_flag("ctx_convert", false)),
     ] {
         let status = std::process::Command::new("reg.exe")
             .args([
@@ -1710,7 +1710,7 @@ fn write_shell_registry_values() -> Result<(), String> {
         }
     }
     // "Always display archiving items for" masks (string value).
-    let masks = extra_get("ctx_always_archiving").unwrap_or_default();
+    let masks = extra_get("ctx_always_archiving").unwrap_or_else(|| "*.iso".into());
     let status = std::process::Command::new("reg.exe")
         .args([
             "add",
@@ -14849,8 +14849,8 @@ fn context_items_dialog(owner: HWND) {
         ("ctx_add_zip", "Add to <archive name>.zip", false),
         ("ctx_compress_rar_email", "Compress to <archive name>.rar and email", true),
         ("ctx_compress_email", "Compress and email...", true),
-        ("ctx_test", "&Test archive", true),
-        ("ctx_convert", "Convert archive...", true),
+        ("ctx_test", "&Test archive", false),
+        ("ctx_convert", "Convert archive...", false),
     ];
     let mut spec = DlgSpec::new("Context menu items", 280, 232);
     spec.controls = items
@@ -14877,9 +14877,10 @@ fn context_items_dialog(owner: HWND) {
             },
         );
     }
-    initial
-        .text
-        .insert(201, extra_get("ctx_always_archiving").unwrap_or_default());
+    initial.text.insert(
+        201,
+        extra_get("ctx_always_archiving").unwrap_or_else(|| "*.iso".into()),
+    );
     if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
         extra_set(&[("ctx_always_archiving", result.get(201).trim())]);
         let pairs: Vec<(&str, &str)> = items
