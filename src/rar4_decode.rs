@@ -487,6 +487,14 @@ struct BitStream<'r> {
     eof: bool,
     real_bits_left: u64,
     total_bits: u64,
+    /// Chunk buffer between the reader and the reservoir:
+    /// refilling byte-by-byte through `dyn Read` cost one
+    /// syscall per packed byte on the file-backed portion
+    /// reader, which dominated RAR4 decode of large
+    /// literal-heavy entries (the oracle bench archives).
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
 }
 
 impl<'r> BitStream<'r> {
@@ -498,6 +506,9 @@ impl<'r> BitStream<'r> {
             eof: false,
             real_bits_left: packed_len.saturating_mul(8),
             total_bits: packed_len.saturating_mul(8),
+            buf: Vec::new(),
+            buf_pos: 0,
+            buf_len: 0,
         }
     }
 
@@ -515,14 +526,37 @@ impl<'r> BitStream<'r> {
     }
 
     fn fill(&mut self, want: u32) {
-        while self.count < want && !self.eof {
-            let mut byte = [0u8; 1];
-            match self.reader.read(&mut byte) {
-                Ok(1) => {
-                    self.reservoir = (self.reservoir << 8) | byte[0] as u64;
-                    self.count += 8;
+        // Top the reservoir up as far as it goes (not just
+        // to `want`) so peek/skip pairs rarely refill.
+        while self.count <= 56 && !self.eof {
+            if self.buf_pos >= self.buf_len {
+                if self.buf.is_empty() {
+                    self.buf = vec![0u8; 64 * 1024];
                 }
-                _ => self.eof = true,
+                match self.reader.read(&mut self.buf) {
+                    Ok(0) | Err(_) => {
+                        self.eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        self.buf_len = n;
+                        self.buf_pos = 0;
+                    }
+                }
+            }
+            let take = ((64 - self.count) / 8) as usize;
+            let avail = self.buf_len - self.buf_pos;
+            let n = take.min(avail);
+            for &byte in &self.buf[self.buf_pos..self.buf_pos + n] {
+                self.reservoir = (self.reservoir << 8) | byte as u64;
+            }
+            self.buf_pos += n;
+            self.count += (n * 8) as u32;
+            if self.count >= want && n == avail && avail < take {
+                // Reader returned a short chunk; loop to
+                // refill the chunk buffer rather than
+                // returning with a near-empty reservoir.
+                continue;
             }
         }
     }
@@ -3995,17 +4029,25 @@ impl Archive {
         if sink.produced + len as u64 > quota {
             return Err(corrupt("match exceeds unpacked size"));
         }
+        // Copy within the window in place (overlap via
+        // extend_from_within), then hand the produced
+        // bytes to the sink in one push. The old path
+        // staged through a stack buffer in dist-sized
+        // runs with a sink push per run.
+        let start_len = self.state.window.len();
         let mut produced = 0usize;
-        let mut buf = [0u8; 8192];
         while produced < len {
-            let window_len = self.state.window.len();
-            let start = window_len - dist;
-            let run = (len - produced).min(dist).min(buf.len());
-            buf[..run].copy_from_slice(&self.state.window[start..start + run]);
-            self.state.note_produced(run);
-            self.state.push_window(&buf[..run]);
-            sink.push(&buf[..run])?;
+            let start = self.state.window.len() - dist;
+            let run = (len - produced).min(dist);
+            self.state.window.extend_from_within(start..start + run);
             produced += run;
+        }
+        self.state.note_produced(len);
+        sink.push(&self.state.window[start_len..start_len + len])?;
+        let cap = self.state.window_cap.max(64 * 1024);
+        if self.state.window.len() > cap + 1024 * 1024 {
+            let excess = self.state.window.len() - cap;
+            self.state.window.drain(..excess);
         }
         Ok(())
     }
@@ -4037,6 +4079,12 @@ struct Sink<'w> {
 }
 
 const SINK_LAG: usize = 1024 * 1024;
+/// Flush only once this much beyond the lag has built
+/// up, draining back to the lag in one chunk. Draining
+/// on every push past the lag shifted the whole lag
+/// buffer per match-sized push — quadratic on large
+/// entries (the oracle bench archives, 8 MiB text).
+const SINK_FLUSH_CHUNK: usize = 1024 * 1024;
 
 impl Sink<'_> {
     fn new(out: &mut dyn Write) -> Sink<'_> {
@@ -4105,10 +4153,11 @@ impl Sink<'_> {
                 }
                 Some(front) => {
                     // Segment incomplete: flush only what
-                    // precedes it, beyond the lag window.
+                    // precedes it, beyond the lag window,
+                    // in amortized chunks.
                     let flushable = (front.start.saturating_sub(self.buffer_start))
                         as usize;
-                    if flushable > SINK_LAG {
+                    if flushable > SINK_LAG + SINK_FLUSH_CHUNK {
                         let n = flushable - SINK_LAG;
                         let head: Vec<u8> = self.buffer.drain(..n).collect();
                         self.buffer_start += n as u64;
@@ -4117,7 +4166,7 @@ impl Sink<'_> {
                     return Ok(());
                 }
                 None => {
-                    if self.buffer.len() > SINK_LAG {
+                    if self.buffer.len() > SINK_LAG + SINK_FLUSH_CHUNK {
                         let n = self.buffer.len() - SINK_LAG;
                         let head: Vec<u8> = self.buffer.drain(..n).collect();
                         self.buffer_start += n as u64;
@@ -5437,6 +5486,47 @@ mod tests {
         fs::write(&path, &bytes[..bytes.len() - 2]).unwrap();
         assert!(extract_all(&path, None).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bitstream_buffered_refill_across_chunks() {
+        // Pattern longer than the 64 KiB chunk buffer;
+        // mixed-width reads must reproduce it exactly,
+        // including across chunk boundaries, and reading
+        // past the packed length must error.
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 31 + 7) as u8).collect();
+        let mut cursor = io::Cursor::new(data.clone());
+        let mut br = BitStream::new(&mut cursor, data.len() as u64);
+        let mut out = Vec::new();
+        while out.len() < data.len() - 2 {
+            // 12 + 4 bits = two bytes, unaligned widths.
+            let hi = br.read(12).unwrap();
+            let lo = br.read(4).unwrap();
+            out.push((hi >> 4) as u8);
+            out.push((((hi & 0xF) << 4) | lo) as u8);
+        }
+        assert_eq!(out, data[..out.len()]);
+        // Drain the rest, then overrun must error.
+        while br.read(8).is_ok() {}
+        assert!(br.read(1).is_err());
+    }
+
+    #[test]
+    fn sink_amortized_flush_large_entry() {
+        // Many match-sized pushes past the lag: output
+        // must be byte-exact and fully written on finish.
+        let mut out: Vec<u8> = Vec::new();
+        let mut sink = Sink::new(&mut out);
+        let chunk = [0xABu8; 98];
+        let pushes = 40_000usize;
+        for _ in 0..pushes {
+            sink.push(&chunk).unwrap();
+        }
+        assert_eq!(sink.produced, (pushes * chunk.len()) as u64);
+        sink.finish().unwrap();
+        assert_eq!(sink.written, (pushes * chunk.len()) as u64);
+        assert_eq!(out.len(), pushes * chunk.len());
+        assert!(out.iter().all(|&b| b == 0xAB));
     }
 
     #[test]

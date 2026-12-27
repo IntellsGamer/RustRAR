@@ -100,6 +100,59 @@ jobs:
           $fa = [char]0x0633 + [char]0x0644 + [char]0x0627 + [char]0x0645 + '.txt'
           [IO.File]::WriteAllText("$corpus\$fa", $words * 50)
           [IO.File]::WriteAllText("$corpus\café-ü.txt", $words * 50)
+          # Natural-text corpus (~60k words) for the true
+          # PPMd fixture: the repetitive text.txt above is
+          # LZ territory and the encoder never picks PPMd
+          # for it even with -mct. Seeded syllable-built
+          # vocabulary with Zipf-ish word choice, function
+          # words, morphology and sentence structure gives
+          # context modelling something to win on.
+          $onsets = @('b','br','c','cl','d','dr','f','fl','g','gr','h','j','k','l','m','n','p','pl','pr','qu','r','s','sc','sh','sl','sm','sn','sp','st','str','t','th','tr','v','w','wr','z','ch','cr','fr','gl','gr','ph','sk','sw','tw','wh')
+          $vowels = @('a','e','i','o','u','ai','ea','ee','ei','ia','ie','io','oa','oo','ou','au','ay','ey','oy','ue')
+          $codas = @('','b','ck','d','f','g','k','l','ld','lf','lk','ll','lm','ln','lp','lt','m','mb','mp','n','nc','nd','ng','nk','nt','p','ph','rd','rk','rl','rm','rn','rp','rs','rt','s','sh','sk','sp','ss','st','t','th','ts','x','z','ce','ge','se','te','ve','ze')
+          $suffixes = @('','s','es','ed','ing','ly','er','ers','est','ness','ment','ments','tion','tions','able','ible','ful','less','ous','ious','ive','ity','ies','ied','ally','ence','ance','ents','ants','ists','ism','age','ages','ure','ures','dom','ship','hood','ward','wise','like','most','over','under','work','land','side','time','day','way','man','men','house','book','word','life','hand','part','child','eye','woman','place','week','case','point','world','year','thing','fact','water','room','story','money','example','paper','music','river','garden','window','letter','market','winter','summer','morning','evening','village','country','people','family','friend','school','office','street','bridge','forest','valley','harbor','island','mountain','meadow','kitchen','library','journey','picture','question','answer','language','history','science','nature','weather','animal','flower','silver','golden','quiet','gentle','sudden','careful','happy','little','great','small','large','young','old','new','good','bad','long','short','high','low','early','late','hard','soft','warm','cold','bright','dark','deep','wide','narrow','heavy','light','strong','weak','rich','poor','free','busy','ready','simple','common','private','public','certain','possible','necessary','important','different','general','special','natural','national','personal','local','central','final','usual','similar','entire','single','double','whole','half','third','first','second','last','next','other','same','own','such','many','much','more','most','few','less','several','every','each','both','either','neither','another','any','some','none','all','no','one','two','three','four','five','six','seven','eight','nine','ten','hundred','thousand','million')
+          $vocab = [Collections.Generic.List[string]]::new()
+          $seen = @{}
+          while ($vocab.Count -lt 4000) {
+            $syl = 1 + $rng.Next(3)
+            $w = ''
+            for ($s = 0; $s -lt $syl; $s++) {
+              $w += $onsets[$rng.Next($onsets.Count)] + $vowels[$rng.Next($vowels.Count)] + $codas[$rng.Next($codas.Count)]
+            }
+            if ($w.Length -lt 3 -or $w.Length -gt 11) { continue }
+            if ($seen.ContainsKey($w)) { continue }
+            $seen[$w] = $true
+            $vocab.Add($w)
+          }
+          $function = @('the','of','and','a','an','in','is','it','you','that','he','was','for','on','are','as','with','his','they','i','at','be','this','have','from','or','one','had','by','word','but','what','some','we','can','out','other','were','all','there','when','up','use','your','how','said','each','she','which','their','will','how','if','about','many','then','them','would','like','so','these','her','long','make','thing','see','him','two','more','day','could','go','come','did','number','sound','no','most','people','my','over','know','water','than','call','first','who','may','down','side','been','now','find','any','new','work','part','take','get','place','made','live','where','after','back','little','only','round','man','year','came','show','every','good','me','give','our','under','name','very','through','just','form','sentence','great','think','say','help','low','line','differ','turn','cause','much','mean','before','move','right','boy','old','too','same','tell','does','set','three','want','air','well','also','play','small','end','put','home','read','hand','port','large','spell','add','even','land','here','must','big','high','such','follow','act','why','ask','men','change','went','light','kind','off','need','house','picture','try','us','again','animal','point','mother','world','near','build','self','earth','father','head','stand','own','page','should','country','found','answer','school','grow','study','still','learn','plant','cover','food','sun','four','between','state','keep','eye','never','last','let','thought','city','tree','cross','farm','hard','start','might','story','saw','far','sea','draw','left','late','run','dont','while','press','close','night','real','life','few','north','open','seem','together','next','white','children','begin','got','walk','example','ease','paper','group','always','music','those','both','mark','often','letter','until','mile','river','car','feet','care','second','book','carry','took','science','eat','room','friend','began','idea','fish','mountain','stop','once','base','hear','horse','cut','sure','watch','color','face','wood','main','enough','plain','girl','usual','young','ready','above','ever','red','list','though','feel','talk','bird','soon','body','dog','family','direct','pose','leave','song','measure','door','product','black','short','numeral','class','wind','question','happen','complete','ship','area','half','rock','order','fire','south','problem','piece','told','knew','pass','since','top','whole','king','space','heard','best','hour','better','true','during','hundred','five','remember','step','early','hold','west','ground','interest','reach','fast','verb','sing','listen','six','table','travel','less','morning','ten','simple','several','vowel','toward','war','lay','against','pattern','slow','center','love','person','money','serve','appear','road','map','rain','rule','govern','pull','cold','notice','voice','unit','power','town','fine','certain','fly','fall','lead','cry','dark','machine','note','wait','plan','figure','star','box','noun','field','rest','correct','able','pound','done','beauty','drive','stood','contain','front','teach','week','final','gave','green','oh','quick','develop','ocean','warm','free','minute','strong','special','mind','behind','clear','tail','produce','fact','street','inch','multiply','nothing','course','stay','wheel','full','force','blue','object','decide','surface','deep','moon','island','foot','system','busy','test','record','boat','common','gold','possible','plane','stead','dry','wonder','laugh','thousand','ago','ran','check','game','shape','equate','hot','miss','brought','heat','snow','tire','bring','yes','distant','fill','east','paint','language','among','grand','ball','yet','wave','drop','heart','am','present','heavy','dance','engine','position','arm','wide','sail','material','size','vary','settle','speak','weight','general','ice','matter','circle','pair','include','divide','syllable','felt','perhaps','pick','sudden','count','square','reason','length','represent','art','subject','region','energy','hunt','probable','bed','brother','egg','ride','cell','believe','fraction','forest','sit','race','window','store','summer','train','sleep','prove','lone','leg','exercise','wall','catch','mount','wish','sky','board','joy','winter','sat','written','wild','instrument','kept','glass','grass','cow','job','edge','sign','visit','past','soft','fun','bright','gas','weather','month','million','bear','finish','happy','hope','flower','clothe','strange','gone','jump','baby','eight','village','meet','root','buy','raise','solve','metal','whether','push','seven','paragraph','third','shall','held','hair','describe','cook','floor','either','result','burn','hill','safe','cat','century','consider','type','law','bit','coast','copy','phrase','silent','tall','sand','soil','roll','temperature','finger','industry','value','fight','lie','beat','excite','natural','view','sense','ear','else','quite','broke','case','middle','kill','son','lake','moment','scale','loud','spring','observe','child','straight','consonant','nation','dictionary','milk','speed','method','organ','pay','age','section','dress','cloud','surprise','quiet','stone','tiny','climb','cool','design','poor','lot','experiment','bottom','key','iron','single','stick','flat','twenty','skin','smile','crease','hole','trade','melody','trip','office','receive','row','mouth','exact','symbol','die','least','trouble','shout','except','wrote','seed','tone','join','suggest','clean','break','lady','yard','rise','bad','blow','oil','blood','touch','grew','cent','mix','team','wire','cost','lost','brown','wear','garden','equal','sent','choose','fell','fit','flow','fair','bank','collect','save','control','decimal','ear','else','quite','broke','case','middle','kill','son','lake','moment','scale','loud','spring','observe','child','straight','consonant','nation','dictionary','milk','speed','method','organ','pay','age','section','dress','cloud','surprise','quiet','stone','tiny','climb','cool','design','poor','lot','experiment','bottom','key','iron','single','stick','flat','twenty','skin','smile','crease','hole','trade','melody','trip','office','receive','row','mouth','exact','symbol','die','least','trouble','shout','except','wrote','seed','tone','join','suggest','clean','break','lady','yard','rise','bad','blow','oil','blood','touch','grew','cent','mix','team','wire','cost','lost','brown','wear','garden','equal','sent','choose','fell','fit','flow','fair','bank','collect','save','control')
+          $nat = [Text.StringBuilder]::new()
+          $wordCount = 0
+          while ($wordCount -lt 60000) {
+            $sentLen = 5 + $rng.Next(14)
+            for ($i = 0; $i -lt $sentLen; $i++) {
+              if ($rng.NextDouble() -lt 0.42) {
+                $w = $function[[int]([Math]::Pow($rng.NextDouble(), 1.8) * $function.Count)]
+              } else {
+                $rank = [int]([Math]::Pow($rng.NextDouble(), 2.2) * $vocab.Count)
+                if ($rank -ge $vocab.Count) { $rank = $vocab.Count - 1 }
+                $w = $vocab[$rank]
+                if ($rng.NextDouble() -lt 0.35) {
+                  $w += $suffixes[$rng.Next($suffixes.Count)]
+                }
+              }
+              if ($i -eq 0) { $w = $w.Substring(0,1).ToUpper() + $w.Substring(1) }
+              [void]$nat.Append($w)
+              $wordCount++
+              if ($i -lt $sentLen - 1) {
+                if ($rng.NextDouble() -lt 0.08) { [void]$nat.Append(',') }
+                [void]$nat.Append(' ')
+              }
+            }
+            [void]$nat.Append('. ')
+            if ($rng.NextDouble() -lt 0.12) { [void]$nat.Append("`n`n") }
+          }
+          [IO.File]::WriteAllText("$corpus\natural.txt", $nat.ToString())
+          Write-Host "natural.txt words=$wordCount bytes=$($nat.Length)"
           [IO.File]::WriteAllText("$w\comment.txt", "oracle fixture comment`nsecond line`n")
           [IO.File]::WriteAllText("$w\empty-stdin.txt", '')
 
@@ -172,9 +225,14 @@ jobs:
           foreach ($d in '64k', '4m') {
             $fixtures += ,@("rar4-m3-dict$d", @('-ma4', '-m3', "-md$d"), @('text.txt'), '')
           }
-          # PPMd text mode (RAR4) and filter bait.
+          # PPMd text mode (RAR4) and filter bait. The
+          # natural-text fixture is the one that must
+          # actually select PPMd (verified by size against
+          # the LZ encoding below); text.txt is repetitive
+          # enough that the encoder stays with LZ.
           $fixtures += ,@('rar4-ppmd-m3', @('-ma4', '-m3', '-mct'), @('text.txt'), '')
           $fixtures += ,@('rar4-ppmd-m5', @('-ma4', '-m5', '-mct'), @('text.txt'), '')
+          $fixtures += ,@('rar4-ppmd-natural', @('-ma4', '-m5', '-mct'), @('natural.txt'), '')
           $fixtures += ,@('rar5-exe-m5', @('-m5'), @('prog.exe'), '')
           $fixtures += ,@('rar4-exe-m5', @('-ma4', '-m5', '-mce'), @('prog.exe'), '')
           $fixtures += ,@('rar5-audio-m5', @('-m5'), @('tone.wav'), '')
@@ -214,6 +272,24 @@ jobs:
                 OrigRc = $created.Rc; NativeRc = ''; Detail = 'oracle could not create fixture' }
               Write-Host "CREATE-FAIL $name rc=$($created.Rc)"
               continue
+            }
+            if ($name -eq 'rar4-ppmd-natural') {
+              # Prove PPMd was actually selected: the same
+              # file encoded as plain LZ (-m5, no -mct)
+              # must be larger. If it is not, this fixture
+              # exercises nothing and the corpus needs work.
+              $lzArc = Join-Path $fixDir 'rar4-ppmd-natural-lz.rar'
+              $lz = Invoke-Tool $orig @('a', '-y', '-ma4', '-m5', $lzArc, 'natural.txt') $corpus $false
+              $ppmdSize = (Get-Item $openPath).Length
+              $lzSize = if (Test-Path $lzArc) { (Get-Item $lzArc).Length } else { 0 }
+              Write-Host "PPMD-CHECK ppmd=$ppmdSize lz=$lzSize lzRc=$($lz.Rc)"
+              if ($lz.Rc -ne 0 -or $ppmdSize -ge $lzSize) {
+                $results += [pscustomobject]@{ Fixture = $name; Status = 'FAIL'
+                  OrigRc = $created.Rc; NativeRc = ''
+                  Detail = "PPMd not selected: ppmd=$ppmdSize lz=$lzSize" }
+                Write-Host "FAIL $name PPMd not selected ppmd=$ppmdSize lz=$lzSize"
+                continue
+              }
             }
             $pwArgs = @()
             if ($password) { $pwArgs = @("-p$password") }
@@ -272,6 +348,7 @@ jobs:
 
           # ---- Decode benchmark leg ------------------------------
           $benchRows = @()
+          $benchFail = 0
           if ($env:RUN_BENCH -eq 'true') {
             $benchCorpus = Join-Path $w 'bench-corpus'
             New-Item -ItemType Directory -Force $benchCorpus | Out-Null
@@ -297,6 +374,8 @@ jobs:
               $arcSize = (Get-Item $barc).Length
               foreach ($who in 'orig', 'native') {
                 $times = @()
+                $failRc = $null
+                $failLog = ''
                 foreach ($run in 1..5) {
                   $out = Join-Path $w "bench-out-$bname-$who-$run"
                   New-Item -ItemType Directory -Force $out | Out-Null
@@ -305,7 +384,10 @@ jobs:
                   } else {
                     $r = Invoke-Tool $rr @('x', '-y', $barc, "$out\") $w $true
                   }
-                  if ($r.Rc -ne 0) { $times = @(); break }
+                  if ($r.Rc -ne 0) {
+                    $times = @(); $failRc = $r.Rc; $failLog = $r.Log
+                    break
+                  }
                   $times += $r.Sec
                   Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
                 }
@@ -319,7 +401,17 @@ jobs:
                   Write-Host ("BENCH {0} {1} median {2:N3}s min {3:N3}s arc {4}B" -f `
                     $bname, $who, $median, $sorted[0], $arcSize)
                 } else {
-                  Write-Host "BENCH-FAIL $bname $who"
+                  # A bench extract failure is a real
+                  # failure (rc -999 = 120s timeout), not
+                  # a skip: report it, keep the archive
+                  # and log as artifacts, fail the job.
+                  $benchFail++
+                  Write-Host "BENCH-FAIL $bname $who rc=$failRc"
+                  Write-Host $failLog
+                  $dest = Join-Path $failDir "bench-$bname-$who"
+                  New-Item -ItemType Directory -Force $dest | Out-Null
+                  Copy-Item $barc $dest -Force
+                  [IO.File]::WriteAllText("$dest\bench.log", "rc=$failRc`n$failLog")
                 }
               }
             }
@@ -351,8 +443,8 @@ jobs:
           if ($benchRows.Count) {
             $benchRows | Export-Csv (Join-Path $failDir 'decode-bench.csv') -NoTypeInformation
           }
-          Write-Host "oracle matrix: $pass pass, $fail fail"
-          if ($fail -gt 0) { exit 1 }
+          Write-Host "oracle matrix: $pass pass, $fail fail, bench fail $benchFail"
+          if ($fail -gt 0 -or $benchFail -gt 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
