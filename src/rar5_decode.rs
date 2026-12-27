@@ -1785,15 +1785,17 @@ impl Archive {
 // payload byte minus 1, bits 3-4: payload-size byte count minus 1,
 // bit 6: last block, bit 7: Huffman tables present), checksum byte
 // (0x5A ^ flags ^ size bytes), payload size little-endian, then the
-// MSB-first bit payload. Tables: 20 level code lengths as nibbles
-// (15 = zero-run escape, oracle-confirm), RLE-coded lengths for
+// MSB-first bit payload. Tables: 19 level code lengths as nibbles
+// (15 = zero-run escape; level symbols 0-14 literal length,
+// 15/16 repeat previous, 17/18 zero run; oracle-confirmed
+// 2026-12-27 against original-created fixtures), RLE lengths for
 // Main 306 / Distance 64 / Align 16 / Length 44.
 
 const MAIN_SYMBOLS: usize = 306;
 const DIST_SYMBOLS: usize = 64;
 const ALIGN_SYMBOLS: usize = 16;
 const LENGTH_SYMBOLS: usize = 44;
-const LEVEL_SYMBOLS: usize = 20;
+const LEVEL_SYMBOLS: usize = 19;
 const TABLE_SIZE: usize = MAIN_SYMBOLS + DIST_SYMBOLS + ALIGN_SYMBOLS + LENGTH_SYMBOLS;
 /// Filter blocks longer than this are cancelled by decoders
 /// (encoder never plans above 256 KiB segments).
@@ -2190,7 +2192,7 @@ fn length_bonus(dist: usize) -> usize {
 }
 
 fn parse_tables(br: &mut BitReader) -> io::Result<Tables> {
-    // 20 level code lengths, 4 bits each. 15 is a zero-run
+    // 19 level code lengths, 4 bits each. 15 is a zero-run
     // escape: the next nibble counts additional zero lengths.
     // Our encoder caps level lengths at 14 and never emits it;
     // original-created fixtures must confirm this reading.
@@ -2218,38 +2220,41 @@ fn parse_tables(br: &mut BitReader) -> io::Result<Tables> {
     while filled < TABLE_SIZE {
         let symbol = level.decode(br)? as usize;
         match symbol {
-            0..=15 => {
+            0..=14 => {
                 lengths[filled] = symbol as u8;
                 filled += 1;
             }
-            16 | 17 => {
+            15 | 16 => {
                 if filled == 0 {
                     return Err(corrupt("code length repeat with no previous length"));
                 }
                 let prev = lengths[filled - 1];
-                let repeat = if symbol == 16 {
+                let repeat = if symbol == 15 {
                     3 + br.read(3)? as usize
                 } else {
                     11 + br.read(7)? as usize
                 };
                 if filled + repeat > TABLE_SIZE {
-                    return Err(corrupt("code length repeat overruns table"));
+                    // Final run may overrun the table; clip it.
+                    let take = TABLE_SIZE - filled;
+                    for slot in &mut lengths[filled..filled + take] {
+                        *slot = prev;
+                    }
+                    filled = TABLE_SIZE;
+                    break;
                 }
                 for slot in &mut lengths[filled..filled + repeat] {
                     *slot = prev;
                 }
                 filled += repeat;
             }
-            18 | 19 => {
-                let repeat = if symbol == 18 {
+            17 | 18 => {
+                let repeat = if symbol == 17 {
                     3 + br.read(3)? as usize
                 } else {
                     11 + br.read(7)? as usize
                 };
-                if filled + repeat > TABLE_SIZE {
-                    return Err(corrupt("code length zero run overruns table"));
-                }
-                filled += repeat;
+                filled = (filled + repeat).min(TABLE_SIZE);
             }
             _ => return Err(corrupt("invalid level symbol")),
         }
@@ -3076,6 +3081,36 @@ mod tests {
                 (state >> 32) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn oracle_table_grammar_19_level_symbols() {
+        // Block payload of an original-created RAR5 -m3 archive
+        // (oracle fixture rar5-m3, text.txt). Level alphabet is
+        // 19 symbols: 0-14 literal lengths, 15/16 repeat previous,
+        // 17/18 zero runs. All four tables must parse complete.
+        let hex = "24554333f65053a5556a9c6c6d91f821c70212fbc90893a0a51fa096ee86f865519ffde74e1ca7727a5329caec399cb19ebad637e1a5abc29e33d37da5efab1d7f9cbf79ef68779d29f6d2b95d7d65af996d5f7ace5beb9f6e2daa56ae32de55df8db9ab956dc7f800000001f19c8ff0000000011fe0000000023fc0000000047f8000000008ff0000000011fe0000000023fc0000000047f8000000008ff0000000011fe0000000023fc000000007f400";
+        let payload: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let mut br = BitReader {
+            data: &payload,
+            bitpos: 0,
+            total_bits: payload.len() * 8,
+        };
+        let tables = parse_tables(&mut br).unwrap();
+        assert_eq!(br.bitpos, 318);
+        assert!(tables.main.max_len > 0);
+        assert!(tables.dist.max_len > 0);
+        assert!(tables.align.max_len > 0);
+        assert!(tables.length.max_len > 0);
+        // First literal symbols spell the start of the text.
+        let mut first = Vec::new();
+        for _ in 0..5 {
+            first.push(tables.main.decode(&mut br).unwrap() as u8);
+        }
+        assert_eq!(&first, b"alpha");
     }
 
     #[test]

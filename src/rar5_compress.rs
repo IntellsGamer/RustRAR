@@ -1,6 +1,6 @@
 //! RAR5 compressed-data encoder (methods 1-5), clean-room from the
 //! published RAR5 format layout: byte-aligned compressed blocks, each
-//! with a 20-symbol level Huffman table describing the code lengths of
+//! with a 19-symbol level Huffman table describing the code lengths of
 //! the Main (306), Distance (64), Align (16) and Length (44) tables,
 //! followed by MSB-first Huffman-coded literals and LZ matches.
 //!
@@ -34,7 +34,7 @@ pub const MAIN_SYMBOLS: usize = 306;
 pub const DIST_SYMBOLS: usize = 64;
 pub const ALIGN_SYMBOLS: usize = 16;
 pub const LENGTH_SYMBOLS: usize = 44;
-const LEVEL_SYMBOLS: usize = 20;
+const LEVEL_SYMBOLS: usize = 19;
 const TABLE_SIZE: usize = MAIN_SYMBOLS + DIST_SYMBOLS + ALIGN_SYMBOLS + LENGTH_SYMBOLS;
 /// Longest match the length slots can express (before distance bonus).
 const MAX_MATCH: usize = 4097;
@@ -590,8 +590,9 @@ fn length_bonus(dist: usize) -> usize {
 }
 
 /// RLE tokens for the concatenated code lengths, in level symbols:
-/// 0-15 literal length, 16/17 repeat previous (short/long),
-/// 18/19 zero run (short/long). Each token: (symbol, extra bits, value).
+/// 0-14 literal length, 15/16 repeat previous (short/long),
+/// 17/18 zero run (short/long). Each token: (symbol, extra bits, value).
+/// (Oracle-confirmed grammar, 2026-12-27.)
 fn rle_lengths(lengths: &[u8]) -> Vec<(usize, u32, u32)> {
     let mut tokens = Vec::with_capacity(lengths.len() / 2 + 8);
     let mut i = 0;
@@ -611,14 +612,14 @@ fn rle_lengths(lengths: &[u8]) -> Vec<(usize, u32, u32)> {
                     }
                     left = 0;
                 } else if left <= 10 {
-                    tokens.push((18, 3, (left - 3) as u32));
+                    tokens.push((17, 3, (left - 3) as u32));
                     left = 0;
                 } else {
                     let mut chunk = left.min(138);
                     if left - chunk == 1 || left - chunk == 2 {
                         chunk -= 3 - (left - chunk);
                     }
-                    tokens.push((19, 7, (chunk - 11) as u32));
+                    tokens.push((18, 7, (chunk - 11) as u32));
                     left -= chunk;
                 }
             }
@@ -632,14 +633,14 @@ fn rle_lengths(lengths: &[u8]) -> Vec<(usize, u32, u32)> {
                     }
                     left = 0;
                 } else if left <= 10 {
-                    tokens.push((16, 3, (left - 3) as u32));
+                    tokens.push((15, 3, (left - 3) as u32));
                     left = 0;
                 } else {
                     let mut chunk = left.min(138);
                     if left - chunk == 1 || left - chunk == 2 {
                         chunk -= 3 - (left - chunk);
                     }
-                    tokens.push((17, 7, (chunk - 11) as u32));
+                    tokens.push((16, 7, (chunk - 11) as u32));
                     left -= chunk;
                 }
             }
@@ -698,10 +699,10 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
     ensure_two(&mut dist_freq);
     ensure_two(&mut length_freq);
 
-    let main_lengths = huffman_lengths(&main_freq, 15);
-    let dist_lengths = huffman_lengths(&dist_freq, 15);
+    let main_lengths = huffman_lengths(&main_freq, 14);
+    let dist_lengths = huffman_lengths(&dist_freq, 14);
     let align_lengths = vec![4u8; ALIGN_SYMBOLS];
-    let length_lengths = huffman_lengths(&length_freq, 15);
+    let length_lengths = huffman_lengths(&length_freq, 14);
 
     let mut all_lengths = Vec::with_capacity(TABLE_SIZE);
     all_lengths.extend_from_slice(&main_lengths);
@@ -1954,27 +1955,27 @@ mod tests {
         let mut prev = 0u8;
         for (symbol, _, extra) in tokens {
             match symbol {
-                0..=15 => {
+                0..=14 => {
                     decoded.push(symbol as u8);
                     prev = symbol as u8;
                 }
-                16 => {
+                15 => {
                     for _ in 0..3 + extra {
                         decoded.push(prev);
                     }
                 }
-                17 => {
+                16 => {
                     for _ in 0..11 + extra {
                         decoded.push(prev);
                     }
                 }
-                18 => {
+                17 => {
                     for _ in 0..3 + extra {
                         decoded.push(0);
                     }
                     prev = 0;
                 }
-                19 => {
+                18 => {
                     for _ in 0..11 + extra {
                         decoded.push(0);
                     }

@@ -33,7 +33,10 @@ jobs:
         shell: pwsh
         run: |
           $pkg = 'win' + 'rar'
-          choco install $pkg -y --no-progress
+          # Pin 6.24: 7.00 removed RAR 4.x archive creation
+          # (-ma4), which the RAR4 fixtures need. Extraction of
+          # RAR5 fixtures is unaffected.
+          choco install $pkg --version=6.24.0 -y --no-progress
       - name: Oracle matrix and decode benchmark
         shell: pwsh
         env:
@@ -162,7 +165,8 @@ jobs:
           $fixtures += ,@('rar5-m5-solid', @('-m5', '-s'), $base, '')
           $fixtures += ,@('rar4-m3-solid', @('-ma4', '-m3', '-s'), $base, '')
           $fixtures += ,@('rar4-m5-solid', @('-ma4', '-m5', '-s'), $base, '')
-          foreach ($d in '64k', '1m', '64m') {
+          # RAR5 dictionary minimum is 128k; RAR4 allows 64k.
+          foreach ($d in '128k', '1m', '64m') {
             $fixtures += ,@("rar5-m3-dict$d", @('-m3', "-md$d"), @('text.txt'), '')
           }
           foreach ($d in '64k', '4m') {

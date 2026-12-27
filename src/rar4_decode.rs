@@ -1808,8 +1808,12 @@ impl PpmdRangeEncoder {
                 self.cache_size -= 1;
             }
             self.cache = (self.low >> 24) as u8;
+            // The new cache byte is the one pending byte;
+            // only an unresolved 0xFF run grows the count.
+            self.cache_size = 1;
+        } else {
+            self.cache_size += 1;
         }
-        self.cache_size += 1;
         self.low = (self.low & 0x00FF_FFFF) << 8;
     }
 
@@ -4410,12 +4414,21 @@ mod tests {
     /// lengths). Level lengths: 0->2, 1/2/18/19->3.
     fn write_tables(bw: &mut BitWriter, lengths: &[u8; TABLE_SIZE], reset: bool) {
         bw.write(reset as u32, 1);
+        // Level codes for every symbol this helper emits:
+        // 0, the literal lengths present, and 18/19 runs.
+        // (Symbol 3 was missing before, so its code was
+        // zero bits and the stream desynced.)
+        let mut needed = vec![0usize, 18, 19];
+        for &l in lengths.iter() {
+            if l > 0 && !needed.contains(&(l as usize)) {
+                needed.push(l as usize);
+            }
+        }
+        let level_len = if needed.len() <= 8 { 3 } else { 4 };
         let mut level_lengths = [0u8; LEVEL_SYMBOLS];
-        level_lengths[0] = 2;
-        level_lengths[1] = 3;
-        level_lengths[2] = 3;
-        level_lengths[18] = 3;
-        level_lengths[19] = 3;
+        for sym in needed {
+            level_lengths[sym] = level_len;
+        }
         for &l in &level_lengths {
             bw.write(l as u32, 4);
         }
@@ -4720,7 +4733,15 @@ mod tests {
         bw.write(code, len as u32);
         let (code, len) = main_codes[257];
         bw.write(code, len as u32);
-        bw.write(0, 3); // filter program size 0
+        // Definition: start 0, block length 0 (malformed).
+        let mut def = BitWriter::new();
+        write_vm_data(&mut def, 0);
+        write_vm_data(&mut def, 0);
+        let def_bytes = def.finish();
+        bw.write(0x20 | (def_bytes.len() as u32 - 1), 8);
+        for &b in &def_bytes {
+            bw.write(b as u32, 8);
+        }
         let packed = bw.finish();
         let path = lz_entry_archive(&dir, "vm.rar", &packed, b"0123456789");
         let err = extract_all(&path, None).unwrap_err();
