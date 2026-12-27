@@ -161,6 +161,44 @@ jobs:
           $ppmdSmall = $nat.ToString().Substring(0, 5000)
           [IO.File]::WriteAllText("$corpus\ppmd-small.txt", $ppmdSmall)
           Write-Host "ppmd-small.txt chars=$($ppmdSmall.Length)"
+          # Wall-shift probes for the PPMd model: a second
+          # natural corpus from a different seed (same
+          # distribution, different plaintext) and the
+          # original small plaintext with 100 natural chars
+          # prepended. If the native decoder diverges at
+          # the same symbol position on both, the wall is
+          # position/structural; if it moves with the
+          # plaintext context, it is model-state based.
+          $rng2 = [Random]::new(987654321)
+          $nat2 = [Text.StringBuilder]::new()
+          while ($nat2.Length -lt 5000) {
+            $sentLen = 5 + $rng2.Next(14)
+            for ($i = 0; $i -lt $sentLen; $i++) {
+              if ($rng2.NextDouble() -lt 0.42) {
+                $w2 = $function[[int]([Math]::Pow($rng2.NextDouble(), 1.8) * $function.Count)]
+              } else {
+                $rank = [int]([Math]::Pow($rng2.NextDouble(), 2.2) * $vocab.Count)
+                if ($rank -ge $vocab.Count) { $rank = $vocab.Count - 1 }
+                $w2 = $vocab[$rank]
+                if ($rng2.NextDouble() -lt 0.35) {
+                  $w2 += $suffixes[$rng2.Next($suffixes.Count)]
+                }
+              }
+              if ($i -eq 0) { $w2 = $w2.Substring(0,1).ToUpper() + $w2.Substring(1) }
+              [void]$nat2.Append($w2)
+              if ($i -lt $sentLen - 1) {
+                if ($rng2.NextDouble() -lt 0.08) { [void]$nat2.Append(',') }
+                [void]$nat2.Append(' ')
+              }
+            }
+            [void]$nat2.Append('. ')
+            if ($rng2.NextDouble() -lt 0.12) { [void]$nat2.Append("`n`n") }
+          }
+          $ppmdSeed2 = $nat2.ToString().Substring(0, 5000)
+          [IO.File]::WriteAllText("$corpus\ppmd-seed2.txt", $ppmdSeed2)
+          $ppmdPrepend = $ppmdSeed2.Substring(0, 100) + $ppmdSmall
+          [IO.File]::WriteAllText("$corpus\ppmd-prepend.txt", $ppmdPrepend)
+          Write-Host "ppmd-seed2.txt chars=$($ppmdSeed2.Length) ppmd-prepend.txt chars=$($ppmdPrepend.Length)"
           $w = Join-Path $env:RUNNER_TEMP 'oracle'
           [IO.File]::WriteAllText("$w\comment.txt", "oracle fixture comment`nsecond line`n")
           [IO.File]::WriteAllText("$w\empty-stdin.txt", '')
@@ -243,6 +281,9 @@ jobs:
           $fixtures += ,@('rar4-ppmd-m5', @('-ma4', '-m5', '-mct'), @('text.txt'), '')
           $fixtures += ,@('rar4-ppmd-natural', @('-ma4', '-m5', '-mct'), @('natural.txt'), '')
           $fixtures += ,@('rar4-ppmd-small', @('-ma4', '-m5', '-mct'), @('ppmd-small.txt'), '')
+          $fixtures += ,@('rar4-ppmd-seed2', @('-ma4', '-m5', '-mct'), @('ppmd-seed2.txt'), '')
+          $fixtures += ,@('rar4-ppmd-prepend', @('-ma4', '-m5', '-mct'), @('ppmd-prepend.txt'), '')
+          $fixtures += ,@('rar4-ppmd-small-m3', @('-ma4', '-m3', '-mct'), @('ppmd-small.txt'), '')
           $fixtures += ,@('rar5-exe-m5', @('-m5'), @('prog.exe'), '')
           $fixtures += ,@('rar4-exe-m5', @('-ma4', '-m5', '-mce'), @('prog.exe'), '')
           $fixtures += ,@('rar5-audio-m5', @('-m5'), @('tone.wav'), '')
@@ -269,6 +310,8 @@ jobs:
           $ppmdKnown = @{
             'rar4-ppmd-natural' = 'natural.txt'
             'rar4-ppmd-small' = 'ppmd-small.txt'
+            'rar4-ppmd-seed2' = 'ppmd-seed2.txt'
+            'rar4-ppmd-prepend' = 'ppmd-prepend.txt'
           }
 
           $results = @()
