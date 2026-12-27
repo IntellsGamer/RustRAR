@@ -1,0 +1,19 @@
+RustRAR
+Copyright (c) 2026 RustRAR contributors
+
+The RustRAR source code is licensed under the MIT License; see LICENSE.
+
+That license covers the RustRAR source code. It does not cover the
+artwork under assets/ (see README.md). The vendored UnRAR source under
+vendor/ is covered by its own license, included with that source.
+
+No trademark rights are granted by the MIT License. The RustRAR name
+and logo identify this project; forks and redistributions must not
+present themselves as RustRAR or as endorsed by its contributors, and
+must keep the copyright and permission notices in LICENSE in all
+copies or substantial portions of the Software, as the license
+requires.
+
+RustRAR is an independent, clean-room implementation. It is not
+affiliated with, endorsed by, or derived from the code of any other
+archiver.
