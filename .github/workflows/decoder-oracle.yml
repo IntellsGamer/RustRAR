@@ -153,6 +153,7 @@ jobs:
           }
           [IO.File]::WriteAllText("$corpus\natural.txt", $nat.ToString())
           Write-Host "natural.txt words=$wordCount bytes=$($nat.Length)"
+          $w = Join-Path $env:RUNNER_TEMP 'oracle'
           [IO.File]::WriteAllText("$w\comment.txt", "oracle fixture comment`nsecond line`n")
           [IO.File]::WriteAllText("$w\empty-stdin.txt", '')
 
