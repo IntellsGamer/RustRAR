@@ -1286,7 +1286,12 @@ fn retheme_children(root: HWND) {
                         }
                     }
                 }
-            } else if matches!(class.as_str(), "EDIT" | "COMBOBOX" | "LISTBOX" | "MSCTLS_UPDOWN32")
+            } else if class == "MSCTLS_UPDOWN32" {
+                // DarkMode_CFD has no updown part; spin stayed light
+                // square in dark Settings. Explorer sub-app does.
+                let theme = wide("DarkMode_Explorer");
+                let _ = SetWindowTheme(child, theme.as_ptr(), std::ptr::null());
+            } else if matches!(class.as_str(), "EDIT" | "COMBOBOX" | "LISTBOX")
             {
                 let theme = wide("DarkMode_CFD");
                 let _ = SetWindowTheme(child, theme.as_ptr(), std::ptr::null());
@@ -3399,7 +3404,14 @@ fn create_child_str(
                     }
                 }
             }
-        } else if matches!(class, "EDIT" | "COMBOBOX" | "LISTBOX" | "msctls_updown32") {
+        } else if class == "msctls_updown32" {
+            // DarkMode_CFD has no updown part (light square spin);
+            // the Explorer sub-app themes it dark.
+            let theme = wide("DarkMode_Explorer");
+            unsafe {
+                let _ = SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+            }
+        } else if matches!(class, "EDIT" | "COMBOBOX" | "LISTBOX") {
             // DarkMode_Explorer leaves combo/edit faces white; the
             // common-file-dialog sub-app has dark faces for these.
             let theme = wide("DarkMode_CFD");

@@ -11,7 +11,7 @@
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "10.8.0"
+  !define VERSION "10.8.1"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"
@@ -91,11 +91,13 @@ Var PrevDefault
 ; Capabilities and Applications SupportedTypes. This extension set
 ; must match shell/src/lib.rs (VERB_KEYS and is_archive).
 ;
-; Double-click: the HKCR default ProgId is only claimed where the
-; extension has none. An existing default / per-user UserChoice is
-; never overridden (Windows protects UserChoice anyway); the
-; Capabilities + RegisteredApplications registration below is what
-; lets the user pick RustRAR in Settings > Default apps / Open with.
+; Double-click: the File associations component is the user's
+; consent, so the HKCR default ProgId is claimed outright (like
+; the original). Only claiming empty defaults left .rar/.zip with
+; Windows' built-in ArchiveFolder/CompressedFolder and a picker
+; on double-click. A per-user UserChoice is never overridden
+; (Windows protects it anyway); Capabilities registration lets
+; the user re-pick in Settings > Default apps / Open with.
 !macro RegisterExt EXT
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open" "" "Open with RustRAR"
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
@@ -142,8 +144,6 @@ Var PrevDefault
   WriteRegStr HKCR "RustRAR.${EXT}\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
   WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shellex\PropertySheetHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
-  ReadRegStr $PrevDefault HKCR ".${EXT}" ""
-  StrCmp $PrevDefault "" 0 +2
   WriteRegStr HKCR ".${EXT}" "" "RustRAR.Archive"
   ClearErrors
 !macroend
