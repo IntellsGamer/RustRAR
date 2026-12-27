@@ -6779,16 +6779,15 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                             .iter()
                             .find(|(_, id, _)| *id as usize == cd.item_spec)
                         {
-                            // Cover the native label fully and redraw
-                            // at the native position: right below the
-                            // icon. Anchoring to the button bottom
-                            // pushed dark labels ~8px lower than
-                            // light ones once the button grew.
-                            // Button height is icon + 36px; the fill
-                            // starts 2px below the icon so it never
-                            // reaches the artwork.
-                            let icon_h = (cd.rc.bottom - cd.rc.top) - scale(36, (*app).dpi);
-                            let label_top = cd.rc.top + icon_h + scale(2, (*app).dpi);
+                            // Cover the native label and redraw at the
+                            // native position. The toolbar centers the
+                            // icon+label group in the button, so with
+                            // button = icon + 36px the icon bottom
+                            // sits ~27px above the button bottom and
+                            // the native label starts ~25px above it.
+                            // Fill from 24px above the bottom: below
+                            // the artwork, over the native label.
+                            let label_top = cd.rc.bottom - scale(24, (*app).dpi);
                             let area = RECT {
                                 left: cd.rc.left,
                                 top: label_top,
