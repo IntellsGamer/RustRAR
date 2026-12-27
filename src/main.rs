@@ -6350,6 +6350,16 @@ fn ensure_no_symlink_escape(dest: &Path, target: &Path) -> io::Result<()> {
 /// Claim an extraction target; duplicate / case-colliding / flat-colliding
 /// entries warn and skip instead of silently overwriting.
 fn claim_target(seen: &mut HashSet<u64>, target: &Path, name: &str) -> bool {
+    if !claim_target_quiet(seen, target) {
+        eprintln!("warning: duplicate/colliding entry skipped: {}", sanitize_display(name));
+        return false;
+    }
+    true
+}
+
+/// Claim without the warning; parallel extraction replays
+/// duplicate warnings in archive order after workers join.
+fn claim_target_quiet(seen: &mut HashSet<u64>, target: &Path) -> bool {
     // Hash the lowercased path streaming, no allocation per entry.
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -6358,11 +6368,7 @@ fn claim_target(seen: &mut HashSet<u64>, target: &Path, name: &str) -> bool {
             lower.hash(&mut hasher);
         }
     }
-    if !seen.insert(hasher.finish()) {
-        eprintln!("warning: duplicate/colliding entry skipped: {}", sanitize_display(name));
-        return false;
-    }
-    true
+    seen.insert(hasher.finish())
 }
 
 fn flat_target(dest: &Path, name: &str) -> io::Result<PathBuf> {
@@ -10961,12 +10967,17 @@ fn native_decode_applies(path: &Path) -> bool {
     rar5_decode::enabled() && native_format(path).is_some()
 }
 
-trait NativeEntry {
+trait NativeEntry: Clone + Send {
     fn name_bytes(&self) -> &[u8];
     fn is_dir(&self) -> bool;
     fn unpacked_size(&self) -> u64;
     fn attributes(&self) -> u64;
     fn mtime(&self) -> Option<u32>;
+    /// Solid entries depend on predecessor decoder state and
+    /// must stay on the sequential path.
+    fn solid(&self) -> bool;
+    /// Declared dictionary window, for the parallel memory cap.
+    fn dictionary_size(&self) -> u64;
     /// RAR5 redirection record: (kind, target, flags).
     /// Kinds 1-3 symlink/junction, 4 hard link,
     /// 5 file copy. RAR4 entries have none.
@@ -10988,6 +10999,8 @@ impl NativeEntry for rar5_decode::Entry {
     fn unpacked_size(&self) -> u64 { self.unpacked_size }
     fn attributes(&self) -> u64 { self.attributes }
     fn mtime(&self) -> Option<u32> { self.mtime }
+    fn solid(&self) -> bool { self.solid }
+    fn dictionary_size(&self) -> u64 { self.dictionary_size }
     fn redirection(&self) -> Option<(u64, String, u64)> {
         self.redirection
             .as_ref()
@@ -11014,6 +11027,8 @@ impl NativeEntry for rar4_decode::Entry {
     fn unpacked_size(&self) -> u64 { self.unpacked_size }
     fn attributes(&self) -> u64 { self.attributes }
     fn mtime(&self) -> Option<u32> { self.mtime }
+    fn solid(&self) -> bool { self.solid }
+    fn dictionary_size(&self) -> u64 { self.dictionary_size }
 }
 
 impl NativeArchive for rar4_decode::Archive {
@@ -11130,37 +11145,488 @@ fn rar_extract_native(
         native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
     if is_rar4 {
         let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
-        rar_extract_native_impl(path, archive, dest, keep_paths, stats, dir_modes, seen_targets)
+        let reopen = || rar4_decode::Archive::open_at_offset(path, password(), offset);
+        rar_extract_native_impl(path, archive, &reopen, dest, keep_paths, stats, dir_modes, seen_targets)
     } else {
         let archive = rar5_decode::Archive::open_at_offset(path, password(), offset)?;
-        rar_extract_native_impl(path, archive, dest, keep_paths, stats, dir_modes, seen_targets)
+        let reopen = || rar5_decode::Archive::open_at_offset(path, password(), offset);
+        rar_extract_native_impl(path, archive, &reopen, dest, keep_paths, stats, dir_modes, seen_targets)
     }
 }
 
+/// Worker count for parallel native extraction: honor
+/// `-mt`/`--threads` (via `threads()`), never more workers
+/// than jobs, and cap total dictionary memory. Each worker
+/// owns a decoder whose window grows toward the declared
+/// dictionary, so a forged/huge dictionary must not multiply
+/// into an OOM: budget 1 GiB of windows across workers.
+fn native_parallel_workers(requested: usize, jobs: usize, max_dictionary: u64) -> usize {
+    if jobs == 0 {
+        return 0;
+    }
+    let per_worker = max_dictionary.clamp(16 * 1024 * 1024, 1024 * 1024 * 1024);
+    let by_memory = (1024 * 1024 * 1024 / per_worker).max(1) as usize;
+    requested.max(1).min(jobs).min(by_memory)
+}
+
+/// One entry's extraction result, replayed in archive order
+/// after workers join so stdout, warnings, errors and stats
+/// are identical regardless of completion order.
+enum NativeOutcome {
+    /// Extracted file: print target, count ok.
+    File(PathBuf),
+    /// Directory created: count ok, no print.
+    Dir,
+    /// Skipped; optional message printed on replay.
+    Skipped(Option<String>),
+    /// Duplicate/colliding target warning, count skipped.
+    Duplicate(String),
+    Failed(String, io::Error),
+}
+
+struct NativeJob<E> {
+    index: usize,
+    name: String,
+    entry: E,
+    target: PathBuf,
+    mode: u32,
+    times: (i64, i64, i64),
+    /// Existing target to remove/rotate just before writing
+    /// (overwrite mode), mirroring `resolve_target`.
+    replace: bool,
+}
+
+/// Parallel extraction of a fully pre-scanned non-solid
+/// archive. Planning (target claims, directory creation,
+/// overwrite decisions) runs sequentially in archive order;
+/// only the decode+write of regular files is parallel, each
+/// worker with its own archive handle and decoder state.
+/// Returns Ok(false) when the archive shape is not eligible
+/// (solid/redirection/ask/rename/colliding paths), leaving
+/// `seen_targets`/`dir_modes`/`stats` untouched so the
+/// caller can run the sequential path over the same entries.
 #[allow(clippy::too_many_arguments)]
-fn rar_extract_native_impl<A: NativeArchive>(
+fn rar_extract_native_parallel<A, F>(
+    path: &Path,
+    entries: Vec<A::Entry>,
+    header_err: Option<io::Error>,
+    reopen: &F,
+    dest: &Path,
+    keep_paths: bool,
+    entry_times: &HashMap<String, (i64, i64, i64)>,
+    stats: &mut Stats,
+    dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
+    seen_targets: &mut HashSet<u64>,
+) -> io::Result<bool>
+where
+    A: NativeArchive,
+    F: Fn() -> io::Result<A> + Sync,
+{
+    // Eligibility: solid chains depend on predecessor state;
+    // redirections depend on source-entry order; ask/rename
+    // overwrite modes depend on on-disk state at each step.
+    if entries
+        .iter()
+        .any(|e| e.solid() || e.redirection().is_some())
+    {
+        return Ok(false);
+    }
+    if matches!(overwrite_mode(), OverwriteMode::Ask | OverwriteMode::Rename) {
+        return Ok(false);
+    }
+    let file_count = entries.iter().filter(|e| !e.is_dir()).count();
+    if file_count < 2 {
+        return Ok(false);
+    }
+    // Resolve every target up front (no side effects) and
+    // refuse shapes where order matters on disk: a file/dir
+    // target equal to, or an ancestor of, another target.
+    struct Planned<E> {
+        entry: E,
+        name: String,
+        mode: u32,
+        full_mode: u32,
+        target: io::Result<PathBuf>,
+    }
+    let planned: Vec<Planned<A::Entry>> = entries
+        .into_iter()
+        .map(|entry| {
+            let name = normalize_entry_name(&decode_raw_name(entry.name_bytes()));
+            let mode = rar_mode(entry.attributes() as u32);
+            let full_mode = rar_full_mode(entry.attributes() as u32);
+            let target = target_for(dest, &name, keep_paths, entry.is_dir());
+            Planned {
+                entry,
+                name,
+                mode,
+                full_mode,
+                target,
+            }
+        })
+        .collect();
+    let targets: Vec<&Path> = planned
+        .iter()
+        .filter_map(|p| p.target.as_ref().ok().map(|t| t.as_path()))
+        .collect();
+    // Ancestor/equal checks via a target set: O(depth) per
+    // target, not O(n^2) on many-small-file archives.
+    // A regular-file target that is an ancestor of another
+    // target makes order decide success; directory ancestors
+    // are the normal nested-archive shape and stay eligible.
+    let file_targets: HashSet<String> = planned
+        .iter()
+        .filter(|p| !p.entry.is_dir())
+        .filter_map(|p| p.target.as_ref().ok())
+        .map(|t| t.to_string_lossy().to_lowercase())
+        .collect();
+    let mut target_counts: HashMap<&Path, usize> = HashMap::new();
+    for t in &targets {
+        *target_counts.entry(t).or_default() += 1;
+    }
+    let dir_targets: HashSet<&Path> = planned
+        .iter()
+        .filter(|p| p.entry.is_dir())
+        .filter_map(|p| p.target.as_ref().ok().map(|t| t.as_path()))
+        .collect();
+    for p in &planned {
+        let Ok(target) = &p.target else { continue };
+        // A target under another entry's target: extraction
+        // order would decide success, so stay sequential.
+        let mut ancestor = target.parent();
+        while let Some(a) = ancestor {
+            if file_targets.contains(&a.to_string_lossy().to_lowercase()) {
+                return Ok(false);
+            }
+            ancestor = a.parent();
+        }
+        // Equal targets are eligible only as duplicate regular
+        // files (later ones skip in order); a dir sharing a
+        // file's target is order-dependent.
+        if target_counts.get(target.as_path()).copied().unwrap_or(0) > 1
+            && dir_targets.contains(target.as_path())
+        {
+            return Ok(false);
+        }
+    }
+    // Sequential planning: claims, dirs, overwrite decisions.
+    let mut outcomes: Vec<Option<NativeOutcome>> = (0..planned.len()).map(|_| None).collect();
+    let mut jobs: Vec<NativeJob<A::Entry>> = Vec::new();
+    let mut max_dictionary = 0u64;
+    for (index, p) in planned.into_iter().enumerate() {
+        check_cancel()?;
+        let target = match p.target {
+            Ok(t) => t,
+            Err(err) => {
+                outcomes[index] = Some(NativeOutcome::Failed(p.name, err));
+                continue;
+            }
+        };
+        if p.full_mode & 0o170000 == 0o120000 {
+            outcomes[index] = Some(NativeOutcome::Failed(
+                p.name,
+                bad("symlink entry without redirection record (bad archive)"),
+            ));
+            continue;
+        }
+        if p.entry.is_dir() {
+            match fs::create_dir_all(&target) {
+                Ok(()) => {
+                    if target != dest {
+                        let (m, c, a) = entry_times.get(&p.name).copied().unwrap_or((
+                            p.entry.mtime().unwrap_or(0) as i64,
+                            0,
+                            0,
+                        ));
+                        dir_modes.push((target, p.mode, m, c, a));
+                    }
+                    outcomes[index] = Some(NativeOutcome::Dir);
+                }
+                Err(err) => {
+                    outcomes[index] = Some(NativeOutcome::Failed(p.name, err));
+                }
+            }
+            continue;
+        }
+        if !claim_target_quiet(seen_targets, &target) {
+            outcomes[index] = Some(NativeOutcome::Duplicate(p.name));
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    outcomes[index] = Some(NativeOutcome::Failed(p.name, err));
+                    continue;
+                }
+            }
+        }
+        let mut replace = false;
+        match fs::symlink_metadata(&target) {
+            Err(_) => {}
+            Ok(m) if m.is_dir() => {
+                outcomes[index] = Some(NativeOutcome::Failed(
+                    p.name,
+                    bad(&format!("{} is a directory", target.display())),
+                ));
+                continue;
+            }
+            Ok(_) if ver_active() && overwrite_mode() != OverwriteMode::Overwrite => {
+                outcomes[index] = Some(NativeOutcome::Failed(
+                    p.name,
+                    bad("-ver keeps previous versions instead of overwriting; it cannot be combined with -o- (skip) or -or (rename)"),
+                ));
+                continue;
+            }
+            Ok(_) => match overwrite_mode() {
+                OverwriteMode::Skip => {
+                    outcomes[index] = Some(NativeOutcome::Skipped(Some(format!(
+                        "skipping existing {}",
+                        target.display()
+                    ))));
+                    continue;
+                }
+                _ => replace = true,
+            },
+        }
+        max_dictionary = max_dictionary.max(p.entry.dictionary_size());
+        let times = entry_times.get(&p.name).copied().unwrap_or((
+            p.entry.mtime().unwrap_or(0) as i64,
+            0,
+            0,
+        ));
+        jobs.push(NativeJob {
+            index,
+            name: p.name,
+            entry: p.entry,
+            target,
+            mode: p.mode,
+            times,
+            replace,
+        });
+    }
+    // Work-stealing workers, each with its own archive handle.
+    let workers = native_parallel_workers(threads(), jobs.len(), max_dictionary);
+    if workers > 0 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done: std::sync::Mutex<Vec<(usize, NativeOutcome)>> = std::sync::Mutex::new(Vec::new());
+        let jobs_ref = &jobs;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    // A worker that cannot open its own archive
+                    // handle just exits; surviving workers steal
+                    // its share. If every worker fails, the
+                    // missing-outcome fill below fails the jobs.
+                    let mut archive = reopen().ok();
+                    let Some(archive) = archive.as_mut() else {
+                        return;
+                    };
+                    loop {
+                        if cancel_requested() {
+                            break;
+                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= jobs_ref.len() {
+                            break;
+                        }
+                        let job = &jobs_ref[i];
+                        let result = (|| -> io::Result<PathBuf> {
+                            check_cancel()?;
+                            if job.replace {
+                                if let Some(cap) = ver_cap() {
+                                    rotate_disk_versions(&job.target, cap)?;
+                                } else {
+                                    fs::remove_file(&job.target)?;
+                                }
+                            }
+                            let mut out = io::BufWriter::with_capacity(
+                                256 * 1024,
+                                create_new_file(&job.target)?,
+                            );
+                            if let Err(err) = archive.extract_to(&job.entry, &mut out) {
+                                drop(out);
+                                remove_partial(&job.target);
+                                return Err(err);
+                            }
+                            out.flush()?;
+                            drop(out);
+                            apply_mode(&job.target, job.mode);
+                            apply_entry_times(&job.target, job.times.0, job.times.1, job.times.2);
+                            Ok(job.target.clone())
+                        })();
+                        let outcome = match result {
+                            Ok(target) => NativeOutcome::File(target),
+                            Err(err) => NativeOutcome::Failed(job.name.clone(), err),
+                        };
+                        done.lock().unwrap().push((job.index, outcome));
+                    }
+                });
+            }
+        });
+        for (index, outcome) in done.into_inner().unwrap() {
+            outcomes[index] = Some(outcome);
+        }
+        // Jobs no worker ran (every reopen failed) fail
+        // explicitly instead of vanishing from stats; on
+        // cancel they stay uncounted like the sequential loop.
+        if !cancel_requested() {
+            for job in &jobs {
+                if outcomes[job.index].is_none() {
+                    outcomes[job.index] = Some(NativeOutcome::Failed(
+                        job.name.clone(),
+                        bad("extraction worker could not open archive"),
+                    ));
+                }
+            }
+        }
+    }
+    // Replay in archive order: identical output/stats to the
+    // sequential path regardless of completion order. Jobs
+    // never started (cancel) stay uncounted, like the
+    // sequential loop breaking on check_cancel.
+    let seen_any = !outcomes.is_empty();
+    for outcome in outcomes.into_iter().flatten() {
+        match outcome {
+            NativeOutcome::File(target) => {
+                println!("{}", target.display());
+                stats.ok += 1;
+            }
+            NativeOutcome::Dir => stats.ok += 1,
+            NativeOutcome::Skipped(msg) => {
+                if let Some(msg) = msg {
+                    println!("{msg}");
+                }
+                stats.skipped += 1;
+            }
+            NativeOutcome::Duplicate(name) => {
+                eprintln!(
+                    "warning: duplicate/colliding entry skipped: {}",
+                    sanitize_display(&name)
+                );
+                stats.skipped += 1;
+            }
+            NativeOutcome::Failed(name, err) => stats.fail(&name, &err),
+        }
+    }
+    if cancel_requested() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    if let Some(err) = header_err {
+        stats.fail("archive header", &err);
+    }
+    if !seen_any && stats.failed == 0 {
+        return Err(bad("no entries found (corrupt or empty RAR archive)"));
+    }
+    if let Err(e) = rar_check_complete(path) {
+        stats.fail("archive", &e);
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rar_extract_native_impl<A, F>(
     path: &Path,
     mut archive: A,
+    reopen: &F,
     dest: &Path,
     keep_paths: bool,
     stats: &mut Stats,
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<u64>,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    A: NativeArchive,
+    F: Fn() -> io::Result<A> + Sync,
+{
     let (_link_targets, entry_times) = rar5_scan_metadata(path);
+    // Parallel path: pre-scan headers once (no extraction
+    // begun, so solid predecessors are not sink-decoded),
+    // then decode non-solid entries across workers. Solid,
+    // redirection and order-dependent shapes fall back to
+    // the sequential loop below over the collected entries;
+    // `-mt1` skips the pre-scan entirely. The collect is
+    // capped: past the cap the sequential loop streams the
+    // remainder from the archive after the collected prefix.
+    const PRESCAN_CAP: usize = 1_000_000;
+    let mut precollected: Option<(
+        std::collections::VecDeque<A::Entry>,
+        Option<io::Error>,
+        bool, // stream the remainder after the prefix
+    )> = None;
+    if threads() > 1 {
+        let mut entries: Vec<A::Entry> = Vec::new();
+        let mut header_err: Option<io::Error> = None;
+        let mut stream_rest = false;
+        loop {
+            check_cancel()?;
+            match archive.next_entry() {
+                Ok(Some(e)) => {
+                    entries.push(e);
+                    if entries.len() >= PRESCAN_CAP {
+                        stream_rest = true;
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    header_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if !stream_rest
+            && rar_extract_native_parallel(
+                path,
+                entries.clone(),
+                header_err.as_ref().map(|e| {
+                    io::Error::new(e.kind(), e.to_string())
+                }),
+                reopen,
+                dest,
+                keep_paths,
+                &entry_times,
+                stats,
+                dir_modes,
+                seen_targets,
+            )?
+        {
+            return Ok(());
+        }
+        precollected = Some((entries.into(), header_err, stream_rest));
+    }
     let mut seen_any = false;
     // Hard-link / file-copy redirections whose source
     // entry has not landed yet: (name, target, kind).
     let mut deferred_links: Vec<(String, String, u64)> = Vec::new();
     loop {
         check_cancel()?;
-        let e = match archive.next_entry() {
-            Ok(Some(e)) => e,
-            Ok(None) => break,
-            Err(err) => {
-                stats.fail("archive header", &err);
-                break;
+        let e = match &mut precollected {
+            Some((queue, header_err, stream_rest)) => {
+                if let Some(e) = queue.pop_front() {
+                    e
+                } else if *stream_rest {
+                    match archive.next_entry() {
+                        Ok(Some(e)) => e,
+                        Ok(None) => break,
+                        Err(err) => {
+                            stats.fail("archive header", &err);
+                            break;
+                        }
+                    }
+                } else {
+                    if let Some(err) = header_err.take() {
+                        stats.fail("archive header", &err);
+                    }
+                    break;
+                }
             }
+            None => match archive.next_entry() {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(err) => {
+                    stats.fail("archive header", &err);
+                    break;
+                }
+            },
         };
         seen_any = true;
         let name = normalize_entry_name(&decode_raw_name(e.name_bytes()));
@@ -21950,5 +22416,89 @@ mod tests {
             dir.join("folder.zip")
         );
     }
+    #[test]
+    fn native_parallel_workers_caps() {
+        // -mt honored, capped by jobs and dictionary memory.
+        assert_eq!(native_parallel_workers(4, 200, 32 * 1024 * 1024), 4);
+        assert_eq!(native_parallel_workers(64, 3, 32 * 1024 * 1024), 3);
+        assert_eq!(native_parallel_workers(8, 200, 512 * 1024 * 1024), 2);
+        assert_eq!(native_parallel_workers(8, 200, 4 * 1024 * 1024 * 1024), 1);
+        assert_eq!(native_parallel_workers(8, 0, 32 * 1024 * 1024), 0);
+        assert_eq!(native_parallel_workers(1, 200, 32 * 1024 * 1024), 1);
+    }
 
+    #[test]
+    fn native_parallel_extract_non_solid() {
+        // Hand-built non-solid RAR5 store archive: many files,
+        // a nested path, and a duplicate name (second skipped
+        // in order). Parallel extraction must produce the
+        // sequential result byte-for-byte.
+        reset_cancel();
+        let dir = unique_temp_dir("rustrar-native-par-test").unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        let mut main_body = Vec::new();
+        write_vint(&mut main_body, 0); // not solid
+        bytes.extend_from_slice(&rar5_block(1, 0, None, None, &main_body));
+        let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..40u32 {
+            let name = if i == 7 {
+                "nested/deep/file7.txt".to_string()
+            } else {
+                format!("file{i}.txt")
+            };
+            let data: Vec<u8> = (0..5000u32)
+                .map(|j| ((i * 131 + j * 7) % 251) as u8)
+                .collect();
+            expected.push((name.clone(), data.clone()));
+            let mut body = Vec::new();
+            write_vint(&mut body, 0x0004); // CRC present
+            write_vint(&mut body, data.len() as u64);
+            write_vint(&mut body, 0o100644);
+            body.extend_from_slice(&crc32(&data).to_le_bytes());
+            write_vint(&mut body, 0); // store, non-solid
+            write_vint(&mut body, 1); // Unix
+            write_vint(&mut body, name.len() as u64);
+            body.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(&rar5_block(2, 0x0002, None, Some(data.len() as u64), &body));
+            bytes.extend_from_slice(&data);
+        }
+        // Duplicate of file0 with different data: skipped.
+        let dup = b"duplicate must not land".to_vec();
+        let mut body = Vec::new();
+        write_vint(&mut body, 0x0004);
+        write_vint(&mut body, dup.len() as u64);
+        write_vint(&mut body, 0o100644);
+        body.extend_from_slice(&crc32(&dup).to_le_bytes());
+        write_vint(&mut body, 0);
+        write_vint(&mut body, 1);
+        write_vint(&mut body, 9);
+        body.extend_from_slice(b"file0.txt");
+        bytes.extend_from_slice(&rar5_block(2, 0x0002, None, Some(dup.len() as u64), &body));
+        bytes.extend_from_slice(&dup);
+        bytes.extend_from_slice(&rar_end_volume_header(false));
+        let archive = dir.join("par.rar");
+        fs::write(&archive, &bytes).unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        // Existing target overwritten in overwrite mode.
+        fs::write(dest.join("file1.txt"), b"old").unwrap();
+        env::set_var("RUSTAR_THREADS", "4");
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        let mut stats = Stats::default();
+        let mut dir_modes = Vec::new();
+        let mut seen = HashSet::new();
+        let result =
+            rar_extract_native(&archive, &dest, true, &mut stats, &mut dir_modes, &mut seen);
+        env::remove_var("RUSTAR_THREADS");
+        env::remove_var("RUSTAR_OVERWRITE");
+        result.unwrap();
+        assert_eq!(stats.ok, 40);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(stats.failed, 0);
+        for (name, data) in &expected {
+            assert_eq!(&fs::read(dest.join(name)).unwrap(), data, "{name}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
