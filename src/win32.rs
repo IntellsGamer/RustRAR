@@ -3121,10 +3121,15 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
             log_line(&e);
         }
         (*app_ptr).apply_theme_colors();
+        let shell_extract = matches!(action, "extract-here" | "extract-to" | "extract-each");
         if let Some(path) = initial {
-            open_archive(app_ptr, path);
+            if !shell_extract {
+                open_archive(app_ptr, path);
+            }
         }
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        // Original shell extract: ONLY the progress dialog, no main
+        // window, and it appears instantly (no archive scan first).
+        let _ = ShowWindow(hwnd, if shell_extract { SW_HIDE } else { SW_SHOWNORMAL });
         let _ = UpdateWindow(hwnd);
         set_focus((*app_ptr).list);
         match action {
@@ -3136,7 +3141,6 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
             // immediately, never silent detached CLI extraction.
             "extract-here" | "extract-to" | "extract-each" => {
                 for f in &files {
-                    open_archive(app_ptr, f.clone());
                     let dest = if action == "extract-here" {
                         f.parent().map(|d| d.to_path_buf()).unwrap_or_default()
                     } else {
@@ -3145,22 +3149,25 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
                             .map(|d| d.join(&stem))
                             .unwrap_or_else(|| PathBuf::from(&stem))
                     };
-                    do_extract(
-                        app_ptr,
-                        ExtractOpts {
-                            dest,
-                            update_mode: 0,
-                            overwrite: "ask".into(),
-                            keep_paths: true,
-                            absolute_paths: false,
-                            keep_broken: false,
-                            display_explorer: false,
-                            selected_only: false,
-                            selected_indices: None,
-                            password: None,
-                            ts: "1,0,0".into(),
+                    let name = f
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let path = f.clone();
+                    let total = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+                    let outcome = run_worker(
+                        HWND::default(),
+                        &format!("Extracting {name}"),
+                        move |_cancel| {
+                            crate::progress_begin(total, "Extracting");
+                            crate::extract(&path, dest, true)
+                                .map(|_| String::new())
+                                .map_err(|e| e.to_string())
                         },
                     );
+                    if let Some(Err(e)) = outcome {
+                        err_box(HWND::default(), &e);
+                    }
                 }
                 let _ = DestroyWindow(hwnd);
             }
