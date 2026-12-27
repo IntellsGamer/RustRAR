@@ -1293,6 +1293,10 @@ fn retheme_children(root: HWND) {
             } else if class == "TOOLBARWINDOW32" {
                 let empty = wide("");
                 let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
+            } else if class == "MSCTLS_PROGRESS32" {
+                // Native progress, default theme; DarkMode_Explorer
+                // makes the fill invisible.
+                let _ = SetWindowTheme(child, std::ptr::null(), std::ptr::null());
             } else {
                 let theme = wide("DarkMode_Explorer");
                 let _ = SetWindowTheme(child, theme.as_ptr(), std::ptr::null());
