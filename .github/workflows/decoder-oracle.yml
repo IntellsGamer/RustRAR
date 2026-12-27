@@ -153,6 +153,13 @@ jobs:
           }
           [IO.File]::WriteAllText("$corpus\natural.txt", $nat.ToString())
           Write-Host "natural.txt words=$wordCount bytes=$($nat.Length)"
+          # Small known-plaintext PPMd probe: 1000 chars is
+          # just above the observed PPMd selection threshold,
+          # so header/model bugs can be pinned on a tiny stream
+          # instead of the full natural corpus.
+          $ppmdSmall = $nat.ToString().Substring(0, 1000)
+          [IO.File]::WriteAllText("$corpus\ppmd-small.txt", $ppmdSmall)
+          Write-Host "ppmd-small.txt chars=$($ppmdSmall.Length)"
           $w = Join-Path $env:RUNNER_TEMP 'oracle'
           [IO.File]::WriteAllText("$w\comment.txt", "oracle fixture comment`nsecond line`n")
           [IO.File]::WriteAllText("$w\empty-stdin.txt", '')
@@ -234,6 +241,7 @@ jobs:
           $fixtures += ,@('rar4-ppmd-m3', @('-ma4', '-m3', '-mct'), @('text.txt'), '')
           $fixtures += ,@('rar4-ppmd-m5', @('-ma4', '-m5', '-mct'), @('text.txt'), '')
           $fixtures += ,@('rar4-ppmd-natural', @('-ma4', '-m5', '-mct'), @('natural.txt'), '')
+          $fixtures += ,@('rar4-ppmd-small', @('-ma4', '-m5', '-mct'), @('ppmd-small.txt'), '')
           $fixtures += ,@('rar5-exe-m5', @('-m5'), @('prog.exe'), '')
           $fixtures += ,@('rar4-exe-m5', @('-ma4', '-m5', '-mce'), @('prog.exe'), '')
           $fixtures += ,@('rar5-audio-m5', @('-m5'), @('tone.wav'), '')
@@ -255,6 +263,13 @@ jobs:
           $fixtures += ,@('rar5-unicode', @('-m3'), @($fa, 'café-ü.txt'), '')
           $fixtures += ,@('rar4-unicode', @('-ma4', '-m3'), @($fa, 'café-ü.txt'), '')
 
+          # PPMd fixtures whose selection is size-verified and
+          # whose known plaintext is kept in failure artifacts.
+          $ppmdKnown = @{
+            'rar4-ppmd-natural' = 'natural.txt'
+            'rar4-ppmd-small' = 'ppmd-small.txt'
+          }
+
           $results = @()
           foreach ($fx in $fixtures) {
             $name, $switches, $entries, $password = $fx
@@ -272,23 +287,37 @@ jobs:
               $results += [pscustomobject]@{ Fixture = $name; Status = 'CREATE-FAIL'
                 OrigRc = $created.Rc; NativeRc = ''; Detail = 'oracle could not create fixture' }
               Write-Host "CREATE-FAIL $name rc=$($created.Rc)"
+              if ($ppmdKnown.ContainsKey($name)) {
+                $dest = Join-Path $failDir $name
+                New-Item -ItemType Directory -Force $dest | Out-Null
+                Copy-Item (Join-Path $corpus $ppmdKnown[$name]) $dest -Force
+                [IO.File]::WriteAllText("$dest\create.log", $created.Log)
+              }
               continue
             }
-            if ($name -eq 'rar4-ppmd-natural') {
+            if ($ppmdKnown.ContainsKey($name)) {
               # Prove PPMd was actually selected: the same
               # file encoded as plain LZ (-m5, no -mct)
               # must be larger. If it is not, this fixture
               # exercises nothing and the corpus needs work.
-              $lzArc = Join-Path $fixDir 'rar4-ppmd-natural-lz.rar'
-              $lz = Invoke-Tool $orig @('a', '-y', '-ma4', '-m5', $lzArc, 'natural.txt') $corpus $false
+              $knownFile = $ppmdKnown[$name]
+              $lzArc = Join-Path $fixDir "$name-lz.rar"
+              $lz = Invoke-Tool $orig @('a', '-y', '-ma4', '-m5', $lzArc, $knownFile) $corpus $false
               $ppmdSize = (Get-Item $openPath).Length
               $lzSize = if (Test-Path $lzArc) { (Get-Item $lzArc).Length } else { 0 }
-              Write-Host "PPMD-CHECK ppmd=$ppmdSize lz=$lzSize lzRc=$($lz.Rc)"
+              Write-Host "PPMD-CHECK $name ppmd=$ppmdSize lz=$lzSize lzRc=$($lz.Rc)"
               if ($lz.Rc -ne 0 -or $ppmdSize -ge $lzSize) {
                 $results += [pscustomobject]@{ Fixture = $name; Status = 'FAIL'
                   OrigRc = $created.Rc; NativeRc = ''
                   Detail = "PPMd not selected: ppmd=$ppmdSize lz=$lzSize" }
                 Write-Host "FAIL $name PPMd not selected ppmd=$ppmdSize lz=$lzSize"
+                $dest = Join-Path $failDir $name
+                New-Item -ItemType Directory -Force $dest | Out-Null
+                Copy-Item $openPath $dest -Force
+                if (Test-Path $lzArc) { Copy-Item $lzArc $dest -Force }
+                Copy-Item (Join-Path $corpus $knownFile) $dest -Force
+                [IO.File]::WriteAllText("$dest\ppmd-check.log",
+                  "ppmd=$ppmdSize lz=$lzSize lzRc=$($lz.Rc)`n$($lz.Log)")
                 continue
               }
             }
@@ -312,6 +341,9 @@ jobs:
               New-Item -ItemType Directory -Force $dest | Out-Null
               Get-ChildItem $fixDir -Filter "$name*.rar" |
                 Copy-Item -Destination $dest -Force
+              if ($ppmdKnown.ContainsKey($name)) {
+                Copy-Item (Join-Path $corpus $ppmdKnown[$name]) $dest -Force
+              }
               [IO.File]::WriteAllText("$dest\orig.log", $rOrig.Log)
               [IO.File]::WriteAllText("$dest\native.log", $rNative.Log)
               [IO.File]::WriteAllText("$dest\diff.txt", ($diffs -join "`n"))
