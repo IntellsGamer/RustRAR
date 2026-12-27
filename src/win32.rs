@@ -3698,8 +3698,8 @@ impl App {
                 let _ = ImageList_Destroy(old_disabled);
             }
             // Button: icon plus label underneath (no TBSTYLE_LIST).
-            let bw = iw + scale(30, self.dpi);
-            let bh = ih + scale(34, self.dpi);
+            let bw = iw + scale(16, self.dpi);
+            let bh = ih + scale(28, self.dpi);
             send(
                 self.toolbar,
                 TB_SETBUTTONSIZE,
@@ -4240,7 +4240,7 @@ impl App {
             };
             let (_, ih) = toolbar_icon_px(size_set);
             let show_labels = extra_get("toolbar_labels").as_deref() != Some("0");
-            let toolbar_h = ih + scale(if show_labels { 38 } else { 12 }, dpi);
+            let toolbar_h = ih + scale(if show_labels { 32 } else { 12 }, dpi);
             let addr_h = scale(28, dpi);
             let status_h = scale(22, dpi);
             let _ = MoveWindow(self.toolbar, 0, 0, w, toolbar_h, true);
@@ -6484,7 +6484,11 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                             .iter()
                             .find(|(_, id, _)| *id as usize == cd.item_spec)
                         {
-                            let text_h = scale(16, (*app).dpi);
+                            // Cover the native label fully: it sits
+                            // higher than our redraw, so a 16px fill
+                            // left the black original peeking above
+                            // (duplicated offset text in dark mode).
+                            let text_h = scale(28, (*app).dpi);
                             let area = RECT {
                                 left: cd.rc.left,
                                 top: cd.rc.bottom - text_h,
@@ -6517,6 +6521,7 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                             }
                             let text = wide(label);
                             let mut rc = area;
+                            rc.top = rc.bottom - scale(18, (*app).dpi);
                             let _ = DrawTextW(
                                 cd.hdc,
                                 text.as_ptr(),
