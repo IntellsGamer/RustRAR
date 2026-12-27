@@ -3625,7 +3625,7 @@ impl Archive {
         let mut model = self.state.ppmd.take().expect("model initialized");
         let result = (|| -> io::Result<()> {
             let mut rc = PpmdRangeDecoder::new(br)?;
-            while sink.produced + literals.len() as u64 < quota {
+            while sink.produced + (literals.len() as u64) < quota {
                 let symbol = model.decode_symbol(br, &mut rc)?;
                 let byte = if symbol == model.escape_char {
                     let next = model.decode_symbol(br, &mut rc)?;
