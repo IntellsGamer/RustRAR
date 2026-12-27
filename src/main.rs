@@ -8,6 +8,7 @@
 mod legacy;
 mod mainui;
 mod passwords;
+mod rar4_decode;
 mod rar5_compress;
 mod rar5_decode;
 mod rar5_service;
@@ -10884,29 +10885,98 @@ fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, u
     result
 }
 
-/// Native decoder (batches 1-4: container, store, LZ,
-/// encryption, multi-volume) is opt-in via
-/// RUSTRAR_NATIVE_DECODE=1 and only for plain RAR5 (no SFX
-/// prefix). Volume sets chain inside the decoder from the
-/// first volume's name. Default path below is unchanged when
-/// the flag is off.
+/// Native decoders (RAR5 batches 1-4: container, store,
+/// LZ, encryption, multi-volume; RAR4 batch 5: container,
+/// store, LZSS, AES-128, volumes) are opt-in via
+/// RUSTRAR_NATIVE_DECODE=1 and only for plain archives
+/// (no SFX prefix). Volume sets chain inside the decoder
+/// from the first volume's name. Default path below is
+/// unchanged when the flag is off.
 fn native_decode_applies(path: &Path) -> bool {
-    rar5_decode::enabled() && rar5_decode::is_rar5(path)
+    rar5_decode::enabled() && (rar5_decode::is_rar5(path) || rar4_decode::is_rar4(path))
+}
+
+trait NativeEntry {
+    fn name_bytes(&self) -> &[u8];
+    fn is_dir(&self) -> bool;
+    fn unpacked_size(&self) -> u64;
+    fn attributes(&self) -> u64;
+    fn mtime(&self) -> Option<u32>;
+}
+
+trait NativeArchive {
+    type Entry: NativeEntry;
+    fn next_entry(&mut self) -> io::Result<Option<Self::Entry>>;
+    fn extract_to(&mut self, entry: &Self::Entry, out: &mut dyn Write) -> io::Result<u64>;
+    fn test_entry(&mut self, entry: &Self::Entry) -> io::Result<()>;
+}
+
+impl NativeEntry for rar5_decode::Entry {
+    fn name_bytes(&self) -> &[u8] { &self.name_bytes }
+    fn is_dir(&self) -> bool { self.is_dir }
+    fn unpacked_size(&self) -> u64 { self.unpacked_size }
+    fn attributes(&self) -> u64 { self.attributes }
+    fn mtime(&self) -> Option<u32> { self.mtime }
+}
+
+impl NativeArchive for rar5_decode::Archive {
+    type Entry = rar5_decode::Entry;
+    fn next_entry(&mut self) -> io::Result<Option<Self::Entry>> {
+        rar5_decode::Archive::next_entry(self)
+    }
+    fn extract_to(&mut self, entry: &Self::Entry, out: &mut dyn Write) -> io::Result<u64> {
+        rar5_decode::Archive::extract_to(self, entry, out)
+    }
+    fn test_entry(&mut self, entry: &Self::Entry) -> io::Result<()> {
+        rar5_decode::Archive::test_entry(self, entry)
+    }
+}
+
+impl NativeEntry for rar4_decode::Entry {
+    fn name_bytes(&self) -> &[u8] { &self.name_bytes }
+    fn is_dir(&self) -> bool { self.is_dir }
+    fn unpacked_size(&self) -> u64 { self.unpacked_size }
+    fn attributes(&self) -> u64 { self.attributes }
+    fn mtime(&self) -> Option<u32> { self.mtime }
+}
+
+impl NativeArchive for rar4_decode::Archive {
+    type Entry = rar4_decode::Entry;
+    fn next_entry(&mut self) -> io::Result<Option<Self::Entry>> {
+        rar4_decode::Archive::next_entry(self)
+    }
+    fn extract_to(&mut self, entry: &Self::Entry, out: &mut dyn Write) -> io::Result<u64> {
+        rar4_decode::Archive::extract_to(self, entry, out)
+    }
+    fn test_entry(&mut self, entry: &Self::Entry) -> io::Result<()> {
+        rar4_decode::Archive::test_entry(self, entry)
+    }
 }
 
 fn rar_list_native(path: &Path) -> io::Result<(Vec<String>, usize)> {
-    let mut archive = rar5_decode::Archive::open_with_password(path, password())?;
+    if rar4_decode::is_rar4(path) {
+        let archive = rar4_decode::Archive::open_with_password(path, password())?;
+        rar_list_native_impl(archive)
+    } else {
+        let archive = rar5_decode::Archive::open_with_password(path, password())?;
+        rar_list_native_impl(archive)
+    }
+}
+
+fn rar_list_native_impl<A: NativeArchive>(
+    mut archive: A,
+) -> io::Result<(Vec<String>, usize)> {
     let mut out = Vec::new();
     let mut files = 0;
     loop {
         match archive.next_entry() {
             Ok(Some(e)) => {
-                let name = decode_raw_name(&e.name_bytes);
-                if e.is_dir {
+                let name = decode_raw_name(e.name_bytes());
+                if e.is_dir() {
                     out.push(format!("{:>12}  {name}/", 0));
                 } else {
                     files += 1;
-                    out.push(format!("{:>12}  {name}", e.unpacked_size));
+                    out.push(format!("{:>12}  {name}", e.unpacked_size()));
                 }
             }
             Ok(None) => break,
@@ -10925,7 +10995,16 @@ fn rar_list_native(path: &Path) -> io::Result<(Vec<String>, usize)> {
 
 fn rar_test_native(path: &Path) -> io::Result<usize> {
     rar_check_complete(path)?;
-    let mut archive = rar5_decode::Archive::open_with_password(path, password())?;
+    if rar4_decode::is_rar4(path) {
+        let archive = rar4_decode::Archive::open_with_password(path, password())?;
+        rar_test_native_impl(archive)
+    } else {
+        let archive = rar5_decode::Archive::open_with_password(path, password())?;
+        rar_test_native_impl(archive)
+    }
+}
+
+fn rar_test_native_impl<A: NativeArchive>(mut archive: A) -> io::Result<usize> {
     let mut files = 0;
     let mut seen_any = false;
     let mut stats = Stats::default();
@@ -10934,10 +11013,10 @@ fn rar_test_native(path: &Path) -> io::Result<usize> {
         match archive.next_entry() {
             Ok(Some(e)) => {
                 seen_any = true;
-                let name = decode_raw_name(&e.name_bytes);
+                let name = decode_raw_name(e.name_bytes());
                 match archive.test_entry(&e) {
                     Ok(()) => {
-                        if !e.is_dir {
+                        if !e.is_dir() {
                             files += 1;
                         }
                         stats.ok += 1;
@@ -10967,8 +11046,26 @@ fn rar_extract_native(
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<u64>,
 ) -> io::Result<()> {
+    if rar4_decode::is_rar4(path) {
+        let archive = rar4_decode::Archive::open_with_password(path, password())?;
+        rar_extract_native_impl(path, archive, dest, keep_paths, stats, dir_modes, seen_targets)
+    } else {
+        let archive = rar5_decode::Archive::open_with_password(path, password())?;
+        rar_extract_native_impl(path, archive, dest, keep_paths, stats, dir_modes, seen_targets)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rar_extract_native_impl<A: NativeArchive>(
+    path: &Path,
+    mut archive: A,
+    dest: &Path,
+    keep_paths: bool,
+    stats: &mut Stats,
+    dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
+    seen_targets: &mut HashSet<u64>,
+) -> io::Result<()> {
     let (link_targets, entry_times) = rar5_scan_metadata(path);
-    let mut archive = rar5_decode::Archive::open_with_password(path, password())?;
     let mut seen_any = false;
     loop {
         check_cancel()?;
@@ -10981,9 +11078,9 @@ fn rar_extract_native(
             }
         };
         seen_any = true;
-        let name = normalize_entry_name(&decode_raw_name(&e.name_bytes));
-        let mode = rar_mode(e.attributes as u32);
-        let full_mode = rar_full_mode(e.attributes as u32);
+        let name = normalize_entry_name(&decode_raw_name(e.name_bytes()));
+        let mode = rar_mode(e.attributes() as u32);
+        let full_mode = rar_full_mode(e.attributes() as u32);
         if link_targets.contains_key(&name) || full_mode & 0o170000 == 0o120000 {
             stats.fail(
                 &name,
@@ -10991,7 +11088,7 @@ fn rar_extract_native(
             );
             continue;
         }
-        if e.is_dir {
+        if e.is_dir() {
             match target_for(dest, &name, keep_paths, true)
                 .and_then(|target| {
                     fs::create_dir_all(&target)?;
@@ -11002,7 +11099,7 @@ fn rar_extract_native(
                         let (m, c, a) = entry_times
                             .get(&name)
                             .copied()
-                            .unwrap_or((e.mtime.unwrap_or(0) as i64, 0, 0));
+                            .unwrap_or((e.mtime().unwrap_or(0) as i64, 0, 0));
                         dir_modes.push((target, mode, m, c, a));
                     }
                     stats.ok += 1;
@@ -11030,7 +11127,7 @@ fn rar_extract_native(
             let (m, c, a) = entry_times
                 .get(&name)
                 .copied()
-                .unwrap_or((e.mtime.unwrap_or(0) as i64, 0, 0));
+                .unwrap_or((e.mtime().unwrap_or(0) as i64, 0, 0));
             apply_entry_times(&target, m, c, a);
             println!("{}", target.display());
             Ok(true)
