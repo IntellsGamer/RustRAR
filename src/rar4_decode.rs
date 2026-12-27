@@ -1736,6 +1736,7 @@ const PPMD_MAX_ORDER: usize = 16;
 const PPMD_MAX_FREQ: u16 = 124;
 const PPMD_BIN_SCALE: u32 = 1 << 14;
 const PPMD_RANGE_TOP: u32 = 1 << 24;
+const PPMD_RANGE_BOTTOM: u32 = 1 << 15;
 /// Published variant-H initial binary escape estimates,
 /// one per group of 16 binary-context rows.
 /// ORACLE-CONFIRM.
@@ -1788,13 +1789,25 @@ impl PpmdRangeDecoder {
     }
 
     fn normalize(&mut self, br: &mut BitStream) -> io::Result<()> {
-        while self.range < PPMD_RANGE_TOP {
+        // RAR range-coder widening: shift only while
+        // the interval straddles a top-byte boundary
+        // or the range is below the bottom threshold.
+        // This is not the same scaling as shifting
+        // while range < 1<<24: on the oracle fixture
+        // it is what makes the first five root symbols
+        // decode as the known plaintext prefix.
+        loop {
+            if self.low ^ self.low.wrapping_add(self.range) >= PPMD_RANGE_TOP {
+                if self.range >= PPMD_RANGE_BOTTOM {
+                    return Ok(());
+                }
+                self.range = self.low.wrapping_neg() & 0x7FFF;
+            }
             let byte = self.next_byte(br)?;
             self.code = (self.code << 8) | byte as u32;
             self.low <<= 8;
             self.range <<= 8;
         }
-        Ok(())
     }
 
     /// Scale `range` by `total` and return the cumulative
@@ -1874,7 +1887,14 @@ impl PpmdRangeEncoder {
         self.range /= total.max(1);
         self.low += self.range as u64 * cum as u64;
         self.range = self.range.wrapping_mul(freq.max(1));
-        while self.range < PPMD_RANGE_TOP {
+        loop {
+            let low32 = self.low as u32;
+            if low32 ^ low32.wrapping_add(self.range) >= PPMD_RANGE_TOP {
+                if self.range >= PPMD_RANGE_BOTTOM {
+                    break;
+                }
+                self.range = low32.wrapping_neg() & 0x7FFF;
+            }
             self.shift_low();
             self.range <<= 8;
         }
@@ -3802,19 +3822,23 @@ impl Archive {
 
     /// Decode one PPMd block to the entry quota.
     ///
-    /// Block header layout as implemented (every field
-    /// ORACLE-CONFIRM against original-created PPMd
-    /// fixtures): one flags byte (bits 0-4 order, 0
-    /// meaning 16; bit 5 escape character follows; bit 6
-    /// reset model; bit 7 unused), one memory byte
-    /// (cap = (byte + 1) MiB, clamped to 256 MiB), an
-    /// optional escape-character byte (default 2), then
-    /// byte alignment and the range-coded symbol stream.
-    /// In the symbol stream the escape character quotes
-    /// the next symbol: 0 = end of block, 1 = literal
-    /// escape character. ORACLE-CONFIRM the whole
-    /// convention, including whether the header is
-    /// present on non-reset solid continuation blocks.
+    /// Block header (oracle fixture rar4-ppmd-small,
+    /// packed bytes e7 18 ff 4b...): the block-type bit
+    /// is followed by a 7-bit flags field (bits 0-4
+    /// order field, order = field + 1, with fields
+    /// above 15 mapped 16 + (field - 15) * 3; bit 5 =
+    /// fresh model, a memory byte follows and the cap
+    /// is (byte + 1) MiB; bit 6 = an escape-character
+    /// byte follows), then the optional memory and
+    /// escape bytes, then the range-coded symbol
+    /// stream on the next byte boundary. The fixture
+    /// decodes as flags 0x67, order 8, memory 25 MiB,
+    /// escape 0xff, stream 4b 26 10 4e... whose first
+    /// root symbol is 'K'. In the symbol stream the
+    /// escape character introduces a control code:
+    /// 0 = new table block, 2 = end of data, 3 = VM
+    /// filter, 4/5 = LZ match, anything else = literal
+    /// escape character.
     fn decode_ppmd_block(
         &mut self,
         br: &mut BitStream,
@@ -3822,25 +3846,22 @@ impl Archive {
         literals: &mut Vec<u8>,
         sink: &mut Sink,
     ) -> io::Result<()> {
-        // Header starts byte-aligned. NOTE: the
-        // rar4-m3/m5-solid fixtures contain no PPMd
-        // block at all (black-box trace: every block
-        // is LZ, all entry CRCs exact); the aligned
-        // bytes ab 1d 20 at random.bin packed offset
-        // 18554 are LZ symbol data, not a PPMd header,
-        // so they confirm nothing about this layout.
-        br.align_to_byte()?;
-        let flags = br.read(8)? as u8;
-        let order_raw = flags & 0x1F;
-        let order = if order_raw == 0 {
-            PPMD_MAX_ORDER
+        let flags = br.read(7)? as u8;
+        let order_field = (flags & 0x1F) as usize;
+        let order = if order_field < 16 {
+            order_field + 1
         } else {
-            (order_raw as usize).min(PPMD_MAX_ORDER)
+            16 + (order_field - 15) * 3
+        }
+        .min(PPMD_MAX_ORDER);
+        let reset = flags & 0x20 != 0;
+        let escape_present = flags & 0x40 != 0;
+        let mem_cap = if reset {
+            let mem_byte = br.read(8)? as usize;
+            ((mem_byte + 1) << 20).min(256 << 20)
+        } else {
+            256 << 20
         };
-        let reset = flags & 0x40 != 0;
-        let escape_present = flags & 0x20 != 0;
-        let mem_byte = br.read(8)? as usize;
-        let mem_cap = ((mem_byte + 1) << 20).min(256 << 20);
         let escape_char = if escape_present {
             br.read(8)? as u8
         } else {
@@ -3860,17 +3881,22 @@ impl Archive {
                 let byte = if symbol == model.escape_char {
                     let next = model.decode_symbol(br, &mut rc)?;
                     match next {
-                        0 => {
+                        0 | 2 => {
                             return Err(corrupt(
                                 "PPMd end marker before unpacked size",
                             ))
                         }
-                        1 => model.escape_char,
-                        _ => {
+                        3 => {
                             return Err(corrupt(
-                                "invalid PPMd escape sequence",
+                                "PPMd VM filter escape unsupported",
                             ))
                         }
+                        4 | 5 => {
+                            return Err(corrupt(
+                                "PPMd LZ match escape unsupported",
+                            ))
+                        }
+                        _ => model.escape_char,
                     }
                 } else {
                     symbol
@@ -5148,16 +5174,18 @@ mod tests {
             let range_bytes = enc.finish();
             let mut bw = BitWriter::new();
             bw.write(1, 1); // PPMd block
-            // Header is byte-aligned: pad the block-type
-            // bit out to a byte boundary, then flags /
-            // memory / escape bytes, then the range
-            // stream starts on the next boundary.
-            bw.write(0, 7);
-            let flags = (self.model.max_order as u32)
-                | 0x20
-                | if reset { 0x40 } else { 0 };
-            bw.write(flags, 8);
-            bw.write(15, 8); // memory byte: 16 MiB cap
+            // 7-bit flags after the block-type bit:
+            // order field, reset bit, escape-present
+            // bit; then the memory byte on reset and
+            // the escape byte, landing the range
+            // stream on a byte boundary.
+            let flags = ((self.model.max_order - 1) as u32)
+                | 0x40
+                | if reset { 0x20 } else { 0 };
+            bw.write(flags, 7);
+            if reset {
+                bw.write(15, 8); // memory byte: 16 MiB cap
+            }
             bw.write(escape_char as u32, 8);
             let mut packed = bw.finish();
             packed.extend_from_slice(&range_bytes);
