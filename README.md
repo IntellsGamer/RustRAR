@@ -10,8 +10,18 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-10.8.2-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
+[![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#download)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-DEA584.svg)](https://www.rust-lang.org/)
+[![Stars](https://img.shields.io/github/stars/IntellsGamer/RustRAR?style=social)](https://github.com/IntellsGamer/RustRAR/stargazers)
+[![Forks](https://img.shields.io/github/forks/IntellsGamer/RustRAR?style=social)](https://github.com/IntellsGamer/RustRAR/forks)
+[![Last commit](https://img.shields.io/github/last-commit/IntellsGamer/RustRAR)](https://github.com/IntellsGamer/RustRAR/commits)
+[![Repo size](https://img.shields.io/github/repo-size/IntellsGamer/RustRAR)](https://github.com/IntellsGamer/RustRAR)
+[![Issues](https://img.shields.io/github/issues/IntellsGamer/RustRAR)](https://github.com/IntellsGamer/RustRAR/issues)
+[![Free forever](https://img.shields.io/badge/free-forever-brightgreen.svg)](#download)
+[![No trial](https://img.shields.io/badge/trial-none%2C%20ever-success.svg)](#download)
 
 [Download](#download) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [Features](#features) · [CLI](#command-line) · [License](#license)
 
