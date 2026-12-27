@@ -6090,7 +6090,21 @@ unsafe extern "system" fn dark_check_proc(
                     right: rc.right,
                     bottom: rc.bottom,
                 };
-                let _ = FrameRect(hdc, &frame, HBRUSH(solid_brush(0x0044_4444) as *mut c_void));
+                // Rounded group box like native themed Win32.
+                #[link(name = "gdi32")]
+                extern "system" {
+                    fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> i32;
+                }
+                unsafe {
+                    let pen = CreatePen(0, 1, 0x0055_5555);
+                    let old_pen = SelectObject(hdc, HPEN(pen as *mut c_void));
+                    let old_brush =
+                        SelectObject(hdc, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
+                    RoundRect(hdc, frame.left, frame.top, frame.right, frame.bottom, 8, 8);
+                    SelectObject(hdc, old_pen);
+                    SelectObject(hdc, old_brush);
+                    DeleteObject(pen);
+                }
                 let mut buf = [0u16; 128];
                 let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 128);
                 if len > 0 {
@@ -6147,14 +6161,22 @@ unsafe extern "system" fn dark_check_proc(
                         let _ = Ellipse(hdc, glyph.left + 4, glyph.top + 4, glyph.right - 4, glyph.bottom - 4);
                     }
                 } else {
-                    let _ = FrameRect(hdc, &glyph, HBRUSH(solid_brush(0x0066_6666) as *mut c_void));
-                    let inner = RECT {
-                        left: glyph.left + 1,
-                        top: glyph.top + 1,
-                        right: glyph.right - 1,
-                        bottom: glyph.bottom - 1,
-                    };
-                    let _ = FillRect(hdc, &inner, HBRUSH(solid_brush(DARK_CTL) as *mut c_void));
+                    // Rounded checkbox glyph like native themed Win32.
+                    #[link(name = "gdi32")]
+                    extern "system" {
+                        fn RoundRect(
+                            hdc: HDC,
+                            l: i32,
+                            t: i32,
+                            r: i32,
+                            b: i32,
+                            w: i32,
+                            h: i32,
+                        ) -> i32;
+                    }
+                    unsafe {
+                        RoundRect(hdc, glyph.left, glyph.top, glyph.right, glyph.bottom, 4, 4);
+                    }
                     if checked {
                         let check_pen = CreatePen(0, 2, glyph_fg);
                         let _ = SelectObject(hdc, HPEN(check_pen as *mut c_void));
