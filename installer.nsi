@@ -230,6 +230,8 @@ Section "RustRAR" SecMain
   IfErrors install_file_failed
   File "target\release\RustRARExt.dll"
   IfErrors install_file_failed
+  File "target\release\RustRARExt32.dll"
+  IfErrors install_file_failed
   Delete "$INSTDIR\opengl32.dll"
   Delete "$INSTDIR\libgallium_wgl.dll"
   Delete "$INSTDIR\libglapi.dll"
@@ -383,6 +385,22 @@ Section "RustRAR" SecMain
   WriteRegStr HKCR "Folder\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
   WriteRegStr HKCR "Drive\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
   skip_shell:
+  ; 32-bit shell extension for 32-bit hosts (WOW64 registry view).
+  SetRegView 32
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}" "" "RustRAR Legacy Context Menu"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}\InprocServer32" "" "$INSTDIR\RustRARExt32.dll"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}\InprocServer32" "ThreadingModel" "Apartment"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}" "" "RustRAR Drop Handler"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}\InprocServer32" "" "$INSTDIR\RustRARExt32.dll"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}\InprocServer32" "ThreadingModel" "Apartment"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}" "" "RustRAR Property Pages"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}\InprocServer32" "" "$INSTDIR\RustRARExt32.dll"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}\InprocServer32" "ThreadingModel" "Apartment"
+  WriteRegStr HKCR "*\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  WriteRegStr HKCR "Directory\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  WriteRegStr HKCR "Folder\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  WriteRegStr HKCR "Drive\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  SetRegView 64
   ; App Paths: Win+R rustrar
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\App Paths\rustrar.exe" "" "$INSTDIR\rustrar.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\App Paths\rustrar.exe" "Path" "$INSTDIR"
@@ -400,6 +418,7 @@ Section "Uninstall"
   ; touching registry or shortcuts so uninstall can simply be
   ; retried, instead of leaving a registered-but-deleted (or
   ; deleted-but-registered) half state.
+  !insertmacro MoveAside "$INSTDIR\RustRARExt32.dll" un_dll32
   !insertmacro MoveAside "$INSTDIR\RustRARExt.dll" un_dll
   StrCmp $MoveFailed 0 +3
   MessageBox MB_OK|MB_ICONSTOP "RustRAR could not remove RustRARExt.dll from $INSTDIR. Close Explorer windows and any RustRAR windows, then run Uninstall again. Nothing was uninstalled."
@@ -491,6 +510,15 @@ Section "Uninstall"
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
   DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  SetRegView 32
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  DeleteRegKey HKCR "*\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCR "Directory\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCR "Folder\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKCR "Drive\shellex\DragDropHandlers\RustRAR"
+  SetRegView 64
   DeleteRegKey HKCR "RustRAR.Archive"
   DeleteRegKey HKCR "Applications\rustrar.exe"
   DeleteRegValue HKLM "Software\RegisteredApplications" "RustRAR"
