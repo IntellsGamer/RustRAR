@@ -5976,8 +5976,22 @@ unsafe extern "system" fn dark_button_proc(
             let pushed = state & 0x0004 != 0;
             let focused = state & 0x0008 != 0;
             let face = if pushed { 0x0045_4545 } else { DARK_CTL };
-            let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(face) as *mut c_void));
-            let _ = FrameRect(hdc, &rc, HBRUSH(solid_brush(0x005A_5A5A) as *mut c_void));
+            // Rounded corners like native themed Win32 buttons.
+            let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
+            #[link(name = "gdi32")]
+            extern "system" {
+                fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> i32;
+                fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+            }
+            unsafe {
+                let pen = CreatePen(0, 1, 0x006E_6E6E);
+                let old_pen = SelectObject(hdc, HGDIOBJ(pen));
+                let old_brush = SelectObject(hdc, HGDIOBJ(solid_brush(face) as *mut c_void));
+                RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_brush);
+                DeleteObject(HGDIOBJ(pen));
+            }
             let font = send(hwnd, 0x0031, 0, 0); // WM_GETFONT
             if font != 0 {
                 let _ = SelectObject(hdc, HFONT(font as *mut c_void));
@@ -8606,41 +8620,17 @@ fn dlg_create_controls(state: *mut DlgState) {
                 let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
             }
             if matches!(c.kind, CtlKind::Progress) {
-                // Untheme: themed progress draws rounded/beveled
-                // corners+edges; original is flat square track.
+                // Native Win32 themed progress bar, no custom paint.
                 #[link(name = "uxtheme")]
                 extern "system" {
                     fn SetWindowTheme(hwnd: HWND, a: *const u16, b: *const u16) -> i32;
                 }
-                let empty = wide("");
-                let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
-                // Original: green fill #06B025 on grey track, not
-                // the default blue marquee chunk. PBM_SETBKCOLOR is
-                // CCM_SETBKCOLOR = WM_USER+1 = 0x0401 (the old
-                // 0x2001 was not a progress message at all), and
-                // PBM_SETBARCOLOR is ignored under visual styles,
-                // so the subclass paint below is what guarantees
-                // the green fill; these stay as belt-and-braces.
-                send(child, 0x0409, 0, 0x0025_B006); // PBM_SETBARCOLOR
-                send(
-                    child,
-                    0x0401, // PBM_SETBKCOLOR
-                    0,
-                    if dark_theme() { 0x0067_6767 } else { 0x00E6_E6E6 },
-                );
+                if dark_theme() {
+                    let theme = wide("DarkMode_Explorer");
+                    let _ = SetWindowTheme(child, theme.as_ptr(), std::ptr::null());
+                }
                 send(child, 0x0410, 1, 0); // PBM_SETSTATE PBST_NORMAL
                 send(child, 0x0406, 0, 100 << 16); // PBM_SETRANGE 0..100
-                unsafe {
-                    let orig = SetWindowLongPtrW(
-                        child,
-                        GWLP_WNDPROC,
-                        progress_subclass_proc as *const () as isize,
-                    );
-                    if orig != 0 {
-                        ORIG_PROGRESS_PROC
-                            .store(orig, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
             }
             let x = du_x(c.x, dpi);
             let y = du_y(c.y + if c.tab == ALWAYS { 0 } else { origin_y }, dpi);
