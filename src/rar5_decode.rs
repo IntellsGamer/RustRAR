@@ -436,29 +436,59 @@ fn read_vint(d: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
-// CRC32 (IEEE), table built per call site batch: extraction
-// streams in chunks, so build once per entry via Crc32::new.
+// CRC32 (IEEE), const slicing-by-8 tables built at compile
+// time; update processes 8 bytes per step.
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let c = tables[t - 1][i];
+            tables[t][i] = tables[0][(c & 0xFF) as usize] ^ (c >> 8);
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+
 struct Crc32 {
-    table: [u32; 256],
     state: u32,
 }
 
 impl Crc32 {
     fn new() -> Self {
-        let mut table = [0u32; 256];
-        for i in 0..256u32 {
-            let mut c = i;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            }
-            table[i as usize] = c;
-        }
-        Crc32 { table, state: 0xFFFF_FFFF }
+        Crc32 { state: 0xFFFF_FFFF }
     }
     fn update(&mut self, data: &[u8]) {
         let mut crc = self.state;
-        for &b in data {
-            crc = self.table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+        let mut chunks = data.chunks_exact(8);
+        for ch in &mut chunks {
+            let v = crc ^ u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            crc = CRC_TABLES[7][(v & 0xFF) as usize]
+                ^ CRC_TABLES[6][((v >> 8) & 0xFF) as usize]
+                ^ CRC_TABLES[5][((v >> 16) & 0xFF) as usize]
+                ^ CRC_TABLES[4][(v >> 24) as usize]
+                ^ CRC_TABLES[3][ch[4] as usize]
+                ^ CRC_TABLES[2][ch[5] as usize]
+                ^ CRC_TABLES[1][ch[6] as usize]
+                ^ CRC_TABLES[0][ch[7] as usize];
+        }
+        for &b in chunks.remainder() {
+            crc = CRC_TABLES[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
         }
         self.state = crc;
     }
@@ -1847,7 +1877,7 @@ impl Archive {
         }
         let mut remaining = plain_len;
         let mut crc = Crc32::new();
-        let mut blake = crate::rar5_service::Blake2sp::new();
+        let mut blake = entry.blake2sp.map(|_| crate::rar5_service::Blake2sp::new());
         let mut buf = [0u8; 64 * 1024];
         while remaining > 0 {
             crate::check_cancel()?;
@@ -1857,7 +1887,9 @@ impl Archive {
                 return Err(corrupt("truncated stored data"));
             }
             crc.update(&buf[..n]);
-            blake.update(&buf[..n]);
+            if let Some(blake) = &mut blake {
+                blake.update(&buf[..n]);
+            }
             if entry.solid {
                 self.state.push_window(&buf[..n]);
             }
@@ -1878,7 +1910,8 @@ impl Archive {
                 entry.name_lossy()
             )));
         }
-        if !Self::blake_matches(entry, keys, &blake.finalize()) {
+        let blake_digest = blake.map(|b| b.finalize()).unwrap_or([0u8; 32]);
+        if !Self::blake_matches(entry, keys, &blake_digest) {
             return Err(bad(format!(
                 "BLAKE2 failed for {} (checksum mismatch)",
                 entry.name_lossy()
@@ -2015,25 +2048,38 @@ impl Huffman {
     }
 }
 
+/// MSB-first bit reader over a block payload, 64-bit
+/// reservoir: peek is shift+mask, refill is unaligned loads.
 struct BitReader<'a> {
     data: &'a [u8],
     bitpos: usize,
     total_bits: usize,
+    acc: u64,
+    acc_bits: u32,
+    bytepos: usize,
 }
 
-impl BitReader<'_> {
-    fn peek(&self, bits: u32) -> u32 {
-        let mut value = 0u32;
-        for i in 0..bits as usize {
-            let pos = self.bitpos + i;
-            let bit = if pos < self.total_bits {
-                (self.data[pos / 8] >> (7 - (pos % 8))) & 1
-            } else {
-                0
-            };
-            value = (value << 1) | bit as u32;
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8], total_bits: usize) -> Self {
+        BitReader { data, bitpos: 0, total_bits, acc: 0, acc_bits: 0, bytepos: 0 }
+    }
+    fn refill(&mut self) {
+        while self.acc_bits <= 56 && self.bytepos < self.data.len() {
+            self.acc = (self.acc << 8) | self.data[self.bytepos] as u64;
+            self.bytepos += 1;
+            self.acc_bits += 8;
         }
-        value
+    }
+    fn peek(&mut self, bits: u32) -> u32 {
+        if self.acc_bits < bits {
+            self.refill();
+        }
+        if self.acc_bits >= bits {
+            ((self.acc >> (self.acc_bits - bits)) & ((1u64 << bits) - 1)) as u32
+        } else {
+            // Past end: zero-pad on the right.
+            ((self.acc << (bits - self.acc_bits)) & ((1u64 << bits) - 1)) as u32
+        }
     }
     fn read(&mut self, bits: u32) -> io::Result<u32> {
         if bits == 0 {
@@ -2043,6 +2089,8 @@ impl BitReader<'_> {
             return Err(corrupt("compressed block overruns its payload"));
         }
         let value = self.peek(bits);
+        self.acc_bits -= bits;
+        self.acc &= if self.acc_bits == 64 { u64::MAX } else { (1u64 << self.acc_bits) - 1 };
         self.bitpos += bits as usize;
         Ok(value)
     }
@@ -2050,6 +2098,11 @@ impl BitReader<'_> {
         if self.bitpos + bits as usize > self.total_bits {
             return Err(corrupt("compressed block overruns its payload"));
         }
+        if self.acc_bits < bits {
+            self.refill();
+        }
+        self.acc_bits -= bits;
+        self.acc &= if self.acc_bits == 64 { u64::MAX } else { (1u64 << self.acc_bits) - 1 };
         self.bitpos += bits as usize;
         Ok(())
     }
@@ -2120,7 +2173,11 @@ struct PendingFilter {
 struct OutputSink<'w> {
     out: &'w mut dyn Write,
     crc: Crc32,
-    blake: crate::rar5_service::Blake2sp,
+    /// Only hashed when the entry carries a digest.
+    blake: Option<crate::rar5_service::Blake2sp>,
+    /// Staging buffer: final bytes accumulate here and flush
+    /// in large chunks instead of per-symbol writes.
+    stage: Vec<u8>,
     written: u64,
     /// Transformed bytes produced for this entry so far.
     pos: u64,
@@ -2131,11 +2188,21 @@ struct OutputSink<'w> {
 
 impl OutputSink<'_> {
     fn write_final(&mut self, bytes: &[u8]) -> io::Result<()> {
-        crate::check_cancel()?;
         self.crc.update(bytes);
-        self.blake.update(bytes);
-        self.out.write_all(bytes)?;
+        if let Some(blake) = &mut self.blake {
+            blake.update(bytes);
+        }
         self.written += bytes.len() as u64;
+        if self.stage.len() + bytes.len() >= 256 * 1024 {
+            crate::check_cancel()?;
+            self.out.write_all(&self.stage)?;
+            self.stage.clear();
+            if bytes.len() >= 256 * 1024 {
+                self.out.write_all(bytes)?;
+                return Ok(());
+            }
+        }
+        self.stage.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -2203,11 +2270,16 @@ impl OutputSink<'_> {
         Ok(())
     }
 
-    fn finish(self) -> io::Result<(u64, u32, [u8; 32])> {
+    fn finish(mut self) -> io::Result<(u64, u32, [u8; 32])> {
         if !self.filters.is_empty() {
             return Err(corrupt("filter block truncated by end of entry"));
         }
-        Ok((self.written, self.crc.finish(), self.blake.finalize()))
+        if !self.stage.is_empty() {
+            self.out.write_all(&self.stage)?;
+            self.stage.clear();
+        }
+        let blake = self.blake.map(|b| b.finalize()).unwrap_or([0u8; 32]);
+        Ok((self.written, self.crc.finish(), blake))
     }
 }
 
@@ -2416,7 +2488,8 @@ impl Archive {
         let mut sink = OutputSink {
             out,
             crc: Crc32::new(),
-            blake: crate::rar5_service::Blake2sp::new(),
+            blake: entry.blake2sp.map(|_| crate::rar5_service::Blake2sp::new()),
+            stage: Vec::with_capacity(256 * 1024),
             written: 0,
             pos: 0,
             quota,
@@ -2523,7 +2596,7 @@ impl Archive {
         tables_present: bool,
         sink: &mut OutputSink,
     ) -> io::Result<()> {
-        let mut br = BitReader { data: payload, bitpos: 0, total_bits };
+        let mut br = BitReader::new(payload, total_bits);
         if tables_present {
             self.state.tables = Some(parse_tables(&mut br)?);
         }
@@ -2676,18 +2749,23 @@ impl Archive {
         if sink.pos + len as u64 > sink.quota {
             return Err(corrupt("match exceeds unpacked size"));
         }
-        // Byte-wise semantics for overlapping matches; copy in
-        // runs where the source does not overlap the destination.
+        // Copy within the window in place (doubling runs for
+        // overlap via extend_from_within = memcpy), then hand
+        // the produced bytes to the sink in one push.
+        let start_len = self.state.window.len();
         let mut produced = 0usize;
-        let mut buf = [0u8; 8192];
         while produced < len {
-            let window_len = self.state.window.len();
-            let start = window_len - dist;
-            let run = (len - produced).min(dist).min(buf.len());
-            buf[..run].copy_from_slice(&self.state.window[start..start + run]);
-            self.state.push_window(&buf[..run]);
-            sink.push(&buf[..run])?;
+            let start = self.state.window.len() - dist;
+            let run = (len - produced).min(dist);
+            self.state.window.extend_from_within(start..start + run);
             produced += run;
+        }
+        let chunk = self.state.window[start_len..start_len + len].to_vec();
+        sink.push(&chunk)?;
+        let cap = self.state.window_cap.max(128 * 1024);
+        if self.state.window.len() > cap + 4 * 1024 * 1024 {
+            let excess = self.state.window.len() - cap;
+            self.state.window.drain(..excess);
         }
         Ok(())
     }
@@ -3224,11 +3302,7 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect();
-        let mut br = BitReader {
-            data: &payload,
-            bitpos: 0,
-            total_bits: payload.len() * 8,
-        };
+        let mut br = BitReader::new(&payload, payload.len() * 8);
         let tables = parse_tables(&mut br).unwrap();
         assert_eq!(br.bitpos, 318);
         assert!(tables.main.max_len > 0);
@@ -3267,11 +3341,7 @@ mod tests {
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
                 .collect();
-            let mut br = BitReader {
-                data: &payload,
-                bitpos: 0,
-                total_bits: payload.len() * 8,
-            };
+            let mut br = BitReader::new(&payload, payload.len() * 8);
             let tables = parse_tables(&mut br).unwrap();
             assert_eq!(br.bitpos, *bitpos);
             assert_eq!(

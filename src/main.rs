@@ -11231,12 +11231,13 @@ fn rar_extract_native_impl<A: NativeArchive>(
             let Some(target) = resolve_target(&target)? else {
                 return Ok(false);
             };
-            let mut out = create_new_file(&target)?;
+            let mut out = io::BufWriter::with_capacity(256 * 1024, create_new_file(&target)?);
             if let Err(err) = archive.extract_to(&e, &mut out) {
                 drop(out);
                 remove_partial(&target);
                 return Err(err);
             }
+            out.flush()?;
             drop(out);
             apply_mode(&target, mode);
             let (m, c, a) = entry_times
