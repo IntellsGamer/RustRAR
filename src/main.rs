@@ -2230,6 +2230,50 @@ fn retry_deferred_hard_links(
     }
 }
 
+/// RAR5 file-copy redirection (kind 5): duplicate the
+/// already-extracted source entry's bytes at `target`.
+/// Same source-safety rules as hard links; Ok(false)
+/// when the source has not landed yet (caller defers).
+fn finish_file_copy_extract(
+    dest: &Path,
+    target: &Path,
+    link: &str,
+    name: &str,
+    keep_paths: bool,
+) -> io::Result<bool> {
+    if !link_target_safe(link) {
+        println!("skipping unsafe file copy {name} -> {link}");
+        return Ok(false);
+    }
+    let source = target_for(dest, link, keep_paths, false)?;
+    match fs::symlink_metadata(&source) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
+        _ => return Ok(false),
+    }
+    ensure_no_symlink_escape(dest, &source)?;
+    let Some(target) = resolve_target(target)? else {
+        return Ok(false);
+    };
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    ensure_no_symlink_escape(dest, &target)?;
+    let mut input = File::open(&source)?;
+    let mut output = create_new_file(&target)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        check_cancel()?;
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+    }
+    drop(output);
+    println!("{}", target.display());
+    Ok(true)
+}
+
 /// -ad: destination subfolder name from the archive file name
 /// (backup.tar.gz -> backup, vol.part1.rar -> vol).
 fn archive_dest_name(archive: &Path) -> String {
@@ -10885,15 +10929,27 @@ fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, u
     result
 }
 
-/// Native decoders (RAR5 batches 1-4: container, store,
-/// LZ, encryption, multi-volume; RAR4 batch 5: container,
-/// store, LZSS, AES-128, volumes) are opt-in via
-/// RUSTRAR_NATIVE_DECODE=1 and only for plain archives
-/// (no SFX prefix). Volume sets chain inside the decoder
-/// from the first volume's name. Default path below is
-/// unchanged when the flag is off.
+/// Native decoder (batches 1-7: RAR5 container/LZ/
+/// encryption/volumes/BLAKE2sp/redirection, RAR4
+/// container/LZSS/PPMd/VM filters/AES/volumes/comments)
+/// is opt-in via RUSTRAR_NATIVE_DECODE=1. SFX prefixes
+/// are located with the same validated offset scan the
+/// vendored path uses. Volume sets chain inside the
+/// decoder from the first volume's name. Default path
+/// below is unchanged when the flag is off.
+fn native_format(path: &Path) -> Option<(bool, u64)> {
+    let offset = rar_offset(path)?;
+    if rar4_decode::is_rar4_at(path, offset) {
+        Some((true, offset))
+    } else if rar5_decode::is_rar5_at(path, offset) {
+        Some((false, offset))
+    } else {
+        None
+    }
+}
+
 fn native_decode_applies(path: &Path) -> bool {
-    rar5_decode::enabled() && (rar5_decode::is_rar5(path) || rar4_decode::is_rar4(path))
+    rar5_decode::enabled() && native_format(path).is_some()
 }
 
 trait NativeEntry {
@@ -10902,6 +10958,12 @@ trait NativeEntry {
     fn unpacked_size(&self) -> u64;
     fn attributes(&self) -> u64;
     fn mtime(&self) -> Option<u32>;
+    /// RAR5 redirection record: (kind, target, flags).
+    /// Kinds 1-3 symlink/junction, 4 hard link,
+    /// 5 file copy. RAR4 entries have none.
+    fn redirection(&self) -> Option<(u64, String, u64)> {
+        None
+    }
 }
 
 trait NativeArchive {
@@ -10917,6 +10979,11 @@ impl NativeEntry for rar5_decode::Entry {
     fn unpacked_size(&self) -> u64 { self.unpacked_size }
     fn attributes(&self) -> u64 { self.attributes }
     fn mtime(&self) -> Option<u32> { self.mtime }
+    fn redirection(&self) -> Option<(u64, String, u64)> {
+        self.redirection
+            .as_ref()
+            .map(|r| (r.kind, r.target.clone(), r.flags))
+    }
 }
 
 impl NativeArchive for rar5_decode::Archive {
@@ -10954,11 +11021,13 @@ impl NativeArchive for rar4_decode::Archive {
 }
 
 fn rar_list_native(path: &Path) -> io::Result<(Vec<String>, usize)> {
-    if rar4_decode::is_rar4(path) {
-        let archive = rar4_decode::Archive::open_with_password(path, password())?;
+    let (is_rar4, offset) =
+        native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    if is_rar4 {
+        let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_list_native_impl(archive)
     } else {
-        let archive = rar5_decode::Archive::open_with_password(path, password())?;
+        let archive = rar5_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_list_native_impl(archive)
     }
 }
@@ -10995,11 +11064,13 @@ fn rar_list_native_impl<A: NativeArchive>(
 
 fn rar_test_native(path: &Path) -> io::Result<usize> {
     rar_check_complete(path)?;
-    if rar4_decode::is_rar4(path) {
-        let archive = rar4_decode::Archive::open_with_password(path, password())?;
+    let (is_rar4, offset) =
+        native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    if is_rar4 {
+        let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_test_native_impl(archive)
     } else {
-        let archive = rar5_decode::Archive::open_with_password(path, password())?;
+        let archive = rar5_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_test_native_impl(archive)
     }
 }
@@ -11046,11 +11117,13 @@ fn rar_extract_native(
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<u64>,
 ) -> io::Result<()> {
-    if rar4_decode::is_rar4(path) {
-        let archive = rar4_decode::Archive::open_with_password(path, password())?;
+    let (is_rar4, offset) =
+        native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    if is_rar4 {
+        let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_extract_native_impl(path, archive, dest, keep_paths, stats, dir_modes, seen_targets)
     } else {
-        let archive = rar5_decode::Archive::open_with_password(path, password())?;
+        let archive = rar5_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_extract_native_impl(path, archive, dest, keep_paths, stats, dir_modes, seen_targets)
     }
 }
@@ -11065,8 +11138,11 @@ fn rar_extract_native_impl<A: NativeArchive>(
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<u64>,
 ) -> io::Result<()> {
-    let (link_targets, entry_times) = rar5_scan_metadata(path);
+    let (_link_targets, entry_times) = rar5_scan_metadata(path);
     let mut seen_any = false;
+    // Hard-link / file-copy redirections whose source
+    // entry has not landed yet: (name, target, kind).
+    let mut deferred_links: Vec<(String, String, u64)> = Vec::new();
     loop {
         check_cancel()?;
         let e = match archive.next_entry() {
@@ -11081,10 +11157,49 @@ fn rar_extract_native_impl<A: NativeArchive>(
         let name = normalize_entry_name(&decode_raw_name(e.name_bytes()));
         let mode = rar_mode(e.attributes() as u32);
         let full_mode = rar_full_mode(e.attributes() as u32);
-        if link_targets.contains_key(&name) || full_mode & 0o170000 == 0o120000 {
+        // RAR5 redirection records materialise as links
+        // or file copies; the entry carries no data of
+        // its own. Kinds 1-3 symlink/junction, 4 hard
+        // link, 5 file copy.
+        if let Some((kind, link, _flags)) = e.redirection() {
+            let result = (|| -> io::Result<Option<bool>> {
+                // Validate the record shape through the
+                // decoder first (kind/target checks).
+                let mut sink = io::sink();
+                archive.extract_to(&e, &mut sink)?;
+                if (kind == 4 || kind == 5)
+                    && !hard_link_source_ready(dest, &link, keep_paths)
+                {
+                    return Ok(None); // defer, unclaimed
+                }
+                let target = target_for(dest, &name, keep_paths, false)?;
+                if !claim_target(seen_targets, &target, &name) {
+                    return Ok(Some(false));
+                }
+                let done = match kind {
+                    1..=3 => finish_link_extract(dest, &target, &link, &name)?,
+                    4 => finish_hard_link_extract(dest, &target, &link, &name, keep_paths)?,
+                    5 => finish_file_copy_extract(dest, &target, &link, &name, keep_paths)?,
+                    _ => {
+                        return Err(bad(&format!(
+                            "unsupported redirection kind {kind} (bad archive)"
+                        )))
+                    }
+                };
+                Ok(Some(done))
+            })();
+            match result {
+                Ok(Some(true)) => stats.ok += 1,
+                Ok(Some(false)) => stats.skipped += 1,
+                Ok(None) => deferred_links.push((name, link, kind)),
+                Err(err) => stats.fail(&name, &err),
+            }
+            continue;
+        }
+        if full_mode & 0o170000 == 0o120000 {
             stats.fail(
                 &name,
-                &bad("link entries are not supported by the native decoder yet (bad archive)"),
+                &bad("symlink entry without redirection record (bad archive)"),
             );
             continue;
         }
@@ -11131,6 +11246,31 @@ fn rar_extract_native_impl<A: NativeArchive>(
             apply_entry_times(&target, m, c, a);
             println!("{}", target.display());
             Ok(true)
+        })();
+        match result {
+            Ok(true) => stats.ok += 1,
+            Ok(false) => stats.skipped += 1,
+            Err(err) => stats.fail(&name, &err),
+        }
+    }
+    // Deferred hard links / file copies: a source that
+    // never landed is a failure, never a silent skip.
+    for (name, link, kind) in deferred_links {
+        let result = (|| -> io::Result<bool> {
+            let target = target_for(dest, &name, keep_paths, false)?;
+            if !claim_target(seen_targets, &target, &name) {
+                return Ok(false);
+            }
+            if !hard_link_source_ready(dest, &link, keep_paths) {
+                return Err(bad(&format!(
+                    "link source {link} was not extracted (bad archive)"
+                )));
+            }
+            if kind == 4 {
+                finish_hard_link_extract(dest, &target, &link, &name, keep_paths)
+            } else {
+                finish_file_copy_extract(dest, &target, &link, &name, keep_paths)
+            }
         })();
         match result {
             Ok(true) => stats.ok += 1,
@@ -17198,12 +17338,17 @@ fn rar5_scan_metadata(
     let Ok(mut f) = File::open(path) else {
         return (links, times);
     };
+    // SFX prefix: the archive may start at an offset.
+    let offset = rar_offset(path).unwrap_or(0);
+    if f.seek(SeekFrom::Start(offset)).is_err() {
+        return (links, times);
+    }
     let mut sig = [0u8; 8];
     if f.read_exact(&mut sig).is_err() || &sig != b"Rar!\x1a\x07\x01\x00" {
         return (links, times);
     }
     let mut header: Vec<u8> = Vec::new();
-    let mut pos: u64 = 8;
+    let mut pos: u64 = offset + 8;
     loop {
         if f.seek(SeekFrom::Start(pos)).is_err() {
             break;

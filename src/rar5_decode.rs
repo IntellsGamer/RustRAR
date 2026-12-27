@@ -1,19 +1,23 @@
-//! Native RAR5 decoder, batches 1-4: container parsing, listing
-//! metadata, store-method extraction, LZ decompression for
-//! compressed methods 1-5 (Huffman tables, literals, matches,
-//! repeat distances, delta/E8/E8E9/ARM filters, solid state),
-//! AES-256 encryption (file data, header encryption, PBKDF2
-//! key derivation, password check, tweaked checksums), and
-//! multi-volume sets (split entries chained across volumes,
-//! solid/encrypted state persisting, missing-volume errors).
+//! Native RAR5 decoder, batches 1-4 + 7: container parsing,
+//! listing metadata, store-method extraction, LZ
+//! decompression for compressed methods 1-5 (Huffman tables,
+//! literals, matches, repeat distances, delta/E8/E8E9/ARM
+//! filters, solid state), AES-256 encryption (file data,
+//! header encryption, PBKDF2 key derivation, password check,
+//! tweaked checksums), multi-volume sets (split entries
+//! chained across volumes, solid/encrypted state persisting,
+//! missing-volume errors), BLAKE2sp verification (unpacked
+//! and packed-portion, tweaked variant for encrypted
+//! entries), redirection records (symlink/junction/hard
+//! link/file copy surfaced for the caller), SFX prefixes
+//! (caller-supplied payload offset), and mid-entry
+//! cancellation via the crate cancel flag.
 //!
 //! Clean-room basis: our own encoder (`create_rar5`,
 //! `rar5_compress`), the published RAR5 format layout, and
 //! observed behavior. No UnRAR source was read for this module.
 //!
 //! Scope limits (explicit errors, never wrong bytes):
-//! - BLAKE2sp checksum verification: digest is surfaced on the
-//!   entry but not yet verified (CRC32 is verified).
 //! - Original-created archives may use block splits, table
 //!   reuse, level-table zero escapes and filter placements our
 //!   encoder never emits; those paths are implemented from the
@@ -335,12 +339,19 @@ pub fn enabled() -> bool {
 }
 
 /// True when the file starts with the RAR5 signature (no SFX
-/// prefix). SFX-offset archives stay on the legacy path in
-/// batch 1; the offset scan already exists elsewhere.
+/// prefix).
 pub fn is_rar5(path: &Path) -> bool {
+    is_rar5_at(path, 0)
+}
+
+/// True when a RAR5 signature sits at `offset` (SFX payload).
+pub fn is_rar5_at(path: &Path, offset: u64) -> bool {
     let mut sig = [0u8; 8];
     File::open(path)
-        .and_then(|mut f| f.read_exact(&mut sig))
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut sig)
+        })
         .is_ok_and(|()| &sig == SIGNATURE)
 }
 
@@ -435,8 +446,13 @@ pub struct Entry {
     pub mtime: Option<u32>,
     pub data_crc32: Option<u32>,
     /// BLAKE2sp digest from the hash extra record, when present.
-    /// Surfaced, not yet verified (batch 1).
+    /// Verified against the unpacked data on extraction
+    /// (tweaked with the hash key for encrypted entries whose
+    /// encryption record sets flag 0x0002).
     pub blake2sp: Option<[u8; 32]>,
+    /// Redirection extra record (type 5), when present: the
+    /// entry is a link or file copy, not stored data.
+    pub redirection: Option<Redirection>,
     /// Compression method 0 (store) .. 5.
     pub method: u64,
     pub solid: bool,
@@ -475,8 +491,21 @@ pub struct Portion {
     /// carries the unpacked-data checksum.
     pub packed_crc32: Option<u32>,
     /// Packed-portion BLAKE2sp from a non-final portion header
-    /// in hash mode. Surfaced, not yet verified.
+    /// in hash mode. Verified as the portion is consumed.
     pub packed_blake2sp: Option<[u8; 32]>,
+}
+
+/// Redirection record: kind 1 = Unix symlink, 2 = Windows
+/// symlink, 3 = Windows junction, 4 = hard link, 5 = file
+/// copy (data duplicates another archive entry). Flags
+/// 0x0001 = target is a directory. Target is UTF-8.
+/// ORACLE-CONFIRM kind numbering against original-created
+/// link archives (published layout).
+#[derive(Debug, Clone)]
+pub struct Redirection {
+    pub kind: u64,
+    pub flags: u64,
+    pub target: String,
 }
 
 impl Entry {
@@ -698,8 +727,9 @@ fn recovery_volumes_present(first: &Path) -> bool {
 /// in the extraction paths.
 struct PortionReader {
     portions: std::vec::IntoIter<Portion>,
-    cur: Option<(File, u64, Option<u32>)>,
+    cur: Option<(File, u64, Option<u32>, Option<[u8; 32]>)>,
     crc: Crc32,
+    blake: crate::rar5_service::Blake2sp,
     hash_key: Option<[u8; 32]>,
     name: String,
 }
@@ -714,6 +744,7 @@ impl PortionReader {
             portions: entry.portions.clone().into_iter(),
             cur: None,
             crc: Crc32::new(),
+            blake: crate::rar5_service::Blake2sp::new(),
             hash_key: if tweaked {
                 keys.map(|k| k.hash_key)
             } else {
@@ -736,7 +767,8 @@ impl PortionReader {
                 })?;
                 file.seek(SeekFrom::Start(p.offset))?;
                 self.crc = Crc32::new();
-                self.cur = Some((file, p.len, p.packed_crc32));
+                self.blake = crate::rar5_service::Blake2sp::new();
+                self.cur = Some((file, p.len, p.packed_crc32, p.packed_blake2sp));
                 Ok(true)
             }
         }
@@ -752,9 +784,10 @@ impl Read for PortionReader {
             if self.cur.is_none() && !self.open_next()? {
                 return Ok(0);
             }
-            let (file, left, expected) = self.cur.as_mut().unwrap();
+            let (file, left, expected, expected_blake) = self.cur.as_mut().unwrap();
             if *left == 0 {
                 let expected = *expected;
+                let expected_blake = *expected_blake;
                 self.cur = None;
                 if let Some(stored) = expected {
                     let computed = match &self.hash_key {
@@ -768,6 +801,23 @@ impl Read for PortionReader {
                         )));
                     }
                 }
+                if let Some(stored) = expected_blake {
+                    let digest = std::mem::replace(
+                        &mut self.blake,
+                        crate::rar5_service::Blake2sp::new(),
+                    )
+                    .finalize();
+                    let computed = match &self.hash_key {
+                        Some(key) => crate::tweak_blake2(key, &digest),
+                        None => digest,
+                    };
+                    if computed != stored {
+                        return Err(bad(format!(
+                            "BLAKE2 failed for {} (packed portion checksum mismatch)",
+                            self.name
+                        )));
+                    }
+                }
                 continue;
             }
             let want = (*left).min(buf.len() as u64) as usize;
@@ -776,6 +826,7 @@ impl Read for PortionReader {
                 return Err(corrupt("truncated volume portion data"));
             }
             self.crc.update(&buf[..n]);
+            self.blake.update(&buf[..n]);
             *left -= n as u64;
             return Ok(n);
         }
@@ -841,9 +892,21 @@ impl Archive {
         path: &Path,
         password: Option<String>,
     ) -> io::Result<Archive> {
+        Self::open_at_offset(path, password, 0)
+    }
+
+    /// Open with an SFX payload offset: the signature sits at
+    /// `offset` (validated by the caller's header-CRC scan),
+    /// blocks follow it. Later volumes are plain (offset 0).
+    pub fn open_at_offset(
+        path: &Path,
+        password: Option<String>,
+        offset: u64,
+    ) -> io::Result<Archive> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
         let mut sig = [0u8; 8];
+        file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut sig)
             .map_err(|_| corrupt("truncated signature"))?;
         if &sig != SIGNATURE {
@@ -852,7 +915,7 @@ impl Archive {
         Ok(Archive {
             file,
             file_len,
-            pos: 8,
+            pos: offset + 8,
             first_path: path.to_path_buf(),
             cur_path: path.to_path_buf(),
             volume: 1,
@@ -1518,6 +1581,16 @@ impl Archive {
         if entry.is_dir {
             return Ok(0);
         }
+        if let Some(redir) = &entry.redirection {
+            // Link/file-copy entries carry no data of their
+            // own; the caller materializes the target. Test
+            // mode validates the record shape only — the
+            // source entry carries the real checksum.
+            if !(1..=5).contains(&redir.kind) || redir.target.is_empty() {
+                return Err(corrupt("invalid redirection record"));
+            }
+            return Ok(0);
+        }
         if !entry.solid {
             self.state.reset();
         }
@@ -1605,6 +1678,32 @@ impl Archive {
         }
     }
 
+    /// Stored BLAKE2sp, tweaked variant likewise: stored
+    /// digest is HMAC-SHA256(hash_key, plain digest) when the
+    /// encryption record sets flag 0x0002. ORACLE-CONFIRM
+    /// against original-created -htb encrypted archives.
+    fn blake_matches(
+        entry: &Entry,
+        keys: Option<&Keys>,
+        computed: &[u8; 32],
+    ) -> bool {
+        match entry.blake2sp {
+            None => true,
+            Some(stored) => {
+                let tweaked = entry
+                    .encryption
+                    .as_ref()
+                    .is_some_and(|e| e.flags & 0x0002 != 0);
+                match (tweaked, keys) {
+                    (true, Some(keys)) => {
+                        crate::tweak_blake2(&keys.hash_key, computed) == stored
+                    }
+                    _ => *computed == stored,
+                }
+            }
+        }
+    }
+
     fn extract_store(
         &mut self,
         entry: &Entry,
@@ -1631,14 +1730,17 @@ impl Archive {
         }
         let mut remaining = plain_len;
         let mut crc = Crc32::new();
+        let mut blake = crate::rar5_service::Blake2sp::new();
         let mut buf = [0u8; 64 * 1024];
         while remaining > 0 {
+            crate::check_cancel()?;
             let want = remaining.min(buf.len() as u64) as usize;
             let n = reader.read(&mut buf[..want])?;
             if n == 0 {
                 return Err(corrupt("truncated stored data"));
             }
             crc.update(&buf[..n]);
+            blake.update(&buf[..n]);
             if entry.solid {
                 self.state.push_window(&buf[..n]);
             }
@@ -1656,6 +1758,12 @@ impl Archive {
         if !Self::crc_matches(entry, keys, crc.finish()) {
             return Err(bad(format!(
                 "CRC failed for {} (checksum mismatch)",
+                entry.name_lossy()
+            )));
+        }
+        if !Self::blake_matches(entry, keys, &blake.finalize()) {
+            return Err(bad(format!(
+                "BLAKE2 failed for {} (checksum mismatch)",
                 entry.name_lossy()
             )));
         }
@@ -1891,6 +1999,7 @@ struct PendingFilter {
 struct OutputSink<'w> {
     out: &'w mut dyn Write,
     crc: Crc32,
+    blake: crate::rar5_service::Blake2sp,
     written: u64,
     /// Transformed bytes produced for this entry so far.
     pos: u64,
@@ -1901,7 +2010,9 @@ struct OutputSink<'w> {
 
 impl OutputSink<'_> {
     fn write_final(&mut self, bytes: &[u8]) -> io::Result<()> {
+        crate::check_cancel()?;
         self.crc.update(bytes);
+        self.blake.update(bytes);
         self.out.write_all(bytes)?;
         self.written += bytes.len() as u64;
         Ok(())
@@ -1971,11 +2082,11 @@ impl OutputSink<'_> {
         Ok(())
     }
 
-    fn finish(self) -> io::Result<(u64, u32)> {
+    fn finish(self) -> io::Result<(u64, u32, [u8; 32])> {
         if !self.filters.is_empty() {
             return Err(corrupt("filter block truncated by end of entry"));
         }
-        Ok((self.written, self.crc.finish()))
+        Ok((self.written, self.crc.finish(), self.blake.finalize()))
     }
 }
 
@@ -2180,6 +2291,7 @@ impl Archive {
         let mut sink = OutputSink {
             out,
             crc: Crc32::new(),
+            blake: crate::rar5_service::Blake2sp::new(),
             written: 0,
             pos: 0,
             quota,
@@ -2262,10 +2374,16 @@ impl Archive {
         if entry.packed_size > 0 && !saw_last && sink.pos < quota {
             return Err(corrupt("compressed stream ended without last block"));
         }
-        let (written, crc) = sink.finish()?;
+        let (written, crc, blake) = sink.finish()?;
         if !Self::crc_matches(entry, keys, crc) {
             return Err(bad(format!(
                 "CRC failed for {} (checksum mismatch)",
+                entry.name_lossy()
+            )));
+        }
+        if !Self::blake_matches(entry, keys, &blake) {
+            return Err(bad(format!(
+                "BLAKE2 failed for {} (checksum mismatch)",
                 entry.name_lossy()
             )));
         }
@@ -2526,6 +2644,7 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
 
     // Extra records: size vint (covers type + body), type vint.
     let mut blake2sp = None;
+    let mut redirection = None;
     let mut encryption = None;
     let extra = &block.extra;
     let mut ep = 0usize;
@@ -2601,6 +2720,28 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
                     blake2sp = Some(digest);
                 }
             }
+            // Redirection record: kind vint, flags vint,
+            // target length vint, target bytes (UTF-8).
+            5 => {
+                let kind = read_vint(extra, &mut rp)
+                    .ok_or_else(|| corrupt("redirection record kind"))?;
+                let flags = read_vint(extra, &mut rp)
+                    .ok_or_else(|| corrupt("redirection record flags"))?;
+                let name_len = read_vint(extra, &mut rp)
+                    .ok_or_else(|| corrupt("redirection record target length"))?;
+                if name_len > MAX_NAME_SIZE {
+                    return Err(corrupt("redirection target too long"));
+                }
+                let bytes = extra
+                    .get(rp..rp + name_len as usize)
+                    .filter(|_| rp + name_len as usize <= rec_end)
+                    .ok_or_else(|| corrupt("redirection record target"))?;
+                redirection = Some(Redirection {
+                    kind,
+                    flags,
+                    target: String::from_utf8_lossy(bytes).into_owned(),
+                });
+            }
             _ => {}
         }
         ep = rec_end;
@@ -2617,6 +2758,7 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
         mtime,
         data_crc32,
         blake2sp,
+        redirection,
         method,
         solid: comp_info & 0x40 != 0,
         dictionary_size: 128 * 1024u64 << dict_code,
@@ -3203,21 +3345,44 @@ mod vol_tests {
             write_hdr(&mut bytes, &main);
             for (i, portion, first, last) in vol_portions {
                 let spec = &specs[*i];
-                let extra = if spec.encrypted {
-                    let mut record = Vec::new();
-                    crate::write_vint(&mut record, 1);
-                    crate::write_vint(&mut record, 0);
-                    crate::write_vint(&mut record, 1 | 2);
-                    record.push(KDF);
-                    record.extend_from_slice(&SALT);
-                    record.extend_from_slice(&[0xB0 + *i as u8; 16]);
-                    record.extend_from_slice(&check);
+                // Extra records: encryption (when set) plus
+                // a BLAKE2sp hash record on every portion —
+                // packed-portion digest on non-final parts,
+                // unpacked digest on the final, tweaked
+                // variant for encrypted entries. This makes
+                // every volume test exercise batch 7 hash
+                // verification too.
+                let extra = {
                     let mut extra = Vec::new();
+                    if spec.encrypted {
+                        let mut record = Vec::new();
+                        crate::write_vint(&mut record, 1);
+                        crate::write_vint(&mut record, 0);
+                        crate::write_vint(&mut record, 1 | 2);
+                        record.push(KDF);
+                        record.extend_from_slice(&SALT);
+                        record.extend_from_slice(&[0xB0 + *i as u8; 16]);
+                        record.extend_from_slice(&check);
+                        crate::write_vint(&mut extra, record.len() as u64);
+                        extra.extend_from_slice(&record);
+                    }
+                    let digest = if *last {
+                        crate::rar5_service::blake2sp(spec.data)
+                    } else {
+                        crate::rar5_service::blake2sp(portion)
+                    };
+                    let digest = if spec.encrypted {
+                        crate::tweak_blake2(&hash_key, &digest)
+                    } else {
+                        digest
+                    };
+                    let mut record = Vec::new();
+                    crate::write_vint(&mut record, 2);
+                    crate::write_vint(&mut record, 0);
+                    record.extend_from_slice(&digest);
                     crate::write_vint(&mut extra, record.len() as u64);
                     extra.extend_from_slice(&record);
                     Some(extra)
-                } else {
-                    None
                 };
                 let stored_crc = if *last {
                     let crc = crc32(spec.data);
@@ -3468,6 +3633,131 @@ mod vol_tests {
         let err = extract_all(&first, None).unwrap_err();
         assert!(err.to_string().contains("CRC"), "{err}");
         assert_eq!(crate::exit_code_for(&err), 3, "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- Batch 7: BLAKE2sp, redirection, SFX ----
+
+    fn extra_record(rec_type: u64, fields: &[u8]) -> Vec<u8> {
+        let mut record = Vec::new();
+        crate::write_vint(&mut record, rec_type);
+        record.extend_from_slice(fields);
+        let mut extra = Vec::new();
+        crate::write_vint(&mut extra, record.len() as u64);
+        extra.extend_from_slice(&record);
+        extra
+    }
+
+    fn build_with_extra(
+        dir: &Path,
+        name: &str,
+        data: &[u8],
+        extra: Option<Vec<u8>>,
+    ) -> PathBuf {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SIGNATURE);
+        let mut main_body = Vec::new();
+        crate::write_vint(&mut main_body, 0);
+        bytes.extend_from_slice(&crate::rar5_block(1, 0, None, None, &main_body));
+        let mut body = Vec::new();
+        crate::write_vint(&mut body, 0x0004);
+        crate::write_vint(&mut body, data.len() as u64);
+        crate::write_vint(&mut body, 0o100644);
+        body.extend_from_slice(&crc32(data).to_le_bytes());
+        crate::write_vint(
+            &mut body,
+            crate::rar5_compress::compression_info(0, 0, false),
+        );
+        crate::write_vint(&mut body, 1);
+        crate::write_vint(&mut body, name.len() as u64);
+        body.extend_from_slice(name.as_bytes());
+        let hflags = if extra.is_some() { 0x0003 } else { 0x0002 };
+        bytes.extend_from_slice(&crate::rar5_block(
+            2,
+            hflags,
+            extra.as_deref(),
+            Some(data.len() as u64),
+            &body,
+        ));
+        bytes.extend_from_slice(data);
+        bytes.extend_from_slice(&crate::rar_end_volume_header(false));
+        let archive = dir.join("extra.rar");
+        fs::write(&archive, &bytes).unwrap();
+        archive
+    }
+
+    #[test]
+    fn blake2sp_verified_store() {
+        let dir = temp_dir("blake-store");
+        let data = compressible(10_000);
+        let mut fields = Vec::new();
+        crate::write_vint(&mut fields, 0);
+        fields.extend_from_slice(&crate::rar5_service::blake2sp(&data));
+        let archive = build_with_extra(&dir, "a.bin", &data, Some(extra_record(2, &fields)));
+        let got = extract_all(&archive, None).unwrap();
+        assert_eq!(got[0].1, data);
+        // Wrong digest with correct CRC: BLAKE2 failure.
+        let mut fields = Vec::new();
+        crate::write_vint(&mut fields, 0);
+        fields.extend_from_slice(&[0u8; 32]);
+        let archive = build_with_extra(&dir, "a.bin", &data, Some(extra_record(2, &fields)));
+        let err = extract_all(&archive, None).unwrap_err();
+        assert!(err.to_string().contains("BLAKE2"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirection_records_all_kinds() {
+        let dir = temp_dir("redir");
+        for kind in 1..=5u64 {
+            let mut fields = Vec::new();
+            crate::write_vint(&mut fields, kind);
+            crate::write_vint(&mut fields, 0);
+            crate::write_vint(&mut fields, 6);
+            fields.extend_from_slice(b"target");
+            let archive =
+                build_with_extra(&dir, "link", &[], Some(extra_record(5, &fields)));
+            let mut ar = Archive::open(&archive).unwrap();
+            let entry = ar.next_entry().unwrap().unwrap();
+            let redir = entry.redirection.as_ref().unwrap();
+            assert_eq!(redir.kind, kind);
+            assert_eq!(redir.target, "target");
+            let mut buf = Vec::new();
+            assert_eq!(ar.extract_to(&entry, &mut buf).unwrap(), 0);
+            assert!(buf.is_empty());
+        }
+        // Invalid kind is an explicit error, never a skip.
+        let mut fields = Vec::new();
+        crate::write_vint(&mut fields, 9);
+        crate::write_vint(&mut fields, 0);
+        crate::write_vint(&mut fields, 6);
+        fields.extend_from_slice(b"target");
+        let archive = build_with_extra(&dir, "link", &[], Some(extra_record(5, &fields)));
+        let mut ar = Archive::open(&archive).unwrap();
+        let entry = ar.next_entry().unwrap().unwrap();
+        let mut buf = Vec::new();
+        assert!(ar.extract_to(&entry, &mut buf).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfx_prefix_offset_open() {
+        let dir = temp_dir("sfx");
+        let data = compressible(5_000);
+        let archive = build_with_extra(&dir, "a.bin", &data, None);
+        let plain = fs::read(&archive).unwrap();
+        let mut sfx = b"MZ-stub-bytes".to_vec();
+        let offset = sfx.len() as u64;
+        sfx.extend_from_slice(&plain);
+        let sfx_path = dir.join("sfx.exe");
+        fs::write(&sfx_path, &sfx).unwrap();
+        assert!(is_rar5_at(&sfx_path, offset));
+        assert!(!is_rar5(&sfx_path));
+        let mut ar = Archive::open_at_offset(&sfx_path, None, offset).unwrap();
+        let entry = ar.next_entry().unwrap().unwrap();
+        let mut buf = Vec::new();
+        ar.extract_to(&entry, &mut buf).unwrap();
+        assert_eq!(buf, data);
         let _ = fs::remove_dir_all(&dir);
     }
 }

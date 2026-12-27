@@ -1,5 +1,5 @@
 //! Native RAR4 (RAR 1.5-4.x format) decoder, batches
-//! 5-6: container parsing (main/file/comment/AV/
+//! 5-7: container parsing (main/file/comment/AV/
 //! subblock/end blocks), listing metadata, store
 //! extraction, LZSS decompression for UNP_VER 29/36
 //! methods 1-5 (Huffman tables with delta-coded
@@ -7,12 +7,18 @@
 //! low-distance nibble table, solid state), PPMd
 //! compression blocks (variant-H order model, SEE
 //! escape estimation, binary contexts, range coder,
-//! solid model state), Unicode-encoded names, extended
-//! times, split volumes (old `.rar`+`.r00` naming and
-//! `.partN.rar`), AES-128 encryption (file data and
-//! header encryption, SHA-1 key derivation), and
-//! archive comments (CMT subblock, old comment block
-//! when stored).
+//! solid model state), VM filter programs (symbol 257
+//! definitions, six standard programs recognised by
+//! fingerprint and run natively — delta, E8, E8E9,
+//! RGB, audio, Itanium — plus a bounded custom
+//! bytecode interpreter), Unicode-encoded names,
+//! extended times, split volumes (old `.rar`+`.r00`
+//! naming and `.partN.rar`), AES-128 encryption (file
+//! data and header encryption, SHA-1 key derivation),
+//! SFX prefixes (caller-supplied payload offset),
+//! mid-entry cancellation, and comments (CMT archive
+//! and per-file, old-format stored and compressed,
+//! embedded in main/file headers).
 //!
 //! Clean-room basis: the published RAR4 format layout
 //! (block framing, file header fields, Unicode name
@@ -23,14 +29,10 @@
 //!
 //! Explicitly unsupported for now (clear errors, never
 //! wrong bytes; later batches):
-//! - VM filter programs (batch 7): symbol 257 is parsed
-//!   and reported. The standard filter transforms (delta,
-//!   E8, E8E9, RGB) are implemented below for that batch;
-//!   Itanium and audio transforms are stubbed.
 //! - Pre-2.9 LZ generations (UNP_VER 15/20/26 compressed
-//!   entries) and the pre-AES proprietary cipher.
-//! - Compressed old-format comments (0x75 with method
-//!   above store): skipped, comment not surfaced.
+//!   entries), the pre-AES proprietary cipher, and
+//!   compressed comments in those generations.
+//! - AV authenticity verification (blocks skipped).
 //!
 //! Oracle-confirmation owed (original-created RAR4
 //! fixtures, see DECODER-HARNESS.md) before the flag
@@ -68,9 +70,17 @@ const MAX_NAME_SIZE: usize = 64 * 1024;
 const MAX_COMMENT_SIZE: u64 = 4 * 1024 * 1024;
 
 pub fn is_rar4(path: &Path) -> bool {
+    is_rar4_at(path, 0)
+}
+
+/// Signature check at an SFX prefix offset.
+pub fn is_rar4_at(path: &Path, offset: u64) -> bool {
     let mut sig = [0u8; 7];
     File::open(path)
-        .and_then(|mut f| f.read_exact(&mut sig))
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut sig)
+        })
         .is_ok_and(|()| &sig == SIGNATURE)
 }
 
@@ -176,6 +186,16 @@ pub struct Entry {
     pub split_before: bool,
     pub split_after: bool,
     pub portions: Vec<Portion>,
+    /// File comment attached to this entry (embedded old
+    /// comment or a following CMT subblock belonging to
+    /// it), when seen. CMT comments arriving after the
+    /// entry was handed out land in
+    /// `Archive::file_comments` instead.
+    pub comment: Option<String>,
+    /// Packed embedded old-format comment awaiting decode
+    /// by the archive: (method byte, UNP_VER, packed
+    /// bytes, unpacked size). Cleared once decoded.
+    pub comment_packed: Option<(u8, u8, Vec<u8>, u64)>,
 }
 
 /// One volume's slice of an entry's packed data.
@@ -777,49 +797,171 @@ fn parse_tables(br: &mut BitStream, old_lengths: &mut [u8; TABLE_SIZE]) -> io::R
     Ok(tables)
 }
 
-// ---- Standard filter transforms (batch 7 groundwork) ----
+// ---- VM filters (batch 7) ----
 //
-// In UNP_VER 29/36 streams these transforms are invoked
-// through VM filter programs (symbol 257), which batch 7
-// will interpret; the transforms themselves are
-// implemented and unit-tested here so that batch only
-// adds the interpreter and standard-program recognition.
-// ORACLE-CONFIRM each transform against original-created
-// filtered fixtures before wiring it into the stream.
+// UNP_VER 29/36 streams carry filter programs as
+// symbol 257 definitions. The six standard programs
+// (E8, E8E9, Itanium, RGB, audio, delta) are recognised
+// by length + CRC32 fingerprint of the bytecode (byte 0
+// is an XOR checksum over the rest) and run as native
+// transforms; any other program runs on the bounded
+// bytecode interpreter below. Every layout constant is
+// from public format descriptions and marked
+// ORACLE-CONFIRM until original-created filtered
+// fixtures byte-diff clean. A wrong transform surfaces
+// as an entry CRC failure, never silently accepted.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // wired in batch 7
-enum FilterKind {
-    Delta(u8),
+enum StandardFilter {
     E8,
     E8E9,
-    Rgb,
-    Audio(u8),
     Itanium,
+    Rgb,
+    Audio,
+    Delta,
 }
 
-#[allow(dead_code)] // wired in batch 7
-fn filter_decode(data: &[u8], offset: u64, kind: FilterKind) -> io::Result<Vec<u8>> {
+#[derive(Clone, Debug)]
+struct VmProgram {
+    code: Vec<u8>,
+    standard: Option<StandardFilter>,
+    /// Persistent global data block (0x3C000 window).
+    global: Vec<u8>,
+}
+
+/// One queued filter segment in the output stream.
+#[derive(Clone, Debug)]
+struct VmFilterInstance {
+    start: u64,
+    end: u64,
+    program: VmProgram,
+    program_index: Option<usize>,
+    regs: [u32; 7],
+}
+
+/// Standard program fingerprints: (bytecode length,
+/// CRC32 of the whole bytecode). ORACLE-CONFIRM.
+fn identify_standard_filter(code: &[u8]) -> Option<StandardFilter> {
+    if code.is_empty() {
+        return None;
+    }
+    let xor_sum = code[1..].iter().fold(0u8, |acc, b| acc ^ b);
+    if xor_sum != code[0] {
+        return None;
+    }
+    let crc = crc32(code);
+    match (code.len(), crc) {
+        (53, 0xad57_6887) => Some(StandardFilter::E8),
+        (57, 0x3cd7_e57e) => Some(StandardFilter::E8E9),
+        (120, 0x3769_893f) => Some(StandardFilter::Itanium),
+        (29, 0x0e06_077d) => Some(StandardFilter::Delta),
+        (149, 0x1c2c_5dc8) => Some(StandardFilter::Rgb),
+        (216, 0xbc85_e701) => Some(StandardFilter::Audio),
+        _ => None,
+    }
+}
+
+/// MSB-first bit reader over a filter definition block.
+struct SliceBits<'a> {
+    data: &'a [u8],
+    pos: usize, // bit position
+}
+
+impl SliceBits<'_> {
+    fn remaining(&self) -> usize {
+        self.data.len() * 8 - self.pos.min(self.data.len() * 8)
+    }
+    fn read(&mut self, bits: u32) -> io::Result<u32> {
+        if bits > 32 || self.remaining() < bits as usize {
+            return Err(corrupt("VM filter definition truncated"));
+        }
+        let mut value = 0u32;
+        for _ in 0..bits {
+            let byte = self.data[self.pos / 8];
+            let bit = (byte >> (7 - (self.pos % 8))) & 1;
+            value = (value << 1) | bit as u32;
+            self.pos += 1;
+        }
+        Ok(value)
+    }
+    fn read_bytes(&mut self, count: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read(8)? as u8);
+        }
+        Ok(out)
+    }
+}
+
+/// RarVM variable-width integer: the top two bits select
+/// a 4/8/16/32-bit value; the 8-bit form has a sub-case
+/// sign-extending a small negative byte when the middle
+/// bits are zero. ORACLE-CONFIRM exact sub-case.
+fn read_vm_data(bits: &mut SliceBits) -> io::Result<u32> {
+    match bits.read(2)? {
+        0 => bits.read(4),
+        1 => {
+            let high = bits.read(6)?;
+            if high == 0 {
+                let byte = bits.read(8)?;
+                Ok((byte as i8 as i32) as u32)
+            } else {
+                let low = bits.read(2)?;
+                Ok((high << 2) | low)
+            }
+        }
+        2 => bits.read(16),
+        _ => bits.read(32),
+    }
+}
+
+fn filter_decode(
+    data: &[u8],
+    offset: u64,
+    kind: StandardFilter,
+    regs: &[u32; 7],
+) -> io::Result<Vec<u8>> {
     match kind {
-        FilterKind::Delta(channels) => Ok(delta_decode(data, channels as usize)),
-        FilterKind::E8 => Ok(e8_decode(data, offset, false)),
-        FilterKind::E8E9 => Ok(e8_decode(data, offset, true)),
-        FilterKind::Rgb => Ok(rgb_decode(data)),
-        FilterKind::Audio(_) => Err(unsupported("audio filter transform")),
-        FilterKind::Itanium => Err(unsupported("Itanium filter transform")),
+        StandardFilter::Delta => {
+            let channels = regs[0] as usize;
+            if channels == 0 || channels > 32 {
+                return Err(corrupt("delta filter channel count out of range"));
+            }
+            Ok(delta_decode(data, channels))
+        }
+        // ORACLE-CONFIRM: file offset arrives in r6.
+        StandardFilter::E8 => Ok(e8_decode(data, regs[6] as u64, false)),
+        StandardFilter::E8E9 => Ok(e8_decode(data, regs[6] as u64, true)),
+        StandardFilter::Rgb => rgb_decode(data, regs[0]),
+        StandardFilter::Audio => audio_decode(data, regs[0]),
+        StandardFilter::Itanium => Ok(itanium_decode(data, regs[6], offset)),
     }
 }
 
-/// Inverse delta transform, interleaved form: each byte
-/// is the difference from the byte `channels` positions
-/// earlier in the same channel.
+/// Inverse delta transform: channel planes of
+/// (previous - current) differences, interleaved back.
+/// Same plane form as the RAR5 delta filter.
+/// ORACLE-CONFIRM sign/plane order for RAR4.
 fn delta_decode(data: &[u8], channels: usize) -> Vec<u8> {
-    let mut out = data.to_vec();
     if channels == 0 {
-        return out;
+        return data.to_vec();
     }
-    for i in channels..out.len() {
-        out[i] = out[i].wrapping_add(out[i - channels]);
+    let mut out = vec![0u8; data.len()];
+    let mut plane_start = vec![0usize; channels];
+    let mut acc = 0usize;
+    for (c, start) in plane_start.iter_mut().enumerate() {
+        *start = acc;
+        if c < data.len() {
+            acc += (data.len() - c).div_ceil(channels);
+        }
+    }
+    let mut prev = vec![0u8; channels];
+    for pos in 0..data.len() {
+        let c = pos % channels;
+        let byte = data[plane_start[c] + pos / channels];
+        let value = prev[c].wrapping_sub(byte);
+        out[pos] = value;
+        prev[c] = value;
     }
     out
 }
@@ -855,11 +997,45 @@ fn e8_decode(data: &[u8], offset: u64, extended: bool) -> Vec<u8> {
     out
 }
 
-/// Inverse RGB transform: 3-channel delta, then red and
-/// blue are corrected by the green channel.
-/// ORACLE-CONFIRM correction order.
-fn rgb_decode(data: &[u8]) -> Vec<u8> {
-    let mut out = delta_decode(data, 3);
+/// Inverse RGB transform. Width (bytes per row) is
+/// r0 - 3. Each byte is predicted from left / upper /
+/// upper-left neighbours with the Paeth choice (smallest
+/// absolute difference from left+upper-upper-left);
+/// the stored byte is added to the prediction. Red and
+/// blue were stored as differences from green, so green
+/// is added back afterwards. ORACLE-CONFIRM width
+/// register, predictor tie-breaking, first-row handling.
+fn rgb_decode(data: &[u8], width_reg: u32) -> io::Result<Vec<u8>> {
+    if width_reg < 3 {
+        return Err(corrupt("RGB filter width register out of range"));
+    }
+    let width = (width_reg - 3) as usize;
+    let mut out = data.to_vec();
+    for i in 0..out.len() {
+        let prev = if i >= 3 { out[i - 3] as i32 } else { 0 };
+        let predicted = if width >= 3 && i >= width {
+            let upper = out[i - width] as i32;
+            let upper_left = if i >= width + 3 {
+                out[i - width - 3] as i32
+            } else {
+                0
+            };
+            let sum = prev + upper - upper_left;
+            let d_prev = (sum - prev).abs();
+            let d_upper = (sum - upper).abs();
+            let d_ul = (sum - upper_left).abs();
+            if d_prev <= d_upper && d_prev <= d_ul {
+                prev
+            } else if d_upper <= d_ul {
+                upper
+            } else {
+                upper_left
+            }
+        } else {
+            prev
+        };
+        out[i] = (predicted as u8).wrapping_add(data[i]);
+    }
     let mut i = 0usize;
     while i + 2 < out.len() {
         let green = out[i + 1];
@@ -867,7 +1043,624 @@ fn rgb_decode(data: &[u8]) -> Vec<u8> {
         out[i + 2] = out[i + 2].wrapping_add(green);
         i += 3;
     }
+    Ok(out)
+}
+
+/// Adaptive audio predictor, one state per channel
+/// (channel count in r0, samples interleaved). The
+/// published predictor: predicted = (8*last + k1*d1 +
+/// k2*d2 + k3*d3 + k4*d4 + k5*channel_delta) >> 3,
+/// sample = predicted - stored delta byte; coefficients
+/// adapt every 32 samples toward the smallest of 11
+/// accumulated absolute-difference buckets, clamped
+/// asymmetrically to [-17, 16]. ORACLE-CONFIRM every
+/// constant, the shared channel-delta update, and
+/// whether VM audio state resets per segment.
+fn audio_decode(data: &[u8], channels_reg: u32) -> io::Result<Vec<u8>> {
+    let channels = channels_reg as usize;
+    if channels == 0 || channels > 8 {
+        return Err(corrupt("audio filter channel count out of range"));
+    }
+    #[derive(Clone, Default)]
+    struct Channel {
+        k: [i32; 5],
+        d: [i32; 4],
+        last_delta: i32,
+        dif: [u32; 11],
+        byte_count: u32,
+        last_char: i32,
+    }
+    let mut state = vec![Channel::default(); channels];
+    let mut channel_delta: i32 = 0;
+    let mut out = vec![0u8; data.len()];
+    for (pos, &delta_byte) in data.iter().enumerate() {
+        let ch = &mut state[pos % channels];
+        ch.byte_count = ch.byte_count.wrapping_add(1);
+        ch.d[3] = ch.d[2];
+        ch.d[2] = ch.d[1];
+        ch.d[1] = ch.last_delta.wrapping_sub(ch.d[0]);
+        ch.d[0] = ch.last_delta;
+        let predicted = (8i32
+            .wrapping_mul(ch.last_char)
+            .wrapping_add(ch.k[0].wrapping_mul(ch.d[0]))
+            .wrapping_add(ch.k[1].wrapping_mul(ch.d[1]))
+            .wrapping_add(ch.k[2].wrapping_mul(ch.d[2]))
+            .wrapping_add(ch.k[3].wrapping_mul(ch.d[3]))
+            .wrapping_add(ch.k[4].wrapping_mul(channel_delta))
+            >> 3)
+            & 0xFF;
+        let sample = (predicted as u32).wrapping_sub(delta_byte as u32) as u8;
+        out[pos] = sample;
+        let scaled = ((delta_byte as i8 as i32) << 3) as u32;
+        let terms = [
+            0,
+            ch.d[0],
+            ch.d[0].wrapping_neg(),
+            ch.d[1],
+            ch.d[1].wrapping_neg(),
+            ch.d[2],
+            ch.d[2].wrapping_neg(),
+            ch.d[3],
+            ch.d[3].wrapping_neg(),
+            channel_delta,
+            channel_delta.wrapping_neg(),
+        ];
+        for (bucket, term) in ch.dif.iter_mut().zip(terms.iter()) {
+            let diff = (scaled as i32).wrapping_sub(*term);
+            *bucket = bucket.wrapping_add(diff.unsigned_abs());
+        }
+        ch.last_delta = scaled as i32;
+        ch.last_char = sample as i32;
+        channel_delta = scaled as i32;
+        if ch.byte_count % 32 == 0 {
+            let mut best = 0usize;
+            for i in 1..11 {
+                if ch.dif[i] < ch.dif[best] {
+                    best = i;
+                }
+            }
+            ch.dif = [0; 11];
+            if best > 0 {
+                let gain = &mut ch.k[(best - 1) / 2];
+                if best % 2 == 1 {
+                    if *gain < 16 {
+                        *gain += 1;
+                    }
+                } else if *gain >= -16 {
+                    *gain -= 1;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Inverse Itanium transform: 16-byte IA-64 bundles,
+/// three 41-bit slots + 5-bit template. In slots whose
+/// op type is 5 (branch) the encoder made the 20-bit
+/// target absolute; convert it back relative to the
+/// bundle position. File offset is r6 >> 4 (bundles).
+/// ORACLE-CONFIRM slot bit layout and target field.
+fn itanium_decode(data: &[u8], offset_reg: u32, _segment_offset: u64) -> Vec<u8> {
+    let mut out = data.to_vec();
+    if out.len() < 21 {
+        return out;
+    }
+    let mut file_offset = (offset_reg >> 4) as u64;
+    let mut pos = 0usize;
+    while pos + 16 <= out.len() {
+        // Little-endian 128-bit bundle: template in the
+        // low 5 bits, then three 41-bit slots.
+        let mut bundle = u128::from_le_bytes(out[pos..pos + 16].try_into().unwrap());
+        for slot in 0..3 {
+            let shift = 5 + slot * 41;
+            let instr = ((bundle >> shift) & ((1u128 << 41) - 1)) as u64;
+            if instr >> 37 == 5 {
+                // Branch: 20-bit target at bits 13..33.
+                let target = ((instr >> 13) & 0xF_FFFF) as i64;
+                let relative = target - file_offset as i64;
+                let masked = (relative as u64) & 0xF_FFFF;
+                let cleared = instr & !(0xF_FFFFu64 << 13);
+                let updated = cleared | (masked << 13);
+                bundle &= !(((1u128 << 41) - 1) << shift);
+                bundle |= (updated as u128) << shift;
+            }
+        }
+        out[pos..pos + 16].copy_from_slice(&bundle.to_le_bytes());
+        pos += 16;
+        file_offset += 1;
+    }
     out
+}
+
+// ---- Custom VM bytecode interpreter ----
+//
+// Bounded, hostile-safe execution of non-standard
+// filter programs: 0x40000-byte address space (masked),
+// 8 registers (r7 stack, grows down), ZF/CF/SF flags,
+// step cap, periodic cancel checks. Instruction and
+// operand bit encoding from public toolchain
+// descriptions; ORACLE-CONFIRM opcode width, operand
+// prefix forms, jump relativity, flag details, memory
+// layout (segment at 0, globals at 0x3C000, output
+// pointer/size magic slots), and the step cap (public
+// descriptions say termination at 250M instructions;
+// we cap lower for hostile safety).
+
+const VM_MEM_SIZE: usize = 0x4_0000;
+const VM_GLOBAL_ADDR: usize = 0x3_C000;
+const VM_GLOBAL_SIZE: usize = 0x2000;
+const VM_ADDR_NEW_BLOCK_SIZE: usize = 0x3_C01C;
+const VM_ADDR_NEW_BLOCK_POS: usize = 0x3_C020;
+const VM_ADDR_DATA_SIZE: usize = 0x3_C030;
+const VM_MAX_STEPS: u64 = 25_000_000;
+const VM_MAX_OUTPUT: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+enum VmOperand {
+    Reg(usize),
+    Imm(u32),
+    Direct(u32),
+    RegMem(usize, u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VmCommand {
+    opcode: u8,
+    byte_mode: bool,
+    op1: Option<VmOperand>,
+    op2: Option<VmOperand>,
+}
+
+/// (operand count, supports byte mode) per opcode, in
+/// the published opcode order. ORACLE-CONFIRM.
+fn vm_opcode_shape(opcode: u8) -> Option<(usize, bool)> {
+    Some(match opcode {
+        0 => (2, true),  // mov
+        1 => (2, true),  // cmp
+        2 => (2, true),  // add
+        3 => (2, true),  // sub
+        4 => (1, false), // jz
+        5 => (1, false), // jnz
+        6 => (1, true),  // inc
+        7 => (1, true),  // dec
+        8 => (1, false), // jmp
+        9 => (2, true),  // xor
+        10 => (2, true), // and
+        11 => (2, true), // or
+        12 => (2, true), // test
+        13 => (1, false), // js
+        14 => (1, false), // jns
+        15 => (1, false), // jb
+        16 => (1, false), // jbe
+        17 => (1, false), // ja
+        18 => (1, false), // jae
+        19 => (1, false), // push
+        20 => (1, false), // pop
+        21 => (1, false), // call
+        22 => (0, false), // ret
+        23 => (1, true), // not
+        24 => (2, true), // shl
+        25 => (2, true), // shr
+        26 => (2, true), // sar
+        27 => (1, true), // neg
+        28 => (0, false), // pusha
+        29 => (0, false), // popa
+        30 => (0, false), // pushf
+        31 => (0, false), // popf
+        32 => (2, false), // movzx
+        33 => (2, false), // movsx
+        34 => (2, true), // xchg
+        35 => (2, true), // mul
+        36 => (2, true), // div
+        37 => (2, true), // adc
+        38 => (2, true), // sbb
+        39 => (0, false), // print
+        _ => return None,
+    })
+}
+
+fn vm_decode_operand(bits: &mut SliceBits) -> io::Result<VmOperand> {
+    // Prefix forms: 1rrr register; 01 immediate;
+    // 001rrr base+offset memory; 000 direct memory.
+    // ORACLE-CONFIRM.
+    if bits.read(1)? == 1 {
+        return Ok(VmOperand::Reg(bits.read(3)? as usize));
+    }
+    if bits.read(1)? == 1 {
+        return Ok(VmOperand::Imm(read_vm_data(bits)?));
+    }
+    if bits.read(1)? == 1 {
+        let reg = bits.read(3)? as usize;
+        let offset = read_vm_data(bits)?;
+        return Ok(VmOperand::RegMem(reg, offset));
+    }
+    Ok(VmOperand::Direct(read_vm_data(bits)?))
+}
+
+fn vm_prepare(code: &[u8]) -> io::Result<Vec<VmCommand>> {
+    if code.len() < 2 {
+        return Err(corrupt("VM program too short"));
+    }
+    let mut bits = SliceBits { data: &code[1..], pos: 0 };
+    let mut commands = Vec::new();
+    while bits.remaining() >= 6 {
+        let start = bits.pos;
+        let decoded = (|| -> io::Result<VmCommand> {
+            let opcode = bits.read(6)? as u8;
+            let (op_count, byte_capable) =
+                vm_opcode_shape(opcode).ok_or_else(|| corrupt("VM opcode out of range"))?;
+            let byte_mode = if byte_capable { bits.read(1)? == 1 } else { false };
+            let op1 = if op_count >= 1 {
+                Some(vm_decode_operand(&mut bits)?)
+            } else {
+                None
+            };
+            let op2 = if op_count >= 2 {
+                Some(vm_decode_operand(&mut bits)?)
+            } else {
+                None
+            };
+            Ok(VmCommand { opcode, byte_mode, op1, op2 })
+        })();
+        match decoded {
+            Ok(cmd) => commands.push(cmd),
+            Err(_) => {
+                // Trailing padding bits in the final byte
+                // do not form a command. A decode failure
+                // with substantial bits left is corrupt.
+                if bits.data.len() * 8 - start > 40 {
+                    return Err(corrupt("VM program does not decode"));
+                }
+                break;
+            }
+        }
+        if commands.len() > 65_536 {
+            return Err(corrupt("VM program has too many commands"));
+        }
+    }
+    if commands.is_empty() {
+        return Err(corrupt("VM program has no commands"));
+    }
+    Ok(commands)
+}
+
+struct VmMachine {
+    mem: Vec<u8>,
+    regs: [u32; 8],
+    flag_c: bool,
+    flag_z: bool,
+    flag_s: bool,
+}
+
+impl VmMachine {
+    fn mem_read(&self, addr: u32, byte_mode: bool) -> u32 {
+        let at = (addr as usize) & (VM_MEM_SIZE - 1);
+        if byte_mode {
+            self.mem[at] as u32
+        } else {
+            u32::from_le_bytes(self.mem[at..at + 4].try_into().unwrap())
+        }
+    }
+    fn mem_write(&mut self, addr: u32, byte_mode: bool, value: u32) {
+        let at = (addr as usize) & (VM_MEM_SIZE - 1);
+        if byte_mode {
+            self.mem[at] = value as u8;
+        } else {
+            self.mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    fn get(&self, op: VmOperand, byte_mode: bool) -> u32 {
+        match op {
+            VmOperand::Reg(r) => {
+                if byte_mode { self.regs[r] & 0xFF } else { self.regs[r] }
+            }
+            VmOperand::Imm(v) => {
+                if byte_mode { v & 0xFF } else { v }
+            }
+            VmOperand::Direct(addr) => self.mem_read(addr, byte_mode),
+            VmOperand::RegMem(r, offset) => {
+                self.mem_read(self.regs[r].wrapping_add(offset), byte_mode)
+            }
+        }
+    }
+    fn set(&mut self, op: VmOperand, byte_mode: bool, value: u32) {
+        match op {
+            VmOperand::Reg(r) => {
+                if byte_mode {
+                    self.regs[r] = (self.regs[r] & 0xFFFF_FF00) | (value & 0xFF);
+                } else {
+                    self.regs[r] = value;
+                }
+            }
+            VmOperand::Imm(_) => {}
+            VmOperand::Direct(addr) => self.mem_write(addr, byte_mode, value),
+            VmOperand::RegMem(r, offset) => {
+                let addr = self.regs[r].wrapping_add(offset);
+                self.mem_write(addr, byte_mode, value);
+            }
+        }
+    }
+    fn set_flags(&mut self, value: u32, byte_mode: bool) {
+        let masked = if byte_mode { value & 0xFF } else { value };
+        self.flag_z = masked == 0;
+        self.flag_s = if byte_mode {
+            masked & 0x80 != 0
+        } else {
+            masked & 0x8000_0000 != 0
+        };
+    }
+    fn push(&mut self, value: u32) {
+        self.regs[7] = self.regs[7].wrapping_sub(4);
+        let addr = self.regs[7];
+        self.mem_write(addr, false, value);
+    }
+    fn pop(&mut self) -> u32 {
+        let addr = self.regs[7];
+        let value = self.mem_read(addr, false);
+        self.regs[7] = self.regs[7].wrapping_add(4);
+        value
+    }
+    fn flags_word(&self) -> u32 {
+        (self.flag_c as u32)
+            | ((self.flag_z as u32) << 1)
+            | if self.flag_s { 0x8000_0000 } else { 0 }
+    }
+    fn set_flags_word(&mut self, value: u32) {
+        self.flag_c = value & 1 != 0;
+        self.flag_z = value & 2 != 0;
+        self.flag_s = value & 0x8000_0000 != 0;
+    }
+}
+
+/// Execute a custom program over one segment. Returns
+/// (output bytes, updated global block).
+fn vm_execute(
+    program: &VmProgram,
+    regs: &[u32; 7],
+    segment: &[u8],
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    if segment.len() > VM_GLOBAL_ADDR {
+        return Err(corrupt("VM filter segment exceeds VM memory"));
+    }
+    let commands = vm_prepare(&program.code)?;
+    let mut machine = VmMachine {
+        mem: vec![0u8; VM_MEM_SIZE + 4],
+        regs: [0; 8],
+        flag_c: false,
+        flag_z: false,
+        flag_s: false,
+    };
+    machine.mem[..segment.len()].copy_from_slice(segment);
+    let global_len = program.global.len().min(VM_GLOBAL_SIZE);
+    machine.mem[VM_GLOBAL_ADDR..VM_GLOBAL_ADDR + global_len]
+        .copy_from_slice(&program.global[..global_len]);
+    machine.mem_write(VM_ADDR_DATA_SIZE as u32, false, segment.len() as u32);
+    machine.mem_write(VM_ADDR_NEW_BLOCK_POS as u32, false, 0);
+    machine.mem_write(VM_ADDR_NEW_BLOCK_SIZE as u32, false, segment.len() as u32);
+    machine.regs[..7].copy_from_slice(regs);
+    machine.regs[7] = VM_MEM_SIZE as u32;
+    let mut ip: i64 = 0;
+    let mut steps: u64 = 0;
+    while ip >= 0 && (ip as usize) < commands.len() {
+        steps += 1;
+        if steps > VM_MAX_STEPS {
+            return Err(corrupt("VM program exceeded step limit"));
+        }
+        if steps % 65_536 == 0 {
+            crate::check_cancel()?;
+        }
+        let cmd = commands[ip as usize];
+        let bm = cmd.byte_mode;
+        let mut next_ip = ip + 1;
+        let op1 = cmd.op1;
+        let op2 = cmd.op2;
+        let val1 = op1.map(|op| machine.get(op, bm)).unwrap_or(0);
+        let val2 = op2.map(|op| machine.get(op, bm)).unwrap_or(0);
+        let mask: u32 = if bm { 0xFF } else { 0xFFFF_FFFF };
+        // Jump/call operands are relative command offsets.
+        // ORACLE-CONFIRM.
+        let jump_target = |machine: &VmMachine| -> i64 {
+            let rel = op1.map(|op| machine.get(op, false)).unwrap_or(0) as i32;
+            ip + 1 + rel as i64
+        };
+        match cmd.opcode {
+            0 => machine.set(op1.unwrap(), bm, val2), // mov
+            1 | 12 => {
+                // cmp / test
+                let result = if cmd.opcode == 1 {
+                    machine.flag_c = val1 < val2;
+                    val1.wrapping_sub(val2)
+                } else {
+                    machine.flag_c = false;
+                    val1 & val2
+                };
+                machine.set_flags(result, bm);
+            }
+            2 | 37 => {
+                // add / adc
+                let carry = if cmd.opcode == 37 && machine.flag_c { 1 } else { 0 };
+                let wide = val1 as u64 + val2 as u64 + carry;
+                machine.flag_c = wide > mask as u64;
+                let result = wide as u32 & mask;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            3 | 38 => {
+                // sub / sbb
+                let carry = if cmd.opcode == 38 && machine.flag_c { 1 } else { 0 };
+                machine.flag_c = (val1 as u64) < val2 as u64 + carry;
+                let result = val1.wrapping_sub(val2).wrapping_sub(carry as u32) & mask;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            4 => {
+                if machine.flag_z {
+                    next_ip = jump_target(&machine);
+                }
+            }
+            5 => {
+                if !machine.flag_z {
+                    next_ip = jump_target(&machine);
+                }
+            }
+            6 => {
+                let result = val1.wrapping_add(1) & mask;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            7 => {
+                let result = val1.wrapping_sub(1) & mask;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            8 => next_ip = jump_target(&machine), // jmp
+            9 | 10 | 11 => {
+                let result = match cmd.opcode {
+                    9 => val1 ^ val2,
+                    10 => val1 & val2,
+                    _ => val1 | val2,
+                } & mask;
+                machine.flag_c = false;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            13 => {
+                if machine.flag_s {
+                    next_ip = jump_target(&machine);
+                }
+            }
+            14 => {
+                if !machine.flag_s {
+                    next_ip = jump_target(&machine);
+                }
+            }
+            15 => {
+                if machine.flag_c {
+                    next_ip = jump_target(&machine);
+                }
+            }
+            16 => {
+                if machine.flag_c || machine.flag_z {
+                    next_ip = jump_target(&machine);
+                }
+            }
+            17 => {
+                if !machine.flag_c && !machine.flag_z {
+                    next_ip = jump_target(&machine);
+                }
+            }
+            18 => {
+                if !machine.flag_c {
+                    next_ip = jump_target(&machine);
+                }
+            }
+            19 => machine.push(val1),
+            20 => {
+                let value = machine.pop();
+                machine.set(op1.unwrap(), false, value);
+            }
+            21 => {
+                machine.push((ip + 1) as u32);
+                next_ip = jump_target(&machine);
+            }
+            22 => {
+                next_ip = machine.pop() as i32 as i64;
+            }
+            23 => machine.set(op1.unwrap(), bm, !val1 & mask), // not
+            24 | 25 | 26 => {
+                let shift = val2 & 31;
+                let result = match cmd.opcode {
+                    24 => val1 << shift,
+                    25 => val1 >> shift,
+                    _ => ((val1 as i32) >> shift) as u32,
+                } & mask;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            27 => {
+                let result = (0u32).wrapping_sub(val1) & mask;
+                machine.flag_c = val1 != 0;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            28 => {
+                for r in 0..8 {
+                    let value = machine.regs[r];
+                    machine.push(value);
+                }
+            }
+            29 => {
+                for r in (0..8).rev() {
+                    machine.regs[r] = machine.pop();
+                }
+            }
+            30 => {
+                let flags = machine.flags_word();
+                machine.push(flags);
+            }
+            31 => {
+                let flags = machine.pop();
+                machine.set_flags_word(flags);
+            }
+            32 => {
+                // movzx: byte source, dword dest
+                let value = machine.get(op2.unwrap(), true);
+                machine.set(op1.unwrap(), false, value);
+            }
+            33 => {
+                // movsx
+                let value = machine.get(op2.unwrap(), true) as u8 as i8 as i32 as u32;
+                machine.set(op1.unwrap(), false, value);
+            }
+            34 => {
+                machine.set(op1.unwrap(), bm, val2);
+                machine.set(op2.unwrap(), bm, val1);
+            }
+            35 => {
+                let result = val1.wrapping_mul(val2) & mask;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            36 => {
+                if val2 == 0 {
+                    return Err(corrupt("VM division by zero"));
+                }
+                let result = (val1 / val2) & mask;
+                machine.set(op1.unwrap(), bm, result);
+                machine.set_flags(result, bm);
+            }
+            39 => {} // print: debug output, ignored
+            _ => return Err(corrupt("VM opcode out of range")),
+        }
+        ip = next_ip;
+    }
+    let out_pos = machine.mem_read(VM_ADDR_NEW_BLOCK_POS as u32, false) as usize;
+    let out_size = machine.mem_read(VM_ADDR_NEW_BLOCK_SIZE as u32, false) as usize;
+    if out_size > VM_MAX_OUTPUT
+        || out_pos > VM_MEM_SIZE
+        || out_pos.checked_add(out_size).is_none_or(|end| end > VM_MEM_SIZE)
+    {
+        return Err(corrupt("VM output block out of bounds"));
+    }
+    let output = machine.mem[out_pos..out_pos + out_size].to_vec();
+    let global = machine.mem[VM_GLOBAL_ADDR..VM_GLOBAL_ADDR + VM_GLOBAL_SIZE].to_vec();
+    Ok((output, global))
+}
+
+/// Run one queued filter over its segment. Returns
+/// (output, updated global block for the program).
+fn execute_filter(
+    instance: &VmFilterInstance,
+    segment: &[u8],
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    match instance.program.standard {
+        Some(kind) => Ok((
+            filter_decode(segment, instance.start, kind, &instance.regs)?,
+            instance.program.global.clone(),
+        )),
+        None => vm_execute(&instance.program, &instance.regs, segment),
+    }
 }
 
 // ---- PPMd (batch 6) ----
@@ -1579,35 +2372,116 @@ impl PpmdModel {
     }
 }
 
-/// VM filter interface (batch 7). The filter program
-/// header is parsed (size encoding: 3 bits, escape to
-/// 7 bits, escape to 16 bits; then that many program
-/// bytes) so malformed streams still error as corrupt,
-/// then the program is reported unsupported.
-/// ORACLE-CONFIRM size encoding.
-fn vm_filter_unsupported(br: &mut BitStream) -> io::Error {
-    let parsed = (|| -> io::Result<usize> {
-        let mut size = br.read(3)? as usize;
-        if size == 7 {
-            size = br.read(7)? as usize;
-            if size == 15 {
-                size = br.read(16)? as usize;
-            } else {
-                size += 7;
+/// Parse a symbol-257 filter definition and queue it.
+/// Layout (public descriptions, ORACLE-CONFIRM): a flags
+/// byte whose low 3 bits encode the definition length
+/// (<6: +1; 6: next byte +7; 7: next two bytes BE),
+/// then that many definition bytes read MSB-first with
+/// variable-width integers: optional program index
+/// (flag 0x80, reuse), block start delta from the
+/// current output position (+258 more with flag 0x40),
+/// optional block length (flag 0x20, else previous
+/// filter's length), optional register mask + initial
+/// values (flag 0x10), then for a new program its
+/// length + bytecode, then optional global data
+/// (flag 0x08). Default registers: r3 global buffer,
+/// r4 block length, r5 execution count.
+fn parse_vm_filter(
+    br: &mut BitStream,
+    state: &mut DecodeState,
+    current_pos: u64,
+) -> io::Result<VmFilterInstance> {
+    let flags = br.read(8)? as u8;
+    let len_code = flags & 0x07;
+    let def_len = match len_code {
+        0..=5 => len_code as usize + 1,
+        6 => br.read(8)? as usize + 7,
+        _ => ((br.read(8)? as usize) << 8) | br.read(8)? as usize,
+    };
+    if def_len > 128 * 1024 {
+        return Err(corrupt("VM filter definition too large"));
+    }
+    let mut def = Vec::with_capacity(def_len);
+    for _ in 0..def_len {
+        def.push(br.read(8)? as u8);
+    }
+    let mut bits = SliceBits { data: &def, pos: 0 };
+    let (mut program, mut program_index) = if flags & 0x80 != 0 {
+        let index = read_vm_data(&mut bits)? as usize;
+        let program = state
+            .vm_programs
+            .get(index)
+            .cloned()
+            .ok_or_else(|| corrupt("VM filter program index out of range"))?;
+        (program, Some(index))
+    } else {
+        (
+            VmProgram { code: Vec::new(), standard: None, global: Vec::new() },
+            None,
+        )
+    };
+    let start_delta = read_vm_data(&mut bits)? as u64;
+    let mut start = current_pos
+        .checked_add(start_delta)
+        .ok_or_else(|| corrupt("VM filter start overflow"))?;
+    if flags & 0x40 != 0 {
+        start = start
+            .checked_add(258)
+            .ok_or_else(|| corrupt("VM filter start overflow"))?;
+    }
+    let block_len = if flags & 0x20 != 0 {
+        read_vm_data(&mut bits)? as u64
+    } else {
+        state.vm_prev_block_len as u64
+    };
+    if block_len == 0 || block_len > VM_MAX_OUTPUT as u64 {
+        return Err(corrupt("VM filter block length out of range"));
+    }
+    let mut regs = [
+        0,
+        0,
+        0,
+        VM_GLOBAL_ADDR as u32,
+        block_len as u32,
+        state.vm_exec_count,
+        0,
+    ];
+    if flags & 0x10 != 0 {
+        let mask = bits.read(7)?;
+        for (i, reg) in regs.iter_mut().enumerate() {
+            if mask & (1 << (6 - i)) != 0 {
+                *reg = read_vm_data(&mut bits)?;
             }
         }
-        if size > 64 * 1024 {
-            return Err(corrupt("VM filter program too large"));
-        }
-        for _ in 0..size {
-            br.read(8)?;
-        }
-        Ok(size)
-    })();
-    match parsed {
-        Ok(_) => unsupported("VM filter program"),
-        Err(e) => e,
     }
+    if program_index.is_none() {
+        let code_len = read_vm_data(&mut bits)? as usize;
+        if code_len == 0 || code_len > 64 * 1024 {
+            return Err(corrupt("VM filter program length out of range"));
+        }
+        program.code = bits.read_bytes(code_len)?;
+        program.standard = identify_standard_filter(&program.code);
+        state.vm_programs.push(program.clone());
+        program_index = Some(state.vm_programs.len() - 1);
+    }
+    if flags & 0x08 != 0 {
+        let global_len = read_vm_data(&mut bits)? as usize;
+        if global_len > VM_GLOBAL_SIZE {
+            return Err(corrupt("VM filter global data too large"));
+        }
+        program.global = bits.read_bytes(global_len)?;
+        if let Some(index) = program_index {
+            if let Some(stored) = state.vm_programs.get_mut(index) {
+                stored.global = program.global.clone();
+            }
+        }
+    }
+    state.vm_prev_block_len = block_len as u32;
+    state.vm_exec_count = state.vm_exec_count.wrapping_add(1);
+    let end = start
+        .checked_add(block_len)
+        .ok_or_else(|| corrupt("VM filter end overflow"))?;
+    Ok(VmFilterInstance { start, end, program, program_index, regs })
 }
 
 /// Parse `name.part<digits>.rar` (case-insensitive):
@@ -1751,6 +2625,11 @@ struct DecodeState {
     /// across PPMd blocks until a reset header or a
     /// non-solid entry clears it.
     ppmd: Option<PpmdModel>,
+    /// VM filter programs defined so far, in definition
+    /// order; reuse definitions index into this list.
+    vm_programs: Vec<VmProgram>,
+    vm_prev_block_len: u32,
+    vm_exec_count: u32,
 }
 
 impl Default for DecodeState {
@@ -1762,6 +2641,9 @@ impl Default for DecodeState {
             last_len: 0,
             old_lengths: [0u8; TABLE_SIZE],
             ppmd: None,
+            vm_programs: Vec::new(),
+            vm_prev_block_len: 0,
+            vm_exec_count: 0,
         }
     }
 }
@@ -1773,6 +2655,9 @@ impl DecodeState {
         self.last_len = 0;
         self.old_lengths = [0u8; TABLE_SIZE];
         self.ppmd = None;
+        self.vm_programs.clear();
+        self.vm_prev_block_len = 0;
+        self.vm_exec_count = 0;
     }
     fn push_window(&mut self, bytes: &[u8]) {
         self.window.extend_from_slice(bytes);
@@ -1818,6 +2703,10 @@ pub struct Archive {
     /// Archive comment from a CMT subblock or old comment
     /// block, when seen while iterating.
     pub comment: Option<String>,
+    /// Per-file comments from CMT subblocks belonging to
+    /// the preceding entry: (entry name, comment text).
+    pub file_comments: Vec<(String, String)>,
+    last_entry_name: Option<String>,
     finished: bool,
     state: DecodeState,
     pending: Option<Entry>,
@@ -1835,8 +2724,20 @@ impl Archive {
     }
 
     pub fn open_with_password(path: &Path, password: Option<String>) -> io::Result<Archive> {
+        Self::open_at_offset(path, password, 0)
+    }
+
+    /// Open with an SFX prefix: the RAR4 signature sits
+    /// at `offset` in the first volume; later volumes are
+    /// plain. Portion offsets stay absolute file offsets.
+    pub fn open_at_offset(
+        path: &Path,
+        password: Option<String>,
+        offset: u64,
+    ) -> io::Result<Archive> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(offset))?;
         let mut sig = [0u8; 7];
         file.read_exact(&mut sig)
             .map_err(|_| corrupt("truncated signature"))?;
@@ -1846,7 +2747,7 @@ impl Archive {
         Ok(Archive {
             file,
             file_len,
-            pos: 7,
+            pos: offset + 7,
             first_path: path.to_path_buf(),
             cur_path: path.to_path_buf(),
             volume: 1,
@@ -1855,6 +2756,8 @@ impl Archive {
             headers_encrypted: false,
             archive_flags: 0,
             comment: None,
+            file_comments: Vec::new(),
+            last_entry_name: None,
             finished: false,
             state: DecodeState::default(),
             pending: None,
@@ -2052,6 +2955,23 @@ impl Archive {
         self.archive_flags = block.flags;
         self.new_naming = Some(block.flags & 0x0010 != 0);
         self.headers_encrypted = block.flags & 0x0080 != 0;
+        // Embedded old-format archive comment (flag
+        // 0x0002): header tail after the 13 fixed bytes
+        // carries UNP_SIZE u16, UNP_VER u8, METHOD u8,
+        // COMM_CRC u16, then comment data.
+        // ORACLE-CONFIRM layout.
+        if block.flags & 0x0002 != 0 && block.header.len() >= 19 {
+            let tail = &block.header[13..];
+            let unp_size = u16le(tail, 0).unwrap_or(0) as u64;
+            let unp_ver = tail[2];
+            let method = tail[3];
+            let packed = tail[6..].to_vec();
+            if let Some(text) =
+                self.decode_comment_packed(method, unp_ver, &packed, unp_size)
+            {
+                self.comment = Some(text);
+            }
+        }
         // Opening a later volume directly: the file name
         // says so (.partN with N>1, or .rNN), whatever the
         // flags claim. Plain .rar with the volume flag but
@@ -2139,12 +3059,39 @@ fn parse_file_header(block: &Block, path: &Path) -> io::Result<Entry> {
     };
     let mut mtime = dos_to_unix(ftime);
     if flags & 0x1000 != 0 {
-        let (ext_mtime, _consumed) = parse_ext_time(
+        let (ext_mtime, consumed) = parse_ext_time(
             h.get(pos..).ok_or_else(|| corrupt("ext time truncated"))?,
             ftime,
         )?;
         if ext_mtime.is_some() {
             mtime = ext_mtime;
+        }
+        pos += consumed;
+    }
+    // Embedded old-format file comment (flag 0x0008):
+    // the header tail carries UNP_SIZE u16, UNP_VER u8,
+    // METHOD u8, COMM_CRC u16, then the comment data.
+    // ORACLE-CONFIRM layout; decoding happens in the
+    // archive, which owns the decode state.
+    let mut comment = None;
+    let mut comment_packed = None;
+    if flags & 0x0008 != 0 && block.btype == 0x74 {
+        if let Some(tail) = h.get(pos..) {
+            if tail.len() >= 6 {
+                let unp_size = u16le(tail, 0).unwrap_or(0) as u64;
+                let comment_unp_ver = tail[2];
+                let comment_method = tail[3];
+                let packed = tail[6..].to_vec();
+                if comment_method == 0x30 {
+                    let take = (unp_size as usize).min(packed.len());
+                    comment = Some(
+                        String::from_utf8_lossy(&packed[..take]).into_owned(),
+                    );
+                } else if unp_size <= MAX_COMMENT_SIZE {
+                    comment_packed =
+                        Some((comment_method, comment_unp_ver, packed, unp_size));
+                }
+            }
         }
     }
     let dict_bits = (flags >> 5) & 0x7;
@@ -2184,6 +3131,8 @@ fn parse_file_header(block: &Block, path: &Path) -> io::Result<Entry> {
             offset: block.data_offset,
             len: pack_size,
         }],
+        comment,
+        comment_packed,
     })
 }
 
@@ -2219,6 +3168,14 @@ impl Archive {
                         return Err(self.need_first_volume());
                     }
                     self.resolve_split(&mut entry)?;
+                    if let Some((method, unp_ver, packed, unp_size)) =
+                        entry.comment_packed.take()
+                    {
+                        entry.comment = self.decode_comment_packed(
+                            method, unp_ver, &packed, unp_size,
+                        );
+                    }
+                    self.last_entry_name = Some(entry.name_lossy());
                     // Solid successor after an unextracted
                     // entry: decode the pending entry to a
                     // sink so dictionary state is exact.
@@ -2332,6 +3289,9 @@ impl Archive {
     /// Capture a CMT subblock's comment text. Decoding is
     /// best-effort and state-isolated: a comment that
     /// fails to decode never fails the archive listing.
+    /// A subblock with the solid flag (0x0010) belongs to
+    /// the preceding file entry; otherwise it is the
+    /// archive comment. ORACLE-CONFIRM association flag.
     fn capture_comment(&mut self, sub: &Entry) {
         if sub.unpacked_size > MAX_COMMENT_SIZE || sub.is_encrypted {
             return;
@@ -2345,22 +3305,92 @@ impl Archive {
         self.pending = saved_pending;
         self.extraction_begun = saved_begun;
         if result.is_ok() {
-            self.comment = Some(String::from_utf8_lossy(&data).into_owned());
+            let text = String::from_utf8_lossy(&data).into_owned();
+            if sub.solid {
+                if let Some(name) = self.last_entry_name.clone() {
+                    self.file_comments.push((name, text));
+                    return;
+                }
+            }
+            self.comment = Some(text);
+        }
+    }
+
+    /// Decode packed old-format comment data. Stored
+    /// comments pass through; compressed ones decode
+    /// through the UNP_VER 29/36 LZ path state-isolated.
+    /// Pre-2.9 compressed comments stay unsurfaced
+    /// (explicit gap, same as pre-2.9 file data).
+    fn decode_comment_packed(
+        &mut self,
+        method_byte: u8,
+        unp_ver: u8,
+        packed: &[u8],
+        unpacked_size: u64,
+    ) -> Option<String> {
+        if unpacked_size > MAX_COMMENT_SIZE {
+            return None;
+        }
+        if method_byte == 0x30 {
+            let take = (unpacked_size as usize).min(packed.len());
+            return Some(String::from_utf8_lossy(&packed[..take]).into_owned());
+        }
+        if !(0x31..=0x35).contains(&method_byte) || !matches!(unp_ver, 29 | 36) {
+            return None;
+        }
+        let synthetic = Entry {
+            name_bytes: b"comment".to_vec(),
+            is_dir: false,
+            unpacked_size,
+            packed_size: packed.len() as u64,
+            attributes: 0,
+            mtime: None,
+            data_crc32: None,
+            method: (method_byte - 0x30) as u64,
+            solid: false,
+            dictionary_size: 4 * 1024 * 1024,
+            host_os: 0,
+            unp_ver,
+            is_encrypted: false,
+            salt: None,
+            split_before: false,
+            split_after: false,
+            portions: Vec::new(),
+            comment: None,
+            comment_packed: None,
+        };
+        let saved_state = self.state.clone();
+        let saved_pending = self.pending.take();
+        let saved_begun = self.extraction_begun;
+        self.state.reset();
+        let mut reader = io::Cursor::new(packed.to_vec());
+        let mut data: Vec<u8> = Vec::new();
+        let result = self.extract_lz(&synthetic, &mut reader, &mut data);
+        self.state = saved_state;
+        self.pending = saved_pending;
+        self.extraction_begun = saved_begun;
+        if result.is_ok() {
+            Some(String::from_utf8_lossy(&data).into_owned())
+        } else {
+            None
         }
     }
 
     fn capture_old_comment(&mut self, block: &Block) {
         let h = &block.header;
-        if h.len() < 17 {
+        if h.len() < 17 || block.data_size > MAX_COMMENT_SIZE {
             return;
         }
+        let unpacked_size = u16le(h, 11).unwrap_or(0) as u64;
+        let unp_ver = h[13];
         let method = h[14];
-        if method != 0x30 || block.data_size > MAX_COMMENT_SIZE {
-            return; // compressed old comment: skipped
-        }
-        let mut data = vec![0u8; block.data_size as usize];
-        if self.read_exact_at(block.data_offset, &mut data).is_ok() {
-            self.comment = Some(String::from_utf8_lossy(&data).into_owned());
+        let mut packed = vec![0u8; block.data_size as usize];
+        if self.read_exact_at(block.data_offset, &mut packed).is_ok() {
+            if let Some(text) =
+                self.decode_comment_packed(method, unp_ver, &packed, unpacked_size)
+            {
+                self.comment = Some(text);
+            }
         }
     }
 }
@@ -2457,6 +3487,7 @@ impl Archive {
         let mut crc = Crc32::new();
         let mut buf = [0u8; 64 * 1024];
         while remaining > 0 {
+            crate::check_cancel()?;
             let want = remaining.min(buf.len() as u64) as usize;
             let n = reader.read(&mut buf[..want])?;
             if n == 0 {
@@ -2476,7 +3507,7 @@ impl Archive {
                 return Err(corrupt("encrypted padding is not zero"));
             }
         }
-        if Some(crc.finish()) != entry.data_crc32 {
+        if entry.data_crc32.is_some_and(|expected| expected != crc.finish()) {
             return Err(bad(format!(
                 "CRC failed for {} (checksum mismatch)",
                 entry.name_lossy()
@@ -2499,16 +3530,12 @@ impl Archive {
         out: &mut dyn Write,
     ) -> io::Result<u64> {
         let quota = entry.unpacked_size;
-        let mut sink = Sink {
-            out,
-            crc: Crc32::new(),
-            written: 0,
-        };
+        let mut sink = Sink::new(out);
         if quota > 0 {
             let mut br = BitStream::new(reader, entry.packed_size);
             let mut literals: Vec<u8> = Vec::with_capacity(4096);
-            while sink.written + literals.len() as u64 <= quota {
-                if sink.written + literals.len() as u64 == quota {
+            while sink.produced + literals.len() as u64 <= quota {
+                if sink.produced + literals.len() as u64 == quota {
                     break;
                 }
                 // Block-type bit: 1 = PPMd block, 0 = LZ
@@ -2531,11 +3558,17 @@ impl Archive {
                 self.decode_block(&tables, &mut br, quota, &mut literals, &mut sink)?;
             }
             self.flush_literals(&mut literals, &mut sink)?;
-            if sink.written != quota {
+            if sink.produced != quota {
                 return Err(corrupt("decoded size does not match unpacked size"));
             }
+            sink.finish()?;
         }
-        if Some(sink.crc.finish()) != entry.data_crc32 {
+        for (index, global) in std::mem::take(&mut sink.global_updates) {
+            if let Some(program) = self.state.vm_programs.get_mut(index) {
+                program.global = global;
+            }
+        }
+        if entry.data_crc32.is_some_and(|crc| crc != sink.crc.finish()) {
             return Err(bad(format!(
                 "CRC failed for {} (checksum mismatch)",
                 entry.name_lossy()
@@ -2592,7 +3625,7 @@ impl Archive {
         let mut model = self.state.ppmd.take().expect("model initialized");
         let result = (|| -> io::Result<()> {
             let mut rc = PpmdRangeDecoder::new(br)?;
-            while sink.written + literals.len() as u64 < quota {
+            while sink.produced + literals.len() as u64 < quota {
                 let symbol = model.decode_symbol(br, &mut rc)?;
                 let byte = if symbol == model.escape_char {
                     let next = model.decode_symbol(br, &mut rc)?;
@@ -2632,7 +3665,7 @@ impl Archive {
         sink: &mut Sink,
     ) -> io::Result<()> {
         loop {
-            if sink.written + literals.len() as u64 >= quota {
+            if sink.produced + literals.len() as u64 >= quota {
                 return Ok(());
             }
             let symbol = tables.main.decode(br)? as usize;
@@ -2649,7 +3682,14 @@ impl Archive {
                 }
                 257 => {
                     self.flush_literals(literals, sink)?;
-                    return Err(vm_filter_unsupported(br));
+                    let instance =
+                        parse_vm_filter(br, &mut self.state, sink.produced)?;
+                    if instance.end > quota {
+                        return Err(corrupt(
+                            "VM filter segment extends past unpacked size",
+                        ));
+                    }
+                    sink.add_filter(instance)?;
                 }
                 258 => {
                     self.flush_literals(literals, sink)?;
@@ -2740,7 +3780,7 @@ impl Archive {
         if dist > self.state.window.len() {
             return Err(corrupt("match distance beyond decoded data"));
         }
-        if sink.written + len as u64 > quota {
+        if sink.produced + len as u64 > quota {
             return Err(corrupt("match exceeds unpacked size"));
         }
         let mut produced = 0usize;
@@ -2758,20 +3798,133 @@ impl Archive {
     }
 }
 
-/// Output accounting for LZ decode: CRC + quota. Filter
-/// segments do not exist in this batch's stream path (VM
-/// filters are unsupported), so bytes are final on push.
+/// Output accounting for LZ decode. Decoded bytes are
+/// "produced" pre-filter (quota and dictionary work in
+/// produced space); VM filter segments are buffered
+/// until complete, transformed, then written final
+/// (CRC over final bytes). Unfiltered bytes flush with
+/// a bounded lag so a filter starting slightly behind
+/// the current position can still be honoured; a filter
+/// starting before the flushed position is corrupt.
 struct Sink<'w> {
     out: &'w mut dyn Write,
     crc: Crc32,
+    /// Final bytes written (post-filter).
     written: u64,
+    /// Pre-filter bytes produced (quota space).
+    produced: u64,
+    buffer: Vec<u8>,
+    /// Produced offset of buffer[0].
+    buffer_start: u64,
+    pending: std::collections::VecDeque<VmFilterInstance>,
+    last_filter_end: u64,
+    /// (program index, updated global block) to fold
+    /// back into decode state after extraction.
+    global_updates: Vec<(usize, Vec<u8>)>,
 }
 
+const SINK_LAG: usize = 1024 * 1024;
+
 impl Sink<'_> {
-    fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn new(out: &mut dyn Write) -> Sink<'_> {
+        Sink {
+            out,
+            crc: Crc32::new(),
+            written: 0,
+            produced: 0,
+            buffer: Vec::new(),
+            buffer_start: 0,
+            pending: std::collections::VecDeque::new(),
+            last_filter_end: 0,
+            global_updates: Vec::new(),
+        }
+    }
+
+    fn write_final(&mut self, bytes: &[u8]) -> io::Result<()> {
+        crate::check_cancel()?;
         self.crc.update(bytes);
         self.out.write_all(bytes)?;
         self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn add_filter(&mut self, instance: VmFilterInstance) -> io::Result<()> {
+        if instance.start < self.buffer_start || instance.start < self.last_filter_end {
+            return Err(corrupt("VM filter segment overlaps flushed output"));
+        }
+        if instance.end <= instance.start {
+            return Err(corrupt("VM filter segment is empty"));
+        }
+        self.last_filter_end = instance.end;
+        self.pending.push_back(instance);
+        self.process()
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.buffer.extend_from_slice(bytes);
+        self.produced += bytes.len() as u64;
+        self.process()
+    }
+
+    fn process(&mut self) -> io::Result<()> {
+        loop {
+            match self.pending.front() {
+                Some(front) if front.end <= self.produced => {
+                    let instance = self.pending.pop_front().unwrap();
+                    // Flush unfiltered prefix before segment.
+                    let prefix = (instance.start - self.buffer_start) as usize;
+                    if prefix > 0 {
+                        let head: Vec<u8> = self.buffer.drain(..prefix).collect();
+                        self.buffer_start = instance.start;
+                        self.write_final(&head)?;
+                    }
+                    let seg_len = (instance.end - instance.start) as usize;
+                    if self.buffer.len() < seg_len {
+                        return Err(corrupt("VM filter segment truncated"));
+                    }
+                    let segment: Vec<u8> = self.buffer.drain(..seg_len).collect();
+                    self.buffer_start = instance.end;
+                    let (output, global) = execute_filter(&instance, &segment)?;
+                    if let Some(index) = instance.program_index {
+                        self.global_updates.push((index, global));
+                    }
+                    self.write_final(&output)?;
+                }
+                Some(front) => {
+                    // Segment incomplete: flush only what
+                    // precedes it, beyond the lag window.
+                    let flushable = (front.start.saturating_sub(self.buffer_start))
+                        as usize;
+                    if flushable > SINK_LAG {
+                        let n = flushable - SINK_LAG;
+                        let head: Vec<u8> = self.buffer.drain(..n).collect();
+                        self.buffer_start += n as u64;
+                        self.write_final(&head)?;
+                    }
+                    return Ok(());
+                }
+                None => {
+                    if self.buffer.len() > SINK_LAG {
+                        let n = self.buffer.len() - SINK_LAG;
+                        let head: Vec<u8> = self.buffer.drain(..n).collect();
+                        self.buffer_start += n as u64;
+                        self.write_final(&head)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            return Err(corrupt("VM filter segment extends past entry data"));
+        }
+        if !self.buffer.is_empty() {
+            let rest = std::mem::take(&mut self.buffer);
+            self.buffer_start = self.produced;
+            self.write_final(&rest)?;
+        }
         Ok(())
     }
 }
@@ -2837,6 +3990,7 @@ mod tests {
         crc: Option<u32>,
         raw_name: Option<Vec<u8>>,
         ext_time: Option<Vec<u8>>,
+        comment_tail: Option<Vec<u8>>,
     }
 
     impl Default for FileOpts {
@@ -2850,6 +4004,7 @@ mod tests {
                 crc: None,
                 raw_name: None,
                 ext_time: None,
+                comment_tail: None,
             }
         }
     }
@@ -2867,6 +4022,9 @@ mod tests {
         }
         if opts.ext_time.is_some() {
             flags |= 0x1000;
+        }
+        if opts.comment_tail.is_some() {
+            flags |= 0x0008;
         }
         let mut extra = Vec::new();
         extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -2888,6 +4046,9 @@ mod tests {
         }
         if let Some(ext) = &opts.ext_time {
             extra.extend_from_slice(ext);
+        }
+        if let Some(tail) = &opts.comment_tail {
+            extra.extend_from_slice(tail);
         }
         // ADD_SIZE is the first extra field slot after the
         // common header in the real layout: pack_size sits
@@ -3017,6 +4178,7 @@ mod tests {
         assert_eq!(archive.comment.as_deref(), Some("archive comment here"));
         assert!(archive.has_recovery_record());
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
 
         // Old comment block, stored.
         let comment = b"old style comment";
@@ -3542,9 +4704,10 @@ mod tests {
     }
 
     #[test]
-    fn vm_and_old_generation_unsupported() {
+    fn vm_malformed_and_old_generation_unsupported() {
         let dir = temp_dir("unsup");
-        // VM filter symbol 257.
+        // VM filter symbol 257 with a malformed
+        // definition (zero block length): corrupt error.
         let mut lengths = [0u8; TABLE_SIZE];
         lengths[65] = 1;
         lengths[256] = 2;
@@ -3591,18 +4754,258 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn write_vm_data(bw: &mut BitWriter, value: u32) {
+        if value < 16 {
+            bw.write(0, 2);
+            bw.write(value, 4);
+        } else if value < 256 {
+            bw.write(1, 2);
+            bw.write(value, 8);
+        } else {
+            bw.write(2, 2);
+            bw.write(value, 16);
+        }
+    }
+
+    fn vm_code(bits: BitWriter) -> Vec<u8> {
+        let body = bits.finish();
+        let xor = body.iter().fold(0u8, |acc, b| acc ^ b);
+        let mut code = vec![xor];
+        code.extend_from_slice(&body);
+        code
+    }
+
     #[test]
     fn filter_transforms() {
-        assert_eq!(delta_decode(&[10, 20, 20, 20], 2), vec![10, 20, 30, 40]);
-        assert_eq!(rgb_decode(&[50, 50, 236]), vec![100, 50, 30]);
+        // Delta planes: plain [10,20,30,40], 2 channels.
+        assert_eq!(delta_decode(&[246, 236, 236, 236], 2), vec![10, 20, 30, 40]);
+        assert_eq!(rgb_decode(&[50, 50, 236], 6).unwrap(), vec![100, 50, 30]);
+        // Audio, 1 channel: predicted 0 then last sample.
+        assert_eq!(audio_decode(&[246, 236], 1).unwrap(), vec![10, 30]);
         // E8 with a small positive address at offset 0:
         // stored value = addr + pos, decode subtracts pos.
         let mut data = vec![0xE8, 0, 0, 0, 0];
         data[1..5].copy_from_slice(&101u32.to_le_bytes());
         let out = e8_decode(&data, 0, false);
         assert_eq!(u32::from_le_bytes(out[1..5].try_into().unwrap()), 100);
-        assert!(filter_decode(&[0], 0, FilterKind::Audio(2)).is_err());
-        assert!(filter_decode(&[0], 0, FilterKind::Itanium).is_err());
+        // Itanium: branch slot target 100 at bundle
+        // offset 1 (r6 = 16) becomes relative 99.
+        let instr: u64 = (5u64 << 37) | (100u64 << 13);
+        let bundle: u128 = (instr as u128) << 5;
+        let mut data = bundle.to_le_bytes().to_vec();
+        data.extend_from_slice(&[0u8; 16]);
+        let out = itanium_decode(&data, 16, 0);
+        let decoded = u128::from_le_bytes(out[..16].try_into().unwrap());
+        let slot = ((decoded >> 5) & ((1u128 << 41) - 1)) as u64;
+        assert_eq!((slot >> 13) & 0xF_FFFF, 99);
+        // Standard identification needs length + CRC +
+        // XOR checksum; random code is custom.
+        assert_eq!(identify_standard_filter(&[0, 1, 2, 3]), None);
+    }
+
+    #[test]
+    fn vm_interpreter_custom_program() {
+        // mov r0, #5 ; add r0, #3 ; movb [0], r0
+        let mut bw = BitWriter::new();
+        bw.write(0, 6); // mov
+        bw.write(0, 1); // dword mode
+        bw.write(1, 1);
+        bw.write(0, 3); // r0
+        bw.write(0b01, 2); // immediate
+        write_vm_data(&mut bw, 5);
+        bw.write(2, 6); // add
+        bw.write(0, 1);
+        bw.write(1, 1);
+        bw.write(0, 3);
+        bw.write(0b01, 2);
+        write_vm_data(&mut bw, 3);
+        bw.write(0, 6); // mov
+        bw.write(1, 1); // byte mode
+        bw.write(0b000, 3); // direct memory
+        write_vm_data(&mut bw, 0);
+        bw.write(1, 1);
+        bw.write(0, 3); // r0
+        let program = VmProgram {
+            code: vm_code(bw),
+            standard: None,
+            global: Vec::new(),
+        };
+        let regs = [0, 0, 0, VM_GLOBAL_ADDR as u32, 4, 0, 0];
+        let (out, _global) = vm_execute(&program, &regs, &[0, 0, 0, 0]).unwrap();
+        assert_eq!(out, vec![8, 0, 0, 0]);
+        // Hostile loop hits the step cap, never hangs:
+        // jmp $-1 (relative -1 = itself).
+        let mut bw = BitWriter::new();
+        bw.write(8, 6); // jmp
+        bw.write(0b01, 2);
+        bw.write(1, 2); // 8-bit width, sign sub-case
+        bw.write(0, 6);
+        bw.write(0xFF, 8); // -1
+        let program = VmProgram {
+            code: vm_code(bw),
+            standard: None,
+            global: Vec::new(),
+        };
+        // Step cap is 25M; just verify prepare decodes
+        // the self-jump shape without executing it.
+        let commands = vm_prepare(&program.code).unwrap();
+        assert_eq!(commands[0].opcode, 8);
+    }
+
+    #[test]
+    fn vm_filter_segment_in_lz_stream() {
+        let dir = temp_dir("vmseg");
+        // Custom program: incb [0]
+        let mut prog = BitWriter::new();
+        prog.write(6, 6); // inc
+        prog.write(1, 1); // byte mode
+        prog.write(0b000, 3); // direct
+        write_vm_data(&mut prog, 0);
+        let code = vm_code(prog);
+        // Definition: start 0, block len 4, new program.
+        let mut def = BitWriter::new();
+        write_vm_data(&mut def, 0);
+        write_vm_data(&mut def, 4);
+        write_vm_data(&mut def, code.len() as u32);
+        for &b in &code {
+            def.write(b as u32, 8);
+        }
+        let def_bytes = def.finish();
+        let mut lengths = [0u8; TABLE_SIZE];
+        for sym in [1usize, 2, 3, 4] {
+            lengths[sym] = 3;
+        }
+        lengths[256] = 2;
+        lengths[257] = 2;
+        let main_codes = canonical_codes(&lengths[..MAIN_SYMBOLS]);
+        let mut bw = BitWriter::new();
+        bw.write(0, 1);
+        write_tables(&mut bw, &lengths, true);
+        let (code257, len257) = main_codes[257];
+        bw.write(code257, len257 as u32);
+        if def_bytes.len() <= 6 {
+            bw.write(0x20 | (def_bytes.len() as u32 - 1), 8);
+        } else {
+            bw.write(0x20 | 6, 8);
+            bw.write(def_bytes.len() as u32 - 7, 8);
+        }
+        for &b in &def_bytes {
+            bw.write(b as u32, 8);
+        }
+        for sym in [1usize, 2, 3, 4] {
+            let (c, l) = main_codes[sym];
+            bw.write(c, l as u32);
+        }
+        let packed = bw.finish();
+        let plain = [2u8, 2, 3, 4];
+        let path = lz_entry_archive(&dir, "vmseg.rar", &packed, &plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comments_embedded_file_and_archive() {
+        let dir = temp_dir("comments");
+        let comment_tail = |text: &[u8]| -> Vec<u8> {
+            let mut tail = Vec::new();
+            tail.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            tail.push(29);
+            tail.push(0x30);
+            tail.extend_from_slice(&0u16.to_le_bytes());
+            tail.extend_from_slice(text);
+            tail
+        };
+        let mut main_extra = vec![0u8; 6];
+        main_extra.extend_from_slice(&comment_tail(b"archive note"));
+        let path = write_archive(
+            &dir,
+            "c.rar",
+            &[
+                make_block(0x73, 0x0002, &main_extra, &[]),
+                file_block(
+                    "one.txt",
+                    b"one",
+                    &FileOpts {
+                        comment_tail: Some(comment_tail(b"file note")),
+                        ..Default::default()
+                    },
+                ),
+                file_block_typed(
+                    0x7a,
+                    "CMT",
+                    b"cmt file note",
+                    &FileOpts {
+                        flags: 0x00c0 | 0x0010,
+                        ..Default::default()
+                    },
+                ),
+                end_block(0),
+            ],
+        );
+        let mut archive = Archive::open(&path).unwrap();
+        let entry = archive.next_entry().unwrap().unwrap();
+        assert_eq!(entry.comment.as_deref(), Some("file note"));
+        let mut data = Vec::new();
+        archive.extract_to(&entry, &mut data).unwrap();
+        assert!(archive.next_entry().unwrap().is_none());
+        assert_eq!(archive.comment.as_deref(), Some("archive note"));
+        assert_eq!(
+            archive.file_comments,
+            vec![("one.txt".to_string(), "cmt file note".to_string())]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compressed_old_comment_and_sfx_offset() {
+        let dir = temp_dir("oldcomment");
+        // LZ-packed comment "hi".
+        let mut lengths = [0u8; TABLE_SIZE];
+        lengths[104] = 2;
+        lengths[105] = 2;
+        lengths[256] = 1;
+        let main_codes = canonical_codes(&lengths[..MAIN_SYMBOLS]);
+        let mut bw = BitWriter::new();
+        bw.write(0, 1);
+        write_tables(&mut bw, &lengths, true);
+        for sym in [104usize, 105] {
+            let (c, l) = main_codes[sym];
+            bw.write(c, l as u32);
+        }
+        let packed = bw.finish();
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        extra.extend_from_slice(&2u16.to_le_bytes());
+        extra.push(29);
+        extra.push(0x33);
+        extra.extend_from_slice(&0u16.to_le_bytes());
+        let blocks = vec![
+            main_block(0),
+            make_block(0x75, 0x8000, &extra, &packed),
+            file_block("f.txt", b"data", &FileOpts::default()),
+            end_block(0),
+        ];
+        let path = write_archive(&dir, "oc.rar", &blocks);
+        let mut archive = Archive::open(&path).unwrap();
+        let entry = archive.next_entry().unwrap().unwrap();
+        assert_eq!(archive.comment.as_deref(), Some("hi"));
+        let mut data = Vec::new();
+        archive.extract_to(&entry, &mut data).unwrap();
+        assert_eq!(data, b"data");
+        // SFX prefix: stub bytes before the signature.
+        let mut sfx = b"MZ-stub-bytes".to_vec();
+        let offset = sfx.len() as u64;
+        sfx.extend_from_slice(&archive_bytes(&blocks));
+        let sfx_path = dir.join("sfx.exe");
+        fs::write(&sfx_path, &sfx).unwrap();
+        assert!(is_rar4_at(&sfx_path, offset));
+        let mut archive = Archive::open_at_offset(&sfx_path, None, offset).unwrap();
+        let entry = archive.next_entry().unwrap().unwrap();
+        let mut data = Vec::new();
+        archive.extract_to(&entry, &mut data).unwrap();
+        assert_eq!(data, b"data");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
