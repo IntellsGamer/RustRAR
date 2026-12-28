@@ -407,6 +407,52 @@ mod lz_tests {
     }
 
     #[test]
+    fn lz_solid_parallel_chunks_seeded_history() {
+        // Solid file after the first: history is non-empty, so
+        // the parallel path must seed chunk 0 with it (and
+        // inherit repeat state) instead of falling back to
+        // sequential encoding. Roundtrip byte-exact, and the
+        // seeded history must actually be searched: the big
+        // file repeats the first file's content.
+        let dir = temp_dir("lz-solid-par");
+        let first = compressible(300 * 1024);
+        let mut big = Vec::new();
+        while big.len() < 2 * 1024 * 1024 + 999 {
+            big.extend_from_slice(&first);
+        }
+        big.truncate(2 * 1024 * 1024 + 999);
+        let tail = compressible(50 * 1024);
+        std::env::set_var("RUSTAR_THREADS", "4");
+        let mut state = crate::rar5_compress::EncoderState::new();
+        state.solid_chain = true;
+        let packed_first = compress_state(&first, 5, 32 * 1024 * 1024, &mut state);
+        let packed_big = compress_state(&big, 5, 32 * 1024 * 1024, &mut state);
+        // Third file continues from the parallel file's final
+        // repeat/table state.
+        let packed_tail = compress_state(&tail, 5, 32 * 1024 * 1024, &mut state);
+        std::env::remove_var("RUSTAR_THREADS");
+        assert!(
+            packed_big.len() < big.len() / 4,
+            "seeded solid packed {} for {} bytes",
+            packed_big.len(),
+            big.len()
+        );
+        let archive = build_archive(
+            &dir,
+            &[
+                ("first.txt", &first, &packed_first, 5, false, 8),
+                ("big.txt", &big, &packed_big, 5, true, 8),
+                ("tail.txt", &tail, &packed_tail, 5, true, 8),
+            ],
+        );
+        let out = extract_all(&archive);
+        assert_eq!(out[0].1, first);
+        assert_eq!(out[1].1, big);
+        assert_eq!(out[2].1, tail);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn filter_inverse_transforms() {
         // Delta: hand-encoded planes for channels=2.
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
