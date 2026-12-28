@@ -344,11 +344,22 @@ jobs:
             if ($name -match 'settings') { return 'Settings' }
             return $null
           }
+          # $proc.MainWindowHandle is racy (can be zero or a
+          # helper window, then PostMessage goes nowhere and no
+          # dialog ever opens). Find the main window by class.
+          function Main-Window {
+            foreach ($i in 1..60) {
+              $h = [WinMsg]::FindWindow('RustRARMainWindow', $null)
+              if ($h -ne [IntPtr]::Zero) { return $h }
+              Start-Sleep -Milliseconds 500
+            }
+            throw 'main window (RustRARMainWindow) not found'
+          }
           function Wait-Dialog($name) {
             $title = Dialog-Title $name
             if (-not $title) { return }
             foreach ($i in 1..20) {
-              if ([WinMsg]::FindWindow($null, $title) -ne [IntPtr]::Zero) { return }
+              if ([WinMsg]::FindWindow('RustRARDialogWindow', $title) -ne [IntPtr]::Zero) { return }
               Start-Sleep -Milliseconds 500
             }
             throw "dialog '$title' did not open for $name"
@@ -356,14 +367,14 @@ jobs:
           function Close-Dialog($name) {
             $title = Dialog-Title $name
             if ($title) {
-              $h = [WinMsg]::FindWindow($null, $title)
+              $h = [WinMsg]::FindWindow('RustRARDialogWindow', $title)
               if ($h -ne [IntPtr]::Zero) {
                 # WM_CLOSE: one Esc only closes an open dropdown,
                 # and a stray second Esc navigates the main
                 # window out of the archive between shots.
                 [WinMsg]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
                 Start-Sleep -Seconds 1
-                if ([WinMsg]::FindWindow($null, $title) -eq [IntPtr]::Zero) { return }
+                if ([WinMsg]::FindWindow('RustRARDialogWindow', $title) -eq [IntPtr]::Zero) { return }
               }
             }
             [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
@@ -372,7 +383,8 @@ jobs:
             Start-Sleep -Seconds 1
           }
           Save-Shot 'gui-main'
-          $main = $proc.MainWindowHandle
+          $main = Main-Window
+          Write-Host "main window $main"
           # Every important dialog: WM_COMMAND to the main window,
           # screenshot, Esc to close. 91xx ids are the env-gated
           # evidence triggers in win32.rs (Add/password/error/
@@ -394,8 +406,11 @@ jobs:
           )
           foreach ($d in $dialogs) {
             if ($proc.HasExited) { throw "GUI exited before $($d[0])" }
+            $main = Main-Window
             [WinMsg]::SetForegroundWindow($main) | Out-Null
-            [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero) | Out-Null
+            if (-not [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero)) {
+              throw "PostMessage WM_COMMAND $($d[1]) failed for $($d[0])"
+            }
             Start-Sleep -Seconds 3
             Wait-Dialog $d[0]
             Save-Shot $d[0]
@@ -411,11 +426,15 @@ jobs:
           $proc = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList 'gui-evidence\test.rar' -PassThru
           Start-Sleep -Seconds 12
           Save-Shot 'gui-dark-main'
-          $main = $proc.MainWindowHandle
+          $main = Main-Window
+          Write-Host "dark main window $main"
           foreach ($d in @(@('gui-dark-add', 9101), @('gui-dark-add-rar', 9120), @('gui-dark-add-zip', 9121), @('gui-dark-add-7z', 9122), @('gui-dark-add-tar', 9123), @('gui-dark-add-tar-gz', 9124), @('gui-dark-add-tar-bz2', 9125), @('gui-dark-add-tar-xz', 9126), @('gui-dark-add-tar-zst', 9127), @('gui-dark-add-tar-dropdown', 9128), @('gui-dark-settings-default-format', 9129), @('gui-dark-password', 9102), @('gui-dark-extract', 9107), @('gui-dark-error', 9103), @('gui-dark-warning', 9104), @('gui-dark-log', 9105), @('gui-dark-info', 9109), @('gui-dark-settings', 1070), @('gui-dark-find', 9108), @('gui-dark-wizard', 1040), @('gui-dark-menu', 9110), @('gui-dark-progress', 9106))) {
             if ($proc.HasExited) { throw "dark GUI exited before $($d[0])" }
+            $main = Main-Window
             [WinMsg]::SetForegroundWindow($main) | Out-Null
-            [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero) | Out-Null
+            if (-not [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero)) {
+              throw "PostMessage WM_COMMAND $($d[1]) failed for $($d[0])"
+            }
             Start-Sleep -Seconds 3
             Wait-Dialog $d[0]
             Save-Shot $d[0]
