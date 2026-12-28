@@ -3,7 +3,9 @@ name: decoder-oracle
 # choco, used purely as a black-box oracle) creates fixture
 # archives across formats/methods/features; each fixture is then
 # extracted by the original and by RustRAR's native decoder
-# and the output trees are byte-diffed
+# and the output trees are byte-diffed. A reverse leg mirrors
+# it: RustRAR creates the matrix and both extract, proving
+# RustRAR-written archives are readable by the original.
 # (relative paths + SHA-256) with exit codes compared. A decode
 # benchmark leg times both binaries on identical archives.
 # The original's name is built dynamically below, matching the
@@ -489,6 +491,101 @@ jobs:
             Remove-Item -Recurse -Force $outOrig, $outNative -ErrorAction SilentlyContinue
           }
 
+          # ---- Reverse leg: RustRAR creates, both extract -------
+          # Mirror of the forward matrix for the encoder:
+          # archives written by RustRAR must extract
+          # byte-identically under the original and under
+          # RustRAR itself. Name, extension, switches,
+          # entries, password, optional (original may not
+          # support the format: extraction failure there is
+          # a SKIP, never a pass; RustRAR must still pass).
+          $revFixtures = @()
+          foreach ($m in 0..5) {
+            $revFixtures += ,@("rev-rar5-m$m", 'rar', @("-m$m"), $base, '', $false)
+          }
+          $revFixtures += ,@('rev-rar5-m3-solid', 'rar', @('-m3', '-s'), $base, '', $false)
+          $revFixtures += ,@('rev-rar5-m5-solid', 'rar', @('-m5', '-s'), $base, '', $false)
+          foreach ($d in '128k', '1m', '64m') {
+            $revFixtures += ,@("rev-rar5-m3-dict$d", 'rar', @('-m3', "-md$d"), @('text.txt'), '', $false)
+          }
+          $revFixtures += ,@('rev-rar5-enc', 'rar', @('-m3', "-p$pw"), $base, $pw, $false)
+          $revFixtures += ,@('rev-rar5-henc', 'rar', @('-m3', "-hp$pw"), $base, $pw, $false)
+          $revFixtures += ,@('rev-rar5-henc-solid', 'rar', @('-m3', '-s', "-hp$pw"), $base, $pw, $false)
+          $revFixtures += ,@('rev-rar5-vol', 'rar', @('-m3', '-v300k'), $base, '', $false)
+          $revFixtures += ,@('rev-rar5-solid-vol', 'rar', @('-m3', '-s', '-v300k'), $base, '', $false)
+          $revFixtures += ,@('rev-rar5-henc-vol', 'rar', @('-m3', "-hp$pw", '-v300k'), $base, $pw, $false)
+          $revFixtures += ,@('rev-rar5-comment', 'rar', @('-m3', "-z$w\comment.txt"), @('text.txt'), '', $false)
+          $revFixtures += ,@('rev-rar5-unicode', 'rar', @('-m3'), @($fa, 'café-ü.txt'), '', $false)
+          foreach ($mt in '-mt1', '-mt4') {
+            $revFixtures += ,@("rev-rar5-m3$mt", 'rar', @('-m3', $mt), $base, '', $false)
+            $revFixtures += ,@("rev-rar5-m3-solid$mt", 'rar', @('-m3', '-s', $mt), $base, '', $false)
+          }
+          # ZIP / 7z: only counted when the original can
+          # extract them (optional flag above).
+          $revFixtures += ,@('rev-zip-m3', 'zip', @('-m3'), $base, '', $true)
+          $revFixtures += ,@('rev-zip-enc', 'zip', @('-m3', "-p$pw"), $base, $pw, $true)
+          $revFixtures += ,@('rev-7z-m3', '7z', @('-m3'), $base, '', $true)
+          $revFixtures += ,@('rev-7z-m3-solid', '7z', @('-m3', '-s'), $base, '', $true)
+          $revFixtures += ,@('rev-7z-henc', '7z', @('-m3', "-hp$pw"), $base, $pw, $true)
+
+          foreach ($fx in $revFixtures) {
+            $name, $ext, $switches, $entries, $password, $optional = $fx
+            $arc = Join-Path $fixDir "$name.$ext"
+            $createArgs = @('a', '-y', '-r') + $switches + @($arc) + $entries
+            $created = Invoke-Tool $rr $createArgs $corpus $false
+            $openPath = $arc
+            if (-not (Test-Path $openPath)) {
+              $part = Get-ChildItem $fixDir -Filter "$name.part*.$ext" |
+                Sort-Object Name | Select-Object -First 1
+              if ($part) { $openPath = $part.FullName }
+            }
+            if ($created.Rc -ne 0 -or -not (Test-Path $openPath)) {
+              $results += [pscustomobject]@{ Fixture = $name; Status = 'FAIL'
+                OrigRc = ''; NativeRc = $created.Rc
+                Detail = 'RustRAR could not create fixture' }
+              Write-Host "FAIL $name createRc=$($created.Rc)"
+              $dest = Join-Path $failDir $name
+              New-Item -ItemType Directory -Force $dest | Out-Null
+              [IO.File]::WriteAllText("$dest\create.log", $created.Log)
+              continue
+            }
+            $pwArgs = @()
+            if ($password) { $pwArgs = @("-p$password") }
+            $outOrig = Join-Path $w "out-orig-$name"
+            $outNative = Join-Path $w "out-native-$name"
+            New-Item -ItemType Directory -Force $outOrig, $outNative | Out-Null
+            $rOrig = Invoke-Tool $orig (@('x', '-y') + $pwArgs + @($openPath, "$outOrig\")) $w $false
+            $rNative = Invoke-Tool $rr (@('x', '-y') + $pwArgs + @($openPath, "$outNative\")) $w $true
+            $diffs = Compare-Trees $outOrig $outNative
+            $detail = ($diffs | Select-Object -First 5) -join '; '
+            if ($rNative.Rc -ne 0) {
+              $status = 'FAIL'; $detail = "native extract failed; $detail"
+            } elseif ($rOrig.Rc -ne 0 -and $optional) {
+              $status = 'SKIP'
+              $detail = "original cannot extract this format (rc=$($rOrig.Rc)); native ok"
+            } elseif ($rOrig.Rc -ne 0) {
+              $status = 'FAIL'; $detail = "original extract failed; $detail"
+            } elseif ($diffs.Count -ne 0) {
+              $status = 'FAIL'
+            } else {
+              $status = 'PASS'
+            }
+            $results += [pscustomobject]@{ Fixture = $name; Status = $status
+              OrigRc = $rOrig.Rc; NativeRc = $rNative.Rc; Detail = $detail }
+            Write-Host "$status $name createRc=$($created.Rc) origRc=$($rOrig.Rc) nativeRc=$($rNative.Rc) $detail"
+            if ($status -eq 'FAIL') {
+              $dest = Join-Path $failDir $name
+              New-Item -ItemType Directory -Force $dest | Out-Null
+              Get-ChildItem $fixDir -Filter "$name*" |
+                Copy-Item -Destination $dest -Force
+              [IO.File]::WriteAllText("$dest\create.log", $created.Log)
+              [IO.File]::WriteAllText("$dest\orig.log", $rOrig.Log)
+              [IO.File]::WriteAllText("$dest\native.log", $rNative.Log)
+              [IO.File]::WriteAllText("$dest\diff.txt", ($diffs -join "`n"))
+            }
+            Remove-Item -Recurse -Force $outOrig, $outNative -ErrorAction SilentlyContinue
+          }
+
           # ---- Negative fixtures: exit-code class must agree -----
           # Wrong password and truncated archive: both binaries
           # must fail (non-zero); exact codes are reported.
@@ -590,9 +687,10 @@ jobs:
 
           # ---- Report --------------------------------------------
           $pass = @($results | Where-Object Status -eq 'PASS').Count
-          $fail = @($results | Where-Object Status -ne 'PASS').Count
+          $skip = @($results | Where-Object Status -eq 'SKIP').Count
+          $fail = @($results | Where-Object { $_.Status -ne 'PASS' -and $_.Status -ne 'SKIP' }).Count
           $summary = @()
-          $summary += "## Decoder oracle: $pass pass, $fail fail"
+          $summary += "## Decoder oracle: $pass pass, $fail fail, $skip skip"
           $summary += ''
           $summary += '| Fixture | Status | Orig rc | Native rc | Detail |'
           $summary += '|---|---|---|---|---|'
@@ -614,7 +712,7 @@ jobs:
           if ($benchRows.Count) {
             $benchRows | Export-Csv (Join-Path $failDir 'decode-bench.csv') -NoTypeInformation
           }
-          Write-Host "oracle matrix: $pass pass, $fail fail, bench fail $benchFail"
+          Write-Host "oracle matrix: $pass pass, $fail fail, $skip skip, bench fail $benchFail"
           if ($fail -gt 0 -or $benchFail -gt 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
