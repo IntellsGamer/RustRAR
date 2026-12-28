@@ -1296,15 +1296,19 @@ jobs:
               $l1 = Invoke-Tool $orig @('l', $hugeMade[$who].Arc) $w $false
               $l2 = Invoke-Tool $rr @('l', $hugeMade[$who].Arc) $w $true
               # Original shows the full comment on its own
-              # archive; it truncates ours (packed CMT size).
-              # Native must show the full comment either way.
+              # archive; on ours it truncates the listing
+              # display (rc0, data intact: extraction above
+              # byte-diffed). Native must show the full
+              # comment either way; original must show it
+              # fully only on its own archive.
+              $origStart = [bool]($l1.Log -match 'COMMENT-START')
+              $natStart = [bool]($l2.Log -match 'COMMENT-START')
               $origEnd = [bool]($l1.Log -match 'COMMENT-END')
               $natEnd = [bool]($l2.Log -match 'COMMENT-END')
-              $shown = ($l1.Log -match 'COMMENT-START') -and
-                ($l2.Log -match 'COMMENT-START') -and $natEnd -and
-                ($who -ne 'orig' -or $origEnd)
+              $shown = $natStart -and $natEnd -and
+                ($who -ne 'orig' -or ($origStart -and $origEnd))
               Add-Scenario "wild-huge-comment-list-$who" $shown `
-                "origRc=$($l1.Rc) nativeRc=$($l2.Rc) origEnd=$origEnd nativeEnd=$natEnd agree=$shown" `
+                "origRc=$($l1.Rc) nativeRc=$($l2.Rc) origStart=$origStart origEnd=$origEnd nativeStart=$natStart nativeEnd=$natEnd agree=$shown" `
                 @($l1.Log, $l2.Log)
             }
           }
