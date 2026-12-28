@@ -224,16 +224,21 @@ jobs:
           $ppmdPrepend = $ppmdSeed2.Substring(0, 100) + $ppmdSmall
           [IO.File]::WriteAllText("$corpus\ppmd-prepend.txt", $ppmdPrepend)
           Write-Host "ppmd-seed2.txt chars=$($ppmdSeed2.Length) ppmd-prepend.txt chars=$($ppmdPrepend.Length)"
-          # PPMd match-code bait: natural text (PPMd wins)
-          # carrying long same-byte runs (distance-1 match
-          # territory) and a repeated paragraph (long match
-          # territory), so the escape match codes are
-          # exercised if the encoder emits them. Selection
-          # is size-verified like the other known fixtures.
-          $para = $nat.ToString().Substring(20000, 3000)
-          $ppmdMatch = $nat.ToString().Substring(0, 20000) +
-            ('a' * 4000) + $para + ('z' * 3000) + $para + $para +
-            $nat.ToString().Substring(30000, 20000)
+          # PPMd match-code bait: mostly natural text so
+          # PPMd wins selection by a wide margin, carrying
+          # modest same-byte runs (distance-1 match
+          # territory) and one repeated paragraph (long
+          # match territory), so the escape match codes are
+          # exercised if the encoder emits them. Keep the
+          # bait small: runs/repeats are nearly free for LZ
+          # but cost PPMd real bytes, and at 40k natural +
+          # 16k bait the encoder fell back to LZ entirely
+          # (ppmd=lz=20423). Selection is size-verified
+          # like the other known fixtures.
+          $para = $nat.ToString().Substring(50000, 1000)
+          $ppmdMatch = $nat.ToString().Substring(0, 50000) +
+            ('a' * 600) + $para + ('z' * 400) + $para +
+            $nat.ToString().Substring(60000, 50000)
           [IO.File]::WriteAllText("$corpus\ppmd-match.txt", $ppmdMatch)
           Write-Host "ppmd-match.txt chars=$($ppmdMatch.Length)"
           # VM standard-filter bait beyond exe/audio: RGB
