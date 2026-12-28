@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.5-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.6-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -39,8 +39,9 @@ It creates and extracts **RAR, ZIP, 7z, TAR** and single-stream formats
 and puts the classic cascaded **RustRAR** submenu back in Explorer's
 right-click menu. If you can use the archiver you've used for twenty years,
 you already know RustRAR — except this one is **free for everyone, forever**,
-and in our benchmarks it archives faster, extracts faster, and produces
-smaller files than the original in **every single test case**.
+and in our benchmarks it archives and extracts faster than the original
+in most cases — see the honest numbers below, including the ones it
+loses.
 
 > RustRAR is an independent, clean-room implementation. It is not affiliated
 > with, endorsed by, or derived from the code of any other archiver. All
@@ -52,9 +53,9 @@ smaller files than the original in **every single test case**.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.5-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.5/RustRAR-10.8.5-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.5-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.5/RustRAR-10.8.5-Portable.zip) |
-| **Source** | [RustRAR-10.8.5-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.5/RustRAR-10.8.5-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.6-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.6/RustRAR-10.8.6-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.6-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.6/RustRAR-10.8.6-Portable.zip) |
+| **Source** | [RustRAR-10.8.6-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.6/RustRAR-10.8.6-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -72,43 +73,85 @@ the file-associations component. Windows 11 may still show its one-time
 
 **Main window — dark**
 
-<img src="docs/images/main-dark.png" alt="RustRAR main window, dark theme" width="820">
+<img src="docs/images/main-dark-v3.png" alt="RustRAR main window, dark theme" width="820">
 
 **Main window — light**
 
-<img src="docs/images/main-light-v2.png" alt="RustRAR main window, light theme" width="820">
+<img src="docs/images/main-light-v3.png" alt="RustRAR main window, light theme" width="820">
 
-**Archive name and parameters**
+**Archive name and parameters — RAR / ZIP / 7z / TAR, with TAR subtype**
 
-<img src="docs/images/add-dark.png" alt="RustRAR Add dialog, dark theme" width="560">
+<img src="docs/images/add-formats.png" alt="RustRAR Add dialog with RAR, ZIP, 7z and TAR formats and the TAR subtype dropdown open" width="560">
+
+**Archive name and parameters — dark**
+
+<img src="docs/images/add-dark-v2.png" alt="RustRAR Add dialog, dark theme" width="560">
+
+**Settings — default archive format**
+
+<img src="docs/images/settings-default-format.png" alt="RustRAR Settings, Compression tab, default archive format" width="560">
 
 **Explorer context menu**
 
-<img src="docs/images/context-menu.png" alt="RustRAR cascaded Explorer context menu" width="475">
+<img src="docs/images/context-menu-v2.png" alt="RustRAR cascaded Explorer context menu" width="475">
 
 </div>
 
 ## Benchmarks
 
-Measured head-to-head against the original archiver on the same machine,
-same files, same settings (Normal compression). Lower is better.
-RustRAR wins **all nine** cases, and produces smaller archives in all three
-size tests.
+Measured head-to-head against the original archiver in CI on the same
+runner, same files, same settings. Lower is better. Every benchmark
+cell archives, extracts, and then verifies every extracted file
+byte-for-byte (SHA-256) — a fast wrong answer fails the run. The
+current matrix is **72 cells, 0 failures**.
 
-| Test | RustRAR | Original | Result |
-|---|---:|---:|---|
-| Archive large, 1 thread | **0.45 s** | 0.65 s | ✅ faster |
-| Archive small files, 1 thread | **0.32 s** | 0.52 s | ✅ faster |
-| Archive solid, 1 thread | **0.41 s** | 0.50 s | ✅ faster |
-| Archive large, 4 threads | **0.30 s** | 0.43 s | ✅ faster |
-| Archive small files, 4 threads | **0.20 s** | 0.33 s | ✅ faster |
-| Archive solid, 4 threads | **0.42 s** | 0.47 s | ✅ faster |
-| Extract large | **0.06 s** | 0.07 s | ✅ faster |
-| Extract small files | **0.43 s** | 0.77 s | ✅ faster |
-| Extract solid | **0.36 s** | 0.52 s | ✅ faster |
-| Archive size, large | **3,146,521 B** | 3,146,821 B | ✅ smaller |
-| Archive size, small files | **273,344 B** | 287,963 B | ✅ smaller |
-| Archive size, solid | **98,763 B** | 109,395 B | ✅ smaller |
+### Small and many-file corpora
+
+Large = 22 MiB mixed corpus, many = 5,000 small files, small = 202
+tiny files. Archive / extract seconds, archive size, peak memory.
+
+| Test | RustRAR archive | Original archive | RustRAR extract | Original extract | Size (RustRAR / original) | Peak MiB (RustRAR / original) |
+|---|---:|---:|---:|---:|---:|---:|
+| RAR Normal `-m3 -mt4`, large | **0.40 s** | 0.52 s | 0.12 s | 0.12 s | **4.00 / 4.03 MiB** | **39 / 302** |
+| RAR Normal `-m3 -mt1`, large | **0.64 s** | 0.81 s | **0.12 s** | 0.13 s | **4.00 / 4.03 MiB** | **64 / 301** |
+| RAR Best `-m5 -mt4`, large | **0.53 s** | 0.67 s | 0.12 s | 0.12 s | **4.00 / 4.03 MiB** | **67 / 577** |
+| RAR Best `-m5 -mt1`, large | 2.34 s | **1.14 s** | **0.06 s** | 0.08 s | **4.00 / 4.03 MiB** | **78 / 572** |
+| RAR Normal `-m3 -mt4`, many | **0.76 s** | 5.05 s | **1.88 s** | 6.76 s | **0.66 / 0.68 MiB** | **19 / 24** |
+| RAR Best `-m5 -mt4`, many | **0.79 s** | 5.31 s | **1.92 s** | 6.63 s | **0.63 / 0.68 MiB** | **19 / 27** |
+| RAR solid `-mt4`, many | **1.45 s** | 5.06 s | **1.65 s** | 6.88 s | **0.21 / 0.26 MiB** | **21 / 157** |
+| RAR encrypted `-mt4`, many | **0.80 s** | 6.03 s | **1.86 s** | 7.20 s | **0.95 / 0.98 MiB** | **19 / 25** |
+| RAR header-encrypted volumes, solid, `-mt4`, many | **1.58 s** | 7.20 s | **1.70 s** | 7.48 s | **0.61 / 0.62 MiB** | **21 / 157** |
+| RAR Normal `-m3 -mt4`, small | **0.13 s** | 0.33 s | **0.13 s** | 0.44 s | **0.02 / 0.03 MiB** | **10 / 24** |
+
+The rest of the 72-cell matrix (Store/Fastest/Fast/Good, dictionary
+128 KiB–64 MiB, volumes, recovery, ZIP/7z/TAR family) is in the CI
+benchmark summary. Two honest exceptions above: single-threaded Best
+archiving is slower than the original, and Store mode is a tie at
+best. Everything else measured here is faster, usually by a lot on
+many-file corpora, at a fraction of the peak memory.
+
+### Large corpus (~550 MiB)
+
+200 MiB text + 150 MiB random + 50 MiB exe-like + 50 MiB PCM + 5,000
+small files, median seconds. Archive size in MiB.
+
+| Test | RustRAR | Original | Size (RustRAR / original) |
+|---|---:|---:|---:|
+| Normal archive, 1 thread | **19.91 s** | 40.47 s | 174.6 / **154.5 MiB** |
+| Normal archive solid, 1 thread | **20.39 s** | 44.21 s | 174.2 / **154.4 MiB** |
+| Normal archive, 4 threads | **7.79 s** | 21.45 s | 174.9 / **154.5 MiB** |
+| Normal archive solid, 4 threads | **14.22 s** | 20.15 s | 174.2 / **154.4 MiB** |
+| Best archive, 1 thread | 48.31 s | **36.21 s** | 156.7 / **154.5 MiB** |
+| Best archive solid, 1 thread | 48.44 s | **35.53 s** | 156.3 / **154.4 MiB** |
+| Best archive, 4 threads | **14.60 s** | 20.55 s | 168.8 / **154.5 MiB** |
+| Best archive solid, 4 threads | **18.03 s** | 20.20 s | 156.4 / **154.4 MiB** |
+| Extract, non-solid | **2.87 s** | 9.04 s | — |
+| Extract, solid | **4.23 s** | 5.77 s | — |
+
+At this scale RustRAR is faster in every Normal row and in Best with
+4 threads, but its archives are **larger** — about 13% at Normal,
+closing to about 1–2% at Best solid. Ratio at scale is the known
+gap; speed and memory are not.
 
 ## Why switch?
 
@@ -116,7 +159,9 @@ You already know this program. Same menus, same toolbar, same dialogs,
 same right-click cascade, same CLI switches your scripts use — except:
 
 - 🚫 **No trial. No nag screens. No "please purchase" countdown.** Ever.
-- ⚡ **Faster in every benchmarked case**, and smaller archives too (table above).
+- ⚡ **Faster in most benchmarked cases** — every Normal-mode row at
+  every scale measured, at a fraction of the memory (tables above,
+  including the rows it loses).
 - 🌙 **Light + dark themes**, native Win32 throughout.
 - 🔓 **Open source, MIT.** Read it, fork it, ship it. Your archiver answers to you.
 - 🛡️ **Safety built in**: archive-bomb guard on actual decompressed bytes,
@@ -127,10 +172,12 @@ same right-click cascade, same CLI switches your scripts use — except:
 
 | | |
 |---|---|
-| **Formats** | Create/extract RAR, ZIP, 7z, TAR; extract GZ, BZ2, XZ, ZST, CAB, ARJ, LZH, ISO and more |
+| **Formats** | Create/extract RAR, ZIP, 7z, TAR (plain/GZ/BZ2/XZ/ZST — all in the Add dialog, TAR subtype dropdown included); extract GZ, BZ2, XZ, ZST, CAB, ARJ, LZH, ISO and more |
+| **Native RAR decoder** | Fully built-in RAR/RAR5 decoding — solid, encrypted, header-encrypted, volumes, PPMd, filters, comments. No third-party RAR code |
 | **Familiar UI** | Same menus, toolbar, dialogs, mnemonics and accelerators — native Win32, light + dark |
 | **Explorer integration** | Cascaded right-click submenu: Open / Extract files… / Extract here / Extract to folder |
-| **Compression** | Store → Best, solid archives, dictionary sizes, multithreaded (`-mt`), profiles |
+| **Compression** | Store → Best, solid archives, dictionary sizes up to 64 MiB declared window (`-md`), multithreaded create and extract (`-mt`), profiles |
+| **Parallel extraction** | Non-solid archives extract across cores (capped at 8, memory-capped by dictionary); solid stays sequential, as it must |
 | **Volumes** | Native multi-volume RAR (`part1.rar`, `part2.rar`, …) plus `.rev` recovery volumes |
 | **Recovery** | Recovery record, repair, authenticity verification |
 | **Encryption** | Password-protected archives (ZIP AES-256, 7z AES-256, RAR AES), encrypted password manager |
@@ -154,8 +201,15 @@ Exit codes follow the classic convention (`0` success, `6` missing archive,
 ## Join us ⭐
 
 RustRAR is built in the open and moving fast — new releases land
-constantly, every dialog screenshot-tested in CI, every format
-byte-checked against reference archives.
+constantly, every dialog screenshot-tested in CI, and interoperability
+is byte-checked both ways against the original archiver: a
+**442-pass / 0-fail** oracle matrix (24 documented skips where the
+original console tool cannot read a format at all) covering
+solid/encrypted/header-encrypted/volume/recovery/comment/SFX
+combinations, hostile names, corruption and wrong-password
+negatives, and mutation commands — original creates, RustRAR
+extracts; RustRAR creates, original extracts; trees compared
+byte-for-byte.
 
 - ⭐ **Star the repo** so more people find a free, faster alternative.
 - 🐛 **Found a bug or a weird archive?** Open an issue — hostile test
@@ -211,7 +265,11 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   breadcrumb), search filter, selection totals, drag-and-drop
   open/create, Ctrl+O/Ctrl+E, password field, compression level
   slider, method dropdown, solid toggle, overwrite-mode dropdown,
-  Scan, Repair and Convert buttons. Settings
+  Scan, Repair and Convert buttons. The Add dialog's Archive format
+  group offers RAR / ZIP / 7z / TAR with a TAR subtype dropdown
+  (tar, tar.gz, tar.bz2, tar.xz, tar.zst); options that a format
+  cannot honor grey out instead of being faked, and
+  Settings → Compression sets the default archive format (all eight). Settings
   persist to `~/.config/rustrar/config.toml` (or `rustrar.toml`
   next to the exe for portable mode); the password itself is never
   saved, only whether one was set.
@@ -236,10 +294,15 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   options" as a cascade.
 
 Formats: ZIP (AES-256 password), 7z, RAR/RAR5 extraction via the
-built-in native decoder,
+fully built-in native decoder (solid, encrypted, header-encrypted,
+multi-volume, PPMd, delta/E8/E8E9/ARM/RGB/audio filters, comments,
+redirection entries; no third-party RAR code anywhere in the tree),
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
-tokens, dictionary up to 16 MiB via `-md`, solid `-s`/`-s=e`/`-s=<N>`
+tokens, dictionary declared up to 64 MiB via `-md` (128 KiB–64 MiB
+benchmarked; the encoder's effective match history is currently
+capped well below the declared window, which is why large-corpus
+ratio trails the original — see Benchmarks), solid `-s`/`-s=e`/`-s=<N>`
 shared-dictionary chains; entries that do not shrink and `-ms` store
 types stay stored and break a solid chain; compression filters
 (delta/E8/E8E9/ARM, the RAR5 filter types) from `-m3` up, chosen
@@ -266,8 +329,9 @@ damaged record; `rr0` removes it.
 XOR-parity recovery record after the ZIP end-of-central-directory,
 RustRAR-style. The original ZIP bytes are untouched; RustRAR treats the
 record as a trailer and still opens the archive normally (other tools
-may warn about trailing data). RAR4, header-encrypted and volume
-RAR archives keep this trailer form, labeled as such.
+may warn about trailing data). RAR4 archives keep this trailer form,
+labeled as such; header-encrypted and multi-volume RAR5 sets carry
+the native record and recovery volumes like plain sets.
 
 Trailer format: parity blocks, then per-block CRC32s, then a 64-byte
 footer (magic `RUSTAR-RECOVERY!`, version, percent, original length,
@@ -297,9 +361,14 @@ uncompressed contents plus a combined digest.
   temp folder and prints its path; GUI double-click opens the file.
 - GUI Wizard button: 3-step create flow (files, options + estimate,
   output).
-- ZIP creation compresses entries in parallel (`--threads N`,
-  default CPU cores up to 8, `1` = sequential). Password/other
-  methods and ZIP64-sized inputs fall back to the sequential writer.
+- Creation and extraction run in parallel (`-mtN` / `--threads N`,
+  default CPU cores up to 8, `1` = sequential): RAR/ZIP creation
+  splits files and large-file chunks across workers, and non-solid
+  RAR extraction parallelizes across entries (memory-capped by
+  dictionary size, deterministic archive-order output). Solid
+  archives are one dependent stream and stay sequential on extract;
+  password/other ZIP methods and ZIP64-sized inputs fall back to
+  the sequential writer.
 
 - Full-path storage and restore: `-ep2` stores full paths without
   the drive/root, `-ep3` stores them including the drive (`C_`) and,
@@ -363,10 +432,10 @@ uncompressed contents plus a combined digest.
   records depend on the end block.
 - Volume pause: `-vp` pauses before writing each volume (Enter to
   continue, EOF aborts, `-y` skips the pause); requires `-v<size>`.
-- Old volume naming: `-vn` names RAR volumes `name.rar`, `name.r00`,
-  `name.r01`, ... as byte-split parts instead of native
-  `name.partN.rar` volumes; opening `name.rar` reassembles the
-  set, opening a `.rNN` part points at the first.
+- Old volume naming: `-vn` names native RAR volumes `name.rar`,
+  `name.r00`, `name.r01`, ... instead of `name.partN.rar` (same
+  volume structure, old names); opening `name.rar` chains the set,
+  opening a `.rNN` part points at the first.
 - Done sound: `-isnd` plays the system sound when the operation
   finishes successfully (terminal bell on Unix).
 - Archive attribute: `-ao` adds only files with the Windows Archive
@@ -401,8 +470,8 @@ uncompressed contents plus a combined digest.
   `--sfx-icon=<file.ico>`, `--sfx-tempmode[=<question>,<title>]`
   and `--sfx-format=zip|rar` store a classic SFX script
   (Title/Text/License/Path/Setup/Silent/Overwrite/TempMode/
-  Shortcut/Icon) in the payload comment. The payload is ZIP by
-  default or RAR with `--sfx-format=rar` / `-afrar`; `s` converts
+  Shortcut/Icon) in the payload comment. The payload is RAR by
+  default or ZIP with `--sfx-format=zip` / `-afzip`; `s` converts
   an existing ZIP or RAR archive and `s-` removes the stub.
   Running the SFX shows a flat themed dialog on Windows (license
   first, then destination with Browse) and a console prompt
@@ -421,7 +490,12 @@ uncompressed contents plus a combined digest.
 MIT — see `LICENSE`. Free for everyone, forever. The vendored
 sevenz-rust under `vendor/` is Apache-2.0 (see `NOTICE`).
 
-Interoperability is cross-checked against independent readers
+Interoperability is oracle-checked both ways against the original
+archiver in CI (442 pass / 0 fail / 24 documented skips: methods,
+solid, encryption, header encryption, volumes, recovery, comments,
+SFX, Unicode names, hostile names, corruption negatives, and
+append/update/rename/delete mutation, with byte-identical tree
+comparison), and cross-checked against independent readers
 (7-Zip, libarchive, unar, rarpar) by `tests/crosscheck.sh`, which
 CI runs on Ubuntu: RustRAR RAR (compressed, solid, stored, and
 native multi-volume `stem.partN.rar`), ZIP and 7z archives with
@@ -433,4 +507,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.5.
+Version 10.8.6.
