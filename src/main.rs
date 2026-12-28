@@ -389,8 +389,18 @@ fn main() -> ExitCode {
     // terminal reattaches to the parent console so output still shows.
     #[cfg(windows)]
     unsafe {
-        extern "system" { fn AttachConsole(process_id: u32) -> i32; }
-        AttachConsole(u32::MAX); // ATTACH_PARENT_PROCESS
+        extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+            fn GetStdHandle(n_std_handle: u32) -> isize;
+        }
+        // Only attach when stdout is not already a valid
+        // handle: attaching over a redirected stdout (pipe /
+        // file, e.g. -so extraction) would replace it with
+        // the console and lose the data.
+        let stdout_handle = GetStdHandle(0xFFFF_FFF5); // STD_OUTPUT_HANDLE
+        if stdout_handle == 0 || stdout_handle == -1 {
+            AttachConsole(u32::MAX); // ATTACH_PARENT_PROCESS
+        }
     }
     #[cfg(unix)]
     unsafe {
@@ -1390,6 +1400,12 @@ fn decode_utf16(bytes: &[u8], what: &str) -> io::Result<String> {
 /// Decode a list/comment file under its -sc charset. Without -sc:
 /// strict UTF-8 for comment files, legacy name decode for lists.
 fn decode_sc(bytes: &[u8], object: char, what: &str) -> io::Result<String> {
+    // A UTF-16 BOM is unambiguous (oracle listfile-utf16: the
+    // original accepts it without -scl): sniff it before the
+    // charset default, whatever object it labels.
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        return decode_utf16(bytes, what);
+    }
     match sc_charset(object) {
         Some('U') => decode_utf16(bytes, what),
         Some('F') => {
@@ -1874,6 +1890,12 @@ fn old_volume_path(archive: &Path, part: u32) -> PathBuf {
 /// `name.part1.rar`, `name.part2.rar`, ... (unpadded, as the
 /// format note names them; readers parse the number).
 fn rar_part_path(archive: &Path, part: u32) -> PathBuf {
+    // -vn old naming on native RAR volumes: set.rar + set.r00
+    // (byte-splitting a RAR5 archive, the old behaviour, gave
+    // parts the original cannot chain: oracle wild r00).
+    if vn_active() && env::var("RUSTAR_SFX").map(|v| v != "1").unwrap_or(true) {
+        return old_volume_path(archive, part);
+    }
     let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let stem = archive_stem(&archive.file_name().unwrap_or_default().to_string_lossy());
     // SFX volume set: part 1 carries the stub as .part1.exe,
@@ -1885,11 +1907,11 @@ fn rar_part_path(archive: &Path, part: u32) -> PathBuf {
 }
 
 /// True when -v on this archive writes native RAR volumes
-/// (partN naming) rather than byte-split parts. -vn keeps the
-/// old byte-split naming/behaviour.
+/// rather than byte-split parts. -vn only changes the naming
+/// (set.rar/set.r00), never the volume structure.
 fn native_rar_volumes(archive: &Path) -> bool {
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    ends_with_ci(&name, ".rar") && !vn_active()
+    ends_with_ci(&name, ".rar")
 }
 
 /// First volume file of a -v set for `archive`: part1 for native
@@ -5036,7 +5058,12 @@ fn detect(path: &Path) -> io::Result<Format> {
         || m.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
         || m.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
         || m.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]);
-    if exe_like && rar_offset(path).is_some_and(|o| o > 0) {
+    // Garbage-prepended RAR (oracle wild prepend): the original
+    // scans for a validated payload in any .rar/.exe-named file,
+    // not only executable-magic stubs.
+    if (exe_like || name.ends_with(".rar") || name.ends_with(".exe"))
+        && rar_offset(path).is_some_and(|o| o > 0)
+    {
         return Ok(Format::Rar);
     }
     // A known archive extension with a damaged signature (a flipped
@@ -6411,6 +6438,14 @@ fn ensure_no_symlink_escape(dest: &Path, target: &Path) -> io::Result<()> {
 /// Claim an extraction target; duplicate / case-colliding / flat-colliding
 /// entries warn and skip instead of silently overwriting.
 fn claim_target(seen: &mut HashSet<u64>, target: &Path, name: &str) -> bool {
+    // Explicit -o+ overwrite: duplicate entries overwrite each
+    // other in archive order, last wins, like the original
+    // (oracle rename-collide duplicate). Default stays
+    // first-wins so hostile duplicates cannot clobber.
+    if env::var("RUSTAR_OVERWRITE").is_ok_and(|v| v == "overwrite") {
+        let _ = claim_target_quiet(seen, target);
+        return true;
+    }
     if !claim_target_quiet(seen, target) {
         eprintln!("warning: duplicate/colliding entry skipped: {}", sanitize_display(name));
         return false;
@@ -8371,6 +8406,19 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
         && (direct_create
             || (cli_add && (!af.is_empty() || detect_mismatch))
             || (!af.is_empty() && detect_mismatch));
+    // Appending to a header-encrypted archive without the
+    // password is refused by the original (oracle wild append):
+    // a plain entry bolted onto encrypted headers would leak
+    // and break the header chain.
+    if archive.is_file()
+        && is_rar
+        && password().is_none()
+        && rar5_service::service_info(archive).header_encrypted
+    {
+        return Err(bad(
+            "archive headers are encrypted; appending needs the password (-p<password>)",
+        ));
+    }
     if archive.is_file() && !force() && !format_mismatch && (update_mode || cli_add || false || as_active()) {
         // Plain `a`/`m` always add/replace the given files, even when
         // their mtime is older than the archived copy; only `u`/`-u`
@@ -11794,6 +11842,12 @@ where
         // file's target is order-dependent.
         if target_counts.get(target.as_path()).copied().unwrap_or(0) > 1
             && dir_targets.contains(target.as_path())
+        {
+            return Ok(false);
+        }
+        // Duplicate targets under -o+ are last-wins sequential.
+        if target_counts.get(target.as_path()).copied().unwrap_or(0) > 1
+            && env::var("RUSTAR_OVERWRITE").is_ok_and(|v| v == "overwrite")
         {
             return Ok(false);
         }
@@ -15337,7 +15391,156 @@ impl<R: Read> Read for CrcReader<R> {
     }
 }
 
+/// Rewrite a RAR archive (rename/delete) by extract-repack,
+/// preserving solid, encryption (password from the store,
+/// header encryption when present) and volume splitting at
+/// the first part's size. The original modifies RAR in place
+/// including solid/encrypted/volume sets (oracle mutate +
+/// wild rename-collide); ZIP keeps its record-level rewrite.
+fn rewrite_rar_entries(
+    path: &Path,
+    mut apply: impl FnMut(&Path, &[EntryInfo]) -> io::Result<usize>,
+) -> io::Result<usize> {
+    ensure_unlocked(path)?;
+    let infos = list_entry_infos(path)?;
+    let info = rar5_service::service_info(path);
+    let volume = is_volume_set(path) || info.volume;
+    let solid = info.main_flags & 0x0004 != 0;
+    let part_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0).max(10240);
+    let staging = unique_temp_dir("rustrar-repack")?;
+    let result = (|| -> io::Result<usize> {
+        let prev_overwrite = env::var("RUSTAR_OVERWRITE").ok();
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        let extracted = extract(path, staging.clone(), true);
+        match &prev_overwrite {
+            Some(v) => env::set_var("RUSTAR_OVERWRITE", v),
+            None => env::remove_var("RUSTAR_OVERWRITE"),
+        }
+        extracted?;
+        let changed = apply(&staging, &infos)?;
+        if changed == 0 {
+            return Ok(0);
+        }
+        let mut inputs: Vec<String> = fs::read_dir(&staging)?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        inputs.sort();
+        // Build beside staging under the set's base name so
+        // volume parts come out with the right stem.
+        let base_name = {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match parse_volume_name(&name) {
+                Some((_, _, _, _, base)) if volume && !base.is_empty() => {
+                    if ends_with_ci(&base, ".rar") { base } else { format!("{base}.rar") }
+                }
+                _ => name,
+            }
+        };
+        let build_dir = unique_temp_dir("rustrar-repack-out")?;
+        let build_arc = build_dir.join(&base_name);
+        let saved: Vec<(&str, Option<String>)> = [
+            "RUSTAR_SOLID", "RUSTAR_VOLUME", "RUSTAR_VOLUME_LIST",
+            "RUSTAR_HP", "RUSTAR_FORCE", "RUSTAR_CLI_ADD",
+            "RUSTAR_UPDATE", "RUSTAR_OVERWRITE", "RUSTAR_SFX",
+            "RUSTAR_POST_ACTIVE", "RUSTAR_VN",
+        ]
+        .iter()
+        .map(|k| (*k, env::var(k).ok()))
+        .collect();
+        env::set_var("RUSTAR_SOLID", if solid { "1" } else { "0" });
+        if volume {
+            env::set_var("RUSTAR_VOLUME", part_size.to_string());
+        } else {
+            env::remove_var("RUSTAR_VOLUME");
+        }
+        env::remove_var("RUSTAR_VOLUME_LIST");
+        if info.header_encrypted {
+            env::set_var("RUSTAR_HP", "1");
+        } else {
+            env::remove_var("RUSTAR_HP");
+        }
+        env::set_var("RUSTAR_FORCE", "1");
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        for k in ["RUSTAR_CLI_ADD", "RUSTAR_UPDATE", "RUSTAR_SFX", "RUSTAR_POST_ACTIVE", "RUSTAR_VN"] {
+            env::remove_var(k);
+        }
+        let prev_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let _ = env::set_current_dir(&staging);
+        let built = create_archive(&build_arc, &inputs);
+        let _ = env::set_current_dir(&prev_cwd);
+        for (k, v) in saved {
+            match v {
+                Some(v) => env::set_var(k, v),
+                None => env::remove_var(k),
+            }
+        }
+        if let Err(e) = built {
+            let _ = fs::remove_dir_all(&build_dir);
+            return Err(e);
+        }
+        // Replace the old set with the rebuilt one.
+        let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let parent = if parent.as_os_str().is_empty() { PathBuf::from(".") } else { parent };
+        let stem = archive_stem(&base_name);
+        if volume {
+            for e in fs::read_dir(&parent).into_iter().flatten().flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n == base_name
+                    || (n.starts_with(&format!("{stem}.part")) && n.ends_with(".rar"))
+                    || (n.starts_with(&format!("{stem}.r"))
+                        && n.len() == stem.len() + 4
+                        && n[stem.len() + 2..].chars().all(|c| c.is_ascii_digit()))
+                    || n == format!("{stem}.rev")
+                {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+            for e in fs::read_dir(&build_dir)?.flatten() {
+                fs::rename(e.path(), parent.join(e.file_name()))?;
+            }
+        } else {
+            let _ = fs::remove_file(path);
+            fs::rename(&build_arc, path)?;
+        }
+        let _ = fs::remove_dir_all(&build_dir);
+        Ok(changed)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
 pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
+    if matches!(detect(path), Ok(Format::Rar)) {
+        let targets: Vec<String> = names
+            .iter()
+            .map(|n| normalize_entry_name(n).trim_end_matches('/').to_string())
+            .collect();
+        let removed = rewrite_rar_entries(path, |staging, infos| {
+            let mut removed = 0usize;
+            for t in &targets {
+                let hit = infos.iter().any(|e| {
+                    let n = e.name.trim_end_matches('/');
+                    n == t || n.starts_with(&format!("{t}/"))
+                });
+                if hit {
+                    let p = staging.join(t);
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                    removed += 1;
+                }
+            }
+            if removed == 0 {
+                return Err(bad(&format!("no matching entries in {}", path.display())));
+            }
+            Ok(removed)
+        })?;
+        println!("deleted {removed} entries from {}", path.display());
+        return Ok(());
+    }
     if is_volume_set(path) {
         return Err(bad("cannot modify a volume set in place; reassemble it first"));
     }
@@ -15366,7 +15569,7 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
 }
 
 pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
-    if is_volume_set(path) {
+    if is_volume_set(path) && !matches!(detect(path), Ok(Format::Rar)) {
         return Err(bad("cannot modify a volume set in place; reassemble it first"));
     }
     let old = normalize_entry_name(old).trim_end_matches('/').to_string();
@@ -15400,6 +15603,31 @@ pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
     if !found {
         // No rewrite on a missing entry.
         return Err(bad(&format!("entry {old} not found in {}", path.display())));
+    }
+    if matches!(detect(path), Ok(Format::Rar)) {
+        // Rename onto an existing name replaces it, like the
+        // original (oracle rename-collide); repack preserves
+        // solid/encryption/volumes.
+        let (old_c, new_c) = (old.clone(), new.clone());
+        rewrite_rar_entries(path, |staging, _infos| {
+            let src = staging.join(&old_c);
+            let dst = staging.join(&new_c);
+            if !src.exists() && fs::symlink_metadata(&src).is_err() {
+                return Err(bad(&format!("entry {old_c} not found")));
+            }
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if dst.is_dir() {
+                let _ = fs::remove_dir_all(&dst);
+            } else {
+                let _ = fs::remove_file(&dst);
+            }
+            fs::rename(&src, &dst)?;
+            Ok(1)
+        })?;
+        println!("renamed {old} -> {new} in {}", path.display());
+        return Ok(());
     }
     let is_dir_rename = infos.iter().any(|e| e.name.starts_with(&old_prefix));
     if infos.iter().any(|e| {
