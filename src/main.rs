@@ -18720,7 +18720,7 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
 fn rar5_service_header(name: &str, data: &[u8]) -> Vec<u8> {
     let mut packed = Vec::new();
     let method = if data.len() > 1024
-        && rar5_compress::compress_stream(&data[..], &mut packed, 3, 128 * 1024)
+        && rar5_compress::compress_stream(&mut &data[..], &mut packed, 3, 128 * 1024)
             .is_ok()
         && packed.len() < data.len()
     {
