@@ -215,6 +215,31 @@ mod lz_tests {
     }
 
     #[test]
+    fn forged_1gib_dictionary_allocates_nothing_upfront() {
+        // Hostile header: dict_code 13 declares a 1 GiB
+        // dictionary (128 KiB << 13, the format maximum the
+        // parser accepts) over a tiny payload. The retained
+        // window must grow only with decoded bytes, never
+        // with the declared dictionary.
+        let dir = temp_dir("lz-forged-dict");
+        let data = compressible(10_000);
+        let packed = compress(&data, 3, 128 * 1024);
+        let archive = build_archive(&dir, &[("a.txt", &data, &packed, 3, false, 13)]);
+        let mut ar = Archive::open(&archive).unwrap();
+        let e = ar.next_entry().unwrap().unwrap();
+        assert_eq!(e.dictionary_size, 1 << 30);
+        let mut buf = Vec::new();
+        ar.extract_to(&e, &mut buf).unwrap();
+        assert_eq!(buf, data);
+        assert!(
+            ar.state.window.capacity() < 16 * 1024 * 1024,
+            "window capacity {} must not follow declared dictionary",
+            ar.state.window.capacity()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn lz_solid_chain_and_skip() {
         let dir = temp_dir("lz-solid");
         let first = compressible(80_000);

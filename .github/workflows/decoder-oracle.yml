@@ -224,6 +224,33 @@ jobs:
           $ppmdPrepend = $ppmdSeed2.Substring(0, 100) + $ppmdSmall
           [IO.File]::WriteAllText("$corpus\ppmd-prepend.txt", $ppmdPrepend)
           Write-Host "ppmd-seed2.txt chars=$($ppmdSeed2.Length) ppmd-prepend.txt chars=$($ppmdPrepend.Length)"
+          # PPMd match-code bait: natural text (PPMd wins)
+          # carrying long same-byte runs (distance-1 match
+          # territory) and a repeated paragraph (long match
+          # territory), so the escape match codes are
+          # exercised if the encoder emits them. Selection
+          # is size-verified like the other known fixtures.
+          $para = $nat.ToString().Substring(20000, 3000)
+          $ppmdMatch = $nat.ToString().Substring(0, 20000) +
+            ('a' * 4000) + $para + ('z' * 3000) + $para + $para +
+            $nat.ToString().Substring(30000, 20000)
+          [IO.File]::WriteAllText("$corpus\ppmd-match.txt", $ppmdMatch)
+          Write-Host "ppmd-match.txt chars=$($ppmdMatch.Length)"
+          # VM standard-filter bait beyond exe/audio: RGB
+          # gradient rows, delta-friendly columns, Itanium
+          # bundle-shaped data.
+          $rgb = New-Object byte[] 768KB
+          for ($i = 0; $i -lt $rgb.Length; $i += 3) {
+            $rgb[$i] = ($i / 3) % 251
+            $rgb[$i+1] = ($i / 768) % 241
+            $rgb[$i+2] = (($i / 3) + ($i / 768)) % 239
+          }
+          [IO.File]::WriteAllBytes("$corpus\image.rgb", $rgb)
+          $delta = New-Object byte[] 512KB
+          for ($i = 0; $i -lt $delta.Length; $i++) {
+            $delta[$i] = ($i * 3 + ($i / 1024)) % 256
+          }
+          [IO.File]::WriteAllBytes("$corpus\columns.bin", $delta)
           $w = Join-Path $env:RUNNER_TEMP 'oracle'
           [IO.File]::WriteAllText("$w\comment.txt", "oracle fixture comment`nsecond line`n")
           [IO.File]::WriteAllText("$w\empty-stdin.txt", '')
@@ -309,10 +336,14 @@ jobs:
           $fixtures += ,@('rar4-ppmd-seed2', @('-ma4', '-m5', '-mct'), @('ppmd-seed2.txt'), '')
           $fixtures += ,@('rar4-ppmd-prepend', @('-ma4', '-m5', '-mct'), @('ppmd-prepend.txt'), '')
           $fixtures += ,@('rar4-ppmd-small-m3', @('-ma4', '-m3', '-mct'), @('ppmd-small.txt'), '')
+          $fixtures += ,@('rar4-ppmd-match', @('-ma4', '-m5', '-mct'), @('ppmd-match.txt'), '')
+          $fixtures += ,@('rar4-ppmd-solid', @('-ma4', '-m5', '-s', '-mct'), @('ppmd-small.txt', 'ppmd-seed2.txt'), '')
           $fixtures += ,@('rar5-exe-m5', @('-m5'), @('prog.exe'), '')
           $fixtures += ,@('rar4-exe-m5', @('-ma4', '-m5', '-mce'), @('prog.exe'), '')
           $fixtures += ,@('rar5-audio-m5', @('-m5'), @('tone.wav'), '')
           $fixtures += ,@('rar4-audio-m5', @('-ma4', '-m5', '-mca'), @('tone.wav'), '')
+          $fixtures += ,@('rar4-rgb-m5', @('-ma4', '-m5', '-mcr'), @('image.rgb'), '')
+          $fixtures += ,@('rar4-delta-m5', @('-ma4', '-m5', '-mcd'), @('columns.bin'), '')
           # Encryption: data-only and header, both formats.
           $fixtures += ,@('rar5-enc', @('-m3', "-p$pw"), $base, $pw)
           $fixtures += ,@('rar5-henc', @('-m3', "-hp$pw"), $base, $pw)
@@ -337,6 +368,7 @@ jobs:
             'rar4-ppmd-small' = 'ppmd-small.txt'
             'rar4-ppmd-seed2' = 'ppmd-seed2.txt'
             'rar4-ppmd-prepend' = 'ppmd-prepend.txt'
+            'rar4-ppmd-match' = 'ppmd-match.txt'
           }
 
           $results = @()
