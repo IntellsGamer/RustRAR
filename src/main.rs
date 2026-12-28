@@ -6678,7 +6678,7 @@ fn target_for(dest: &Path, name: &str, keep_paths: bool, is_dir: bool) -> io::Re
     // create_dir_all/create_new_file work without the
     // LongPathsEnabled policy (oracle spaces-long-path).
     let abs = if target.is_absolute() {
-        target
+        target.clone()
     } else {
         env::current_dir().unwrap_or_default().join(&target)
     };
