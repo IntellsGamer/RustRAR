@@ -3,7 +3,10 @@ name: large-benchmark
 # compressible, big random, exe-like, audio-like, 5000 small
 # files in nested dirs) archived and extracted by RustRAR and
 # by the original archiver (choco, black-box only), -mt1/-mt4,
-# solid and non-solid, median of N runs. Reports time, MB/s,
+# solid and non-solid, median of N runs. Best (-m5) archive
+# creation rows run once per cell (archive only, no extract):
+# median-of-N Best on this corpus would blow the job timeout.
+# Reports time, MB/s,
 # archive size and sampled peak working set. Manual only: this
 # is deliberately too heavy for push CI.
 # The original's name is built dynamically below, matching the
@@ -211,16 +214,20 @@ jobs:
           $rows = @()
           $failures = 0
           foreach ($fmt in $formats) {
+           foreach ($method in '-m3', '-m5') {
             foreach ($mt in '-mt1', '-mt4') {
               foreach ($solid in $false, $true) {
-                $cfg = "$($fmt.Name) $mt $(if ($solid) { 'solid' } else { 'non-solid' })"
-                $switches = @('-m3', $mt, '-y', '-r') + $fmt.Switches
+                $cfg = "$($fmt.Name) $method $mt $(if ($solid) { 'solid' } else { 'non-solid' })"
+                $switches = @($method, $mt, '-y', '-r') + $fmt.Switches
                 if ($solid) { $switches += '-s' }
+                # Best rows: archive creation only, one timed run.
+                $phases = if ($method -eq '-m5') { @('archive') } else { @('archive', 'extract') }
+                $effRuns = if ($method -eq '-m5') { 1 } else { $runs }
                 $archives = @{}
-                foreach ($phase in 'archive', 'extract') {
+                foreach ($phase in $phases) {
                   $times = @{ rustrar = @(); original = @() }
                   $peaks = @{ rustrar = @(); original = @() }
-                  foreach ($run in 1..$runs) {
+                  foreach ($run in 1..$effRuns) {
                     $order = if ($run % 2 -eq 1) { 'rustrar', 'original' }
                              else { 'original', 'rustrar' }
                     foreach ($who in $order) {
@@ -287,11 +294,12 @@ jobs:
                 }
               }
             }
+           }
           }
 
           # ---- Report -------------------------------------------
           $summary = @()
-          $summary += "## Large benchmark: $($corpusFiles.Count) files, $([Math]::Round($corpusMB, 1)) MiB corpus, median of $runs"
+          $summary += "## Large benchmark: $($corpusFiles.Count) files, $([Math]::Round($corpusMB, 1)) MiB corpus, median of $runs (-m5 archive rows: single run)"
           $summary += ''
           $summary += '| Config | Phase | Binary | Median s | Min s | MiB/s | Archive MiB | Peak MiB |'
           $summary += '|---|---|---|---|---|---|---|---|'
