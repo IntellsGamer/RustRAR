@@ -13668,13 +13668,14 @@ fn create_from_add(
             return;
         }
         if volume.is_some()
+            && format != 0
             && (result.is_checked(113)
                 || result.is_checked(115)
                 || !comment_text.trim().is_empty())
         {
             err_box(
                 (*app).hwnd,
-                "Recovery record, lock, and comment cannot be combined with volumes.",
+                "Recovery record, lock, and comment combine with volumes only for RAR.",
             );
             return;
         }

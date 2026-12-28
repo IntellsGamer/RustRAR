@@ -1876,6 +1876,11 @@ fn old_volume_path(archive: &Path, part: u32) -> PathBuf {
 fn rar_part_path(archive: &Path, part: u32) -> PathBuf {
     let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let stem = archive_stem(&archive.file_name().unwrap_or_default().to_string_lossy());
+    // SFX volume set: part 1 carries the stub as .part1.exe,
+    // later parts stay .partN.rar (oracle sfx-vol layout).
+    if part == 1 && env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+        return dir.join(format!("{stem}.part1.exe"));
+    }
     dir.join(format!("{stem}.part{part}.rar"))
 }
 
@@ -1911,10 +1916,9 @@ fn existing_rar_part_numbers(archive: &Path) -> Vec<u32> {
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
             let lower = fname.to_lowercase();
-            if let Some(digits) = lower
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(".rar"))
-            {
+            if let Some(digits) = lower.strip_prefix(&prefix).and_then(|rest| {
+                rest.strip_suffix(".rar").or_else(|| rest.strip_suffix(".exe"))
+            }) {
                 if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(n) = digits.parse::<u32>() {
                         nums.push(n);
@@ -7742,6 +7746,16 @@ fn check_create_target(archive: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// SFX payload format: RAR unless ZIP was explicitly chosen
+/// (--sfx-format=zip / -afzip; the GUI passes its radio choice).
+/// The original's SFX payload is RAR, so a ZIP default made
+/// original extraction of our .exe fail (oracle sfx rc3) and
+/// broke -sfx -s solid.
+fn sfx_rar_payload() -> bool {
+    !env::var("RUSTAR_SFX_FORMAT").is_ok_and(|v| v == "zip")
+        && !env::var("RUSTAR_AF").is_ok_and(|v| v == "zip")
+}
+
 pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // Post-creation switches (-z comment, -rr recovery record, -t test
     // after archiving, -sfx convert) run once, in the outermost call;
@@ -7750,8 +7764,10 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
         return create_archive_inner(archive, inputs);
     }
     env::remove_var("RUSTAR_POST_DONE");
-    // -sfx with an .exe target: build the payload first (ZIP, or
-    // RAR with --sfx-format=rar / -afrar), then convert.
+    // -sfx with an .exe target: build the payload first (RAR by
+    // default like the original; ZIP only when explicitly
+    // requested via --sfx-format=zip / -afzip, which the GUI
+    // sets from its format radio), then convert.
     let sfx_exe_target = env::var("RUSTAR_SFX").is_ok_and(|v| v == "1")
         && archive.file_name().unwrap_or_default().to_string_lossy().to_lowercase().ends_with(".exe");
     let build_path;
@@ -7759,8 +7775,7 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
         if fs::symlink_metadata(archive).is_ok() && !force() {
             return Err(bad(&format!("{} already exists (use -y to overwrite)", archive.display())));
         }
-        let rar_payload = env::var("RUSTAR_SFX_FORMAT").is_ok_and(|v| v == "rar")
-            || env::var("RUSTAR_AF").is_ok_and(|v| v == "rar");
+        let rar_payload = sfx_rar_payload();
         build_path = archive.with_extension(if rar_payload { "rar" } else { "zip" });
         // The payload is built at the .zip/.rar sibling and then
         // converted (which deletes it): never merge into, or
@@ -7784,12 +7799,34 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     } else {
         None
     };
+    // -hp with comment/QO: build with plain headers so the
+    // post-steps can parse/rebuild, then encrypt headers (and
+    // CMT/QO service data) in post_create before any SFX step.
+    let henc_service = header_encrypt()
+        && volume_size().is_none()
+        && archive
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .ends_with(".rar")
+        && (comment_requested()
+            || env::var("RUSTAR_QO").is_ok_and(|v| v == "1"));
+    if henc_service {
+        env::set_var("RUSTAR_HENC_PLAIN_TMP", "1");
+    }
     env::set_var("RUSTAR_POST_ACTIVE", "1");
     let built = create_archive_inner(archive, inputs);
     env::remove_var("RUSTAR_POST_ACTIVE");
+    env::remove_var("RUSTAR_HENC_PLAIN_TMP");
     restore_tsp_sources();
     built?;
-    post_create(archive)?;
+    if henc_service {
+        env::set_var("RUSTAR_HENC_ENCRYPT_AFTER_POST", "1");
+    }
+    let posted = post_create(archive);
+    env::remove_var("RUSTAR_HENC_ENCRYPT_AFTER_POST");
+    posted?;
     // -tl: archive time = latest archived file time. With an SFX
     // .exe target the payload zip was converted; stamp the .exe too.
     if env::var("RUSTAR_TL").is_ok_and(|v| v == "1") {
@@ -7839,7 +7876,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         return Err(bad("-s solid RAR needs a compression method (-m1..-m5), not store (-m0)"));
     }
     if env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
-        if volume_size().is_some() {
+        if volume_size().is_some() && !native_rar_volumes(archive) {
             return Err(bad("-k lock cannot be combined with volumes (-v)"));
         }
         if !is_zip && !is_rar {
@@ -7863,7 +7900,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         if !is_zip && !is_rar {
             return Err(bad("-sfx conversion is only supported for ZIP and RAR archives (the built-in stub extracts a ZIP or RAR payload)"));
         }
-        if volume_size().is_some() {
+        if volume_size().is_some() && !native_rar_volumes(archive) {
             return Err(bad("-sfx cannot be combined with volumes (-v)"));
         }
         // Fail before creating anything when the SFX icon is
@@ -7885,7 +7922,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         }
     }
     if env::var("RUSTAR_RR").is_ok() {
-        if volume_size().is_some() {
+        if volume_size().is_some() && !native_rar_volumes(archive) {
             return Err(bad("-rr recovery record cannot be combined with volumes (-v); use rv to create recovery volumes"));
         }
         if !is_zip && !is_rar {
@@ -7899,11 +7936,8 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         if !is_rar {
             return Err(bad("-qo quick-open information is only supported for RAR archives"));
         }
-        if volume_size().is_some() {
+        if volume_size().is_some() && !native_rar_volumes(archive) {
             return Err(bad("-qo quick-open cannot be combined with volumes (-v)"));
-        }
-        if header_encrypt() {
-            return Err(bad("-qo quick-open cannot be combined with -hp header encryption"));
         }
     }
     if env::var("RUSTAR_MS").is_ok_and(|v| !v.is_empty()) {
@@ -7985,7 +8019,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         ));
     }
     if comment_requested() {
-        if volume_size().is_some() {
+        if volume_size().is_some() && !native_rar_volumes(archive) {
             return Err(bad("-z archive comment cannot be combined with volumes (-v)"));
         }
         if !is_zip && !is_rar {
@@ -8047,9 +8081,20 @@ fn capture_preserve_service(archive: &Path) {
 
 /// -z / -rr / -t / -sfx steps after an archive was created or updated.
 fn post_create(archive: &Path) -> io::Result<()> {
-    if let Some(text) = comment_text_from_env()? {
-        set_comment_dispatch(archive, &text)?;
-        println!("comment set on {}", archive.display());
+    // Native RAR volumes: comment/QO/RR/lock were applied to
+    // the temp archive before splitting (RUSTAR_VOLUME_TMP_POST
+    // marks that inner call, which must not test/convert/mail);
+    // the outer call on the volume-set name skips them and the
+    // SFX conversion (the volume writer emits the stub).
+    let tmp_post = env::var("RUSTAR_VOLUME_TMP_POST").is_ok_and(|v| v == "1");
+    let volume_set = !tmp_post
+        && volume_size().is_some()
+        && native_rar_volumes(archive);
+    if !volume_set {
+        if let Some(text) = comment_text_from_env()? {
+            set_comment_dispatch(archive, &text)?;
+            println!("comment set on {}", archive.display());
+        }
     }
     // -qo / -rr on a fresh RAR5 archive go through one native
     // service-block rebuild (QO first, RR protecting it too, as
@@ -8078,7 +8123,10 @@ fn post_create(archive: &Path) -> io::Result<()> {
         .to_string_lossy()
         .to_lowercase()
         .ends_with(".rar");
-    if is_rar_name && (qo == Some(true) || (preserve_rr.is_some() && rr_env.is_none())) {
+    if !volume_set
+        && is_rar_name
+        && (qo == Some(true) || (preserve_rr.is_some() && rr_env.is_none()))
+    {
         ensure_unlocked(archive)?;
         let outcome = rar5_service::rebuild(
             archive,
@@ -8099,10 +8147,12 @@ fn post_create(archive: &Path) -> io::Result<()> {
                 outcome.rr_data_len
             );
         }
-    } else if let Some(pct) = rr_pct {
-        protect(archive, pct)?;
+    } else if !volume_set {
+        if let Some(pct) = rr_pct {
+            protect(archive, pct)?;
+        }
     }
-    if env::var("RUSTAR_TEST_AFTER").is_ok_and(|v| v == "1") {
+    if !tmp_post && env::var("RUSTAR_TEST_AFTER").is_ok_and(|v| v == "1") {
         // With volumes the archive itself does not exist; test part 1.
         let target = if volume_size().is_some() {
             first_volume_path(archive)
@@ -8111,15 +8161,19 @@ fn post_create(archive: &Path) -> io::Result<()> {
         };
         test(&target)?;
     }
-    if env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
+    if !volume_set && env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
         // -k: lock the finished archive (before any SFX conversion,
         // so the payload carries the lock marker).
         lock_archive(archive, true)?;
     }
-    if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+    if env::var("RUSTAR_HENC_ENCRYPT_AFTER_POST").is_ok_and(|v| v == "1") {
+        encrypt_rar5_headers(archive)?;
+    }
+    if !tmp_post && !volume_set && env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
         convert_to_sfx(archive)?;
     }
-    if let Ok(n) = env::var("RUSTAR_RV") {
+    if !tmp_post {
+        if let Ok(n) = env::var("RUSTAR_RV") {
         // -rv[N[%]]: recovery volumes over the finished set. With -v
         // the archive name itself does not exist; point at part 1
         // (old -vn naming keeps part 1 at the archive name). After
@@ -8134,9 +8188,12 @@ fn post_create(archive: &Path) -> io::Result<()> {
             archive.to_path_buf()
         };
         rv_cmd_spec(&target, &n)?;
+        }
     }
-    if let Ok(addr) = env::var("RUSTAR_IEML") {
-        send_archive_email(archive, &addr)?;
+    if !tmp_post {
+        if let Ok(addr) = env::var("RUSTAR_IEML") {
+            send_archive_email(archive, &addr)?;
+        }
     }
     Ok(())
 }
@@ -8437,6 +8494,25 @@ fn create_volumes(archive: &Path, inputs: &[String], sizes: &[u64]) -> io::Resul
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    if native {
+        // Comment/QO/RR/lock go on the temp archive; the volume
+        // writer carries the service blocks (and main-header
+        // lock flag) into the set. Headers are still plain here
+        // even under -hp, so service rebuilds can parse them.
+        env::set_var("RUSTAR_VOLUME_TMP_POST", "1");
+        let posted = post_create(&tmp).and_then(|()| {
+            if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+                apply_sfx_options(&tmp)
+            } else {
+                Ok(())
+            }
+        });
+        env::remove_var("RUSTAR_VOLUME_TMP_POST");
+        if let Err(e) = posted {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
     // Native RAR: validate the built archive can be volumed at
     // this size before touching any previous set.
     if native {
@@ -8717,44 +8793,50 @@ fn block_has_blake(block: &RarBlockInfo) -> bool {
     false
 }
 
-/// Hash key for tweaking a split portion checksum, when the
-/// block is encrypted with the tweaked-checksum flag. Derived
-/// from the password and the salt/kdf in its encryption record;
-/// None for plain blocks (and for encrypted blocks without the
-/// flag, whose portion checksums stay plain).
-fn block_hash_key(block: &RarBlockInfo) -> Option<[u8; 32]> {
-    let mut ep = 0usize;
-    while ep < block.extra.len() {
-        let rec_size = read_vint(&block.extra, &mut ep)?;
-        let rec_end = ep.saturating_add(rec_size as usize);
-        if rec_end > block.extra.len() {
-            return None;
-        }
-        let mut rp = ep;
-        if read_vint(&block.extra, &mut rp) == Some(1) {
-            let _version = read_vint(&block.extra, &mut rp)?;
-            let flags = read_vint(&block.extra, &mut rp)?;
-            if flags & 0x0002 == 0 {
-                return None;
-            }
-            let kdf = *block.extra.get(rp)?;
-            rp += 1;
-            let salt: [u8; 16] = block.extra.get(rp..rp + 16)?.try_into().ok()?;
-            let pw = password()?;
-            let (_, hash_key, _) = rar5_keys(&pw, &salt, kdf);
-            return Some(hash_key);
-        }
-        ep = rec_end;
-    }
-    None
-}
-
 fn dummy_packed_checksum(block: &RarBlockInfo) -> PackedChecksum {
     if block_has_blake(block) {
         PackedChecksum::Blake([0; 32])
     } else {
         PackedChecksum::Crc(0)
     }
+}
+
+/// Clear the checksum-tweak bit (0x0002) in the encryption
+/// extra record (type 1), rebuilding the extra area.
+fn clear_encryption_tweak(extra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut ep = 0usize;
+    while ep < extra.len() {
+        let rec_start = ep;
+        let Some(rec_size) = read_vint(extra, &mut ep) else {
+            out.extend_from_slice(&extra[rec_start..]);
+            break;
+        };
+        let rec_end = ep.saturating_add(rec_size as usize);
+        if rec_end > extra.len() {
+            out.extend_from_slice(&extra[rec_start..]);
+            break;
+        }
+        let mut rp = ep;
+        if read_vint(extra, &mut rp) == Some(1) {
+            if let Some(version) = read_vint(extra, &mut rp) {
+                if let Some(flags) = read_vint(extra, &mut rp) {
+                    let mut record = Vec::new();
+                    write_vint(&mut record, 1);
+                    write_vint(&mut record, version);
+                    write_vint(&mut record, flags & !0x0002);
+                    record.extend_from_slice(&extra[rp..rec_end]);
+                    write_vint(&mut out, record.len() as u64);
+                    out.extend_from_slice(&record);
+                    ep = rec_end;
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(&extra[rec_start..rec_end]);
+        ep = rec_end;
+    }
+    out
 }
 
 /// Rebuild a file/service header for one volume portion.
@@ -8768,6 +8850,12 @@ fn rar_portion_header(
 ) -> io::Result<Vec<u8>> {
     let mut body = block.body.clone();
     let mut extra = block.extra.clone();
+    if packed.is_some() {
+        // Non-final portion: packed checksum is plain, so the
+        // encryption record's tweak bit clears here and returns
+        // on the final portion header (oracle enc-vol).
+        extra = clear_encryption_tweak(&extra);
+    }
     if let Some(PackedChecksum::Blake(digest)) = packed {
         // Replace the digest inside the hash extra record.
         let mut ep = 0usize;
@@ -8887,9 +8975,10 @@ fn check_native_rar_volume_size(tmp: &Path, size: u64) -> io::Result<()> {
         + volume_header_len(&crypto, rar_main_volume_header(main_flags, 10000).len())
         + volume_header_len(&crypto, rar_end_volume_header(true).len());
     for block in &blocks {
-        if block.data_size > 0 {
+        if block.data_size > 0 && block.htype != 3 {
             // A split part needs a checksum field to hold the
             // packed portion checksum; refuse before writing.
+            // Service blocks move whole between volumes instead.
             rar_portion_header(block, block.hflags | 0x0010, 1, Some(dummy_packed_checksum(block)))?;
         }
         let header = rar_portion_header(block, block.hflags | 0x0008 | 0x0010, block.data_size, None)?;
@@ -8942,9 +9031,21 @@ fn copy_range(src: &mut File, off: u64, len: u64, out: &mut impl Write) -> io::R
 /// bytes each. Returns the volume count. On error, volumes
 /// created by this call are removed.
 fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Result<u32> {
-    let (main_flags, blocks) = parse_rar5_blocks(tmp)?;
+    let (main_flags, mut blocks) = parse_rar5_blocks(tmp)?;
     let mut src = File::open(tmp)?;
     let crypto = volume_header_crypto()?;
+    // Under -hp, CMT/QO service data is encrypted (headers are
+    // encrypted per volume below); ciphertext may split across
+    // volumes like any entry data.
+    let mut service_data: Vec<Option<Vec<u8>>> = Vec::new();
+    for block in &mut blocks {
+        let data = match &crypto {
+            Some(c) => encrypt_service_block(block, &mut src, c)?,
+            None => None,
+        };
+        service_data.push(data);
+    }
+    let sfx = env::var("RUSTAR_SFX").is_ok_and(|v| v == "1");
     let end_len = volume_header_len(&crypto, rar_end_volume_header(true).len());
     let mut created: Vec<PathBuf> = Vec::new();
     let result = (|| -> io::Result<u32> {
@@ -8969,6 +9070,16 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
             let file = create_new_file(&path)?;
             created.push(path.clone());
             let mut out = io::BufWriter::new(file);
+            if sfx && part == 1 {
+                // Stub prefix; the volume size budget counts
+                // archive bytes only, as in the original.
+                let (stub, stub_tmp) = sfx_stub_source()?;
+                let copied = copy_cancel(&mut File::open(&stub)?, &mut out);
+                if let Some(t) = &stub_tmp {
+                    let _ = fs::remove_file(t);
+                }
+                copied?;
+            }
             out.write_all(b"Rar!\x1a\x07\x01\x00")?;
             let mut written = 8u64;
             if let Some(c) = &crypto {
@@ -8983,7 +9094,7 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
         };
         let (mut out, mut path, mut written) = open_volume(part, &mut created)?;
         let mut fresh = true;
-        for block in &blocks {
+        for (block_index, block) in blocks.iter().enumerate() {
             check_cancel()?;
             let mut done = 0u64; // data bytes already placed
             let mut continued = false;
@@ -8996,10 +9107,44 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                 let header = rar_portion_header(block, base_flags, left, None)?;
                 if volume_header_len(&crypto, header.len()) + left <= remaining {
                     write_volume_header(&mut out, &crypto, &header)?;
-                    copy_range(&mut src, block.data_off + done, left, &mut out)?;
+                    match &service_data[block_index] {
+                        Some(data) => out.write_all(
+                            &data[done as usize..(done + left) as usize],
+                        )?,
+                        None => copy_range(
+                            &mut src,
+                            block.data_off + done,
+                            left,
+                            &mut out,
+                        )?,
+                    }
                     written += volume_header_len(&crypto, header.len()) + left;
                     fresh = false;
                     break;
+                }
+                if block.htype == 3 && !fresh && done == 0 {
+                    // Service blocks (QO/RR have no data-CRC field
+                    // to carry a packed-portion checksum) move
+                    // whole to the next volume instead of
+                    // splitting, when they fit there at all.
+                    if volume_header_len(&crypto, header.len()) + left
+                        <= volume_size_for(sizes, part + 1)
+                    {
+                        write_volume_header(
+                            &mut out,
+                            &crypto,
+                            &rar_end_volume_header(true),
+                        )?;
+                        out.flush()?;
+                        println!("{} ({} bytes)", path.display(), written + end_len);
+                        part += 1;
+                        let (o, p, w) = open_volume(part, &mut created)?;
+                        out = o;
+                        path = p;
+                        written = w;
+                        fresh = true;
+                        continue;
+                    }
                 }
                 if left == 0 {
                     // Header alone does not fit here; retry it in
@@ -9062,27 +9207,48 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                     fresh = true;
                     continue;
                 }
-                let hash_key = block_hash_key(block);
+                // Packed-portion checksums are stored plain
+                // (tweak bit cleared in the portion header);
+                // only the final header's unpacked checksum is
+                // tweaked, matching the original (oracle
+                // enc-vol).
                 let packed = if block_has_blake(block) {
-                    let digest = rar5_service::blake2sp_range(
-                        &mut src,
-                        block.data_off + done,
-                        portion,
-                    )?;
-                    PackedChecksum::Blake(match &hash_key {
-                        Some(key) => tweak_blake2(key, &digest),
-                        None => digest,
-                    })
+                    let digest = match &service_data[block_index] {
+                        Some(data) => {
+                            let mut h = rar5_service::Blake2sp::new();
+                            h.update(
+                                &data[done as usize..(done + portion) as usize],
+                            );
+                            h.finalize()
+                        }
+                        None => rar5_service::blake2sp_range(
+                            &mut src,
+                            block.data_off + done,
+                            portion,
+                        )?,
+                    };
+                    PackedChecksum::Blake(digest)
                 } else {
-                    let crc = crc32_range(&mut src, block.data_off + done, portion)?;
-                    PackedChecksum::Crc(match &hash_key {
-                        Some(key) => tweak_crc32(key, crc),
-                        None => crc,
-                    })
+                    let crc = match &service_data[block_index] {
+                        Some(data) => crc32(
+                            &data[done as usize..(done + portion) as usize],
+                        ),
+                        None => {
+                            crc32_range(&mut src, block.data_off + done, portion)?
+                        }
+                    };
+                    PackedChecksum::Crc(crc)
                 };
                 let header = rar_portion_header(block, split_flags, portion, Some(packed))?;
                 write_volume_header(&mut out, &crypto, &header)?;
-                copy_range(&mut src, block.data_off + done, portion, &mut out)?;
+                match &service_data[block_index] {
+                    Some(data) => out.write_all(
+                        &data[done as usize..(done + portion) as usize],
+                    )?,
+                    None => {
+                        copy_range(&mut src, block.data_off + done, portion, &mut out)?
+                    }
+                }
                 written += volume_header_len(&crypto, header.len()) + portion;
                 done += portion;
                 continued = true;
@@ -9108,6 +9274,104 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
         }
     }
     result
+}
+
+/// Entry/service name from a parsed block body, if present.
+fn rar_block_name(block: &RarBlockInfo) -> Option<String> {
+    let mut p = 0usize;
+    let file_flags = read_vint(&block.body, &mut p)?;
+    read_vint(&block.body, &mut p)?; // unpacked size
+    read_vint(&block.body, &mut p)?; // attributes
+    if file_flags & 0x0002 != 0 {
+        p += 4; // mtime
+    }
+    if file_flags & 0x0004 != 0 {
+        p += 4; // data CRC
+    }
+    read_vint(&block.body, &mut p)?; // compression info
+    read_vint(&block.body, &mut p)?; // host OS
+    let name_len = read_vint(&block.body, &mut p)? as usize;
+    let name = block.body.get(p..p + name_len)?;
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+/// Encrypt CMT/QO service data in place in a parsed block:
+/// adds the encryption extra record and returns the padded
+/// ciphertext (block.data_size updated to its length). Under
+/// header encryption the original encrypts service data too;
+/// plain CMT/QO would leak the comment and every file name.
+fn encrypt_service_block(
+    block: &mut RarBlockInfo,
+    src: &mut File,
+    crypto: &Rar5Crypto,
+) -> io::Result<Option<Vec<u8>>> {
+    if block.htype != 3 {
+        return Ok(None);
+    }
+    let name = rar_block_name(block).unwrap_or_default();
+    if name != "CMT" && name != "QO" {
+        return Ok(None);
+    }
+    if block.data_size > 512 * 1024 * 1024 {
+        return Err(bad("service block too large to encrypt"));
+    }
+    let mut plain = vec![0u8; block.data_size as usize];
+    read_exact_at(src, block.data_off, &mut plain)?;
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).map_err(io::Error::other)?;
+    let cipher = aes256_cbc_encrypt(&crypto.key, &iv, &plain);
+    block.extra.extend_from_slice(&crypto.extra_record(&iv));
+    block.hflags |= 0x0001;
+    block.data_size = cipher.len() as u64;
+    Ok(Some(cipher))
+}
+
+/// Rewrite a plain-header RAR5 archive with header encryption:
+/// encryption header prepended, every header AES-CBC encrypted,
+/// CMT/QO service data encrypted. Used after comment/QO
+/// post-steps that need plain headers to parse (oracle
+/// comment-henc / qo-henc). Main-header locator offsets are
+/// dropped; readers scan service blocks when no locator exists.
+fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
+    let (main_flags, mut blocks) = parse_rar5_blocks(path)?;
+    let crypto = volume_header_crypto()?
+        .ok_or_else(|| bad("header encryption requested without a password"))?;
+    let mut src = File::open(path)?;
+    let mut service_data: Vec<Option<Vec<u8>>> = Vec::new();
+    for block in &mut blocks {
+        service_data.push(encrypt_service_block(block, &mut src, &crypto)?);
+    }
+    let (tmp, tmp_file) = sibling_temp_file(path)?;
+    let result = (|| -> io::Result<()> {
+        let mut out = io::BufWriter::new(tmp_file);
+        out.write_all(b"Rar!\x1a\x07\x01\x00")?;
+        out.write_all(&rar5_encryption_header(&crypto))?;
+        let mut main_body = Vec::new();
+        write_vint(&mut main_body, main_flags);
+        let main = rar5_block(1, 0, None, None, &main_body);
+        write_volume_header(&mut out, &Some(crypto.clone_keys()), &main)?;
+        for (block, data) in blocks.iter().zip(&service_data) {
+            let header =
+                rar_portion_header(block, block.hflags, block.data_size, None)?;
+            write_volume_header(&mut out, &Some(crypto.clone_keys()), &header)?;
+            match data {
+                Some(cipher) => out.write_all(cipher)?,
+                None => {
+                    copy_range(&mut src, block.data_off, block.data_size, &mut out)?
+                }
+            }
+        }
+        let end = rar_end_volume_header(false);
+        write_volume_header(&mut out, &Some(crypto.clone_keys()), &end)?;
+        out.flush()
+    })();
+    match result {
+        Ok(()) => fs::rename(&tmp, path).map_err(io::Error::from),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
@@ -10962,12 +11226,53 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
 /// RAR reading path. SFX prefixes are located with a
 /// validated offset scan. Volume sets chain inside the
 /// decoder from the first volume's name.
-fn native_format(path: &Path) -> Option<(bool, u64)> {
-    let offset = rar_offset(path)?;
-    if rar4_decode::is_rar4_at(path, offset) {
-        Some((true, offset))
-    } else if rar5_decode::is_rar5_at(path, offset) {
-        Some((false, offset))
+/// Opening a later volume part redirects to the first volume
+/// when it sits beside it (original behavior, oracle sfx-vol:
+/// part2.rar opens part1.exe). Returns the path to open.
+fn resolve_first_volume(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    if !(lower.ends_with(".rar") || lower.ends_with(".exe")) {
+        return path.to_path_buf();
+    }
+    let Some(idx) = lower.rfind(".part") else {
+        return path.to_path_buf();
+    };
+    let digits = &name[idx + 5..name.len() - 4];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return path.to_path_buf();
+    }
+    let Ok(num) = digits.parse::<u32>() else {
+        return path.to_path_buf();
+    };
+    if num <= 1 {
+        return path.to_path_buf();
+    }
+    let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let prefix = &name[..idx + 5];
+    for ext in [".rar", ".exe"] {
+        let first = dir.join(format!("{prefix}{:0width$}{ext}", 1, width = digits.len()));
+        if first.is_file() {
+            return first;
+        }
+        let first = dir.join(format!("{prefix}1{ext}"));
+        if first.is_file() {
+            return first;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn native_format(path: &Path) -> Option<(bool, u64, PathBuf)> {
+    let path = resolve_first_volume(path);
+    let offset = rar_offset(&path)?;
+    if rar4_decode::is_rar4_at(&path, offset) {
+        Some((true, offset, path))
+    } else if rar5_decode::is_rar5_at(&path, offset) {
+        Some((false, offset, path))
     } else {
         None
     }
@@ -11062,8 +11367,9 @@ impl NativeArchive for rar4_decode::Archive {
 }
 
 fn rar_entry_infos_native(path: &Path) -> io::Result<Vec<EntryInfo>> {
-    let (is_rar4, offset) =
+    let (is_rar4, offset, resolved) =
         native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    let path = &resolved;
     if is_rar4 {
         let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_entry_infos_native_impl(path, archive)
@@ -11122,8 +11428,9 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
 }
 
 fn rar_hash_native(path: &Path, emit: &mut dyn FnMut(&str, [u8; 32])) -> io::Result<()> {
-    let (is_rar4, offset) =
+    let (is_rar4, offset, resolved) =
         native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    let path = &resolved;
     if is_rar4 {
         let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_hash_native_impl(archive, emit)
@@ -11159,8 +11466,9 @@ fn rar_copy_index_native(
     let mut want_index = Some(index);
     let mut want_name: Option<String> = None;
     for _ in 0..16 {
-        let (is_rar4, offset) =
+        let (is_rar4, offset, resolved) =
             native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+        let path = &resolved;
         let found = if is_rar4 {
             let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
             rar_copy_index_native_impl(archive, &link_targets, want_index, &want_name, out)?
@@ -11223,8 +11531,9 @@ fn rar_copy_index_native_impl<A: NativeArchive>(
 }
 
 fn rar_list_native(path: &Path) -> io::Result<(Vec<String>, usize)> {
-    let (is_rar4, offset) =
+    let (is_rar4, offset, resolved) =
         native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    let path = &resolved;
     if is_rar4 {
         let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_list_native_impl(archive)
@@ -11265,9 +11574,10 @@ fn rar_list_native_impl<A: NativeArchive>(
 }
 
 fn rar_test_native(path: &Path) -> io::Result<usize> {
-    rar_check_complete(path)?;
-    let (is_rar4, offset) =
+    let (is_rar4, offset, resolved) =
         native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    let path = &resolved;
+    rar_check_complete(path)?;
     if is_rar4 {
         let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
         rar_test_native_impl(archive)
@@ -11319,8 +11629,9 @@ fn rar_extract_native(
     dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
     seen_targets: &mut HashSet<u64>,
 ) -> io::Result<()> {
-    let (is_rar4, offset) =
+    let (is_rar4, offset, resolved) =
         native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    let path = &resolved;
     if is_rar4 {
         let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
         let reopen = || rar4_decode::Archive::open_at_offset(path, password(), offset);
@@ -12920,8 +13231,7 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     {
         return Err(bad("refusing to overwrite the running executable"));
     }
-    let rar_payload = env::var("RUSTAR_SFX_FORMAT").is_ok_and(|v| v == "rar")
-        || env::var("RUSTAR_AF").is_ok_and(|v| v == "rar");
+    let rar_payload = sfx_rar_payload();
     let format = if rar_payload { Format::Rar } else { Format::Zip };
     let entries = collect_entries(out, inputs)?;
     let (tmp, tmp_file) =
@@ -18589,12 +18899,19 @@ fn encrypt_cbc_block(
     out.extend_from_slice(&ga);
 }
 
+#[derive(Clone)]
 struct Rar5Crypto {
     key: [u8; 32],
     hash_key: [u8; 32],
     check: [u8; 12],
     salt: [u8; 16],
     headers: bool,
+}
+
+impl Rar5Crypto {
+    fn clone_keys(&self) -> Rar5Crypto {
+        self.clone()
+    }
 }
 
 impl Rar5Crypto {
@@ -21720,6 +22037,49 @@ mod tests {
         assert_eq!(out, expected);
         // Payload verification (list path) accepts method 9 too.
         assert_eq!(list_entry_infos_verified(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_first_volume_redirects_later_part() {
+        let dir = unique_temp_dir("rustrar-first-vol-test").unwrap();
+        fs::write(dir.join("set.part1.exe"), b"x").unwrap();
+        fs::write(dir.join("set.part2.rar"), b"x").unwrap();
+        assert_eq!(
+            resolve_first_volume(&dir.join("set.part2.rar")),
+            dir.join("set.part1.exe")
+        );
+        assert_eq!(
+            resolve_first_volume(&dir.join("set.part1.exe")),
+            dir.join("set.part1.exe")
+        );
+        // No first volume beside it: keep the opened path so
+        // the decoder error names the missing first part.
+        assert_eq!(
+            resolve_first_volume(&dir.join("gone.part3.rar")),
+            dir.join("gone.part3.rar")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_encryption_tweak_only_clears_bit() {
+        // Encryption record: type 1, version 0, flags 3, then
+        // kdf/salt/iv/check bytes; plus a second record kept.
+        let mut record = Vec::new();
+        write_vint(&mut record, 1);
+        write_vint(&mut record, 0);
+        write_vint(&mut record, 3);
+        record.extend_from_slice(&[15u8; 45]);
+        let mut extra = Vec::new();
+        write_vint(&mut extra, record.len() as u64);
+        extra.extend_from_slice(&record);
+        let cleared = clear_encryption_tweak(&extra);
+        let mut p = 0usize;
+        let size = read_vint(&cleared, &mut p).unwrap() as usize;
+        assert_eq!(p + size, cleared.len());
+        assert_eq!(read_vint(&cleared, &mut p), Some(1));
+        assert_eq!(read_vint(&cleared, &mut p), Some(0));
+        assert_eq!(read_vint(&cleared, &mut p), Some(1));
     }
 
     #[test]

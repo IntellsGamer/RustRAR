@@ -127,6 +127,49 @@ jobs:
           $fa = [char]0x0633 + [char]0x0644 + [char]0x0627 + [char]0x0645 + '.txt'
           [IO.File]::WriteAllText("$corpus\$fa", $words * 50)
           [IO.File]::WriteAllText("$corpus\café-ü.txt", $words * 50)
+          # Edge corpus: name/path shapes, empty dirs,
+          # boundary sizes, old/new timestamps, hard link.
+          # Tree comparison includes directories (below),
+          # so empty dirs are actually verified.
+          New-Item -ItemType Directory -Force "$corpus\edge\empty-a\empty-b", `
+            "$corpus\edge\dir with spaces", "$corpus\edge\[brackets]+plus" | Out-Null
+          [IO.File]::WriteAllText("$corpus\edge\dir with spaces\file name (1).txt", $words * 20)
+          [IO.File]::WriteAllText("$corpus\edge\[brackets]+plus\it's a #test!.txt", $words * 20)
+          [IO.File]::WriteAllText("$corpus\edge\" + ('long-' * 20) + 'name.txt', $words * 20)
+          [IO.File]::WriteAllText("$corpus\edge\.hidden", $words * 5)
+          [IO.File]::WriteAllText("$corpus\edge\noext", $words * 5)
+          [IO.File]::WriteAllText("$corpus\edge\many.dots.in.name.tar.txt", $words * 5)
+          foreach ($sz in 0, 1, 2, 3, 63, 64, 65, 4095, 4096, 65535, 65536) {
+            $b = New-Object byte[] $sz
+            for ($i = 0; $i -lt $sz; $i++) { $b[$i] = ($i * 31) % 251 }
+            [IO.File]::WriteAllBytes("$corpus\edge\size-$sz.bin", $b)
+          }
+          [IO.File]::WriteAllText("$corpus\edge\old.txt", $words * 10)
+          [IO.File]::WriteAllText("$corpus\edge\new.txt", $words * 10)
+          (Get-Item "$corpus\edge\old.txt").LastWriteTime = [DateTime]'1985-03-04 05:06:07'
+          (Get-Item "$corpus\edge\new.txt").LastWriteTime = [DateTime]'2035-11-12 13:14:15'
+          # Big/small mix: one 2 MiB compressible, one
+          # 300 KiB random, many tiny, empties interleaved.
+          New-Item -ItemType Directory -Force "$corpus\mix" | Out-Null
+          [IO.File]::WriteAllText("$corpus\mix\big.txt", $words * 22000)
+          $mixBin = New-Object byte[] 300KB; $rng.NextBytes($mixBin)
+          [IO.File]::WriteAllBytes("$corpus\mix\rand.bin", $mixBin)
+          1..50 | ForEach-Object {
+            [IO.File]::WriteAllText("$corpus\mix\tiny$_.txt", "tiny $_")
+            if ($_ % 10 -eq 0) { [IO.File]::WriteAllText("$corpus\mix\zero$_.txt", '') }
+          }
+          # Hard link pair (no privilege needed on NTFS).
+          [IO.File]::WriteAllText("$corpus\edge\hard-src.txt", $words * 100)
+          New-Item -ItemType HardLink -Path "$corpus\edge\hard-link.txt" `
+            -Target "$corpus\edge\hard-src.txt" | Out-Null
+          # Symlink only when the runner allows it; the
+          # fixture is appended conditionally below.
+          $script:hasSymlink = $false
+          try {
+            New-Item -ItemType SymbolicLink -Path "$corpus\edge\sym-link.txt" `
+              -Target "$corpus\edge\hard-src.txt" -ErrorAction Stop | Out-Null
+            $script:hasSymlink = $true
+          } catch { Write-Host "symlink corpus unavailable: $($_.Exception.Message)" }
           # Natural-text corpus (~60k words) for the true
           # PPMd fixture: the repetitive text.txt above is
           # LZ territory and the encoder never picks PPMd
@@ -292,6 +335,12 @@ jobs:
               $rel = $_.FullName.Substring($root.Length).TrimStart('\')
               $map[$rel] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
             }
+            # Directories too: empty-dir preservation is
+            # part of parity, invisible to a files-only map.
+            Get-ChildItem -Recurse -Directory $root | ForEach-Object {
+              $rel = $_.FullName.Substring($root.Length).TrimStart('\')
+              $map["$rel\"] = '<dir>'
+            }
             return $map
           }
 
@@ -370,6 +419,9 @@ jobs:
           # header-encrypted-volume class). Each combo stacks
           # 2-4 features; the reverse leg mirrors these names.
           $uni = @($fa, 'café-ü.txt')
+          $edge = @('edge')
+          $mix = @('mix')
+          $smallBase = @('text.txt', 'empty.txt', 'nested')
           $combos = @(
             @('solid-enc', @('-m3', '-s', "-p$pw"), $base, $pw),
             @('enc-vol', @('-m3', "-p$pw", '-v300k'), $base, $pw),
@@ -412,8 +464,107 @@ jobs:
             @('henc-vol-comment', @('-m3', "-hp$pw", '-v300k', "-z$w\comment.txt"), $base, $pw),
             @('sfx-vol', @('-m3', '-sfx', '-v300k'), $base, ''),
             @('sfx-enc-vol', @('-m3', '-sfx', "-p$pw", '-v300k'), $base, $pw),
-            @('kitchen-sink', @('-m3', '-s', "-hp$pw", '-v300k', '-rr5', '-k', "-z$w\comment.txt"), $base, $pw)
+            @('kitchen-sink', @('-m3', '-s', "-hp$pw", '-v300k', '-rr5', '-k', "-z$w\comment.txt"), $base, $pw),
+            # Methods x solid/enc/vol (m3/m5 solid, m0/m3
+            # enc/vol already above; fill the grid).
+            @('m0-solid', @('-m0', '-s'), $smallBase, ''),
+            @('m1-solid', @('-m1', '-s'), $base, ''),
+            @('m2-solid', @('-m2', '-s'), $base, ''),
+            @('m4-solid', @('-m4', '-s'), $base, ''),
+            @('m1-enc', @('-m1', "-p$pw"), $base, $pw),
+            @('m2-enc', @('-m2', "-p$pw"), $base, $pw),
+            @('m4-enc', @('-m4', "-p$pw"), $base, $pw),
+            @('m5-enc', @('-m5', "-p$pw"), $base, $pw),
+            @('m1-vol', @('-m1', '-v300k'), $base, ''),
+            @('m2-vol', @('-m2', '-v300k'), $base, ''),
+            @('m4-vol', @('-m4', '-v300k'), $base, ''),
+            @('m5-vol', @('-m5', '-v300k'), $base, ''),
+            @('m1-solid-enc', @('-m1', '-s', "-p$pw"), $base, $pw),
+            @('m5-solid-enc', @('-m5', '-s', "-p$pw"), $base, $pw),
+            @('m1-solid-vol', @('-m1', '-s', '-v300k'), $base, ''),
+            @('m5-solid-vol', @('-m5', '-s', '-v300k'), $base, ''),
+            @('m5-enc-vol', @('-m5', "-p$pw", '-v300k'), $base, $pw),
+            @('m5-henc', @('-m5', "-hp$pw"), $base, $pw),
+            @('m0-henc-vol', @('-m0', "-hp$pw", '-v300k'), $base, $pw),
+            # Dictionary x enc/solid/vol/mt.
+            @('dict128k-enc', @('-m3', '-md128k', "-p$pw"), $base, $pw),
+            @('dict64m-enc', @('-m3', '-md64m', "-p$pw"), @('text.txt'), $pw),
+            @('dict1m-henc', @('-m3', '-md1m', "-hp$pw"), $base, $pw),
+            @('dict64m-solid', @('-m3', '-s', '-md64m'), $base, ''),
+            @('dict128k-vol', @('-m3', '-md128k', '-v300k'), $base, ''),
+            @('dict128k-mt4', @('-m3', '-md128k', '-mt4'), $base, ''),
+            @('dict-solid-vol', @('-m3', '-s', '-md1m', '-v300k'), $base, ''),
+            # Threads x solid/enc/vol/comment.
+            @('mt4-enc', @('-m3', '-mt4', "-p$pw"), $base, $pw),
+            @('mt1-enc', @('-m3', '-mt1', "-p$pw"), $base, $pw),
+            @('mt4-henc', @('-m3', '-mt4', "-hp$pw"), $base, $pw),
+            @('mt4-vol', @('-m3', '-mt4', '-v300k'), $base, ''),
+            @('mt1-solid', @('-m3', '-mt1', '-s'), $base, ''),
+            @('mt4-solid-vol', @('-m3', '-mt4', '-s', '-v300k'), $base, ''),
+            @('mt4-enc-vol', @('-m3', '-mt4', "-p$pw", '-v300k'), $base, $pw),
+            @('mt4-m5-solid', @('-m5', '-mt4', '-s'), $base, ''),
+            @('mt2-mix', @('-m3', '-mt2'), $mix, ''),
+            # Pairwise service features.
+            @('rr-lock', @('-m3', '-rr5', '-k'), $base, ''),
+            @('rr-comment', @('-m3', '-rr5', "-z$w\comment.txt"), $base, ''),
+            @('lock-comment', @('-m3', '-k', "-z$w\comment.txt"), $base, ''),
+            @('qo-rr', @('-m3', '-qo', '-rr5'), $base, ''),
+            @('htb-rr', @('-m3', '-htb', '-rr5'), $base, ''),
+            @('htb-qo', @('-m3', '-htb', '-qo'), $base, ''),
+            @('qo-vol', @('-m3', '-qo', '-v300k'), $base, ''),
+            @('htb-vol', @('-m3', '-htb', '-v300k'), $base, ''),
+            @('lock-henc', @('-m3', '-k', "-hp$pw"), $base, $pw),
+            @('rr-enc', @('-m3', '-rr5', "-p$pw"), $base, $pw),
+            @('comment-unicode', @('-m3', "-z$w\comment.txt"), $uni, ''),
+            @('lock-unicode', @('-m3', '-k'), $uni, ''),
+            @('rr-unicode', @('-m3', '-rr5'), $uni, ''),
+            @('ep-solid', @('-m3', '-ep', '-s'), @('nested', 'small'), ''),
+            @('ep-enc', @('-m3', '-ep', "-p$pw"), @('nested', 'small'), $pw),
+            @('ep1', @('-m3', '-ep1'), @('nested'), ''),
+            @('ms-solid', @('-m3', '-s', '-ms*.bin'), $base, ''),
+            @('ms-enc', @('-m3', '-ms*.bin', "-p$pw"), $base, $pw),
+            @('sfx-lock', @('-m3', '-sfx', '-k'), @('text.txt'), ''),
+            @('sfx-comment', @('-m3', '-sfx', "-z$w\comment.txt"), @('text.txt'), ''),
+            @('sfx-rr', @('-m3', '-sfx', '-rr5'), @('text.txt'), ''),
+            @('ed', @('-m3', '-ed'), $edge, ''),
+            @('ed-solid-enc', @('-m3', '-ed', '-s', "-p$pw"), $edge, $pw),
+            # Triples.
+            @('solid-rr-lock', @('-m3', '-s', '-rr5', '-k'), $base, ''),
+            @('solid-comment-lock', @('-m3', '-s', "-z$w\comment.txt", '-k'), $base, ''),
+            @('enc-rr-lock', @('-m3', "-p$pw", '-rr5', '-k'), $base, $pw),
+            @('henc-rr-comment', @('-m3', "-hp$pw", '-rr5', "-z$w\comment.txt"), $base, $pw),
+            @('vol-rr-lock', @('-m3', '-v300k', '-rr5', '-k'), $base, ''),
+            @('solid-htb-qo', @('-m3', '-s', '-htb', '-qo'), $base, ''),
+            @('unicode-solid-vol', @('-m3', '-s', '-v300k'), $uni, ''),
+            @('unicode-enc-vol', @('-m3', "-p$pw", '-v300k'), $uni, $pw),
+            @('empty-solid-vol', @('-m3', '-s', '-v300k'), @('empty.txt', 'text.txt'), ''),
+            @('store-solid-vol', @('-m0', '-s', '-v300k'), $smallBase, ''),
+            # Name/path edge, timestamps, links, mix.
+            @('edge-m3', @('-m3'), $edge, ''),
+            @('edge-solid', @('-m3', '-s'), $edge, ''),
+            @('edge-enc', @('-m3', "-p$pw"), $edge, $pw),
+            @('edge-henc', @('-m3', "-hp$pw"), $edge, $pw),
+            @('edge-vol', @('-m3', '-v100k'), $edge, ''),
+            @('edge-m0', @('-m0'), $edge, ''),
+            @('edge-m5-solid-enc', @('-m5', '-s', "-p$pw"), $edge, $pw),
+            @('ts-all', @('-m3', '-ts'), $edge, ''),
+            @('ts-none', @('-m3', '-ts-'), $edge, ''),
+            @('ts-m-only', @('-m3', '-tsm'), $edge, ''),
+            @('ts-solid-enc', @('-m3', '-s', '-ts', "-p$pw"), $edge, $pw),
+            @('oh-hardlink', @('-m3', '-oh'), $edge, ''),
+            @('oh-solid', @('-m3', '-oh', '-s'), $edge, ''),
+            @('oh-enc', @('-m3', '-oh', "-p$pw"), $edge, $pw),
+            @('mix-m3', @('-m3'), $mix, ''),
+            @('mix-solid', @('-m3', '-s'), $mix, ''),
+            @('mix-enc-vol', @('-m3', "-p$pw", '-v300k'), $mix, $pw),
+            @('mix-m5-mt4', @('-m5', '-mt4'), $mix, ''),
+            @('mix-m0-vol', @('-m0', '-v300k'), $mix, ''),
+            @('big-small-solid-enc', @('-m3', '-s', "-p$pw"), @('mix', 'small', 'empty.txt'), $pw)
           )
+          if ($script:hasSymlink) {
+            $combos += ,@('ol-symlink', @('-m3', '-ol'), $edge, '')
+            $combos += ,@('ol-symlink-solid-enc', @('-m3', '-ol', '-s', "-p$pw"), $edge, $pw)
+          }
           foreach ($c in $combos) {
             $fixtures += ,@("rar5-combo-$($c[0])", $c[1], $c[2], $c[3])
           }
@@ -434,7 +585,25 @@ jobs:
             @('solid-enc-vol', @('-ma4', '-m3', '-s', "-p$pw", '-v300k'), $base, $pw),
             @('henc-vol-comment', @('-ma4', '-m3', "-hp$pw", '-v300k', "-z$w\comment.txt"), $base, $pw),
             @('sfx-vol', @('-ma4', '-m3', '-sfx', '-v300k'), $base, ''),
-            @('sfx-enc', @('-ma4', '-m3', '-sfx', "-p$pw"), @('text.txt'), $pw)
+            @('sfx-enc', @('-ma4', '-m3', '-sfx', "-p$pw"), @('text.txt'), $pw),
+            @('m1-solid', @('-ma4', '-m1', '-s'), $base, ''),
+            @('m5-enc', @('-ma4', '-m5', "-p$pw"), $base, $pw),
+            @('m5-vol', @('-ma4', '-m5', '-v300k'), $base, ''),
+            @('m1-enc-vol', @('-ma4', '-m1', "-p$pw", '-v300k'), $base, $pw),
+            @('dict64k-enc', @('-ma4', '-m3', '-md64k', "-p$pw"), $base, $pw),
+            @('dict4m-solid', @('-ma4', '-m3', '-s', '-md4m'), $base, ''),
+            @('rr-lock', @('-ma4', '-m3', '-rr5', '-k'), $base, ''),
+            @('lock-comment', @('-ma4', '-m3', '-k', "-z$w\comment.txt"), $base, ''),
+            @('edge-m3', @('-ma4', '-m3'), $edge, ''),
+            @('edge-solid-enc', @('-ma4', '-m3', '-s', "-p$pw"), $edge, $pw),
+            @('edge-vol', @('-ma4', '-m3', '-v100k'), $edge, ''),
+            @('ts-all', @('-ma4', '-m3', '-ts'), $edge, ''),
+            @('mix-solid', @('-ma4', '-m3', '-s'), $mix, ''),
+            @('ppmd-vol', @('-ma4', '-m5', '-mct', '-v100k'), @('ppmd-match.txt'), ''),
+            @('ppmd-enc-vol', @('-ma4', '-m5', '-mct', "-p$pw", '-v100k'), @('ppmd-match.txt'), $pw),
+            @('audio-enc', @('-ma4', '-m5', '-mca', "-p$pw"), @('tone.wav'), $pw),
+            @('rgb-solid', @('-ma4', '-m5', '-s', '-mcr'), @('image.rgb', 'text.txt'), ''),
+            @('delta-vol', @('-ma4', '-m5', '-mcd', '-v300k'), @('columns.bin'), '')
           )
           foreach ($c in $combos4) {
             $fixtures += ,@("rar4-combo-$($c[0])", $c[1], $c[2], $c[3])
@@ -459,15 +628,18 @@ jobs:
             # Volume sets: first part may be name.part1.rar.
             $openPath = $arc
             if (-not (Test-Path $openPath)) {
-              # Volume first part, or SFX .exe replacing .rar.
-              $part = Get-ChildItem $fixDir -Filter "$name.part*.rar" |
-                Sort-Object Name | Select-Object -First 1
-              if (-not $part) {
-                # SFX, incl. SFX volume first part (.part1.exe).
+              # First volume explicitly: SFX sets start at
+              # .part1.exe with later .partN.rar parts, so a
+              # .part*.rar glob would open part 2.
+              foreach ($cand in @("$name.part1.exe", "$name.part1.rar")) {
+                $p = Join-Path $fixDir $cand
+                if (Test-Path $p) { $openPath = $p; break }
+              }
+              if (-not (Test-Path $openPath)) {
                 $part = Get-ChildItem $fixDir -Filter "$name*.exe" |
                   Sort-Object Name | Select-Object -First 1
+                if ($part) { $openPath = $part.FullName }
               }
-              if ($part) { $openPath = $part.FullName }
             }
             if ($created.Rc -ne 0 -or -not (Test-Path $openPath)) {
               $results += [pscustomobject]@{ Fixture = $name; Status = 'CREATE-FAIL'
@@ -613,6 +785,16 @@ jobs:
           $revFixtures += ,@('rev-7z-m3', '7z', @('-m3'), $base, '', $true)
           $revFixtures += ,@('rev-7z-m3-solid', '7z', @('-m3', '-s'), $base, '', $true)
           $revFixtures += ,@('rev-7z-henc', '7z', @('-m3', "-hp$pw"), $base, $pw, $true)
+          $revFixtures += ,@('rev-zip-m0', 'zip', @('-m0'), $edge, '', $true)
+          $revFixtures += ,@('rev-zip-m5', 'zip', @('-m5'), $mix, '', $true)
+          $revFixtures += ,@('rev-zip-edge-enc', 'zip', @('-m3', "-p$pw"), $edge, $pw, $true)
+          $revFixtures += ,@('rev-zip-vol', 'zip', @('-m3', '-v300k'), $base, '', $true)
+          $revFixtures += ,@('rev-7z-m0', '7z', @('-m0'), $edge, '', $true)
+          $revFixtures += ,@('rev-7z-m5-solid-enc', '7z', @('-m5', '-s', "-p$pw"), $mix, $pw, $true)
+          $revFixtures += ,@('rev-7z-edge', '7z', @('-m3'), $edge, '', $true)
+          $revFixtures += ,@('rev-tar-edge', 'tar', @('-m0'), $edge, '', $true)
+          $revFixtures += ,@('rev-targz-mix', 'tar.gz', @('-m3'), $mix, '', $true)
+          $revFixtures += ,@('rev-tarzst-edge', 'tar.zst', @('-m3'), $edge, '', $true)
 
           foreach ($fx in $revFixtures) {
             $name, $ext, $switches, $entries, $password, $optional = $fx
@@ -941,6 +1123,336 @@ jobs:
               ($rc.Rc -eq 0 -and $r2.Rc -eq 0 -and $hasText) `
               "convertRc=$($rc.Rc) extractRc=$($r2.Rc) text=$hasText" @($rc.Log, $r2.Log)
           }
+
+          # ---- Morty wild leg: hostile shapes, both ways -------
+          # Every create case runs with BOTH creators and is
+          # extracted by BOTH binaries (reverse included);
+          # stateful cases compare outcome class between the
+          # creators and then byte-diff both extractions.
+          function Invoke-ToolFiles($exePath, [string[]]$argv, $cwd, $stdinPath, $stdoutPath) {
+            $errLog = Join-Path $w 'wild-stderr.txt'
+            $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
+              -RedirectStandardInput $stdinPath `
+              -RedirectStandardOutput $stdoutPath -RedirectStandardError $errLog `
+              -NoNewWindow -PassThru
+            $timedOut = $false
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); $timedOut = $true }
+            $p.WaitForExit()
+            $log = ''
+            if (Test-Path $errLog) { $log = Get-Content $errLog -Raw }
+            return [pscustomobject]@{
+              Rc = $(if ($timedOut) { -999 } else { $p.ExitCode }); Log = $log }
+          }
+          function Find-WildArchive($dir, $stem) {
+            $files = @(Get-ChildItem $dir -File -ErrorAction SilentlyContinue)
+            foreach ($pat in @("$stem.part1.*", "$stem.rar", "$stem.exe")) {
+              $hit = $files | Where-Object { $_.Name -like $pat -and
+                $_.Extension -ne '.rev' } | Sort-Object Name |
+                Select-Object -First 1
+              if ($hit) { return $hit.FullName }
+            }
+            return $null
+          }
+          function Test-WildExtract($label, $arc, $pwSwitch) {
+            $o1 = Join-Path $scen "wild-out-$label-orig"
+            $o2 = Join-Path $scen "wild-out-$label-native"
+            New-Item -ItemType Directory -Force $o1, $o2 | Out-Null
+            $extra = @(); if ($pwSwitch) { $extra = @($pwSwitch) }
+            $r1 = Invoke-Tool $orig (@('x', '-y', '-o+') + $extra + @($arc, "$o1\")) $w $false
+            $r2 = Invoke-Tool $rr (@('x', '-y', '-o+') + $extra + @($arc, "$o2\")) $w $true
+            $diffs = Compare-Trees $o1 $o2
+            return [pscustomobject]@{
+              Ok = ($r1.Rc -eq 0 -and $r2.Rc -eq 0 -and $diffs.Count -eq 0)
+              Detail = "origRc=$($r1.Rc) nativeRc=$($r2.Rc) diffs=$($diffs -join ';')"
+              Logs = @($r1.Log, $r2.Log); OutOrig = $o1; OutNative = $o2 }
+          }
+          function Add-WildCreate($name, $switches, $entries, $cwd, $pwSwitch) {
+            $made = @{}
+            foreach ($who in 'orig', 'rr') {
+              $creator = if ($who -eq 'orig') { $orig } else { $rr }
+              $dir = Join-Path $scen "wild-$name-$who"
+              New-Item -ItemType Directory -Force $dir | Out-Null
+              $arc = Join-Path $dir 'set.rar'
+              $created = Invoke-Tool $creator (@('a', '-y', '-r') +
+                $switches + @($arc) + $entries) $cwd $false
+              $open = Find-WildArchive $dir 'set'
+              if ($created.Rc -ne 0 -or -not $open) {
+                Add-Scenario "wild-$name-$who" $false `
+                  "createRc=$($created.Rc) open=$open" @($created.Log)
+                $made[$who] = @{ Arc = $open; Dir = $dir; CreateRc = $created.Rc }
+                continue
+              }
+              $x = Test-WildExtract "$name-$who" $open $pwSwitch
+              Add-Scenario "wild-$name-$who" $x.Ok `
+                "createRc=0 $($x.Detail)" (@($created.Log) + $x.Logs)
+              $made[$who] = @{ Arc = $open; Dir = $dir; CreateRc = 0
+                OutOrig = $x.OutOrig; OutNative = $x.OutNative }
+            }
+            return $made
+          }
+          $wildSrc = Join-Path $scen 'wild-src'
+          New-Item -ItemType Directory -Force $wildSrc | Out-Null
+          [IO.File]::WriteAllText("$wildSrc\plain.txt", $words * 300)
+          [IO.File]::WriteAllText("$wildSrc\added.txt", $words * 200)
+          $emoji = [char]::ConvertFromUtf32(0x1F600)
+          $faWord = [string][char]0x0633 + [char]0x0644 + [char]0x0627 + [char]0x0645
+          $uniPw = "$faWord-café-$emoji-pw"
+          $hugeComment = Join-Path $scen 'huge-comment.txt'
+          [IO.File]::WriteAllText($hugeComment,
+            "COMMENT-START`n" + ($words * 1500) + "`nCOMMENT-END`n")
+
+          # Kitchen-sink SFX: header encryption + volumes +
+          # comment + recovery volumes, both creators.
+          [void](Add-WildCreate 'sfx-henc-vol-comment-recovery' `
+            @('-m3', '-sfx', "-hp$pw", '-v300k', "-z$w\comment.txt", '-rv1') `
+            $base $corpus "-p$pw")
+          # Empty/near-empty volume set.
+          [void](Add-WildCreate 'empty-vol' @('-m3', '-v10k') `
+            @('empty.txt', 'edge\empty-a') $corpus '')
+          # Symlink + hard link preservation switches.
+          [void](Add-WildCreate 'symlink-hardlink' @('-m3', '-ol', '-oh') `
+            @('edge') $corpus '')
+          # Unicode password, data and header encryption.
+          [void](Add-WildCreate 'password-unicode-enc' `
+            @('-m3', "-p$uniPw") @('text.txt', 'nested') $corpus "-p$uniPw")
+          [void](Add-WildCreate 'password-unicode-henc' `
+            @('-m3', "-hp$uniPw") @('text.txt', 'nested') $corpus "-p$uniPw")
+          # Huge archive comment; listing must show both ends.
+          $hugeMade = Add-WildCreate 'huge-comment' `
+            @('-m3', "-z$hugeComment") @('text.txt') $corpus ''
+          foreach ($who in 'orig', 'rr') {
+            if ($hugeMade[$who].Arc) {
+              $l1 = Invoke-Tool $orig @('l', $hugeMade[$who].Arc) $w $false
+              $l2 = Invoke-Tool $rr @('l', $hugeMade[$who].Arc) $w $true
+              $shown = ($l1.Log -match 'COMMENT-END') -and
+                ($l2.Log -match 'COMMENT-END')
+              Add-Scenario "wild-huge-comment-list-$who" $shown `
+                "origRc=$($l1.Rc) nativeRc=$($l2.Rc) endMarkerShown=$shown" `
+                @($l1.Log, $l2.Log)
+            }
+          }
+          # Old volume naming: set.rar + set.r00 + ...
+          $r00Made = Add-WildCreate 'r00-naming' @('-m3', '-vn', '-v300k') `
+            $base $corpus ''
+          foreach ($who in 'orig', 'rr') {
+            $names = @(Get-ChildItem $r00Made[$who].Dir -File |
+              ForEach-Object Name)
+            $shape = ($names -contains 'set.rar') -and
+              ($names -contains 'set.r00')
+            Add-Scenario "wild-r00-shape-$who" $shape `
+              "files=$($names -join ',')" @()
+          }
+          # Timestamps: old/new mtime, creation, access.
+          [IO.File]::WriteAllText("$wildSrc\old.txt", $words * 50)
+          [IO.File]::WriteAllText("$wildSrc\new.txt", $words * 50)
+          foreach ($t in @(@('old.txt', '1985-03-04 05:06:07'),
+                           @('new.txt', '2035-11-12 13:14:15'))) {
+            $item = Get-Item "$wildSrc\$($t[0])"
+            $item.CreationTime = [DateTime]$t[1]
+            $item.LastWriteTime = [DateTime]$t[1]
+            $item.LastAccessTime = [DateTime]$t[1]
+          }
+          $tsMade = Add-WildCreate 'timestamps' @('-m3', '-tsmca') `
+            @('old.txt', 'new.txt') $wildSrc ''
+          foreach ($who in 'orig', 'rr') {
+            if ($tsMade[$who].OutNative) {
+              $oldY = (Get-Item "$($tsMade[$who].OutNative)\old.txt").LastWriteTime.Year
+              $newY = (Get-Item "$($tsMade[$who].OutNative)\new.txt").LastWriteTime.Year
+              Add-Scenario "wild-timestamps-years-$who" `
+                ($oldY -eq 1985 -and $newY -eq 2035) `
+                "oldYear=$oldY newYear=$newY" @()
+            }
+          }
+          # Nested archive: archive inside archive, inner
+          # extracted from the outer extraction.
+          foreach ($who in 'orig', 'rr') {
+            $creator = if ($who -eq 'orig') { $orig } else { $rr }
+            $dir = Join-Path $scen "wild-nested-$who"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $inner = Invoke-Tool $creator @('a', '-y', '-m3',
+              (Join-Path $dir 'inner.rar'), 'text.txt', 'nested') $corpus $false
+            $outer = Invoke-Tool $creator @('a', '-y', '-m3',
+              (Join-Path $dir 'outer.rar'), 'inner.rar') $dir $false
+            $x = Test-WildExtract "nested-$who" (Join-Path $dir 'outer.rar') ''
+            $innerOut = Join-Path $scen "wild-nested-$who-inner-out"
+            New-Item -ItemType Directory -Force $innerOut | Out-Null
+            $ix = Invoke-Tool $rr @('x', '-y', '-o+',
+              "$($x.OutNative)\inner.rar", "$innerOut\") $w $true
+            $hasText = Test-Path "$innerOut\text.txt"
+            Add-Scenario "wild-nested-archive-$who" `
+              ($inner.Rc -eq 0 -and $outer.Rc -eq 0 -and $x.Ok -and
+               $ix.Rc -eq 0 -and $hasText) `
+              "innerRc=$($inner.Rc) outerRc=$($outer.Rc) $($x.Detail) innerExtractRc=$($ix.Rc) text=$hasText" `
+              (@($inner.Log, $outer.Log) + $x.Logs + @($ix.Log))
+          }
+          # Spaces + path longer than MAX_PATH.
+          $longDir = $wildSrc
+          foreach ($i in 1..9) {
+            $longDir = Join-Path $longDir "segment $i with spaces 1234567890"
+          }
+          New-Item -ItemType Directory -Force $longDir | Out-Null
+          [IO.File]::WriteAllText("$longDir\deep file.txt", $words * 100)
+          $longRel = $longDir.Substring($wildSrc.Length).TrimStart('\')
+          [void](Add-WildCreate 'spaces-long-path' @('-m3') `
+            @($longRel.Split('\')[0]) $wildSrc '')
+          # 255-unit component: Persian + emoji + suffix.
+          # Short roots keep the full path under MAX_PATH so
+          # the component limit is what is being tested.
+          $name255 = (([string][char]0x0633) * 120) + ($emoji * 60) +
+            '12345678901.txt'
+          foreach ($who in 'orig', 'rr') {
+            $creator = if ($who -eq 'orig') { $orig } else { $rr }
+            foreach ($d in 'C:\rrs', 'C:\rro', 'C:\rrn') {
+              if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+              New-Item -ItemType Directory -Force $d | Out-Null
+            }
+            [IO.File]::WriteAllText("C:\rrs\$name255", $words * 50)
+            $made = Invoke-Tool $creator @('a', '-y', '-m3',
+              'C:\rrs\set.rar', $name255) 'C:\rrs' $false
+            $r1 = Invoke-Tool $orig @('x', '-y', '-o+', 'C:\rrs\set.rar', 'C:\rro\') $w $false
+            $r2 = Invoke-Tool $rr @('x', '-y', '-o+', 'C:\rrs\set.rar', 'C:\rrn\') $w $true
+            $diffs = Compare-Trees 'C:\rro' 'C:\rrn'
+            Add-Scenario "wild-name255-persian-emoji-$who" `
+              ($name255.Length -eq 255 -and $made.Rc -eq 0 -and
+               $r1.Rc -eq 0 -and $r2.Rc -eq 0 -and $diffs.Count -eq 0) `
+              "len=$($name255.Length) createRc=$($made.Rc) origRc=$($r1.Rc) nativeRc=$($r2.Rc) diffs=$($diffs -join ';')" `
+              @($made.Log, $r1.Log, $r2.Log)
+          }
+          # Append a plain entry to a header-encrypted
+          # archive (no password on append): outcome class
+          # must agree between creators, archive must stay
+          # extractable by both with the password.
+          $appendRc = @{}
+          foreach ($who in 'orig', 'rr') {
+            $creator = if ($who -eq 'orig') { $orig } else { $rr }
+            $dir = Join-Path $scen "wild-append-henc-$who"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $arc = Join-Path $dir 'set.rar'
+            $made = Invoke-Tool $creator @('a', '-y', '-m3', "-hp$pw",
+              $arc, 'text.txt') $corpus $false
+            $app = Invoke-Tool $creator @('a', '-y', $arc, 'added.txt') `
+              $wildSrc $false
+            $appendRc[$who] = $app.Rc
+            $x = Test-WildExtract "append-henc-$who" $arc "-p$pw"
+            $addedThere = Test-Path "$($x.OutNative)\added.txt"
+            $consistent = ($app.Rc -ne 0) -or $addedThere
+            Add-Scenario "wild-append-plain-to-henc-$who" `
+              ($made.Rc -eq 0 -and $x.Ok -and $consistent) `
+              "createRc=$($made.Rc) appendRc=$($app.Rc) added=$addedThere $($x.Detail)" `
+              (@($made.Log, $app.Log) + $x.Logs)
+          }
+          Add-Scenario 'wild-append-plain-to-henc-agree' `
+            (($appendRc['orig'] -eq 0) -eq ($appendRc['rr'] -eq 0)) `
+            "origAppendRc=$($appendRc['orig']) rrAppendRc=$($appendRc['rr'])" @()
+          # Solid archive: rename onto an existing name
+          # (collision), then delete an entry.
+          $renameRc = @{}
+          foreach ($who in 'orig', 'rr') {
+            $creator = if ($who -eq 'orig') { $orig } else { $rr }
+            $dir = Join-Path $scen "wild-rename-collide-$who"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $arc = Join-Path $dir 'set.rar'
+            $made = Invoke-Tool $creator @('a', '-y', '-r', '-m3', '-s',
+              $arc) + $base $corpus $false
+            $ren = Invoke-Tool $creator @('rn', '-y', $arc,
+              'text.txt', 'empty.txt') $dir $false
+            $renameRc[$who] = $ren.Rc
+            $del = Invoke-Tool $creator @('d', '-y', $arc,
+              'nested\deep\leaf.txt') $dir $false
+            $x = Test-WildExtract "rename-collide-$who" $arc ''
+            $leafGone = -not (Test-Path "$($x.OutNative)\nested\deep\leaf.txt")
+            Add-Scenario "wild-delete-solid-rename-collide-$who" `
+              ($made.Rc -eq 0 -and $del.Rc -eq 0 -and $x.Ok -and $leafGone) `
+              "createRc=$($made.Rc) renameRc=$($ren.Rc) deleteRc=$($del.Rc) leafGone=$leafGone $($x.Detail)" `
+              (@($made.Log, $ren.Log, $del.Log) + $x.Logs)
+          }
+          Add-Scenario 'wild-rename-collide-agree' `
+            (($renameRc['orig'] -eq 0) -eq ($renameRc['rr'] -eq 0)) `
+            "origRenameRc=$($renameRc['orig']) rrRenameRc=$($renameRc['rr'])" @()
+          # Truncation at many lengths: both must fail.
+          $plainArc = Join-Path $fixDir 'rar5-m3.rar'
+          if (Test-Path $plainArc) {
+            $full = [IO.File]::ReadAllBytes($plainArc)
+            foreach ($len in 1, 7, 8, 16, 32, 64, 128, 1024,
+                             [int]($full.Length / 2), ($full.Length - 1)) {
+              $trunc = Join-Path $scen "wild-trunc-$len.rar"
+              [IO.File]::WriteAllBytes($trunc, $full[0..($len - 1)])
+              $o1 = Join-Path $scen "wild-trunc-$len-orig"
+              $o2 = Join-Path $scen "wild-trunc-$len-native"
+              New-Item -ItemType Directory -Force $o1, $o2 | Out-Null
+              $r1 = Invoke-Tool $orig @('x', '-y', $trunc, "$o1\") $w $false
+              $r2 = Invoke-Tool $rr @('x', '-y', $trunc, "$o2\") $w $true
+              Add-Scenario "wild-truncate-$len" `
+                (($r1.Rc -ne 0) -and ($r2.Rc -ne 0)) `
+                "origRc=$($r1.Rc) nativeRc=$($r2.Rc) both must fail" `
+                @($r1.Log, $r2.Log)
+            }
+            # Garbage prepended (SFX-offset search), plain
+            # and header-encrypted payloads.
+            $junk = New-Object byte[] 4096; $rng.NextBytes($junk)
+            foreach ($case in @(@('plain', $plainArc, ''),
+                                @('henc', (Join-Path $fixDir 'rar5-henc.rar'), "-p$pw"))) {
+              if (-not (Test-Path $case[1])) { continue }
+              $payload = [IO.File]::ReadAllBytes($case[1])
+              $arc = Join-Path $scen "wild-prepend-$($case[0]).rar"
+              [IO.File]::WriteAllBytes($arc, $junk + $payload)
+              $x = Test-WildExtract "prepend-$($case[0])" $arc $case[2]
+              Add-Scenario "wild-garbage-prepend-$($case[0])" $x.Ok `
+                $x.Detail $x.Logs
+            }
+          }
+          # stdin create (both creators), stdout extract
+          # (both binaries, byte-exact vs corpus text).
+          $stdinFile = Join-Path $scen 'stdin-data.txt'
+          [IO.File]::WriteAllText($stdinFile, $words * 400)
+          foreach ($who in 'orig', 'rr') {
+            $creator = if ($who -eq 'orig') { $orig } else { $rr }
+            $dir = Join-Path $scen "wild-stdin-$who"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $arc = Join-Path $dir 'set.rar'
+            $made = Invoke-ToolFiles $creator @('a', '-y', '-m3',
+              '-sistdin.txt', $arc) $dir $stdinFile (Join-Path $dir 'out.log')
+            $x = if (Test-Path $arc) {
+              Test-WildExtract "stdin-$who" $arc ''
+            } else { $null }
+            $same = $false
+            if ($x -and (Test-Path "$($x.OutNative)\stdin.txt")) {
+              $same = (Get-FileHash "$($x.OutNative)\stdin.txt").Hash -eq
+                (Get-FileHash $stdinFile).Hash
+            }
+            Add-Scenario "wild-stdin-create-$who" `
+              ($made.Rc -eq 0 -and $x -and $x.Ok -and $same) `
+              "createRc=$($made.Rc) bytesSame=$same $($x.Detail)" `
+              (@($made.Log) + $(if ($x) { $x.Logs } else { @() }))
+          }
+          foreach ($who in 'orig', 'rr') {
+            $exe = if ($who -eq 'orig') { $orig } else { $rr }
+            $outFile = Join-Path $scen "wild-stdout-$who.bin"
+            $r = Invoke-ToolFiles $exe @('x', '-y', '-idq', '-so',
+              $plainArc, 'text.txt') $w "$w\empty-stdin.txt" $outFile
+            $same = (Test-Path $outFile) -and
+              ((Get-FileHash $outFile).Hash -eq
+               (Get-FileHash "$corpus\text.txt").Hash)
+            Add-Scenario "wild-stdout-extract-$who" `
+              ($r.Rc -eq 0 -and $same) `
+              "rc=$($r.Rc) bytesSame=$same" @($r.Log)
+          }
+          # List files: UTF-8 BOM + CRLF and UTF-16LE BOM +
+          # CRLF, names with spaces and Persian.
+          [IO.File]::WriteAllText("$wildSrc\file with spaces.txt", $words * 50)
+          [IO.File]::WriteAllText("$wildSrc\$faWord.txt", $words * 50)
+          $listNames = @('plain.txt', 'file with spaces.txt', "$faWord.txt")
+          $listText = ($listNames -join "`r`n") + "`r`n"
+          $utf8List = Join-Path $scen 'list-utf8bom.txt'
+          [IO.File]::WriteAllBytes($utf8List,
+            [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes($listText))
+          $utf16List = Join-Path $scen 'list-utf16bom.txt'
+          [IO.File]::WriteAllBytes($utf16List,
+            [byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes($listText))
+          [void](Add-WildCreate 'listfile-utf8-bom-crlf' @('-m3') `
+            @("@$utf8List") $wildSrc '')
+          [void](Add-WildCreate 'listfile-utf16-bom-crlf' @('-m3') `
+            @("@$utf16List") $wildSrc '')
 
           # ---- Decode benchmark leg ------------------------------
           $benchRows = @()

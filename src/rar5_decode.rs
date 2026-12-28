@@ -619,6 +619,12 @@ pub struct Portion {
     /// Packed-portion BLAKE2sp from a non-final portion header
     /// in hash mode. Verified as the portion is consumed.
     pub packed_blake2sp: Option<[u8; 32]>,
+    /// Whether this portion's packed checksum is tweaked. The
+    /// original clears the tweak bit on non-final portion
+    /// headers (packed checksum stored plain) and sets it on
+    /// the final header (unpacked checksum tweaked); archives
+    /// written with the bit set throughout tweak both.
+    pub packed_tweaked: bool,
 }
 
 /// Redirection record: kind 1 = Unix symlink, 2 = Windows
@@ -746,11 +752,12 @@ impl<R: Read> Read for CbcDecryptReader<R> {
     }
 }
 
-/// Parse `name.part<digits>.rar` (case-insensitive markers):
-/// returns (prefix incl. ".part", number, digit width, suffix).
+/// Parse `name.part<digits>.rar` (case-insensitive markers;
+/// `.part1.exe` for SFX volume sets): returns (prefix incl.
+/// ".part", number, digit width, suffix).
 fn parse_part_name(name: &str) -> Option<(String, u32, usize, String)> {
     let lower = name.to_ascii_lowercase();
-    if !lower.ends_with(".rar") {
+    if !lower.ends_with(".rar") && !lower.ends_with(".exe") {
         return None;
     }
     let idx = lower.rfind(".part")?;
@@ -799,8 +806,13 @@ fn volume_candidates(first: &Path, n: u32, old_naming: Option<bool>) -> Vec<(Pat
     };
     if let Some((prefix, _num, width, suffix)) = parse_part_name(&name) {
         if old_naming != Some(true) {
-            push(dir.join(format!("{prefix}{n:0width$}{suffix}")), false);
-            push(dir.join(format!("{prefix}{n}{suffix}")), false);
+            // SFX sets: part 1 is .exe, later parts are .rar.
+            let ext = if n == 1 { suffix.as_str() } else { ".rar" };
+            push(dir.join(format!("{prefix}{n:0width$}{ext}")), false);
+            push(dir.join(format!("{prefix}{n}{ext}")), false);
+            if n > 1 {
+                push(dir.join(format!("{prefix}{n:0width$}.exe")), false);
+            }
         }
         return out;
     }
@@ -823,6 +835,12 @@ fn first_volume_path(first: &Path) -> PathBuf {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     if let Some((prefix, _num, width, suffix)) = parse_part_name(&name) {
+        // SFX set opened at a later .rar part: first volume is
+        // the .part1.exe beside it when that exists.
+        let exe = dir.join(format!("{prefix}{:0width$}.exe", 1));
+        if suffix.eq_ignore_ascii_case(".exe") || exe.is_file() {
+            return exe;
+        }
         return dir.join(format!("{prefix}{:0width$}{suffix}", 1));
     }
     // Old-naming part (.r00 etc.) or plain name: first is .rar.
@@ -853,7 +871,7 @@ fn recovery_volumes_present(first: &Path) -> bool {
 /// in the extraction paths.
 struct PortionReader {
     portions: std::vec::IntoIter<Portion>,
-    cur: Option<(File, u64, Option<u32>, Option<[u8; 32]>)>,
+    cur: Option<(File, u64, Option<u32>, Option<[u8; 32]>, bool)>,
     crc: Crc32,
     blake: crate::rar5_service::Blake2sp,
     hash_key: Option<[u8; 32]>,
@@ -862,20 +880,12 @@ struct PortionReader {
 
 impl PortionReader {
     fn new(entry: &Entry, keys: Option<&Keys>) -> PortionReader {
-        let tweaked = entry
-            .encryption
-            .as_ref()
-            .is_some_and(|e| e.flags & 0x0002 != 0);
         PortionReader {
             portions: entry.portions.clone().into_iter(),
             cur: None,
             crc: Crc32::new(),
             blake: crate::rar5_service::Blake2sp::new(),
-            hash_key: if tweaked {
-                keys.map(|k| k.hash_key)
-            } else {
-                None
-            },
+            hash_key: keys.map(|k| k.hash_key),
             name: entry.name_lossy(),
         }
     }
@@ -894,7 +904,13 @@ impl PortionReader {
                 file.seek(SeekFrom::Start(p.offset))?;
                 self.crc = Crc32::new();
                 self.blake = crate::rar5_service::Blake2sp::new();
-                self.cur = Some((file, p.len, p.packed_crc32, p.packed_blake2sp));
+                self.cur = Some((
+                    file,
+                    p.len,
+                    p.packed_crc32,
+                    p.packed_blake2sp,
+                    p.packed_tweaked,
+                ));
                 Ok(true)
             }
         }
@@ -910,15 +926,19 @@ impl Read for PortionReader {
             if self.cur.is_none() && !self.open_next()? {
                 return Ok(0);
             }
-            let (file, left, expected, expected_blake) = self.cur.as_mut().unwrap();
+            let (file, left, expected, expected_blake, tweaked) =
+                self.cur.as_mut().unwrap();
             if *left == 0 {
                 let expected = *expected;
                 let expected_blake = *expected_blake;
+                let tweaked = *tweaked;
                 self.cur = None;
                 if let Some(stored) = expected {
-                    let computed = match &self.hash_key {
-                        Some(key) => crate::tweak_crc32(key, self.crc.finish()),
-                        None => self.crc.finish(),
+                    let computed = match (&self.hash_key, tweaked) {
+                        (Some(key), true) => {
+                            crate::tweak_crc32(key, self.crc.finish())
+                        }
+                        _ => self.crc.finish(),
                     };
                     if computed != stored {
                         return Err(bad(format!(
@@ -933,9 +953,9 @@ impl Read for PortionReader {
                         crate::rar5_service::Blake2sp::new(),
                     )
                     .finalize();
-                    let computed = match &self.hash_key {
-                        Some(key) => crate::tweak_blake2(key, &digest),
-                        None => digest,
+                    let computed = match (&self.hash_key, tweaked) {
+                        (Some(key), true) => crate::tweak_blake2(key, &digest),
+                        _ => digest,
                     };
                     if computed != stored {
                         return Err(bad(format!(
@@ -1388,6 +1408,10 @@ impl Archive {
             len: entry.packed_size,
             packed_crc32: None,
             packed_blake2sp: None,
+            packed_tweaked: entry
+                .encryption
+                .as_ref()
+                .is_some_and(|e| e.flags & 0x0002 != 0),
         });
         let mut split_after = entry.split_after;
         while split_after {
@@ -1558,17 +1582,25 @@ impl Archive {
                     "split entry continuation header does not match first portion",
                 ));
             }
-            // Encryption record repeats on continuation headers
-            // in our writer's layout; when present it must agree
-            // (the CBC stream is continuous across portions).
-            // When absent, the first portion's record stands.
+            // Encryption record repeats on continuation headers;
+            // salt/IV/KDF must agree (the CBC stream is
+            // continuous across portions). The tweak bit may
+            // differ: the original clears it on non-final
+            // portion headers (packed checksum plain) and sets
+            // it on the final header (unpacked checksum
+            // tweaked), oracle enc-vol. The final header's
+            // flags govern the unpacked checksum, so adopt
+            // them; each portion keeps its own packed tweak.
             if let Some(enc) = &cont.encryption {
-                match &entry.encryption {
+                match &mut entry.encryption {
                     Some(first)
                         if first.salt == enc.salt
                             && first.iv == enc.iv
                             && first.kdf == enc.kdf
-                            && first.flags == enc.flags => {}
+                            && (first.flags ^ enc.flags) & !0x0002 == 0 =>
+                    {
+                        first.flags = enc.flags;
+                    }
                     _ => {
                         return Err(corrupt(
                             "split entry continuation encryption record differs",
@@ -1590,6 +1622,11 @@ impl Archive {
                 len: cont.packed_size,
                 packed_crc32: None,
                 packed_blake2sp: None,
+                packed_tweaked: cont
+                    .encryption
+                    .as_ref()
+                    .or(entry.encryption.as_ref())
+                    .is_some_and(|e| e.flags & 0x0002 != 0),
             });
         }
         entry.packed_size = entry.portions.iter().map(|p| p.len).sum();
@@ -1945,12 +1982,14 @@ impl Archive {
             out.write_all(&buf[..n])?;
             remaining -= n as u64;
         }
-        // Encrypted padding tail must be zero bytes.
+        // Encrypted padding tail: less than one block. The
+        // original pads with random bytes (oracle store-enc),
+        // so only the length is checked, never the content.
         if entry.encryption.is_some() {
             let mut tail = Vec::new();
             reader.read_to_end(&mut tail)?;
-            if tail.len() >= 16 || tail.iter().any(|&b| b != 0) {
-                return Err(corrupt("encrypted padding is not zero"));
+            if tail.len() >= 16 {
+                return Err(corrupt("encrypted padding tail too long"));
             }
         }
         if !Self::crc_matches(entry, keys, crc.finish()) {
@@ -2576,15 +2615,14 @@ impl Archive {
         let mut saw_last = false;
         while packed_left > 0 {
             if saw_last {
-                // Encrypted entries carry a zero padding tail of
+                // Encrypted entries carry a padding tail of
                 // less than one block after the last compressed
-                // block; anything else is trailing garbage.
+                // block (random bytes in the original, oracle
+                // store-enc); anything longer is trailing
+                // garbage.
                 if entry.encryption.is_some() && packed_left < 16 {
                     let mut tail = vec![0u8; packed_left as usize];
                     reader.read_exact(&mut tail)?;
-                    if tail.iter().any(|&b| b != 0) {
-                        return Err(corrupt("encrypted padding is not zero"));
-                    }
                     break;
                 }
                 return Err(corrupt("data after last compressed block"));

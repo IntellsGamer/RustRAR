@@ -5479,13 +5479,14 @@ impl App {
                             self.status =
                                 "SFX license title needs license text".into();
                         } else if volume
+                            && self.add_format != 0
                             && (self.add_recovery
                                 || self.add_lock
                                 || self.add_quick_open
                                 || !self.add_comment.trim().is_empty())
                         {
                             self.status =
-                                "Recovery record, lock, quick open, and comment cannot be combined with volumes"
+                                "Recovery record, lock, quick open, and comment combine with volumes only for RAR"
                                     .into();
                         } else if volume && crate::parse_size(self.add_volume.trim()).is_err() {
                             self.status =

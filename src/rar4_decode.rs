@@ -2865,7 +2865,8 @@ fn parse_vm_filter(
 /// returns (prefix incl. ".part", number, digit width).
 fn parse_part_name(name: &str) -> Option<(String, u32, usize)> {
     let lower = name.to_ascii_lowercase();
-    if !lower.ends_with(".rar") {
+    // .part1.exe is the first volume of an SFX set.
+    if !lower.ends_with(".rar") && !lower.ends_with(".exe") {
         return None;
     }
     let stem = &name[..name.len() - 4];
@@ -2907,10 +2908,13 @@ fn volume_candidates(first: &Path, n: u32, new_naming: Option<bool>) -> Vec<Path
     });
     // Old scheme: volume 1 is name.rar, volume k>1 is
     // name.r<k-2 as two digits>.
-    let stem = name
-        .rsplit_once('.')
-        .map(|(s, _)| s.to_string())
-        .unwrap_or_else(|| name.clone());
+    let stem = match parse_part_name(&name) {
+        Some((prefix, _, _)) => prefix[..prefix.len() - 5].to_string(),
+        None => name
+            .rsplit_once('.')
+            .map(|(s, _)| s.to_string())
+            .unwrap_or_else(|| name.clone()),
+    };
     let old_candidate = if n == 1 {
         dir.join(format!("{stem}.rar"))
     } else {
@@ -2937,6 +2941,18 @@ fn volume_candidates(first: &Path, n: u32, new_naming: Option<bool>) -> Vec<Path
 /// The first volume's path as derived from any volume's
 /// name, for need-first-volume errors.
 fn first_volume_path(path: &Path) -> PathBuf {
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some((prefix, _num, width)) = parse_part_name(&name) {
+        let exe = dir.join(format!("{prefix}{:0width$}.exe", 1));
+        if name.to_ascii_lowercase().ends_with(".exe") || exe.is_file() {
+            return exe;
+        }
+        return dir.join(format!("{prefix}{:0width$}.rar", 1));
+    }
     volume_candidates(path, 1, None)
         .into_iter()
         .next()
@@ -3932,10 +3948,13 @@ impl Archive {
             remaining -= n as u64;
         }
         if entry.is_encrypted {
+            // Padding tail under one block; the original pads
+            // with random bytes (oracle rar4 store-henc), so
+            // only the length is checked.
             let mut tail = Vec::new();
             reader.read_to_end(&mut tail)?;
-            if tail.len() >= 16 || tail.iter().any(|&b| b != 0) {
-                return Err(corrupt("encrypted padding is not zero"));
+            if tail.len() >= 16 {
+                return Err(corrupt("encrypted padding tail too long"));
             }
         }
         if entry.data_crc32.is_some_and(|expected| expected != crc.finish()) {
