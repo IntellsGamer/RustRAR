@@ -325,6 +325,46 @@ jobs:
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+            [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr param);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder buf, int max);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder buf, int max);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            delegate bool EnumProc(IntPtr h, IntPtr param);
+            static string Cls(IntPtr h) { var b = new System.Text.StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
+            static string Txt(IntPtr h) { var b = new System.Text.StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
+            // FindWindow by class alone proved flaky on the
+            // runner (class is RustRARMainWindow in win32.rs
+            // MAIN_CLASS, yet FindWindow returned zero while
+            // the window was on screen). Enumerate top-level
+            // windows and match pid + class instead.
+            public static IntPtr FindMain(int pid) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, p) => {
+                uint wp; GetWindowThreadProcessId(h, out wp);
+                if (wp == (uint)pid && Cls(h) == "RustRARMainWindow") { found = h; return false; }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+            public static IntPtr FindDialog(string title) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, p) => {
+                if (Cls(h) == "RustRARDialogWindow" && Txt(h) == title) { found = h; return false; }
+                return true;
+              }, IntPtr.Zero);
+              if (found == IntPtr.Zero) found = FindWindow("RustRARDialogWindow", title);
+              return found;
+            }
+            public static string Dump(int pid) {
+              var sb = new System.Text.StringBuilder();
+              EnumWindows((h, p) => {
+                uint wp; GetWindowThreadProcessId(h, out wp);
+                if (wp == (uint)pid) sb.AppendLine(h + " class=" + Cls(h) + " title=" + Txt(h) + " visible=" + IsWindowVisible(h));
+                return true;
+              }, IntPtr.Zero);
+              return sb.ToString();
+            }
           }
           '@
           function Save-Shot($name) {
@@ -349,17 +389,21 @@ jobs:
           # dialog ever opens). Find the main window by class.
           function Main-Window {
             foreach ($i in 1..60) {
-              $h = [WinMsg]::FindWindow('RustRARMainWindow', $null)
+              $h = [WinMsg]::FindMain($proc.Id)
               if ($h -ne [IntPtr]::Zero) { return $h }
+              $proc.Refresh()
+              if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { return $proc.MainWindowHandle }
               Start-Sleep -Milliseconds 500
             }
+            Write-Host "windows for pid $($proc.Id):"
+            Write-Host ([WinMsg]::Dump($proc.Id))
             throw 'main window (RustRARMainWindow) not found'
           }
           function Wait-Dialog($name) {
             $title = Dialog-Title $name
             if (-not $title) { return }
             foreach ($i in 1..20) {
-              if ([WinMsg]::FindWindow('RustRARDialogWindow', $title) -ne [IntPtr]::Zero) { return }
+              if ([WinMsg]::FindDialog($title) -ne [IntPtr]::Zero) { return }
               Start-Sleep -Milliseconds 500
             }
             throw "dialog '$title' did not open for $name"
@@ -367,14 +411,14 @@ jobs:
           function Close-Dialog($name) {
             $title = Dialog-Title $name
             if ($title) {
-              $h = [WinMsg]::FindWindow('RustRARDialogWindow', $title)
+              $h = [WinMsg]::FindDialog($title)
               if ($h -ne [IntPtr]::Zero) {
                 # WM_CLOSE: one Esc only closes an open dropdown,
                 # and a stray second Esc navigates the main
                 # window out of the archive between shots.
                 [WinMsg]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
                 Start-Sleep -Seconds 1
-                if ([WinMsg]::FindWindow('RustRARDialogWindow', $title) -eq [IntPtr]::Zero) { return }
+                if ([WinMsg]::FindDialog($title) -eq [IntPtr]::Zero) { return }
               }
             }
             [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
