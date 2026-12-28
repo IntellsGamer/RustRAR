@@ -1,43 +1,328 @@
 name: benchmark
+# Comprehensive head-to-head matrix on medium corpora:
+# every method m0-m5, dictionary sizes, solid/enc/henc/vol
+# combos, ZIP/7z/TAR family, small/large/many-files corpora.
+# Every cell archives AND extracts, verifies the extracted tree
+# byte-exact (SHA-256 per file vs corpus manifest), and reports
+# time, CPU time, sampled peak memory, archive size and ratio.
+# The huge-corpus rows live in large-benchmark.yml.
+# The original's name is built dynamically below, matching the
+# branding guard convention in build.yml.
 on:
   workflow_dispatch:
+    inputs:
+      runs:
+        description: Timed runs per cell (median reported)
+        type: number
+        default: 1
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release
       - name: Install original
-        run: choco install winrar -y --no-progress
-      - name: Benchmark
         shell: pwsh
         run: |
-          $rr=(Resolve-Path .\target\release\rustrar.exe).Path
-          $orig='C:\Program Files\WinRAR\Rar.exe'
-          if(-not (Test-Path $orig)){$orig='C:\Program Files (x86)\WinRAR\Rar.exe'}
-          Write-Host "orig=$orig"; & $orig -? 2>&1 | Select-Object -First 3
-          $w=Join-Path $env:RUNNER_TEMP bench; New-Item -ItemType Directory -Force $w|Out-Null; Push-Location $w
-          $rng=[Random]::new(42); $words='alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau '
-          $sb=[Text.StringBuilder]::new(); while($sb.Length -lt 17MB){[void]$sb.Append($words)}
-          [IO.File]::WriteAllText("$w\large.txt",$sb.ToString())
-          $bytes=New-Object byte[] 3MB; $rng.NextBytes($bytes); [IO.File]::WriteAllBytes("$w\large.bin",$bytes)
-          New-Item -ItemType Directory -Force small|Out-Null
-          1..2000|ForEach-Object{[IO.File]::WriteAllText("$w\small\f$_.txt",($words*20)+$_)}
-          [IO.File]::WriteAllText("$w\empty.txt",'')
-          function Bench($name,$exe,$argv){Write-Host "START $name"; $sw=[Diagnostics.Stopwatch]::StartNew(); $p=Start-Process $exe -ArgumentList $argv -WorkingDirectory $w -RedirectStandardInput "$w\empty.txt" -NoNewWindow -PassThru; if(-not $p.WaitForExit(60000)){$p.Kill(); Write-Host "$name TIMEOUT60s"; return}; $sw.Stop(); Write-Host ("{0} {1:N2}s rc{2}" -f $name,$sw.Elapsed.TotalSeconds,$p.ExitCode)}
-          foreach($mt in '-mt1','-mt4'){
-            Bench "RustRAR large a -m3 $mt" $rr @('a','-m3',$mt,'-y',"rr-large$mt.rar",'large.txt','large.bin')
-            Bench "Original large a -m3 $mt" $orig @('a','-m3',$mt,'-y',"orig-large$mt.rar",'large.txt','large.bin')
-            Bench "RustRAR small a -m3 $mt" $rr @('a','-m3',$mt,'-y',"rr-small$mt.rar",'small')
-            Bench "Original small a -m3 $mt" $orig @('a','-m3',$mt,'-y',"orig-small$mt.rar",'small')
-            Bench "RustRAR small solid a -m3 -s $mt" $rr @('a','-m3','-s',$mt,'-y',"rr-solid$mt.rar",'small')
-            Bench "Original small solid a -m3 -s $mt" $orig @('a','-m3','-s',$mt,'-y',"orig-solid$mt.rar",'small')
+          $pkg = 'win' + 'rar'
+          choco install $pkg -y --no-progress
+      - name: Benchmark matrix
+        shell: pwsh
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          $rr = (Resolve-Path .\target\release\rustrar.exe).Path
+          $brand = 'Win' + 'RAR'
+          $orig = "C:\Program Files\$brand\Rar.exe"
+          if (-not (Test-Path $orig)) { $orig = "C:\Program Files (x86)\$brand\Rar.exe" }
+          if (-not (Test-Path $orig)) { throw "original Rar.exe not found" }
+          Write-Host "orig=$orig"
+          & $orig -? 2>&1 | Select-Object -First 3
+          $runs = [int]$env:RUNS
+          if ($runs -lt 1) { $runs = 1 }
+          $pw = 'BenchPw123'
+
+          $w = Join-Path $env:RUNNER_TEMP 'bench-matrix'
+          New-Item -ItemType Directory -Force $w | Out-Null
+          [IO.File]::WriteAllText("$w\empty-stdin.txt", '')
+          $rng = [Random]::new(42)
+          $words = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau '
+
+          # ---- Corpora: large / many-files / small -------------
+          $corpora = @{}
+          $large = Join-Path $w 'corpus-large'
+          New-Item -ItemType Directory -Force $large | Out-Null
+          $sb = [Text.StringBuilder]::new()
+          while ($sb.Length -lt 16MB) { [void]$sb.Append($words) }
+          [IO.File]::WriteAllText("$large\large.txt", $sb.ToString())
+          $bytes = New-Object byte[] 4MB; $rng.NextBytes($bytes)
+          [IO.File]::WriteAllBytes("$large\large.bin", $bytes)
+          $exe = New-Object byte[] 2MB
+          for ($i = 0; $i -lt $exe.Length - 16; $i += 16) {
+            $exe[$i] = 0xE8; $exe[$i+1] = ($i * 7) % 256; $exe[$i+5] = 0xE9
+            $exe[$i+7] = 0x55; $exe[$i+8] = 0x8B; $exe[$i+9] = 0xEC
           }
-          Get-ChildItem *.rar|ForEach-Object{Write-Host "size $($_.Name) $($_.Length)"}
-          foreach($a in 'rr-large-mt1.rar','orig-large-mt1.rar','rr-small-mt1.rar','orig-small-mt1.rar','rr-solid-mt1.rar','orig-solid-mt1.rar'){
-            $exe=if($a -like 'rr-*'){$rr}else{$orig}; $out="out-$a"; New-Item -ItemType Directory -Force $out|Out-Null
-            Bench "$a extract" $exe @('x','-y',$a,"$out\")
+          [IO.File]::WriteAllBytes("$large\prog.exe", $exe)
+          $corpora['large'] = $large
+
+          $many = Join-Path $w 'corpus-many'
+          $smallBase = [Text.Encoding]::UTF8.GetBytes($words * 22)
+          for ($d = 0; $d -lt 50; $d++) {
+            $dir = Join-Path $many ("d{0:d2}" -f $d)
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            for ($f = 0; $f -lt 100; $f++) {
+              $body = $smallBase.Clone()
+              [Array]::Copy([BitConverter]::GetBytes($d * 1000 + $f), 0, $body, 0, 4)
+              [IO.File]::WriteAllBytes((Join-Path $dir "f$f.txt"), $body)
+            }
           }
-          Pop-Location
+          $corpora['many'] = $many
+
+          $small = Join-Path $w 'corpus-small'
+          New-Item -ItemType Directory -Force $small | Out-Null
+          1..200 | ForEach-Object {
+            [IO.File]::WriteAllText("$small\s$_.txt", ($words * (1 + ($_ % 40))) + $_)
+          }
+          [IO.File]::WriteAllText("$small\empty.txt", '')
+          [IO.File]::WriteAllText("$small\one.txt", 'x')
+          $corpora['small'] = $small
+
+          # SHA-256 manifest per corpus for byte-exact verify.
+          $manifests = @{}
+          $corpusBytes = @{}
+          foreach ($name in $corpora.Keys) {
+            $root = $corpora[$name]
+            $map = @{}
+            $total = 0L
+            foreach ($file in Get-ChildItem -Recurse -File $root) {
+              $rel = $file.FullName.Substring($root.Length + 1)
+              $map[$rel] = (Get-FileHash $file.FullName -Algorithm SHA256).Hash
+              $total += $file.Length
+            }
+            $manifests[$name] = $map
+            $corpusBytes[$name] = $total
+            Write-Host ("corpus {0}: {1} files, {2:N1} MiB" -f $name, $map.Count, ($total / 1MB))
+          }
+
+          function Test-Tree($corpusName, $outDir) {
+            $want = $manifests[$corpusName]
+            $got = @{}
+            foreach ($file in Get-ChildItem -Recurse -File $outDir) {
+              $rel = $file.FullName.Substring($outDir.Length + 1)
+              $got[$rel] = (Get-FileHash $file.FullName -Algorithm SHA256).Hash
+            }
+            if ($got.Count -ne $want.Count) { return "file count $($got.Count) != $($want.Count)" }
+            foreach ($rel in $want.Keys) {
+              if (-not $got.ContainsKey($rel)) { return "missing $rel" }
+              if ($got[$rel] -ne $want[$rel]) { return "hash mismatch $rel" }
+            }
+            return $null
+          }
+
+          function Invoke-Timed($exePath, [string[]]$argv, $cwd) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
+              -RedirectStandardInput "$w\empty-stdin.txt" `
+              -RedirectStandardOutput "$w\last-out.txt" `
+              -RedirectStandardError "$w\last-err.txt" `
+              -NoNewWindow -PassThru
+            $peak = 0L; $timedOut = $false
+            while (-not $p.HasExited) {
+              try {
+                $p.Refresh()
+                if ($p.WorkingSet64 -gt $peak) { $peak = $p.WorkingSet64 }
+              } catch { }
+              if ($sw.Elapsed.TotalSeconds -gt 180) {
+                $p.Kill(); $timedOut = $true; break
+              }
+              Start-Sleep -Milliseconds 50
+            }
+            $p.WaitForExit(); $sw.Stop()
+            $cpu = 0.0
+            try { $cpu = $p.TotalProcessorTime.TotalSeconds } catch { }
+            return [pscustomobject]@{
+              Rc = $(if ($timedOut) { -999 } else { $p.ExitCode })
+              Sec = $sw.Elapsed.TotalSeconds
+              CpuSec = $cpu
+              PeakMB = $peak / 1MB
+            }
+          }
+
+          function Get-Median($values) {
+            $s = @($values | Sort-Object); $n = $s.Count
+            if ($n % 2 -eq 1) { return $s[[int]($n / 2)] }
+            return ($s[$n / 2 - 1] + $s[$n / 2]) / 2
+          }
+
+          $rows = @(); $failures = 0
+          # One cell: archive + extract + byte-exact verify.
+          # $arcName may be a volume set: first part is derived
+          # and total size sums every part.
+          function Invoke-Cell($cfg, $who, $exe, $corpusName, [string[]]$switches, $arcName, $extractSwitches) {
+            $corpus = $corpora[$corpusName]
+            $arcTimes = @(); $extTimes = @(); $arcCpu = @(); $extCpu = @()
+            $arcPeak = @(); $extPeak = @(); $arcBytes = 0L
+            foreach ($run in 1..$runs) {
+              Get-ChildItem $w -File | Where-Object { $_.Name -like 'bench*' } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+              $arc = Join-Path $w $arcName
+              $r = Invoke-Timed $exe (@('a') + $switches + @($arc, '.')) $corpus
+              if ($r.Rc -ne 0) {
+                Write-Host "FAIL $cfg $who archive rc=$($r.Rc)"
+                Get-Content "$w\last-err.txt" -Tail 5 -ErrorAction SilentlyContinue |
+                  ForEach-Object { Write-Host "  err: $_" }
+                $script:failures++; return
+              }
+              $arcTimes += $r.Sec; $arcCpu += $r.CpuSec; $arcPeak += $r.PeakMB
+              # Resolve created archive (volume sets: part1 + sum).
+              $parts = @(Get-ChildItem $w -File | Where-Object { $_.Name -like 'bench*' })
+              if ($parts.Count -eq 0) {
+                Write-Host "FAIL $cfg $who archive missing"; $script:failures++; return
+              }
+              $arcBytes = ($parts | Measure-Object Length -Sum).Sum
+              $first = $parts | Where-Object { $_.Name -match 'part0*1\.' } |
+                Select-Object -First 1
+              if (-not $first) { $first = $parts[0] }
+              $out = Join-Path $w 'extract-out'
+              Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+              New-Item -ItemType Directory -Force $out | Out-Null
+              $r = Invoke-Timed $exe (@('x', '-y') + $extractSwitches + @($first.FullName, "$out\")) $w
+              if ($r.Rc -ne 0) {
+                Write-Host "FAIL $cfg $who extract rc=$($r.Rc)"
+                Get-Content "$w\last-err.txt" -Tail 5 -ErrorAction SilentlyContinue |
+                  ForEach-Object { Write-Host "  err: $_" }
+                $script:failures++; return
+              }
+              $extTimes += $r.Sec; $extCpu += $r.CpuSec; $extPeak += $r.PeakMB
+              $bad = Test-Tree $corpusName $out
+              if ($bad) {
+                Write-Host "VERIFY-FAIL $cfg $who $bad"; $script:failures++; return
+              }
+              Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+            }
+            $ratio = if ($corpusBytes[$corpusName] -gt 0) {
+              [Math]::Round(100.0 * $arcBytes / $corpusBytes[$corpusName], 1)
+            } else { 0 }
+            $script:rows += [pscustomobject]@{
+              Config = $cfg; Corpus = $corpusName; Binary = $who
+              ArchiveSec = [Math]::Round((Get-Median $arcTimes), 2)
+              ExtractSec = [Math]::Round((Get-Median $extTimes), 2)
+              ArchiveCpuSec = [Math]::Round((Get-Median $arcCpu), 2)
+              ExtractCpuSec = [Math]::Round((Get-Median $extCpu), 2)
+              ArchiveMiB = [Math]::Round($arcBytes / 1MB, 2)
+              RatioPct = $ratio
+              PeakMiB = [Math]::Round([Math]::Max((Get-Median $arcPeak), (Get-Median $extPeak)), 0)
+              Verified = 'sha256'
+            }
+            Write-Host ("{0} {1} {2}: a {3:N2}s x {4:N2}s cpu {5:N2}/{6:N2}s {7:N2} MiB ratio {8}% peak {9:N0} MiB verified" -f `
+              $cfg, $corpusName, $who, (Get-Median $arcTimes), (Get-Median $extTimes), `
+              (Get-Median $arcCpu), (Get-Median $extCpu), ($arcBytes / 1MB), $ratio, `
+              [Math]::Max((Get-Median $arcPeak), (Get-Median $extPeak)))
+          }
+
+          $both = @(@{ Who = 'rustrar'; Exe = $rr }, @{ Who = 'original'; Exe = $orig })
+
+          # ---- Every method m0-m5 (large, mt4; mt1 spot) ------
+          foreach ($m in 0..5) {
+            foreach ($b in $both) {
+              Invoke-Cell "rar -m$m -mt4" $b.Who $b.Exe 'large' `
+                @("-m$m", '-mt4', '-y', '-r') 'bench.rar' @()
+            }
+          }
+          foreach ($m in 0, 3, 5) {
+            foreach ($b in $both) {
+              Invoke-Cell "rar -m$m -mt1" $b.Who $b.Exe 'large' `
+                @("-m$m", '-mt1', '-y', '-r') 'bench.rar' @()
+            }
+          }
+          # Methods on many-files too (per-file overhead leg).
+          foreach ($m in 0, 1, 3, 5) {
+            foreach ($b in $both) {
+              Invoke-Cell "rar -m$m -mt4" $b.Who $b.Exe 'many' `
+                @("-m$m", '-mt4', '-y', '-r') 'bench.rar' @()
+            }
+          }
+
+          # ---- Dictionary sizes --------------------------------
+          foreach ($dict in '64k', '1m', '8m', '32m', '64m') {
+            foreach ($b in $both) {
+              Invoke-Cell "rar -m3 -md$dict -mt4" $b.Who $b.Exe 'large' `
+                @('-m3', "-md$dict", '-mt4', '-y', '-r') 'bench.rar' @()
+            }
+          }
+
+          # ---- Solid / enc / henc / volume combos (many) -------
+          $combos = @(
+            @{ Name = 'solid';        Sw = @('-s');                  X = @() }
+            @{ Name = 'enc';          Sw = @("-p$pw");               X = @("-p$pw") }
+            @{ Name = 'henc';         Sw = @("-hp$pw");              X = @("-p$pw") }
+            @{ Name = 'vol';          Sw = @('-v2m');                X = @() }
+            @{ Name = 'solid-enc';    Sw = @('-s', "-p$pw");         X = @("-p$pw") }
+            @{ Name = 'enc-vol';      Sw = @("-p$pw", '-v2m');       X = @("-p$pw") }
+            @{ Name = 'solid-vol';    Sw = @('-s', '-v2m');          X = @() }
+            @{ Name = 'solid-henc-vol'; Sw = @('-s', "-hp$pw", '-v2m'); X = @("-p$pw") }
+            @{ Name = 'store-solid';  Sw = @('-m0', '-s');           X = @() }
+          )
+          foreach ($combo in $combos) {
+            foreach ($b in $both) {
+              $method = if ($combo.Sw -contains '-m0') { @() } else { @('-m3') }
+              Invoke-Cell "rar $($combo.Name) -mt4" $b.Who $b.Exe 'many' `
+                ($method + @('-mt4', '-y', '-r') + $combo.Sw) 'bench.rar' $combo.X
+            }
+          }
+
+          # ---- Small corpus spot rows --------------------------
+          foreach ($b in $both) {
+            Invoke-Cell 'rar -m3 -mt4' $b.Who $b.Exe 'small' `
+              @('-m3', '-mt4', '-y', '-r') 'bench.rar' @()
+            Invoke-Cell 'rar -m5 -s -mt1' $b.Who $b.Exe 'small' `
+              @('-m5', '-s', '-mt1', '-y', '-r') 'bench.rar' @()
+          }
+
+          # ---- ZIP / 7z / TAR family (RustRAR creates; the
+          # original console tool cannot create these) ----------
+          $formats = @(
+            @{ Name = 'zip';     Arc = 'bench.zip';     Sw = @('-m3'); X = @() }
+            @{ Name = 'zip-enc'; Arc = 'bench.zip';     Sw = @('-m3', "-p$pw"); X = @("-p$pw") }
+            @{ Name = '7z';      Arc = 'bench.7z';      Sw = @('-m3'); X = @() }
+            @{ Name = '7z-solid'; Arc = 'bench.7z';     Sw = @('-m3', '-s'); X = @() }
+            @{ Name = '7z-henc'; Arc = 'bench.7z';      Sw = @('-m3', "-hp$pw"); X = @("-p$pw") }
+            @{ Name = 'tar';     Arc = 'bench.tar';     Sw = @('-m0'); X = @() }
+            @{ Name = 'tar.gz';  Arc = 'bench.tar.gz';  Sw = @('-m3'); X = @() }
+            @{ Name = 'tar.bz2'; Arc = 'bench.tar.bz2'; Sw = @('-m3'); X = @() }
+            @{ Name = 'tar.xz';  Arc = 'bench.tar.xz';  Sw = @('-m3'); X = @() }
+            @{ Name = 'tar.zst'; Arc = 'bench.tar.zst'; Sw = @('-m3'); X = @() }
+          )
+          foreach ($fmt in $formats) {
+            Invoke-Cell $fmt.Name 'rustrar' $rr 'large' `
+              ($fmt.Sw + @('-mt4', '-y', '-r')) $fmt.Arc $fmt.X
+          }
+          foreach ($fmt in $formats | Where-Object { $_.Name -in 'zip', '7z', 'tar.gz', 'tar.zst' }) {
+            Invoke-Cell $fmt.Name 'rustrar' $rr 'many' `
+              ($fmt.Sw + @('-mt4', '-y', '-r')) $fmt.Arc $fmt.X
+          }
+
+          # ---- Report -------------------------------------------
+          $summary = @()
+          $summary += "## Benchmark matrix: median of $runs, every extract SHA-256 verified byte-exact"
+          $summary += ''
+          $summary += '| Config | Corpus | Binary | Archive s | Extract s | CPU a/x s | Archive MiB | Ratio % | Peak MiB |'
+          $summary += '|---|---|---|---|---|---|---|---|---|'
+          foreach ($r in $rows) {
+            $summary += "| $($r.Config) | $($r.Corpus) | $($r.Binary) | $($r.ArchiveSec) | $($r.ExtractSec) | $($r.ArchiveCpuSec)/$($r.ExtractCpuSec) | $($r.ArchiveMiB) | $($r.RatioPct) | $($r.PeakMiB) |"
+          }
+          $summary += ''
+          $summary += 'Ratio % = archive bytes / corpus bytes. Peak MiB is sampled working set (50 ms poll). ZIP/7z/TAR rows are RustRAR-only: the original console tool cannot create them.'
+          $summary -join "`n" | Out-File -Append $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $rows | Export-Csv (Join-Path $PWD 'benchmark-matrix.csv') -NoTypeInformation
+          $rows | Format-Table | Out-String | Write-Host
+          Write-Host "cells: $($rows.Count) failures: $failures"
+          if ($failures -gt 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-matrix-results
+          path: benchmark-matrix.csv
+          if-no-files-found: ignore

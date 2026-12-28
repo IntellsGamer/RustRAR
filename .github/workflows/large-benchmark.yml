@@ -3,11 +3,12 @@ name: large-benchmark
 # compressible, big random, exe-like, audio-like, 5000 small
 # files in nested dirs) archived and extracted by RustRAR and
 # by the original archiver (choco, black-box only), -mt1/-mt4,
-# solid and non-solid, median of N runs. Best (-m5) archive
-# creation rows run once per cell (archive only, no extract):
-# median-of-N Best on this corpus would blow the job timeout.
-# Reports time, MB/s,
-# archive size and sampled peak working set. Manual only: this
+# solid and non-solid, median of N runs. Best (-m5) rows run
+# once per cell: median-of-N Best on this corpus would blow
+# the job timeout. Other methods (m0/m1/m2/m4) run once,
+# -mt4 non-solid. Every extract is SHA-256 verified byte-exact
+# against the corpus manifest. Reports time, CPU time, MB/s,
+# archive size, ratio and sampled peak working set. Manual only: this
 # is deliberately too heavy for push CI.
 # The original's name is built dynamically below, matching the
 # branding guard convention in build.yml.
@@ -163,6 +164,13 @@ jobs:
             $corpusFiles.Count, $corpusMB, $genSw.Elapsed.TotalSeconds)
           Get-PSDrive -Name $w.Substring(0, 1) |
             ForEach-Object { Write-Host ("free disk: {0:N1} GiB" -f ($_.Free / 1GB)) }
+          # SHA-256 manifest for byte-exact extract verification.
+          $manifest = @{}
+          foreach ($file in $corpusFiles) {
+            $rel = $file.FullName.Substring($corpus.Length + 1)
+            $manifest[$rel] = (Get-FileHash $file.FullName -Algorithm SHA256).Hash
+          }
+          Write-Host "manifest: $($manifest.Count) files hashed"
 
           # ---- Timed process helper with peak-memory sampling --
           function Invoke-Timed($exePath, [string[]]$argv, $cwd, $native) {
@@ -186,9 +194,12 @@ jobs:
             }
             $p.WaitForExit()
             $sw.Stop()
+            $cpu = 0.0
+            try { $cpu = $p.TotalProcessorTime.TotalSeconds } catch { }
             return [pscustomobject]@{
               Rc = $(if ($timedOut) { -999 } else { $p.ExitCode })
               Sec = $sw.Elapsed.TotalSeconds
+              CpuSec = $cpu
               PeakMB = $peak / 1MB
             }
           }
@@ -214,19 +225,22 @@ jobs:
           $rows = @()
           $failures = 0
           foreach ($fmt in $formats) {
-           foreach ($method in '-m3', '-m5') {
+           foreach ($method in '-m0', '-m1', '-m2', '-m3', '-m4', '-m5') {
             foreach ($mt in '-mt1', '-mt4') {
               foreach ($solid in $false, $true) {
+                # Full grid only for Normal/Best; other methods
+                # once at -mt4 non-solid (timeout discipline).
+                if ($method -notin '-m3', '-m5' -and ($mt -ne '-mt4' -or $solid)) { continue }
                 $cfg = "$($fmt.Name) $method $mt $(if ($solid) { 'solid' } else { 'non-solid' })"
                 $switches = @($method, $mt, '-y', '-r') + $fmt.Switches
                 if ($solid) { $switches += '-s' }
-                # Best rows: archive creation only, one timed run.
-                $phases = if ($method -eq '-m5') { @('archive') } else { @('archive', 'extract') }
-                $effRuns = if ($method -eq '-m5') { 1 } else { $runs }
+                $phases = @('archive', 'extract')
+                $effRuns = if ($method -eq '-m3') { $runs } else { 1 }
                 $archives = @{}
                 foreach ($phase in $phases) {
                   $times = @{ rustrar = @(); original = @() }
                   $peaks = @{ rustrar = @(); original = @() }
+                  $cpus = @{ rustrar = @(); original = @() }
                   foreach ($run in 1..$effRuns) {
                     $order = if ($run % 2 -eq 1) { 'rustrar', 'original' }
                              else { 'original', 'rustrar' }
@@ -248,11 +262,23 @@ jobs:
                         $native = ($who -eq 'rustrar') -and ($env:NATIVE_DECODE -eq 'true')
                         $r = Invoke-Timed $exe @('x', '-y', $arc, "$out\") $w $native
                         if ($r.Rc -eq 0) {
+                          # Byte-exact: every extracted file's
+                          # SHA-256 must match the corpus manifest.
                           $got = Get-ChildItem -Recurse -File $out
-                          $gotBytes = ($got | Measure-Object Length -Sum).Sum
-                          if ($got.Count -ne $corpusFiles.Count -or
-                              $gotBytes -ne $corpusBytes) {
-                            Write-Host "VERIFY-FAIL $cfg $who files=$($got.Count) bytes=$gotBytes"
+                          $bad = $null
+                          if ($got.Count -ne $manifest.Count) {
+                            $bad = "file count $($got.Count) != $($manifest.Count)"
+                          } else {
+                            foreach ($file in $got) {
+                              $rel = $file.FullName.Substring($out.Length + 1)
+                              if (-not $manifest.ContainsKey($rel)) { $bad = "extra $rel"; break }
+                              if ((Get-FileHash $file.FullName -Algorithm SHA256).Hash -ne $manifest[$rel]) {
+                                $bad = "hash mismatch $rel"; break
+                              }
+                            }
+                          }
+                          if ($bad) {
+                            Write-Host "VERIFY-FAIL $cfg $who $bad"
                             $r.Rc = -1
                           }
                         }
@@ -266,8 +292,9 @@ jobs:
                       } else {
                         $times[$who] += $r.Sec
                         $peaks[$who] += $r.PeakMB
-                        Write-Host ("{0} {1} {2} run{3}: {4:N2}s peak {5:N0} MiB" -f `
-                          $cfg, $phase, $who, $run, $r.Sec, $r.PeakMB)
+                        $cpus[$who] += $r.CpuSec
+                        Write-Host ("{0} {1} {2} run{3}: {4:N2}s cpu {5:N2}s peak {6:N0} MiB" -f `
+                          $cfg, $phase, $who, $run, $r.Sec, $r.CpuSec, $r.PeakMB)
                       }
                     }
                   }
@@ -281,9 +308,12 @@ jobs:
                       Config = $cfg; Phase = $phase; Binary = $who
                       MedianSec = [Math]::Round($median, 2)
                       MinSec = [Math]::Round(($times[$who] | Measure-Object -Minimum).Minimum, 2)
+                      CpuSec = [Math]::Round((Get-Median $cpus[$who]), 2)
                       MBps = [Math]::Round($corpusMB / $median, 1)
                       ArchiveMiB = [Math]::Round($arcMB, 1)
+                      RatioPct = [Math]::Round(100.0 * $arcMB / $corpusMB, 1)
                       PeakMiB = [Math]::Round((Get-Median $peaks[$who]), 0)
+                      Verified = $(if ($phase -eq 'extract') { 'sha256' } else { '' })
                     }
                   }
                 }
@@ -299,15 +329,15 @@ jobs:
 
           # ---- Report -------------------------------------------
           $summary = @()
-          $summary += "## Large benchmark: $($corpusFiles.Count) files, $([Math]::Round($corpusMB, 1)) MiB corpus, median of $runs (-m5 archive rows: single run)"
+          $summary += "## Large benchmark: $($corpusFiles.Count) files, $([Math]::Round($corpusMB, 1)) MiB corpus, median of $runs for -m3 (other methods single run), extracts SHA-256 verified"
           $summary += ''
-          $summary += '| Config | Phase | Binary | Median s | Min s | MiB/s | Archive MiB | Peak MiB |'
-          $summary += '|---|---|---|---|---|---|---|---|'
+          $summary += '| Config | Phase | Binary | Median s | Min s | CPU s | MiB/s | Archive MiB | Ratio % | Peak MiB |'
+          $summary += '|---|---|---|---|---|---|---|---|---|---|'
           foreach ($r in $rows) {
-            $summary += "| $($r.Config) | $($r.Phase) | $($r.Binary) | $($r.MedianSec) | $($r.MinSec) | $($r.MBps) | $($r.ArchiveMiB) | $($r.PeakMiB) |"
+            $summary += "| $($r.Config) | $($r.Phase) | $($r.Binary) | $($r.MedianSec) | $($r.MinSec) | $($r.CpuSec) | $($r.MBps) | $($r.ArchiveMiB) | $($r.RatioPct) | $($r.PeakMiB) |"
           }
           $summary += ''
-          $summary += 'Peak MiB is sampled working set (100 ms poll), median across runs; treat as approximate.'
+          $summary += 'Ratio % = archive / corpus. Peak MiB is sampled working set (100 ms poll), median across runs; treat as approximate. CPU s is total processor time (all threads).'
           $summary -join "`n" | Out-File -Append $env:GITHUB_STEP_SUMMARY -Encoding utf8
           $rows | Export-Csv (Join-Path $PWD 'large-benchmark.csv') -NoTypeInformation
           $rows | Format-Table | Out-String | Write-Host
