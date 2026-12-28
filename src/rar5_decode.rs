@@ -3070,7 +3070,8 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
             3 => {
                 let flags = read_vint(extra, &mut rp)
                     .ok_or_else(|| corrupt("time record flags"))?;
-                let unix = flags & 0x08 != 0;
+                let count = (flags & 0x07).count_ones() as usize;
+                let unix = rec_end - rp == count * 4;
                 let mut take = |bit: u64, rp: &mut usize| -> io::Result<i64> {
                     if flags & bit == 0 {
                         return Ok(0);

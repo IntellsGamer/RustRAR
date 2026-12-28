@@ -307,6 +307,10 @@ jobs:
 
           # ---- Process helper: timed, stdin closed, captured ----
           function Invoke-Tool($exePath, [string[]]$argv, $cwd, $native) {
+            # Start-Process joins ArgumentList unquoted; quote
+            # args with spaces (long-path segment input).
+            $argv = @($argv | ForEach-Object {
+              if ($_ -match '\s' -and $_ -notmatch '^"') { '"' + $_ + '"' } else { $_ } })
             $outLog = Join-Path $w 'last-stdout.txt'
             $errLog = Join-Path $w 'last-stderr.txt'
             $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1164,6 +1168,8 @@ jobs:
           # stateful cases compare outcome class between the
           # creators and then byte-diff both extractions.
           function Invoke-ToolFiles($exePath, [string[]]$argv, $cwd, $stdinPath, $stdoutPath) {
+            $argv = @($argv | ForEach-Object {
+              if ($_ -match '\s' -and $_ -notmatch '^"') { '"' + $_ + '"' } else { $_ } })
             $errLog = Join-Path $w 'wild-stderr.txt'
             try {
               $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
@@ -1289,15 +1295,14 @@ jobs:
             if ($hugeMade[$who].Arc) {
               $l1 = Invoke-Tool $orig @('l', $hugeMade[$who].Arc) $w $false
               $l2 = Invoke-Tool $rr @('l', $hugeMade[$who].Arc) $w $true
-              # Both listings truncate a huge comment the same
-              # way (end marker absent in both in run o7):
-              # parity is agreement + start marker shown, not
-              # forcing the end marker into either listing.
+              # Original shows the full comment on its own
+              # archive; it truncates ours (packed CMT size).
+              # Native must show the full comment either way.
               $origEnd = [bool]($l1.Log -match 'COMMENT-END')
               $natEnd = [bool]($l2.Log -match 'COMMENT-END')
               $shown = ($l1.Log -match 'COMMENT-START') -and
-                ($l2.Log -match 'COMMENT-START') -and
-                ($origEnd -eq $natEnd)
+                ($l2.Log -match 'COMMENT-START') -and $natEnd -and
+                ($who -ne 'orig' -or $origEnd)
               Add-Scenario "wild-huge-comment-list-$who" $shown `
                 "origRc=$($l1.Rc) nativeRc=$($l2.Rc) origEnd=$origEnd nativeEnd=$natEnd agree=$shown" `
                 @($l1.Log, $l2.Log)
@@ -1517,13 +1522,18 @@ jobs:
               "createRc=$($made.Rc) bytesSame=$same $($x.Detail)" `
               (@($made.Log) + $(if ($x) { $x.Logs } else { @() }))
           }
+          # Own archive: the rar5-m3 fixture may be overwritten
+          # by later legs (entries: random.bin only in o11).
+          $stdoutArc = Join-Path $scen 'wild-stdout-src.rar'
+          [void](Invoke-Tool $orig @('a', '-y', '-m3', $stdoutArc,
+            'text.txt') $corpus $false)
           foreach ($who in 'orig', 'rr') {
             $exe = if ($who -eq 'orig') { $orig } else { $rr }
             $outFile = Join-Path $scen "wild-stdout-$who.bin"
             # p = print entry to stdout (x -so with a mask
             # produced no data from either binary in o8).
             $r = Invoke-ToolFiles $exe @('p', '-idcq',
-              $plainArc, 'text.txt') $w "$w\empty-stdin.txt" $outFile
+              $stdoutArc, 'text.txt') $w "$w\empty-stdin.txt" $outFile
             $same = (Test-Path $outFile) -and
               ((Get-FileHash $outFile).Hash -eq
                (Get-FileHash "$corpus\text.txt").Hash)

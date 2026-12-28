@@ -6215,24 +6215,13 @@ fn list(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return with_archive(path, list);
     }
-    // Original `l` shows the archive comment before the
-    // entries, truncated for huge comments (147 KiB comment:
-    // end marker absent in original listing, oracle
-    // wild-huge-comment-list-rr). Cap ours the same way;
-    // full comment stays available via `c` / info.
+    // Original `l` shows the full archive comment before
+    // the entries (147 KiB comment end marker present in
+    // original listing, oracle wild-huge-comment-list-orig).
     if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
         if let Ok(Some(text)) = get_comment(path) {
             if !text.is_empty() {
-                const LIST_COMMENT_CAP: usize = 64 * 1024;
-                if text.len() > LIST_COMMENT_CAP {
-                    let mut end = LIST_COMMENT_CAP;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    println!("{}", &text[..end]);
-                } else {
-                    println!("{text}");
-                }
+                println!("{text}");
             }
         }
     }
@@ -18332,7 +18321,8 @@ fn rar5_scan_metadata(
                         // Time record: flags, then m/c/a values.
                         let parsed = (|| -> Option<(i64, i64, i64)> {
                             let flags = read_vint(extra, &mut rp)?;
-                            let unix = flags & 0x08 != 0;
+                            let count = (flags & 0x07).count_ones() as usize;
+                            let unix = rec_end - rp == count * 4;
                             let mut take = |bit: u64| -> Option<i64> {
                                 if flags & bit == 0 {
                                     return Some(0);
@@ -18478,7 +18468,8 @@ fn rar5_entry_times(path: &Path) -> HashMap<String, (i64, i64, i64)> {
                         // seconds, or u64 FILETIME without bit3.
                         let parsed = (|| -> Option<(i64, i64, i64)> {
                             let flags = read_vint(extra, &mut rp)?;
-                            let unix = flags & 0x08 != 0;
+                            let count = (flags & 0x07).count_ones() as usize;
+                            let unix = rec_end - rp == count * 4;
                             let mut take = |bit: u64| -> Option<i64> {
                                 if flags & bit == 0 {
                                     return Some(0);
