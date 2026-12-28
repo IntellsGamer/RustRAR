@@ -161,11 +161,13 @@ impl EncoderState {
     }
 }
 
-/// Segment size judged independently for filtering.
-const FILTER_SEGMENT: usize = 256 * 1024;
+/// Segment size judged independently for filtering. 64 KiB
+/// granularity: a 256 KiB grid diluted mixed regions (exe
+/// inside text) and let one bad region veto good ones.
+const FILTER_SEGMENT: usize = 64 * 1024;
 /// Segments smaller than this are never filtered (record and
 /// table overhead cannot pay off reliably).
-const FILTER_MIN_SEGMENT: usize = 128 * 1024;
+const FILTER_MIN_SEGMENT: usize = 64 * 1024;
 /// Decoder cancels filter blocks longer than this; segments are
 /// far below it.
 const FILTER_MAX_BLOCK: usize = 0x40_0000;
@@ -388,7 +390,13 @@ fn filter_plan(chunk: &[u8], file_offset: u64) -> Option<(Vec<u8>, Vec<FilterSeg
         let mut segments = Vec::new();
         for (start, len, kind, bytes) in judged {
             transformed[start..start + len].copy_from_slice(&bytes);
-            segments.push(FilterSegment { start, len, kind });
+            // Merge adjacent same-kind segments into one record.
+            match segments.last_mut() {
+                Some(last) if last.kind == kind && last.start + last.len == start => {
+                    last.len += len;
+                }
+                _ => segments.push(FilterSegment { start, len, kind }),
+            }
         }
         Some((transformed, segments))
     }
@@ -948,8 +956,11 @@ fn history_cap(method: u64, window: usize) -> usize {
 /// a quarter of the block length (plus the fast-method floor).
 fn history_index_cap(method: u64, data_len: usize) -> usize {
     let base = match method {
-        5 => 1024 * 1024,
-        4 => 256 * 1024,
+        // 1M re-insertions per block cost more time than the
+        // sampled-alignment size loss; 256k over 8 MiB is
+        // step 32, repeat-dist still exact.
+        5 => 256 * 1024,
+        4 => 128 * 1024,
         _ => HISTORY_INDEX_CAP,
     };
     if method >= 4 {
@@ -1181,9 +1192,15 @@ impl<'a> MatchFinder<'a> {
                         break;
                     }
                     if self.nice_len >= 128 {
-                        if len >= 32 {
+                        // Price parse ranks the found match; walking
+                        // 1024 deep past a decent match was the
+                        // dominant Best cost on text (best len 4-15
+                        // never shrank the budget).
+                        if len >= 16 {
+                            limit = limit.min(128);
+                        } else if len >= 8 {
                             limit = limit.min(256);
-                        } else if len >= 16 {
+                        } else if len >= 4 {
                             limit = limit.min(512);
                         }
                     } else if len >= 8 {
@@ -1256,14 +1273,17 @@ fn literal_costs(data: &[u8]) -> [u32; 256] {
 }
 
 fn match_cost_milli(len: usize, dist: usize) -> u32 {
+    // Symbol estimates closer to real Huffman lengths on text
+    // (~6-9 bits main + dist slot); the old flat 10 biased the
+    // parse against matches. Extra bits are exact.
     let encoder_len = len - length_bonus(dist);
     let (_, len_extra, _) = length_slot(encoder_len);
     let (_, dist_extra, _) = distance_slot(dist);
-    (10 + len_extra + dist_extra) * 256
+    (8 + len_extra + dist_extra) * 256
 }
 
 fn repeat_cost_milli(len: usize) -> u32 {
-    (5 + length_slot(len).1) * 256
+    (4 + length_slot(len).1) * 256
 }
 
 /// One candidate action in the Best parse, with the decoder
@@ -1463,22 +1483,52 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
             }
         }};
     }
+    // Candidate cache: deferral evaluates pos+1/pos+2, and a
+    // literal step lands exactly there with unchanged repeat
+    // state. Re-searching those positions from scratch tripled
+    // Best cost (three chain walks per byte on literal runs).
+    let mut cached: Option<(usize, ParseAction)> = None;
+    // Incompressible bail: when a 64 KiB window yields almost
+    // no match bytes, full Best search per byte is pure waste
+    // (random data). Drop to a shallow chain and no deferral
+    // for the next window, then re-probe at full depth.
+    let mut window_start = pos;
+    let mut window_match_bytes = 0usize;
+    let mut shallow_until = 0usize;
     while pos < end {
         insert_ahead!(pos + 2);
-        let (candidates, count) = parse_candidates(
-            segment,
-            &finder,
-            &head3,
-            &prev3,
-            &lit_costs,
-            window,
-            pos,
-            state.old_dist,
-            state.last_len,
-        );
-        let action = best_action(&candidates, count);
+        if pos - window_start >= 65_536 {
+            if window_match_bytes * 32 < pos - window_start {
+                shallow_until = pos + 65_536;
+            }
+            window_start = pos;
+            window_match_bytes = 0;
+        }
+        let shallow = pos < shallow_until;
+        finder.chain_limit = if shallow { 16 } else { 1024 };
+        let action = match cached {
+            Some((cached_pos, cached_action)) if cached_pos == pos && !shallow => {
+                cached = None;
+                cached_action
+            }
+            _ => {
+                cached = None;
+                let (candidates, count) = parse_candidates(
+                    segment,
+                    &finder,
+                    &head3,
+                    &prev3,
+                    &lit_costs,
+                    window,
+                    pos,
+                    state.old_dist,
+                    state.last_len,
+                );
+                best_action(&candidates, count)
+            }
+        };
         let is_literal = matches!(action.token, Token::Literal(_));
-        if !is_literal && action.len < 64 {
+        if !is_literal && action.len < 64 && !shallow {
             // Deferral options: one or two literals, then the
             // best action there (repeat state is unchanged by
             // literals). Compare cost per covered byte with a
@@ -1500,6 +1550,9 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
                     state.last_len,
                 );
                 let next = best_action(&next_candidates, next_count);
+                if skip == 1 {
+                    cached = Some((pos + 1, next));
+                }
                 let lit_cost: u32 = (0..skip)
                     .map(|i| lit_costs[segment.byte(pos + i) as usize])
                     .sum();
@@ -1519,6 +1572,10 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
             }
         }
         tokens.push(action.token);
+        if !is_literal {
+            window_match_bytes += action.len;
+            cached = None;
+        }
         state.old_dist = action.old_dist;
         state.last_len = action.last_len;
         insert_ahead!(pos + action.len);
@@ -2048,6 +2105,14 @@ fn write_block<W: Write>(
         None
     };
     match plan {
+        // Best trusts the plan's clear-win gate (as the parallel
+        // path does): trial-encoding both forms tokenized every
+        // filtered chunk twice at the most expensive method.
+        Some((transformed, segments)) if method >= 5 => {
+            let block = encode(&transformed, Some(&segments), state);
+            writer.write_all(&block)?;
+            Ok((block.len() as u64, Some(transformed)))
+        }
         Some((transformed, segments)) => {
             // Light trial states: history is passed separately,
             // cloning it per trial was pure memcpy.
@@ -2257,9 +2322,9 @@ mod tests {
         assert_eq!(history_cap(5, 128 * 1024), 128 * 1024);
         // Best indexes far more history than the old flat
         // 2,048 cap on a full block, but tiny blocks stay cheap.
-        assert_eq!(history_index_cap(5, 4 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(history_index_cap(5, 4 * 1024 * 1024), 256 * 1024);
         assert_eq!(history_index_cap(5, 100), HISTORY_INDEX_CAP);
-        assert_eq!(history_index_cap(4, 4 * 1024 * 1024), 256 * 1024);
+        assert_eq!(history_index_cap(4, 4 * 1024 * 1024), 128 * 1024);
         assert_eq!(history_index_cap(3, 4 * 1024 * 1024), HISTORY_INDEX_CAP);
         // Effective tail spans chunk boundaries oldest-first.
         let a: &[u8] = b"abcdef";
