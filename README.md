@@ -49,6 +49,10 @@ loses.
 
 ## Download
 
+> ⚠️ **Warning: versions older than 10.8.6 are unstable — do not use
+> them.** They contain known bugs that are fixed in current releases.
+> Only the latest release is supported; always download that one.
+
 <div align="center">
 
 | | |
@@ -108,9 +112,10 @@ current matrix is **72 cells, 0 failures**.
 ### Small and many-file corpora
 
 Large = 22 MiB mixed corpus, many = 5,000 small files, small = 202
-tiny files. Archive / extract seconds, archive size, peak memory.
+tiny files. Times are in seconds — **lower is better** (faster).
+Size is the resulting archive size — smaller is better.
 
-| Test | RustRAR archive | Original archive | RustRAR extract | Original extract | Size (RustRAR / original) | Peak MiB (RustRAR / original) |
+| Test | Archive time, RustRAR (s, lower = faster) | Archive time, original (s) | Extract time, RustRAR (s, lower = faster) | Extract time, original (s) | Archive size (RustRAR / original) | Peak memory MiB (RustRAR / original) |
 |---|---:|---:|---:|---:|---:|---:|
 | RAR Normal `-m3 -mt4`, large | **0.40 s** | 0.52 s | 0.12 s | 0.12 s | **4.00 / 4.03 MiB** | **39 / 302** |
 | RAR Normal `-m3 -mt1`, large | **0.64 s** | 0.81 s | **0.12 s** | 0.13 s | **4.00 / 4.03 MiB** | **64 / 301** |
@@ -133,9 +138,10 @@ many-file corpora, at a fraction of the peak memory.
 ### Large corpus (~550 MiB)
 
 200 MiB text + 150 MiB random + 50 MiB exe-like + 50 MiB PCM + 5,000
-small files, median seconds. Archive size in MiB.
+small files. Times are median seconds — **lower is better** (faster).
+Size is the resulting archive size — smaller is better.
 
-| Test | RustRAR | Original | Size (RustRAR / original) |
+| Test | Time, RustRAR (s, lower = faster) | Time, original (s) | Archive size (RustRAR / original) |
 |---|---:|---:|---:|
 | Normal archive, 1 thread | **19.91 s** | 40.47 s | 174.6 / **154.5 MiB** |
 | Normal archive solid, 1 thread | **20.39 s** | 44.21 s | 174.2 / **154.4 MiB** |

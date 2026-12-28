@@ -192,7 +192,7 @@ mod imp {
             }
         }
         fn item_on(self) -> bool {
-            // Original defaults (REA 7.30): Test and Convert
+            // Original defaults (7.30): Test and Convert
             // default OFF; Add to ZIP is our opt-in extra (the
             // original shows one "Add to <name>" item).
             if matches!(self, Kind::AddToZip | Kind::Test | Kind::Convert) {
@@ -203,7 +203,7 @@ mod imp {
         }
     }
 
-    // Original menu order (REA 7.30): open group, archiving
+    // Original menu order (7.30): open group, archiving
     // group, extraction group, test/convert group.
     const SUBCOMMANDS: [Kind; 12] = [
         Kind::Open,
@@ -338,7 +338,7 @@ mod imp {
     /// wildcards ("*", "*.rar", "backup*") matched against the
     /// file name, case-insensitive, like the original.
     fn always_archiving_for(path: &std::path::Path) -> bool {
-        // Original default masks: "*.iso" (REA 7.30). An
+        // Original default masks: "*.iso" (7.30). An
         // explicitly empty setting means no override; absent
         // setting falls back to the original default. The
         // settings writer always writes the value, seeding

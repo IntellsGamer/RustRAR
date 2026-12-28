@@ -34,8 +34,8 @@
 //!   compressed comments in those generations.
 //! - AV authenticity verification (blocks skipped).
 //!
-//! Oracle status: confirmed against original-created
-//! RAR4 fixtures in the CI oracle matrix (442 pass /
+//! Interop status: confirmed against original-created
+//! RAR4 fixtures in the CI interop matrix (442 pass /
 //! 0 fail / 24 documented skips at 10.8.6, both
 //! directions). Proven byte-exact there: block framing
 //! bits (PPMd bit, table reset bit), table-length
@@ -52,13 +52,13 @@
 //! volume PPMd). PPMd bit-exactness is proven on those
 //! fixtures, not merely self-consistent.
 //!
-//! Remaining coverage boundaries (not oracle-proven):
+//! Remaining coverage boundaries (not interop-proven):
 //! custom VM bytecode programs (unit-tested only; the
 //! original emits standard programs, so no
 //! original-created custom-opcode fixture exists),
 //! Itanium filter fixture, PPMd memory-exhaustion
 //! restart accounting (approximate), and the
-//! unsupported generations above. Inline ORACLE-CONFIRM
+//! unsupported generations above. Inline UNVERIFIED
 //! markers remain at sites whose exact sub-case is
 //! narrower than the fixtures exercised; a mismatch
 //! surfaces as a CRC failure, never silent wrong bytes
@@ -379,7 +379,7 @@ fn parse_ext_time(d: &[u8], ftime_dos: u32) -> io::Result<(Option<u32>, usize)> 
 /// sampled from the running digest every 16384 rounds;
 /// the key is the first 16 bytes of the final digest with
 /// each 4-byte word byte-reversed (little-endian u32 words).
-/// Oracle-verified 2026-12-27 against original-created
+/// Interop-verified 2026-12-27 against original-created
 /// enc/henc fixtures (all 208 henc blocks decrypt, file
 /// plaintext identical across both fixtures).
 fn rar4_keys(password: &str, salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
@@ -499,7 +499,7 @@ struct BitStream<'r> {
     /// refilling byte-by-byte through `dyn Read` cost one
     /// syscall per packed byte on the file-backed portion
     /// reader, which dominated RAR4 decode of large
-    /// literal-heavy entries (the oracle bench archives).
+    /// literal-heavy entries (the interop bench archives).
     buf: Vec<u8>,
     buf_pos: usize,
     buf_len: usize,
@@ -722,7 +722,7 @@ struct Tables {
 }
 
 /// Length slot inverse: (extra bits, base length).
-/// ORACLE-CONFIRM slot formula.
+/// UNVERIFIED slot formula.
 fn length_slot_decode(slot: usize) -> (u32, usize) {
     if slot < 8 {
         (0, slot + 2)
@@ -736,7 +736,7 @@ fn length_slot_decode(slot: usize) -> (u32, usize) {
 /// Extra bits grow every two slots up to slot 35
 /// (16 bits, base 196609), then stay capped at 16:
 /// slots 36+ are consecutive 65536-wide ranges from
-/// base 262145. Oracle-verified on the rar4-audio-m5
+/// base 262145. Interop-verified on the rar4-audio-m5
 /// fixture (slots 36-47, CRC-exact); slots 48-59 use
 /// the same stepping by extrapolation.
 fn distance_slot_decode(slot: usize) -> (u32, usize) {
@@ -751,7 +751,7 @@ fn distance_slot_decode(slot: usize) -> (u32, usize) {
 }
 
 /// Extra length granted to far matches.
-/// ORACLE-CONFIRM thresholds.
+/// UNVERIFIED thresholds.
 fn length_bonus(dist: usize) -> usize {
     (dist >= 0x2000) as usize + (dist >= 0x40000) as usize
 }
@@ -859,7 +859,7 @@ fn parse_tables(br: &mut BitStream, old_lengths: &mut [u8; TABLE_SIZE]) -> io::R
 // transforms; any other program runs on the bounded
 // bytecode interpreter below. Every layout constant is
 // from public format descriptions and marked
-// ORACLE-CONFIRM until original-created filtered
+// UNVERIFIED until original-created filtered
 // fixtures byte-diff clean. A wrong transform surfaces
 // as an entry CRC failure, never silently accepted.
 
@@ -892,7 +892,7 @@ struct VmFilterInstance {
 }
 
 /// Standard program fingerprints: (bytecode length,
-/// CRC32 of the whole bytecode). ORACLE-CONFIRM.
+/// CRC32 of the whole bytecode). UNVERIFIED.
 fn identify_standard_filter(code: &[u8]) -> Option<StandardFilter> {
     if code.is_empty() {
         return None;
@@ -948,7 +948,7 @@ impl SliceBits<'_> {
 /// RarVM variable-width integer: the top two bits select
 /// a 4/8/16/32-bit value; the 8-bit form has a sub-case
 /// sign-extending a small negative byte when the middle
-/// bits are zero. ORACLE-CONFIRM exact sub-case.
+/// bits are zero. UNVERIFIED exact sub-case.
 fn read_vm_data(bits: &mut SliceBits) -> io::Result<u32> {
     match bits.read(2)? {
         0 => bits.read(4),
@@ -981,7 +981,7 @@ fn filter_decode(
             }
             Ok(delta_decode(data, channels))
         }
-        // ORACLE-CONFIRM: file offset arrives in r6.
+        // UNVERIFIED: file offset arrives in r6.
         StandardFilter::E8 => Ok(e8_decode(data, regs[6] as u64, false)),
         StandardFilter::E8E9 => Ok(e8_decode(data, regs[6] as u64, true)),
         StandardFilter::Rgb => rgb_decode(data, regs[0]),
@@ -993,7 +993,7 @@ fn filter_decode(
 /// Inverse delta transform: channel planes of
 /// (previous - current) differences, interleaved back.
 /// Same plane form as the RAR5 delta filter.
-/// ORACLE-CONFIRM sign/plane order for RAR4.
+/// UNVERIFIED sign/plane order for RAR4.
 fn delta_decode(data: &[u8], channels: usize) -> Vec<u8> {
     if channels == 0 {
         return data.to_vec();
@@ -1055,7 +1055,7 @@ fn e8_decode(data: &[u8], offset: u64, extended: bool) -> Vec<u8> {
 /// absolute difference from left+upper-upper-left);
 /// the stored byte is added to the prediction. Red and
 /// blue were stored as differences from green, so green
-/// is added back afterwards. ORACLE-CONFIRM width
+/// is added back afterwards. UNVERIFIED width
 /// register, predictor tie-breaking, first-row handling.
 fn rgb_decode(data: &[u8], width_reg: u32) -> io::Result<Vec<u8>> {
     if width_reg < 3 {
@@ -1105,7 +1105,7 @@ fn rgb_decode(data: &[u8], width_reg: u32) -> io::Result<Vec<u8>> {
 /// sample = predicted - stored delta byte; coefficients
 /// adapt every 32 samples toward the smallest of 11
 /// accumulated absolute-difference buckets, clamped
-/// asymmetrically to [-17, 16]. ORACLE-CONFIRM every
+/// asymmetrically to [-17, 16]. UNVERIFIED every
 /// constant, the shared channel-delta update, and
 /// whether VM audio state resets per segment.
 fn audio_decode(data: &[u8], channels_reg: u32) -> io::Result<Vec<u8>> {
@@ -1192,7 +1192,7 @@ fn audio_decode(data: &[u8], channels_reg: u32) -> io::Result<Vec<u8>> {
 /// op type is 5 (branch) the encoder made the 20-bit
 /// target absolute; convert it back relative to the
 /// bundle position. File offset is r6 >> 4 (bundles).
-/// ORACLE-CONFIRM slot bit layout and target field.
+/// UNVERIFIED slot bit layout and target field.
 fn itanium_decode(data: &[u8], offset_reg: u32, _segment_offset: u64) -> Vec<u8> {
     let mut out = data.to_vec();
     if out.len() < 21 {
@@ -1232,7 +1232,7 @@ fn itanium_decode(data: &[u8], offset_reg: u32, _segment_offset: u64) -> Vec<u8>
 // 8 registers (r7 stack, grows down), ZF/CF/SF flags,
 // step cap, periodic cancel checks. Instruction and
 // operand bit encoding from public toolchain
-// descriptions; ORACLE-CONFIRM opcode width, operand
+// descriptions; UNVERIFIED opcode width, operand
 // prefix forms, jump relativity, flag details, memory
 // layout (segment at 0, globals at 0x3C000, output
 // pointer/size magic slots), and the step cap (public
@@ -1265,7 +1265,7 @@ struct VmCommand {
 }
 
 /// (operand count, supports byte mode) per opcode, in
-/// the published opcode order. ORACLE-CONFIRM.
+/// the published opcode order. UNVERIFIED.
 fn vm_opcode_shape(opcode: u8) -> Option<(usize, bool)> {
     Some(match opcode {
         0 => (2, true),  // mov
@@ -1315,7 +1315,7 @@ fn vm_opcode_shape(opcode: u8) -> Option<(usize, bool)> {
 fn vm_decode_operand(bits: &mut SliceBits) -> io::Result<VmOperand> {
     // Prefix forms: 1rrr register; 01 immediate;
     // 001rrr base+offset memory; 000 direct memory.
-    // ORACLE-CONFIRM.
+    // UNVERIFIED.
     if bits.read(1)? == 1 {
         return Ok(VmOperand::Reg(bits.read(3)? as usize));
     }
@@ -1511,7 +1511,7 @@ fn vm_execute(
         let val2 = op2.map(|op| machine.get(op, bm)).unwrap_or(0);
         let mask: u32 = if bm { 0xFF } else { 0xFFFF_FFFF };
         // Jump/call operands are relative command offsets.
-        // ORACLE-CONFIRM.
+        // UNVERIFIED.
         let jump_target = |machine: &VmMachine| -> i64 {
             let rel = op1.map(|op| machine.get(op, false)).unwrap_or(0) as i32;
             ip + 1 + rel as i64
@@ -1787,7 +1787,7 @@ fn ppmd_hb(symbol: u8) -> usize {
 }
 
 /// Byte-oriented range decoder. `code` is primed with
-/// the first four stream bytes (oracle fixture: stream
+/// the first four stream bytes (interop fixture: stream
 /// `4b 26 10 4e ...` decodes root symbol 75 = 'K' only
 /// with a 4-byte prime; 5 bytes shifts it out);
 /// normalization shifts in one byte at a time while
@@ -1835,7 +1835,7 @@ impl PpmdRangeDecoder {
         // the interval straddles a top-byte boundary
         // or the range is below the bottom threshold.
         // This is not the same scaling as shifting
-        // while range < 1<<24: on the oracle fixture
+        // while range < 1<<24: on the interop fixture
         // it is what makes the first five root symbols
         // decode as the known plaintext prefix.
         loop {
@@ -2503,7 +2503,7 @@ impl PpmdModel {
             self.rescale();
         }
         // Escape-found symbols clear prev_success; this
-        // is the detail the oracle fixtures pin (see
+        // is the detail the interop fixtures pin (see
         // section comment).
         self.prev_success = false;
         self.run_length = self.init_rl;
@@ -2742,7 +2742,7 @@ impl PpmdModel {
 }
 
 /// Parse a symbol-257 filter definition and queue it.
-/// Layout (public descriptions, ORACLE-CONFIRM): a flags
+/// Layout (public descriptions, UNVERIFIED): a flags
 /// byte whose low 3 bits encode the definition length
 /// (<6: +1; 6: next byte +7; 7: next two bytes BE),
 /// then that many definition bytes read MSB-first with
@@ -2780,7 +2780,7 @@ fn parse_vm_filter(
     // start/block/register fields and defines that slot;
     // an existing index reuses it. 0x80 clear: no index,
     // no code, reuse most recently defined program.
-    // Oracle-verified on exe/audio fixtures (Delta
+    // Interop-verified on exe/audio fixtures (Delta
     // segments, CRC-exact).
     let (mut program, mut program_index, defines_code) = if flags & 0x80 != 0 {
         let index = read_vm_data(&mut bits)? as usize;
@@ -3025,7 +3025,7 @@ struct DecodeState {
     /// Match length before the most recent match. When a
     /// solid entry ends with an end-of-block symbol short
     /// of quota by a multiple of this length, the encoder
-    /// omitted that many repeat-last copies (oracle
+    /// omitted that many repeat-last copies (interop
     /// mix-solid big.txt short 257 = prev_len while
     /// last_len was the final rep-dist 63; edge-solid-enc
     /// entries short 257/771/1028 = 1/3/4 x prev_len).
@@ -3305,7 +3305,7 @@ impl Archive {
     /// length. A header CRC mismatch on the first encrypted
     /// header is reported as a wrong password (there is no
     /// separate password check value in this format).
-    /// ORACLE-CONFIRM salt placement.
+    /// UNVERIFIED salt placement.
     fn read_encrypted_block(&mut self) -> io::Result<Block> {
         let mut salt = [0u8; 8];
         self.read_exact_at(self.pos, &mut salt)
@@ -3407,7 +3407,7 @@ impl Archive {
         // 0x0002): header tail after the 13 fixed bytes
         // carries UNP_SIZE u16, UNP_VER u8, METHOD u8,
         // COMM_CRC u16, then comment data.
-        // ORACLE-CONFIRM layout.
+        // UNVERIFIED layout.
         if block.flags & 0x0002 != 0 && block.header.len() >= 19 {
             let tail = &block.header[13..];
             let unp_size = u16le(tail, 0).unwrap_or(0) as u64;
@@ -3485,7 +3485,7 @@ fn parse_file_header(block: &Block, path: &Path) -> io::Result<Entry> {
     if flags & 0x0800 != 0 {
         // Versioned file: the stored name carries a
         // ";<version>" suffix that is not part of the
-        // file name. ORACLE-CONFIRM suffix handling.
+        // file name. UNVERIFIED suffix handling.
         if let Some(semi) = name_bytes.iter().rposition(|&b| b == b';') {
             if semi + 1 < name_bytes.len()
                 && name_bytes[semi + 1..].iter().all(|b| b.is_ascii_digit())
@@ -3519,7 +3519,7 @@ fn parse_file_header(block: &Block, path: &Path) -> io::Result<Entry> {
     // Embedded old-format file comment (flag 0x0008):
     // the header tail carries UNP_SIZE u16, UNP_VER u8,
     // METHOD u8, COMM_CRC u16, then the comment data.
-    // ORACLE-CONFIRM layout; decoding happens in the
+    // UNVERIFIED layout; decoding happens in the
     // archive, which owns the decode state.
     let mut comment = None;
     let mut comment_packed = None;
@@ -3730,7 +3730,7 @@ impl Archive {
                     // packed-portion CRC32 while another
                     // portion follows; only the final
                     // portion carries the unpacked-data CRC
-                    // (oracle rar4-vol: first header CRC ==
+                    // (interop rar4-vol: first header CRC ==
                     // crc32 of its packed bytes exactly).
                     // Adopting each continuation's CRC leaves
                     // the final portion's value in place.
@@ -3750,7 +3750,7 @@ impl Archive {
     /// fails to decode never fails the archive listing.
     /// A subblock with the solid flag (0x0010) belongs to
     /// the preceding file entry; otherwise it is the
-    /// archive comment. ORACLE-CONFIRM association flag.
+    /// archive comment. UNVERIFIED association flag.
     fn capture_comment(&mut self, sub: &Entry) {
         if sub.unpacked_size > MAX_COMMENT_SIZE || sub.is_encrypted {
             return;
@@ -3902,7 +3902,7 @@ impl Archive {
             None
         };
         // A solid entry under open LZ tables can instead
-        // start a PPMd block (oracle edge-solid-enc
+        // start a PPMd block (interop edge-solid-enc
         // many.dots: header byte is a PPMd block header,
         // LZ-continuation reading produces wrong bytes
         // and fails CRC). For small entries, buffer the
@@ -3934,7 +3934,7 @@ impl Archive {
                             // solid entries resume as bare
                             // LZ continuations under the
                             // previous tables/distances
-                            // (oracle edge-solid-enc:
+                            // (interop edge-solid-enc:
                             // many.dots is PPMd, then
                             // new/old/sym-link are LZ
                             // continuations; dropping the
@@ -4044,7 +4044,7 @@ impl Archive {
         }
         if entry.is_encrypted {
             // Padding tail under one block; the original pads
-            // with random bytes (oracle rar4 store-henc), so
+            // with random bytes (interop rar4 store-henc), so
             // only the length is checked.
             let mut tail = Vec::new();
             reader.read_to_end(&mut tail)?;
@@ -4079,7 +4079,7 @@ impl Archive {
         if quota > 0 || entry.packed_size > 0 {
             let mut br = BitStream::new(reader, entry.packed_size);
             let mut literals: Vec<u8> = Vec::with_capacity(4096);
-            // Block framing (oracle-verified on
+            // Block framing (interop-verified on
             // rar4-audio-m5, 34 block boundaries,
             // CRC-exact): a block starts with a type
             // bit (0 = LZ tables follow, 1 = PPMd).
@@ -4108,7 +4108,7 @@ impl Archive {
             if quota == 0 {
                 // A zero-size solid entry still carries a
                 // stream chunk that drives block state:
-                // oracle mix-solid zero entries carry
+                // interop mix-solid zero entries carry
                 // fresh tables + EOB + trailer closing
                 // the block before rand.bin, and
                 // edge-solid-enc size-0 carries EOB +
@@ -4197,7 +4197,7 @@ impl Archive {
                     self.decode_block(&tables, &mut br, quota, &mut literals, &mut sink)?;
                 self.flush_literals(&mut literals, &mut sink)?;
                 if sink.produced >= quota {
-                    // Entry-end tail (oracle-verified,
+                    // Entry-end tail (interop-verified,
                     // 622/622 CRC-exact): EOB + 2 trailer
                     // bits. First bit is 0; second bit
                     // predicts the next solid entry:
@@ -4221,14 +4221,14 @@ impl Archive {
                 // values divide almost anything), and
                 // emitting the copy there truncated every
                 // incompressible entry at its first EOB
-                // (oracle round: random.bin/tone.wav/
+                // (interop round: random.bin/tone.wav/
                 // image.rgb missing across RAR4 fixtures).
                 if ended && self.state.old_dist[0] > 0 && br.peek(1) == 0 {
                     // Encoder omitted trailing rep-last
                     // copies before EOB: the shortfall is
                     // a multiple of prev_len, the match
                     // length before the final rep-dist
-                    // (oracle mix-solid big.txt short 257
+                    // (interop mix-solid big.txt short 257
                     // with last_len 63, prev_len 257;
                     // edge-solid-enc entries short
                     // 257/771/1028 = 1/3/4 x 257). Emit
@@ -4301,7 +4301,7 @@ impl Archive {
 
     /// Decode one PPMd block to the entry quota.
     ///
-    /// Block header (oracle fixture rar4-ppmd-small,
+    /// Block header (interop fixture rar4-ppmd-small,
     /// packed bytes e7 18 ff 4b...): the block-type bit
     /// is followed by a 7-bit flags field (bits 0-4
     /// order field, order = field + 1, with fields
@@ -4359,7 +4359,7 @@ impl Archive {
                 // A non-reset PPMd block with no live
                 // model means the encoder's model was
                 // trained on the solid stream so far
-                // (oracle edge-solid-enc many.dots:
+                // (interop edge-solid-enc many.dots:
                 // PPMd header after LZ entries, stream
                 // decodes byte-exact only with the
                 // model fed the previous output).
@@ -4555,7 +4555,7 @@ impl Archive {
                     self.state.old_dist[0] = dist;
                     self.state.prev_len = prev_last;
                     self.state.last_len = len;
-                    // Block-fill rule (oracle-derived,
+                    // Block-fill rule (interop-derived,
                     // dict64k and 8 MiB bench CRC-exact in
                     // simulation): when a rep-dist match
                     // leaves exactly prev_last bytes to the
@@ -4595,7 +4595,7 @@ impl Archive {
                     // 267 = 33-64, then extra bits cap
                     // at 6 for 268 = 65-128,
                     // 269 = 129-192, 270 = 193-256.
-                    // Oracle-verified on rar4-audio-m5
+                    // Interop-verified on rar4-audio-m5
                     // (first 270 at output 1899 is dist
                     // 217 in 6 bits, not dist 355 in 8;
                     // the 8-bit reading desyncs the
@@ -4692,7 +4692,7 @@ impl Archive {
             return Err(corrupt("match distance beyond decoded data"));
         }
         // A match may run past the entry quota (solid
-        // encoder matches cross file boundaries: oracle
+        // encoder matches cross file boundaries: interop
         // edge size-1 entry is one rep-dist of length
         // 137 truncated to 1 byte). Copy only the part
         // inside the quota; the excess never enters the
@@ -4753,7 +4753,7 @@ const SINK_LAG: usize = 1024 * 1024;
 /// up, draining back to the lag in one chunk. Draining
 /// on every push past the lag shifted the whole lag
 /// buffer per match-sized push — quadratic on large
-/// entries (the oracle bench archives, 8 MiB text).
+/// entries (the interop bench archives, 8 MiB text).
 const SINK_FLUSH_CHUNK: usize = 1024 * 1024;
 
 impl Sink<'_> {
@@ -5141,7 +5141,7 @@ mod tests {
     fn split_volumes_old_and_part_naming() {
         let dir = temp_dir("split");
         let full = b"0123456789";
-        // Oracle layout: a non-final portion header's
+        // Interop layout: a non-final portion header's
         // FILE_CRC is the CRC32 of that portion's packed
         // bytes; only the final portion carries the
         // unpacked-data CRC.
@@ -5642,7 +5642,7 @@ mod tests {
     #[test]
     fn original_comment_block_decodes() {
         // Packed bytes of the CMT subblock from an
-        // original-created RAR4 archive (oracle fixture
+        // original-created RAR4 archive (interop fixture
         // rar4-comment): 20-symbol level table with the
         // +2 zero escape, 404 code lengths, and short
         // matches only (dist/rep/low tables empty).
@@ -5728,7 +5728,7 @@ mod tests {
     /// Mirrored PPMd test encoder: builds a packed entry
     /// stream (block bit, header bytes, alignment, range
     /// bytes) exactly as `decode_ppmd_block` expects.
-    /// Self-consistency only; ORACLE-CONFIRM against
+    /// Self-consistency only; UNVERIFIED against
     /// original-created PPMd fixtures.
     struct PpmdTestEncoder {
         model: PpmdModel,
@@ -5933,7 +5933,7 @@ mod tests {
     }
 
     #[test]
-    fn ppmd_oracle_seed2_prefix_crosses_old_wall() {
+    fn ppmd_seed2_prefix_crosses_old_wall() {
         // Original-created fixture rar4-ppmd-seed2
         // (-ma4 -m5 -mct, order 8, escape 0xff): first
         // 160 packed stream bytes and first 200 plain
@@ -5941,7 +5941,7 @@ mod tests {
         // the escape-found prev_success rule decodes
         // the whole 5000-byte fixture byte-exact in
         // the sim, and this guards the port.
-        let dir = temp_dir("ppmd-oracle");
+        let dir = temp_dir("ppmd-seed2");
         let stream_hex = "492aff7ffb2ae7e9920d687b28407c47ddb41da862e8ae71793b8e5f43f4f6a6a2553c22d9fbff48af945e69105eb84db76c9e62fbe9c973fdf4f865b79c8fed2b128d841f5ad01cedd2960efbf36df59f56deb6c2bd9894c58053ce07b6e17f559f257c14e131842c7201a5351dd70df8596eae3cb5abbc105897b96cda6a212e4c39d7c0ac58335a7e614eb8dbc85204a5b9a69f17ae55c6e01f656d6b6769";
         let mut packed = vec![0xe7, 0x18, 0xff];
         for pair in stream_hex.as_bytes().chunks(2) {
@@ -6405,9 +6405,9 @@ mod tests {
     }
 
     #[test]
-    fn kdf_oracle_known_answer() {
+    fn kdf_known_answer() {
         // Original-created rar4-henc/enc fixtures, password
-        // from the oracle workflow; key/IV verified by
+        // from the interop workflow; key/IV verified by
         // decrypting all 208 henc blocks black-box.
         let unhex = |s: &str| -> Vec<u8> {
             (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()

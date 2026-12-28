@@ -1,7 +1,7 @@
 // Pure Wizard / Settings page data shared by the Win32 dialogs and
 // unit tests: original page order, captions, instructions, branching,
-// association set, and Settings defaults (REA ui-rea-report-2.md
-// CONFIG*/WIZARD* templates, rea50/02-dialogs.md sections 8-9).
+// association set, and Settings defaults (original
+// CONFIG*/WIZARD* templates, dialog sections 8-9).
 // No Win32 types here so the logic is testable on any platform.
 #![allow(dead_code)]
 

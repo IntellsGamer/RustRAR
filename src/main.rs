@@ -1400,7 +1400,7 @@ fn decode_utf16(bytes: &[u8], what: &str) -> io::Result<String> {
 /// Decode a list/comment file under its -sc charset. Without -sc:
 /// strict UTF-8 for comment files, legacy name decode for lists.
 fn decode_sc(bytes: &[u8], object: char, what: &str) -> io::Result<String> {
-    // A UTF-16 BOM is unambiguous (oracle listfile-utf16: the
+    // A UTF-16 BOM is unambiguous (interop listfile-utf16: the
     // original accepts it without -scl): sniff it before the
     // charset default, whatever object it labels.
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
@@ -1892,14 +1892,14 @@ fn old_volume_path(archive: &Path, part: u32) -> PathBuf {
 fn rar_part_path(archive: &Path, part: u32) -> PathBuf {
     // -vn old naming on native RAR volumes: set.rar + set.r00
     // (byte-splitting a RAR5 archive, the old behaviour, gave
-    // parts the original cannot chain: oracle wild r00).
+    // parts the original cannot chain: interop wild r00).
     if vn_active() && env::var("RUSTAR_SFX").map(|v| v != "1").unwrap_or(true) {
         return old_volume_path(archive, part);
     }
     let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let stem = archive_stem(&archive.file_name().unwrap_or_default().to_string_lossy());
     // SFX volume set: part 1 carries the stub as .part1.exe,
-    // later parts stay .partN.rar (oracle sfx-vol layout).
+    // later parts stay .partN.rar (interop sfx-vol layout).
     if part == 1 && env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
         return dir.join(format!("{stem}.part1.exe"));
     }
@@ -4397,13 +4397,13 @@ fn create_new_file(path: &Path) -> io::Result<File> {
 
 /// Windows MAX_PATH bypass: verbatim `\\?\` prefix for long
 /// absolute paths (manifest longPathAware alone still needs the
-/// LongPathsEnabled policy, oracle spaces-long-path). No-op
+/// LongPathsEnabled policy, interop spaces-long-path). No-op
 /// elsewhere and for short/relative/already-verbatim paths.
 fn long_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         // Relative paths count too: a relative walk can cross
-        // MAX_PATH once cwd is prepended (oracle
+        // MAX_PATH once cwd is prepended (interop
         // spaces-long-path create rc7), and canonicalize on the
         // over-long relative path itself already fails.
         let abs = if path.is_absolute() {
@@ -4433,7 +4433,7 @@ fn create_dir_all_long(path: &Path) -> io::Result<()> {
 
 /// Move a file, falling back to copy+remove across volumes
 /// (repack staging lives in %TEMP% on C:, archives may be on
-/// another drive; plain rename fails there, oracle rename rc2).
+/// another drive; plain rename fails there, interop rename rc2).
 fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
@@ -5107,7 +5107,7 @@ fn detect(path: &Path) -> io::Result<Format> {
         || m.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
         || m.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
         || m.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]);
-    // Garbage-prepended RAR (oracle wild prepend): the original
+    // Garbage-prepended RAR (interop wild prepend): the original
     // scans for a validated payload in any .rar/.exe-named file,
     // not only executable-magic stubs.
     if (exe_like || name.ends_with(".rar") || name.ends_with(".exe"))
@@ -5574,7 +5574,7 @@ fn volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
     if old_volume_parts(path).is_some() && matches!(detect(path), Ok(Format::Rar)) {
         // Old naming (set.rar + set.r00) is still native RAR
         // volumes: decoder chains them; byte-reassembling
-        // breaks portion headers (oracle wild-r00).
+        // breaks portion headers (interop wild-r00).
         return None;
     }
     if let Some(old) = old_volume_parts(path) {
@@ -6217,7 +6217,7 @@ fn list(path: &Path) -> io::Result<()> {
     }
     // Original `l` shows the full archive comment before
     // the entries (147 KiB comment end marker present in
-    // original listing, oracle wild-huge-comment-list-orig).
+    // original listing, interop wild-huge-comment-list-orig).
     if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
         if let Ok(Some(text)) = get_comment(path) {
             if !text.is_empty() {
@@ -6505,7 +6505,7 @@ fn ensure_no_symlink_escape(dest: &Path, target: &Path) -> io::Result<()> {
 fn claim_target(seen: &mut HashSet<u64>, target: &Path, name: &str) -> bool {
     // Explicit -o+ overwrite: duplicate entries overwrite each
     // other in archive order, last wins, like the original
-    // (oracle rename-collide duplicate). Default stays
+    // (interop rename-collide duplicate). Default stays
     // first-wins so hostile duplicates cannot clobber.
     if env::var("RUSTAR_OVERWRITE").is_ok_and(|v| v == "overwrite") {
         let _ = claim_target_quiet(seen, target);
@@ -6690,7 +6690,7 @@ fn target_for(dest: &Path, name: &str, keep_paths: bool, is_dir: bool) -> io::Re
     }?;
     // Deep entries past MAX_PATH get the verbatim prefix so
     // create_dir_all/create_new_file work without the
-    // LongPathsEnabled policy (oracle spaces-long-path).
+    // LongPathsEnabled policy (interop spaces-long-path).
     let abs = if target.is_absolute() {
         target.clone()
     } else {
@@ -7587,7 +7587,7 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             vec![(disk.to_path_buf(), name.to_string(), vec![canonical_or_abs(disk)])];
         while let Some((dir, dir_name, ancestors)) = stack.pop() {
             // Long paths: canonicalize yields the \\?\ verbatim
-            // form children inherit (oracle spaces-long-path).
+            // form children inherit (interop spaces-long-path).
             let dir = long_path(&dir);
             let mut children: Vec<PathBuf> = Vec::new();
             for e in fs::read_dir(long_path(&dir))? {
@@ -7868,7 +7868,7 @@ fn check_create_target(archive: &Path) -> io::Result<()> {
 /// SFX payload format: RAR unless ZIP was explicitly chosen
 /// (--sfx-format=zip / -afzip; the GUI passes its radio choice).
 /// The original's SFX payload is RAR, so a ZIP default made
-/// original extraction of our .exe fail (oracle sfx rc3) and
+/// original extraction of our .exe fail (interop sfx rc3) and
 /// broke -sfx -s solid.
 fn sfx_rar_payload() -> bool {
     !env::var("RUSTAR_SFX_FORMAT").is_ok_and(|v| v == "zip")
@@ -7992,7 +7992,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         };
         return Err(bad(why));
     }
-    // -s with -m0 is valid (oracle m0-solid forward):
+    // -s with -m0 is valid (interop m0-solid forward):
     // solid flag set, entries stored, chain breaks per
     // stored entry like the original.
     if env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
@@ -8160,7 +8160,7 @@ fn comment_requested() -> bool {
 fn comment_text_from_env() -> io::Result<Option<String>> {
     // Cache in-process, never in an env var: Windows caps env
     // values at 32767 chars, silently truncating a huge
-    // comment (oracle wild-huge-comment).
+    // comment (interop wild-huge-comment).
     static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if let Some(cached) = CACHE.get() {
         return Ok(cached.clone());
@@ -8498,7 +8498,7 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             || (cli_add && (!af.is_empty() || detect_mismatch))
             || (!af.is_empty() && detect_mismatch));
     // Appending to a header-encrypted archive without the
-    // password is refused by the original (oracle wild append):
+    // password is refused by the original (interop wild append):
     // a plain entry bolted onto encrypted headers would leak
     // and break the header chain.
     if archive.is_file()
@@ -9005,7 +9005,7 @@ fn rar_portion_header(
     if packed.is_some() {
         // Non-final portion: packed checksum is plain, so the
         // encryption record's tweak bit clears here and returns
-        // on the final portion header (oracle enc-vol).
+        // on the final portion header (interop enc-vol).
         extra = clear_encryption_tweak(&extra);
     }
     if let Some(PackedChecksum::Blake(digest)) = packed {
@@ -9362,7 +9362,7 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                 // Packed-portion checksums are stored plain
                 // (tweak bit cleared in the portion header);
                 // only the final header's unpacked checksum is
-                // tweaked, matching the original (oracle
+                // tweaked, matching the original (interop
                 // enc-vol).
                 let packed = if block_has_blake(block) {
                     let digest = match &service_data[block_index] {
@@ -9481,7 +9481,7 @@ fn encrypt_service_block(
 /// Rewrite a plain-header RAR5 archive with header encryption:
 /// encryption header prepended, every header AES-CBC encrypted,
 /// CMT/QO service data encrypted. Used after comment/QO
-/// post-steps that need plain headers to parse (oracle
+/// post-steps that need plain headers to parse (interop
 /// comment-henc / qo-henc). Main-header locator offsets are
 /// dropped; readers scan service blocks when no locator exists.
 fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
@@ -11350,7 +11350,7 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
                 // header is salt + AES-CBC, so a plain walk
                 // reads ciphertext as sizes and reports a
                 // phantom truncation after a clean extract
-                // (oracle rar4-henc). The decoder itself
+                // (interop rar4-henc). The decoder itself
                 // validates the decrypted end block.
                 return Ok(());
             }
@@ -11379,7 +11379,7 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
 /// validated offset scan. Volume sets chain inside the
 /// decoder from the first volume's name.
 /// Opening a later volume part redirects to the first volume
-/// when it sits beside it (original behavior, oracle sfx-vol:
+/// when it sits beside it (original behavior, interop sfx-vol:
 /// part2.rar opens part1.exe). Returns the path to open.
 fn resolve_first_volume(path: &Path) -> PathBuf {
     let name = path
@@ -11775,7 +11775,7 @@ fn rar_test_native_impl<A: NativeArchive>(mut archive: A) -> io::Result<usize> {
 /// Merge extra-area times with the header mtime: original
 /// -tsmca stores c/a in the time record and mtime only in
 /// the file header, so a scanned (0,c,a) must not shadow it
-/// (oracle wild-timestamps-years).
+/// (interop wild-timestamps-years).
 fn merged_times(
     scanned: Option<(i64, i64, i64)>,
     header_mtime: Option<u32>,
@@ -11784,7 +11784,7 @@ fn merged_times(
     // Header mtime may also be absent when only c/a are in
     // the time record (original -tsmca): original extraction
     // still restores a year, so fall back to ctime/atime
-    // rather than leaving extraction time (2026 in oracle).
+    // rather than leaving extraction time (2026 in interop).
     let m = if m > 0 {
         m
     } else if header_mtime.unwrap_or(0) > 0 {
@@ -15512,7 +15512,7 @@ impl<R: Read> Read for CrcReader<R> {
 /// preserving solid, encryption (password from the store,
 /// header encryption when present) and volume splitting at
 /// the first part's size. The original modifies RAR in place
-/// including solid/encrypted/volume sets (oracle mutate +
+/// including solid/encrypted/volume sets (interop mutate +
 /// wild rename-collide); ZIP keeps its record-level rewrite.
 fn rewrite_rar_entries(
     path: &Path,
@@ -15628,7 +15628,7 @@ fn rewrite_rar_entries(
 }
 
 /// Append/update entries in a solid/encrypted/volume RAR set
-/// by extract-repack (oracle mutate-solid-enc-vol): plain
+/// by extract-repack (interop mutate-solid-enc-vol): plain
 /// in-place append cannot rewrite a solid chain or a volume
 /// set, and `-y` must never recreate part1 alone.
 fn append_rar_repack(archive: &Path, inputs: &[String]) -> io::Result<()> {
@@ -15785,7 +15785,7 @@ pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
     }
     if matches!(detect(path), Ok(Format::Rar)) {
         // Rename onto an existing name replaces it, like the
-        // original (oracle rename-collide); repack preserves
+        // original (interop rename-collide); repack preserves
         // solid/encryption/volumes.
         let (old_c, new_c) = (old.clone(), new.clone());
         rewrite_rar_entries(path, |staging, _infos| {
@@ -16514,7 +16514,7 @@ fn copy_entry_to_writer(
     // that exact occurrence by index (duplicate-safe).
     let infos = list_entry_infos(path)?;
     // `p` takes a mask, matched case-insensitively like the
-    // original on Windows (oracle wild-stdout-extract-rr:
+    // original on Windows (interop wild-stdout-extract-rr:
     // exact-name lookup missed the entry entirely).
     let norm = |n: &str| normalize_entry_name(n).trim_end_matches('/').to_string();
     let chosen = infos
@@ -17528,7 +17528,7 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
         None
     };
     // Solid/encrypted/volume RAR update repacks like append
-    // (oracle mutate-solid-enc-vol: `u` on a volume set was
+    // (interop mutate-solid-enc-vol: `u` on a volume set was
     // refused while `a`/`rn`/`d` on the same set worked).
     let updated = if archive.is_file()
         && matches!(detect(archive), Ok(Format::Rar))
@@ -18739,7 +18739,7 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
 /// RAR5 service block (type 3): header + data. CMT data is
 /// compressed when that wins, like the original — a stored
 /// 147 KiB comment was truncated by the original's listing
-/// (oracle wild-huge-comment-list-rr).
+/// (interop wild-huge-comment-list-rr).
 fn rar5_service_header(name: &str, data: &[u8]) -> Vec<u8> {
     let mut packed = Vec::new();
     let method = if data.len() > 1024
@@ -20710,7 +20710,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
 //
 // Pure/streaming helpers behind the GUI dialogs, kept here so they
 // are unit-testable without Windows. The dialog layouts themselves
-// come from the original templates (rea50/02-dialogs.md); values
+// come from the original dialog templates; values
 // shown there are read from the archive, never invented: a field
 // the format does not store stays None and the GUI leaves it blank.
 
@@ -21356,7 +21356,7 @@ mod tests {
         let _ = fs::remove_dir_all(&vdir);
         // Header-encrypted RAR4: the completeness walk must
         // not read ciphertext headers as plain sizes
-        // (oracle rar4-henc phantom truncation).
+        // (interop rar4-henc phantom truncation).
         let hdir = unique_temp_dir("rustrar-henc").unwrap();
         let henc = hdir.join("henc.rar");
         let mut hbytes = b"Rar!\x1a\x07\x00".to_vec();

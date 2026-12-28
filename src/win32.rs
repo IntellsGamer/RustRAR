@@ -3561,7 +3561,7 @@ fn build_main_menu(app: &mut App) -> HMENU {
     use cmd::*;
     use MenuItem::{Item, Sep, Sub};
     // Mnemonics exactly as the original MAIN_MENU resource
-    // (ui-rea-report-2.md); invented items keep a free letter.
+    // (original layout); invented items keep a free letter.
     let file = vec![
         Item(OPEN, "&Open archive\tCtrl+O"),
         Item(SAVE_COPY, "Sa&ve archive copy as..."),
@@ -11314,7 +11314,7 @@ fn cluster_size(path: &Path) -> u64 {
 /// built-in stub honors, persisted and applied on SFX conversion.
 /// Archive information: the five original 225x227 pages
 /// INFO / INFOCMT / INFOFILE / INFOOPT / INFOSFX at template
-/// coordinates (ui-rea-report-2), sheet 225x273 with the framework
+/// coordinates (original layout), sheet 225x273 with the framework
 /// tab strip + OK/Cancel/Help row. Tab labels use the page names
 /// from the templates (INFO and INFOFILE both caption "Info", so
 /// they are shown as Archive / File to tell them apart).

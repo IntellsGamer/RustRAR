@@ -38,17 +38,14 @@ const LEVEL_SYMBOLS: usize = 20;
 const TABLE_SIZE: usize = MAIN_SYMBOLS + DIST_SYMBOLS + ALIGN_SYMBOLS + LENGTH_SYMBOLS;
 /// Longest match the length slots can express (before distance bonus).
 const MAX_MATCH: usize = 4097;
-/// Encoder window cap. Larger -md requests are honored up to this;
-/// the declared dictionary in the header is the window actually
-/// used, so -md32m (the default) and -md64m are honored in full
-/// and anything larger declares 64 MiB, never the request.
-/// Transient memory stays bounded at the cap: history (64 MiB) +
-/// history/chunk segment (68 MiB) + the match finder's chain,
-/// whose history side is sampled so it holds at most ~20M i32
-/// entries (80 MiB) at any window, + one block of tokens (at most
-/// 16 bytes per input byte of a 4 MiB block). Roughly 300 MiB
-/// worst case, and only once the dictionary has actually filled;
-/// smaller inputs and windows scale down from there.
+/// Encoder window cap. Larger -md requests are honored up to
+/// this; the declared dictionary in the header is the window
+/// actually used. Transient memory stays bounded well below
+/// the cap: effective history reach is method-capped (see
+/// `history_cap`), history indexing is sampled (see
+/// `history_index_cap`), and one block of tokens is at most
+/// 16 bytes per input byte of a 4 MiB block. Smaller inputs
+/// and windows scale down from there.
 pub const MAX_WINDOW: u64 = 1024 * 1024 * 1024;
 pub const MIN_WINDOW: u64 = 128 * 1024;
 
@@ -860,7 +857,7 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
     // solid -m1 entry (all-literal random.bin after
     // text.txt) extracted with a checksum error in
     // the original while our decoder accepted it
-    // (oracle rev m1-solid/-enc/-vol). Fresh tables
+    // (interop rev m1-solid/-enc/-vol). Fresh tables
     // on large blocks match the shape of every
     // passing large-block fixture.
     let reuse_cost = if tokens.len() >= 65_536 {
@@ -912,21 +909,55 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
 
 /// History positions indexed per block before sampling kicks
 /// in. History is re-inserted into a fresh finder for every
-/// block, so indexing all of a 64 MiB dictionary per 4 MiB block
-/// would cost 16 inserts per input byte and a 272 MiB chain.
-/// Sampling history every `hist_step`-th position caps both at
-/// the old 16 MiB-window level; a far match is then found at a
-/// sampled alignment, at most `hist_step - 1` literals late.
-/// Positions in the current block are always indexed in full
-/// (subject to the method's insert step), and repeat-distance
-/// tokens still match at any exact distance.
+/// block, so indexing all of a large dictionary per block
+/// would cost many inserts per input byte and a huge chain.
+/// Sampling history every `hist_step`-th position caps both;
+/// a far match is then found at a sampled alignment, at most
+/// `hist_step - 1` literals late. Positions in the current
+/// block are always indexed in full (subject to the method's
+/// insert step), and repeat-distance tokens still match at
+/// any exact distance. Good/Best index far more history
+/// positions than the fast methods: at the old flat cap of
+/// 2,048 sampled positions over a 256 KiB reach, the declared
+/// dictionary was mostly unsearchable at block boundaries,
+/// which was a measurable archive-size loss at Best.
 const HISTORY_INDEX_CAP: usize = 2 * 1024;
-/// Effective solid history reach per chunk. Shrinking it to
-/// 32/64 KiB sped solid up but cost ~5% archive size (far
-/// matches lost), so reach stays 256 KiB and the copy cost is
-/// attacked instead: push_tail is amortized, segment build is
-/// the remaining copy.
+/// Effective history reach per chunk for the fast methods.
+/// Shrinking it to 32/64 KiB sped solid up but cost ~5%
+/// archive size (far matches lost), so reach stays 256 KiB
+/// there and the copy cost is attacked instead: push_tail is
+/// amortized, segment build is the remaining copy. Good and
+/// Best carry megabytes of history across blocks instead;
+/// the sampling cap above keeps re-insertion cost bounded.
 const EFFECTIVE_HISTORY_CAP: usize = 256 * 1024;
+
+/// History bytes carried into a block, by method. The decoder
+/// window is the full declared dictionary; this only bounds
+/// how much of it the encoder searches at a block boundary.
+fn history_cap(method: u64, window: usize) -> usize {
+    match method {
+        5 => window.min(8 * 1024 * 1024),
+        4 => window.min(4 * 1024 * 1024),
+        _ => window.min(EFFECTIVE_HISTORY_CAP),
+    }
+}
+
+/// History positions indexed for a block of `data_len` bytes.
+/// The relative term keeps tiny solid files from paying a
+/// large history re-insertion per file: indexing is at most
+/// a quarter of the block length (plus the fast-method floor).
+fn history_index_cap(method: u64, data_len: usize) -> usize {
+    let base = match method {
+        5 => 1024 * 1024,
+        4 => 256 * 1024,
+        _ => HISTORY_INDEX_CAP,
+    };
+    if method >= 4 {
+        base.min((data_len / 4).max(HISTORY_INDEX_CAP))
+    } else {
+        base
+    }
+}
 /// Hash buckets for 3-byte sequences. At 2^15 buckets a full
 /// dictionary put ~500 indexed positions in each bucket, so a
 /// method-3 chain (64 deep) only ever reached ~2 MiB back and
@@ -988,7 +1019,8 @@ struct MatchFinder<'a> {
     head: Vec<i32>,
     /// Chain links, one per indexed position: sampled history
     /// positions first, then every position of the current
-    /// block. At most HISTORY_INDEX_CAP + block entries.
+    /// block. At most the method's history index cap plus
+    /// block entries.
     prev: Vec<i32>,
     window: usize,
     chain_limit: usize,
@@ -999,13 +1031,23 @@ struct MatchFinder<'a> {
     /// prev index of the first current-block position.
     prev_base: usize,
     hash_bits: u32,
+    /// Match length at which the search stops early. Deep-chain
+    /// methods raise it: stopping at 16 left longer and
+    /// cheaper-distance matches unfound at Best.
+    nice_len: usize,
 }
 
 impl<'a> MatchFinder<'a> {
-    fn new(data: Seg<'a>, window: usize, chain_limit: usize, hist_len: usize, mut head: Vec<i32>) -> Self {
+    fn new(
+        data: Seg<'a>,
+        window: usize,
+        chain_limit: usize,
+        hist_len: usize,
+        hist_index_cap: usize,
+        mut head: Vec<i32>,
+    ) -> Self {
         debug_assert!(hist_len <= data.len());
-        let cap = if hist_len <= 512 * 1024 { HISTORY_INDEX_CAP } else { 2 * 1024 };
-        let hist_step = hist_len.div_ceil(cap).max(1);
+        let hist_step = hist_len.div_ceil(hist_index_cap.max(1)).max(1);
         let prev_base = hist_len.div_ceil(hist_step);
         // Head table sized to the segment: a fixed 2 MiB table
         // memset per small file dominated small-file archiving.
@@ -1042,6 +1084,11 @@ impl<'a> MatchFinder<'a> {
             hist_step,
             prev_base,
             hash_bits,
+            nice_len: match chain_limit {
+                0..=16 => 16,
+                17..=256 => 32,
+                _ => 128,
+            },
         }
     }
     /// prev slot for an indexed position. History positions are
@@ -1097,6 +1144,17 @@ impl<'a> MatchFinder<'a> {
         let mut limit = self.chain_limit;
         while candidate >= 0 && chain < limit {
             let cand = candidate as usize;
+            if cand >= pos {
+                // Lookahead insertion can put positions at or
+                // ahead of the query into the finder; they are
+                // not valid match sources. Chain links decrease
+                // in position, so older candidates follow.
+                if self.prev.is_empty() {
+                    break;
+                }
+                candidate = self.prev[self.prev_index(cand)];
+                continue;
+            }
             let dist = pos - cand;
             if dist == 0 || dist > self.window {
                 break;
@@ -1115,10 +1173,20 @@ impl<'a> MatchFinder<'a> {
                 if len > best.0 && len > beat && len >= 2 + length_bonus(dist) {
                     best = (len, dist);
                     // Nice length: searching deeper rarely pays.
-                    if len >= max_len || len >= 16 || beat > 0 {
+                    // Best raises the bar (see `nice_len`) and
+                    // shrinks its chain budget far less eagerly:
+                    // a length-16 far match can cost more bits
+                    // than a shorter near one deeper in the chain.
+                    if len >= max_len || len >= self.nice_len || beat > 0 {
                         break;
                     }
-                    if len >= 8 {
+                    if self.nice_len >= 128 {
+                        if len >= 32 {
+                            limit = limit.min(256);
+                        } else if len >= 16 {
+                            limit = limit.min(512);
+                        }
+                    } else if len >= 8 {
                         limit = limit.min(64);
                     } else if len >= 4 {
                         limit = limit.min(256);
@@ -1167,12 +1235,308 @@ fn match_len_at(segment: Seg, pos: usize, dist: usize, end: usize) -> usize {
     match_length(segment, pos - dist, pos, max_len)
 }
 
+/// Estimated token costs in milli-bits for the Best parse.
+/// Literal costs come from the block's order-0 frequencies;
+/// match/repeat symbol costs are static estimates plus the
+/// exact extra-bit counts, which is enough to rank actions
+/// against each other (the real Huffman tables are built
+/// from the chosen tokens afterwards).
+fn literal_costs(data: &[u8]) -> [u32; 256] {
+    let mut freq = [0u64; 256];
+    for &b in data {
+        freq[b as usize] += 1;
+    }
+    let n = data.len() as f64;
+    let mut costs = [0u32; 256];
+    for (b, cost) in costs.iter_mut().enumerate() {
+        let p = (freq[b] + 1) as f64 / (n + 256.0);
+        *cost = ((-p.log2()).clamp(1.0, 15.0) * 256.0) as u32;
+    }
+    costs
+}
+
+fn match_cost_milli(len: usize, dist: usize) -> u32 {
+    let encoder_len = len - length_bonus(dist);
+    let (_, len_extra, _) = length_slot(encoder_len);
+    let (_, dist_extra, _) = distance_slot(dist);
+    (10 + len_extra + dist_extra) * 256
+}
+
+fn repeat_cost_milli(len: usize) -> u32 {
+    (5 + length_slot(len).1) * 256
+}
+
+/// One candidate action in the Best parse, with the decoder
+/// repeat state it leaves behind.
+#[derive(Clone, Copy)]
+struct ParseAction {
+    token: Token,
+    len: usize,
+    cost: u32,
+    old_dist: [usize; 4],
+    last_len: usize,
+}
+
+fn hash3(segment: Seg, pos: usize) -> usize {
+    let v = segment.byte(pos) as u32
+        | (segment.byte(pos + 1) as u32) << 8
+        | (segment.byte(pos + 2) as u32) << 16;
+    ((v.wrapping_mul(0x9E3779B1)) >> 17) as usize & 0x7FFF
+}
+
+/// Candidate actions at `pos`: literal, new match, short
+/// (length-3) match from the 3-byte table when the 4-byte
+/// finder found nothing, repeat-last and repeat-distance.
+/// New matches keep encoder length at least 3 (length-2 far
+/// matches are rejected by other readers), except the
+/// established length-2 near match.
+#[allow(clippy::too_many_arguments)]
+fn parse_candidates(
+    segment: Seg,
+    finder: &MatchFinder,
+    head3: &[i32],
+    prev3: &[i32],
+    lit_costs: &[u32; 256],
+    window: usize,
+    pos: usize,
+    old_dist: [usize; 4],
+    last_len: usize,
+) -> ([Option<ParseAction>; 8], usize) {
+    let end = segment.len();
+    let mut out: [Option<ParseAction>; 8] = [None; 8];
+    let mut count = 0;
+    let mut push = |action: ParseAction| {
+        out[count] = Some(action);
+        count += 1;
+    };
+    push(ParseAction {
+        token: Token::Literal(segment.byte(pos)),
+        len: 1,
+        cost: lit_costs[segment.byte(pos) as usize],
+        old_dist,
+        last_len,
+    });
+    let (len, dist) = finder.find(pos, end);
+    if len >= 3 + length_bonus(dist) || (len == 2 && dist <= 16) {
+        push(ParseAction {
+            token: Token::Match { len: len as u32, dist: dist as u32 },
+            len,
+            cost: match_cost_milli(len, dist),
+            old_dist: [dist, old_dist[0], old_dist[1], old_dist[2]],
+            last_len: len,
+        });
+    } else if pos + 2 < end {
+        // Short match: the 4-byte hash cannot discover a
+        // length-3 match. The most recent exact 3-byte
+        // candidate is the cheapest distance; price decides
+        // whether it beats three literals.
+        let mut candidate = head3[hash3(segment, pos)];
+        let mut walked = 0;
+        while candidate >= 0 && walked < 64 {
+            let cand = candidate as usize;
+            if cand < pos
+                && pos - cand <= window
+                && segment.byte(cand) == segment.byte(pos)
+                && segment.byte(cand + 1) == segment.byte(pos + 1)
+                && segment.byte(cand + 2) == segment.byte(pos + 2)
+            {
+                let dist = pos - cand;
+                let max_len = (end - pos).min(MAX_MATCH + 3);
+                let len = match_length(segment, cand, pos, max_len)
+                    .min(MAX_MATCH + length_bonus(dist));
+                if len >= 3 + length_bonus(dist) {
+                    push(ParseAction {
+                        token: Token::Match { len: len as u32, dist: dist as u32 },
+                        len,
+                        cost: match_cost_milli(len, dist),
+                        old_dist: [dist, old_dist[0], old_dist[1], old_dist[2]],
+                        last_len: len,
+                    });
+                }
+                break;
+            }
+            candidate = prev3[cand];
+            walked += 1;
+        }
+    }
+    if last_len >= 3
+        && old_dist[0] > 0
+        && old_dist[0] <= window
+        && pos + last_len <= end
+        && match_len_at(segment, pos, old_dist[0], end) >= last_len
+    {
+        push(ParseAction {
+            token: Token::RepeatLast,
+            len: last_len,
+            cost: 5 * 256,
+            old_dist,
+            last_len,
+        });
+    }
+    for (index, &rdist) in old_dist.iter().enumerate() {
+        if rdist == 0 || rdist > window || rdist > pos {
+            continue;
+        }
+        if segment.byte(pos - rdist) != segment.byte(pos) {
+            continue;
+        }
+        let rlen = match_len_at(segment, pos, rdist, end);
+        if rlen >= 3 {
+            let mut next_old = old_dist;
+            next_old.copy_within(0..index, 1);
+            next_old[0] = rdist;
+            push(ParseAction {
+                token: Token::RepeatDist { index: index as u8, len: rlen as u32 },
+                len: rlen,
+                cost: repeat_cost_milli(rlen),
+                old_dist: next_old,
+                last_len: rlen,
+            });
+        }
+    }
+    (out, count)
+}
+
+/// Cheapest action by estimated cost per covered byte.
+fn best_action(candidates: &[Option<ParseAction>; 8], count: usize) -> ParseAction {
+    let mut best = candidates[0].unwrap();
+    for candidate in candidates[1..count].iter().flatten() {
+        let lhs = candidate.cost as u64 * best.len as u64;
+        let rhs = best.cost as u64 * candidate.len as u64;
+        if lhs < rhs || (lhs == rhs && candidate.len > best.len) {
+            best = *candidate;
+        }
+    }
+    best
+}
+
+/// Best (method 5) tokenization: price-ranked actions with a
+/// two-literal deferral lookahead. Greedy longest-match
+/// parsing left archive size on the table: a slightly shorter
+/// near/repeat match can cost fewer bits and align the next
+/// match better, and deferring one or two literals can reach
+/// a much better match. Actions are ranked by estimated
+/// milli-bits per covered byte; deferral must win by a clear
+/// margin so literal emission does not churn.
+fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<Token> {
+    let start = segment.hist.len();
+    let end = segment.len();
+    let head = std::mem::take(&mut state.head_scratch);
+    let mut finder = MatchFinder::new(
+        segment,
+        window,
+        1024,
+        start,
+        history_index_cap(5, segment.data.len()),
+        head,
+    );
+    let mut head3 = vec![-1i32; 1 << 15];
+    let mut prev3 = vec![-1i32; segment.len()];
+    let lit_costs = literal_costs(segment.data);
+    macro_rules! insert_pos {
+        ($pos:expr) => {{
+            let p = $pos;
+            finder.insert(p);
+            if p + 2 < end {
+                let h = hash3(segment, p);
+                prev3[p] = head3[h];
+                head3[h] = p as i32;
+            }
+        }};
+    }
+    for pos in (0..start).step_by(finder.hist_step) {
+        insert_pos!(pos);
+    }
+    let mut tokens = Vec::with_capacity(segment.data.len() / 8 + 16);
+    let mut pos = start;
+    // Data positions below the watermark are inserted. The
+    // lookahead inserts up to two positions ahead; the finder
+    // and the 3-byte chain both skip candidates at or ahead
+    // of the query position.
+    let mut watermark = start;
+    macro_rules! insert_ahead {
+        ($to:expr) => {{
+            let to = ($to).min(end);
+            while watermark < to {
+                insert_pos!(watermark);
+                watermark += 1;
+            }
+        }};
+    }
+    while pos < end {
+        insert_ahead!(pos + 2);
+        let (candidates, count) = parse_candidates(
+            segment,
+            &finder,
+            &head3,
+            &prev3,
+            &lit_costs,
+            window,
+            pos,
+            state.old_dist,
+            state.last_len,
+        );
+        let action = best_action(&candidates, count);
+        let is_literal = matches!(action.token, Token::Literal(_));
+        if !is_literal && action.len < 64 {
+            // Deferral options: one or two literals, then the
+            // best action there (repeat state is unchanged by
+            // literals). Compare cost per covered byte with a
+            // 2% margin in favour of taking the match now.
+            let mut defer = false;
+            for skip in 1..=2usize {
+                if pos + skip >= end {
+                    break;
+                }
+                let (next_candidates, next_count) = parse_candidates(
+                    segment,
+                    &finder,
+                    &head3,
+                    &prev3,
+                    &lit_costs,
+                    window,
+                    pos + skip,
+                    state.old_dist,
+                    state.last_len,
+                );
+                let next = best_action(&next_candidates, next_count);
+                let lit_cost: u32 = (0..skip)
+                    .map(|i| lit_costs[segment.byte(pos + i) as usize])
+                    .sum();
+                let defer_cost = (lit_cost + next.cost) as u64;
+                let defer_len = (skip + next.len) as u64;
+                if defer_cost * action.len as u64 * 100
+                    < action.cost as u64 * defer_len * 98
+                {
+                    defer = true;
+                    break;
+                }
+            }
+            if defer {
+                tokens.push(Token::Literal(segment.byte(pos)));
+                pos += 1;
+                continue;
+            }
+        }
+        tokens.push(action.token);
+        state.old_dist = action.old_dist;
+        state.last_len = action.last_len;
+        insert_ahead!(pos + action.len);
+        pos += action.len;
+    }
+    state.head_scratch = finder.head;
+    tokens
+}
+
 fn tokenize(
     segment: Seg,
     window: usize,
     method: u64,
     state: &mut EncoderState,
 ) -> Vec<Token> {
+    if method >= 5 {
+        return tokenize_best(segment, window, state);
+    }
     let start = segment.hist.len();
     let (chain_limit, lazy, insert_step) = match method {
         1 => (4, false, 4),
@@ -1182,7 +1546,14 @@ fn tokenize(
         _ => (1024, true, 1),
     };
     let head = std::mem::take(&mut state.head_scratch);
-    let mut finder = MatchFinder::new(segment, window, chain_limit, start, head);
+    let mut finder = MatchFinder::new(
+        segment,
+        window,
+        chain_limit,
+        start,
+        history_index_cap(method, segment.data.len()),
+        head,
+    );
     for pos in (0..start).step_by(finder.hist_step) {
         finder.insert(pos);
     }
@@ -1208,7 +1579,7 @@ fn tokenize(
         // is not much longer. Decoder state is unchanged by 257.
         // Length-2 repeat tokens and encoder-length-2 far
         // matches are not emitted: the original extracts
-        // them with a checksum error (oracle rev
+        // them with a checksum error (interop rev
         // m1-solid random.bin: far match len 4 =
         // encoder_len 2 + bonus 2, then repeat-dist /
         // repeat-last len 2 at that distance; native
@@ -1364,81 +1735,148 @@ pub fn compress_stream_state<R: Read, W: Write>(
         }
         if chunks.len() > 1 {
             let workers = crate::threads().min(chunks.len());
-            // No cross-chunk history: the decoder window holds
-            // filter-transformed bytes, but a parallel worker
-            // cannot know whether the previous chunk's filtered
-            // or plain form won its trial encode, so plain
-            // previous-chunk history made matches copy the
-            // wrong bytes (mt4 prog.exe CRC failure, large
-            // benchmark 2026-12-28). Matches restart at each
-            // 1 MiB chunk; the ratio cost is only the matches
-            // that would have crossed a chunk boundary.
-            let results: Vec<io::Result<Vec<(usize, Vec<u8>, Option<Vec<u8>>)>>> =
+            // Cross-chunk history, deterministically: the
+            // decoder window holds filter-transformed bytes,
+            // so a worker must know each previous chunk's
+            // effective form before encoding against it.
+            // Phase 1 therefore fixes every chunk's filter
+            // plan up front (the plan gate already requires a
+            // clear estimated win; the sequential path keeps
+            // its exact trial encode). With effective bytes
+            // known for the whole file, phase 2 encodes chunks
+            // in parallel, each against the tail of the
+            // previous chunks' effective bytes. Repeat state
+            // still starts fresh per chunk, which is safe:
+            // repeat tokens only reference distances inserted
+            // earlier in the same chunk, and large blocks
+            // always carry fresh tables. Restarting matches
+            // at every 1 MiB chunk instead cost ~12 MiB of
+            // archive size on the large benchmark corpus.
+            let offsets: Vec<u64> = {
+                let mut offsets = Vec::with_capacity(chunks.len());
+                let mut offset = 0u64;
+                for chunk in &chunks {
+                    offsets.push(offset);
+                    offset += chunk.len() as u64;
+                }
+                offsets
+            };
+            // Phase 1: filter plans (transformed bytes plus
+            // segments) per chunk, in parallel.
+            let plan_results: Vec<Vec<(usize, Option<(Vec<u8>, Vec<FilterSegment>)>)>> =
                 std::thread::scope(|scope| {
                     let mut handles = Vec::new();
                     for w in 0..workers {
                         let chunks_ref = &chunks;
-                        handles.push(scope.spawn(
-                            move || -> io::Result<Vec<(usize, Vec<u8>, Option<Vec<u8>>)>> {
-                                let mut out = Vec::new();
-                                for i in (w..chunks_ref.len()).step_by(workers) {
-                                    let mut st = EncoderState::new();
-                                    let mut block = Vec::new();
-                                    let offset: u64 =
-                                        chunks_ref[..i].iter().map(|c| c.len() as u64).sum();
-                                    let (_, effective) = write_block(
-                                        &[],
-                                        &chunks_ref[i],
-                                        offset,
-                                        window,
-                                        method,
-                                        i + 1 == chunks_ref.len(),
-                                        &mut st,
-                                        &mut block,
-                                    )?;
-                                    out.push((i, block, effective));
-                                }
-                                Ok(out)
-                            },
-                        ));
+                        let offsets_ref = &offsets;
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::new();
+                            for i in (w..chunks_ref.len()).step_by(workers) {
+                                let plan = if method >= 3 {
+                                    filter_plan(&chunks_ref[i], offsets_ref[i])
+                                } else {
+                                    None
+                                };
+                                out.push((i, plan));
+                            }
+                            out
+                        }));
                     }
                     handles
                         .into_iter()
-                        .map(|h| {
-                            h.join()
-                                .unwrap_or_else(|_| Err(io::Error::other("block worker panicked")))
-                        })
+                        .map(|h| h.join().unwrap_or_default())
                         .collect()
                 });
-            let mut blocks: Vec<Option<(Vec<u8>, Option<Vec<u8>>)>> = Vec::new();
+            let mut plans: Vec<Option<(Vec<u8>, Vec<FilterSegment>)>> = Vec::new();
+            plans.resize_with(chunks.len(), || None);
+            for result in plan_results {
+                for (i, plan) in result {
+                    plans[i] = plan;
+                }
+            }
+            // Effective bytes per chunk: transformed when a
+            // plan exists, plain otherwise. This is exactly
+            // what the decoder window will hold.
+            let effectives: Vec<&[u8]> = chunks
+                .iter()
+                .zip(plans.iter())
+                .map(|(chunk, plan)| match plan {
+                    Some((transformed, _)) => transformed.as_slice(),
+                    None => chunk.as_slice(),
+                })
+                .collect();
+            // Phase 2: encode in parallel with history overlap.
+            let overlap_cap = match method {
+                5 => window.min(4 * 1024 * 1024),
+                4 => window.min(2 * 1024 * 1024),
+                _ => window.min(EFFECTIVE_HISTORY_CAP),
+            };
+            let results: Vec<Vec<(usize, Vec<u8>)>> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for w in 0..workers {
+                    let chunks_ref = &chunks;
+                    let plans_ref = &plans;
+                    let effectives_ref = &effectives;
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::new();
+                        for i in (w..chunks_ref.len()).step_by(workers) {
+                            let history = effective_tail(&effectives_ref[..i], overlap_cap);
+                            let mut st = EncoderState::new();
+                            let block = match &plans_ref[i] {
+                                Some((transformed, segments)) => encode_data_block(
+                                    &history,
+                                    transformed,
+                                    Some(segments),
+                                    window,
+                                    method,
+                                    i + 1 == chunks_ref.len(),
+                                    &mut st,
+                                ),
+                                None => encode_data_block(
+                                    &history,
+                                    &chunks_ref[i],
+                                    None,
+                                    window,
+                                    method,
+                                    i + 1 == chunks_ref.len(),
+                                    &mut st,
+                                ),
+                            };
+                            out.push((i, block));
+                        }
+                        out
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            let mut blocks: Vec<Option<Vec<u8>>> = Vec::new();
             blocks.resize_with(chunks.len(), || None);
-            for r in results {
-                for (i, b, effective) in r? {
-                    blocks[i] = Some((b, effective));
+            for result in results {
+                for (i, block) in result {
+                    blocks[i] = Some(block);
                 }
             }
             let mut unpacked = 0u64;
             let mut packed = 0u64;
-            let mut last_effective: Option<Vec<u8>> = None;
             for (chunk, block) in chunks.iter().zip(blocks) {
-                let (block, effective) = block.unwrap();
+                let block = block.expect("every chunk encoded");
                 writer.write_all(&block)?;
                 packed += block.len() as u64;
                 unpacked += chunk.len() as u64;
-                last_effective = effective;
             }
-            if let Some(last) = chunks.last() {
-                // Solid continuation history must be the
-                // effective (transformed) bytes the decoder
-                // window holds, not the plain chunk.
-                state.history = tail(&[], last_effective.as_deref().unwrap_or(last), window);
-            }
+            // Solid continuation history must be the effective
+            // (transformed) bytes the decoder window holds,
+            // not the plain chunks.
+            state.history = effective_tail(&effectives, history_cap(method, window));
             return Ok((unpacked, packed));
         } else if let Some(chunk) = chunks.into_iter().next() {
             let mut block = Vec::new();
             let (packed, effective) = write_block(&[], &chunk, 0, window, method, true, state, &mut block)?;
             writer.write_all(&block)?;
-            state.history = tail(&[], effective.as_deref().unwrap_or(&chunk), window);
+            state.history = tail(&[], effective.as_deref().unwrap_or(&chunk), method, window);
             return Ok((chunk.len() as u64, packed));
         } else {
             return Ok((0, 0));
@@ -1476,7 +1914,7 @@ pub fn compress_stream_state<R: Read, W: Write>(
                 write_block(&history, &prev, unpacked, window, method, is_last, state, writer)?;
             packed += written;
             unpacked += prev.len() as u64;
-            push_tail(&mut history, effective.as_deref().unwrap_or(&prev), window);
+            push_tail(&mut history, effective.as_deref().unwrap_or(&prev), method, window);
             if is_last {
                 state.history = history;
                 break;
@@ -1493,7 +1931,7 @@ pub fn compress_stream_state<R: Read, W: Write>(
                 write_block(&history, &prev, unpacked, window, method, true, state, writer)?;
             packed += written;
             unpacked += prev.len() as u64;
-            push_tail(&mut history, effective.as_deref().unwrap_or(&prev), window);
+            push_tail(&mut history, effective.as_deref().unwrap_or(&prev), method, window);
             state.history = history;
             break;
         }
@@ -1505,8 +1943,8 @@ pub fn compress_stream_state<R: Read, W: Write>(
 /// only when it doubles: amortized O(chunk) instead of copying
 /// the whole cap per tiny solid file. write_block slices the
 /// last cap bytes, so holding up to 2x cap is invisible.
-fn push_tail(history: &mut Vec<u8>, chunk: &[u8], window: usize) {
-    let cap = window.min(EFFECTIVE_HISTORY_CAP);
+fn push_tail(history: &mut Vec<u8>, chunk: &[u8], method: u64, window: usize) {
+    let cap = history_cap(method, window);
     if chunk.len() >= cap {
         history.clear();
         history.extend_from_slice(&chunk[chunk.len() - cap..]);
@@ -1518,10 +1956,10 @@ fn push_tail(history: &mut Vec<u8>, chunk: &[u8], window: usize) {
     }
 }
 
-fn tail(history: &[u8], chunk: &[u8], window: usize) -> Vec<u8> {
+fn tail(history: &[u8], chunk: &[u8], method: u64, window: usize) -> Vec<u8> {
     // Effective history cap matches write_block; storing more
     // only copies megabytes per tiny solid file.
-    let window = window.min(EFFECTIVE_HISTORY_CAP);
+    let window = history_cap(method, window);
     if chunk.len() >= window {
         chunk[chunk.len() - window..].to_vec()
     } else {
@@ -1531,6 +1969,54 @@ fn tail(history: &[u8], chunk: &[u8], window: usize) -> Vec<u8> {
         next.extend_from_slice(chunk);
         next
     }
+}
+
+/// Last `cap` bytes across a sequence of effective chunks,
+/// oldest first. Used for parallel history overlap and for
+/// solid continuation history after a parallel encode.
+fn effective_tail(effectives: &[&[u8]], cap: usize) -> Vec<u8> {
+    let mut tail = Vec::with_capacity(cap.min(
+        effectives.iter().map(|chunk| chunk.len()).sum(),
+    ));
+    for chunk in effectives.iter().rev() {
+        if tail.len() >= cap {
+            break;
+        }
+        let take = (cap - tail.len()).min(chunk.len());
+        let mut next = Vec::with_capacity(take + tail.len());
+        next.extend_from_slice(&chunk[chunk.len() - take..]);
+        next.extend_from_slice(&tail);
+        tail = next;
+    }
+    tail
+}
+
+/// Encode one chunk's effective bytes (plain, or transformed
+/// with its filter segments) against `history` into a block.
+/// History is sliced to the method's effective cap: distances
+/// stay valid, far matches beyond the cap are simply not
+/// found. This is the shared core of the sequential trial
+/// encode and the parallel forced-plan encode.
+fn encode_data_block(
+    history: &[u8],
+    data: &[u8],
+    segments: Option<&[FilterSegment]>,
+    window: usize,
+    method: u64,
+    last: bool,
+    state: &mut EncoderState,
+) -> Vec<u8> {
+    let cap = history_cap(method, window);
+    let hist = &history[history.len().saturating_sub(cap)..];
+    let initial_last_len = state.last_len;
+    let tokens = tokenize(Seg { hist, data }, window, method, state);
+    let tokens = match segments {
+        Some(segments) => insert_filter_tokens(tokens, segments, initial_last_len),
+        None => tokens,
+    };
+    let mut block = Vec::new();
+    encode_block(&tokens, last, state, &mut block);
+    block
 }
 
 /// Encode one chunk, trial-encoding the filtered form when a
@@ -1554,19 +2040,7 @@ fn write_block<W: Write>(
                   segments: Option<&[FilterSegment]>,
                   trial_state: &mut EncoderState|
      -> Vec<u8> {
-        // Cap effective history: copying the whole solid history
-        // per small file was gigabytes of memcpy. Distances stay
-        // valid, far matches beyond cap are simply not found.
-        let hist = &history[history.len().saturating_sub(EFFECTIVE_HISTORY_CAP)..];
-        let initial_last_len = trial_state.last_len;
-        let tokens = tokenize(Seg { hist, data }, window, method, trial_state);
-        let tokens = match segments {
-            Some(segments) => insert_filter_tokens(tokens, segments, initial_last_len),
-            None => tokens,
-        };
-        let mut block = Vec::new();
-        encode_block(&tokens, last, trial_state, &mut block);
-        block
+        encode_data_block(history, data, segments, window, method, last, trial_state)
     };
     let plan = if method >= 3 {
         filter_plan(chunk, file_offset)
@@ -1713,7 +2187,7 @@ mod tests {
 
     #[test]
     fn large_blocks_always_carry_fresh_tables() {
-        // Oracle rev m1-solid: the second 256 KiB
+        // Interop rev m1-solid: the second 256 KiB
         // all-literal block of a solid entry reused
         // the first block's tables and the original
         // extracted it with a checksum error. Large
@@ -1772,6 +2246,85 @@ mod tests {
             )),
             "match past the window cap"
         );
+    }
+
+    #[test]
+    fn history_reach_and_index_caps_by_method() {
+        let window = 32 * 1024 * 1024;
+        assert_eq!(history_cap(5, window), 8 * 1024 * 1024);
+        assert_eq!(history_cap(4, window), 4 * 1024 * 1024);
+        assert_eq!(history_cap(3, window), EFFECTIVE_HISTORY_CAP);
+        assert_eq!(history_cap(5, 128 * 1024), 128 * 1024);
+        // Best indexes far more history than the old flat
+        // 2,048 cap on a full block, but tiny blocks stay cheap.
+        assert_eq!(history_index_cap(5, 4 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(history_index_cap(5, 100), HISTORY_INDEX_CAP);
+        assert_eq!(history_index_cap(4, 4 * 1024 * 1024), 256 * 1024);
+        assert_eq!(history_index_cap(3, 4 * 1024 * 1024), HISTORY_INDEX_CAP);
+        // Effective tail spans chunk boundaries oldest-first.
+        let a: &[u8] = b"abcdef";
+        let b: &[u8] = b"ghij";
+        assert_eq!(effective_tail(&[a, b], 4), b"ghij");
+        assert_eq!(effective_tail(&[a, b], 7), b"defghij");
+        assert_eq!(effective_tail(&[a, b], 64), b"abcdefghij");
+        assert_eq!(effective_tail(&[], 64), b"");
+    }
+
+    #[test]
+    fn best_price_parse_reconstructs_and_uses_short_matches() {
+        // Text-like data with many length-3 repeats separated
+        // by varying bytes: the price parse must reconstruct
+        // exactly and beat literal-only tokenization.
+        let mut data = Vec::new();
+        let mut seed = 0x12345678u32;
+        for _ in 0..4000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.extend_from_slice(b"the ");
+            data.push(b'a' + ((seed >> 24) % 26) as u8);
+            data.extend_from_slice(b" of ");
+            data.push(b'a' + ((seed >> 16) % 26) as u8);
+            data.push(b' ');
+        }
+        let mut state = EncoderState::new();
+        let tokens = tokenize(Seg { hist: &[], data: &data }, 128 * 1024, 5, &mut state);
+        assert!(tokens.len() < data.len() / 2, "tokens {}", tokens.len());
+        let mut out: Vec<u8> = Vec::new();
+        let mut old = [0usize; 4];
+        let mut last = 0usize;
+        for token in &tokens {
+            match *token {
+                Token::Literal(b) => out.push(b),
+                Token::Match { len, dist } => {
+                    let (len, dist) = (len as usize, dist as usize);
+                    assert!(len >= 3 + length_bonus(dist) || (len == 2 && dist <= 16));
+                    for _ in 0..len {
+                        let b = out[out.len() - dist];
+                        out.push(b);
+                    }
+                    old = [dist, old[0], old[1], old[2]];
+                    last = len;
+                }
+                Token::RepeatLast => {
+                    for _ in 0..last {
+                        let b = out[out.len() - old[0]];
+                        out.push(b);
+                    }
+                }
+                Token::RepeatDist { index, len } => {
+                    let (index, len) = (index as usize, len as usize);
+                    let dist = old[index];
+                    for _ in 0..len {
+                        let b = out[out.len() - dist];
+                        out.push(b);
+                    }
+                    old.copy_within(0..index, 1);
+                    old[0] = dist;
+                    last = len;
+                }
+                Token::Filter { .. } => panic!("tokenize never emits filters"),
+            }
+        }
+        assert_eq!(out, data);
     }
 
     #[test]

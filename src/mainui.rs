@@ -3,7 +3,7 @@
 //! enablement, hover hints and accelerators. The Win32 layer in
 //! win32.rs renders this; keeping the decisions here makes them
 //! unit-testable off Windows. Behavior follows the measured original
-//! (rea50/01-main.md, ui-rea-report-2.md FILELISTCOLUMNS / MAIN_MENU /
+//! (original FILELISTCOLUMNS / MAIN_MENU layout /
 //! MENUACC / LISTACC / FILEACC / strings 120-132, 140-161).
 
 /// The ten file-list columns, in original order (strings 120-132).

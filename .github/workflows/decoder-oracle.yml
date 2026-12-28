@@ -960,7 +960,7 @@ jobs:
             Remove-Item -Recurse -Force $o1, $o2 -ErrorAction SilentlyContinue
           }
 
-          # ---- Morty scenario leg: stateful interactions --------
+          # ---- Stateful interaction scenarios -------------------
           # Operations and hostile states the create/extract
           # matrix cannot express: recovery, wrong passwords on
           # volume sets, overwrite/readonly, hostile entry
@@ -1162,7 +1162,7 @@ jobs:
               "convertRc=$($rc.Rc) extractRc=$($r2.Rc) text=$hasText" @($rc.Log, $r2.Log)
           }
 
-          # ---- Morty wild leg: hostile shapes, both ways -------
+          # ---- Hostile-shape scenarios, both ways --------------
           # Every create case runs with BOTH creators and is
           # extracted by BOTH binaries (reverse included);
           # stateful cases compare outcome class between the

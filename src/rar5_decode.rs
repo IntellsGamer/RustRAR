@@ -21,7 +21,7 @@
 //! - Original-created archives may use block splits, table
 //!   reuse, level-table zero escapes and filter placements our
 //!   encoder never emits; those paths are implemented from the
-//!   format layout and oracle-fixture confirmed 2026-12-27
+//!   format layout and interop-fixture confirmed 2026-12-27
 //!   (solid/audio/encrypted/volume fixtures).
 //!
 //! Wiring: the only RAR5 extraction path.
@@ -168,7 +168,7 @@ mod lz_tests {
 
     #[test]
     fn lz_empty_file_tables_only_block_empty_main() {
-        // Oracle rar5-enc empty.txt: an encrypted empty file
+        // Interop rar5-enc empty.txt: an encrypted empty file
         // still carries a compressed block, tables only, with
         // every code length zero (empty main table). Hand-build
         // that block: level lengths all zero except symbol 19
@@ -336,6 +336,41 @@ mod lz_tests {
         std::env::remove_var("RUSTAR_THREADS");
         let archive = build_archive(&dir, &[("prog.exe", &code, &packed, 3, false, 8)]);
         assert_eq!(extract_all(&archive)[0].1, code);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lz_parallel_chunks_history_overlap_best() {
+        // Parallel chunks encode against the previous chunks'
+        // effective bytes: repeating the first 1 MiB chunk
+        // twice must cost little more than encoding it once,
+        // and must still roundtrip byte-exact at Best (the
+        // price parse plus history overlap path).
+        let dir = temp_dir("lz-par-overlap");
+        let mut chunk = Vec::with_capacity(1024 * 1024);
+        let mut seed = 0x2545F491u32;
+        while chunk.len() < 1024 * 1024 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            chunk.extend_from_slice(
+                format!("word{} ", (seed >> 16) % 4096).as_bytes(),
+            );
+        }
+        chunk.truncate(1024 * 1024);
+        let mut data = chunk.clone();
+        data.extend_from_slice(&chunk);
+        data.extend_from_slice(&chunk);
+        std::env::set_var("RUSTAR_THREADS", "4");
+        let packed = compress(&data, 5, 32 * 1024 * 1024);
+        let single = compress(&chunk, 5, 32 * 1024 * 1024);
+        std::env::remove_var("RUSTAR_THREADS");
+        assert!(
+            packed.len() < single.len() * 3 / 2,
+            "overlap packed {} vs single chunk {}",
+            packed.len(),
+            single.len()
+        );
+        let archive = build_archive(&dir, &[("big.txt", &data, &packed, 5, false, 8)]);
+        assert_eq!(extract_all(&archive)[0].1, data);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -570,7 +605,7 @@ pub struct Entry {
     pub attributes: u64,
     /// Unix mtime seconds: header field, or the extra-area
     /// time record when the header field is absent (original
-    /// -tsmca archives, oracle wild-timestamps-years).
+    /// -tsmca archives, interop wild-timestamps-years).
     pub mtime: Option<u32>,
     /// Creation/access unix seconds from the time record.
     pub ctime: i64,
@@ -636,7 +671,7 @@ pub struct Portion {
 /// symlink, 3 = Windows junction, 4 = hard link, 5 = file
 /// copy (data duplicates another archive entry). Flags
 /// 0x0001 = target is a directory. Target is UTF-8.
-/// ORACLE-CONFIRM kind numbering against original-created
+/// UNVERIFIED kind numbering against original-created
 /// link archives (published layout).
 #[derive(Debug, Clone)]
 pub struct Redirection {
@@ -1430,7 +1465,7 @@ impl Archive {
             // header: the original writes the volume's QO
             // (quick-open) record there, after the split portion
             // and before the end header, then zero padding to
-            // the volume size (oracle rar5-vol part1: portion,
+            // the volume size (interop rar5-vol part1: portion,
             // QO, end, 8 zero bytes). Skip service blocks (a
             // split one resolves recursively, landing in the
             // volume that then holds our continuation) and
@@ -1593,7 +1628,7 @@ impl Archive {
             // differ: the original clears it on non-final
             // portion headers (packed checksum plain) and sets
             // it on the final header (unpacked checksum
-            // tweaked), oracle enc-vol. The final header's
+            // tweaked), interop enc-vol. The final header's
             // flags govern the unpacked checksum, so adopt
             // them; each portion keeps its own packed tweak.
             if let Some(enc) = &cont.encryption {
@@ -1773,7 +1808,7 @@ impl Archive {
         }
         // Compressed service data (our CMT writer compresses
         // like the original; a stored 147 KiB comment was
-        // truncated by the original's listing, oracle
+        // truncated by the original's listing, interop
         // wild-huge-comment-list-rr).
         if entry.method > 0 {
             let begun = self.extraction_begun;
@@ -1933,7 +1968,7 @@ impl Archive {
 
     /// Stored BLAKE2sp, tweaked variant likewise: stored
     /// digest is HMAC-SHA256(hash_key, plain digest) when the
-    /// encryption record sets flag 0x0002. ORACLE-CONFIRM
+    /// encryption record sets flag 0x0002. UNVERIFIED
     /// against original-created -htb encrypted archives.
     fn blake_matches(
         entry: &Entry,
@@ -2003,7 +2038,7 @@ impl Archive {
             remaining -= n as u64;
         }
         // Encrypted padding tail: less than one block. The
-        // original pads with random bytes (oracle store-enc),
+        // original pads with random bytes (interop store-enc),
         // so only the length is checked, never the content.
         if entry.encryption.is_some() {
             let mut tail = Vec::new();
@@ -2046,7 +2081,7 @@ impl Archive {
 // MSB-first bit payload. Tables: 20 level code lengths as nibbles
 // (15 = zero-run escape, next nibble + 2 zero lengths; level
 // symbols 0-15 literal length, 16/17 repeat previous, 18/19 zero
-// run; oracle-confirmed 2026-12-27 against original-created
+// run; unverifieded 2026-12-27 against original-created
 // fixtures — a 19-symbol renumbering is isomorphic on tables
 // without a length-15 literal, which is how it hid), RLE lengths
 // for Main 306 / Distance 64 / Align 16 / Length 44.
@@ -2589,7 +2624,7 @@ fn parse_tables(br: &mut BitReader) -> io::Result<Tables> {
     let (align, length) = rest.split_at(ALIGN_SYMBOLS);
     // An empty main table is not corrupt per se: an encrypted
     // empty file carries a tables-only block whose lengths are
-    // all zero (oracle rar5-enc empty.txt), and a solid empty
+    // all zero (interop rar5-enc empty.txt), and a solid empty
     // file's block exists only to establish tables. Decoding a
     // symbol from it still errors in Huffman::decode, and a
     // zero quota never asks for one.
@@ -2637,7 +2672,7 @@ impl Archive {
             if saw_last {
                 // Encrypted entries carry a padding tail of
                 // less than one block after the last compressed
-                // block (random bytes in the original, oracle
+                // block (random bytes in the original, interop
                 // store-enc); anything longer is trailing
                 // garbage.
                 if entry.encryption.is_some() && packed_left < 16 {
@@ -3007,7 +3042,7 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
             // version vint (0 = AES-256), flags vint (0x0001
             // password check present, 0x0002 tweaked checksums),
             // KDF count byte, salt (16), IV (16), optional
-            // password check (12). Oracle-confirm type numbering
+            // password check (12). Unverified type numbering
             // against original-created archives.
             1 => {
                 let version = read_vint(extra, &mut rp)
@@ -3465,9 +3500,9 @@ mod tests {
     }
 
     #[test]
-    fn oracle_table_grammar_20_level_symbols() {
+    fn table_grammar_20_level_symbols() {
         // Block payload of an original-created RAR5 -m3 archive
-        // (oracle fixture rar5-m3, text.txt). Level alphabet is
+        // (interop fixture rar5-m3, text.txt). Level alphabet is
         // 20 symbols: 0-15 literal lengths, 16/17 repeat previous,
         // 18/19 zero runs, nibble escape 15 = next nibble + 2
         // zero lengths. All four tables must parse complete.
@@ -3495,7 +3530,7 @@ mod tests {
     }
 
     #[test]
-    fn oracle_table_grammar_random_and_audio_blocks() {
+    fn table_grammar_random_and_audio_blocks() {
         // Table headers of original-created blocks that the
         // 19-symbol reading desynced on (oversubscribed level
         // table): rar5-m3-solid random.bin block 0 and
@@ -3947,7 +3982,7 @@ mod vol_tests {
 
     #[test]
     fn split_entry_with_qo_service_before_end_header() {
-        // Oracle rar5-vol / rar5-solid-vol / rar5-henc-vol:
+        // Interop rar5-vol / rar5-solid-vol / rar5-henc-vol:
         // the original writes the volume's QO service block
         // after a split entry's portion and before the end
         // header, then zero padding to the volume size. That

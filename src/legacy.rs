@@ -16,7 +16,7 @@
 //! `Format` enum and `detect()` in main.rs do not route to
 //! them, so those archives do not open in the GUI or CLI yet.
 //! Do not describe them as supported until dispatch is wired
-//! and oracle-tested.
+//! and interop-tested.
 
 use std::collections::HashSet;
 use std::fs::File;
