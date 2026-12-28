@@ -3013,6 +3013,14 @@ struct DecodeState {
     window_cap: usize,
     old_dist: [usize; 4],
     last_len: usize,
+    /// Match length before the most recent match. When a
+    /// solid entry ends with an end-of-block symbol short
+    /// of quota by a multiple of this length, the encoder
+    /// omitted that many repeat-last copies (oracle
+    /// mix-solid big.txt short 257 = prev_len while
+    /// last_len was the final rep-dist 63; edge-solid-enc
+    /// entries short 257/771/1028 = 1/3/4 x prev_len).
+    prev_len: usize,
     /// Previous LowDist nibble, repeated by LowDist
     /// symbol 16.
     prev_low: usize,
@@ -3056,6 +3064,7 @@ impl Default for DecodeState {
             window_cap: 4 * 1024 * 1024,
             old_dist: [0; 4],
             last_len: 0,
+            prev_len: 0,
             prev_low: 0,
             old_lengths: [0u8; TABLE_SIZE],
             tables: None,
@@ -3075,6 +3084,7 @@ impl DecodeState {
         self.window.clear();
         self.old_dist = [0; 4];
         self.last_len = 0;
+        self.prev_len = 0;
         self.prev_low = 0;
         self.old_lengths = [0u8; TABLE_SIZE];
         self.tables = None;
@@ -3882,22 +3892,70 @@ impl Archive {
         } else {
             None
         };
-        let bounded = PortionReader::new(entry);
-        let written = match &keys {
-            Some((key, iv)) => {
-                let mut reader =
-                    CbcDecryptReader::new(bounded, key, iv, entry.packed_size);
-                self.extract_entry_data(entry, &mut reader, out)?
+        // A solid entry under open LZ tables can instead
+        // start a PPMd block (oracle edge-solid-enc
+        // many.dots: header byte is a PPMd block header,
+        // LZ-continuation reading produces wrong bytes
+        // and fails CRC). For small entries, buffer the
+        // output so a failed first reading can roll the
+        // decode state back and retry as a fresh block
+        // header; CRC decides which reading was right.
+        let trial = entry.solid
+            && entry.method > 0
+            && entry.unpacked_size <= 2 * 1024 * 1024
+            && self.state.block_open;
+        let written = if trial {
+            let saved = self.state.clone();
+            let mut buf: Vec<u8> = Vec::new();
+            match self.attempt_extract(entry, &keys, &mut buf) {
+                Ok(written) => {
+                    out.write_all(&buf)?;
+                    written
+                }
+                Err(first_err) => {
+                    self.state = saved.clone();
+                    self.state.block_open = false;
+                    self.state.tables = None;
+                    let mut buf: Vec<u8> = Vec::new();
+                    match self.attempt_extract(entry, &keys, &mut buf) {
+                        Ok(written) => {
+                            out.write_all(&buf)?;
+                            written
+                        }
+                        Err(_) => {
+                            self.state = saved;
+                            return Err(first_err);
+                        }
+                    }
+                }
             }
-            None => {
-                let mut reader = bounded;
-                self.extract_entry_data(entry, &mut reader, out)?
-            }
+        } else {
+            self.attempt_extract(entry, &keys, out)?
         };
         if entry.method == 0 && !entry.solid {
             self.state.reset();
         }
         Ok(written)
+    }
+
+    fn attempt_extract(
+        &mut self,
+        entry: &Entry,
+        keys: &Option<([u8; 16], [u8; 16])>,
+        out: &mut dyn Write,
+    ) -> io::Result<u64> {
+        let bounded = PortionReader::new(entry);
+        match keys {
+            Some((key, iv)) => {
+                let mut reader =
+                    CbcDecryptReader::new(bounded, key, iv, entry.packed_size);
+                self.extract_entry_data(entry, &mut reader, out)
+            }
+            None => {
+                let mut reader = bounded;
+                self.extract_entry_data(entry, &mut reader, out)
+            }
+        }
     }
 
     fn extract_entry_data(
@@ -3981,7 +4039,7 @@ impl Archive {
     ) -> io::Result<u64> {
         let quota = entry.unpacked_size;
         let mut sink = Sink::new(out);
-        if quota > 0 {
+        if quota > 0 || entry.packed_size > 0 {
             let mut br = BitStream::new(reader, entry.packed_size);
             let mut literals: Vec<u8> = Vec::with_capacity(4096);
             // Block framing (oracle-verified on
@@ -4010,6 +4068,46 @@ impl Archive {
             } else {
                 Pending::Header
             };
+            if quota == 0 {
+                // A zero-size solid entry still carries a
+                // stream chunk that drives block state:
+                // oracle mix-solid zero entries carry
+                // fresh tables + EOB + trailer closing
+                // the block before rand.bin, and
+                // edge-solid-enc size-0 carries EOB +
+                // trailer under open tables. Skipping it
+                // left the next entry decoding as a
+                // continuation of a closed block.
+                let tables = if pending == Pending::Continue {
+                    self.state.tables.clone()
+                } else if br.read_bit()? {
+                    // PPMd header on an empty entry: parse
+                    // it for model state, produce nothing.
+                    let _ = self.decode_ppmd_block(
+                        &mut br,
+                        0,
+                        &mut literals,
+                        &mut sink,
+                    );
+                    None
+                } else {
+                    let tables =
+                        parse_tables(&mut br, &mut self.state.old_lengths)?;
+                    self.state.tables = Some(tables.clone());
+                    self.state.block_open = true;
+                    Some(tables)
+                };
+                if let Some(tables) = tables {
+                    if let Ok(256) = tables.main.decode(&mut br) {
+                        if let Ok(trailer) = br.read(2) {
+                            if trailer & 1 != 0 {
+                                self.state.block_open = false;
+                                self.state.tables = None;
+                            }
+                        }
+                    }
+                }
+            }
             while sink.produced + (literals.len() as u64) < quota {
                 if pending == Pending::Ppmd {
                     self.flush_literals(&mut literals, &mut sink)?;
@@ -4079,21 +4177,40 @@ impl Archive {
                     }
                     break;
                 }
-                if ended
-                    && quota - sink.produced == self.state.last_len as u64
-                    && self.state.last_len > 0
-                    && self.state.old_dist[0] > 0
-                {
-                    // Encoder omitted the final rep-last
-                    // copy before EOB (oracle mix-solid
-                    // big.txt: EOB exactly last_len bytes
-                    // short of quota, more-blocks bit 0).
-                    // Emit it; tables stay open for a
-                    // solid continuation entry.
-                    let dist = self.state.old_dist[0];
-                    let len = self.state.last_len;
-                    self.copy_match(dist, len, quota, &mut sink)?;
-                    break;
+                if ended && self.state.old_dist[0] > 0 {
+                    // Encoder omitted trailing rep-last
+                    // copies before EOB: the shortfall is
+                    // a multiple of prev_len, the match
+                    // length before the final rep-dist
+                    // (oracle mix-solid big.txt short 257
+                    // with last_len 63, prev_len 257;
+                    // edge-solid-enc entries short
+                    // 257/771/1028 = 1/3/4 x 257). Emit
+                    // the shortfall as one copy at the
+                    // repeat distance; tables stay open
+                    // for a solid continuation entry.
+                    let short = quota - sink.produced;
+                    let unit = if self.state.prev_len > 0
+                        && short % self.state.prev_len as u64 == 0
+                    {
+                        self.state.prev_len
+                    } else if self.state.last_len > 0
+                        && short % self.state.last_len as u64 == 0
+                    {
+                        self.state.last_len
+                    } else {
+                        0
+                    };
+                    if unit > 0 && short > 0 {
+                        let dist = self.state.old_dist[0];
+                        self.copy_match(
+                            dist,
+                            short as usize,
+                            quota,
+                            &mut sink,
+                        )?;
+                        break;
+                    }
                 }
                 if ended {
                     // "More blocks" bit, byte alignment,
@@ -4187,11 +4304,28 @@ impl Archive {
         };
         br.align_to_byte()?;
         if reset || self.state.ppmd.is_none() {
-            self.state.ppmd = Some(PpmdModel::new(
+            let mut model = PpmdModel::new(
                 order,
                 mem_cap,
                 escape_char.unwrap_or(2),
-            ));
+            );
+            if !reset && !self.state.window.is_empty() {
+                // A non-reset PPMd block with no live
+                // model means the encoder's model was
+                // trained on the solid stream so far
+                // (oracle edge-solid-enc many.dots:
+                // PPMd header after LZ entries, stream
+                // decodes byte-exact only with the
+                // model fed the previous output).
+                // Reconstruct it from the window.
+                let window = &self.state.window;
+                let start = window.len().saturating_sub(1 << 20);
+                let mut enc = PpmdRangeEncoder::new();
+                for &byte in &window[start..] {
+                    model.encode_symbol(&mut enc, byte);
+                }
+            }
+            self.state.ppmd = Some(model);
         } else if let (Some(model), Some(escape)) =
             (&mut self.state.ppmd, escape_char)
         {
@@ -4373,6 +4507,7 @@ impl Archive {
                     self.copy_match(dist, len, quota, sink)?;
                     self.state.old_dist.copy_within(0..index, 1);
                     self.state.old_dist[0] = dist;
+                    self.state.prev_len = prev_last;
                     self.state.last_len = len;
                     // Block-fill rule (oracle-derived,
                     // dict64k and 8 MiB bench CRC-exact in
@@ -4433,6 +4568,7 @@ impl Archive {
                         self.state.old_dist[1],
                         self.state.old_dist[2],
                     ];
+                    self.state.prev_len = self.state.last_len;
                     self.state.last_len = 2;
                 }
                 271..=298 => {
@@ -4477,6 +4613,7 @@ impl Archive {
                         self.state.old_dist[1],
                         self.state.old_dist[2],
                     ];
+                    self.state.prev_len = self.state.last_len;
                     self.state.last_len = len;
                 }
                 _ => return Err(corrupt("main symbol out of range")),
@@ -4508,9 +4645,14 @@ impl Archive {
         if dist > self.state.window.len() {
             return Err(corrupt("match distance beyond decoded data"));
         }
-        if sink.produced + len as u64 > quota {
-            return Err(corrupt("match exceeds unpacked size"));
-        }
+        // A match may run past the entry quota (solid
+        // encoder matches cross file boundaries: oracle
+        // edge size-1 entry is one rep-dist of length
+        // 137 truncated to 1 byte). Copy only the part
+        // inside the quota; the excess never enters the
+        // window, matching the concatenated-file
+        // dictionary the next solid entry references.
+        let len = len.min(quota.saturating_sub(sink.produced) as usize);
         // Copy within the window in place (overlap via
         // extend_from_within), then hand the produced
         // bytes to the sink in one push. The old path

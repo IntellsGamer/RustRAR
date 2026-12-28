@@ -995,7 +995,20 @@ impl<'a> MatchFinder<'a> {
         // Head table sized to the segment: a fixed 2 MiB table
         // memset per small file dominated small-file archiving.
         let indexed = prev_base + (data.len() - hist_len);
-        let hash_bits = (indexed.max(2).ilog2()).clamp(10, 13);
+        // Cap was 13 bits: a 4 MiB block put ~512 positions in
+        // each bucket, so Best (chain 1024) spent its whole
+        // budget on hash collisions at nearly every literal.
+        // Size to the segment instead, capped by chain depth:
+        // shallow methods never walk far enough to need a big
+        // table (and its memset), Best gets ~8 positions per
+        // bucket on a full block.
+        let cap_bits = match chain_limit {
+            0..=1 => 13,
+            2..=16 => 15,
+            17..=256 => 17,
+            _ => HASH_BITS,
+        };
+        let hash_bits = (indexed.max(2).ilog2()).clamp(10, cap_bits);
         head.clear();
         head.resize(1 << hash_bits, -1);
         Self {
@@ -1046,27 +1059,54 @@ impl<'a> MatchFinder<'a> {
     }
     /// Longest match at `pos` within the window; (len, dist), len 0 if none.
     fn find(&self, pos: usize, end: usize) -> (usize, usize) {
+        self.find_beat(pos, end, 0)
+    }
+    /// Like `find`, but only a match longer than `beat` counts
+    /// (lazy evaluation: anything shorter is discarded anyway),
+    /// so the search stops at the first candidate that beats it
+    /// instead of hunting for the longest.
+    fn find_beat(&self, pos: usize, end: usize, beat: usize) -> (usize, usize) {
         if pos + 3 >= end {
             return (0, 0);
         }
         let max_len = (end - pos).min(MAX_MATCH + 3);
+        let word = self.data.u32_at(pos);
         let mut best = (0usize, 0usize);
         let mut candidate = self.head[self.hash(pos)];
         let mut chain = 0;
-        while candidate >= 0 && chain < self.chain_limit {
+        // Once a decent match exists, deep chain walks rarely
+        // beat it by enough to pay: shrink the budget as the
+        // best length grows (zlib's good_length idea). Only
+        // bites the deep-chain methods; chain <= 256 unchanged
+        // until best >= 8.
+        let mut limit = self.chain_limit;
+        while candidate >= 0 && chain < limit {
             let cand = candidate as usize;
             let dist = pos - cand;
             if dist == 0 || dist > self.window {
                 break;
             }
-            // Quick reject on the byte that would extend the best match.
-            if best.0 == 0 || (best.0 < max_len && self.data.byte(cand + best.0) == self.data.byte(pos + best.0)) {
+            // Prefilter: hash collisions share a bucket, not the
+            // 4 bytes. One word compare rejects them before the
+            // match-length walk. Then quick-reject on the byte
+            // that would extend past the current threshold.
+            let threshold = best.0.max(beat);
+            if self.data.u32_at(cand) == word
+                && (threshold < 4
+                    || (threshold < max_len
+                        && self.data.byte(cand + threshold) == self.data.byte(pos + threshold)))
+            {
                 let len = match_length(self.data, cand, pos, max_len);
-                if len > best.0 && len >= 2 + length_bonus(dist) {
+                if len > best.0 && len > beat && len >= 2 + length_bonus(dist) {
                     best = (len, dist);
                     // Nice length: searching deeper rarely pays.
-                    if len >= max_len || len >= 16 {
+                    if len >= max_len || len >= 16 || beat > 0 {
                         break;
+                    }
+                    if len >= 8 {
+                        limit = limit.min(64);
+                    } else if len >= 4 {
+                        limit = limit.min(256);
                     }
                 }
             }
@@ -1166,8 +1206,14 @@ fn tokenize(
         }
         // Repeat-distance (258-261): no distance code, so it beats
         // a new match of similar length. Length has no bonus.
+        // A 64+ match already wins; probing four repeat
+        // distances (each a match-length walk) to maybe save a
+        // distance code is not worth it at Best chain depths.
         let mut repeat: Option<(usize, usize)> = None;
         for (index, &rdist) in state.old_dist.iter().enumerate() {
+            if len >= 64 {
+                break;
+            }
             if rdist == 0 || rdist > window || rdist > pos {
                 continue;
             }
@@ -1202,7 +1248,7 @@ fn tokenize(
         if worthwhile {
             if lazy && len < 64 && pos + 1 < end {
                 finder.insert(pos);
-                let (next_len, _) = finder.find(pos + 1, end);
+                let (next_len, _) = finder.find_beat(pos + 1, end, len + 1);
                 if next_len > len + 1 {
                     tokens.push(Token::Literal(segment.byte(pos)));
                     pos += 1;
