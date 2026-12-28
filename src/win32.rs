@@ -9181,11 +9181,23 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             match id {
                 9101 => {
                     // Add archive, bypassing the file picker.
+                    // The workflow's Esc between shots can navigate
+                    // out of the archive, clearing (*app).archive;
+                    // fall back to the evidence files on disk so
+                    // every format trigger still opens the dialog.
                     let seed = (*app)
                         .archive
                         .as_ref()
                         .and_then(|a| a.parent().map(|p| p.join("سلام.txt")))
                         .filter(|p| p.exists())
+                        .or_else(|| {
+                            let p = std::path::PathBuf::from("gui-evidence\\سلام.txt");
+                            p.exists().then_some(p)
+                        })
+                        .or_else(|| {
+                            let p = std::path::PathBuf::from("gui-evidence\\test.rar");
+                            p.exists().then_some(p)
+                        })
                         .or_else(|| (*app).archive.clone());
                     if let Some(f) = seed {
                         add_dialog(app, vec![f]);

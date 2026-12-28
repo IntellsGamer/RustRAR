@@ -122,12 +122,32 @@ jobs:
           }
 
           function Invoke-Timed($exePath, [string[]]$argv, $cwd) {
+            # Start-Process joins ArgumentList unquoted; quote
+            # args with spaces (same fix as decoder-oracle).
+            # A quoted arg ending in '\' needs it doubled or
+            # the native parser eats the closing quote.
+            $argv = @($argv | ForEach-Object {
+              if ($_ -match '\s' -and $_ -notmatch '^"') {
+                '"' + ($_ -replace '\\+$', '$0$0') + '"'
+              } else { $_ } })
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
-              -RedirectStandardInput "$w\empty-stdin.txt" `
-              -RedirectStandardOutput "$w\last-out.txt" `
-              -RedirectStandardError "$w\last-err.txt" `
-              -NoNewWindow -PassThru
+            try {
+              $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
+                -RedirectStandardInput "$w\empty-stdin.txt" `
+                -RedirectStandardOutput "$w\last-out.txt" `
+                -RedirectStandardError "$w\last-err.txt" `
+                -NoNewWindow -PassThru -ErrorAction Stop
+            } catch {
+              # Launch failure = one FAIL cell, never a step
+              # crash losing the whole matrix summary.
+              $sw.Stop()
+              [IO.File]::WriteAllText("$w\last-err.txt",
+                "Start-Process failed: $_ exe=$exePath cwd=$cwd argv=$($argv -join ' ')")
+              return [pscustomobject]@{
+                Rc = -998; Sec = $sw.Elapsed.TotalSeconds
+                CpuSec = 0.0; PeakMB = 0.0
+              }
+            }
             $peak = 0L; $timedOut = $false
             while (-not $p.HasExited) {
               try {
@@ -246,7 +266,9 @@ jobs:
           }
 
           # ---- Dictionary sizes --------------------------------
-          foreach ($dict in '64k', '1m', '8m', '32m', '64m') {
+          # 128k is the RAR5 minimum both tools accept; the
+          # original rejects -md64k with rc7 (run 52273179101).
+          foreach ($dict in '128k', '1m', '8m', '32m', '64m') {
             foreach ($b in $both) {
               Invoke-Cell "rar -m3 -md$dict -mt4" $b.Who $b.Exe 'large' `
                 @('-m3', "-md$dict", '-mt4', '-y', '-r') 'bench.rar' @()
@@ -267,9 +289,14 @@ jobs:
           )
           foreach ($combo in $combos) {
             foreach ($b in $both) {
-              $method = if ($combo.Sw -contains '-m0') { @() } else { @('-m3') }
+              # @(...) around the if: a bare if-expression
+              # unrolls @('-m3') to the scalar '-m3', and
+              # '-m3' + @('-mt4',...) string-concatenates
+              # into '-m3-mt4' (16 combo cells, run
+              # 52273179101). Keep it an array.
+              $method = @(if ($combo.Sw -contains '-m0') { } else { '-m3' })
               Invoke-Cell "rar $($combo.Name) -mt4" $b.Who $b.Exe 'many' `
-                ($method + @('-mt4', '-y', '-r') + $combo.Sw) 'bench.rar' $combo.X
+                ($method + @('-mt4', '-y', '-r') + @($combo.Sw)) 'bench.rar' $combo.X
             }
           }
 
@@ -297,11 +324,11 @@ jobs:
           )
           foreach ($fmt in $formats) {
             Invoke-Cell $fmt.Name 'rustrar' $rr 'large' `
-              ($fmt.Sw + @('-mt4', '-y', '-r')) $fmt.Arc $fmt.X
+              (@($fmt.Sw) + @('-mt4', '-y', '-r')) $fmt.Arc $fmt.X
           }
           foreach ($fmt in $formats | Where-Object { $_.Name -in 'zip', '7z', 'tar.gz', 'tar.zst' }) {
             Invoke-Cell $fmt.Name 'rustrar' $rr 'many' `
-              ($fmt.Sw + @('-mt4', '-y', '-r')) $fmt.Arc $fmt.X
+              (@($fmt.Sw) + @('-mt4', '-y', '-r')) $fmt.Arc $fmt.X
           }
 
           # ---- Report -------------------------------------------

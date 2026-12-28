@@ -324,6 +324,7 @@ jobs:
           public static class WinMsg {
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
           }
           '@
           function Save-Shot($name) {
@@ -334,6 +335,41 @@ jobs:
             $bmp.Save("$PWD\gui-evidence\$name.png")
             $gfx.Dispose(); $bmp.Dispose()
             Write-Host "shot $name"
+          }
+          # Add/Settings shots must prove the dialog actually
+          # opened; a main-window screenshot under a dialog name
+          # is a failed capture, not evidence.
+          function Dialog-Title($name) {
+            if ($name -match 'add') { return 'Archive name and parameters' }
+            if ($name -match 'settings') { return 'Settings' }
+            return $null
+          }
+          function Wait-Dialog($name) {
+            $title = Dialog-Title $name
+            if (-not $title) { return }
+            foreach ($i in 1..20) {
+              if ([WinMsg]::FindWindow($null, $title) -ne [IntPtr]::Zero) { return }
+              Start-Sleep -Milliseconds 500
+            }
+            throw "dialog '$title' did not open for $name"
+          }
+          function Close-Dialog($name) {
+            $title = Dialog-Title $name
+            if ($title) {
+              $h = [WinMsg]::FindWindow($null, $title)
+              if ($h -ne [IntPtr]::Zero) {
+                # WM_CLOSE: one Esc only closes an open dropdown,
+                # and a stray second Esc navigates the main
+                # window out of the archive between shots.
+                [WinMsg]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+                Start-Sleep -Seconds 1
+                if ([WinMsg]::FindWindow($null, $title) -eq [IntPtr]::Zero) { return }
+              }
+            }
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Start-Sleep -Seconds 1
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Start-Sleep -Seconds 1
           }
           Save-Shot 'gui-main'
           $main = $proc.MainWindowHandle
@@ -361,11 +397,9 @@ jobs:
             [WinMsg]::SetForegroundWindow($main) | Out-Null
             [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero) | Out-Null
             Start-Sleep -Seconds 3
+            Wait-Dialog $d[0]
             Save-Shot $d[0]
-            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-            Start-Sleep -Seconds 1
-            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-            Start-Sleep -Seconds 1
+            Close-Dialog $d[0]
           }
           $alive = Get-Process rustrar -ErrorAction SilentlyContinue
           if (-not $alive) { throw "GUI exited early: $($proc.ExitCode)" }
@@ -383,11 +417,9 @@ jobs:
             [WinMsg]::SetForegroundWindow($main) | Out-Null
             [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero) | Out-Null
             Start-Sleep -Seconds 3
+            Wait-Dialog $d[0]
             Save-Shot $d[0]
-            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-            Start-Sleep -Seconds 1
-            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-            Start-Sleep -Seconds 1
+            Close-Dialog $d[0]
           }
           $alive = Get-Process rustrar -ErrorAction SilentlyContinue
           if (-not $alive) { throw "dark GUI exited early: $($proc.ExitCode)" }
