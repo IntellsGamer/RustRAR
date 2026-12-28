@@ -409,6 +409,9 @@ jobs:
             @('sfx', @('-m3', '-sfx'), @('text.txt'), ''),
             @('sfx-enc', @('-m3', '-sfx', "-p$pw"), @('text.txt'), $pw),
             @('sfx-solid', @('-m3', '-sfx', '-s'), @('text.txt', 'small'), ''),
+            @('henc-vol-comment', @('-m3', "-hp$pw", '-v300k', "-z$w\comment.txt"), $base, $pw),
+            @('sfx-vol', @('-m3', '-sfx', '-v300k'), $base, ''),
+            @('sfx-enc-vol', @('-m3', '-sfx', "-p$pw", '-v300k'), $base, $pw),
             @('kitchen-sink', @('-m3', '-s', "-hp$pw", '-v300k', '-rr5', '-k', "-z$w\comment.txt"), $base, $pw)
           )
           foreach ($c in $combos) {
@@ -428,6 +431,9 @@ jobs:
             @('ppmd-enc', @('-ma4', '-m5', '-mct', "-p$pw"), @('ppmd-small.txt'), $pw),
             @('ppmd-solid-henc', @('-ma4', '-m5', '-s', '-mct', "-hp$pw"), @('ppmd-small.txt', 'ppmd-seed2.txt'), $pw),
             @('exe-solid', @('-ma4', '-m5', '-s', '-mce'), @('prog.exe', 'text.txt'), ''),
+            @('solid-enc-vol', @('-ma4', '-m3', '-s', "-p$pw", '-v300k'), $base, $pw),
+            @('henc-vol-comment', @('-ma4', '-m3', "-hp$pw", '-v300k', "-z$w\comment.txt"), $base, $pw),
+            @('sfx-vol', @('-ma4', '-m3', '-sfx', '-v300k'), $base, ''),
             @('sfx-enc', @('-ma4', '-m3', '-sfx', "-p$pw"), @('text.txt'), $pw)
           )
           foreach ($c in $combos4) {
@@ -457,8 +463,9 @@ jobs:
               $part = Get-ChildItem $fixDir -Filter "$name.part*.rar" |
                 Sort-Object Name | Select-Object -First 1
               if (-not $part) {
-                $part = Get-ChildItem $fixDir -Filter "$name.exe" |
-                  Select-Object -First 1
+                # SFX, incl. SFX volume first part (.part1.exe).
+                $part = Get-ChildItem $fixDir -Filter "$name*.exe" |
+                  Sort-Object Name | Select-Object -First 1
               }
               if ($part) { $openPath = $part.FullName }
             }
@@ -731,6 +738,208 @@ jobs:
               Detail = 'both must fail; exact codes shown' }
             Write-Host "$status neg-$name origRc=$($r1.Rc) nativeRc=$($r2.Rc)"
             Remove-Item -Recurse -Force $o1, $o2 -ErrorAction SilentlyContinue
+          }
+
+          # ---- Morty scenario leg: stateful interactions --------
+          # Operations and hostile states the create/extract
+          # matrix cannot express: recovery, wrong passwords on
+          # volume sets, overwrite/readonly, hostile entry
+          # names, archive mutation, conversion. Each scenario
+          # is one PASS/FAIL row; logs kept on failure.
+          function Add-Scenario($name, $ok, $detail, $logs) {
+            $status = if ($ok) { 'PASS' } else { 'FAIL' }
+            $script:results += [pscustomobject]@{ Fixture = "scen-$name"
+              Status = $status; OrigRc = ''; NativeRc = ''; Detail = $detail }
+            Write-Host "$status scen-$name $detail"
+            if (-not $ok) {
+              $dest = Join-Path $failDir "scen-$name"
+              New-Item -ItemType Directory -Force $dest | Out-Null
+              [IO.File]::WriteAllText("$dest\scenario.log", ($logs -join "`n---`n"))
+            }
+          }
+          $scen = Join-Path $w 'scenarios'
+          New-Item -ItemType Directory -Force $scen | Out-Null
+
+          # Wrong / missing password on encrypted volume sets.
+          foreach ($case in @(
+              @('wrongpw-vol', 'rar5-combo-enc-vol'),
+              @('wrongpw-henc-vol', 'rar5-combo-henc-solid-vol'))) {
+            $part = Get-ChildItem $fixDir -Filter "$($case[1]).part1.rar" |
+              Select-Object -First 1
+            if ($part) {
+              $o1 = Join-Path $scen "$($case[0])-orig"
+              $o2 = Join-Path $scen "$($case[0])-native"
+              New-Item -ItemType Directory -Force $o1, $o2 | Out-Null
+              $r1 = Invoke-Tool $orig @('x', '-y', '-pwrong-pw', $part.FullName, "$o1\") $w $false
+              $r2 = Invoke-Tool $rr @('x', '-y', '-pwrong-pw', $part.FullName, "$o2\") $w $true
+              Add-Scenario $case[0] (($r1.Rc -ne 0) -and ($r2.Rc -ne 0)) `
+                "origRc=$($r1.Rc) nativeRc=$($r2.Rc) both must fail" @($r1.Log, $r2.Log)
+            }
+          }
+
+          # Recovery volumes: corrupt a volume, rc rebuilds;
+          # missing volume + missing .rev must fail cleanly.
+          foreach ($who in 'orig', 'rr') {
+            $dir = Join-Path $scen "rev-$who"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $creator = if ($who -eq 'orig') { $orig } else { $rr }
+            $made = Invoke-Tool $creator @('a', '-y', '-r', '-m3', '-v300k', '-rv1',
+              (Join-Path $dir 'set.rar')) + $base $corpus $false
+            $parts = @(Get-ChildItem $dir -Filter 'set.part*.rar' | Sort-Object Name)
+            $revs = @(Get-ChildItem $dir -Filter '*.rev')
+            if ($made.Rc -ne 0 -or $parts.Count -lt 2 -or $revs.Count -lt 1) {
+              Add-Scenario "recovery-vol-$who" $false `
+                "create rc=$($made.Rc) parts=$($parts.Count) rev=$($revs.Count)" @($made.Log)
+              continue
+            }
+            $victim = $parts[1].FullName
+            $saved = [IO.File]::ReadAllBytes($victim)
+            Remove-Item $victim -Force
+            $rc = Invoke-Tool $rr @('rc', $parts[0].FullName) $dir $true
+            $rebuilt = (Test-Path $victim) -and
+              ((Get-FileHash $victim).Hash -eq
+               [BitConverter]::ToString(
+                 [Security.Cryptography.SHA256]::Create().ComputeHash($saved)).Replace('-',''))
+            Add-Scenario "recovery-vol-$who" (($rc.Rc -eq 0) -and $rebuilt) `
+              "rcRc=$($rc.Rc) rebuiltByteExact=$rebuilt" @($made.Log, $rc.Log)
+            # Missing .rev: delete volume and recovery, both fail.
+            Remove-Item $victim -Force -ErrorAction SilentlyContinue
+            $revs | Remove-Item -Force
+            $o1 = Join-Path $scen "norev-$who-orig"
+            $o2 = Join-Path $scen "norev-$who-native"
+            New-Item -ItemType Directory -Force $o1, $o2 | Out-Null
+            $r1 = Invoke-Tool $orig @('x', '-y', $parts[0].FullName, "$o1\") $w $false
+            $r2 = Invoke-Tool $rr @('x', '-y', $parts[0].FullName, "$o2\") $w $true
+            Add-Scenario "missing-rev-$who" (($r1.Rc -ne 0) -and ($r2.Rc -ne 0)) `
+              "origRc=$($r1.Rc) nativeRc=$($r2.Rc) both must fail" @($r1.Log, $r2.Log)
+          }
+          # Recovery record + volumes, corrupted volume bytes.
+          $dir = Join-Path $scen 'rr-vol-corrupt'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $made = Invoke-Tool $orig @('a', '-y', '-r', '-m3', '-rr10', '-v300k',
+            (Join-Path $dir 'set.rar')) + $base $corpus $false
+          $parts = @(Get-ChildItem $dir -Filter 'set.part*.rar' | Sort-Object Name)
+          if ($made.Rc -eq 0 -and $parts.Count -ge 2) {
+            $bytes = [IO.File]::ReadAllBytes($parts[1].FullName)
+            for ($i = 100; $i -lt 600 -and $i -lt $bytes.Length; $i++) {
+              $bytes[$i] = $bytes[$i] -bxor 0xFF
+            }
+            [IO.File]::WriteAllBytes($parts[1].FullName, $bytes)
+            $o1 = Join-Path $scen 'rrvol-orig'; $o2 = Join-Path $scen 'rrvol-native'
+            New-Item -ItemType Directory -Force $o1, $o2 | Out-Null
+            $r1 = Invoke-Tool $orig @('x', '-y', $parts[0].FullName, "$o1\") $w $false
+            $r2 = Invoke-Tool $rr @('x', '-y', $parts[0].FullName, "$o2\") $w $true
+            $agree = (($r1.Rc -eq 0) -eq ($r2.Rc -eq 0))
+            if ($r1.Rc -eq 0 -and $r2.Rc -eq 0) {
+              $agree = (Compare-Trees $o1 $o2).Count -eq 0
+            }
+            Add-Scenario 'recovery-record-vol-corrupt' $agree `
+              "origRc=$($r1.Rc) nativeRc=$($r2.Rc) outcome must agree" @($r1.Log, $r2.Log)
+          }
+
+          # Overwrite readonly file; skip mode must keep it.
+          foreach ($mode in @(@('overwrite-readonly', '-o+'), @('skip-readonly', '-o-'))) {
+            $o2 = Join-Path $scen $mode[0]
+            New-Item -ItemType Directory -Force $o2 | Out-Null
+            [IO.File]::WriteAllText("$o2\text.txt", 'stale')
+            Set-ItemProperty "$o2\text.txt" IsReadOnly $true
+            $r2 = Invoke-Tool $rr @('x', '-y', $mode[1],
+              (Join-Path $fixDir 'rar5-m3.rar'), "$o2\") $w $true
+            $kept = (Get-Content "$o2\text.txt" -Raw) -eq 'stale'
+            $ok = if ($mode[0] -like 'skip*') { $kept } else { -not $kept }
+            Add-Scenario $mode[0] $ok "rc=$($r2.Rc) staleKept=$kept" @($r2.Log)
+            Set-ItemProperty "$o2\text.txt" IsReadOnly $false -ErrorAction SilentlyContinue
+          }
+
+          # Hostile names via ZIP (original cannot create
+          # these in RAR): traversal, absolute, duplicate,
+          # case-collision, symlink entry. Native extraction
+          # must never write outside the destination.
+          $hostile = Join-Path $scen 'hostile.zip'
+          $mkHostile = @(
+            'import zipfile, sys'
+            'z = zipfile.ZipFile(sys.argv[1], "w")'
+            'z.writestr("../escape.txt", "escape")'
+            'z.writestr("..\\escape2.txt", "escape")'
+            'z.writestr("/abs.txt", "abs")'
+            'z.writestr("dup.txt", "first")'
+            'z.writestr("dup.txt", "second")'
+            'z.writestr("Case.txt", "upper")'
+            'z.writestr("case.txt", "lower")'
+            'info = zipfile.ZipInfo("link.txt")'
+            'info.external_attr = 0o120777 << 16'
+            'z.writestr(info, "text.txt")'
+            'z.writestr("ok.txt", "ok")'
+            'z.close()'
+          ) -join "`n"
+          [IO.File]::WriteAllText("$scen\mk-hostile.py", $mkHostile)
+          python3 "$scen\mk-hostile.py" $hostile
+          $o2 = Join-Path $scen 'hostile-out'
+          New-Item -ItemType Directory -Force $o2 | Out-Null
+          $r2 = Invoke-Tool $rr @('x', '-y', '-o+', $hostile, "$o2\") $w $true
+          $escaped = (Test-Path (Join-Path $scen 'escape.txt')) -or
+                     (Test-Path (Join-Path $scen 'escape2.txt')) -or
+                     (Test-Path (Join-Path $w 'escape.txt'))
+          $okFile = Test-Path "$o2\ok.txt"
+          Add-Scenario 'hostile-names' ((-not $escaped) -and $okFile) `
+            "rc=$($r2.Rc) escaped=$escaped okExtracted=$okFile" @($r2.Log)
+
+          # Archive mutation on solid+encrypted+volume set:
+          # append, update, rename, delete; original must
+          # extract the result byte-exact vs RustRAR.
+          $dir = Join-Path $scen 'mutate'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          [IO.File]::WriteAllText("$dir\added.txt", $words * 200)
+          $arc = Join-Path $dir 'mut.rar'
+          $steps = @()
+          $steps += Invoke-Tool $rr @('a', '-y', '-r', '-m3', '-s', "-p$pw",
+            '-v300k', $arc) + $base $corpus $false
+          $part = Get-ChildItem $dir -Filter 'mut.part1.rar' | Select-Object -First 1
+          if ($part) {
+            $steps += Invoke-Tool $rr @('a', '-y', "-p$pw", $part.FullName,
+              'added.txt') $dir $false
+            [IO.File]::WriteAllText("$dir\added.txt", ($words * 300) + 'v2')
+            $steps += Invoke-Tool $rr @('u', '-y', "-p$pw", $part.FullName,
+              'added.txt') $dir $false
+            $steps += Invoke-Tool $rr @('rn', "-p$pw", $part.FullName,
+              'added.txt', 'renamed.txt') $dir $false
+            $steps += Invoke-Tool $rr @('d', "-p$pw", $part.FullName,
+              'empty.txt') $dir $false
+            $o1 = Join-Path $scen 'mutate-orig'; $o2 = Join-Path $scen 'mutate-native'
+            New-Item -ItemType Directory -Force $o1, $o2 | Out-Null
+            $r1 = Invoke-Tool $orig @('x', '-y', "-p$pw", $part.FullName, "$o1\") $w $false
+            $r2 = Invoke-Tool $rr @('x', '-y', "-p$pw", $part.FullName, "$o2\") $w $true
+            $diffs = Compare-Trees $o1 $o2
+            $renamed = Test-Path "$o2\renamed.txt"
+            $deleted = -not (Test-Path "$o2\empty.txt")
+            $stepsOk = @($steps | Where-Object Rc -ne 0).Count -eq 0
+            Add-Scenario 'mutate-solid-enc-vol' `
+              ($stepsOk -and $r1.Rc -eq 0 -and $r2.Rc -eq 0 -and
+               $diffs.Count -eq 0 -and $renamed -and $deleted) `
+              "stepsOk=$stepsOk origRc=$($r1.Rc) nativeRc=$($r2.Rc) renamed=$renamed deleted=$deleted diffs=$($diffs -join ';')" `
+              @($steps.Log + $r1.Log + $r2.Log)
+          } else {
+            Add-Scenario 'mutate-solid-enc-vol' $false 'no part1 created' @($steps.Log)
+          }
+
+          # Convert between formats, extract converted with
+          # both where the original supports the target.
+          foreach ($conv in @(
+              @('rar-to-zip', 'rar5-m3.rar', 'zip'),
+              @('rar-to-7z', 'rar5-m3.rar', '7z'),
+              @('zip-to-rar', 'rev-zip-m3.zip', 'rar'),
+              @('7z-to-rar', 'rev-7z-m3.7z', 'rar'))) {
+            $src = Join-Path $fixDir $conv[1]
+            if (-not (Test-Path $src)) { continue }
+            $dst = Join-Path $scen "conv-$($conv[0]).$($conv[2])"
+            $rc = Invoke-Tool $rr @('convert', $src, $dst) $w $false
+            $o2 = Join-Path $scen "conv-$($conv[0])-out"
+            New-Item -ItemType Directory -Force $o2 | Out-Null
+            $r2 = Invoke-Tool $rr @('x', '-y', '-o+', $dst, "$o2\") $w $true
+            $hasText = Test-Path "$o2\text.txt"
+            Add-Scenario "convert-$($conv[0])" `
+              ($rc.Rc -eq 0 -and $r2.Rc -eq 0 -and $hasText) `
+              "convertRc=$($rc.Rc) extractRc=$($r2.Rc) text=$hasText" @($rc.Log, $r2.Log)
           }
 
           # ---- Decode benchmark leg ------------------------------
