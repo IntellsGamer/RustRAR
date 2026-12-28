@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.6-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.7-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.6 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.7 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.6-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.6/RustRAR-10.8.6-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.6-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.6/RustRAR-10.8.6-Portable.zip) |
-| **Source** | [RustRAR-10.8.6-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.6/RustRAR-10.8.6-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.7-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.7/RustRAR-10.8.7-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.7-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.7/RustRAR-10.8.7-Portable.zip) |
+| **Source** | [RustRAR-10.8.7-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.7/RustRAR-10.8.7-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,35 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.7
+
+- **Best compression is faster and smaller.** On the ~550 MiB
+  benchmark corpus, Best mode now beats the original archiver on
+  both archive time and archive size in every measured
+  configuration (see [Benchmarks](#benchmarks)). Parallel and solid
+  encoding now search across chunk and file boundaries instead of
+  restarting with an empty history.
+- **Archive update modes** in the Add dialog and core: add and
+  replace, add and update newer files, freshen existing files only,
+  and synchronize (delete archive entries whose files are gone),
+  across RAR, ZIP, 7z and TAR.
+- **Compression profiles**: save named snapshots of the Add-dialog
+  options, pick a default profile that is pre-selected for new
+  archives, organize profiles (rename, reorder, set or clear the
+  default), and select one from the command line with `-cp<name>`;
+  `-cfg-` ignores the saved default for one run.
+- **Settings now take effect everywhere**: the Settings pages
+  (Compression, Paths, File list, Viewer, Integration, Interface,
+  Security, System) are wired to their consumers, and
+  import/export round-trips the full configuration, favorites
+  included.
+- **Legacy formats open directly**: CAB, ARJ, LZH, UUE, compress
+  (.Z) and ISO archives are detected by content and can be listed,
+  tested and extracted (unpack-only). Unsupported legacy variants
+  fail with a clear error instead of silently doing nothing.
+- Command-line switches that previously parsed but did nothing now
+  either work or report a clear unsupported error.
 
 ## Screenshots
 
@@ -143,21 +172,20 @@ Size is the resulting archive size — smaller is better.
 
 | Test | Time, RustRAR (s, lower = faster) | Time, original (s) | Archive size (RustRAR / original) |
 |---|---:|---:|---:|
-| Normal archive, 1 thread | **19.91 s** | 40.47 s | 174.6 / **154.5 MiB** |
-| Normal archive solid, 1 thread | **20.39 s** | 44.21 s | 174.2 / **154.4 MiB** |
-| Normal archive, 4 threads | **7.79 s** | 21.45 s | 174.9 / **154.5 MiB** |
-| Normal archive solid, 4 threads | **14.22 s** | 20.15 s | 174.2 / **154.4 MiB** |
-| Best archive, 1 thread | 48.31 s | **36.21 s** | 156.7 / **154.5 MiB** |
-| Best archive solid, 1 thread | 48.44 s | **35.53 s** | 156.3 / **154.4 MiB** |
-| Best archive, 4 threads | **14.60 s** | 20.55 s | 168.8 / **154.5 MiB** |
-| Best archive solid, 4 threads | **18.03 s** | 20.20 s | 156.4 / **154.4 MiB** |
-| Extract, non-solid | **2.87 s** | 9.04 s | — |
-| Extract, solid | **4.23 s** | 5.77 s | — |
+| Normal archive, 1 thread | **16.33 s** | 60.83 s | 174.1 / **154.5 MiB** |
+| Normal archive solid, 1 thread | **16.81 s** | 59.67 s | 173.7 / **154.4 MiB** |
+| Normal archive, 4 threads | **5.79 s** | 26.17 s | 174.3 / **154.5 MiB** |
+| Normal archive solid, 4 threads | **7.68 s** | 25.76 s | 173.9 / **154.4 MiB** |
+| Best archive, 1 thread | **10.70 s** | 57.05 s | **153.9 / 154.5 MiB** |
+| Best archive solid, 1 thread | **11.24 s** | 56.99 s | **153.5 / 154.4 MiB** |
+| Best archive, 4 threads | **5.77 s** | 24.16 s | **154.0 / 154.5 MiB** |
+| Best archive solid, 4 threads | **7.76 s** | 22.91 s | **153.6 / 154.4 MiB** |
 
-At this scale RustRAR is faster in every Normal row and in Best with
-4 threads, but its archives are **larger** — about 13% at Normal,
-closing to about 1–2% at Best solid. Ratio at scale is the known
-gap; speed and memory are not.
+At this scale RustRAR is faster in every row above. Normal mode
+trades ratio for speed — its archives are about 13% larger — while
+**Best mode is both faster and smaller than the original in every
+measured configuration**, solid and non-solid, single- and
+multi-threaded.
 
 ## Why switch?
 
@@ -312,13 +340,14 @@ LZH dynamic-Huffman -lh1-/-lh2-/-lh3-) are clear errors, never
 silent empty success. Deflate64 (ZIP method 9) is also supported.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
 tokens, dictionary declared up to 64 MiB via `-md` (128 KiB–64 MiB
-benchmarked; the encoder's effective match history is currently
-capped well below the declared window, which is why large-corpus
-ratio trails the original — see Benchmarks), solid `-s`/`-s=e`/`-s=<N>`
+benchmarked; Best mode searches an 8 MiB effective history,
+including across parallel chunk and solid file boundaries, and
+produces smaller large-corpus archives than the original — see
+Benchmarks), solid `-s`/`-s=e`/`-s=<N>`
 shared-dictionary chains; entries that do not shrink and `-ms` store
 types stay stored and break a solid chain; compression filters
 (delta/E8/E8E9/ARM, the RAR5 filter types) from `-m3` up, chosen
-per 256 KiB segment and kept only when the filtered block encodes
+per 64 KiB segment and kept only when the filtered block encodes
 smaller, disable with `RUSTAR_RAR_FILTERS=0`),
 TAR.GZ/BZ2/XZ/ZST.
 Repair rebuilds broken ZIPs from
@@ -519,4 +548,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.6.
+Version 10.8.7.
