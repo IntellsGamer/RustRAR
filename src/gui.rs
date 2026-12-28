@@ -303,7 +303,8 @@ pub struct App {
     show_add: bool,
     add_files_pending: Vec<PathBuf>,
     add_name: String,
-    add_format_zip: bool,
+    add_format: usize,
+    default_format: usize,
     add_delete_after: bool,
     add_sfx: bool,
     add_sfx_title: String,
@@ -1223,7 +1224,10 @@ impl Default for App {
             wizard: false,
             wizard_step: 0,
             wizard_files: Vec::new(),
-            wizard_out: "archive.rar".into(),
+            wizard_out: format!(
+                "archive.{}",
+                crate::ADD_FORMATS[crate::add_format_index(&get("default_format"))].1
+            ),
             wizard_estimate: String::new(),
             address: String::new(),
             sort_by_size: false,
@@ -1232,8 +1236,12 @@ impl Default for App {
             settings_tab: 0,
             show_add: false,
             add_files_pending: Vec::new(),
-            add_name: "archive.rar".into(),
-            add_format_zip: false,
+            add_name: format!(
+                "archive.{}",
+                crate::ADD_FORMATS[crate::add_format_index(&get("default_format"))].1
+            ),
+            add_format: crate::add_format_index(&get("default_format")),
+            default_format: crate::add_format_index(&get("default_format")),
             add_delete_after: false,
             add_sfx: false,
             add_sfx_title: String::new(),
@@ -1354,6 +1362,10 @@ impl App {
         });
         let flag = |b: bool| if b { "1" } else { "0" };
         extra_set(&[
+            (
+                "default_format",
+                crate::ADD_FORMATS[self.default_format.min(7)].2,
+            ),
             ("reuse_password", flag(self.reuse_password)),
             ("dictionary", &self.dictionary.to_string()),
             (
@@ -1742,7 +1754,10 @@ impl App {
         self.wizard = true;
         self.wizard_step = 0;
         self.wizard_files.clear();
-        self.wizard_out = "archive.rar".into();
+        self.wizard_out = format!(
+            "archive.{}",
+            crate::ADD_FORMATS[self.default_format.min(7)].1
+        );
         self.wizard_estimate.clear();
         self.wizard_confirm_overwrite = false;
     }
@@ -2202,7 +2217,10 @@ impl App {
         self.reset_add_options();
         if let Some(first) = self.add_files_pending.first() {
             let stem = first.file_stem().unwrap_or_default().to_string_lossy();
-            self.add_name = format!("{stem}.rar");
+            self.add_name = format!(
+                "{stem}.{}",
+                crate::ADD_FORMATS[self.add_format.min(7)].1
+            );
         }
         self.show_add = true;
     }
@@ -2210,7 +2228,7 @@ impl App {
     fn reset_add_options(&mut self) {
         // Per-archive options reset every Add open; only saved
         // profiles/defaults persist, password never carries over.
-        self.add_format_zip = false;
+        self.add_format = self.default_format;
         self.add_delete_after = false;
         self.add_sfx = false;
         self.add_recovery = false;
@@ -2239,7 +2257,10 @@ impl App {
             self.reset_add_options();
             if let Some(first) = self.add_files_pending.first() {
                 let stem = first.file_stem().unwrap_or_default().to_string_lossy();
-                self.add_name = format!("{stem}.rar");
+                self.add_name = format!(
+                    "{stem}.{}",
+                    crate::ADD_FORMATS[self.add_format.min(7)].1
+                );
             }
             self.show_add = true;
         }
@@ -4065,6 +4086,21 @@ impl App {
                         }
                         ui.end_row();
 
+                        ui.label("Default archive format:");
+                        egui::ComboBox::from_id_salt("default_format")
+                            .selected_text(crate::ADD_FORMATS[self.default_format.min(7)].0)
+                            .show_ui(ui, |ui| {
+                                for (i, (label, _, _)) in crate::ADD_FORMATS.iter().enumerate() {
+                                    if ui
+                                        .selectable_value(&mut self.default_format, i, *label)
+                                        .changed()
+                                    {
+                                        self.save_settings();
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
                         ui.label("Existing files:");
                         egui::ComboBox::from_id_salt("overwrite_mode")
                             .selected_text(match self.overwrite_mode.as_str() {
@@ -4964,6 +5000,9 @@ impl App {
             .max_height(900.0)
             .default_width(560.0)
             .show(ctx, |ui| {
+              egui::ScrollArea::vertical()
+                .max_height(820.0)
+                .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (i, tab) in ["General", "Advanced", "Options", "Files", "Backup", "Time", "Comment"].iter().enumerate() {
                         if ui.selectable_label(self.add_tab == i, *tab).clicked() {
@@ -4978,10 +5017,15 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Browse...").clicked() {
                             if let Some(out) = rfd::FileDialog::new()
-                                .add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"])
+                                .add_filter("Archive", &["rar", "zip", "7z", "tar", "gz", "bz2", "xz", "zst"])
                                 .save_file()
                             {
                                 self.add_name = out.display().to_string();
+                                if let Some(f) =
+                                    crate::add_format_index_for_name(&self.add_name)
+                                {
+                                    self.add_format = f;
+                                }
                             }
                         }
                     });
@@ -5000,15 +5044,59 @@ impl App {
                     let mut format_changed = false;
                     cols[0].group(|ui| {
                         ui.label("Archive format");
-                        format_changed |= ui.radio_value(&mut self.add_format_zip, false, "RAR").changed();
-                        format_changed |= ui.radio_value(&mut self.add_format_zip, true, "ZIP").changed();
+                        ui.horizontal(|ui| {
+                            format_changed |= ui.radio_value(&mut self.add_format, 0, "RAR").changed();
+                            format_changed |= ui.radio_value(&mut self.add_format, 1, "ZIP").changed();
+                        });
+                        ui.horizontal(|ui| {
+                            format_changed |= ui.radio_value(&mut self.add_format, 2, "7z").changed();
+                            // TAR radio keeps the chosen subtype.
+                            let tar = self.add_format >= 3;
+                            if ui.radio(tar, "TAR").clicked() && !tar {
+                                self.add_format = 3;
+                                format_changed = true;
+                            }
+                        });
+                        ui.add_enabled_ui(self.add_format >= 3, |ui| {
+                            let mut subtype = self.add_format.saturating_sub(3).min(4);
+                            egui::ComboBox::from_id_salt("add_tar_type")
+                                .selected_text(crate::ADD_FORMATS[3 + subtype].1)
+                                .show_ui(ui, |ui| {
+                                    for (i, label) in
+                                        ["tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"]
+                                            .iter()
+                                            .enumerate()
+                                    {
+                                        if ui
+                                            .selectable_value(&mut subtype, i, *label)
+                                            .changed()
+                                        {
+                                            self.add_format = 3 + subtype;
+                                            format_changed = true;
+                                        }
+                                    }
+                                });
+                        });
                     });
                     if format_changed {
-                        let ext = if self.add_format_zip { "zip" } else { "rar" };
-                        let p = PathBuf::from(self.add_name.trim());
-                        self.add_name = p.with_extension(ext).display().to_string();
+                        self.add_name = crate::with_add_format_extension(
+                            self.add_name.trim(),
+                            self.add_format,
+                        );
+                        // Uncheck options the format cannot honor.
+                        if self.add_format != 0 && self.add_format != 1 {
+                            self.add_sfx = false;
+                            self.add_recovery = false;
+                            self.add_lock = false;
+                        }
+                        if self.add_format != 0 && self.add_format != 2 {
+                            self.solid = false;
+                        }
+                        self.default_format = self.add_format;
+                        self.save_settings();
                     }
                     cols[0].label("Compression method");
+                    cols[0].add_enabled_ui(self.add_format != 3, |ui| {
                     egui::ComboBox::from_id_salt("add_method")
                         .selected_text(match self.level {
                             0 => "Store",
@@ -5018,7 +5106,7 @@ impl App {
                             7..=8 => "Good",
                             _ => "Best",
                         })
-                        .show_ui(&mut cols[0], |ui| {
+                        .show_ui(ui, |ui| {
                             for (lvl, name) in [(0, "Store"), (1, "Fastest"), (3, "Fast"), (5, "Normal"), (7, "Good"), (9, "Best")] {
                                 if ui.selectable_label(self.level == lvl, name).clicked() {
                                     self.level = lvl;
@@ -5026,18 +5114,24 @@ impl App {
                                 }
                             }
                         });
+                    });
                     cols[0].label("Dictionary size");
                     let before_dict = self.dictionary;
-                    egui::ComboBox::from_id_salt("add_dictionary")
-                        .selected_text(
-                            DICTIONARY_LABELS
-                                [self.dictionary.min(DICTIONARY_LABELS.len() - 1)],
-                        )
-                        .show_ui(&mut cols[0], |ui| {
-                            for (i, label) in DICTIONARY_LABELS.iter().enumerate() {
-                                ui.selectable_value(&mut self.dictionary, i, *label);
-                            }
-                        });
+                    cols[0].add_enabled_ui(
+                        self.add_format == 0 || self.add_format == 2,
+                        |ui| {
+                            egui::ComboBox::from_id_salt("add_dictionary")
+                                .selected_text(
+                                    DICTIONARY_LABELS
+                                        [self.dictionary.min(DICTIONARY_LABELS.len() - 1)],
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (i, label) in DICTIONARY_LABELS.iter().enumerate() {
+                                        ui.selectable_value(&mut self.dictionary, i, *label);
+                                    }
+                                });
+                        },
+                    );
                     if self.dictionary != before_dict {
                         self.level = dictionary_level(self.dictionary);
                         self.add_estimate_shown = false;
@@ -5059,13 +5153,24 @@ impl App {
                     cols[1].group(|ui| {
                         ui.label("Archiving options");
                         ui.checkbox(&mut self.add_delete_after, "Delete files after archiving");
-                        ui.checkbox(&mut self.add_sfx, "Create SFX archive");
-                        ui.checkbox(&mut self.solid, "Create solid archive");
-                        ui.checkbox(&mut self.add_recovery, "Add recovery record");
+                        ui.add_enabled_ui(self.add_format == 0 || self.add_format == 1, |ui| {
+                            ui.checkbox(&mut self.add_sfx, "Create SFX archive");
+                        });
+                        ui.add_enabled_ui(self.add_format == 0 || self.add_format == 2, |ui| {
+                            ui.checkbox(&mut self.solid, "Create solid archive");
+                        });
+                        ui.add_enabled_ui(self.add_format == 0 || self.add_format == 1, |ui| {
+                            ui.checkbox(&mut self.add_recovery, "Add recovery record");
+                        });
                         ui.checkbox(&mut self.add_test_after, "Test archived files");
-                        ui.checkbox(&mut self.add_lock, "Lock archive");
+                        ui.add_enabled_ui(self.add_format == 0 || self.add_format == 1, |ui| {
+                            ui.checkbox(&mut self.add_lock, "Lock archive");
+                        });
                     });
-                    if cols[1].button("Set password...").clicked() {
+                    if cols[1]
+                        .add_enabled(self.add_format < 3, egui::Button::new("Set password..."))
+                        .clicked()
+                    {
                         self.show_set_password = true;
                     }
                 });
@@ -5276,7 +5381,8 @@ impl App {
                     6 => {
                         ui.separator();
                         ui.label("Archive comment:");
-                        ui.add(
+                        ui.add_enabled(
+                            self.add_format == 0 || self.add_format == 1,
                             egui::TextEdit::multiline(&mut self.add_comment)
                                 .desired_width(520.0)
                                 .desired_rows(4),
@@ -5293,13 +5399,13 @@ impl App {
                     // not silently ignored.
                     let mut out = if self.add_use_mask {
                         let stem = crate::expand_name_mask(self.add_name_mask.trim());
-                        let ext = Path::new(self.add_name.trim())
-                            .extension()
-                            .map(|e| e.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "zip".into());
+                        let ext = crate::ADD_FORMATS[self.add_format.min(7)].1;
                         PathBuf::from(format!("{stem}.{ext}"))
                     } else {
-                        PathBuf::from(self.add_name.trim())
+                        PathBuf::from(crate::with_add_format_extension(
+                            self.add_name.trim(),
+                            self.add_format,
+                        ))
                     };
                     if out.parent().map(|p| p.as_os_str().is_empty()).unwrap_or(true) {
                         if let Some(first) = self.add_files_pending.first() {
@@ -5310,15 +5416,6 @@ impl App {
                     }
                     if self.add_sfx {
                         out = out.with_extension("exe");
-                    } else if self.add_format_zip {
-                        if out.extension().map(|e| e != "zip").unwrap_or(true)
-                            && !self.add_name.to_lowercase().ends_with(".7z")
-                            && !self.add_name.to_lowercase().ends_with(".tar")
-                        {
-                            out = out.with_extension("zip");
-                        }
-                    } else if out.extension().map(|e| e != "rar").unwrap_or(true) {
-                        out = out.with_extension("rar");
                     }
                     let volume = !self.add_volume.trim().is_empty();
                     let out_exists = out.symlink_metadata().is_ok()
@@ -5393,6 +5490,22 @@ impl App {
                         } else if volume && crate::parse_size(self.add_volume.trim()).is_err() {
                             self.status =
                                 "Bad volume size (use bytes or b/k/m/g/t suffix)".into();
+                        } else if self.add_format >= 3 && !self.password.is_empty() {
+                            self.status =
+                                "TAR formats cannot be encrypted; clear the password or choose RAR, ZIP or 7z"
+                                    .into();
+                        } else if self.add_format != 0
+                            && self.add_format != 1
+                            && !self.add_comment.trim().is_empty()
+                        {
+                            self.status =
+                                "Archive comment is only supported for RAR and ZIP".into();
+                        } else if self.add_encrypt_names
+                            && self.add_format != 0
+                            && self.add_format != 2
+                        {
+                            self.status =
+                                "Encrypt file names is only supported for RAR and 7z".into();
                         } else if self.add_encrypt_names && self.password.is_empty() {
                             self.status =
                                 "Encrypt file names needs a password (Set password)".into();
@@ -5487,7 +5600,7 @@ impl App {
                                             "RUSTAR_SFX_FORMAT",
                                             if sfx {
                                                 Some(
-                                                    if self.add_format_zip {
+                                                    if self.add_format == 1 {
                                                         "zip"
                                                     } else {
                                                         "rar"
@@ -5701,6 +5814,7 @@ impl App {
                             "General sets name, format, method, dictionary size, and split volume size. Advanced sets threads and encrypted names. Files lists inputs. Backup can generate the name by mask. Time can stamp the archive with the latest input time. Comment is stored in the archive.",
                         );
                     }
+                });
                 });
             });
         if !open {

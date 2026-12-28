@@ -2290,10 +2290,12 @@ const ARCHIVE_FILTER: &[(&str, &str)] = &[
     ("All files", "*.*"),
 ];
 const SAVE_ARCHIVE_FILTER: &[(&str, &str)] = &[
+    ("RAR archive", "*.rar"),
     ("ZIP archive", "*.zip"),
     ("7z archive", "*.7z"),
     ("TAR archive", "*.tar"),
     ("TAR.GZ archive", "*.tar.gz"),
+    ("TAR.BZ2 archive", "*.tar.bz2"),
     ("TAR.XZ archive", "*.tar.xz"),
     ("TAR.ZST archive", "*.tar.zst"),
     ("All files", "*.*"),
@@ -8185,6 +8187,18 @@ fn run_dialog_inner(
                 set_focus(ok);
             }
         }
+        // CI evidence: open a combo dropdown for the screenshot.
+        if std::env::var_os("RUSTRAR_GUI_EVIDENCE").is_some() {
+            if let Some(id) = std::env::var("RUSTRAR_EVIDENCE_DROPDOWN")
+                .ok()
+                .and_then(|v| v.parse::<i32>().ok())
+            {
+                if let Some(h) = (*state_ptr).controls.get(&id).copied() {
+                    set_focus(h);
+                    send(h, 0x014F, 1, 0); // CB_SHOWDROPDOWN
+                }
+            }
+        }
         if let Some(work) = worker {
             let cancel = (*state_ptr)
                 .worker_cancel
@@ -9235,6 +9249,20 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
                         },
                     );
                 }
+                9120..=9127 => {
+                    // Add General page per format (ADD_FORMATS index).
+                    std::env::set_var("RUSTRAR_EVIDENCE_FORMAT", (id - 9120).to_string());
+                    std::env::remove_var("RUSTRAR_EVIDENCE_DROPDOWN");
+                    handle_command(app, 9101, 0, (*app).hwnd);
+                }
+                9128 => {
+                    // Add General, TAR selected, subtype dropdown open.
+                    std::env::set_var("RUSTRAR_EVIDENCE_FORMAT", "3");
+                    std::env::set_var("RUSTRAR_EVIDENCE_DROPDOWN", "125");
+                    handle_command(app, 9101, 0, (*app).hwnd);
+                    std::env::remove_var("RUSTRAR_EVIDENCE_DROPDOWN");
+                }
+                9129 => settings_dialog(app, crate::wizard_settings::TAB_COMPRESSION),
                 9111 => settings_dialog(app, crate::wizard_settings::TAB_INTEGRATION),
                 9112 => wizard_dialog(app),
                 9106 => {
@@ -12646,11 +12674,84 @@ fn sfx_options_kv_dialog(owner: HWND) {
     }
 }
 
+/// Grey Add-dialog options the chosen format cannot honor, and
+/// uncheck them so a stale check never reaches the worker:
+/// solid/dictionary RAR+7z, SFX/recovery/lock/comment RAR+ZIP,
+/// password anything but TAR, compression level anything but
+/// plain TAR. Indices follow crate::ADD_FORMATS.
+fn add_format_from_ctx(ctx: &DlgCtx) -> usize {
+    if ctx.checked(105) {
+        1
+    } else if ctx.checked(123) {
+        2
+    } else if ctx.checked(124) {
+        3 + ctx.combo_sel(125).min(4)
+    } else {
+        0
+    }
+}
+fn add_format_from_result(result: &DlgResult) -> usize {
+    if result.is_checked(105) {
+        1
+    } else if result.is_checked(123) {
+        2
+    } else if result.is_checked(124) {
+        3 + result.combo_sel(125).min(4)
+    } else {
+        0
+    }
+}
+fn add_format_enable(ctx: &DlgCtx, format: usize) {
+    let rar = format == 0;
+    let zip = format == 1;
+    let seven = format == 2;
+    let tar = format >= 3;
+    ctx.enable(125, tar);
+    ctx.enable(106, format != 3);
+    ctx.enable(107, rar || seven);
+    ctx.enable(121, rar || seven);
+    for (id, on) in [
+        (111, rar || zip),
+        (112, rar || seven),
+        (113, rar || zip),
+        (115, rar || zip),
+    ] {
+        ctx.enable(id, on);
+        if !on {
+            ctx.set_checked(id, false);
+        }
+    }
+    ctx.enable(116, !tar);
+    ctx.enable(205, rar || zip);
+    ctx.enable(207, rar);
+    ctx.enable(209, rar || zip);
+    for id in [701, 702, 703] {
+        ctx.enable(id, rar || zip);
+    }
+}
+
 fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
     unsafe {
         let settings = crate::load_settings();
         let extra = load_kv(&extra_path());
         let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
+        // Initial format: open archive's extension, else the
+        // persisted default_format setting.
+        let initial_format = if std::env::var_os("RUSTRAR_GUI_EVIDENCE").is_some() {
+            std::env::var("RUSTRAR_EVIDENCE_FORMAT")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|f| *f < crate::ADD_FORMATS.len())
+        } else {
+            None
+        }
+        .or_else(|| {
+            (*app)
+                .archive
+                .as_ref()
+                .and_then(|a| crate::add_format_index_for_name(&a.to_string_lossy()))
+        })
+        .unwrap_or_else(|| crate::add_format_index(&get("default_format")));
         // 288x200 tab page + tab strip + OK/Cancel/Help row.
         let mut spec = DlgSpec::new("Archive name and parameters", 288, 246);
         spec.tabs = vec![
@@ -12669,6 +12770,18 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         // destination disk contents (501), High precision time
         // (604) and Preserve source access time (605).
         spec.disabled_ids = vec![211, 212, 305, 306, 307, 308, 309, 310, 501, 604, 605];
+        // Format-incompatible options start greyed (add_format_enable
+        // keeps them in sync when the format radios change).
+        {
+            let f = initial_format;
+            let mut off: Vec<i32> = Vec::new();
+            if f == 3 { off.push(106); }
+            if f != 0 && f != 2 { off.extend([107, 121, 112]); }
+            if f != 0 && f != 1 { off.extend([111, 113, 115, 205, 209, 701, 702, 703]); }
+            if f >= 3 { off.push(116); } else { off.push(125); }
+            if f != 0 { off.push(207); }
+            spec.disabled_ids.extend(off);
+        }
         spec.controls = vec![
             // General: resource coordinates, 288x200 page.
             label(0, 10, 9, 170, "&Archive name"),
@@ -12688,19 +12801,23 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             button(102, 0, 229, 4, 50, "&Browse..."),
             label(0, 10, 38, 112, "Default Profile"),
             button(103, 0, 10, 47, 112, "Pro&files..."),
-            group(0, 10, 70, 112, 29, "Archive format"),
+            group(0, 10, 70, 112, 53, "Archive format"),
             radio(104, 0, 21, 80, 35, "&RAR", true),
             radio(105, 0, 83, 80, 32, "&ZIP", false),
-            label(0, 10, 105, 112, "&Compression method"),
-            combo(106, 0, 10, 115, 112, LEVEL_NAMES),
-            label(0, 10, 134, 112, "D&ictionary size"),
+            radio(123, 0, 21, 92, 35, "&7z", false),
+            radio(124, 0, 83, 92, 32, "&TAR", false),
+            // TAR subtype, enabled only while TAR is selected.
+            combo(125, 0, 21, 104, 94, &["tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"]),
+            label(0, 10, 125, 112, "&Compression method"),
+            combo(106, 0, 10, 134, 112, LEVEL_NAMES),
+            label(0, 10, 148, 112, "D&ictionary size"),
             // Editable CBS_DROPDOWN (template style 0x50210042):
             // presets plus a typed custom size, e.g. 1536 KB.
-            edit_combo(107, 0, 10, 144, 80, DICT_PRESETS.iter().map(|s| s.to_string()).collect(), false),
-            combo(121, 0, 92, 144, 30, &["KB", "MB", "GB"]),
-            label(0, 10, 163, 112, "Split to &volumes, size"),
-            edit_combo(108, 0, 10, 173, 80, SPLIT_PRESETS.iter().map(|s| s.to_string()).collect(), false),
-            combo(122, 0, 92, 173, 30, &["MB", "GB", "KB"]),
+            edit_combo(107, 0, 10, 157, 80, DICT_PRESETS.iter().map(|s| s.to_string()).collect(), false),
+            combo(121, 0, 92, 157, 30, &["KB", "MB", "GB"]),
+            label(0, 10, 171, 112, "Split to &volumes, size"),
+            edit_combo(108, 0, 10, 180, 80, SPLIT_PRESETS.iter().map(|s| s.to_string()).collect(), false),
+            combo(122, 0, 92, 180, 30, &["MB", "GB", "KB"]),
             label(0, 133, 38, 146, "&Update mode"),
             combo(109, 0, 133, 47, 146, &["Add and replace files", "Add and update files", "Freshen existing files only", "Synchronize archive contents"]),
             group(0, 133, 70, 146, 88, "Archiving options"),
@@ -12807,11 +12924,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         ];
         // Default archive name, honoring the persisted default
         // format. Unset = RAR, as original.
-        let default_ext = match get("default_format").as_str() {
-            "ZIP" => "zip",
-            "7z" => "7z",
-            _ => "rar",
-        };
+        let default_ext = crate::ADD_FORMATS[initial_format].1;
         let default_name = if let Some(archive) = &(*app).archive {
             archive.to_string_lossy().into_owned()
         } else if let Some(first) = files.first() {
@@ -12824,11 +12937,15 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         } else {
             format!("archive.{default_ext}")
         };
-        let is_rar_name = default_name.to_lowercase().ends_with(".rar");
         let mut initial = DlgResult::default();
         initial.text.insert(101, default_name);
-        initial.checked.insert(104, is_rar_name);
-        initial.checked.insert(105, !is_rar_name);
+        initial.checked.insert(104, initial_format == 0);
+        initial.checked.insert(105, initial_format == 1);
+        initial.checked.insert(123, initial_format == 2);
+        initial.checked.insert(124, initial_format >= 3);
+        initial
+            .combo
+            .insert(125, initial_format.saturating_sub(3).min(4));
         initial.combo.insert(106, level_index(settings.level));
         // Editable dictionary/split: preset text + unit combo.
         // Default dictionary is the persisted preset (32 MB fresh).
@@ -12962,6 +13079,14 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             // Nested dialogs/boxes owned by this dialog.
             let owner = ctx.hwnd;
             match id {
+                104 | 105 | 123 | 124 | 125 => {
+                    let format = add_format_from_ctx(ctx);
+                    let name = ctx.get(101);
+                    if !name.trim().is_empty() {
+                        ctx.set(101, &crate::with_add_format_extension(name.trim(), format));
+                    }
+                    add_format_enable(ctx, format);
+                }
                 208 => compression_options_dialog(owner),
                 209 => {
                     let current = sfx_cb.borrow().clone();
@@ -12976,9 +13101,20 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    if let Some(p) = save_file_dialog(owner, "Archive name and parameters", SAVE_ARCHIVE_FILTER, &name, "zip") {
+                    let ext = crate::ADD_FORMATS[add_format_from_ctx(ctx)].1;
+                    if let Some(p) = save_file_dialog(owner, "Archive name and parameters", SAVE_ARCHIVE_FILTER, &name, ext) {
                         match p.to_str() {
-                            Some(s) => ctx.set(101, s),
+                            Some(s) => {
+                                ctx.set(101, s);
+                                if let Some(f) = crate::add_format_index_for_name(s) {
+                                    ctx.set_checked(104, f == 0);
+                                    ctx.set_checked(105, f == 1);
+                                    ctx.set_checked(123, f == 2);
+                                    ctx.set_checked(124, f >= 3);
+                                    ctx.set_combo(125, f.saturating_sub(3).min(4));
+                                    add_format_enable(ctx, f);
+                                }
+                            }
                             None => err_box(
                                 owner,
                                 "That archive path is not valid UTF-8 and cannot be used.",
@@ -13230,7 +13366,7 @@ fn create_from_add(
         // (or in each input's own subfolder when that option is
         // on), double extensions keeping the file extension.
         if result.is_checked(407) {
-            let ext = if result.is_checked(104) { "rar" } else { "zip" };
+            let ext = crate::ADD_FORMATS[add_format_from_result(result)].1;
             let archive_dir = Path::new(result.get(101).trim().trim_matches('"'))
                 .parent()
                 .map(|p| p.to_path_buf())
@@ -13271,20 +13407,9 @@ fn create_from_add(
             err_box((*app).hwnd, "Enter an archive name.");
             return;
         }
-        // Format radio drives the extension.
-        let want_rar = result.is_checked(104);
-        let lower = name.to_lowercase();
-        if want_rar && !lower.ends_with(".rar") {
-            name = format!("{}.rar", name.trim_end_matches(".zip").trim_end_matches(".7z"));
-        } else if !want_rar
-            && !lower.ends_with(".zip")
-            && !lower.ends_with(".7z")
-            && !lower.ends_with(".tar")
-            && !lower.contains(".tar.")
-            && !lower.ends_with(".tgz")
-        {
-            name = format!("{name}.zip");
-        }
+        // Format radios drive the extension.
+        let format = add_format_from_result(result);
+        name = crate::with_add_format_extension(&name, format);
         let mut target = PathBuf::from(&name);
         if target.parent().map(|p| p.as_os_str().is_empty()).unwrap_or(true) {
             target = (*app).last_dir.join(&target);
@@ -13304,10 +13429,7 @@ fn create_from_add(
                 err_box((*app).hwnd, "The archive name mask produced an invalid name.");
                 return;
             }
-            let ext = target
-                .extension()
-                .map(|e| e.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "zip".into());
+            let ext = crate::ADD_FORMATS[format].1;
             let parent = target.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             target = parent.join(format!("{stem}.{ext}"));
         }
@@ -13462,6 +13584,7 @@ fn create_from_add(
             "delete"
         };
         extra_set(&[
+            ("default_format", crate::ADD_FORMATS[format].2),
             ("store_security", flag(201)),
             ("store_ads", flag(202)),
             ("store_symlinks", flag(203)),
@@ -13528,6 +13651,22 @@ fn create_from_add(
             );
             return;
         }
+        // Format-incompatible options are greyed in the dialog;
+        // these guard wizard/programmatic results too.
+        if format >= 3 && password.is_some() {
+            err_box((*app).hwnd, "TAR formats cannot be encrypted; use RAR, ZIP or 7z for password protection.");
+            return;
+        }
+        if sfx && format != 0 && format != 1 {
+            err_box((*app).hwnd, "SFX archives are only supported for RAR and ZIP formats.");
+            return;
+        }
+        if format != 0 && format != 1
+            && (result.is_checked(113) || result.is_checked(115) || !comment_text.trim().is_empty())
+        {
+            err_box((*app).hwnd, "Recovery record, lock, and comment are only supported for RAR and ZIP formats.");
+            return;
+        }
         if volume.is_some()
             && (result.is_checked(113)
                 || result.is_checked(115)
@@ -13585,7 +13724,7 @@ fn create_from_add(
         // File paths combo: relative / full / none / full+drive.
         let ep_mode = ["0", "3", "1", "4"][result.combo_sel(406).min(3)];
         extra_set(&[("path_mode", ep_mode)]);
-        let encrypt_names = extra_flag("encrypt_names");
+        let encrypt_names = extra_flag("encrypt_names") && (format == 0 || format == 2);
         // Delete mode applies to Delete-after-archiving; additional
         // -df/-dr/-dw fold into the same post-step (core deletion
         // would run before protect/comment/test post-steps).
@@ -15399,6 +15538,8 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             label(0, 37, 71, 11, "GB"),
             label(0, 7, 89, 294, "File &types to open as archives first"),
             edit(1112, 0, 7, 98, 294),
+            label(0, 7, 116, 160, "Default archive &format"),
+            combo_h(1113, 0, 7, 125, 112, 90, crate::ADD_FORMAT_LABELS.as_slice()),
             // Paths (1) CONFIGPATHS 309x216
             group(1, 7, 7, 294, 46, "Folder for &temporary files"),
             edit(2101, 1, 14, 22, 226),
@@ -15554,6 +15695,9 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
             },
         );
         initial.text.insert(1112, get("archive_first_types"));
+        initial
+            .combo
+            .insert(1113, crate::add_format_index(&get("default_format")));
         // Paths
         initial.text.insert(2101, get("temp_folder"));
         initial.checked.insert(2102, flag("temp_removable_only"));
@@ -15857,6 +16001,10 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
                     .to_string(),
             ),
             ("archive_first_types".into(), result.get(1112).trim().into()),
+            (
+                "default_format".into(),
+                crate::ADD_FORMATS[result.combo_sel(1113).min(7)].2.into(),
+            ),
             ("temp_folder".into(), result.get(2101).trim().into()),
             ("temp_removable_only".into(), f(2102).into()),
             ("startup_folder".into(), result.get(2104).trim().into()),
@@ -16287,12 +16435,10 @@ fn wizard_dialog(app: *mut App) {
         let password_cb = password_rc.clone();
         let page_validate = page_rc.clone();
         let last_dir = (*app).last_dir.clone();
-        let default_ext = match extra_get("default_format").as_deref() {
-            Some("RAR") => "rar",
-            Some("7z") => "7z",
-            _ => "zip",
-        }
-        .to_string();
+        let default_ext = crate::ADD_FORMATS
+            [crate::add_format_index(extra_get("default_format").as_deref().unwrap_or(""))]
+            .1
+            .to_string();
         spec.validate = Some(Box::new(move |ctx: &DlgCtx| {
             let op = if ctx.checked(102) {
                 ws::WizardOp::Create
@@ -16575,9 +16721,15 @@ fn wizard_dialog(app: *mut App) {
         // Reuse the Add pipeline with wizard choices mapped onto its ids.
         let mut add_result = DlgResult::default();
         add_result.text.insert(101, archive_name.clone());
-        let is_rar = archive_name.to_lowercase().ends_with(".rar");
-        add_result.checked.insert(104, is_rar);
-        add_result.checked.insert(105, !is_rar);
+        let wizard_format = crate::add_format_index_for_name(&archive_name)
+            .unwrap_or_else(|| crate::add_format_index(extra_get("default_format").as_deref().unwrap_or("")));
+        add_result.checked.insert(104, wizard_format == 0);
+        add_result.checked.insert(105, wizard_format == 1);
+        add_result.checked.insert(123, wizard_format == 2);
+        add_result.checked.insert(124, wizard_format >= 3);
+        add_result
+            .combo
+            .insert(125, wizard_format.saturating_sub(3).min(4));
         add_result
             .combo
             .insert(106, ws::wizard_level_index(result.is_checked(401)));

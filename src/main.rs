@@ -1177,7 +1177,11 @@ pub fn separate_archive_name(input: &Path, dir: &Path, double_ext: bool, ext: &s
 /// honor this; ZIP (data-only AES) and TAR refuse clearly instead
 /// of faking it.
 pub fn header_encrypt() -> bool {
+    // Native-volume builds keep the temp archive's headers plain
+    // so the volume writer can parse and re-encrypt them per
+    // volume (RUSTAR_HENC_PLAIN_TMP, set only for that build).
     env::var("RUSTAR_HP").map(|v| v == "1").unwrap_or(false)
+        && env::var("RUSTAR_HENC_PLAIN_TMP").map(|v| v != "1").unwrap_or(true)
 }
 
 /// -htb: BLAKE2sp file hash instead of CRC32 (RAR5 creation).
@@ -2803,6 +2807,59 @@ pub fn overwrite_mode() -> OverwriteMode {
             }
         }
     }
+}
+
+/// Archive formats offered by both Add dialogs: label, file
+/// extension (compound for compressed TAR), persisted
+/// `default_format` value. One table so Win32 and egui agree.
+pub const ADD_FORMATS: [(&str, &str, &str); 8] = [
+    ("RAR", "rar", "RAR"),
+    ("ZIP", "zip", "ZIP"),
+    ("7z", "7z", "7z"),
+    ("TAR", "tar", "TAR"),
+    ("TAR.GZ", "tar.gz", "TAR.GZ"),
+    ("TAR.BZ2", "tar.bz2", "TAR.BZ2"),
+    ("TAR.XZ", "tar.xz", "TAR.XZ"),
+    ("TAR.ZST", "tar.zst", "TAR.ZST"),
+];
+pub const ADD_FORMAT_LABELS: [&str; 8] =
+    ["RAR", "ZIP", "7z", "TAR", "TAR.GZ", "TAR.BZ2", "TAR.XZ", "TAR.ZST"];
+
+/// Index into ADD_FORMATS for a persisted default_format value;
+/// unknown/unset is RAR, the original default.
+pub fn add_format_index(setting: &str) -> usize {
+    let s = setting.trim().trim_start_matches('.').to_ascii_uppercase();
+    ADD_FORMATS
+        .iter()
+        .position(|(_, ext, value)| {
+            s == *value || s == ext.to_ascii_uppercase()
+        })
+        .unwrap_or(0)
+}
+
+/// Index into ADD_FORMATS matching an archive name's extension,
+/// compound TAR extensions first.
+pub fn add_format_index_for_name(name: &str) -> Option<usize> {
+    let lower = name.trim().trim_matches('"').to_ascii_lowercase();
+    ADD_FORMATS
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (_, ext, _))| lower.ends_with(&format!(".{ext}")))
+        .map(|(i, _)| i)
+}
+
+/// Replace a known archive extension with the chosen format's,
+/// append when the name has none (or an unknown one).
+pub fn with_add_format_extension(name: &str, format: usize) -> String {
+    let ext = ADD_FORMATS[format.min(ADD_FORMATS.len() - 1)].1;
+    let lower = name.to_ascii_lowercase();
+    for (_, known, _) in ADD_FORMATS.iter().rev() {
+        if lower.ends_with(&format!(".{known}")) {
+            return format!("{}.{ext}", &name[..name.len() - known.len() - 1]);
+        }
+    }
+    format!("{name}.{ext}")
 }
 
 // ---- settings persistence (hand-written key = value, TOML-shaped) ----
@@ -8365,7 +8422,11 @@ fn create_volumes(archive: &Path, inputs: &[String], sizes: &[u64]) -> io::Resul
     let prev_force = env::var("RUSTAR_FORCE").ok();
     env::set_var("RUSTAR_VOLUME_ACTIVE", "1");
     env::set_var("RUSTAR_FORCE", "1");
+    if native && header_encrypt() {
+        env::set_var("RUSTAR_HENC_PLAIN_TMP", "1");
+    }
     let built = create_archive(&tmp, inputs);
+    env::remove_var("RUSTAR_HENC_PLAIN_TMP");
     env::remove_var("RUSTAR_VOLUME_ACTIVE");
     // FORCE must not leak into later operations.
     match prev_force {
@@ -8763,6 +8824,55 @@ fn rar_portion_header(
     ))
 }
 
+/// Header-encryption crypto for native volumes, when -hp is on.
+/// The temp archive was built with plain headers (data still
+/// encrypted per entry); the volume writer encrypts every
+/// header it emits and prepends an encryption header to each
+/// volume, matching the original's henc volume layout.
+fn volume_header_crypto() -> io::Result<Option<Rar5Crypto>> {
+    if !header_encrypt() {
+        return Ok(None);
+    }
+    let Some(pw) = password() else {
+        return Ok(None);
+    };
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(io::Error::other)?;
+    let (key, hash_key, check) = rar5_keys(&pw, &salt, 15);
+    Ok(Some(Rar5Crypto { key, hash_key, check, salt, headers: true }))
+}
+
+fn rar5_encryption_header(c: &Rar5Crypto) -> Vec<u8> {
+    let mut body = Vec::new();
+    write_vint(&mut body, 0);
+    write_vint(&mut body, 1);
+    body.push(15);
+    body.extend_from_slice(&c.salt);
+    body.extend_from_slice(&c.check);
+    rar5_block(4, 0, None, None, &body)
+}
+
+/// On-disk length of a header block in a volume: IV + AES-CBC
+/// ciphertext padded to 16 when header encryption is on.
+fn volume_header_len(crypto: &Option<Rar5Crypto>, block_len: usize) -> u64 {
+    if crypto.is_some() {
+        (16 + block_len.div_ceil(16) * 16) as u64
+    } else {
+        block_len as u64
+    }
+}
+
+fn write_volume_header(
+    out: &mut impl Write,
+    crypto: &Option<Rar5Crypto>,
+    block: &[u8],
+) -> io::Result<()> {
+    match crypto {
+        Some(c) => c.write_header(out, block),
+        None => out.write_all(block),
+    }
+}
+
 /// Smallest fresh-volume capacity a block needs: signature, main
 /// header, end header, its own header, and at least one data
 /// byte when it has data. Errors clearly when -v is too small,
@@ -8771,9 +8881,11 @@ fn check_native_rar_volume_size(tmp: &Path, size: u64) -> io::Result<()> {
     let (main_flags, blocks) = parse_rar5_blocks(tmp)?;
     // Volume numbers grow the main header by a vint; allow for a
     // large part number so a late volume cannot overflow.
+    let crypto = volume_header_crypto()?;
     let overhead = 8
-        + rar_main_volume_header(main_flags, 10000).len() as u64
-        + rar_end_volume_header(true).len() as u64;
+        + crypto.as_ref().map_or(0, |c| rar5_encryption_header(c).len() as u64)
+        + volume_header_len(&crypto, rar_main_volume_header(main_flags, 10000).len())
+        + volume_header_len(&crypto, rar_end_volume_header(true).len());
     for block in &blocks {
         if block.data_size > 0 {
             // A split part needs a checksum field to hold the
@@ -8781,7 +8893,7 @@ fn check_native_rar_volume_size(tmp: &Path, size: u64) -> io::Result<()> {
             rar_portion_header(block, block.hflags | 0x0010, 1, Some(dummy_packed_checksum(block)))?;
         }
         let header = rar_portion_header(block, block.hflags | 0x0008 | 0x0010, block.data_size, None)?;
-        let need = overhead + header.len() as u64 + u64::from(block.data_size > 0);
+        let need = overhead + volume_header_len(&crypto, header.len()) + u64::from(block.data_size > 0);
         if size < need {
             return Err(bad(&format!(
                 "volume size {size} is too small for native RAR volumes (a single entry header needs at least {need} bytes per volume); use a larger -v size"
@@ -8832,7 +8944,8 @@ fn copy_range(src: &mut File, off: u64, len: u64, out: &mut impl Write) -> io::R
 fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Result<u32> {
     let (main_flags, blocks) = parse_rar5_blocks(tmp)?;
     let mut src = File::open(tmp)?;
-    let end_len = rar_end_volume_header(true).len() as u64;
+    let crypto = volume_header_crypto()?;
+    let end_len = volume_header_len(&crypto, rar_end_volume_header(true).len());
     let mut created: Vec<PathBuf> = Vec::new();
     let result = (|| -> io::Result<u32> {
         let mut part = 1u32;
@@ -8857,9 +8970,16 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
             created.push(path.clone());
             let mut out = io::BufWriter::new(file);
             out.write_all(b"Rar!\x1a\x07\x01\x00")?;
+            let mut written = 8u64;
+            if let Some(c) = &crypto {
+                let enc = rar5_encryption_header(c);
+                written += enc.len() as u64;
+                out.write_all(&enc)?;
+            }
             let main = rar_main_volume_header(main_flags, part);
-            out.write_all(&main)?;
-            Ok((out, path, 8 + main.len() as u64))
+            written += volume_header_len(&crypto, main.len());
+            write_volume_header(&mut out, &crypto, &main)?;
+            Ok((out, path, written))
         };
         let (mut out, mut path, mut written) = open_volume(part, &mut created)?;
         let mut fresh = true;
@@ -8874,10 +8994,10 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                 let size = volume_size_for(sizes, part);
                 let remaining = size.saturating_sub(written + end_len);
                 let header = rar_portion_header(block, base_flags, left, None)?;
-                if (header.len() as u64) + left <= remaining {
-                    out.write_all(&header)?;
+                if volume_header_len(&crypto, header.len()) + left <= remaining {
+                    write_volume_header(&mut out, &crypto, &header)?;
                     copy_range(&mut src, block.data_off + done, left, &mut out)?;
-                    written += header.len() as u64 + left;
+                    written += volume_header_len(&crypto, header.len()) + left;
                     fresh = false;
                     break;
                 }
@@ -8890,7 +9010,7 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                             "volume size {size} is too small for native RAR volumes (an entry header does not fit); use a larger -v size"
                         )));
                     }
-                    out.write_all(&rar_end_volume_header(true))?;
+                    write_volume_header(&mut out, &crypto, &rar_end_volume_header(true))?;
                     out.flush()?;
                     println!("{} ({} bytes)", path.display(), written + end_len);
                     part += 1;
@@ -8905,18 +9025,22 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                 // Portion size and header length (data-size vint)
                 // depend on each other; iterate to a fixed point.
                 let split_flags = base_flags | 0x0010;
-                let mut portion = remaining.saturating_sub(
+                let mut portion = remaining.saturating_sub(volume_header_len(
+                    &crypto,
                     rar_portion_header(block, split_flags, left, Some(dummy_packed_checksum(block)))?
-                        .len() as u64,
-                );
+                        .len(),
+                ));
                 for _ in 0..3 {
-                    let hlen = rar_portion_header(
-                        block,
-                        split_flags,
-                        portion,
-                        Some(dummy_packed_checksum(block)),
-                    )?
-                    .len() as u64;
+                    let hlen = volume_header_len(
+                        &crypto,
+                        rar_portion_header(
+                            block,
+                            split_flags,
+                            portion,
+                            Some(dummy_packed_checksum(block)),
+                        )?
+                        .len(),
+                    );
                     portion = remaining.saturating_sub(hlen);
                 }
                 if portion == 0 {
@@ -8927,7 +9051,7 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                     }
                     // Close this volume and retry the block (or its
                     // continuation) in the next one.
-                    out.write_all(&rar_end_volume_header(true))?;
+                    write_volume_header(&mut out, &crypto, &rar_end_volume_header(true))?;
                     out.flush()?;
                     println!("{} ({} bytes)", path.display(), written + end_len);
                     part += 1;
@@ -8957,12 +9081,12 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                     })
                 };
                 let header = rar_portion_header(block, split_flags, portion, Some(packed))?;
-                out.write_all(&header)?;
+                write_volume_header(&mut out, &crypto, &header)?;
                 copy_range(&mut src, block.data_off + done, portion, &mut out)?;
-                written += header.len() as u64 + portion;
+                written += volume_header_len(&crypto, header.len()) + portion;
                 done += portion;
                 continued = true;
-                out.write_all(&rar_end_volume_header(true))?;
+                write_volume_header(&mut out, &crypto, &rar_end_volume_header(true))?;
                 out.flush()?;
                 println!("{} ({} bytes)", path.display(), written + end_len);
                 part += 1;
@@ -8973,7 +9097,7 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
                 fresh = true;
             }
         }
-        out.write_all(&rar_end_volume_header(false))?;
+        write_volume_header(&mut out, &crypto, &rar_end_volume_header(false))?;
         out.flush()?;
         println!("{} ({} bytes)", path.display(), written + end_len);
         Ok(part)
@@ -21232,6 +21356,14 @@ mod tests {
         assert_eq!(archive_dest_name(Path::new("vol.part1.rar")), "vol");
         assert_eq!(archive_dest_name(Path::new("data.zip.001")), "data.zip");
         assert_eq!(archive_dest_name(Path::new("archive")), "archive");
+        assert_eq!(add_format_index("TAR.ZST"), 7);
+        assert_eq!(add_format_index("7z"), 2);
+        assert_eq!(add_format_index(""), 0);
+        assert_eq!(add_format_index_for_name("a.tar.gz"), Some(4));
+        assert_eq!(add_format_index_for_name("a.TAR"), Some(3));
+        assert_eq!(with_add_format_extension("a.tar.gz", 0), "a.rar");
+        assert_eq!(with_add_format_extension("a.rar", 7), "a.tar.zst");
+        assert_eq!(with_add_format_extension("a", 2), "a.7z");
 
         // -ver version suffixes and disk rotation (Persian names).
         assert_eq!(parse_version_suffix("سلام.txt;1"), Some(("سلام.txt", 1)));

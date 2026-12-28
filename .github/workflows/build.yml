@@ -342,7 +342,14 @@ jobs:
           # evidence triggers in win32.rs (Add/password/error/
           # warning/log/progress); the rest are real command ids.
           $dialogs = @(
-            @('gui-add', 9101), @('gui-password', 9102),
+            @('gui-add', 9101),
+            @('gui-add-rar', 9120), @('gui-add-zip', 9121),
+            @('gui-add-7z', 9122), @('gui-add-tar', 9123),
+            @('gui-add-tar-gz', 9124), @('gui-add-tar-bz2', 9125),
+            @('gui-add-tar-xz', 9126), @('gui-add-tar-zst', 9127),
+            @('gui-add-tar-dropdown', 9128),
+            @('gui-settings-default-format', 9129),
+            @('gui-password', 9102),
             @('gui-extract', 9107), @('gui-error', 9103),
             @('gui-warning', 9104), @('gui-log', 9105),
             @('gui-info', 9109), @('gui-settings', 1070),
@@ -371,7 +378,7 @@ jobs:
           Start-Sleep -Seconds 12
           Save-Shot 'gui-dark-main'
           $main = $proc.MainWindowHandle
-          foreach ($d in @(@('gui-dark-add', 9101), @('gui-dark-password', 9102), @('gui-dark-extract', 9107), @('gui-dark-error', 9103), @('gui-dark-warning', 9104), @('gui-dark-log', 9105), @('gui-dark-info', 9109), @('gui-dark-settings', 1070), @('gui-dark-find', 9108), @('gui-dark-wizard', 1040), @('gui-dark-menu', 9110), @('gui-dark-progress', 9106))) {
+          foreach ($d in @(@('gui-dark-add', 9101), @('gui-dark-add-rar', 9120), @('gui-dark-add-zip', 9121), @('gui-dark-add-7z', 9122), @('gui-dark-add-tar', 9123), @('gui-dark-add-tar-gz', 9124), @('gui-dark-add-tar-bz2', 9125), @('gui-dark-add-tar-xz', 9126), @('gui-dark-add-tar-zst', 9127), @('gui-dark-add-tar-dropdown', 9128), @('gui-dark-settings-default-format', 9129), @('gui-dark-password', 9102), @('gui-dark-extract', 9107), @('gui-dark-error', 9103), @('gui-dark-warning', 9104), @('gui-dark-log', 9105), @('gui-dark-info', 9109), @('gui-dark-settings', 1070), @('gui-dark-find', 9108), @('gui-dark-wizard', 1040), @('gui-dark-menu', 9110), @('gui-dark-progress', 9106))) {
             if ($proc.HasExited) { throw "dark GUI exited before $($d[0])" }
             [WinMsg]::SetForegroundWindow($main) | Out-Null
             [WinMsg]::PostMessage($main, 0x0111, [IntPtr]$d[1], [IntPtr]::Zero) | Out-Null
