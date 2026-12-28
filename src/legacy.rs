@@ -8,6 +8,15 @@
 //! never a silent empty success. Also hosts the Deflate64
 //! decoder (ZIP method 9), which is not a legacy container but
 //! shares the Huffman machinery.
+//!
+//! Wiring status: only Deflate64 is dispatched by the
+//! application today. The CAB/ARJ/LZH/UUE/Z/ISO parsers below
+//! (`sniff`/`list`/`copy_entry`/`test_all`) are implemented
+//! modules, not supported application functionality: the
+//! `Format` enum and `detect()` in main.rs do not route to
+//! them, so those archives do not open in the GUI or CLI yet.
+//! Do not describe them as supported until dispatch is wired
+//! and oracle-tested.
 
 use std::collections::HashSet;
 use std::fs::File;

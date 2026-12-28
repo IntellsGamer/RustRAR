@@ -34,26 +34,35 @@
 //!   compressed comments in those generations.
 //! - AV authenticity verification (blocks skipped).
 //!
-//! Oracle-confirmation owed (original-created RAR4
-//! fixtures, see DECODER-HARNESS.md) before the flag
-//! defaults on: block framing bits (PPMd bit, table
-//! reset bit), table-length delta/RLE symbol semantics,
-//! length/distance slot formulas, low-distance nibble
-//! condition, length-bonus thresholds, repeat-distance
-//! length bonus, VM filter header encoding, header
-//! encryption salt placement, split-entry header field
-//! repetition, ext-time remainder scaling, versioned
-//! name suffix handling, and the whole PPMd surface
+//! Oracle status: confirmed against original-created
+//! RAR4 fixtures in the CI oracle matrix (442 pass /
+//! 0 fail / 24 documented skips at 10.8.6, both
+//! directions). Proven byte-exact there: block framing
+//! bits (PPMd bit, table reset bit), table-length
+//! delta/RLE semantics, length/distance slot formulas,
+//! low-distance nibble condition, length-bonus and
+//! repeat-distance thresholds, standard VM filters
+//! (delta/E8/E8E9/RGB/audio fixtures), header-encryption
+//! salt placement, split-entry header repetition across
+//! volumes, ext-time scaling, and the PPMd surface
 //! (block header layout, order/memory encoding, escape
-//! character convention, model update constants, SEE
-//! and binary-context indexing, range-coder framing,
-//! memory-exhaustion behavior). PPMd bit-exactness is
-//! only provable against original-created PPMd
-//! fixtures; until then the PPMd path is self-consistent
-//! (mirrored test encoder) but unproven, and a mismatch
+//! convention, model/SEE/binary-context constants,
+//! range-coder framing, match codes 4/5, solid PPMd
+//! continuation, PPMd inside solid LZ, encrypted and
+//! volume PPMd). PPMd bit-exactness is proven on those
+//! fixtures, not merely self-consistent.
+//!
+//! Remaining coverage boundaries (not oracle-proven):
+//! custom VM bytecode programs (unit-tested only; the
+//! original emits standard programs, so no
+//! original-created custom-opcode fixture exists),
+//! Itanium filter fixture, PPMd memory-exhaustion
+//! restart accounting (approximate), and the
+//! unsupported generations above. Inline ORACLE-CONFIRM
+//! markers remain at sites whose exact sub-case is
+//! narrower than the fixtures exercised; a mismatch
 //! surfaces as a CRC failure, never silent wrong bytes
-//! past the entry check. Every such assumption is
-//! marked ORACLE-CONFIRM at its site.
+//! past the entry check.
 //!
 //! Wiring: the only RAR4 extraction path.
 

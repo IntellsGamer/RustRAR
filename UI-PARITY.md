@@ -32,6 +32,12 @@ magnifier) are functional conventions, drawn from scratch.
   light and dark theme, right-clicks in Explorer to capture the
   context menu and RustRAR cascade, and uploads them as the
   `gui-evidence/` artifact.
+- Add dialog formats are RAR/ZIP/7z/TAR with a TAR subtype dropdown
+  (see element map); Settings default format covers all eight.
+- Legacy CAB/ARJ/LZH/UUE/Z/ISO decoder modules exist in
+  `src/legacy.rs` but are not dispatched by format detection, so
+  those archives do not open yet; only Deflate64 from that module
+  is wired (ZIP method 9).
 
 ## Historical resource survey (early development, not shipped)
 
@@ -64,7 +70,7 @@ the product.
 | Folder tree | Options > Folder tree | SysTreeView32 with icons, expandable disk (subfolders lazy-populated on expand) / archive nodes, splitter (width persisted), selection syncs list, Ctrl+T toggles. |
 | Menu hints/accelerators | strings 140-161, MENUACC/LISTACC/FILEACC | Original mnemonics, contextual enablement (incl. Paste only with clipboard files), status-bar hover hints, toolbar + Up-button tooltips (TTN_GETDISPINFOW), F3 Find, Shift+Del, Ctrl+PgUp/PgDn, Alt+Left/Right history, Ctrl+\ root, Ctrl+1..0 favorites, Tab cycle. |
 | Status bar | strings 280-288 | "Selected: %s bytes in %d files" / "Total: %s bytes in %d files", right packed/total numbers. |
-| Add dialog | GETARC template 288x200 du, tabs GETARC/GETARCADV/GETARCBACKUP/GETARCCMT/GETARCFILES/GETARCOPT/GETARCTIME | "Archive name and parameters", tab strip General/Advanced/Options/Files/Backup/Time/Comment, Archive name + Browse..., Profiles..., Archive format RAR/ZIP radios, Compression method Store/Fastest/Fast/Normal/Good/Best, Dictionary size, Split to volumes, Update mode, Archiving options group (Delete files after archiving / Create SFX archive / Create solid archive / Add recovery record / Test archived files / Lock archive), Set password..., OK/Cancel/Help. Options wired to create/protect/lock/test/delete. |
+| Add dialog | GETARC template 288x200 du, tabs GETARC/GETARCADV/GETARCBACKUP/GETARCCMT/GETARCFILES/GETARCOPT/GETARCTIME | "Archive name and parameters", tab strip General/Advanced/Options/Files/Backup/Time/Comment, Archive name + Browse..., Profiles..., Archive format RAR/ZIP/7z/TAR radios (2x2) with TAR subtype dropdown (tar/tar.gz/tar.bz2/tar.xz/tar.zst, enabled only for TAR; filename extension follows live; format-incompatible options grey out and uncheck rather than faking), Compression method Store/Fastest/Fast/Normal/Good/Best, Dictionary size, Split to volumes, Update mode, Archiving options group (Delete files after archiving / Create SFX archive / Create solid archive / Add recovery record / Test archived files / Lock archive), Set password..., OK/Cancel/Help. Options wired to create/protect/lock/test/delete. Settings > Compression carries the matching Default archive format combo (all eight formats, persisted). |
 | Extract dialog | GETEXTRPATH 340x230 du + ADV/OPT tabs | "Extraction path and options", Destination path label verbatim, Display/New folder, Update mode radios, Overwrite mode radios (Ask/Overwrite/Skip/Rename verbatim), Miscellaneous (Keep broken files / Display files in Explorer), Save settings, OK/Cancel/Help. |
 | Settings | CONFIGCOMPRESSION/PATHS/LIST/VIEWER/INTEGRATION/INTERFACE/SECURITY/SYSTEM templates 309 du | 8 original pages (no General), template coordinates/mnemonics/defaults, Integration 18 association checkboxes (+TGZ following TAR = 19 registered), Toggle all, user extensions, shell group; last-used page reopened. |
 | Wizard | WIZARDCMD/ARC/EXTR/ADDOPT 276x140/147 du | 4 branching pages (Unpack: archive→folder; Create/Add: archive→options), bitmap 43x40, instruction text, per-page captions, Back/Next/Finish/Cancel grouped right. |
@@ -86,6 +92,9 @@ the product.
 - Menu items with no logic yet (themes, favorites organize,
   import/export) are present with exact captions and report status;
   they do not fake success.
+- Legacy unpack-only formats (CAB, ARJ, LZH, UUE, .Z, ISO) have
+  decoder modules but no detection dispatch; not supported
+  application functionality yet.
 - Visual verification: CI screenshots (light + dark, every dialog,
   Explorer context menu) on every build, plus manual review of the
   captures before release.
