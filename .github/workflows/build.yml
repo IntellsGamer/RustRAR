@@ -324,6 +324,14 @@ jobs:
           public static class WinMsg {
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
+            public static void Click(int x, int y, bool right) {
+              SetCursorPos(x, y);
+              mouse_event(right ? 0x0008u : 0x0002u, 0, 0, 0, IntPtr.Zero);
+              mouse_event(right ? 0x0010u : 0x0004u, 0, 0, 0, IntPtr.Zero);
+            }
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
             [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr param);
             [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -354,6 +362,14 @@ jobs:
                 return true;
               }, IntPtr.Zero);
               if (found == IntPtr.Zero) found = FindWindow("RustRARDialogWindow", title);
+              return found;
+            }
+            public static IntPtr FindClass(string cls) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, p) => {
+                if (IsWindowVisible(h) && Cls(h) == cls) { found = h; return false; }
+                return true;
+              }, IntPtr.Zero);
               return found;
             }
             public static string Dump(int pid) {
@@ -490,30 +506,108 @@ jobs:
             Select-Object -ExpandProperty PSChildName |
             Out-File gui-evidence\context-menu-verbs.txt
           $alive | Stop-Process -Force
-          # Real Explorer right-click repro: open Explorer on
-          # a file, open its context menu, screenshot, Explorer must
-          # still be alive afterwards.
+          # Real Explorer right-click repro. Blind Shift+F10
+          # captured the folder-background menu (Properties)
+          # whenever /select did not leave keyboard focus on
+          # the file, and the 'r' mnemonic is ambiguous
+          # (Rename). Instead: foreground Explorer, select
+          # test.rar through UI Automation, right-click its
+          # actual bounds, then verify via UIA that the
+          # RustRAR item and its submenu really opened before
+          # screenshotting. A wrong menu now fails the step
+          # visibly instead of passing as evidence.
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
           $sel = Join-Path $PWD 'gui-evidence\test.rar'
           Start-Process explorer.exe -ArgumentList "/select,`"$sel`""
-          Start-Sleep -Seconds 6
-          [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
-          Start-Sleep -Seconds 4
+          $explorer = [IntPtr]::Zero
+          foreach ($i in 1..40) {
+            $explorer = [WinMsg]::FindClass('CabinetWClass')
+            if ($explorer -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if ($explorer -eq [IntPtr]::Zero) { throw 'Explorer window did not open' }
+          [WinMsg]::ShowWindow($explorer, 3) | Out-Null # SW_MAXIMIZE
+          [WinMsg]::SetForegroundWindow($explorer) | Out-Null
+          Start-Sleep -Seconds 2
+          $AE = [System.Windows.Automation.AutomationElement]
+          $win = $AE::FromHandle($explorer)
+          $item = $null
+          foreach ($i in 1..40) {
+            $cond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'test.rar')
+            $item = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+            if ($item) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $item) { throw 'test.rar item not found in Explorer' }
+          try {
+            $selPat = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            $selPat.Select()
+          } catch { Write-Host "SelectionItem unavailable: $_" }
+          $item.SetFocus()
+          Start-Sleep -Milliseconds 500
+          $r = $item.Current.BoundingRectangle
+          $cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)
+          Write-Host "test.rar bounds $r click $cx,$cy"
+          [WinMsg]::Click($cx, $cy, $false)
+          Start-Sleep -Milliseconds 500
+          [WinMsg]::Click($cx, $cy, $true)
+          function Find-MenuItem($name) {
+            $nameCond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name)
+            $typeCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
+            $cond = New-Object System.Windows.Automation.AndCondition($nameCond, $typeCond)
+            return $AE::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+          }
+          $cascade = $null
+          foreach ($i in 1..40) {
+            $cascade = Find-MenuItem 'RustRAR'
+            if ($cascade) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $cascade) {
+            Save-Shot 'explorer-context-menu-WRONG'
+            throw 'RustRAR cascade item not in context menu (wrong menu captured)'
+          }
           Save-Shot 'explorer-context-menu'
           if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
             throw 'Explorer died opening the context menu'
           }
-          # Expand the RustRAR cascade by its mnemonic and capture
-          # the submenu too (Open / Extract files / Extract here /
-          # Extract to folder).
-          [System.Windows.Forms.SendKeys]::SendWait('r')
-          Start-Sleep -Seconds 3
+          # Expand the cascade by hovering its real bounds;
+          # fall back to ExpandCollapse / Right arrow.
+          $cr = $cascade.Current.BoundingRectangle
+          [WinMsg]::SetCursorPos([int]($cr.X + $cr.Width / 2), [int]($cr.Y + $cr.Height / 2)) | Out-Null
+          $sub = $null
+          foreach ($i in 1..20) {
+            $sub = Find-MenuItem 'Open with RustRAR'
+            if ($sub) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $sub) {
+            try {
+              $exp = $cascade.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+              $exp.Expand()
+            } catch {
+              $cascade.SetFocus()
+              [System.Windows.Forms.SendKeys]::SendWait('{RIGHT}')
+            }
+            foreach ($i in 1..20) {
+              $sub = Find-MenuItem 'Open with RustRAR'
+              if ($sub) { break }
+              Start-Sleep -Milliseconds 500
+            }
+          }
+          if (-not $sub) {
+            Save-Shot 'explorer-context-menu-rustrar-WRONG'
+            throw 'RustRAR submenu did not expand'
+          }
           Save-Shot 'explorer-context-menu-rustrar'
           if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
             throw 'Explorer died expanding the RustRAR cascade'
           }
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
           Start-Sleep -Seconds 1
-          Write-Host 'explorer context menu: alive'
+          Write-Host 'explorer context menu: cascade verified alive'
           Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
       - uses: actions/upload-artifact@v4
         with:
