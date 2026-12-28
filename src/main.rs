@@ -7811,7 +7811,8 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
             .to_lowercase()
             .ends_with(".rar")
         && (comment_requested()
-            || env::var("RUSTAR_QO").is_ok_and(|v| v == "1"));
+            || env::var("RUSTAR_QO").is_ok_and(|v| v == "1")
+            || env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1"));
     if henc_service {
         env::set_var("RUSTAR_HENC_PLAIN_TMP", "1");
     }
@@ -7872,9 +7873,9 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         };
         return Err(bad(why));
     }
-    if env::var("RUSTAR_SOLID").is_ok_and(|v| v == "1") && is_rar && rar_method() == 0 {
-        return Err(bad("-s solid RAR needs a compression method (-m1..-m5), not store (-m0)"));
-    }
+    // -s with -m0 is valid (oracle m0-solid forward):
+    // solid flag set, entries stored, chain breaks per
+    // stored entry like the original.
     if env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1") {
         if volume_size().is_some() && !native_rar_volumes(archive) {
             return Err(bad("-k lock cannot be combined with volumes (-v)"));
@@ -18955,7 +18956,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     // resets its dictionary on a non-solid file, so the next
     // compressed file starts a new chain rather than referencing
     // data the decoder no longer holds.
-    let solid_rar = solid() && rar_method() > 0;
+    let solid_rar = solid();
     let solid_par = env::var("RUSTAR_SOLID_PAR").unwrap_or_default();
     let ext_of = |e: &CollectEntry| {
         e.name

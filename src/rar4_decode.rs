@@ -4079,6 +4079,22 @@ impl Archive {
                     }
                     break;
                 }
+                if ended
+                    && quota - sink.produced == self.state.last_len as u64
+                    && self.state.last_len > 0
+                    && self.state.old_dist[0] > 0
+                {
+                    // Encoder omitted the final rep-last
+                    // copy before EOB (oracle mix-solid
+                    // big.txt: EOB exactly last_len bytes
+                    // short of quota, more-blocks bit 0).
+                    // Emit it; tables stay open for a
+                    // solid continuation entry.
+                    let dist = self.state.old_dist[0];
+                    let len = self.state.last_len;
+                    self.copy_match(dist, len, quota, &mut sink)?;
+                    break;
+                }
                 if ended {
                     // "More blocks" bit, byte alignment,
                     // then the next block-type bit.
