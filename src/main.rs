@@ -4414,7 +4414,9 @@ fn long_path(path: &Path) -> PathBuf {
                 .unwrap_or_else(|_| path.to_path_buf())
         };
         let s = abs.to_string_lossy().replace('/', "\\");
-        if s.len() > 240 && !s.starts_with(r"\\?\") {
+        // 200, not 240: directory APIs fail near 248 and
+        // children append components after this check.
+        if s.len() > 200 && !s.starts_with(r"\\?\") {
             if let Some(rest) = s.strip_prefix(r"\\") {
                 return PathBuf::from(format!(r"\\?\UNC\{rest}"));
             }
@@ -6213,12 +6215,24 @@ fn list(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return with_archive(path, list);
     }
-    // Original `l` shows the archive comment in full before
-    // the entries (oracle wild-huge-comment-list).
+    // Original `l` shows the archive comment before the
+    // entries, truncated for huge comments (147 KiB comment:
+    // end marker absent in original listing, oracle
+    // wild-huge-comment-list-rr). Cap ours the same way;
+    // full comment stays available via `c` / info.
     if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
         if let Ok(Some(text)) = get_comment(path) {
             if !text.is_empty() {
-                println!("{text}");
+                const LIST_COMMENT_CAP: usize = 64 * 1024;
+                if text.len() > LIST_COMMENT_CAP {
+                    let mut end = LIST_COMMENT_CAP;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    println!("{}", &text[..end]);
+                } else {
+                    println!("{text}");
+                }
             }
         }
     }
@@ -7401,7 +7415,7 @@ fn archive_name_for(p: &Path, input: &str) -> String {
 }
 
 fn canonical_or_abs(p: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(p) {
+    if let Ok(c) = fs::canonicalize(long_path(p)) {
         return c;
     }
     let abs = if p.is_absolute() {
@@ -11546,10 +11560,9 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
         });
         let times = entry_times.get(&name).copied();
         let blake2 = e.blake2sp();
-        let mtime = match times {
-            Some((m, _, _)) => m,
-            None => e.mtime().map(|m| m as i64).unwrap_or(0),
-        };
+        // Scanned (0,c,a) must not shadow header mtime; this
+        // path missed merged_times in the previous fix.
+        let (mtime, ctime, atime) = merged_times(times, e.mtime());
         out.push(EntryInfo {
             index,
             hard_link: link.as_ref().is_some_and(|(_, hard)| *hard),
@@ -11567,8 +11580,8 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
             blake2,
             mode: rar_full_mode(e.attributes() as u32),
             mtime,
-            ctime: times.map(|(_, c, _)| c).unwrap_or(0),
-            atime: times.map(|(_, _, a)| a).unwrap_or(0),
+            ctime,
+            atime,
             uid: None,
             gid: None,
         });
@@ -11779,11 +11792,20 @@ fn merged_times(
     header_mtime: Option<u32>,
 ) -> (i64, i64, i64) {
     let (m, c, a) = scanned.unwrap_or((0, 0, 0));
-    (
-        if m > 0 { m } else { header_mtime.unwrap_or(0) as i64 },
-        c,
-        a,
-    )
+    // Header mtime may also be absent when only c/a are in
+    // the time record (original -tsmca): original extraction
+    // still restores a year, so fall back to ctime/atime
+    // rather than leaving extraction time (2026 in oracle).
+    let m = if m > 0 {
+        m
+    } else if header_mtime.unwrap_or(0) > 0 {
+        header_mtime.unwrap_or(0) as i64
+    } else if c > 0 {
+        c
+    } else {
+        a
+    };
+    (m, c, a)
 }
 
 fn rar_extract_native(
@@ -16531,7 +16553,17 @@ fn copy_entry_to_writer(
                         .is_some_and(|base| mask_matches(&wanted, base, false))
             })
         })
-        .ok_or_else(|| bad(&format!("entry {wanted} not found")))?;
+        .ok_or_else(|| {
+            bad(&format!(
+                "entry {wanted} not found (entries: {})",
+                infos
+                    .iter()
+                    .take(20)
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?;
     copy_entry_by_index(path, chosen.index, out)
 }
 
