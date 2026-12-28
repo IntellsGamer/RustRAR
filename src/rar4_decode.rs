@@ -4177,7 +4177,16 @@ impl Archive {
                     }
                     break;
                 }
-                if ended && self.state.old_dist[0] > 0 {
+                // Only when the stream truly ends here:
+                // the more-blocks bit after EOB is 0. At a
+                // mid-entry block boundary the shortfall is
+                // routinely a multiple of prev_len (small
+                // values divide almost anything), and
+                // emitting the copy there truncated every
+                // incompressible entry at its first EOB
+                // (oracle round: random.bin/tone.wav/
+                // image.rgb missing across RAR4 fixtures).
+                if ended && self.state.old_dist[0] > 0 && br.peek(1) == 0 {
                     // Encoder omitted trailing rep-last
                     // copies before EOB: the shortfall is
                     // a multiple of prev_len, the match

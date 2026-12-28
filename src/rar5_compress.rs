@@ -1191,7 +1191,16 @@ fn tokenize(
         // Repeat-last (257): one symbol for the whole previous
         // match. Worth it when it matches in full and a new match
         // is not much longer. Decoder state is unchanged by 257.
-        if state.last_len >= 2
+        // Length-2 repeat tokens and encoder-length-2 far
+        // matches are not emitted: the original extracts
+        // them with a checksum error (oracle rev
+        // m1-solid random.bin: far match len 4 =
+        // encoder_len 2 + bonus 2, then repeat-dist /
+        // repeat-last len 2 at that distance; native
+        // decoder accepted, original did not). The
+        // larger hash table at shallow methods started
+        // finding these in incompressible data.
+        if state.last_len >= 3
             && state.old_dist[0] > 0
             && state.old_dist[0] <= window
             && pos + state.last_len <= end
@@ -1222,7 +1231,7 @@ fn tokenize(
                 continue;
             }
             let rlen = match_len_at(segment, pos, rdist, end);
-            if rlen >= 3 || (rlen == 2 && index == 0) {
+            if rlen >= 3 {
                 if repeat.is_none_or(|(_, best)| rlen > best) {
                     repeat = Some((index, rlen));
                 }
@@ -1244,7 +1253,7 @@ fn tokenize(
                 continue;
             }
         }
-        let worthwhile = len >= 3 || (len == 2 && dist <= 16);
+        let worthwhile = len >= 3 + length_bonus(dist) || (len == 2 && dist <= 16);
         if worthwhile {
             if lazy && len < 64 && pos + 1 < end {
                 finder.insert(pos);
