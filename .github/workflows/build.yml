@@ -604,15 +604,46 @@ jobs:
             $cond = New-Object System.Windows.Automation.AndCondition($nameCond, $typeCond)
             return $AE::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
           }
+          function Find-ElementByName($name) {
+            $nameCond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name)
+            return $AE::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
+          }
+          # Windows 11 right-click opens the compact menu first,
+          # which does not contain the RustRAR cascade at all
+          # (verified in the WRONG screenshot: Cut/Copy/.../Show
+          # more options, no RustRAR). The cascade only exists in
+          # the classic menu behind 'Show more options', so click
+          # that via UIA -- once -- whenever RustRAR is not yet
+          # present, then keep waiting for the classic menu.
           $cascade = $null
+          $showMoreClicked = $false
           foreach ($i in 1..40) {
             $cascade = Find-MenuItem 'RustRAR'
             if ($cascade) { break }
+            if (-not $showMoreClicked) {
+              # Compact-menu items are XAML; the entry may not be
+              # a MenuItem control type, so fall back to any
+              # element with that exact name.
+              $showMore = Find-MenuItem 'Show more options'
+              if (-not $showMore) { $showMore = Find-ElementByName 'Show more options' }
+              if ($showMore) {
+                Write-Host 'Win11 compact menu: clicking Show more options'
+                try {
+                  $invPat = $showMore.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                  $invPat.Invoke()
+                } catch {
+                  Write-Host "InvokePattern unavailable for Show more options: $_"
+                  $sr = $showMore.Current.BoundingRectangle
+                  [WinMsg]::Click([int]($sr.X + $sr.Width / 2), [int]($sr.Y + $sr.Height / 2), $false)
+                }
+                $showMoreClicked = $true
+              }
+            }
             Start-Sleep -Milliseconds 500
           }
           if (-not $cascade) {
             Save-Shot 'explorer-context-menu-WRONG'
-            throw 'RustRAR cascade item not in context menu (wrong menu captured)'
+            throw "RustRAR cascade item not in context menu (wrong menu captured; showMoreClicked=$showMoreClicked)"
           }
           Save-Shot 'explorer-context-menu'
           if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
