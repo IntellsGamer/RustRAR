@@ -131,7 +131,7 @@ the file-associations component. Windows 11 may still show its one-time
 
 **Explorer context menu**
 
-<img src="docs/images/context-menu-v2.png" alt="RustRAR cascaded Explorer context menu" width="475">
+<img src="docs/images/context-menu-v3.png" alt="RustRAR cascaded Explorer context menu" width="475">
 
 </div>
 
