@@ -852,10 +852,25 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
     let fresh_cost = token_cost(&main_lengths, &dist_lengths, &length_lengths)
         .unwrap_or(u64::MAX)
         + header_bits;
-    let reuse_cost = state
-        .prev_tables
-        .as_ref()
-        .and_then(|prev| token_cost(&prev.main, &prev.dist, &prev.length));
+    // Large blocks always carry fresh tables. Table
+    // reuse is kept for the small solid-file chain
+    // above, where it saves a header per file; on a
+    // large block the header is noise, and a reused
+    // table set on the second 256 KiB block of a
+    // solid -m1 entry (all-literal random.bin after
+    // text.txt) extracted with a checksum error in
+    // the original while our decoder accepted it
+    // (oracle rev m1-solid/-enc/-vol). Fresh tables
+    // on large blocks match the shape of every
+    // passing large-block fixture.
+    let reuse_cost = if tokens.len() >= 65_536 {
+        None
+    } else {
+        state
+            .prev_tables
+            .as_ref()
+            .and_then(|prev| token_cost(&prev.main, &prev.dist, &prev.length))
+    };
     let (payload, payload_bits, tables_present) = match (state.prev_tables.as_ref(), reuse_cost) {
         (Some(prev), Some(cost)) if cost < fresh_cost => {
             let (payload, bits) = build_payload(&prev.main, &prev.dist, &prev.length, false);
@@ -1694,6 +1709,26 @@ mod tests {
         assert_eq!(dictionary_code(128 * 1024), (0, 128 * 1024));
         // Tokens stay small: one per byte on incompressible data.
         assert!(std::mem::size_of::<Token>() <= 16);
+    }
+
+    #[test]
+    fn large_blocks_always_carry_fresh_tables() {
+        // Oracle rev m1-solid: the second 256 KiB
+        // all-literal block of a solid entry reused
+        // the first block's tables and the original
+        // extracted it with a checksum error. Large
+        // blocks must set the tables-present flag
+        // every time; small solid blocks may reuse.
+        let tokens: Vec<Token> = (0..70_000u32)
+            .map(|i| Token::Literal((i * 37 % 256) as u8))
+            .collect();
+        let mut state = EncoderState::new();
+        let mut out = Vec::new();
+        encode_block(&tokens, false, &mut state, &mut out);
+        assert!(out[0] & 0x80 != 0, "first block tables flag");
+        let mut out2 = Vec::new();
+        encode_block(&tokens, true, &mut state, &mut out2);
+        assert!(out2[0] & 0x80 != 0, "large block must not reuse tables");
     }
 
     #[test]

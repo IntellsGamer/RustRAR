@@ -3919,6 +3919,34 @@ impl Archive {
                     let mut buf: Vec<u8> = Vec::new();
                     match self.attempt_extract(entry, &keys, &mut buf) {
                         Ok(written) => {
+                            // A PPMd block inside a solid
+                            // LZ stream does not replace
+                            // the LZ state: the following
+                            // solid entries resume as bare
+                            // LZ continuations under the
+                            // previous tables/distances
+                            // (oracle edge-solid-enc:
+                            // many.dots is PPMd, then
+                            // new/old/sym-link are LZ
+                            // continuations; dropping the
+                            // LZ state here failed all of
+                            // them and poisoned prev_low
+                            // for noext/.hidden). Keep the
+                            // window, stream position and
+                            // PPMd model from the PPMd
+                            // reading, restore the LZ
+                            // state from before it. The
+                            // trial above re-checks the
+                            // next entry either way, so a
+                            // following fresh/PPMd entry
+                            // still falls back correctly.
+                            self.state.tables = saved.tables.clone();
+                            self.state.block_open = saved.block_open;
+                            self.state.old_dist = saved.old_dist;
+                            self.state.last_len = saved.last_len;
+                            self.state.prev_len = saved.prev_len;
+                            self.state.prev_low = saved.prev_low;
+                            self.state.old_lengths = saved.old_lengths;
                             out.write_all(&buf)?;
                             written
                         }
