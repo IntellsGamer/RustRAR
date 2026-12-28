@@ -365,6 +365,74 @@ jobs:
           $fixtures += ,@('rar4-comment', @('-ma4', '-m3', "-z$w\comment.txt"), @('text.txt'), '')
           $fixtures += ,@('rar5-unicode', @('-m3'), @($fa, 'café-ü.txt'), '')
           $fixtures += ,@('rar4-unicode', @('-ma4', '-m3'), @($fa, 'café-ü.txt'), '')
+          # ---- Combo matrix: feature interactions -------------
+          # Single-feature fixtures miss interaction bugs (the
+          # header-encrypted-volume class). Each combo stacks
+          # 2-4 features; the reverse leg mirrors these names.
+          $uni = @($fa, 'café-ü.txt')
+          $combos = @(
+            @('solid-enc', @('-m3', '-s', "-p$pw"), $base, $pw),
+            @('enc-vol', @('-m3', "-p$pw", '-v300k'), $base, $pw),
+            @('solid-enc-vol', @('-m3', '-s', "-p$pw", '-v300k'), $base, $pw),
+            @('henc-solid-vol', @('-m3', '-s', "-hp$pw", '-v300k'), $base, $pw),
+            @('rr', @('-m3', '-rr5'), $base, ''),
+            @('rr-solid', @('-m3', '-s', '-rr5'), $base, ''),
+            @('rr-vol', @('-m3', '-rr5', '-v300k'), $base, ''),
+            @('rr-henc', @('-m3', '-rr5', "-hp$pw"), $base, $pw),
+            @('lock', @('-m3', '-k'), $base, ''),
+            @('lock-solid-enc', @('-m3', '-s', '-k', "-p$pw"), $base, $pw),
+            @('lock-vol', @('-m3', '-k', '-v300k'), $base, ''),
+            @('comment-solid', @('-m3', '-s', "-z$w\comment.txt"), $base, ''),
+            @('comment-enc', @('-m3', "-p$pw", "-z$w\comment.txt"), $base, $pw),
+            @('comment-henc', @('-m3', "-hp$pw", "-z$w\comment.txt"), $base, $pw),
+            @('comment-vol', @('-m3', "-z$w\comment.txt", '-v300k'), $base, ''),
+            @('unicode-solid-enc', @('-m3', '-s', "-p$pw"), $uni, $pw),
+            @('unicode-vol', @('-m3', '-v300k'), $uni, ''),
+            @('unicode-henc', @('-m3', "-hp$pw"), $uni, $pw),
+            @('empty-only', @('-m3'), @('empty.txt'), ''),
+            @('empty-solid-enc', @('-m3', '-s', "-p$pw"), @('empty.txt', 'text.txt'), $pw),
+            @('store-enc', @('-m0', "-p$pw"), $base, $pw),
+            @('store-henc', @('-m0', "-hp$pw"), $base, $pw),
+            @('store-vol', @('-m0', '-v300k'), $base, ''),
+            @('dict-solid-enc', @('-m3', '-s', '-md128k', "-p$pw"), $base, $pw),
+            @('dict-vol', @('-m3', '-md1m', '-v300k'), $base, ''),
+            @('mt4-solid-enc', @('-m3', '-s', '-mt4', "-p$pw"), $base, $pw),
+            @('mt1-henc-vol', @('-m3', '-mt1', "-hp$pw", '-v300k'), $base, $pw),
+            @('exe-solid-enc', @('-m5', '-s', "-p$pw"), @('prog.exe', 'text.txt'), $pw),
+            @('audio-solid-vol', @('-m5', '-s', '-v300k'), @('tone.wav', 'text.txt'), ''),
+            @('qo', @('-m3', '-qo'), $base, ''),
+            @('qo-henc', @('-m3', '-qo', "-hp$pw"), $base, $pw),
+            @('htb', @('-m3', '-htb'), $base, ''),
+            @('htb-solid-enc', @('-m3', '-s', '-htb', "-p$pw"), $base, $pw),
+            @('ep', @('-m3', '-ep'), @('nested'), ''),
+            @('ms-store-type', @('-m3', '-ms*.bin'), $base, ''),
+            @('sfx', @('-m3', '-sfx'), @('text.txt'), ''),
+            @('sfx-enc', @('-m3', '-sfx', "-p$pw"), @('text.txt'), $pw),
+            @('sfx-solid', @('-m3', '-sfx', '-s'), @('text.txt', 'small'), ''),
+            @('kitchen-sink', @('-m3', '-s', "-hp$pw", '-v300k', '-rr5', '-k', "-z$w\comment.txt"), $base, $pw)
+          )
+          foreach ($c in $combos) {
+            $fixtures += ,@("rar5-combo-$($c[0])", $c[1], $c[2], $c[3])
+          }
+          # RAR4 combo subset (forward only; encoder is RAR5).
+          $combos4 = @(
+            @('solid-enc', @('-ma4', '-m3', '-s', "-p$pw"), $base, $pw),
+            @('enc-vol', @('-ma4', '-m3', "-p$pw", '-v300k'), $base, $pw),
+            @('henc-solid', @('-ma4', '-m3', '-s', "-hp$pw"), $base, $pw),
+            @('henc-vol', @('-ma4', '-m3', "-hp$pw", '-v300k'), $base, $pw),
+            @('rr', @('-ma4', '-m3', '-rr5'), $base, ''),
+            @('lock-enc', @('-ma4', '-m3', '-k', "-p$pw"), $base, $pw),
+            @('comment-enc', @('-ma4', '-m3', "-p$pw", "-z$w\comment.txt"), $base, $pw),
+            @('unicode-solid', @('-ma4', '-m3', '-s'), $uni, ''),
+            @('store-henc', @('-ma4', '-m0', "-hp$pw"), $base, $pw),
+            @('ppmd-enc', @('-ma4', '-m5', '-mct', "-p$pw"), @('ppmd-small.txt'), $pw),
+            @('ppmd-solid-henc', @('-ma4', '-m5', '-s', '-mct', "-hp$pw"), @('ppmd-small.txt', 'ppmd-seed2.txt'), $pw),
+            @('exe-solid', @('-ma4', '-m5', '-s', '-mce'), @('prog.exe', 'text.txt'), ''),
+            @('sfx-enc', @('-ma4', '-m3', '-sfx', "-p$pw"), @('text.txt'), $pw)
+          )
+          foreach ($c in $combos4) {
+            $fixtures += ,@("rar4-combo-$($c[0])", $c[1], $c[2], $c[3])
+          }
 
           # PPMd fixtures whose selection is size-verified and
           # whose known plaintext is kept in failure artifacts.
@@ -385,8 +453,13 @@ jobs:
             # Volume sets: first part may be name.part1.rar.
             $openPath = $arc
             if (-not (Test-Path $openPath)) {
+              # Volume first part, or SFX .exe replacing .rar.
               $part = Get-ChildItem $fixDir -Filter "$name.part*.rar" |
                 Sort-Object Name | Select-Object -First 1
+              if (-not $part) {
+                $part = Get-ChildItem $fixDir -Filter "$name.exe" |
+                  Select-Object -First 1
+              }
               if ($part) { $openPath = $part.FullName }
             }
             if ($created.Rc -ne 0 -or -not (Test-Path $openPath)) {
@@ -445,7 +518,7 @@ jobs:
             if (-not $ok) {
               $dest = Join-Path $failDir $name
               New-Item -ItemType Directory -Force $dest | Out-Null
-              Get-ChildItem $fixDir -Filter "$name*.rar" |
+              Get-ChildItem $fixDir -Filter "$name*" |
                 Copy-Item -Destination $dest -Force
               if ($ppmdKnown.ContainsKey($name)) {
                 Copy-Item (Join-Path $corpus $ppmdKnown[$name]) $dest -Force
@@ -520,6 +593,12 @@ jobs:
             $revFixtures += ,@("rev-rar5-m3$mt", 'rar', @('-m3', $mt), $base, '', $false)
             $revFixtures += ,@("rev-rar5-m3-solid$mt", 'rar', @('-m3', '-s', $mt), $base, '', $false)
           }
+          # Combo mirror: same interaction stacks, RustRAR
+          # creates. SFX payloads land in .exe files.
+          foreach ($c in $combos) {
+            $ext = if ($c[0] -like 'sfx*') { 'exe' } else { 'rar' }
+            $revFixtures += ,@("rev-rar5-combo-$($c[0])", $ext, $c[1], $c[2], $c[3], $false)
+          }
           # ZIP / 7z: only counted when the original can
           # extract them (optional flag above).
           $revFixtures += ,@('rev-zip-m3', 'zip', @('-m3'), $base, '', $true)
@@ -537,6 +616,10 @@ jobs:
             if (-not (Test-Path $openPath)) {
               $part = Get-ChildItem $fixDir -Filter "$name.part*.$ext" |
                 Sort-Object Name | Select-Object -First 1
+              if (-not $part) {
+                $part = Get-ChildItem $fixDir -Filter "$name.rar" |
+                  Select-Object -First 1
+              }
               if ($part) { $openPath = $part.FullName }
             }
             if ($created.Rc -ne 0 -or -not (Test-Path $openPath)) {
@@ -598,6 +681,42 @@ jobs:
             $trunc = Join-Path $fixDir 'truncated.rar'
             [IO.File]::WriteAllBytes($trunc, $bytes[0..([int]($bytes.Length * 0.6))])
             $negatives += ,@('truncated', $trunc, @())
+            # Bit-flip deep in packed data: CRC must catch it.
+            $flip = [byte[]]$bytes.Clone()
+            $flip[[int]($flip.Length * 0.5)] = $flip[[int]($flip.Length * 0.5)] -bxor 0xFF
+            $flipArc = Join-Path $fixDir 'bitflip.rar'
+            [IO.File]::WriteAllBytes($flipArc, $flip)
+            $negatives += ,@('bitflip', $flipArc, @())
+            # Header-only truncation: no complete entry.
+            $headArc = Join-Path $fixDir 'header-only.rar'
+            [IO.File]::WriteAllBytes($headArc, $bytes[0..63])
+            $negatives += ,@('header-only', $headArc, @())
+          }
+          $encOnlyArc = Join-Path $fixDir 'rar5-enc.rar'
+          if (Test-Path $encOnlyArc) {
+            $negatives += ,@('wrong-password-enc', $encOnlyArc, @('-pwrong-pw'))
+            $negatives += ,@('no-password-enc', $encOnlyArc, @())
+          }
+          if (Test-Path $encArc) {
+            $negatives += ,@('no-password-henc', $encArc, @())
+          }
+          # Garbage and empty files are not archives.
+          $garbage = Join-Path $fixDir 'garbage.rar'
+          $gb = New-Object byte[] 4096; $rng.NextBytes($gb)
+          [IO.File]::WriteAllBytes($garbage, $gb)
+          $negatives += ,@('garbage', $garbage, @())
+          $emptyArc = Join-Path $fixDir 'empty-file.rar'
+          [IO.File]::WriteAllBytes($emptyArc, @())
+          $negatives += ,@('empty-file', $emptyArc, @())
+          # Missing volume: part1 isolated from its siblings.
+          $volPart = Get-ChildItem $fixDir -Filter 'rar5-vol.part1.rar' |
+            Select-Object -First 1
+          if ($volPart) {
+            $isoDir = Join-Path $w 'missing-vol'
+            New-Item -ItemType Directory -Force $isoDir | Out-Null
+            Copy-Item $volPart.FullName $isoDir -Force
+            $negatives += ,@('missing-volume',
+              (Join-Path $isoDir $volPart.Name), @())
           }
           foreach ($neg in $negatives) {
             $name, $arcPath, $extra = $neg
