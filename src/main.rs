@@ -4392,7 +4392,43 @@ fn unique_suffix() -> String {
 /// Create a brand-new file, refusing to follow a pre-planted symlink
 /// or truncate an existing file (O_EXCL semantics on every platform).
 fn create_new_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
+    OpenOptions::new().write(true).create_new(true).open(long_path(path))
+}
+
+/// Windows MAX_PATH bypass: verbatim `\\?\` prefix for long
+/// absolute paths (manifest longPathAware alone still needs the
+/// LongPathsEnabled policy, oracle spaces-long-path). No-op
+/// elsewhere and for short/relative/already-verbatim paths.
+fn long_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if s.len() > 240 && path.is_absolute() && !s.starts_with(r"\\?\") {
+            if let Some(rest) = s.strip_prefix(r"\\") {
+                return PathBuf::from(format!(r"\\?\UNC\{rest}"));
+            }
+            return PathBuf::from(format!(r"\\?\{s}"));
+        }
+    }
+    path.to_path_buf()
+}
+
+/// create_dir_all through the long-path prefix.
+fn create_dir_all_long(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(long_path(path))
+}
+
+/// Move a file, falling back to copy+remove across volumes
+/// (repack staging lives in %TEMP% on C:, archives may be on
+/// another drive; plain rename fails there, oracle rename rc2).
+fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            fs::remove_file(src)
+        }
+    }
 }
 
 /// Like create_new_file but owner-only (0600 on Unix) from the first
@@ -4553,9 +4589,9 @@ fn apply_entry_times(path: &Path, mtime: i64, ctime: i64, atime: i64) {
     } else if let Some(t) = current.as_ref().and_then(|m| m.modified().ok()) {
         times = times.set_modified(t);
     }
-    if let Ok(f) = OpenOptions::new().write(true).open(path) {
+    if let Ok(f) = OpenOptions::new().write(true).open(long_path(path)) {
         let _ = f.set_times(times);
-    } else if let Ok(f) = File::open(path) {
+    } else if let Ok(f) = File::open(long_path(path)) {
         let _ = f.set_times(times);
     }
 }
@@ -5522,6 +5558,12 @@ fn volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
     if is_rar_volume_name(&name) {
         return None; // native decoder chains RAR volumes
     }
+    if old_volume_parts(path).is_some() && matches!(detect(path), Ok(Format::Rar)) {
+        // Old naming (set.rar + set.r00) is still native RAR
+        // volumes: decoder chains them; byte-reassembling
+        // breaks portion headers (oracle wild-r00).
+        return None;
+    }
     if let Some(old) = old_volume_parts(path) {
         return Some(old);
     }
@@ -6160,6 +6202,15 @@ fn list(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return with_archive(path, list);
     }
+    // Original `l` shows the archive comment in full before
+    // the entries (oracle wild-huge-comment-list).
+    if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
+        if let Ok(Some(text)) = get_comment(path) {
+            if !text.is_empty() {
+                println!("{text}");
+            }
+        }
+    }
     match detect(path)? {
         Format::Zip => {
             let records = zip_cd_records(path)?;
@@ -6606,7 +6657,7 @@ pub(crate) fn absolute_target(dest: &Path, name: &str) -> io::Result<PathBuf> {
 /// (the `e` command) forces flat.
 fn target_for(dest: &Path, name: &str, keep_paths: bool, is_dir: bool) -> io::Result<PathBuf> {
     let mode = if keep_paths { path_mode() } else { 1 };
-    match mode {
+    let target = match mode {
         4 => absolute_target(dest, name),
         // -ep: files flat in dest; directory entries create nothing
         1 if is_dir => Ok(dest.to_path_buf()),
@@ -6622,7 +6673,20 @@ fn target_for(dest: &Path, name: &str, keep_paths: bool, is_dir: bool) -> io::Re
             }
         }
         _ => safe_join(dest, name),
-    }
+    }?;
+    // Deep entries past MAX_PATH get the verbatim prefix so
+    // create_dir_all/create_new_file work without the
+    // LongPathsEnabled policy (oracle spaces-long-path).
+    let abs = if target.is_absolute() {
+        target
+    } else {
+        env::current_dir().unwrap_or_default().join(&target)
+    };
+    Ok(if abs.to_string_lossy().len() > 240 {
+        long_path(&abs)
+    } else {
+        target
+    })
 }
 
 /// Resolve a file target under the overwrite mode. Ok(None) = skip this
@@ -7371,6 +7435,11 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         is_dir: bool,
         link_target: Option<String>,
     ) {
+        let disk = if disk.to_string_lossy().len() > 200 {
+            fs::canonicalize(&disk).unwrap_or(disk)
+        } else {
+            disk
+        };
         if name.is_empty() {
             return;
         }
@@ -7505,8 +7574,15 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         let mut stack: Vec<(PathBuf, String, Vec<PathBuf>)> =
             vec![(disk.to_path_buf(), name.to_string(), vec![canonical_or_abs(disk)])];
         while let Some((dir, dir_name, ancestors)) = stack.pop() {
+            // Long paths: canonicalize yields the \\?\ verbatim
+            // form children inherit (oracle spaces-long-path).
+            let dir = if dir.to_string_lossy().len() > 200 {
+                fs::canonicalize(&dir).unwrap_or(dir)
+            } else {
+                dir
+            };
             let mut children: Vec<PathBuf> = Vec::new();
-            for e in fs::read_dir(&dir)? {
+            for e in fs::read_dir(long_path(&dir))? {
                 children.push(e?.path());
             }
             if !env::var("RUSTAR_DS").is_ok_and(|v| v == "1") {
@@ -8074,6 +8150,13 @@ fn comment_requested() -> bool {
 
 /// Comment text from -z[file] / bare -z (stdin), read once and cached.
 fn comment_text_from_env() -> io::Result<Option<String>> {
+    // Cache in-process, never in an env var: Windows caps env
+    // values at 32767 chars, silently truncating a huge
+    // comment (oracle wild-huge-comment).
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(cached) = CACHE.get() {
+        return Ok(cached.clone());
+    }
     if let Ok(text) = env::var("RUSTAR_COMMENT_TEXT") {
         return Ok(Some(text));
     }
@@ -8092,7 +8175,7 @@ fn comment_text_from_env() -> io::Result<Option<String>> {
         return Ok(None);
     };
     let text = text.trim_end_matches(['\n', '\r']).to_string();
-    env::set_var("RUSTAR_COMMENT_TEXT", &text);
+    let _ = CACHE.set(Some(text.clone()));
     Ok(Some(text))
 }
 
@@ -8419,7 +8502,19 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             "archive headers are encrypted; appending needs the password (-p<password>)",
         ));
     }
-    if archive.is_file() && !force() && !format_mismatch && (update_mode || cli_add || false || as_active()) {
+    // Solid/encrypted/volume RAR append/update goes through
+    // repack even under -y (assume-yes, not recreate).
+    if archive.is_file()
+        && is_rar
+        && !format_mismatch
+        && (update_mode || cli_add)
+        && (is_volume_set(archive)
+            || rar5_service::service_info(archive).main_flags & 0x0004 != 0
+            || password().is_some())
+    {
+        return append_rar_repack(archive, inputs);
+    }
+    if archive.is_file() && !format_mismatch && (update_mode || cli_add || false || as_active()) {
         // Plain `a`/`m` always add/replace the given files, even when
         // their mtime is older than the archived copy; only `u`/`-u`
         // is mtime-gated. (Otherwise `m` deleted unarchived sources.)
@@ -11670,6 +11765,22 @@ fn rar_test_native_impl<A: NativeArchive>(mut archive: A) -> io::Result<usize> {
     Ok(files)
 }
 
+/// Merge extra-area times with the header mtime: original
+/// -tsmca stores c/a in the time record and mtime only in
+/// the file header, so a scanned (0,c,a) must not shadow it
+/// (oracle wild-timestamps-years).
+fn merged_times(
+    scanned: Option<(i64, i64, i64)>,
+    header_mtime: Option<u32>,
+) -> (i64, i64, i64) {
+    let (m, c, a) = scanned.unwrap_or((0, 0, 0));
+    (
+        if m > 0 { m } else { header_mtime.unwrap_or(0) as i64 },
+        c,
+        a,
+    )
+}
+
 fn rar_extract_native(
     path: &Path,
     dest: &Path,
@@ -11876,11 +11987,10 @@ where
             match fs::create_dir_all(&target) {
                 Ok(()) => {
                     if target != dest {
-                        let (m, c, a) = entry_times.get(&p.name).copied().unwrap_or((
-                            p.entry.mtime().unwrap_or(0) as i64,
-                            0,
-                            0,
-                        ));
+                        let (m, c, a) = merged_times(
+                            entry_times.get(&p.name).copied(),
+                            p.entry.mtime(),
+                        );
                         dir_modes.push((target, p.mode, m, c, a));
                     }
                     outcomes[index] = Some(NativeOutcome::Dir);
@@ -11932,11 +12042,7 @@ where
             },
         }
         max_dictionary = max_dictionary.max(p.entry.dictionary_size());
-        let times = entry_times.get(&p.name).copied().unwrap_or((
-            p.entry.mtime().unwrap_or(0) as i64,
-            0,
-            0,
-        ));
+        let times = merged_times(entry_times.get(&p.name).copied(), p.entry.mtime());
         jobs.push(NativeJob {
             index,
             name: p.name,
@@ -12230,10 +12336,8 @@ where
                 }) {
                 Ok(target) => {
                     if target != dest {
-                        let (m, c, a) = entry_times
-                            .get(&name)
-                            .copied()
-                            .unwrap_or((e.mtime().unwrap_or(0) as i64, 0, 0));
+                        let (m, c, a) =
+                            merged_times(entry_times.get(&name).copied(), e.mtime());
                         dir_modes.push((target, mode, m, c, a));
                     }
                     stats.ok += 1;
@@ -12259,10 +12363,7 @@ where
             out.flush()?;
             drop(out);
             apply_mode(&target, mode);
-            let (m, c, a) = entry_times
-                .get(&name)
-                .copied()
-                .unwrap_or((e.mtime().unwrap_or(0) as i64, 0, 0));
+            let (m, c, a) = merged_times(entry_times.get(&name).copied(), e.mtime());
             apply_entry_times(&target, m, c, a);
             println!("{}", target.display());
             Ok(true)
@@ -15497,17 +15598,46 @@ fn rewrite_rar_entries(
                 }
             }
             for e in fs::read_dir(&build_dir)?.flatten() {
-                fs::rename(e.path(), parent.join(e.file_name()))?;
+                move_file(&e.path(), &parent.join(e.file_name()))?;
             }
         } else {
             let _ = fs::remove_file(path);
-            fs::rename(&build_arc, path)?;
+            move_file(&build_arc, path)?;
         }
         let _ = fs::remove_dir_all(&build_dir);
         Ok(changed)
     })();
     let _ = fs::remove_dir_all(&staging);
     result
+}
+
+/// Append/update entries in a solid/encrypted/volume RAR set
+/// by extract-repack (oracle mutate-solid-enc-vol): plain
+/// in-place append cannot rewrite a solid chain or a volume
+/// set, and `-y` must never recreate part1 alone.
+fn append_rar_repack(archive: &Path, inputs: &[String]) -> io::Result<()> {
+    let entries = collect_entries(archive, inputs)?;
+    let changed = rewrite_rar_entries(archive, |staging, _infos| {
+        let mut n = 0usize;
+        for e in &entries {
+            let dst = staging.join(e.name.trim_end_matches('/'));
+            if e.is_dir {
+                fs::create_dir_all(&dst)?;
+            } else if e.link_target.is_none() {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&e.disk, &dst)?;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return Err(bad("nothing to archive"));
+        }
+        Ok(n)
+    })?;
+    println!("added {changed} entries to {}", archive.display());
+    Ok(())
 }
 
 pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
@@ -22681,8 +22811,8 @@ mod tests {
     #[test]
     fn native_parallel_extract_non_solid() {
         // Hand-built non-solid RAR5 store archive: many files,
-        // a nested path, and a duplicate name (second skipped
-        // in order). Parallel extraction must produce the
+        // a nested path, and a duplicate name (last wins under
+        // explicit overwrite). Extraction must produce the
         // sequential result byte-for-byte.
         reset_cancel();
         let dir = unique_temp_dir("rustrar-native-par-test").unwrap();
@@ -22744,11 +22874,18 @@ mod tests {
         env::remove_var("RUSTAR_THREADS");
         env::remove_var("RUSTAR_OVERWRITE");
         result.unwrap();
-        assert_eq!(stats.ok, 40);
-        assert_eq!(stats.skipped, 1);
+        // Explicit overwrite: duplicate entries are last-wins
+        // in archive order (original parity, rename-collide),
+        // so the duplicate lands and nothing is skipped.
+        assert_eq!(stats.ok, 41);
+        assert_eq!(stats.skipped, 0);
         assert_eq!(stats.failed, 0);
         for (name, data) in &expected {
-            assert_eq!(&fs::read(dest.join(name)).unwrap(), data, "{name}");
+            if name == "file0.txt" {
+                assert_eq!(&fs::read(dest.join(name)).unwrap(), dup);
+            } else {
+                assert_eq!(&fs::read(dest.join(name)).unwrap(), data, "{name}");
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }

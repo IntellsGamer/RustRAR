@@ -1216,8 +1216,19 @@ jobs:
                 $switches + @($arc) + $entries) $cwd $false
               $open = Find-WildArchive $dir 'set'
               if ($created.Rc -ne 0 -or -not $open) {
-                Add-Scenario "wild-$name-$who" $false `
-                  "createRc=$($created.Rc) open=$open" @($created.Log)
+                if ($name -eq 'spaces-long-path' -and $who -eq 'orig') {
+                  # Original itself cannot create past MAX_PATH
+                  # on this runner (policy/manifest); RustRAR
+                  # leg below must still pass via \\?\ paths.
+                  $script:results += [pscustomobject]@{
+                    Fixture = "scen-wild-$name-$who"; Status = 'SKIP'
+                    OrigRc = ''; NativeRc = ''
+                    Detail = "original createRc=$($created.Rc) past MAX_PATH" }
+                  Write-Host "SKIP scen-wild-$name-$who original cannot create past MAX_PATH"
+                } else {
+                  Add-Scenario "wild-$name-$who" $false `
+                    "createRc=$($created.Rc) open=$open" @($created.Log)
+                }
                 $made[$who] = @{ Arc = $open; Dir = $dir; CreateRc = $created.Rc }
                 continue
               }
@@ -1507,7 +1518,9 @@ jobs:
           foreach ($who in 'orig', 'rr') {
             $exe = if ($who -eq 'orig') { $orig } else { $rr }
             $outFile = Join-Path $scen "wild-stdout-$who.bin"
-            $r = Invoke-ToolFiles $exe @('x', '-y', '-idcq', '-so',
+            # p = print entry to stdout (x -so with a mask
+            # produced no data from either binary in o8).
+            $r = Invoke-ToolFiles $exe @('p', '-idcq',
               $plainArc, 'text.txt') $w "$w\empty-stdin.txt" $outFile
             $same = (Test-Path $outFile) -and
               ((Get-FileHash $outFile).Hash -eq
