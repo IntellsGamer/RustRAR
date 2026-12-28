@@ -4222,28 +4222,27 @@ impl Archive {
                         sink.add_filter(instance)?;
                     }
                     4 | 5 => {
-                        // ORACLE-CONFIRM match coding: no
-                        // fixture selects it yet. Public
-                        // descriptions: code 4 is a
-                        // distance-1 match with length
-                        // symbol + 2; code 5 is length
-                        // symbol + 32 with a three-symbol
-                        // little-endian distance + 2.
-                        // copy_match validates distance
-                        // and quota, so a wrong reading
-                        // fails CRC, never silent output.
+                        // Match coding, pinned byte-exact
+                        // against an original-created
+                        // fixture (rar4-ppmd-match):
+                        // code 5 is a distance-1 match
+                        // with length symbol + 4; code 4
+                        // carries a three-symbol
+                        // big-endian distance + 2 followed
+                        // by a length symbol + 32. Match
+                        // bytes are not fed to the model.
                         self.flush_literals(literals, sink)?;
-                        let (len, dist) = if code == 4 {
-                            (model.decode_symbol(br, &mut rc)? as usize + 2, 1)
+                        let (len, dist) = if code == 5 {
+                            (model.decode_symbol(br, &mut rc)? as usize + 4, 1)
                         } else {
-                            let len =
-                                model.decode_symbol(br, &mut rc)? as usize + 32;
-                            let dist = model.decode_symbol(br, &mut rc)?
-                                as usize
+                            let dist = ((model.decode_symbol(br, &mut rc)?
+                                as usize)
+                                << 16)
                                 | ((model.decode_symbol(br, &mut rc)? as usize)
                                     << 8)
-                                | ((model.decode_symbol(br, &mut rc)? as usize)
-                                    << 16);
+                                | model.decode_symbol(br, &mut rc)? as usize;
+                            let len =
+                                model.decode_symbol(br, &mut rc)? as usize + 32;
                             (len, dist + 2)
                         };
                         self.copy_match(dist, len, quota, sink)?;
@@ -5521,6 +5520,21 @@ mod tests {
         }
 
         fn encode_entry(&mut self, plain: &[u8], reset: bool) -> Vec<u8> {
+            self.encode_entry_matches(plain, &[], reset)
+        }
+
+        /// Like `encode_entry`, but the given
+        /// (position, length, distance) spans are
+        /// emitted as PPMd match codes instead of
+        /// literals: code 5 for distance 1 (length
+        /// symbol + 4), code 4 otherwise (big-endian
+        /// distance + 2, length symbol + 32).
+        fn encode_entry_matches(
+            &mut self,
+            plain: &[u8],
+            matches: &[(usize, usize, usize)],
+            reset: bool,
+        ) -> Vec<u8> {
             if reset {
                 // Fresh model including probability
                 // tables, matching the decoder's reset.
@@ -5532,7 +5546,33 @@ mod tests {
             }
             let escape_char = self.model.escape_char;
             let mut enc = PpmdRangeEncoder::new();
-            for &byte in plain {
+            let mut pos = 0;
+            let mut next_match = 0;
+            while pos < plain.len() {
+                if next_match < matches.len() && matches[next_match].0 == pos {
+                    let (_, len, dist) = matches[next_match];
+                    next_match += 1;
+                    self.model.encode_symbol(&mut enc, escape_char);
+                    if dist == 1 {
+                        self.model.encode_symbol(&mut enc, 5);
+                        self.model
+                            .encode_symbol(&mut enc, (len - 4) as u8);
+                    } else {
+                        self.model.encode_symbol(&mut enc, 4);
+                        let coded = dist - 2;
+                        self.model
+                            .encode_symbol(&mut enc, (coded >> 16) as u8);
+                        self.model
+                            .encode_symbol(&mut enc, (coded >> 8) as u8);
+                        self.model.encode_symbol(&mut enc, coded as u8);
+                        self.model
+                            .encode_symbol(&mut enc, (len - 32) as u8);
+                    }
+                    pos += len;
+                    continue;
+                }
+                let byte = plain[pos];
+                pos += 1;
                 if byte == escape_char {
                     self.model.encode_symbol(&mut enc, escape_char);
                     self.model.encode_symbol(&mut enc, 1);
@@ -5584,6 +5624,38 @@ mod tests {
         let mut encoder = PpmdTestEncoder::new(8, 2);
         let packed = encoder.encode_entry(&plain, true);
         assert!(packed.len() < plain.len(), "PPMd should compress text");
+        let path = lz_entry_archive(&dir, "ppmd.rar", &packed, &plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ppmd_match_codes_roundtrip() {
+        // Grammar pinned against the original-created
+        // rar4-ppmd-match fixture: code 5 is a
+        // distance-1 match (length symbol + 4), code 4
+        // a big-endian distance + 2 with length
+        // symbol + 32.
+        let dir = temp_dir("ppmd-match");
+        let mut plain = b"the quick brown fox jumps over the lazy dog. "
+            .repeat(4);
+        let para_start = plain.len();
+        plain.extend_from_slice(b"a".repeat(300).as_slice());
+        let para = b"pack my box with five dozen liquor jugs! ".repeat(3);
+        plain.extend_from_slice(&para);
+        let repeat_start = plain.len();
+        plain.extend_from_slice(&para);
+        plain.extend_from_slice(b"done.");
+        let matches = [
+            // 299 of the 300 a's after one literal.
+            (para_start + 1, 256, 1),
+            (para_start + 257, 43, 1),
+            // Whole paragraph again at distance para.len().
+            (repeat_start, para.len(), para.len()),
+        ];
+        let mut encoder = PpmdTestEncoder::new(8, 2);
+        let packed = encoder.encode_entry_matches(&plain, &matches, true);
         let path = lz_entry_archive(&dir, "ppmd.rar", &packed, &plain);
         let files = extract_all(&path, None).unwrap();
         assert_eq!(files[0].1, plain);
