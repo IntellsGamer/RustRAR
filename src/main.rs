@@ -5,6 +5,7 @@
 //! RAR reading uses the built-in native decoder.
 
 #[allow(dead_code)] // legacy formats not yet wired into dispatch
+mod batch2;
 mod legacy;
 mod mainui;
 mod passwords;
@@ -2903,6 +2904,16 @@ pub struct Settings {
     pub solid: bool,
     /// overwrite | skip | rename
     pub overwrite_mode: String,
+    /// Named profile applied by default in the Add dialog (empty = none).
+    pub default_profile: String,
+    /// Default archive format name (RAR/ZIP/7z/TAR/...), empty = RAR.
+    pub default_format: String,
+    /// Dictionary size bytes, 0 = format default (32 MiB).
+    pub dictionary: u64,
+    /// Worker threads, 0 = CPU cores capped at 8.
+    pub threads: usize,
+    /// Add-dialog update mode: 0 replace, 1 update, 2 freshen, 3 synchronize.
+    pub update_mode: usize,
 }
 
 impl Default for Settings {
@@ -2915,6 +2926,11 @@ impl Default for Settings {
             method: String::new(),
             solid: false,
             overwrite_mode: "overwrite".into(),
+            default_profile: String::new(),
+            default_format: String::new(),
+            dictionary: 0,
+            threads: 0,
+            update_mode: 0,
         }
     }
 }
@@ -2993,6 +3009,11 @@ pub fn load_settings_from(path: &Path) -> Settings {
             "method" => s.method = value.to_string(),
             "solid" => s.solid = value == "true" || value == "1",
             "overwrite_mode" => s.overwrite_mode = value.to_string(),
+            "default_profile" => s.default_profile = value.to_string(),
+            "default_format" => s.default_format = value.to_string(),
+            "dictionary" => s.dictionary = value.parse().unwrap_or(0),
+            "threads" => s.threads = value.parse::<usize>().unwrap_or(0).min(64),
+            "update_mode" => s.update_mode = value.parse::<usize>().unwrap_or(0).min(3),
             _ => {}
         }
     }
@@ -3013,14 +3034,19 @@ pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
         }
     }
     let text = format!(
-        "# RustRAR settings\nlevel = {}\noverwrite = {}\nhas_password = {}\nscan_cmd = {}\nmethod = {}\nsolid = {}\noverwrite_mode = {}\n",
+        "# RustRAR settings\nlevel = {}\noverwrite = {}\nhas_password = {}\nscan_cmd = {}\nmethod = {}\nsolid = {}\noverwrite_mode = {}\ndefault_profile = {}\ndefault_format = {}\ndictionary = {}\nthreads = {}\nupdate_mode = {}\n",
         s.level.clamp(0, 9),
         s.overwrite,
         s.has_password,
         s.scan_cmd,
         s.method,
         s.solid,
-        s.overwrite_mode
+        s.overwrite_mode,
+        s.default_profile,
+        s.default_format,
+        s.dictionary,
+        s.threads.min(64),
+        s.update_mode.min(3)
     );
     // Atomic rename over a 0600 sibling temp: never writes through a
     // planted symlink at the config path, and the settings (scan_cmd
@@ -3049,6 +3075,15 @@ fn profile_path(name: &str) -> io::Result<PathBuf> {
     Ok(profiles_dir().join(format!("{name}.toml")))
 }
 
+fn profile_order_path() -> PathBuf {
+    profiles_dir().join("order.txt")
+}
+
+fn save_profile_order(names: &[String]) -> io::Result<()> {
+    fs::create_dir_all(profiles_dir())?;
+    atomic_write(&profile_order_path(), names.join("\n").as_bytes())
+}
+
 pub fn list_profiles() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if let Ok(rd) = fs::read_dir(profiles_dir()) {
@@ -3062,33 +3097,179 @@ pub fn list_profiles() -> Vec<String> {
         }
     }
     names.sort();
+    // Organized order (profile move / GUI Organize) wins; profiles
+    // not in the order file append alphabetically.
+    if let Ok(text) = fs::read_to_string(profile_order_path()) {
+        let mut ordered: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let n = line.trim().to_string();
+            if names.contains(&n) && !ordered.contains(&n) {
+                ordered.push(n);
+            }
+        }
+        for n in names {
+            if !ordered.contains(&n) {
+                ordered.push(n);
+            }
+        }
+        return ordered;
+    }
     names
 }
+
+/// Move a profile in the organized order. delta -1 = up, +1 = down.
+pub fn profile_move(name: &str, delta: i32) -> io::Result<()> {
+    let mut names = list_profiles();
+    let Some(i) = names.iter().position(|n| n == name) else {
+        return Err(bad(&format!("no such profile {name:?}")));
+    };
+    let j = i as i32 + delta;
+    if j < 0 || j as usize >= names.len() {
+        return Ok(());
+    }
+    names.swap(i, j as usize);
+    save_profile_order(&names)
+}
+
+pub fn profile_rename(old: &str, new: &str) -> io::Result<()> {
+    let src = profile_path(old)?;
+    let dst = profile_path(new)?;
+    if !src.is_file() {
+        return Err(bad(&format!("no such profile {old:?}")));
+    }
+    if dst.exists() {
+        return Err(bad(&format!("profile {new:?} already exists")));
+    }
+    fs::rename(&src, &dst)?;
+    let names: Vec<String> = list_profiles()
+        .into_iter()
+        .map(|n| if n == old { new.to_string() } else { n })
+        .collect();
+    save_profile_order(&names)?;
+    let mut s = load_settings();
+    if s.default_profile == old {
+        s.default_profile = new.to_string();
+        save_settings(&s)?;
+    }
+    println!("profile {old:?} renamed to {new:?}");
+    Ok(())
+}
+
+/// Mark (or clear, with "") the default profile applied in Add.
+pub fn profile_set_default(name: &str) -> io::Result<()> {
+    if !name.is_empty() && !profile_path(name)?.is_file() {
+        return Err(bad(&format!("no such profile {name:?}")));
+    }
+    let mut s = load_settings();
+    s.default_profile = name.to_string();
+    save_settings(&s)?;
+    println!("default profile: {}", if name.is_empty() { "(none)" } else { name });
+    Ok(())
+}
+
+fn config_dir() -> PathBuf {
+    config_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// GUI extra files folded into a full profile snapshot.
+const PROFILE_EXTRAS: [(&str, &str); 2] = [
+    ("extra_win32", "win32-extra.txt"),
+    ("extra_gui", "gui-extra.txt"),
+];
 
 pub fn profile_save(name: &str) -> io::Result<()> {
     let path = profile_path(name)?;
     save_settings_to(&load_settings(), &path)?;
+    // Full snapshot: append both GUI extra files (default format,
+    // dictionary text, dialog options, ...) as prefixed lines.
+    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    for (prefix, file) in PROFILE_EXTRAS {
+        if let Ok(extra) = fs::read_to_string(config_dir().join(file)) {
+            for line in extra.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    let k = k.trim();
+                    if !k.is_empty()
+                        && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    {
+                        text.push_str(&format!("{prefix}.{k} = {}\n", v.trim()));
+                    }
+                }
+            }
+        }
+    }
+    atomic_write(&path, text.as_bytes())?;
     println!("profile {name:?} saved ({})", path.display());
     Ok(())
 }
 
-pub fn profile_use(name: &str) -> io::Result<Settings> {
-    let path = profile_path(name)?;
-    if !path.is_file() {
-        return Err(bad(&format!("no such profile {name:?} (see: profile list)")));
-    }
-    let s = load_settings_from(&path);
-    save_settings(&s)?;
+/// Apply a profile's settings to the process env (no persistence).
+pub fn apply_profile_env(s: &Settings) {
     env::set_var("RUSTAR_LEVEL", s.level.to_string());
     env::set_var("RUSTAR_METHOD", &s.method);
     env::set_var("RUSTAR_SOLID", if s.solid { "1" } else { "0" });
     env::set_var("RUSTAR_OVERWRITE", &s.overwrite_mode);
+    if s.dictionary > 0 {
+        env::set_var("RUSTAR_DICTIONARY", s.dictionary.to_string());
+    }
+    if s.threads > 0 {
+        env::set_var("RUSTAR_THREADS", s.threads.to_string());
+    }
+    // default_format is a GUI/Add-dialog choice, not RUSTAR_AF:
+    // -af means recreate in that format, which would break update.
+}
+
+pub fn profile_use(name: &str) -> io::Result<Settings> {
+    profile_apply(name, true)
+}
+
+/// Apply a profile. persist=true (GUI/CLI use) writes core settings
+/// and GUI extras back; persist=false (-cp<name>) only sets env for
+/// this operation and leaves the saved configuration untouched.
+pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
+    let path = profile_path(name)?;
+    if !path.is_file() {
+        return Err(bad(&format!("no such profile {name:?} (see: profile list)")));
+    }
+    let mut s = load_settings_from(&path);
+    // Keep the current default-profile choice unless the snapshot
+    // itself names one.
+    if s.default_profile.is_empty() {
+        s.default_profile = load_settings().default_profile;
+    }
+    if persist {
+        save_settings(&s)?;
+        // Restore GUI extras captured in the snapshot.
+        if let Ok(text) = fs::read_to_string(&path) {
+            for (prefix, file) in PROFILE_EXTRAS {
+                let mut lines: Vec<String> = Vec::new();
+                for line in text.lines() {
+                    if let Some(rest) = line.trim().strip_prefix(&format!("{prefix}.")) {
+                        if let Some((k, v)) = rest.split_once('=') {
+                            lines.push(format!("{}={}", k.trim(), v.trim()));
+                        }
+                    }
+                }
+                if !lines.is_empty() {
+                    let _ = atomic_write(
+                        &config_dir().join(file),
+                        lines.join("\n").as_bytes(),
+                    );
+                }
+            }
+        }
+    }
+    apply_profile_env(&s);
     println!(
-        "profile {name:?} active: level={} method={} solid={} overwrite_mode={}",
+        "profile {name:?} active: level={} method={} solid={} overwrite_mode={} format={} update_mode={}",
         s.level,
         if s.method.is_empty() { "default" } else { &s.method },
         s.solid,
-        s.overwrite_mode
+        s.overwrite_mode,
+        if s.default_format.is_empty() { "RAR" } else { &s.default_format },
+        s.update_mode
     );
     Ok(s)
 }
@@ -3099,6 +3280,13 @@ pub fn profile_delete(name: &str) -> io::Result<()> {
         return Err(bad(&format!("no such profile {name:?}")));
     }
     fs::remove_file(&path)?;
+    let names: Vec<String> = list_profiles().into_iter().filter(|n| n != name).collect();
+    let _ = save_profile_order(&names);
+    let mut s = load_settings();
+    if s.default_profile == name {
+        s.default_profile.clear();
+        let _ = save_settings(&s);
+    }
     println!("profile {name:?} deleted");
     Ok(())
 }
@@ -3125,7 +3313,13 @@ fn profile_cmd(args: &[String]) -> io::Result<()> {
         }
         Some("use") => profile_use(req(args, 2)?).map(|_| ()),
         Some("delete") => profile_delete(req(args, 2)?),
-        Some(other) => Err(bad(&format!("unknown profile action {other} (save|list|use|delete)"))),
+        Some("rename") => profile_rename(req(args, 2)?, req(args, 3)?),
+        Some("default") => profile_set_default(args.get(2).map(|s| s.as_str()).unwrap_or("")),
+        Some("up") => profile_move(req(args, 2)?, -1),
+        Some("down") => profile_move(req(args, 2)?, 1),
+        Some(other) => Err(bad(&format!(
+            "unknown profile action {other} (save|list|use|delete|rename|default|up|down)"
+        ))),
     }
 }
 
@@ -3136,6 +3330,10 @@ pub fn threads() -> usize {
         if let Ok(n) = v.parse::<usize>() {
             return n.clamp(1, 64);
         }
+    }
+    let configured = load_settings().threads;
+    if configured > 0 {
+        return configured.clamp(1, 64);
     }
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -3838,6 +4036,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         } else if let Some(v) = a.strip_prefix("-cp") {
             if v.is_empty() { return Err(bad("-cp needs a profile name")); }
             env::set_var("RUSTAR_CP", v);
+            // Apply now, transiently: switches after -cp override
+            // profile values, saved configuration is untouched.
+            // -cfg- still wins for settings reads; an explicit -cp
+            // is an explicit request, so it applies either way.
+            profile_apply(v, false)?;
         } else if let Some(v) = a.strip_prefix("-ma") {
             if !matches!(v, "" | "4" | "5") { return Err(bad("-ma must be -ma4 or -ma5")); }
             env::set_var("RUSTAR_MA", if v.is_empty() { "5" } else { v });
@@ -3892,6 +4095,46 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
     }
     apply_priority();
+    // Batch2: dead switches implement or clear-error, never silent.
+    if let Some(e) = batch2::unsupported_switch(&|k| env::var(k).ok()) {
+        return Err(bad(&e));
+    }
+    if let Ok(v) = env::var("RUSTAR_LIM") {
+        let (kind, n) = batch2::parse_limit(&v).map_err(|e| bad(&e))?;
+        match kind {
+            'm' => { // memory cap: dictionary may not exceed it
+                let dict: u64 = env::var("RUSTAR_DICT").ok().and_then(|s| s.parse().ok()).unwrap_or(32*1024*1024);
+                if dict > n { env::set_var("RUSTAR_DICT", n.to_string()); }
+                env::set_var("RUSTAR_LIM_MEM", n.to_string());
+            }
+            't' => env::set_var("RUSTAR_LIM_DEADLINE", (now_unix() + n as i64).to_string()),
+            _ => env::set_var("RUSTAR_LIM_DISK", n.to_string()),
+        }
+    }
+    if env::var("RUSTAR_VD").is_ok_and(|v| v=="1") && !owned.iter().any(|a| matches!(a.as_str(),"x"|"e"|"extract")) {
+        return Err(bad("-vd (delete destination files before extraction) only applies when extracting (x/e)"));
+    }
+    if env::var("RUSTAR_AM").is_ok() && !owned.iter().any(|a| matches!(a.as_str(),"a"|"u"|"f"|"m"|"add"|"update"|"freshen")) {
+        return Err(bad("-am only applies when archiving (a/u/f/m)"));
+    }
+    if env::var("RUSTAR_SV").is_ok() { env::set_var("RUSTAR_SOLID","1"); }
+    if let Ok(v) = env::var("RUSTAR_EATTR") {
+        if !v.trim_start_matches('+').chars().all(|c| "DSHARdshar0123456789".contains(c)) || v.is_empty() {
+            return Err(bad("-e needs an attribute mask using D,S,H,A,R, e.g. -e+SH"));
+        }
+    }
+    for (k, label) in [("RUSTAR_IICON","-iicon"),("RUSTAR_IIMG","-iimg")] {
+        if let Ok(v) = env::var(k) {
+            if v.is_empty() || !Path::new(&v).is_file() { return Err(bad(&format!("{label} file not found: {v}"))); }
+            env::set_var("RUSTAR_SFX_ICON", &v);
+        }
+    }
+    if env::var("RUSTAR_IADM").is_ok_and(|v| v=="1") { env::set_var("RUSTAR_SFX_ADMIN","1"); }
+    if let Ok(log) = env::var("RUSTAR_LOG") {
+        let path = if log.is_empty() { "rustrar.log".to_string() } else { log };
+        let _ = fs::OpenOptions::new().create(true).append(true).open(&path)
+            .and_then(|mut f| { use std::io::Write as _; writeln!(f, "rustrar {} {}", VERSION, owned.join(" ")) });
+    }
     // Commands case-insensitive (original).
     if !owned.is_empty() && owned[0].len() <= 3 && !owned[0].starts_with('-') {
         owned[0] = owned[0].to_ascii_lowercase();
@@ -4681,6 +4924,8 @@ enum Format {
     Xz,
     Zst,
     Rar,
+    /// Unpack-only legacy container (CAB/ARJ/LZH/UUE/Z/ISO).
+    Legacy(legacy::Kind),
 }
 
 fn is_tar(f: Format) -> bool {
@@ -5114,6 +5359,10 @@ fn detect(path: &Path) -> io::Result<Format> {
         && rar_offset(path).is_some_and(|o| o > 0)
     {
         return Ok(Format::Rar);
+    }
+    // Unpack-only legacy containers, sniffed by content first.
+    if let Some(kind) = legacy::sniff(path, m) {
+        return Ok(Format::Legacy(kind));
     }
     // A known archive extension with a damaged signature (a flipped
     // magic byte) is a corrupt header, not an unknown format: rc13
@@ -6210,6 +6459,119 @@ fn validate_stream(path: &Path, f: Format) -> io::Result<u64> {
     copy_cancel(&mut reader, &mut io::sink())
 }
 
+fn legacy_entry_infos(path: &Path, kind: legacy::Kind) -> io::Result<Vec<EntryInfo>> {
+    Ok(legacy::list(path, kind)?
+        .into_iter()
+        .enumerate()
+        .map(|(index, e)| EntryInfo {
+            index,
+            name: e.name,
+            size: e.size,
+            is_dir: e.is_dir,
+            packed: e.packed,
+            modified: if e.mtime > 0 {
+                fmt_unix_time(e.mtime as u64)
+            } else {
+                String::new()
+            },
+            crc: e.crc,
+            blake2: None,
+            mode: e.mode,
+            mtime: e.mtime,
+            ctime: 0,
+            atime: 0,
+            link_target: e.link_target,
+            uid: None,
+            gid: None,
+            hard_link: false,
+        })
+        .collect())
+}
+
+fn legacy_extract(
+    path: &Path,
+    kind: legacy::Kind,
+    dest: &Path,
+    keep_paths: bool,
+    stats: &mut Stats,
+    dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
+    seen_targets: &mut HashSet<u64>,
+) -> io::Result<()> {
+    let entries = legacy::list(path, kind)?;
+    for (index, entry) in entries.iter().enumerate() {
+        check_cancel()?;
+        if !entry_selection_accepts(&entry.name, entry.is_dir, entry.size, entry.mtime) {
+            continue;
+        }
+        let target = match target_for(dest, &entry.name, keep_paths, entry.is_dir) {
+            Ok(t) => t,
+            Err(e) => {
+                stats.fail(&entry.name, &e);
+                continue;
+            }
+        };
+        if entry.is_dir {
+            if let Err(e) = create_dir_all_long(&target) {
+                stats.fail(&entry.name, &e);
+                continue;
+            }
+            dir_modes.push((target, entry.mode, entry.mtime, 0, 0));
+            stats.ok += 1;
+            continue;
+        }
+        if !claim_target(seen_targets, &target, &entry.name) {
+            stats.skipped += 1;
+            continue;
+        }
+        // Symlink entries (ISO Rock Ridge): recreate only when
+        // links are allowed and the target is safe, like TAR/RAR.
+        if entry.mode & 0o170000 == 0o120000 {
+            if let Some(link) = &entry.link_target {
+                match finish_link_extract(dest, &target, link, &entry.name) {
+                    Ok(true) => stats.ok += 1,
+                    Ok(false) => stats.skipped += 1,
+                    Err(e) => stats.fail(&entry.name, &e),
+                }
+                continue;
+            }
+        }
+        let resolved = match resolve_target(&target) {
+            Ok(r) => r,
+            Err(e) => {
+                stats.fail(&entry.name, &e);
+                continue;
+            }
+        };
+        let Some(target) = resolved else {
+            stats.skipped += 1;
+            continue;
+        };
+        if let Err(e) = ensure_no_symlink_escape(dest, &target) {
+            stats.fail(&entry.name, &e);
+            continue;
+        }
+        let result = (|| -> io::Result<()> {
+            let mut out = create_new_file(&target)?;
+            legacy::copy_entry(path, kind, index, &mut out)?;
+            out.flush()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                apply_mode(&target, entry.mode);
+                apply_entry_times(&target, entry.mtime, 0, 0);
+                println!("{}", target.display());
+                stats.ok += 1;
+            }
+            Err(e) => {
+                remove_partial(&target);
+                stats.fail(&entry.name, &e);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn list(path: &Path) -> io::Result<()> {
     check_volume_path(path)?;
     if volume_parts(path).is_some() {
@@ -6218,7 +6580,7 @@ fn list(path: &Path) -> io::Result<()> {
     // Original `l` shows the full archive comment before
     // the entries (147 KiB comment end marker present in
     // original listing, interop wild-huge-comment-list-orig).
-    if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
+    if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") && !env::var("RUSTAR_IDN").is_ok_and(|v| v == "1") {
         if let Ok(Some(text)) = get_comment(path) {
             if !text.is_empty() {
                 println!("{text}");
@@ -6309,6 +6671,20 @@ fn list(path: &Path) -> io::Result<()> {
             for e in &entries { println!("{}", sanitize_display(e)); }
             println!("{files} files");
         }
+        Format::Legacy(kind) => {
+            let entries = legacy::list(path, kind)?;
+            println!("{:>12} {:>12}  Name", "Size", "Packed");
+            let mut files = 0u64;
+            let mut total = 0u64;
+            let mut packed_total = 0u64;
+            for e in &entries {
+                if !e.is_dir { files += 1; }
+                total += e.size;
+                packed_total += e.packed.unwrap_or(0);
+                println!("{:>12} {:>12}  {}", e.size, e.packed.unwrap_or(0), sanitize_display(&e.name));
+            }
+            println!("{:>12} {:>12}  {}", total, packed_total, files);
+        }
         f => {
             let size = validate_stream(path, f)?;
             println!("{:>12}  {}", size, path.file_stem().unwrap_or_default().to_string_lossy());
@@ -6369,11 +6745,12 @@ fn check_component(name: &str) -> io::Result<()> {
             return Err(bad(&format!("unsafe path in archive: {name}")));
         }
     }
-    if name.ends_with('.') || name.ends_with(' ') {
+    let oni = env::var("RUSTAR_ONI").is_ok_and(|v| v == "1");
+    if !oni && (name.ends_with('.') || name.ends_with(' ')) {
         return Err(bad(&format!("unsafe path in archive (trailing dot/space): {name}")));
     }
     let stem = name.split('.').next().unwrap_or("").trim().trim_end_matches(['.', ' ']).to_uppercase();
-    if ["CON","PRN","AUX","NUL","CONIN$","CONOUT$","COM0","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT0","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9","COM\u{00b9}","COM\u{00b2}","COM\u{00b3}","LPT\u{00b9}","LPT\u{00b2}","LPT\u{00b3}"].contains(&stem.as_str()) {
+    if !oni && ["CON","PRN","AUX","NUL","CONIN$","CONOUT$","COM0","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT0","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9","COM\u{00b9}","COM\u{00b2}","COM\u{00b3}","LPT\u{00b9}","LPT\u{00b2}","LPT\u{00b3}"].contains(&stem.as_str()) {
         return Err(bad(&format!("reserved name in archive: {name}")));
     }
     Ok(())
@@ -7291,6 +7668,9 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         Format::Rar => {
             rar_extract(path, &dest, keep_paths, &mut stats, &mut dir_modes, &mut seen_targets)?;
         }
+        Format::Legacy(kind) => {
+            legacy_extract(path, kind, &dest, keep_paths, &mut stats, &mut dir_modes, &mut seen_targets)?;
+        }
         f => {
             let stem = path.file_stem().unwrap_or_default();
             let target = dest.join(stem);
@@ -7949,7 +8329,7 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     posted?;
     // -tl: archive time = latest archived file time. With an SFX
     // .exe target the payload zip was converted; stamp the .exe too.
-    if env::var("RUSTAR_TL").is_ok_and(|v| v == "1") {
+    if env::var("RUSTAR_TL").is_ok_and(|v| v == "1") && !env::var("RUSTAR_DA").is_ok_and(|v| v == "1") {
         if let Some(latest) = env_i64("RUSTAR_TL_MTIME") {
             if archive.exists() {
                 set_mtime(archive, latest);
@@ -10824,6 +11204,10 @@ pub fn test(path: &Path) -> io::Result<()> {
             let files = rar_test(path)?;
             println!("{}: OK ({files} files)", path.display());
         }
+        Format::Legacy(kind) => {
+            let files = legacy::test_all(path, kind)?;
+            println!("{}: OK ({files} files)", path.display());
+        }
         f => {
             validate_stream(path, f)?;
             println!("{}: OK", path.display());
@@ -11151,6 +11535,9 @@ fn list_entry_infos_inner(
                 return Err(bad("no entries found (corrupt or empty RAR archive)"));
             }
         }
+        Format::Legacy(kind) => {
+            out.extend(legacy_entry_infos(path, kind)?);
+        }
         f => {
             let size = validate_stream(path, f)?;
             out.push(EntryInfo::basic(
@@ -11219,6 +11606,11 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
             }
         }
         Format::Rar => out.extend(rar_list(path)?.0),
+        Format::Legacy(kind) => {
+            for e in legacy::list(path, kind)? {
+                out.push(format!("{:>12} {:>12}  {}", e.size, e.packed.unwrap_or(0), sanitize_display(&e.name)));
+            }
+        }
         f => {
             let size = validate_stream(path, f)?;
             out.push(format!("{:>12}  {}", size, path.file_stem().unwrap_or_default().to_string_lossy()));
@@ -12485,7 +12877,10 @@ fn info(path: &Path) -> io::Result<()> {
     let unpacked: u64 = entries.iter().fold(0u64, |a, e| a.saturating_add(e.size));
     println!("File: {}", path.display());
     println!("Size: {} bytes", meta.len());
-    println!("Format: {format:?}");
+    match format {
+        Format::Legacy(kind) => println!("Format: {} (unpack only)", kind.label()),
+        f => println!("Format: {f:?}"),
+    }
     println!("Entries: {} ({files} files, {dirs} folders)", entries.len());
     println!("Unpacked size: {unpacked} bytes");
     if format == Format::Rar {
@@ -12541,7 +12936,14 @@ pub fn dictionary_size() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|&n| (64 * 1024..=64 * 1024 * 1024 * 1024).contains(&n))
-        .unwrap_or(32 * 1024 * 1024)
+        .unwrap_or_else(|| {
+            let configured = load_settings().dictionary;
+            if (64 * 1024..=64 * 1024 * 1024 * 1024).contains(&configured) {
+                configured
+            } else {
+                32 * 1024 * 1024
+            }
+        })
 }
 
 pub struct BenchmarkResult {
@@ -14204,7 +14606,17 @@ pub fn hash_archive(path: &Path) -> io::Result<()> {
                 emit(name, *digest);
             }
         }
-        _ => return Err(bad("hash supports zip, tar, rar and 7z archives")),
+        Format::Legacy(kind) => {
+            for (index, e) in legacy::list(path, kind)?.iter().enumerate() {
+                if e.is_dir {
+                    continue;
+                }
+                let mut hasher = Sha256::new();
+                legacy::copy_entry(path, kind, index, &mut hasher)?;
+                emit(&e.name, hasher.finalize());
+            }
+        }
+        _ => return Err(bad("hash supports zip, tar, rar, 7z and legacy archives")),
     }
     if lines.is_empty() {
         return Err(bad("no entries to hash"));
@@ -15690,6 +16102,9 @@ fn append_rar_repack_gated(
 }
 
 pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
+    if let Ok(Format::Legacy(kind)) = detect(path) {
+        return Err(bad(&format!("{} archives are unpack-only; entries cannot be deleted", kind.label())));
+    }
     if matches!(detect(path), Ok(Format::Rar)) {
         let targets: Vec<String> = names
             .iter()
@@ -15748,6 +16163,9 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
 }
 
 pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
+    if let Ok(Format::Legacy(kind)) = detect(path) {
+        return Err(bad(&format!("{} archives are unpack-only; entries cannot be renamed", kind.label())));
+    }
     if is_volume_set(path) && !matches!(detect(path), Ok(Format::Rar)) {
         return Err(bad("cannot modify a volume set in place; reassemble it first"));
     }
@@ -16431,6 +16849,7 @@ pub fn copy_entry_by_index(
             Err(bad(&format!("entry index {index} out of range")))
         }
         Format::Rar => rar_copy_index_native(path, index, out),
+        Format::Legacy(kind) => legacy::copy_entry(path, kind, index, out),
         Format::SevenZ => {
             validate_7z_header(path)?;
             let mut reader = sevenz_open(path)?;
@@ -16851,6 +17270,23 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
 /// (then it is a filter and extraction goes to the current directory).
 fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
     let archive = Path::new(req(args, 1)?);
+    if let Ok(mdx) = env::var("RUSTAR_DICT_X") {
+        let limit: u64 = mdx.parse().unwrap_or(0);
+        if limit > 0 {
+            // -mdx caps extraction dictionary memory; refuse archives
+            // whose declared dictionary exceeds it (entry infos carry
+            // packed sizes; dictionary check via env for decoders).
+            env::set_var("RUSTAR_DICT_X_LIMIT", limit.to_string());
+            if limit < 128 * 1024 {
+                return Err(bad("-mdx extraction dictionary must be at least 128k"));
+            }
+        }
+    }
+    if env::var("RUSTAR_VD").is_ok_and(|v| v == "1") {
+        // -vd handled in finish_extract via env (destination wipe
+        // of matching files before extraction).
+        env::set_var("RUSTAR_VD_ACTIVE", "1");
+    }
     let rest = expand_listfiles(&args[2..])?;
     if env::var("RUSTAR_SO").is_ok_and(|v| v == "1") {
         // -so: every operand is an entry filter, never a destination;
@@ -17545,7 +17981,7 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     if env::var("RUSTAR_POST_DONE").is_err() {
         post_create(archive)?;
     }
-    if env::var("RUSTAR_TL").is_ok_and(|v| v == "1") {
+    if env::var("RUSTAR_TL").is_ok_and(|v| v == "1") && !env::var("RUSTAR_DA").is_ok_and(|v| v == "1") {
         if let Some(latest) = env_i64("RUSTAR_TL_MTIME") {
             if archive.exists() {
                 set_mtime(archive, latest);
@@ -17558,6 +17994,33 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
         }
     }
     Ok(())
+}
+
+/// Add-dialog update modes for an existing archive, any creatable
+/// format (RAR/ZIP/7z/TAR family): 1 = add and update (new or
+/// newer), 2 = freshen existing only, 3 = synchronize contents
+/// (update + delete entries not in the input set). Mode 0 (add and
+/// replace) is a fresh create and stays with the caller. RAR
+/// solid/encrypted/volume sets repack; ZIP rewrites in place;
+/// 7z/TAR rebuild from surviving entries. Legacy unpack-only
+/// formats are refused clearly.
+pub fn add_update_archive(archive: &Path, inputs: &[String], mode: usize) -> io::Result<()> {
+    if let Ok(Format::Legacy(kind)) = detect(archive) {
+        return Err(bad(&format!(
+            "{} archives are unpack-only and cannot be updated",
+            kind.label()
+        )));
+    }
+    let prev_as = env::var("RUSTAR_AS").ok();
+    if mode == 3 {
+        env::set_var("RUSTAR_AS", "1");
+    }
+    let result = update_cmd(archive, inputs, mode == 2);
+    match prev_as {
+        Some(v) => env::set_var("RUSTAR_AS", v),
+        None => env::remove_var("RUSTAR_AS"),
+    }
+    result
 }
 
 /// Update/freshen an existing archive of any creatable format.
@@ -23019,6 +23482,96 @@ mod tests {
             } else {
                 assert_eq!(&fs::read(dest.join(name)).unwrap(), data, "{name}");
             }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_full_snapshot_roundtrip() {
+        let dir = unique_temp_dir("rustrar-settings").unwrap();
+        let path = dir.join("config.toml");
+        let s = Settings {
+            level: 9,
+            solid: true,
+            default_profile: "backup".into(),
+            default_format: "7z".into(),
+            dictionary: 64 * 1024 * 1024,
+            threads: 4,
+            update_mode: 3,
+            ..Settings::default()
+        };
+        save_settings_to(&s, &path).unwrap();
+        let back = load_settings_from(&path);
+        assert_eq!(back.level, 9);
+        assert!(back.solid);
+        assert_eq!(back.default_profile, "backup");
+        assert_eq!(back.default_format, "7z");
+        assert_eq!(back.dictionary, 64 * 1024 * 1024);
+        assert_eq!(back.threads, 4);
+        assert_eq!(back.update_mode, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_uue_dispatch_list_extract_test() {
+        let dir = unique_temp_dir("rustrar-legacy").unwrap();
+        let arc = dir.join("hello.uue");
+        // uuencode of "hello legacy\n" (13 bytes -> 'M' length).
+        fs::write(
+            &arc,
+            "begin 644 hello.txt\n-:&5L;&\\@;&5G86-Y\"@  \n \nend\n",
+        )
+        .unwrap();
+        assert_eq!(detect(&arc).unwrap(), Format::Legacy(legacy::Kind::Uue));
+        let infos = list_entry_infos(&arc).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].name, "hello.txt");
+        test(&arc).unwrap();
+        let dest = dir.join("out");
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        let extracted = extract(&arc, dest.clone(), true);
+        env::remove_var("RUSTAR_OVERWRITE");
+        extracted.unwrap();
+        assert_eq!(
+            fs::read(dest.join("hello.txt")).unwrap(),
+            b"hello legacy\n"
+        );
+        // Unpack-only: mutation refused clearly.
+        assert!(delete_entries(&arc, &["hello.txt".into()]).is_err());
+        assert!(add_update_archive(&arc, &[], 1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_update_modes_all_formats() {
+        let dir = unique_temp_dir("rustrar-updatemodes").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"beta").unwrap();
+        for ext in ["zip", "7z", "tar", "tar.gz"] {
+            let arc = dir.join(format!("arc.{ext}"));
+            create_archive(&arc, &[a.to_string_lossy().into_owned()]).unwrap();
+            // Update: adds b, keeps a.
+            add_update_archive(&arc, &[b.to_string_lossy().into_owned()], 1).unwrap();
+            let names: Vec<String> = list_entry_infos(&arc)
+                .unwrap()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            assert!(names.iter().any(|n| n.ends_with("a.txt")), "{ext}: {names:?}");
+            assert!(names.iter().any(|n| n.ends_with("b.txt")), "{ext}: {names:?}");
+            // Synchronize with only a: b is removed.
+            add_update_archive(&arc, &[a.to_string_lossy().into_owned()], 3).unwrap();
+            let names: Vec<String> = list_entry_infos(&arc)
+                .unwrap()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            assert!(names.iter().any(|n| n.ends_with("a.txt")), "{ext}: {names:?}");
+            assert!(!names.iter().any(|n| n.ends_with("b.txt")), "{ext}: {names:?}");
+            // Freshen with no newer input: no error, contents kept.
+            add_update_archive(&arc, &[a.to_string_lossy().into_owned()], 2).unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
     }

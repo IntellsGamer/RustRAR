@@ -305,6 +305,7 @@ pub struct App {
     add_name: String,
     add_format: usize,
     default_format: usize,
+    add_update_mode: usize,
     add_delete_after: bool,
     add_sfx: bool,
     add_sfx_title: String,
@@ -1191,6 +1192,11 @@ fn path_is_within(path: &PathBuf, ancestor: &PathBuf) -> bool {
 
 impl Default for App {
     fn default() -> Self {
+        // Default profile seeds the session (full snapshot).
+        let default_profile = crate::load_settings().default_profile;
+        if !default_profile.is_empty() {
+            let _ = crate::profile_apply(&default_profile, true);
+        }
         let settings = crate::load_settings();
         let extra = load_extra();
         let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
@@ -1242,6 +1248,7 @@ impl Default for App {
             ),
             add_format: crate::add_format_index(&get("default_format")),
             default_format: crate::add_format_index(&get("default_format")),
+            add_update_mode: settings.update_mode.min(3),
             add_delete_after: false,
             add_sfx: false,
             add_sfx_title: String::new(),
@@ -1351,15 +1358,7 @@ impl App {
     fn flush_settings(&mut self) {
         if self.settings_dirty_since.is_none() { return; }
         self.settings_dirty_since = None;
-        let _ = crate::save_settings(&crate::Settings {
-            level: self.level,
-            overwrite: self.overwrite_mode == "overwrite",
-            has_password: !self.password.is_empty(),
-            scan_cmd: self.scan_cmd.clone(),
-            method: self.method.clone(),
-            solid: self.solid,
-            overwrite_mode: self.overwrite_mode.clone(),
-        });
+        let _ = crate::save_settings(&self.current_settings());
         let flag = |b: bool| if b { "1" } else { "0" };
         extra_set(&[
             (
@@ -2465,6 +2464,7 @@ impl App {
         }
     }
     fn current_settings(&self) -> crate::Settings {
+        let stored = crate::load_settings();
         crate::Settings {
             level: self.level,
             overwrite: self.overwrite_mode == "overwrite",
@@ -2473,6 +2473,11 @@ impl App {
             overwrite_mode: self.overwrite_mode.clone(),
             scan_cmd: self.scan_cmd.clone(),
             has_password: !self.password.is_empty(),
+            default_profile: stored.default_profile,
+            default_format: crate::ADD_FORMATS[self.default_format.min(7)].2.to_string(),
+            dictionary: DICTIONARY_BYTES[self.dictionary.min(14)],
+            threads: stored.threads,
+            update_mode: self.add_update_mode.min(3),
         }
     }
     fn create_ini(&mut self) {
@@ -2614,6 +2619,16 @@ impl App {
                 self.solid = s.solid;
                 self.overwrite_mode = s.overwrite_mode.clone();
                 self.scan_cmd = s.scan_cmd.clone();
+                self.add_update_mode = s.update_mode.min(3);
+                if !s.default_format.is_empty() {
+                    self.default_format = crate::add_format_index(&s.default_format);
+                    self.add_format = self.default_format;
+                }
+                if s.dictionary > 0 {
+                    if let Some(i) = DICTIONARY_BYTES.iter().position(|b| *b >= s.dictionary) {
+                        self.dictionary = i;
+                    }
+                }
                 self.profile = name.to_string();
                 self.status = format!("Profile {name:?} active");
             }
@@ -4445,6 +4460,30 @@ impl App {
                             Err(e) => format!("Save profile failed: {e}"),
                         };
                     }
+                    if ui.button("Rename").clicked() && !self.profile.is_empty() {
+                        let old = self.profile.clone();
+                        let new_name = self.profile_name.trim().to_string();
+                        self.status = match crate::profile_rename(&old, &new_name) {
+                            Ok(()) => {
+                                self.profile = new_name.clone();
+                                format!("Profile {old:?} renamed to {new_name:?}")
+                            }
+                            Err(e) => format!("Rename profile failed: {e}"),
+                        };
+                    }
+                    if ui.button("Set default").clicked() && !self.profile.is_empty() {
+                        let name = self.profile.clone();
+                        self.status = match crate::profile_set_default(&name) {
+                            Ok(()) => format!("{name:?} is the default profile"),
+                            Err(e) => format!("Set default failed: {e}"),
+                        };
+                    }
+                    if ui.button("Up").clicked() && !self.profile.is_empty() {
+                        let _ = crate::profile_move(&self.profile.clone(), -1);
+                    }
+                    if ui.button("Down").clicked() && !self.profile.is_empty() {
+                        let _ = crate::profile_move(&self.profile.clone(), 1);
+                    }
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -5149,7 +5188,33 @@ impl App {
                         self.add_estimate_shown = false;
                     }
                     cols[1].label("Update mode");
-                    cols[1].label("Add and replace files");
+                    egui::ComboBox::from_id_salt("add_update_mode")
+                        .selected_text(
+                            [
+                                "Add and replace files",
+                                "Add and update files",
+                                "Freshen existing files only",
+                                "Synchronize archive contents",
+                            ][self.add_update_mode.min(3)],
+                        )
+                        .show_ui(&mut cols[1], |ui| {
+                            for (i, label) in [
+                                "Add and replace files",
+                                "Add and update files",
+                                "Freshen existing files only",
+                                "Synchronize archive contents",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                if ui
+                                    .selectable_value(&mut self.add_update_mode, i, *label)
+                                    .changed()
+                                {
+                                    self.save_settings();
+                                }
+                            }
+                        });
                     cols[1].group(|ui| {
                         ui.label("Archiving options");
                         ui.checkbox(&mut self.add_delete_after, "Delete files after archiving");
@@ -5432,7 +5497,9 @@ impl App {
                                 })
                                 .map(|v| !v.is_empty())
                                 .unwrap_or(false));
-                    let ok_label = if out_exists && !self.add_confirm_overwrite {
+                    let update_existing =
+                        out_exists && !self.add_sfx && self.add_update_mode != 0;
+                    let ok_label = if out_exists && !update_existing && !self.add_confirm_overwrite {
                         "Overwrite existing archive?"
                     } else if self.estimate_first && !self.add_estimate_shown {
                         "Estimate, then create"
@@ -5440,7 +5507,7 @@ impl App {
                         "OK"
                     };
                     if ui.button(ok_label).clicked() {
-                        if out_exists && !self.add_confirm_overwrite {
+                        if out_exists && !update_existing && !self.add_confirm_overwrite {
                             self.add_confirm_overwrite = true;
                             self.status =
                                 "Archive exists; click again to overwrite".into();
@@ -5699,19 +5766,31 @@ impl App {
                                     self.save_settings();
                                     self.flush_settings();
                                     let out_worker = out.clone();
+                                    let update_mode = self.add_update_mode;
                                     let spawned = self.spawn_job(
                                         "Creating archive",
                                         snapshot,
                                         move || {
-                                            create_archive_preserving(
-                                                &out_worker,
-                                                &inputs,
-                                                &files,
-                                                volume,
-                                            )
-                                            .map_err(|e| {
-                                                format!("Create failed: {e}")
-                                            })?;
+                                            if update_existing {
+                                                crate::add_update_archive(
+                                                    &out_worker,
+                                                    &inputs,
+                                                    update_mode,
+                                                )
+                                                .map_err(|e| {
+                                                    format!("Update failed: {e}")
+                                                })?;
+                                            } else {
+                                                create_archive_preserving(
+                                                    &out_worker,
+                                                    &inputs,
+                                                    &files,
+                                                    volume,
+                                                )
+                                                .map_err(|e| {
+                                                    format!("Create failed: {e}")
+                                                })?;
+                                            }
                                             if !sfx && !comment.trim().is_empty() {
                                                 crate::comment(&out_worker, Some(&comment))
                                                     .map_err(|e| {

@@ -1,0 +1,144 @@
+//! Batch2: dead-switch validation, settings bundle, favorites/themes logic.
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub fn parse_limit(v: &str) -> Result<(char, u64), String> {
+    let mut c = v.chars();
+    let kind = c.next().ok_or("-lim needs d|m|t<size>")?;
+    if !matches!(kind, 'd' | 'm' | 't') { return Err("-lim kind must be d, m or t".into()); }
+    let rest = c.as_str();
+    if rest.is_empty() { return Err("-lim needs a size".into()); }
+    let (num, mult) = match rest.chars().last().unwrap() {
+        'k'|'K' => (&rest[..rest.len()-1], 1024u64),
+        'm'|'M' => (&rest[..rest.len()-1], 1024*1024),
+        'g'|'G' => (&rest[..rest.len()-1], 1024*1024*1024),
+        's'|'S' if kind=='t' => (&rest[..rest.len()-1], 1),
+        _ => (rest, 1),
+    };
+    let n: u64 = num.parse().map_err(|_| format!("bad -lim size {v}"))?;
+    if n == 0 { return Err("-lim size must be > 0".into()); }
+    Ok((kind, n.checked_mul(mult).ok_or("-lim size overflow")?))
+}
+
+/// Returns Some(error) for switches we cannot honor; never silent.
+pub fn unsupported_switch(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let has = |k: &str| env(k).is_some_and(|v| !v.is_empty() && v != "0");
+    if has("RUSTAR_IOFF") { return Some("-ioff (power off after operation) is not supported; refusing instead of ignoring it".into()); }
+    if has("RUSTAR_MLP") { return Some("-mlp (large memory pages) is not supported on this platform; refusing instead of ignoring it".into()); }
+    if let Some(v) = env("RUSTAR_OM") { if !v.is_empty() { return Some(format!("-om{v} (set owner/group) is not supported; refusing instead of ignoring it")); } }
+    if let Some(v) = env("RUSTAR_MC") { if !v.is_empty() { return Some(format!("-mc{v} (compression parameters) is not supported; use -m/-md/-ms instead")); } }
+    if let Some(v) = env("RUSTAR_ME") { if !v.is_empty() { return Some(format!("-me{v} (multimedia compression) is not supported; refusing instead of ignoring it")); } }
+    if env("RUSTAR_MA").as_deref() == Some("4") { return Some("-ma4 (RAR4 archive creation) is not supported; RustRAR creates RAR5 (-ma5)".into()); }
+    if let Some(m) = env("RUSTAR_SFX_MODULE") { if !m.is_empty() && m != "default" { return Some(format!("-sfx{m}: custom SFX module '{m}' not found/supported; use bare -sfx for the built-in stub")); } }
+    None
+}
+
+pub fn favorite_rename(favs: &mut Vec<String>, idx: usize, new_path: &str) -> Result<(), String> {
+    if new_path.trim().is_empty() { return Err("favorite name/path is empty".into()); }
+    let slot = favs.get_mut(idx).ok_or("favorite index out of range")?;
+    *slot = new_path.trim().to_string(); Ok(())
+}
+pub fn favorite_move(favs: &mut Vec<String>, idx: usize, delta: isize) -> Result<usize, String> {
+    if idx >= favs.len() { return Err("favorite index out of range".into()); }
+    let to = idx as isize + delta;
+    if to < 0 || to as usize >= favs.len() { return Ok(idx); }
+    favs.swap(idx, to as usize); Ok(to as usize)
+}
+
+/// Settings bundle: sections of key=value, full import/export.
+pub fn bundle_encode(sections: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+    let mut out = String::from("# RustRAR settings bundle v1\n");
+    for (sec, kv) in sections {
+        out.push_str(&format!("[{sec}]\n"));
+        for (k, v) in kv { out.push_str(&format!("{k}={}\n", v.replace('\\', "\\\\").replace('\n', "\\n"))); }
+    }
+    out
+}
+pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut sec = "core".to_string();
+    for (i, line) in text.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with(';') { continue; }
+        if l.starts_with('[') && l.ends_with(']') { sec = l[1..l.len()-1].trim().to_string(); continue; }
+        let (k, v) = l.split_once('=').ok_or_else(|| format!("settings bundle line {}: expected key=value", i+1))?;
+        out.entry(sec.clone()).or_default().insert(k.trim().into(), v.replace("\\n", "\n").replace("\\\\", "\\"));
+    }
+    if out.is_empty() { return Err("settings bundle is empty".into()); }
+    Ok(out)
+}
+
+/// Theme package: a folder/zip-name with theme.txt key=value colors.
+pub fn theme_validate(name: &str, kv: &BTreeMap<String, String>) -> Result<(), String> {
+    if name.trim().is_empty() || name.contains(['/', '\\']) { return Err("bad theme name".into()); }
+    for k in kv.keys() {
+        if !matches!(k.as_str(), "theme"|"accent"|"background"|"foreground"|"toolbar_size_set") {
+            return Err(format!("unknown theme key {k}"));
+        }
+    }
+    if let Some(t) = kv.get("theme") { if !matches!(t.as_str(), "light"|"dark"|"system"|"default") { return Err(format!("bad theme value {t}")); } }
+    Ok(())
+}
+pub fn theme_install(dir: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
+    let bundle = bundle_decode(text)?;
+    let kv = bundle.get("theme").or_else(|| bundle.get("core")).ok_or("theme package has no [theme] section")?;
+    theme_validate(name, kv)?;
+    let dest = dir.join(name);
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let file = dest.join("theme.txt");
+    std::fs::write(&file, text).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+pub fn theme_list(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).map(|rd| rd.flatten()
+        .filter(|e| e.path().join("theme.txt").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    v.sort(); v
+}
+
+/// Settings P1 consumer decisions (pure, testable).
+pub fn prohibited_blocked(name: &str, enabled: bool, types: &str) -> bool {
+    if !enabled { return false; }
+    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    types.split([';', ',']).map(|t| t.trim().trim_start_matches("*.").trim_start_matches('.').to_lowercase())
+        .any(|t| !t.is_empty() && t == ext)
+}
+pub fn motw_applies(name: &str, mode: usize, types: &str) -> bool {
+    if mode == 0 { return false; }
+    if types.trim().is_empty() { return true; }
+    prohibited_blocked(name, true, types)
+}
+pub fn viewer_choice(kind: &str, name: &str, unpack_for: &str, ignore_for: &str) -> &'static str {
+    if prohibited_blocked(name, true, ignore_for) { return "ignore"; }
+    if prohibited_blocked(name, true, unpack_for) { return "unpack"; }
+    match kind { "external" => "external", "associated" => "associated", "ask" => "ask", _ => "internal" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn limits() { assert_eq!(parse_limit("m100m").unwrap(), ('m', 100*1024*1024)); assert!(parse_limit("x1").is_err()); assert!(parse_limit("t0").is_err()); }
+    #[test] fn unsupported_never_silent() {
+        let e = |k: &str| if k=="RUSTAR_MA" { Some("4".into()) } else { None };
+        assert!(unsupported_switch(&e).unwrap().contains("-ma4"));
+    }
+    #[test] fn favorites() { let mut f = vec!["a".into(),"b".into()]; favorite_rename(&mut f,0,"c").unwrap(); assert_eq!(favorite_move(&mut f,0,1).unwrap(),1); assert_eq!(f, vec!["b","c"]); }
+    #[test] fn bundle_roundtrip() {
+        let mut s = BTreeMap::new(); let mut kv = BTreeMap::new(); kv.insert("theme".into(),"dark".into()); s.insert("theme".into(),kv);
+        assert_eq!(bundle_decode(&bundle_encode(&s)).unwrap(), s);
+        assert!(bundle_decode("nonsense").is_err());
+    }
+    #[test] fn security_consumers() {
+        assert!(prohibited_blocked("x.EXE", true, "*.exe;*.bat"));
+        assert!(!prohibited_blocked("x.txt", true, "*.exe"));
+        assert!(motw_applies("x.exe", 1, "*.exe")); assert!(!motw_applies("x.exe", 0, ""));
+        assert_eq!(viewer_choice("external","a.txt","","*.txt"), "ignore");
+    }
+    #[test] fn theme_pkg() {
+        let dir = std::env::temp_dir().join("rustrar-theme-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        theme_install(&dir, "mine", "[theme]\ntheme=dark\n").unwrap();
+        assert_eq!(theme_list(&dir), vec!["mine"]);
+        assert!(theme_install(&dir, "bad", "[theme]\nnope=1\n").is_err());
+    }
+}

@@ -34,10 +34,9 @@ magnifier) are functional conventions, drawn from scratch.
   `gui-evidence/` artifact.
 - Add dialog formats are RAR/ZIP/7z/TAR with a TAR subtype dropdown
   (see element map); Settings default format covers all eight.
-- Legacy CAB/ARJ/LZH/UUE/Z/ISO decoder modules exist in
-  `src/legacy.rs` but are not dispatched by format detection, so
-  those archives do not open yet; only Deflate64 from that module
-  is wired (ZIP method 9).
+- Legacy CAB/ARJ/LZH/UUE/Z/ISO are dispatched by format detection
+  (`Format::Legacy`) for list/extract/test/info/hash in CLI and
+  both GUIs, unpack-only; Deflate64 is wired for ZIP method 9.
 
 ## Historical resource survey (early development, not shipped)
 
@@ -92,9 +91,9 @@ the product.
 - Menu items with no logic yet (themes, favorites organize,
   import/export) are present with exact captions and report status;
   they do not fake success.
-- Legacy unpack-only formats (CAB, ARJ, LZH, UUE, .Z, ISO) have
-  decoder modules but no detection dispatch; not supported
-  application functionality yet.
+- Legacy unpack-only formats (CAB, ARJ, LZH, UUE, .Z, ISO) open
+  for list/extract/test; mutation is refused. Remaining decoder
+  gaps: CAB Quantum, LZH -lh1-/-lh2-/-lh3- (clear errors).
 - Visual verification: CI screenshots (light + dark, every dialog,
   Explorer context menu) on every build, plus manual review of the
   captures before release.

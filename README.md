@@ -178,7 +178,7 @@ same right-click cascade, same CLI switches your scripts use — except:
 
 | | |
 |---|---|
-| **Formats** | Create/extract RAR, ZIP, 7z, TAR (plain/GZ/BZ2/XZ/ZST — all in the Add dialog, TAR subtype dropdown included); extract single-stream GZ, BZ2, XZ, ZST. Legacy CAB/ARJ/LZH/UUE/Z/ISO decoders exist as modules but are not yet wired into archive detection — see Formats below |
+| **Formats** | Create/extract RAR, ZIP, 7z, TAR (plain/GZ/BZ2/XZ/ZST — all in the Add dialog, TAR subtype dropdown included); extract single-stream GZ, BZ2, XZ, ZST. Unpack-only legacy CAB/ARJ/LZH/UUE/Z/ISO list/extract/test — see Formats below |
 | **Native RAR decoder** | Fully built-in RAR/RAR5 decoding — solid, encrypted, header-encrypted, volumes, PPMd, filters, comments. No third-party RAR code |
 | **Familiar UI** | Same menus, toolbar, dialogs, mnemonics and accelerators — native Win32, light + dark |
 | **Explorer integration** | Cascaded right-click submenu: Open / Extract files… / Extract here / Extract to folder |
@@ -304,13 +304,12 @@ fully built-in native decoder (solid, encrypted, header-encrypted,
 multi-volume, PPMd, delta/E8/E8E9/ARM/RGB/audio filters, comments,
 redirection entries; no third-party RAR code anywhere in the tree),
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
-Implemented but not yet supported application functionality: decoder
-modules for CAB, ARJ, LZH, UUE, compress (.Z) and ISO 9660 exist in
-the source tree, but the application's format detection does not
-dispatch them, so those archives do not open in the GUI or CLI yet.
-They are not counted as supported formats until that wiring lands
-and is oracle-tested; the Deflate64 decoder from the same module
-is wired and used for ZIP method 9.
+Unpack-only legacy formats: CAB, ARJ, LZH, UUE, compress (.Z) and
+ISO 9660 (Joliet / Rock Ridge) are dispatched by format detection
+for list/extract/test/info/hash in CLI and GUI; update/delete/
+rename refuse clearly. Methods without a decoder (CAB Quantum,
+LZH dynamic-Huffman -lh1-/-lh2-/-lh3-) are clear errors, never
+silent empty success. Deflate64 (ZIP method 9) is also supported.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
 tokens, dictionary declared up to 64 MiB via `-md` (128 KiB–64 MiB
 benchmarked; the encoder's effective match history is currently

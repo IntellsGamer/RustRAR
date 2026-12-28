@@ -11027,13 +11027,17 @@ fn passwords_dialog(app: *mut App) {
 fn favorites_organize(app: *mut App) {
     unsafe {
         // ORGFAVORITESDLG 280x172.
-        let mut spec = DlgSpec::new("Organize favorites", 280, 172);
+        let mut spec = DlgSpec::new("Organize favorites", 280, 196);
         spec.controls = vec![
             label(ALWAYS, 8, 8, 264, "Favorites:"),
             ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 264, 96, ""),
             button(102, ALWAYS, 8, 122, 70, "Open"),
             button(103, ALWAYS, 82, 122, 70, "Remove"),
             button(104, ALWAYS, 156, 122, 90, "Add current"),
+            button(105, ALWAYS, 8, 146, 70, "Rename"),
+            button(106, ALWAYS, 82, 146, 34, "Up"),
+            button(107, ALWAYS, 120, 146, 40, "Down"),
+            ctl(108, ALWAYS, CtlKind::Edit { password: false, multiline: false, readonly: false }, 164, 146, 108, 14, ""),
         ];
         spec.ok_text = "Close";
         spec.cancel_text = None;
@@ -11081,6 +11085,24 @@ fn favorites_organize(app: *mut App) {
                         }
                     }
                 }
+                105 => {
+                    if let Some(&sel) = ctx.list_sel(101).first() {
+                        let new_name = ctx.get(108).trim().to_string();
+                        let mut favs = fav_cb.borrow_mut();
+                        if crate::batch2::favorite_rename(&mut favs, sel, &new_name).is_ok() {
+                            let _ = save_lines(&favorites_path(), &favs);
+                            ctx.list_items(101, &display(&favs.clone()));
+                        }
+                    }
+                }
+                106 | 107 => {
+                    if let Some(&sel) = ctx.list_sel(101).first() {
+                        let mut favs = fav_cb.borrow_mut();
+                        let _ = crate::batch2::favorite_move(&mut favs, sel, if id == 106 { -1 } else { 1 });
+                        let _ = save_lines(&favorites_path(), &favs);
+                        ctx.list_items(101, &display(&favs.clone()));
+                    }
+                }
                 _ => {}
             }
             DlgAction::Stay
@@ -11104,6 +11126,22 @@ fn import_settings(app: *mut App) {
             &[("Settings", "*.toml;*.ini"), ("All files", "*.*")],
             None,
         ) {
+            // Full bundle: [core] toml-ish + [extra] + [favorites]
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if text.contains("[extra]") || text.contains("[favorites]") {
+                    if let Ok(bundle) = crate::batch2::bundle_decode(&text) {
+                        if let Some(extra) = bundle.get("extra") {
+                            let map: HashMap<String,String> = extra.iter().map(|(k,v)|(k.clone(),v.clone())).collect();
+                            let _ = save_kv(&extra_path(), &map);
+                        }
+                        if let Some(favs) = bundle.get("favorites") {
+                            let lines: Vec<String> = favs.values().cloned().collect();
+                            let _ = save_lines(&favorites_path(), &lines);
+                            (*app).favorites = lines;
+                        }
+                    }
+                }
+            }
             let settings = crate::load_settings_from(&p);
             match crate::save_settings(&settings) {
                 Ok(()) => {
@@ -11143,7 +11181,18 @@ fn export_settings(app: *mut App, ini: bool) {
             )
         };
         if let Some(path) = target {
-            match crate::save_settings_to(&settings, &path) {
+            let bundle_result = (|| -> io::Result<()> {
+                crate::save_settings_to(&settings, &path)?;
+                let mut sections = std::collections::BTreeMap::new();
+                let extra: std::collections::BTreeMap<String,String> = load_kv(&extra_path()).into_iter().collect();
+                sections.insert("extra".to_string(), extra);
+                let favs: std::collections::BTreeMap<String,String> = (*app).favorites.iter().enumerate().map(|(i,f)|(format!("fav{i}"), f.clone())).collect();
+                sections.insert("favorites".to_string(), favs);
+                let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+                text.push_str(&crate::batch2::bundle_encode(&sections));
+                std::fs::write(&path, text)
+            })();
+            match bundle_result {
                 Ok(()) => info_box((*app).hwnd, &format!("Settings exported to {}", path.display())),
                 Err(e) => err_box((*app).hwnd, &format!("Export failed: {e}")),
             }
@@ -11154,8 +11203,16 @@ fn apply_settings_env(s: &crate::Settings) {
     // Session defaults from persisted settings. Operation-specific
     // values (dialog password, force, volume, ...) are layered with
     // EnvGuard and restored to these afterwards.
-    let threads = extra_get("threads").filter(|t| !t.trim().is_empty());
-    let dictionary = DICTIONARY_BYTES[dictionary_index()].to_string();
+    let threads = if s.threads > 0 {
+        Some(s.threads.to_string())
+    } else {
+        extra_get("threads").filter(|t| !t.trim().is_empty())
+    };
+    let dictionary = if s.dictionary > 0 {
+        s.dictionary.to_string()
+    } else {
+        DICTIONARY_BYTES[dictionary_index()].to_string()
+    };
     let encoding = extra_get("name_encoding").unwrap_or_else(|| "auto".into());
     set_env(&[
         ("RUSTAR_DICTIONARY", Some(&dictionary)),
@@ -11169,6 +11226,38 @@ fn apply_settings_env(s: &crate::Settings) {
         ("RUSTAR_OVERWRITE", Some(&s.overwrite_mode)),
         ("RUSTAR_THREADS", threads.as_deref()),
     ]);
+    // P1 settings consumers: paths/compression/filelist/viewer/
+    // integration/interface/security/system -> env for core ops.
+    for (key, env_key) in [
+        ("temp_folder","RUSTAR_TEMP_FOLDER"),("default_archive_folder","RUSTAR_DEFAULT_ARCHIVE_FOLDER"),
+        ("default_extract_folder","RUSTAR_DEFAULT_EXTRACT_FOLDER"),("startup_folder","RUSTAR_STARTUP_FOLDER"),
+        ("max_dict_extract_gb","RUSTAR_MAX_DICT_EXTRACT_GB"),("archive_first_types","RUSTAR_ARCHIVE_FIRST_TYPES"),
+        ("prohibited_types","RUSTAR_PROHIBITED_TYPES"),("prohibited_types_enabled","RUSTAR_PROHIBITED_ENABLED"),
+        ("motw_mode","RUSTAR_MOTW_MODE"),("motw_types","RUSTAR_MOTW_TYPES"),
+        ("viewer_type","RUSTAR_VIEWER_TYPE"),("viewer_program","RUSTAR_VIEWER_PROGRAM"),
+        ("unpack_everything_for","RUSTAR_UNPACK_EVERYTHING_FOR"),("ignore_modifications_for","RUSTAR_IGNORE_MODIFICATIONS_FOR"),
+        ("large_memory_pages","RUSTAR_LARGE_MEMORY_PAGES"),("limit_log_size","RUSTAR_LIMIT_LOG_SIZE"),
+        ("log_limit_kb","RUSTAR_LOG_LIMIT_KB"),("grid_lines","RUSTAR_GRID_LINES"),
+        ("full_row_select","RUSTAR_FULL_ROW_SELECT"),("list_checkboxes","RUSTAR_LIST_CHECKBOXES"),
+        ("archives_first","RUSTAR_ARCHIVES_FIRST"),("merge_volumes","RUSTAR_MERGE_VOLUMES"),
+        ("show_seconds","RUSTAR_SHOW_SECONDS"),("exact_sizes","RUSTAR_EXACT_SIZES"),
+        ("desktop_shortcut","RUSTAR_DESKTOP_SHORTCUT"),("start_menu_shortcut","RUSTAR_START_MENU_SHORTCUT"),
+        ("cascaded_menus","RUSTAR_CASCADED_MENUS"),("menu_icons","RUSTAR_MENU_ICONS"),
+        ("legacy_context_menus","RUSTAR_LEGACY_CONTEXT_MENUS"),("keep_history","RUSTAR_KEEP_HISTORY"),
+        ("history_in_dialogs","RUSTAR_HISTORY_IN_DIALOGS"),("toolbar_labels","RUSTAR_TOOLBAR_LABELS"),
+        ("lock_toolbars","RUSTAR_LOCK_TOOLBARS"),("always_on_top","RUSTAR_ALWAYS_ON_TOP"),
+        ("full_paths_title","RUSTAR_FULL_PATHS_TITLE"),("taskbar_progress_bar","RUSTAR_TASKBAR_PROGRESS"),
+        ("wipe_mode","RUSTAR_WIPE_MODE"),("propose_virus_scanner","RUSTAR_PROPOSE_VIRUS_SCANNER"),
+        ("temp_removable_only","RUSTAR_TEMP_REMOVABLE_ONLY"),("restore_last_folder","RUSTAR_RESTORE_LAST_FOLDER"),
+        ("append_archive_name","RUSTAR_APPEND_ARCHIVE_NAME"),("remove_redundant_folders","RUSTAR_REMOVE_REDUNDANT_FOLDERS"),
+        ("viewer_word_wrap","RUSTAR_VIEWER_WORD_WRAP"),("viewer_tab_size","RUSTAR_VIEWER_TAB_SIZE"),
+        ("reuse_viewer","RUSTAR_REUSE_VIEWER"),("viewer_autodetect_encoding","RUSTAR_VIEWER_AUTODETECT"),
+    ] {
+        match extra_get(key) {
+            Some(v) => std::env::set_var(env_key, v),
+            None => std::env::remove_var(env_key),
+        }
+    }
 }
 fn clear_history(app: *mut App, owner: HWND) {
     unsafe {
@@ -12483,15 +12572,14 @@ fn themes_dialog(app: *mut App) {
         spec.controls = vec![
             label(ALWAYS, 8, 8, 284, "Themes:"),
             ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 284, 100, ""),
-            label(ALWAYS, 8, 126, 284, "Built-in themes only; no theme download page."),
+            label(ALWAYS, 8, 126, 284, "Installed themes from config/themes; select to apply."),
         ];
         spec.ok_text = "Close";
         spec.cancel_text = None;
         let mut lists = HashMap::new();
-        lists.insert(
-            101,
-            vec!["Default theme".to_string(), "Dark theme".to_string()],
-        );
+        let mut theme_names = vec!["Default theme".to_string(), "Dark theme".to_string()];
+        theme_names.extend(crate::batch2::theme_list(&config_dir().join("themes")));
+        lists.insert(101, theme_names);
         let mut initial = DlgResult::default();
         initial
             .list_sel
@@ -12744,6 +12832,11 @@ fn add_format_enable(ctx: &DlgCtx, format: usize) {
 
 fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
     unsafe {
+        // Default profile: its full snapshot seeds the dialog.
+        let default_profile = crate::load_settings().default_profile;
+        if !default_profile.is_empty() {
+            let _ = crate::profile_apply(&default_profile, true);
+        }
         let settings = crate::load_settings();
         let extra = load_kv(&extra_path());
         let get = |k: &str| extra.get(k).cloned().unwrap_or_default();
@@ -12794,6 +12887,11 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             if f != 0 { off.push(207); }
             spec.disabled_ids.extend(off);
         }
+        let profile_label = if settings.default_profile.is_empty() {
+            "Default Profile".to_string()
+        } else {
+            format!("Default Profile: {}", settings.default_profile)
+        };
         spec.controls = vec![
             // General: resource coordinates, 288x200 page.
             label(0, 10, 9, 170, "&Archive name"),
@@ -12811,7 +12909,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                 false,
             ),
             button(102, 0, 229, 4, 50, "&Browse..."),
-            label(0, 10, 38, 112, "Default Profile"),
+            label(0, 10, 38, 112, &profile_label),
             button(103, 0, 10, 47, 112, "Pro&files..."),
             group(0, 10, 70, 112, 53, "Archive format"),
             radio(104, 0, 21, 80, 35, "&RAR", true),
@@ -12980,7 +13078,7 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
         );
         initial.text.insert(108, String::new());
         initial.combo.insert(122, 0);
-        initial.combo.insert(109, 0);
+        initial.combo.insert(109, settings.update_mode.min(3));
         initial.checked.insert(112, settings.solid);
         // Advanced: NTFS/links off by default (original), recovery
         // record 5 percent, no recovery volumes, Keep PC running.
@@ -13649,6 +13747,17 @@ fn create_from_add(
             ("dictionary_text", result.get(107).trim()),
             ("dictionary_unit", &result.combo_sel(121).min(2).to_string()),
         ]);
+        // Core settings mirror, so profile snapshots capture them.
+        {
+            let mut s = crate::load_settings();
+            s.level = level;
+            s.solid = solid;
+            s.update_mode = update_mode.min(3);
+            s.default_format = crate::ADD_FORMATS[format].2.to_string();
+            s.dictionary = dictionary_bytes;
+            s.threads = threads.parse().unwrap_or(0);
+            let _ = crate::save_settings(&s);
+        }
         let input_strings = match inputs_to_strings(&inputs) {
             Ok(v) => v,
             Err(e) => {
@@ -14080,49 +14189,19 @@ fn create_from_add(
             for (k, v) in &additional_worker {
                 guard.set(&[(k.as_str(), Some(v.as_str()))]);
             }
-            let is_zip = target
-                .extension()
-                .map(|e| e.to_string_lossy().eq_ignore_ascii_case("zip"))
-                .unwrap_or(false);
             let cancelled = |cancel: &std::sync::atomic::AtomicBool| {
                 cancel.load(std::sync::atomic::Ordering::SeqCst)
                     || crate::cancel_requested()
             };
             let mut outcome: Result<PathBuf, String> = (|| {
                 if update_existing {
-                    if !is_zip {
-                        return Err(format!(
-                            "Updating an existing archive in place is supported for ZIP archives; {} is not ZIP.",
-                            target.display()
-                        ));
-                    }
-                    let freshen = update_mode == 2;
-                    crate::update_zip(target, &input_strings, freshen)
+                    // All creatable formats: ZIP in place, RAR
+                    // solid/encrypted/volume repack, 7z/TAR rebuild.
+                    // Mode 3 synchronize deletes stale entries in core.
+                    crate::add_update_archive(target, &input_strings, update_mode)
                         .map_err(|e| format!("Update failed: {e}"))?;
                     if cancelled(cancel) {
                         return Err("Cancelled.".to_string());
-                    }
-                    if update_mode == 3 {
-                        // Synchronize against the full expected entry
-                        // set (nested included), not top-level names.
-                        let keep = expected_entry_names(inputs, ep_mode);
-                        let infos = crate::list_entry_infos(target)
-                            .map_err(|e| format!("Synchronize failed: {e}"))?;
-                        let mut seen_stale: HashSet<String> = HashSet::new();
-                        let stale: Vec<String> = infos
-                            .iter()
-                            .filter(|e| {
-                                !keep.contains(
-                                    &e.name.trim_end_matches('/').to_lowercase(),
-                                )
-                            })
-                            .map(|e| e.name.clone())
-                            .filter(|n| seen_stale.insert(n.clone()))
-                            .collect();
-                        if !stale.is_empty() {
-                            crate::delete_entries(target, &stale)
-                                .map_err(|e| format!("Synchronize failed: {e}"))?;
-                        }
                     }
                     return Ok(target.clone());
                 }
@@ -16950,7 +17029,7 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
     unsafe {
         // ORGPROFILES 247x147 + button row (NEWPROFILE 194x198
         // is the separate new-profile page in the resource set).
-        let mut spec = DlgSpec::new("Profiles", 247, 171);
+        let mut spec = DlgSpec::new("Profiles", 247, 195);
         spec.controls = vec![
             label(ALWAYS, 8, 8, 231, "Profiles:"),
             ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 231, 64, ""),
@@ -16959,6 +17038,10 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
             button(103, ALWAYS, 8, 120, 70, "Save"),
             button(104, ALWAYS, 82, 120, 70, "Use"),
             button(105, ALWAYS, 156, 120, 70, "Delete"),
+            button(106, ALWAYS, 8, 142, 70, "Rename"),
+            button(107, ALWAYS, 82, 142, 70, "Set default"),
+            button(108, ALWAYS, 156, 142, 34, "Up"),
+            button(109, ALWAYS, 192, 142, 34, "Down"),
         ];
         spec.ok_text = "Close";
         spec.cancel_text = None;
@@ -17014,6 +17097,37 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
                                 Ok(()) => ctx.list_items(101, &crate::list_profiles()),
                                 Err(e) => err_box(owner, &format!("Profile failed: {e}")),
                             }
+                        }
+                    }
+                    None => err_box(owner, "Select a profile first."),
+                },
+                106 => match selected_name {
+                    Some(name) => {
+                        let new_name = ctx.get(102).trim().to_string();
+                        if new_name.is_empty() {
+                            err_box(owner, "Enter the new profile name first.");
+                        } else {
+                            match crate::profile_rename(&name, &new_name) {
+                                Ok(()) => ctx.list_items(101, &crate::list_profiles()),
+                                Err(e) => err_box(owner, &format!("Profile failed: {e}")),
+                            }
+                        }
+                    }
+                    None => err_box(owner, "Select a profile first."),
+                },
+                107 => match selected_name {
+                    Some(name) => match crate::profile_set_default(&name) {
+                        Ok(()) => info_box(owner, &format!("\"{name}\" is the default profile.")),
+                        Err(e) => err_box(owner, &format!("Profile failed: {e}")),
+                    },
+                    None => err_box(owner, "Select a profile first."),
+                },
+                108 | 109 => match selected_name {
+                    Some(name) => {
+                        let delta = if id == 108 { -1 } else { 1 };
+                        match crate::profile_move(&name, delta) {
+                            Ok(()) => ctx.list_items(101, &crate::list_profiles()),
+                            Err(e) => err_box(owner, &format!("Profile failed: {e}")),
                         }
                     }
                     None => err_box(owner, "Select a profile first."),
