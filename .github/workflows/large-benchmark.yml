@@ -20,9 +20,9 @@ on:
         type: boolean
         default: false
       native_decode:
-        description: Extract with RustRAR native decoder (RUSTRAR_NATIVE_DECODE=1)
+        description: Extract with RustRAR native decoder (the only decoder; kept for dispatch compatibility)
         type: boolean
-        default: false
+        default: true
 jobs:
   large:
     runs-on: windows-latest
@@ -163,7 +163,6 @@ jobs:
 
           # ---- Timed process helper with peak-memory sampling --
           function Invoke-Timed($exePath, [string[]]$argv, $cwd, $native) {
-            $env:RUSTRAR_NATIVE_DECODE = if ($native) { '1' } else { '0' }
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
               -RedirectStandardInput "$w\empty-stdin.txt" `
@@ -184,7 +183,6 @@ jobs:
             }
             $p.WaitForExit()
             $sw.Stop()
-            Remove-Item Env:RUSTRAR_NATIVE_DECODE -ErrorAction SilentlyContinue
             return [pscustomobject]@{
               Rc = $(if ($timedOut) { -999 } else { $p.ExitCode })
               Sec = $sw.Elapsed.TotalSeconds

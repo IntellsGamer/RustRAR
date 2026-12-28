@@ -16669,7 +16669,7 @@ fn about_dialog(app: *mut App) {
                 ),
                 104 => info_box(
                     ctx.hwnd,
-                    "RustRAR is built with the zip, sevenz-rust, tar, flate2, bzip2, xz2, zstd and unrar crates, and the windows crate for this native interface.",
+                    "RustRAR is built with the zip, sevenz-rust, tar, flate2, bzip2, xz2 and zstd crates, and the windows crate for this native interface.",
                 ),
                 105 => {
                     let _ = shell_open_url(ctx.hwnd, "https://github.com/IntellsGamer/RustRAR");

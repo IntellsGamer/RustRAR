@@ -3,8 +3,8 @@
 //! (`-rr`, service header `RR`), plus the archive rebuild that
 //! inserts/refreshes them.
 //!
-//! Format facts (published RAR5 layout, cross-checked against the
-//! vendored UnRAR headers/reader behavior; no decompiled code):
+//! Format facts (published RAR5 layout, confirmed against
+//! original-created fixture archives):
 //! - Hash extra record (type 2): hash type vint 0 = BLAKE2sp, then
 //!   the 32-byte digest of the unpacked data. With `-htb` the file
 //!   header carries no CRC32 field (flag 0x0004 clear).
@@ -1918,9 +1918,9 @@ mod tests {
 
     #[test]
     fn blake2sp_vectors() {
-        // Empty digest matches the value documented in the
-        // vendored UnRAR hash header; the rest cross-checked
-        // against an independent BLAKE2s-parameter construction.
+        // Empty digest matches the documented BLAKE2sp value;
+        // the rest cross-checked against an independent
+        // BLAKE2s-parameter construction.
         assert_eq!(
             hex(&blake2sp(b"")),
             "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f"

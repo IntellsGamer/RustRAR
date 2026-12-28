@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.4-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.5-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -44,8 +44,7 @@ smaller files than the original in **every single test case**.
 
 > RustRAR is an independent, clean-room implementation. It is not affiliated
 > with, endorsed by, or derived from the code of any other archiver. All
-> artwork is original to this project; the vendored UnRAR source keeps its
-> own license and attribution (see [License](#license)).
+> artwork is original to this project (see [License](#license)).
 
 ## Download
 
@@ -53,9 +52,9 @@ smaller files than the original in **every single test case**.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.4-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.4/RustRAR-10.8.4-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.4-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.4/RustRAR-10.8.4-Portable.zip) |
-| **Source** | [RustRAR-10.8.4-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.4/RustRAR-10.8.4-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.5-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.5/RustRAR-10.8.5-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.5-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.5/RustRAR-10.8.5-Portable.zip) |
+| **Source** | [RustRAR-10.8.5-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.5/RustRAR-10.8.5-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -237,8 +236,7 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   options" as a cascade.
 
 Formats: ZIP (AES-256 password), 7z, RAR/RAR5 extraction via the
-built-in native decoder (set `RUSTRAR_NATIVE_DECODE=0` to fall back
-to the vendored extraction path),
+built-in native decoder,
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
 tokens, dictionary up to 16 MiB via `-md`, solid `-s`/`-s=e`/`-s=<N>`
@@ -420,8 +418,8 @@ uncompressed contents plus a combined digest.
 
 ## License
 
-MIT — see `LICENSE`. Free for everyone, forever. The vendored UnRAR
-source under `vendor/` keeps its own license and attribution.
+MIT — see `LICENSE`. Free for everyone, forever. The vendored
+sevenz-rust under `vendor/` is Apache-2.0 (see `NOTICE`).
 
 Interoperability is cross-checked against independent readers
 (7-Zip, libarchive, unar, rarpar) by `tests/crosscheck.sh`, which
@@ -435,4 +433,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.4.
+Version 10.8.5.

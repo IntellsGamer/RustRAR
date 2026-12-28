@@ -3,7 +3,7 @@ name: decoder-oracle
 # choco, used purely as a black-box oracle) creates fixture
 # archives across formats/methods/features; each fixture is then
 # extracted by the original and by RustRAR's native decoder
-# (RUSTRAR_NATIVE_DECODE=1) and the output trees are byte-diffed
+# and the output trees are byte-diffed
 # (relative paths + SHA-256) with exit codes compared. A decode
 # benchmark leg times both binaries on identical archives.
 # The original's name is built dynamically below, matching the
@@ -262,7 +262,6 @@ jobs:
 
           # ---- Process helper: timed, stdin closed, captured ----
           function Invoke-Tool($exePath, [string[]]$argv, $cwd, $native) {
-            $env:RUSTRAR_NATIVE_DECODE = if ($native) { '1' } else { '0' }
             $outLog = Join-Path $w 'last-stdout.txt'
             $errLog = Join-Path $w 'last-stderr.txt'
             $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -274,7 +273,6 @@ jobs:
             if (-not $p.WaitForExit(120000)) { $p.Kill(); $timedOut = $true }
             $p.WaitForExit()
             $sw.Stop()
-            Remove-Item Env:RUSTRAR_NATIVE_DECODE -ErrorAction SilentlyContinue
             $log = ''
             if (Test-Path $outLog) { $log += Get-Content $outLog -Raw }
             if (Test-Path $errLog) { $log += Get-Content $errLog -Raw }

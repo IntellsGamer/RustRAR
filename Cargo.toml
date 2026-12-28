@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "rustrar"
-version = "10.8.4"
+version = "10.8.5"
 edition = "2021"
 description = "RustRAR archive manager"
 license = "MIT"
@@ -17,7 +17,6 @@ bzip2 = "0.4"
 xz2 = "0.1"
 zstd = "0.13"
 sevenz-rust = { version = "0.6", features = ["aes256"] }
-unrar = "0.5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # WinZip AES-256 for ZIP LZMA entries (zip crate cannot write LZMA).
 aes = "0.8"
@@ -35,7 +34,6 @@ codegen-units = 1
 strip = true
 
 [patch.crates-io]
-unrar_sys = { path = "vendor/unrar_sys" }
 # Vendored sevenz-rust 0.6.1 with writer header fixes (SubStreamsInfo
 # CRC section, PackInfo digests, anti-item bitset) so libarchive
 # accepts RustRAR-written .7z; see vendor/sevenz-rust.

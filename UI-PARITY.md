@@ -24,9 +24,9 @@ magnifier) are functional conventions, drawn from scratch.
 - RAR creation is real: `create_rar5()` writes native RAR5 archives
   (store + compressed, solid, volumes, recovery record). The Add
   dialog's RAR format option creates RAR, not a ZIP payload.
-- RAR extraction/listing uses the vendored UnRAR source (see
-  `NOTICE` for its license paragraph); the encoder is an independent
-  Rust implementation and shares no code with UnRAR.
+- RAR extraction/listing uses the built-in native decoder; the
+  encoder is an independent Rust implementation. No third-party
+  RAR code is included.
 - Screenshot verification runs in CI on every build: the Windows job
   installs the app, captures the main window and every dialog in
   light and dark theme, right-clicks in Explorer to capture the

@@ -2,7 +2,7 @@
 //! RustRAR archive manager.
 //! All code here is original; archive formats are handled through
 //! public Rust crates implementing the open format specifications,
-//! plus the vendored UnRAR source for RAR extraction (its own license).
+//! RAR reading uses the built-in native decoder.
 
 #[allow(dead_code)] // legacy formats not yet wired into dispatch
 mod legacy;
@@ -5231,7 +5231,7 @@ fn sevenz_archive_files(
 
 /// Detect a split-volume first part. Returns (archive base name, part paths)
 /// for `name.zip.001`, `name.zip.part001` and RAR-style `name.part1.zip`.
-/// RAR volumes (`name.part1.rar`) return None: UnRAR handles them natively.
+/// RAR volumes (`name.part1.rar`) return None: the native decoder chains them.
 
 /// Validate volume-set paths: opening .002 points at .001; a missing
 /// middle volume is reported by name instead of a confusing parse error.
@@ -5309,7 +5309,7 @@ fn present_volume_numbers(path: &Path, prefix: &str, suffix: &str) -> Vec<u32> {
 
 fn check_volume_path(path: &Path) -> io::Result<()> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Ok(()) };
-    if is_rar_volume_name(&name) { return Ok(()); } // UnRAR native
+    if is_rar_volume_name(&name) { return Ok(()); } // native decoder chains volumes
     if is_old_volume_part(&name) {
         let first = path.with_extension("rar");
         if first.is_file() {
@@ -5432,7 +5432,7 @@ fn is_volume_set(path: &Path) -> bool {
 fn volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     if is_rar_volume_name(&name) {
-        return None; // UnRAR handles RAR volumes natively
+        return None; // native decoder chains RAR volumes
     }
     if let Some(old) = old_volume_parts(path) {
         return Some(old);
@@ -10578,8 +10578,6 @@ fn list_entry_infos_inner(
             // Quick-open first: when the locator points at a valid
             // QO record, listing reads the cached headers at the
             // end of the archive instead of walking every block.
-            // Extraction through UnRAR trusts the same record, so
-            // the two cannot disagree about names.
             if let Some(qo) = rar5_service::qo_entries(path) {
                 for (index, e) in qo.into_iter().enumerate() {
                     out.push(EntryInfo {
@@ -10606,44 +10604,8 @@ fn list_entry_infos_inner(
                     });
                 }
             } else {
-            if strict { rar_check_complete(path)?; }
-            let link_targets = rar5_link_targets(path);
-            let entry_times = rar5_entry_times(path);
-            let blake_hashes = rar5_service::blake_hashes(path);
-            let archive = rar_open_listing(path)?;
-            for (index, e) in archive.into_iter().enumerate() {
-                let e = e.map_err(io::Error::other)?;
-                let name = normalize_entry_name(&decode_raw_name(&os_bytes(e.filename.as_os_str())));
-                let link = link_targets.get(&name).cloned();
-                let times = entry_times.get(&name).copied();
-                let blake2 = blake_hashes.get(index).copied().flatten();
-                out.push(EntryInfo {
-                    index,
-                    hard_link: link.as_ref().is_some_and(|(_, hard)| *hard),
-                    link_target: link.map(|(target, _)| target),
-                    name,
-                    size: e.unpacked_size,
-                    is_dir: e.is_directory(),
-                    packed: None,
-                    modified: fmt_dos_time((e.file_time & 0xffff) as u16, (e.file_time >> 16) as u16),
-                    crc: if blake2.is_some() { None } else { Some(e.file_crc) },
-                    blake2,
-                    mode: rar_full_mode(e.file_attr),
-                    // The time record is authoritative when present
-                    // (no mtime there = -tsm- omitted it).
-                    mtime: match times {
-                        Some((m, _, _)) => m,
-                        None => dos_to_unix(
-                            (e.file_time & 0xffff) as u16,
-                            (e.file_time >> 16) as u16,
-                        ),
-                    },
-                    ctime: times.map(|(_, c, _)| c).unwrap_or(0),
-                    atime: times.map(|(_, _, a)| a).unwrap_or(0),
-                    uid: None,
-                    gid: None,
-                });
-            }
+                if strict { rar_check_complete(path)?; }
+                out.extend(rar_entry_infos_native(path)?);
             }
             if out.is_empty() {
                 return Err(bad("no entries found (corrupt or empty RAR archive)"));
@@ -10866,92 +10828,16 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The unrar crate cannot open archives whose path is non-ASCII
-/// (Persian file/directory names fail with "Could not open archive").
-/// Stage such archives under an ASCII temp name; the staged copy is
-/// unlinked right after opening (the open handle keeps the inode).
-/// Multi-volume RAR sets with non-ASCII names still cannot chain to
-/// the next volume through the staged name. An SFX-prepended RAR
-/// payload is staged the same way, sliced from its payload offset,
-/// so extraction never depends on the reader skipping the stub.
-fn rar_stage(path: &Path) -> io::Result<PathBuf> {
-    #[cfg(unix)]
-    let ascii = {
-        use std::os::unix::ffi::OsStrExt;
-        path.as_os_str().as_bytes().is_ascii()
-    };
-    #[cfg(not(unix))]
-    let ascii = path.to_string_lossy().is_ascii();
-    let payload_off = rar_offset(path).unwrap_or(0);
-    if ascii && payload_off == 0 {
-        return Ok(path.to_path_buf());
-    }
-    let (tmp, mut out) = unique_temp_file("rustrar-rar", ".rar")?;
-    let result = (|| -> io::Result<()> {
-        let mut src = File::open(path)?;
-        src.seek(SeekFrom::Start(payload_off))?;
-        copy_cancel(&mut src, &mut out)?;
-        out.flush()
-    })();
-    drop(out);
-    if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(tmp)
-}
 
-fn rar_unstage(staged: &Path, original: &Path) {
-    if staged != original {
-        let _ = fs::remove_file(staged);
-    }
-}
 
-// RAR extraction/listing uses the vendored UnRAR source. Per its
-// license, paragraph 2 in full (also in NOTICE):
-//
-// UnRAR source code may be used in any software to handle
-// RAR archives without limitations free of charge, but cannot be
-// used to develop RAR (WinRAR) compatible archiver and to
-// re-create RAR compression algorithm, which is proprietary.
-// Distribution of modified UnRAR source code in separate form
-// or as a part of other software is permitted, provided that
-// full text of this paragraph, starting from "UnRAR source code"
-// words, is included in license, or in documentation if license
-// is not available, and in source code comments of resulting package.
-//
-// The RAR encoder (create_rar5) is an independent Rust implementation
-// and shares no code with UnRAR.
-fn rar_open(path: &Path) -> io::Result<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>> {
-    let staged = rar_stage(path)?;
-    let result = match password() {
-        Some(pw) => unrar::Archive::with_password(&staged, pw.as_bytes()).open_for_processing(),
-        None => unrar::Archive::new(&staged).open_for_processing(),
-    }
-    .map_err(io::Error::other);
-    rar_unstage(&staged, path);
-    result
-}
 
-fn rar_open_listing(path: &Path) -> io::Result<unrar::OpenArchive<unrar::List, unrar::CursorBeforeHeader>> {
-    let staged = rar_stage(path)?;
-    let result = match password() {
-        Some(pw) => unrar::Archive::with_password(&staged, pw.as_bytes()).open_for_listing(),
-        None => unrar::Archive::new(&staged).open_for_listing(),
-    }
-    .map_err(io::Error::other);
-    rar_unstage(&staged, path);
-    result
-}
 
-/// Native decoder (batches 1-7: RAR5 container/LZ/
-/// encryption/volumes/BLAKE2sp/redirection, RAR4
-/// container/LZSS/PPMd/VM filters/AES/volumes/comments)
-/// is the default; RUSTRAR_NATIVE_DECODE=0 falls back
-/// to the vendored path. SFX prefixes are located with
-/// the same validated offset scan the vendored path
-/// uses. Volume sets chain inside the decoder from the
-/// first volume's name.
+/// Native decoder (RAR5 container/LZ/encryption/
+/// volumes/BLAKE2sp/redirection, RAR4 container/LZSS/
+/// PPMd/VM filters/AES/volumes/comments) is the only
+/// RAR reading path. SFX prefixes are located with a
+/// validated offset scan. Volume sets chain inside the
+/// decoder from the first volume's name.
 fn native_format(path: &Path) -> Option<(bool, u64)> {
     let offset = rar_offset(path)?;
     if rar4_decode::is_rar4_at(path, offset) {
@@ -10963,9 +10849,6 @@ fn native_format(path: &Path) -> Option<(bool, u64)> {
     }
 }
 
-fn native_decode_applies(path: &Path) -> bool {
-    rar5_decode::enabled() && native_format(path).is_some()
-}
 
 trait NativeEntry: Clone + Send {
     fn name_bytes(&self) -> &[u8];
@@ -10982,6 +10865,11 @@ trait NativeEntry: Clone + Send {
     /// Kinds 1-3 symlink/junction, 4 hard link,
     /// 5 file copy. RAR4 entries have none.
     fn redirection(&self) -> Option<(u64, String, u64)> {
+        None
+    }
+    fn packed_size(&self) -> u64;
+    fn data_crc32(&self) -> Option<u32>;
+    fn blake2sp(&self) -> Option<[u8; 32]> {
         None
     }
 }
@@ -11006,6 +10894,9 @@ impl NativeEntry for rar5_decode::Entry {
             .as_ref()
             .map(|r| (r.kind, r.target.clone(), r.flags))
     }
+    fn packed_size(&self) -> u64 { self.packed_size }
+    fn data_crc32(&self) -> Option<u32> { self.data_crc32 }
+    fn blake2sp(&self) -> Option<[u8; 32]> { self.blake2sp }
 }
 
 impl NativeArchive for rar5_decode::Archive {
@@ -11029,6 +10920,8 @@ impl NativeEntry for rar4_decode::Entry {
     fn mtime(&self) -> Option<u32> { self.mtime }
     fn solid(&self) -> bool { self.solid }
     fn dictionary_size(&self) -> u64 { self.dictionary_size }
+    fn packed_size(&self) -> u64 { self.packed_size }
+    fn data_crc32(&self) -> Option<u32> { self.data_crc32 }
 }
 
 impl NativeArchive for rar4_decode::Archive {
@@ -11041,6 +10934,167 @@ impl NativeArchive for rar4_decode::Archive {
     }
     fn test_entry(&mut self, entry: &Self::Entry) -> io::Result<()> {
         rar4_decode::Archive::test_entry(self, entry)
+    }
+}
+
+fn rar_entry_infos_native(path: &Path) -> io::Result<Vec<EntryInfo>> {
+    let (is_rar4, offset) =
+        native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    if is_rar4 {
+        let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
+        rar_entry_infos_native_impl(path, archive)
+    } else {
+        let archive = rar5_decode::Archive::open_at_offset(path, password(), offset)?;
+        rar_entry_infos_native_impl(path, archive)
+    }
+}
+
+fn rar_entry_infos_native_impl<A: NativeArchive>(
+    path: &Path,
+    mut archive: A,
+) -> io::Result<Vec<EntryInfo>> {
+    let link_targets = rar5_link_targets(path);
+    let entry_times = rar5_entry_times(path);
+    let mut out = Vec::new();
+    loop {
+        let Some(e) = archive.next_entry()? else { break };
+        let index = out.len();
+        let name = normalize_entry_name(&decode_raw_name(e.name_bytes()));
+        let link = link_targets.get(&name).cloned().or_else(|| {
+            e.redirection().and_then(|(kind, target, _)| {
+                (kind == 4).then_some((target, true))
+            })
+        });
+        let times = entry_times.get(&name).copied();
+        let blake2 = e.blake2sp();
+        let mtime = match times {
+            Some((m, _, _)) => m,
+            None => e.mtime().map(|m| m as i64).unwrap_or(0),
+        };
+        out.push(EntryInfo {
+            index,
+            hard_link: link.as_ref().is_some_and(|(_, hard)| *hard),
+            link_target: link.map(|(target, _)| target),
+            name,
+            size: e.unpacked_size(),
+            is_dir: e.is_dir(),
+            packed: Some(e.packed_size()),
+            modified: if mtime > 0 {
+                fmt_unix_time(mtime as u64)
+            } else {
+                String::new()
+            },
+            crc: if blake2.is_some() { None } else { e.data_crc32() },
+            blake2,
+            mode: rar_full_mode(e.attributes() as u32),
+            mtime,
+            ctime: times.map(|(_, c, _)| c).unwrap_or(0),
+            atime: times.map(|(_, _, a)| a).unwrap_or(0),
+            uid: None,
+            gid: None,
+        });
+    }
+    Ok(out)
+}
+
+fn rar_hash_native(path: &Path, emit: &mut dyn FnMut(&str, [u8; 32])) -> io::Result<()> {
+    let (is_rar4, offset) =
+        native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+    if is_rar4 {
+        let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
+        rar_hash_native_impl(archive, emit)
+    } else {
+        let archive = rar5_decode::Archive::open_at_offset(path, password(), offset)?;
+        rar_hash_native_impl(archive, emit)
+    }
+}
+
+fn rar_hash_native_impl<A: NativeArchive>(
+    mut archive: A,
+    emit: &mut dyn FnMut(&str, [u8; 32]),
+) -> io::Result<()> {
+    loop {
+        let Some(e) = archive.next_entry()? else { break };
+        if e.is_dir() {
+            continue;
+        }
+        let name = normalize_entry_name(&decode_raw_name(e.name_bytes()));
+        let mut hasher = Sha256::new();
+        archive.extract_to(&e, &mut hasher)?;
+        emit(&name, hasher.finalize());
+    }
+    Ok(())
+}
+
+fn rar_copy_index_native(
+    path: &Path,
+    index: usize,
+    out: &mut dyn Write,
+) -> io::Result<u64> {
+    let link_targets = rar5_link_targets(path);
+    let mut want_index = Some(index);
+    let mut want_name: Option<String> = None;
+    for _ in 0..16 {
+        let (is_rar4, offset) =
+            native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
+        let found = if is_rar4 {
+            let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
+            rar_copy_index_native_impl(archive, &link_targets, want_index, &want_name, out)?
+        } else {
+            let archive = rar5_decode::Archive::open_at_offset(path, password(), offset)?;
+            rar_copy_index_native_impl(archive, &link_targets, want_index, &want_name, out)?
+        };
+        match found {
+            RarCopyOutcome::Copied(n) => return Ok(n),
+            RarCopyOutcome::HardLink(target) => {
+                want_name = Some(target);
+                want_index = None;
+            }
+            RarCopyOutcome::NotFound => break,
+        }
+    }
+    Err(bad(&format!("entry index {index} out of range")))
+}
+
+enum RarCopyOutcome {
+    Copied(u64),
+    HardLink(String),
+    NotFound,
+}
+
+fn rar_copy_index_native_impl<A: NativeArchive>(
+    mut archive: A,
+    link_targets: &HashMap<String, (String, bool)>,
+    want_index: Option<usize>,
+    want_name: &Option<String>,
+    out: &mut dyn Write,
+) -> io::Result<RarCopyOutcome> {
+    let mut i = 0usize;
+    loop {
+        let Some(e) = archive.next_entry()? else {
+            return Ok(RarCopyOutcome::NotFound);
+        };
+        let name = normalize_entry_name(&decode_raw_name(e.name_bytes()));
+        let mine = want_index == Some(i)
+            || want_name.as_deref() == Some(name.trim_end_matches('/'));
+        if mine {
+            if e.is_dir() {
+                return Err(bad("entry is a directory"));
+            }
+            if let Some((target, true)) = link_targets.get(&name) {
+                return Ok(RarCopyOutcome::HardLink(
+                    target.trim_end_matches('/').to_string(),
+                ));
+            }
+            if let Some((4, target, _)) = e.redirection() {
+                return Ok(RarCopyOutcome::HardLink(
+                    target.trim_end_matches('/').to_string(),
+                ));
+            }
+            return Ok(RarCopyOutcome::Copied(archive.extract_to(&e, out)?));
+        }
+        i += 1;
+        check_cancel()?;
     }
 }
 
@@ -11763,44 +11817,25 @@ where
     Ok(())
 }
 
+
 /// Returns (display lines, file count). Directories are shown but not counted.
 pub fn rar_list(path: &Path) -> io::Result<(Vec<String>, usize)> {
-    if native_decode_applies(path) {
-        return rar_list_native(path);
-    }
-    // Quick-open listing, same record extraction trusts.
-    if let Some(qo) = rar5_service::qo_entries(path) {
-        let mut out = Vec::new();
-        let mut files = 0;
-        for e in &qo {
-            if e.is_dir {
-                out.push(format!("{:>12}  {}/", 0, sanitize_display(e.name.trim_end_matches('/'))));
-            } else {
-                files += 1;
-                out.push(format!("{:>12}  {}", e.size, sanitize_display(&e.name)));
-            }
-        }
-        if !out.is_empty() {
-            return Ok((out, files));
-        }
-    }
-    let archive = rar_open_listing(path)?;
-    let mut out = Vec::new();
-    let mut files = 0;
-    for e in archive {
-        let e = match e { Ok(e) => e, Err(_) if !out.is_empty() => break, Err(e) => return Err(io::Error::other(e)) };
-        let name = decode_raw_name(&os_bytes(e.filename.as_os_str()));
-        if e.is_directory() {
-            out.push(format!("{:>12}  {name}/", 0));
-        } else {
-            files += 1;
-            out.push(format!("{:>12}  {name}", e.unpacked_size));
-        }
-    }
-    if out.is_empty() {
-        return Err(bad("no entries found (corrupt or empty RAR archive)"));
-    }
-    Ok((out, files))
+    rar_list_native(path)
+}
+
+fn rar_extract(
+    path: &Path,
+    dest: &Path,
+    keep_paths: bool,
+    stats: &mut Stats,
+    dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
+    seen_targets: &mut HashSet<u64>,
+) -> io::Result<()> {
+    rar_extract_native(path, dest, keep_paths, stats, dir_modes, seen_targets)
+}
+
+fn rar_test(path: &Path) -> io::Result<usize> {
+    rar_test_native(path)
 }
 
 fn rar_mode(attr: u32) -> u32 {
@@ -11823,460 +11858,12 @@ fn rar_full_mode(attr: u32) -> u32 {
     rar_mode(attr)
 }
 
-/// Reopen a RAR archive and skip `n` headers, to resume after a failed entry.
-fn rar_reopen_skip(
-    path: &Path,
-    n: usize,
-) -> io::Result<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>> {
-    let mut archive = rar_open(path)?;
-    for _ in 0..n {
-        match archive.read_header().map_err(io::Error::other)? {
-            Some(header) => archive = header.skip().map_err(io::Error::other)?,
-            None => return rar_open(path),
-        }
-    }
-    Ok(archive)
-}
 
-type RarProcessArchive =
-    unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>;
-type RarFileHeader =
-    unrar::OpenArchive<unrar::Process, unrar::CursorBeforeFile>;
 
-/// Stream one RAR entry to `out` without loading it into RAM.
-/// UnRAR's extract_to takes a path through its narrow-char API, which
-/// truncates Persian/emoji names, so the entry is extracted to a
-/// unique ASCII temp file inside a fresh temp directory and then
-/// copied out in chunks (cancel-aware); the caller owns the real
-/// (possibly Persian) destination name. The temp dir is always
-/// removed. Cancellation is checked before/after the UnRAR call and
-/// between copy chunks; the UnRAR call itself is not interruptible.
-fn rar_stream_entry(
-    header: RarFileHeader,
-    out: &mut dyn Write,
-) -> io::Result<(u64, RarProcessArchive)> {
-    let (dir, tmp, next) = rar_extract_to_temp(header)?;
-    let result = (|| -> io::Result<u64> {
-        let mut f = File::open(&tmp)?;
-        copy_cancel(&mut f, out)
-    })();
-    let _ = fs::remove_dir_all(&dir);
-    Ok((result?, next))
-}
 
-/// Extract one RAR entry to a unique ASCII temp file; returns
-/// (temp dir, temp file, archive positioned at the next header).
-/// Caller must remove the temp dir.
-fn rar_extract_to_temp(
-    header: RarFileHeader,
-) -> io::Result<(PathBuf, PathBuf, RarProcessArchive)> {
-    check_cancel()?;
-    let dir = unique_temp_dir("rustrar-rar-entry")?;
-    let tmp = dir.join("entry.bin");
-    match header.extract_to(&tmp) {
-        Ok(next) => {
-            if let Err(e) = check_cancel() {
-                let _ = fs::remove_dir_all(&dir);
-                return Err(e);
-            }
-            Ok((dir, tmp, next))
-        }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&dir);
-            Err(io::Error::other(e))
-        }
-    }
-}
 
-/// Read a small RAR entry (symlink target) into RAM with a hard cap,
-/// via the same temp-file streaming path. Errors if it exceeds `cap`.
-fn rar_read_entry_capped(
-    header: RarFileHeader,
-    cap: u64,
-) -> io::Result<(Vec<u8>, RarProcessArchive)> {
-    struct CapWriter {
-        buf: Vec<u8>,
-        cap: u64,
-    }
-    impl Write for CapWriter {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            if self.buf.len() as u64 + data.len() as u64 > self.cap {
-                return Err(bad(&format!(
-                    "RAR entry too large to load into memory (cap {} bytes)",
-                    self.cap
-                )));
-            }
-            self.buf.extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = CapWriter { buf: Vec::new(), cap };
-    let (_n, next) = rar_stream_entry(header, &mut writer)?;
-    Ok((writer.buf, next))
-}
 
-fn rar_extract(
-    path: &Path,
-    dest: &Path,
-    keep_paths: bool,
-    stats: &mut Stats,
-    dir_modes: &mut Vec<(PathBuf, u32, i64, i64, i64)>,
-    seen_targets: &mut HashSet<u64>,
-) -> io::Result<()> {
-    if native_decode_applies(path) {
-        return rar_extract_native(path, dest, keep_paths, stats, dir_modes, seen_targets);
-    }
-    let (link_targets, entry_times) = rar5_scan_metadata(path);
-    // Option so cancel/break paths that abandon the handle still
-    // type-check: each iteration takes it, branches put the next back.
-    let mut archive = Some(rar_open(path)?);
-    let mut index = 0usize;
-    let mut seen_any = false;
-    let mut cancel_err: Option<io::Error> = None;
-    let mut deferred_hard_links: Vec<(String, String)> = Vec::new();
-    let mes_v = mes_active();
-    'entries: loop {
-        check_cancel()?;
-        let header = match archive.take().expect("archive handle").read_header() {
-            Ok(Some(h)) => h,
-            Ok(None) => break,
-            Err(e) => {
-                stats.fail("archive header", &io::Error::other(e));
-                break;
-            }
-        };
-        seen_any = true;
-        let entry = header.entry();
-        // ASCII fast path: one allocation instead of clone +
-        // bytes + decode + normalize (four) per entry.
-        let raw_name = entry.filename.to_string_lossy();
-        let name = if raw_name.is_ascii() && !raw_name.contains('\\') {
-            raw_name.into_owned()
-        } else {
-            normalize_entry_name(&decode_raw_name(&os_bytes(entry.filename.as_os_str())))
-        };
-        let is_dir = entry.is_directory();
-        let unpacked_size = entry.unpacked_size;
-        let mode = rar_mode(entry.file_attr);
-        let full_mode = rar_full_mode(entry.file_attr);
-        // The RAR5 time record is authoritative when present
-        // (no mtime there = -tsm- omitted it); UnRAR only exposes
-        // the DOS mtime.
-        let (mtime, ctime, atime, precise_times) = match entry_times.get(&name) {
-            Some(&(m, c, a)) => (m, c, a, true),
-            None => (
-                dos_to_unix(
-                    (entry.file_time & 0xffff) as u16,
-                    (entry.file_time >> 16) as u16,
-                ),
-                0,
-                0,
-                false,
-            ),
-        };
-        let link_entry = link_targets.get(&name);
-        // Direct-extract target computed once (was target_for
-        // twice per file: condition + unwrap).
-        let direct_target = if !is_dir
-            && !link_entry.is_some_and(|(_, hard)| *hard)
-            && full_mode & 0o170000 != 0o120000
-        {
-            target_for(dest, &name, keep_paths, false)
-                .ok()
-                .filter(|t| t.to_string_lossy().is_ascii())
-        } else {
-            None
-        };
-        if mes_v && !is_dir && entry.is_encrypted() {
-            // -mes: skip encrypted entries instead of failing.
-            println!("skipping encrypted entry {name}");
-            stats.skipped += 1;
-            match header.skip() {
-                Ok(a) => archive = Some(a),
-                Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
-            }
-        } else if is_dir {
-            let result = (|| -> io::Result<()> {
-                let target = target_for(dest, &name, keep_paths, true)?;
-                fs::create_dir_all(&target)?;
-                if target != dest {
-                    dir_modes.push((target, mode, mtime, ctime, atime));
-                }
-                Ok(())
-            })();
-            match result {
-                Ok(()) => stats.ok += 1,
-                Err(e) => stats.fail(&name, &e),
-            }
-            match header.skip() {
-                Ok(a) => archive = Some(a),
-                Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
-            }
-        } else if link_entry.is_some_and(|(_, hard)| *hard) {
-            // Hard-link entry (RAR5 redirection type 4): recreate
-            // the link to the already-extracted source entry; the
-            // stored data area is empty, so just skip it.
-            let link = link_entry.map(|(t, _)| t.clone()).unwrap_or_default();
-            match header.skip() {
-                Ok(a) => archive = Some(a),
-                Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
-            }
-            if ol_mode().as_deref() != Some("skip")
-                && !hard_link_source_ready(dest, &link, keep_paths)
-            {
-                deferred_hard_links.push((name.clone(), link));
-            } else {
-                let result = (|| -> io::Result<bool> {
-                    let target = target_for(dest, &name, keep_paths, false)?;
-                    if !claim_target(seen_targets, &target, &name) {
-                        return Ok(false);
-                    }
-                    finish_hard_link_extract(dest, &target, &link, &name, keep_paths)
-                })();
-                match result {
-                    Ok(true) => stats.ok += 1,
-                    Ok(false) => stats.skipped += 1,
-                    Err(e) => stats.fail(&name, &e),
-                }
-            }
-        } else if full_mode & 0o170000 == 0o120000 {
-            // Symlink entry: target from the RAR5 redirection record,
-            // or the stored bytes (small, hard-capped; a huge stored
-            // "symlink" is never loaded into RAM).
-            const SYMLINK_CAP: u64 = 64 * 1024;
-            let known_link = link_entry.map(|(t, _)| t.clone());
-            let stored: io::Result<Option<Vec<u8>>> = if known_link.is_some() {
-                match header.skip() {
-                    Ok(a) => { archive = Some(a); Ok(None) }
-                    Err(e) => Err(io::Error::other(e)),
-                }
-            } else if unpacked_size > SYMLINK_CAP {
-                println!("skipping oversized symlink {name} ({unpacked_size} bytes)");
-                match header.skip() {
-                    Ok(a) => { archive = Some(a); Ok(None) }
-                    Err(e) => Err(io::Error::other(e)),
-                }
-            } else {
-                match rar_read_entry_capped(header, SYMLINK_CAP) {
-                    Ok((bytes, next)) => { archive = Some(next); Ok(Some(bytes)) }
-                    Err(e) => Err(e),
-                }
-            };
-            match stored {
-                Ok(stored_bytes) => {
-                    let result = (|| -> io::Result<bool> {
-                        let link = match (known_link, stored_bytes) {
-                            (Some(link), _) => link,
-                            (None, Some(bytes)) => {
-                                String::from_utf8_lossy(&bytes).into_owned()
-                            }
-                            (None, None) => return Ok(false), // oversized, warned
-                        };
-                        // RAR links extract by default; -ol- skips
-                        // them, -ola allows absolute targets.
-                        if !extract_links_allowed(true) {
-                            println!("skipping link {name}");
-                            return Ok(false);
-                        }
-                        let target = target_for(dest, &name, keep_paths, false)?;
-                        if !claim_target(seen_targets, &target, &name) {
-                            return Ok(false);
-                        }
-                        finish_link_extract(dest, &target, &link, &name)
-                    })();
-                    match result {
-                        Ok(true) => stats.ok += 1,
-                        Ok(false) => stats.skipped += 1,
-                        Err(e) => stats.fail(&name, &e),
-                    }
-                }
-                Err(e) => {
-                    if cancel_requested() {
-                        cancel_err = Some(e);
-                        break 'entries;
-                    }
-                    stats.fail(&name, &e);
-                    match rar_reopen_skip(path, index + 1) {
-                        Ok(a) => archive = Some(a),
-                        Err(_) => break,
-                    }
-                }
-            }
-        } else if direct_target.is_some() {
-            // Direct extract: temp file + copy per entry dominated
-            // small-file extraction. ASCII targets go straight
-            // through UnRAR; non-ASCII keeps the temp path below.
-            let target = direct_target.unwrap();
-            if !claim_target(seen_targets, &target, &name) {
-                match header.skip() {
-                    Ok(a) => archive = Some(a),
-                    Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
-                }
-                stats.skipped += 1;
-            } else {
-                // target_for already ran ensure_no_symlink_escape;
-                // resolve only removes/renames the final component.
-                match resolve_target(&target) {
-                    Ok(Some(target)) => match header.extract_to(&target) {
-                        Ok(next) => {
-                            archive = Some(next);
-                            apply_mode(&target, mode);
-                            // UnRAR already set the DOS mtime on
-                            // its own handle; reopening every file
-                            // only matters for precise RAR5 times.
-                            if precise_times {
-                                apply_entry_times(&target, mtime, ctime, atime);
-                            }
-                            println!("{}", target.display());
-                            stats.ok += 1;
-                        }
-                        Err(e) => {
-                            remove_partial(&target);
-                            stats.fail(&name, &io::Error::other(e));
-                            match rar_reopen_skip(path, index + 1) {
-                                Ok(a) => archive = Some(a),
-                                Err(_) => break,
-                            }
-                        }
-                    },
-                    Ok(None) => {
-                        match header.skip() {
-                            Ok(a) => archive = Some(a),
-                            Err(e) => { stats.fail(&name, &io::Error::other(e)); break; }
-                        }
-                        stats.skipped += 1;
-                    }
-                    Err(e) => {
-                        stats.fail(&name, &e);
-                        match header.skip() {
-                            Ok(a) => archive = Some(a),
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-        } else {
-            // Stream via a unique ASCII temp file: extract_to passes
-            // the target path through UnRAR's narrow-char API, which
-            // truncates Persian/emoji filenames, and header.read()
-            // would load the whole entry into RAM. The temp file is
-            // copied to the real (Persian-safe) target in chunks;
-            // resolving the target only after a successful extraction
-            // keeps an existing file intact when the entry is broken.
-            match rar_extract_to_temp(header) {
-                Ok((tmp_dir, tmp_file, next)) => {
-                    archive = Some(next);
-                    let result = (|| -> io::Result<bool> {
-                        let target = target_for(dest, &name, keep_paths, false)?;
-                        if !claim_target(seen_targets, &target, &name) {
-                            return Ok(false);
-                        }
-                        let Some(target) = resolve_target(&target)? else {
-                            return Ok(false);
-                        };
-                        let mut out = create_new_file(&target)?;
-                        let mut src = File::open(&tmp_file)?;
-                        if let Err(err) = copy_cancel(&mut src, &mut out) {
-                            drop(out);
-                            remove_partial(&target);
-                            return Err(err);
-                        }
-                        drop(out);
-                        apply_mode(&target, mode);
-                        apply_entry_times(&target, mtime, ctime, atime);
-                        println!("{}", target.display());
-                        Ok(true)
-                    })();
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    match result {
-                        Ok(true) => stats.ok += 1,
-                        Ok(false) => stats.skipped += 1,
-                        Err(e) => {
-                            if cancel_requested() {
-                                cancel_err = Some(e);
-                                break 'entries;
-                            }
-                            stats.fail(&name, &e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    if cancel_requested() {
-                        cancel_err = Some(e);
-                        break 'entries;
-                    }
-                    stats.fail(&name, &e);
-                    // resume after this entry if possible
-                    match rar_reopen_skip(path, index + 1) {
-                        Ok(a) => archive = Some(a),
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        index += 1;
-    }
-    if let Some(e) = cancel_err {
-        return Err(e);
-    }
-    if !seen_any && stats.failed == 0 {
-        return Err(bad("no entries found (corrupt or empty RAR archive)"));
-    }
-    retry_deferred_hard_links(dest, keep_paths, deferred_hard_links, seen_targets, stats);
-    if let Err(e) = rar_check_complete(path) {
-        stats.fail("archive", &e);
-    }
-    Ok(())
-}
 
-fn rar_test(path: &Path) -> io::Result<usize> {
-    if native_decode_applies(path) {
-        return rar_test_native(path);
-    }
-    rar_check_complete(path)?;
-    let mut archive = rar_open(path)?;
-    let mut files = 0;
-    let mut seen_any = false;
-    let mut stats = Stats::default();
-    let mut index = 0usize;
-    loop {
-        check_cancel()?;
-        let header = match archive.read_header() {
-            Ok(Some(h)) => h,
-            Ok(None) => break,
-            Err(e) => {
-                stats.fail("archive header", &io::Error::other(e));
-                break;
-            }
-        };
-        seen_any = true;
-        let is_dir = header.entry().is_directory();
-        let name = header.entry().filename.to_string_lossy().into_owned();
-        match header.test() {
-            Ok(next) => {
-                archive = next;
-                if !is_dir { files += 1; }
-                stats.ok += 1;
-            }
-            Err(e) => {
-                stats.fail(&name, &io::Error::other(e));
-                match rar_reopen_skip(path, index + 1) {
-                    Ok(a) => archive = a,
-                    Err(_) => break,
-                }
-            }
-        }
-        index += 1;
-    }
-    if !seen_any && stats.failed == 0 {
-        return Err(bad("no entries found (corrupt or empty RAR archive)"));
-    }
-    stats.finish("test")?;
-    Ok(files)
-}
 
 fn info(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
@@ -13991,24 +13578,7 @@ pub fn hash_archive(path: &Path) -> io::Result<()> {
             }
         }
         Format::Rar => {
-            let mut archive = rar_open(path)?;
-            loop {
-                let header = match archive.read_header().map_err(io::Error::other)? {
-                    Some(h) => h,
-                    None => break,
-                };
-                let name = normalize_entry_name(&decode_raw_name(&os_bytes(header.entry().filename.as_os_str())));
-                let is_dir = header.entry().is_directory();
-                if is_dir {
-                    archive = header.skip().map_err(io::Error::other)?;
-                } else {
-                    // Streamed via temp file; never the whole entry in RAM.
-                    let mut hasher = Sha256::new();
-                    let (_n, next) = rar_stream_entry(header, &mut hasher)?;
-                    emit(&name, hasher.finalize());
-                    archive = next;
-                }
-            }
+            rar_hash_native(path, &mut emit)?;
         }
         Format::SevenZ => {
             validate_7z_header(path)?;
@@ -16018,47 +15588,7 @@ pub fn copy_entry_by_index(
             }
             Err(bad(&format!("entry index {index} out of range")))
         }
-        Format::Rar => {
-            // Hard-link entries store no data: resolve to the target
-            // entry (chains included, bounded) and stream that.
-            let link_targets = rar5_link_targets(path);
-            let mut want_index = Some(index);
-            let mut want_name: Option<String> = None;
-            for _ in 0..16 {
-                let mut archive = rar_open(path)?;
-                let mut i = 0usize;
-                let mut resolved = false;
-                loop {
-                    let header = match archive.read_header().map_err(io::Error::other)? {
-                        Some(h) => h,
-                        None => break,
-                    };
-                    let name = normalize_entry_name(&decode_raw_name(&os_bytes(header.entry().filename.as_os_str())));
-                    let mine = want_index == Some(i)
-                        || want_name.as_deref() == Some(name.trim_end_matches('/'));
-                    if mine {
-                        if header.entry().is_directory() {
-                            return Err(bad("entry is a directory"));
-                        }
-                        if let Some((target, true)) = link_targets.get(&name) {
-                            want_name = Some(target.trim_end_matches('/').to_string());
-                            want_index = None;
-                            resolved = true;
-                            break;
-                        }
-                        let (n, _next) = rar_stream_entry(header, out)?;
-                        return Ok(n);
-                    }
-                    archive = header.skip().map_err(io::Error::other)?;
-                    i += 1;
-                    check_cancel()?;
-                }
-                if !resolved {
-                    break;
-                }
-            }
-            Err(bad(&format!("entry index {index} out of range")))
-        }
+        Format::Rar => rar_copy_index_native(path, index, out),
         Format::SevenZ => {
             validate_7z_header(path)?;
             let mut reader = sevenz_open(path)?;
@@ -17962,8 +17492,8 @@ fn rar5_link_targets(path: &Path) -> HashMap<String, (String, bool)> {
 
 /// -tsc/-tsa: entry name -> (mtime, ctime, atime) from RAR5
 /// extra-area time records (type 3), unix seconds, 0 = not stored.
-/// UnRAR's header API only exposes the DOS mtime, so the records
-/// are parsed directly, like the redirection records above.
+/// The records are parsed directly, like the redirection
+/// records above.
 fn rar5_entry_times(path: &Path) -> HashMap<String, (i64, i64, i64)> {
     let mut out = HashMap::new();
     let Ok(mut f) = File::open(path) else { return out };
@@ -19768,7 +19298,7 @@ fn file_crc32(path: &Path) -> io::Result<u32> {
 
 /// The volume set for rv: existing split parts, or the single archive.
 /// RAR part sets (name.part1.rar, name.part2.rar, ...) are collected
-/// here too: volume_parts() leaves them to UnRAR, but parity needs
+/// here too: volume_parts() leaves them to the decoder, but parity needs
 /// every part as a plain file.
 fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
     if let Some((_base, parts)) = volume_parts(path) {
@@ -21932,7 +21462,7 @@ mod tests {
     fn rar5_blake_qo_rr_end_to_end() {
         // -htb + -qo + -rr10 on create: BLAKE2sp hash extra (no
         // CRC field), native QO + RR service blocks, listing from
-        // quick-open, UnRAR verifies the hash on test/extract,
+        // quick-open, the native decoder verifies the hash on test/extract,
         // corruption fails test and native RR repair restores it.
         let dir = unique_temp_dir("rustrar-blake-qo-rr-test").unwrap();
         let payload: Vec<u8> = (0..80_000u32).map(|i| ((i * 17 + i / 11) % 253) as u8).collect();

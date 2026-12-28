@@ -55,8 +55,7 @@
 //! past the entry check. Every such assumption is
 //! marked ORACLE-CONFIRM at its site.
 //!
-//! Wiring: default extraction path;
-//! `RUSTRAR_NATIVE_DECODE=0` falls back to the vendored path.
+//! Wiring: the only RAR4 extraction path.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
