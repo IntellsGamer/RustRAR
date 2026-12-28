@@ -174,8 +174,16 @@ const FILTER_MAX_BLOCK: usize = 0x40_0000;
 
 /// Inverse of the decoder delta transform: emit channel planes
 /// where each byte is (previous output in channel - output).
+#[cfg(test)]
 fn delta_encode(data: &[u8], channels: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
+    delta_encode_into(data, channels, &mut out);
+    out
+}
+
+fn delta_encode_into(data: &[u8], channels: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(data.len());
     for channel in 0..channels {
         let mut prev = 0u8;
         let mut pos = channel;
@@ -185,7 +193,6 @@ fn delta_encode(data: &[u8], channels: usize) -> Vec<u8> {
             pos += channels;
         }
     }
-    out
 }
 
 /// Decoder E8/E8E9 transform of one address value, from the
@@ -206,8 +213,16 @@ fn e8_decode_value(a: u32, pos: u32) -> u32 {
 /// across call sites. `offset` is the file offset of `data[0]`;
 /// the decoder position is (cur + offset) mod 2^24 where cur is
 /// the position after the opcode byte.
+#[cfg(test)]
 fn e8_encode(data: &[u8], offset: u64, extended: bool) -> Vec<u8> {
-    let mut out = data.to_vec();
+    let mut out = Vec::new();
+    e8_encode_into(data, offset, extended, &mut out);
+    out
+}
+
+fn e8_encode_into(data: &[u8], offset: u64, extended: bool, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(data);
     let mut cur = 0usize;
     while cur + 4 < out.len() {
         let byte = out[cur];
@@ -232,14 +247,21 @@ fn e8_encode(data: &[u8], offset: u64, extended: bool) -> Vec<u8> {
             cur += 4;
         }
     }
-    out
 }
 
 /// Inverse ARM transform: the decoder subtracts
 /// floor((offset + p) / 4) from the 24-bit branch value, so the
 /// encoder adds it, turning relative branches absolute.
+#[cfg(test)]
 fn arm_encode(data: &[u8], offset: u64) -> Vec<u8> {
-    let mut out = data.to_vec();
+    let mut out = Vec::new();
+    arm_encode_into(data, offset, &mut out);
+    out
+}
+
+fn arm_encode_into(data: &[u8], offset: u64, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(data);
     let mut p = 0usize;
     while p + 3 < out.len() {
         if out[p + 3] == 0xEB {
@@ -250,7 +272,6 @@ fn arm_encode(data: &[u8], offset: u64) -> Vec<u8> {
         }
         p += 4;
     }
-    out
 }
 
 #[cfg(test)]
@@ -280,21 +301,40 @@ fn estimate_bits(data: &[u8]) -> f64 {
             bits -= f as f64 * p.log2();
         }
     }
-    // Repeated 4-gram bonus via a fixed open-address table
-    // (HashSet allocation per candidate dominated filter judging).
-    let mut seen = vec![0u32; 1 << 16];
-    let mut i = 0usize;
-    while i + 4 <= data.len() {
-        let gram = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
-        let slot = (gram.wrapping_mul(0x9E3779B1) >> 16) as usize & 0xFFFF;
-        if seen[slot] == gram.wrapping_add(1) {
-            bits -= 16.0;
-            i += 4;
-        } else {
-            seen[slot] = gram.wrapping_add(1);
-            i += 1;
-        }
+    // Repeated 4-gram bonus via a fixed open-address table.
+    // The table is thread-local scratch, reset by clearing only
+    // touched slots: allocating and zeroing 256 KiB per estimate
+    // (11 estimates per 64 KiB segment) was gigabytes of memset
+    // on the large corpus. Scores are identical either way.
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<u32>> =
+            std::cell::RefCell::new(Vec::new());
     }
+    SEEN.with(|cell| {
+        let mut seen = cell.borrow_mut();
+        if seen.len() < 1 << 16 {
+            seen.resize(1 << 16, 0);
+        }
+        let mut touched: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i + 4 <= data.len() {
+            let gram = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+            let slot = (gram.wrapping_mul(0x9E3779B1) >> 16) as usize & 0xFFFF;
+            if seen[slot] == gram.wrapping_add(1) {
+                bits -= 16.0;
+                i += 4;
+            } else {
+                if seen[slot] == 0 {
+                    touched.push(slot);
+                }
+                seen[slot] = gram.wrapping_add(1);
+                i += 1;
+            }
+        }
+        for slot in touched {
+            seen[slot] = 0;
+        }
+    });
     bits
 }
 
@@ -302,44 +342,65 @@ fn estimate_bits(data: &[u8]) -> f64 {
 /// bytes when a candidate clearly beats the plain segment.
 /// Sample gate first: full judging scans the segment ~11 times
 /// (plain + every delta channel), which dominated large-file
-/// archiving when no filter ever won. A 64 KiB sample decides
-/// whether the full judge is worth running; the full judge
-/// still makes the final call, so winners are unchanged when
-/// the sample shows a clear win.
+/// archiving when no filter ever won. Segments are 64 KiB, so
+/// the gate samples the first 16 KiB; filter territory (exe,
+/// PCM) is homogeneous at that scale and passes, text/random
+/// fails the gate at a quarter of the full-judge cost. The full
+/// judge still makes the final call on gated segments.
 fn judge_segment(data: &[u8], offset: u64) -> Option<(FilterKind, Vec<u8>)> {
     if data.len() < FILTER_MIN_SEGMENT {
         return None;
     }
-    if data.len() > 64 * 1024 {
-        let sample = &data[..64 * 1024];
-        if judge_segment_full(sample, offset).is_none() {
-            return None;
+    let sample = &data[..16 * 1024];
+    let (kind, _) = judge_segment_full(sample, offset)?;
+    // Full segment: evaluate only the sample winner against
+    // plain instead of all 11 candidates again. Filter
+    // territory is homogeneous at 64 KiB scale, so the sample
+    // winner is the segment winner; the 2% clear-win gate
+    // still protects against a sample that misled.
+    let plain = estimate_bits(data);
+    let mut transformed = Vec::with_capacity(data.len());
+    match kind {
+        FilterKind::Delta(channels) => {
+            delta_encode_into(data, channels as usize, &mut transformed)
         }
+        FilterKind::E8 => e8_encode_into(data, offset, false, &mut transformed),
+        FilterKind::E8E9 => e8_encode_into(data, offset, true, &mut transformed),
+        FilterKind::Arm => arm_encode_into(data, offset, &mut transformed),
     }
-    judge_segment_full(data, offset)
+    if estimate_bits(&transformed) < plain * 0.98 {
+        Some((kind, transformed))
+    } else {
+        None
+    }
 }
 
 fn judge_segment_full(data: &[u8], offset: u64) -> Option<(FilterKind, Vec<u8>)> {
     let plain = estimate_bits(data);
     let mut best: Option<(f64, FilterKind, Vec<u8>)> = None;
-    let mut consider = |kind: FilterKind, transformed: Vec<u8>| {
-        let score = estimate_bits(&transformed);
+    // One reused candidate buffer; the winner swaps out.
+    let mut candidate: Vec<u8> = Vec::with_capacity(data.len());
+    let mut consider = |kind: FilterKind, candidate: &mut Vec<u8>| {
+        let score = estimate_bits(candidate);
         if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
-            best = Some((score, kind, transformed));
+            let taken = std::mem::take(candidate);
+            if let Some((_, _, old)) = best.replace((score, kind, taken)) {
+                *candidate = old;
+            }
         }
     };
     for channels in [1u8, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
-        consider(
-            FilterKind::Delta(channels),
-            delta_encode(data, channels as usize),
-        );
+        delta_encode_into(data, channels as usize, &mut candidate);
+        consider(FilterKind::Delta(channels), &mut candidate);
     }
     let e8_count = data.iter().filter(|&&b| b == 0xE8).count();
     let e9_count = data.iter().filter(|&&b| b == 0xE9).count();
     if e8_count >= 16 && e8_count * 256 >= data.len() {
-        consider(FilterKind::E8, e8_encode(data, offset, false));
+        e8_encode_into(data, offset, false, &mut candidate);
+        consider(FilterKind::E8, &mut candidate);
         if e9_count >= 8 {
-            consider(FilterKind::E8E9, e8_encode(data, offset, true));
+            e8_encode_into(data, offset, true, &mut candidate);
+            consider(FilterKind::E8E9, &mut candidate);
         }
     }
     let arm_count = data
@@ -347,7 +408,8 @@ fn judge_segment_full(data: &[u8], offset: u64) -> Option<(FilterKind, Vec<u8>)>
         .filter(|word| word[3] == 0xEB)
         .count();
     if arm_count >= 16 && arm_count * 1024 >= data.len() {
-        consider(FilterKind::Arm, arm_encode(data, offset));
+        arm_encode_into(data, offset, &mut candidate);
+        consider(FilterKind::Arm, &mut candidate);
     }
     match best {
         // Require a clear estimated win; the trial encode makes
@@ -390,13 +452,14 @@ fn filter_plan(chunk: &[u8], file_offset: u64) -> Option<(Vec<u8>, Vec<FilterSeg
         let mut segments: Vec<FilterSegment> = Vec::new();
         for (start, len, kind, bytes) in judged {
             transformed[start..start + len].copy_from_slice(&bytes);
-            // Merge adjacent same-kind segments into one record.
-            match segments.last_mut() {
-                Some(last) if last.kind == kind && last.start + last.len == start => {
-                    last.len += len;
-                }
-                _ => segments.push(FilterSegment { start, len, kind }),
-            }
+            // Never merge adjacent same-kind segments into one
+            // record: each segment was transformed independently.
+            // A merged delta record would make the decoder lay
+            // out channel planes over the whole merged length
+            // instead of per segment (CRC failures on prog.exe /
+            // tone.wav at Best), and a merged E8 record changes
+            // the opcode scan state at the segment boundary.
+            segments.push(FilterSegment { start, len, kind });
         }
         Some((transformed, segments))
     }
@@ -956,11 +1019,11 @@ fn history_cap(method: u64, window: usize) -> usize {
 /// a quarter of the block length (plus the fast-method floor).
 fn history_index_cap(method: u64, data_len: usize) -> usize {
     let base = match method {
-        // 1M re-insertions per block cost more time than the
-        // sampled-alignment size loss; 256k over 8 MiB is
-        // step 32, repeat-dist still exact.
-        5 => 256 * 1024,
-        4 => 128 * 1024,
+        // Re-insertions per block/chunk cost more time than
+        // the sampled-alignment size loss; 128k over 8 MiB is
+        // step 64, repeat-dist still exact.
+        5 => 128 * 1024,
+        4 => 64 * 1024,
         _ => HISTORY_INDEX_CAP,
     };
     if method >= 4 {
@@ -1194,14 +1257,16 @@ impl<'a> MatchFinder<'a> {
                     if self.nice_len >= 128 {
                         // Price parse ranks the found match; walking
                         // 1024 deep past a decent match was the
-                        // dominant Best cost on text (best len 4-15
-                        // never shrank the budget).
+                        // dominant Best cost on text. Candidates
+                        // arrive newest-first (cheapest distance
+                        // first), so a longer match hundreds of
+                        // candidates back rarely wins on bits.
                         if len >= 16 {
-                            limit = limit.min(128);
+                            limit = limit.min(96);
                         } else if len >= 8 {
-                            limit = limit.min(256);
+                            limit = limit.min(128);
                         } else if len >= 4 {
-                            limit = limit.min(512);
+                            limit = limit.min(192);
                         }
                     } else if len >= 8 {
                         limit = limit.min(64);
@@ -1215,6 +1280,14 @@ impl<'a> MatchFinder<'a> {
             }
             candidate = self.prev[self.prev_index(cand)];
             chain += 1;
+            // Best: if hundreds of newest candidates produced
+            // only a short match, older ones are farther and
+            // pricier; the walk is the cost, not the match.
+            if self.nice_len >= 128
+                && ((chain >= 160 && best.0 < 4) || (chain >= 256 && best.0 < 8))
+            {
+                break;
+            }
         }
         if best.0 > 0 {
             // Cap so encoder_len (len - bonus) fits the length slots.
@@ -1245,10 +1318,20 @@ fn match_length(data: Seg, cand: usize, pos: usize, max_len: usize) -> usize {
 /// Match length at an exact distance (repeat-distance candidate),
 /// capped at what a length slot can express.
 fn match_len_at(segment: Seg, pos: usize, dist: usize, end: usize) -> usize {
+    match_len_at_capped(segment, pos, dist, end, MAX_MATCH)
+}
+
+fn match_len_at_capped(
+    segment: Seg,
+    pos: usize,
+    dist: usize,
+    end: usize,
+    cap: usize,
+) -> usize {
     if dist == 0 || dist > pos {
         return 0;
     }
-    let max_len = (end - pos).min(MAX_MATCH);
+    let max_len = (end - pos).min(cap);
     match_length(segment, pos - dist, pos, max_len)
 }
 
@@ -1297,11 +1380,11 @@ struct ParseAction {
     last_len: usize,
 }
 
-fn hash3(segment: Seg, pos: usize) -> usize {
+fn hash3(segment: Seg, pos: usize, bits: u32) -> usize {
     let v = segment.byte(pos) as u32
         | (segment.byte(pos + 1) as u32) << 8
         | (segment.byte(pos + 2) as u32) << 16;
-    ((v.wrapping_mul(0x9E3779B1)) >> 17) as usize & 0x7FFF
+    ((v.wrapping_mul(0x9E3779B1)) >> (32 - bits)) as usize & ((1usize << bits) - 1)
 }
 
 /// Candidate actions at `pos`: literal, new match, short
@@ -1350,9 +1433,9 @@ fn parse_candidates(
         // length-3 match. The most recent exact 3-byte
         // candidate is the cheapest distance; price decides
         // whether it beats three literals.
-        let mut candidate = head3[hash3(segment, pos)];
+        let mut candidate = head3[hash3(segment, pos, head3.len().trailing_zeros())];
         let mut walked = 0;
-        while candidate >= 0 && walked < 64 {
+        while candidate >= 0 && walked < 16 {
             let cand = candidate as usize;
             if cand < pos
                 && pos - cand <= window
@@ -1383,7 +1466,7 @@ fn parse_candidates(
         && old_dist[0] > 0
         && old_dist[0] <= window
         && pos + last_len <= end
-        && match_len_at(segment, pos, old_dist[0], end) >= last_len
+        && match_len_at_capped(segment, pos, old_dist[0], end, last_len) >= last_len
     {
         push(ParseAction {
             token: Token::RepeatLast,
@@ -1400,7 +1483,12 @@ fn parse_candidates(
         if segment.byte(pos - rdist) != segment.byte(pos) {
             continue;
         }
-        let rlen = match_len_at(segment, pos, rdist, end);
+        // Cap the walk: a repeat token can simply fire again
+        // at the cap, so walking thousands of bytes to prove
+        // the full length buys one token at most. The cap
+        // still exceeds the new match so ranking is honest.
+        let cap = (len + 2).clamp(512, MAX_MATCH);
+        let rlen = match_len_at_capped(segment, pos, rdist, end, cap);
         if rlen >= 3 {
             let mut next_old = old_dist;
             next_old.copy_within(0..index, 1);
@@ -1450,7 +1538,10 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
         history_index_cap(5, segment.data.len()),
         head,
     );
-    let mut head3 = vec![-1i32; 1 << 15];
+    // Sized to the block: a fixed 512 KiB table memset per
+    // small file dominated many-file Best archiving.
+    let head3_bits = if segment.data.len() >= 256 * 1024 { 17 } else { 15 };
+    let mut head3 = vec![-1i32; 1usize << head3_bits];
     let mut prev3 = vec![-1i32; segment.len()];
     let lit_costs = literal_costs(segment.data);
     macro_rules! insert_pos {
@@ -1458,14 +1549,17 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
             let p = $pos;
             finder.insert(p);
             if p + 2 < end {
-                let h = hash3(segment, p);
+                let h = hash3(segment, p, head3_bits);
                 prev3[p] = head3[h];
                 head3[h] = p as i32;
             }
         }};
     }
+    // History goes into the 4-byte finder only: a length-3
+    // short match into sampled history is not worth a second
+    // hash insert per history position per block.
     for pos in (0..start).step_by(finder.hist_step) {
-        insert_pos!(pos);
+        finder.insert(pos);
     }
     let mut tokens = Vec::with_capacity(segment.data.len() / 8 + 16);
     let mut pos = start;
@@ -1485,9 +1579,20 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
     }
     // Candidate cache: deferral evaluates pos+1/pos+2, and a
     // literal step lands exactly there with unchanged repeat
-    // state. Re-searching those positions from scratch tripled
-    // Best cost (three chain walks per byte on literal runs).
-    let mut cached: Option<(usize, ParseAction)> = None;
+    // state. Both lookahead positions are cached and reused
+    // by the next deferral round too; re-searching them from
+    // scratch tripled Best cost.
+    let mut cached: [Option<(usize, ParseAction)>; 2] = [None, None];
+    macro_rules! cache_get {
+        ($at:expr) => {{
+            let at = $at;
+            cached
+                .iter()
+                .flatten()
+                .find(|(cached_pos, _)| *cached_pos == at)
+                .map(|(_, action)| *action)
+        }};
+    }
     // Incompressible bail: when a 64 KiB window yields almost
     // no match bytes, full Best search per byte is pure waste
     // (random data). Drop to a shallow chain and no deferral
@@ -1506,13 +1611,9 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
         }
         let shallow = pos < shallow_until;
         finder.chain_limit = if shallow { 16 } else { 1024 };
-        let action = match cached {
-            Some((cached_pos, cached_action)) if cached_pos == pos && !shallow => {
-                cached = None;
-                cached_action
-            }
+        let action = match cache_get!(pos) {
+            Some(cached_action) if !shallow => cached_action,
             _ => {
-                cached = None;
                 let (candidates, count) = parse_candidates(
                     segment,
                     &finder,
@@ -1528,7 +1629,9 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
             }
         };
         let is_literal = matches!(action.token, Token::Literal(_));
-        if !is_literal && action.len < 64 && !shallow {
+        // Deferral only pays on short matches; a 32+ match
+        // almost never loses to literal+match by the margin.
+        if !is_literal && action.len < 32 && !shallow {
             // Deferral options: one or two literals, then the
             // best action there (repeat state is unchanged by
             // literals). Compare cost per covered byte with a
@@ -1538,21 +1641,24 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
                 if pos + skip >= end {
                     break;
                 }
-                let (next_candidates, next_count) = parse_candidates(
-                    segment,
-                    &finder,
-                    &head3,
-                    &prev3,
-                    &lit_costs,
-                    window,
-                    pos + skip,
-                    state.old_dist,
-                    state.last_len,
-                );
-                let next = best_action(&next_candidates, next_count);
-                if skip == 1 {
-                    cached = Some((pos + 1, next));
-                }
+                let next = match cache_get!(pos + skip) {
+                    Some(cached_action) => cached_action,
+                    None => {
+                        let (next_candidates, next_count) = parse_candidates(
+                            segment,
+                            &finder,
+                            &head3,
+                            &prev3,
+                            &lit_costs,
+                            window,
+                            pos + skip,
+                            state.old_dist,
+                            state.last_len,
+                        );
+                        best_action(&next_candidates, next_count)
+                    }
+                };
+                cached[skip - 1] = Some((pos + skip, next));
                 let lit_cost: u32 = (0..skip)
                     .map(|i| lit_costs[segment.byte(pos + i) as usize])
                     .sum();
@@ -1574,11 +1680,26 @@ fn tokenize_best(segment: Seg, window: usize, state: &mut EncoderState) -> Vec<T
         tokens.push(action.token);
         if !is_literal {
             window_match_bytes += action.len;
-            cached = None;
+            cached = [None, None];
         }
         state.old_dist = action.old_dist;
         state.last_len = action.last_len;
-        insert_ahead!(pos + action.len);
+        if action.len > 32 {
+            // Sampled insertion inside a long match: indexing
+            // every covered byte in both hash tables cost as
+            // much as the search on compressible data. Every
+            // 4th position (finder only) keeps match sources
+            // dense; repeat-distance stays exact.
+            let stop = (pos + action.len).min(end);
+            let mut p = watermark.max(pos);
+            while p < stop {
+                finder.insert(p);
+                p += 4;
+            }
+            watermark = stop;
+        } else {
+            insert_ahead!(pos + action.len);
+        }
         pos += action.len;
     }
     state.head_scratch = finder.head;
@@ -2322,9 +2443,9 @@ mod tests {
         assert_eq!(history_cap(5, 128 * 1024), 128 * 1024);
         // Best indexes far more history than the old flat
         // 2,048 cap on a full block, but tiny blocks stay cheap.
-        assert_eq!(history_index_cap(5, 4 * 1024 * 1024), 256 * 1024);
+        assert_eq!(history_index_cap(5, 4 * 1024 * 1024), 128 * 1024);
         assert_eq!(history_index_cap(5, 100), HISTORY_INDEX_CAP);
-        assert_eq!(history_index_cap(4, 4 * 1024 * 1024), 128 * 1024);
+        assert_eq!(history_index_cap(4, 4 * 1024 * 1024), 64 * 1024);
         assert_eq!(history_index_cap(3, 4 * 1024 * 1024), HISTORY_INDEX_CAP);
         // Effective tail spans chunk boundaries oldest-first.
         let a: &[u8] = b"abcdef";
@@ -2333,6 +2454,52 @@ mod tests {
         assert_eq!(effective_tail(&[a, b], 7), b"defghij");
         assert_eq!(effective_tail(&[a, b], 64), b"abcdefghij");
         assert_eq!(effective_tail(&[], 64), b"");
+    }
+
+    #[test]
+    fn filter_segments_never_merged_across_boundaries() {
+        // Regression (large benchmark Best CRC on prog.exe /
+        // tone.wav): adjacent same-kind 64 KiB segments were
+        // merged into one filter record, but each segment was
+        // transformed independently. A merged delta record
+        // makes the decoder lay out channel planes over the
+        // merged length, corrupting every segment after the
+        // first. Records must stay per-segment.
+        let mut tone = Vec::with_capacity(600_000);
+        for i in 0..300_000u32 {
+            let v = ((i * 7) % 40_000) as i32 - 20_000;
+            tone.extend_from_slice(&(v as i16).to_le_bytes());
+        }
+        let (transformed, segments) =
+            filter_plan(&tone, 0).expect("tone is delta territory");
+        assert!(segments.len() > 1, "segments {}", segments.len());
+        for segment in &segments {
+            assert!(
+                segment.len <= FILTER_SEGMENT,
+                "merged filter record len {}",
+                segment.len
+            );
+            // Per-segment inverse must restore the original:
+            // delta planes are laid out within the segment.
+            if let FilterKind::Delta(channels) = segment.kind {
+                let seg = &transformed[segment.start..segment.start + segment.len];
+                let mut out = vec![0u8; seg.len()];
+                let channels = channels as usize;
+                let mut plane = 0usize;
+                for c in 0..channels {
+                    let mut prev = 0u8;
+                    let mut pos = c;
+                    while pos < seg.len() {
+                        let value = prev.wrapping_sub(seg[plane]);
+                        plane += 1;
+                        out[pos] = value;
+                        prev = value;
+                        pos += channels;
+                    }
+                }
+                assert_eq!(out, &tone[segment.start..segment.start + segment.len]);
+            }
+        }
     }
 
     #[test]

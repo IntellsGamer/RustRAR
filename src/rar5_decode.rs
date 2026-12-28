@@ -311,6 +311,38 @@ mod lz_tests {
     }
 
     #[test]
+    fn lz_best_filter_segments_roundtrip() {
+        // Regression (large benchmark): Best extract CRC failed
+        // on prog.exe and tone.wav. Adjacent 64 KiB filter
+        // segments were merged into one record while each was
+        // transformed independently, so the decoder's delta
+        // plane layout disagreed with the encoder's.
+        let dir = temp_dir("lz-best-filters");
+        let mut tone = Vec::with_capacity(600_000);
+        for i in 0..300_000u32 {
+            let v = ((i * 7) % 40_000) as i32 - 20_000;
+            tone.extend_from_slice(&(v as i16).to_le_bytes());
+        }
+        let mut prog = vec![0u8; 700_000];
+        for i in (0..prog.len() - 16).step_by(16) {
+            prog[i] = 0xE8;
+            let target = ((i * 7) % 65536) as u32;
+            prog[i + 1] = target as u8;
+            prog[i + 2] = (target >> 8) as u8;
+            prog[i + 5] = 0xE9;
+            prog[i + 6] = (target >> 4) as u8;
+            prog[i + 7..i + 13].copy_from_slice(&[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x40]);
+        }
+        for (name, data) in [("tone.wav", &tone), ("prog.exe", &prog)] {
+            let packed = compress(data, 5, 32 * 1024 * 1024);
+            let archive =
+                build_archive(&dir, &[(name, data, &packed, 5, false, 8)]);
+            assert_eq!(extract_all(&archive)[0].1, *data, "{name}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn lz_parallel_chunks_filtered_roundtrip() {
         // Regression (large benchmark 2026-12-28): mt4-created
         // prog.exe failed native CRC. Parallel 1 MiB chunks
