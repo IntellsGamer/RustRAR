@@ -517,57 +517,68 @@ jobs:
           # screenshotting. A wrong menu now fails the step
           # visibly instead of passing as evidence.
           Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-          $sel = Join-Path $PWD 'gui-evidence\test.rar'
-          Start-Process explorer.exe -ArgumentList "/select,`"$sel`""
-          $explorer = [IntPtr]::Zero
-          foreach ($i in 1..40) {
-            $explorer = [WinMsg]::FindClass('CabinetWClass')
-            if ($explorer -ne [IntPtr]::Zero) { break }
-            Start-Sleep -Milliseconds 500
-          }
-          if ($explorer -eq [IntPtr]::Zero) { throw 'Explorer window did not open' }
-          [WinMsg]::ShowWindow($explorer, 3) | Out-Null # SW_MAXIMIZE
-          [WinMsg]::SetForegroundWindow($explorer) | Out-Null
-          Start-Sleep -Seconds 2
+          # Open a clean folder holding only test.rar, not
+          # gui-evidence itself: that folder has ~49 items and
+          # Explorer's virtualized list only exposes the visible
+          # gui-*.png rows to UIA, so test.rar (sorted last)
+          # never appears in the tree. /select did not help.
+          $ctxDir = Join-Path $PWD 'context-evidence'
+          New-Item -ItemType Directory -Force $ctxDir | Out-Null
+          Copy-Item (Join-Path $PWD 'gui-evidence\test.rar') `
+            (Join-Path $ctxDir 'test.rar') -Force
+          Start-Process explorer.exe -ArgumentList "`"$ctxDir`""
           $AE = [System.Windows.Automation.AutomationElement]
-          $win = $AE::FromHandle($explorer)
           # Explorer may hide known extensions, so the item's UIA
-          # Name can be 'test' instead of 'test.rar'. Scan all
-          # descendants and match test*, preferring the exact
-          # names; dump every name seen so a miss is diagnosable
-          # from the log instead of a bare throw.
+          # Name can be 'test' instead of 'test.rar'. Match those
+          # exact names only -- never a test* prefix, which can
+          # grab the wrong element -- across every Explorer
+          # window, preferring a file-item control type. Dump
+          # every name seen so a miss is diagnosable from the log.
           $item = $null
           $seenNames = @()
           foreach ($i in 1..40) {
-            $all = $win.FindAll(
-              [System.Windows.Automation.TreeScope]::Descendants,
-              [System.Windows.Automation.Condition]::TrueCondition)
             $seenNames = @()
-            $fallback = $null
-            $fallbackIsFileItem = $false
-            foreach ($el in $all) {
-              try { $n = $el.Current.Name } catch { continue }
-              if ($n) { $seenNames += $n }
-              if ($n -like 'test*') {
+            $exactFallback = $null
+            $wins = $AE::RootElement.FindAll(
+              [System.Windows.Automation.TreeScope]::Children,
+              [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($win in $wins) {
+              try {
+                if ($win.Current.ClassName -ne 'CabinetWClass') { continue }
+              } catch { continue }
+              $all = $win.FindAll(
+                [System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition)
+              foreach ($el in $all) {
+                try { $n = $el.Current.Name } catch { continue }
+                if ($n) { $seenNames += $n }
+                if ($n -ne 'test.rar' -and $n -ne 'test') { continue }
                 try {
                   $rect = $el.Current.BoundingRectangle
                   $ct = $el.Current.ControlType
                 } catch { continue }
                 if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
-                # Exact name only wins on a file-item control
-                # type, so a search/address box named 'test'
-                # cannot beat the real file item.
                 $isFileItem = $ct -eq [System.Windows.Automation.ControlType]::ListItem -or
                   $ct -eq [System.Windows.Automation.ControlType]::DataItem -or
                   $ct -eq [System.Windows.Automation.ControlType]::TreeItem
-                if ($isFileItem -and ($n -eq 'test.rar' -or $n -eq 'test')) { $item = $el; break }
-                if (-not $fallback -or ($isFileItem -and -not $fallbackIsFileItem)) {
-                  $fallback = $el; $fallbackIsFileItem = $isFileItem
-                }
+                if ($isFileItem) { $item = $el; break }
+                if (-not $exactFallback) { $exactFallback = $el }
               }
+              if ($item) { break }
             }
-            if (-not $item) { $item = $fallback }
-            if ($item) { break }
+            if (-not $item) { $item = $exactFallback }
+            if ($item) {
+              $explorer = [IntPtr]$item.Current.NativeWindowHandle
+              if ($explorer -eq [IntPtr]::Zero) {
+                # Item elements usually have no own HWND; use the
+                # top-level Explorer window for maximize/foreground.
+                $explorer = [WinMsg]::FindClass('CabinetWClass')
+              }
+              [WinMsg]::ShowWindow($explorer, 3) | Out-Null # SW_MAXIMIZE
+              [WinMsg]::SetForegroundWindow($explorer) | Out-Null
+              Start-Sleep -Milliseconds 500
+              break
+            }
             Start-Sleep -Milliseconds 500
           }
           if (-not $item) {
