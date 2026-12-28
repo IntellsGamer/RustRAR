@@ -73,6 +73,11 @@ the file-associations component. Windows 11 may still show its one-time
 
 ## What's new in 10.8.8
 
+- **Context menu fix.** Explorer context menu items could do
+  nothing when clicked because spawning the app used a
+  breakaway-from-job flag Explorer can deny. Spawn now retries
+  without it and resolves the executable through registry
+  fallbacks.
 - **Best compression is faster and smaller.** On the ~550 MiB
   benchmark corpus, Best mode now beats the original archiver on
   both archive time and archive size in every measured
