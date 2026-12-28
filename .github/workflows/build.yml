@@ -506,14 +506,17 @@ jobs:
             Select-Object -ExpandProperty PSChildName |
             Out-File gui-evidence\context-menu-verbs.txt
           $alive | Stop-Process -Force
-          # Real Explorer right-click repro. Blind Shift+F10
+          # Real Explorer context-menu repro. Blind Shift+F10
           # captured the folder-background menu (Properties)
           # whenever /select did not leave keyboard focus on
           # the file, and the 'r' mnemonic is ambiguous
           # (Rename). Instead: foreground Explorer, select
-          # test.rar through UI Automation, right-click its
-          # actual bounds, then verify via UIA that the
-          # RustRAR item and its submenu really opened before
+          # test.rar through UI Automation and click it so it
+          # really has focus, then Shift+F10 -- which on
+          # Windows 11 opens the classic menu directly, where
+          # the RustRAR cascade lives, skipping the compact
+          # menu entirely. Verify via UIA that the RustRAR
+          # item and its submenu really opened before
           # screenshotting. A wrong menu now fails the step
           # visibly instead of passing as evidence.
           Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -597,7 +600,13 @@ jobs:
           Write-Host "test.rar bounds $r click $cx,$cy"
           [WinMsg]::Click($cx, $cy, $false)
           Start-Sleep -Milliseconds 500
-          [WinMsg]::Click($cx, $cy, $true)
+          # Shift+F10 on the focused, selected file opens the
+          # classic menu directly on Windows 11. A plain
+          # right-click opens the compact menu instead, and
+          # clicking its 'Show more options' entry via UIA
+          # InvokePattern was observed to dismiss the menu
+          # without the classic menu ever appearing.
+          [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
           function Find-MenuItem($name) {
             $nameCond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name)
             $typeCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
@@ -608,42 +617,50 @@ jobs:
             $nameCond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name)
             return $AE::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
           }
-          # Windows 11 right-click opens the compact menu first,
-          # which does not contain the RustRAR cascade at all
-          # (verified in the WRONG screenshot: Cut/Copy/.../Show
-          # more options, no RustRAR). The cascade only exists in
-          # the classic menu behind 'Show more options', so click
-          # that via UIA -- once -- whenever RustRAR is not yet
-          # present, then keep waiting for the classic menu.
+          # Shift+F10 should already be the classic menu. If a
+          # build still shows the compact menu (no RustRAR, but
+          # 'Show more options'), click that entry with a real
+          # mouse click at its bounds -- InvokePattern on the
+          # XAML entry dismissed the menu without opening the
+          # classic one. If the menu vanishes entirely (neither
+          # RustRAR nor 'Show more options' for ~4s), refocus
+          # the file and Shift+F10 again instead of waiting out
+          # the full timeout on a closed menu.
           $cascade = $null
           $showMoreClicked = $false
-          foreach ($i in 1..40) {
+          $reopens = 0
+          $emptyWaits = 0
+          foreach ($i in 1..60) {
             $cascade = Find-MenuItem 'RustRAR'
             if ($cascade) { break }
-            if (-not $showMoreClicked) {
-              # Compact-menu items are XAML; the entry may not be
-              # a MenuItem control type, so fall back to any
-              # element with that exact name.
-              $showMore = Find-MenuItem 'Show more options'
-              if (-not $showMore) { $showMore = Find-ElementByName 'Show more options' }
-              if ($showMore) {
-                Write-Host 'Win11 compact menu: clicking Show more options'
-                try {
-                  $invPat = $showMore.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-                  $invPat.Invoke()
-                } catch {
-                  Write-Host "InvokePattern unavailable for Show more options: $_"
-                  $sr = $showMore.Current.BoundingRectangle
-                  [WinMsg]::Click([int]($sr.X + $sr.Width / 2), [int]($sr.Y + $sr.Height / 2), $false)
-                }
-                $showMoreClicked = $true
+            # Compact-menu items are XAML; the entry may not be
+            # a MenuItem control type, so fall back to any
+            # element with that exact name.
+            $showMore = Find-MenuItem 'Show more options'
+            if (-not $showMore) { $showMore = Find-ElementByName 'Show more options' }
+            if ($showMore -and -not $showMoreClicked) {
+              Write-Host 'Win11 compact menu: clicking Show more options'
+              $sr = $showMore.Current.BoundingRectangle
+              [WinMsg]::Click([int]($sr.X + $sr.Width / 2), [int]($sr.Y + $sr.Height / 2), $false)
+              $showMoreClicked = $true
+              $emptyWaits = 0
+            } else {
+              $emptyWaits++
+              if ($emptyWaits -ge 8 -and $reopens -lt 2) {
+                $reopens++
+                $emptyWaits = 0
+                $showMoreClicked = $false
+                Write-Host "Context menu vanished; reopening with Shift+F10 (attempt $reopens)"
+                try { $item.SetFocus() } catch { Write-Host "Refocus failed: $_" }
+                Start-Sleep -Milliseconds 300
+                [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
               }
             }
             Start-Sleep -Milliseconds 500
           }
           if (-not $cascade) {
             Save-Shot 'explorer-context-menu-WRONG'
-            throw "RustRAR cascade item not in context menu (wrong menu captured; showMoreClicked=$showMoreClicked)"
+            throw "RustRAR cascade item not in context menu (wrong menu captured; showMoreClicked=$showMoreClicked reopens=$reopens)"
           }
           Save-Shot 'explorer-context-menu'
           if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
