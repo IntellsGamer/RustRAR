@@ -568,8 +568,13 @@ pub struct Entry {
     /// meaningless; store extraction uses packed_size.
     pub unknown_unpacked_size: bool,
     pub attributes: u64,
-    /// Unix mtime seconds when the mtime field is present.
+    /// Unix mtime seconds: header field, or the extra-area
+    /// time record when the header field is absent (original
+    /// -tsmca archives, oracle wild-timestamps-years).
     pub mtime: Option<u32>,
+    /// Creation/access unix seconds from the time record.
+    pub ctime: i64,
+    pub atime: i64,
     pub data_crc32: Option<u32>,
     /// BLAKE2sp digest from the hash extra record, when present.
     /// Verified against the unpacked data on extraction
@@ -1761,8 +1766,23 @@ impl Archive {
 
     fn read_service_data(&mut self, entry: &Entry) -> io::Result<Vec<u8>> {
         // Only for small service data (comment). Cap hard.
-        if entry.packed_size > 16 * 1024 * 1024 {
+        if entry.packed_size > 16 * 1024 * 1024
+            || entry.unpacked_size > 16 * 1024 * 1024
+        {
             return Err(corrupt("service data too large"));
+        }
+        // Compressed service data (our CMT writer compresses
+        // like the original; a stored 147 KiB comment was
+        // truncated by the original's listing, oracle
+        // wild-huge-comment-list-rr).
+        if entry.method > 0 {
+            let begun = self.extraction_begun;
+            let pending = self.pending.take();
+            let mut out = Vec::new();
+            let result = self.extract_to(entry, &mut out).map(|_| out);
+            self.extraction_begun = begun;
+            self.pending = pending;
+            return result;
         }
         let keys = match &entry.encryption {
             Some(enc) => {
@@ -2966,6 +2986,9 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
     let mut blake2sp = None;
     let mut redirection = None;
     let mut encryption = None;
+    let mut extra_mtime: Option<u32> = None;
+    let mut ctime: i64 = 0;
+    let mut atime: i64 = 0;
     let extra = &block.extra;
     let mut ep = 0usize;
     while ep < extra.len() {
@@ -3040,6 +3063,46 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
                     blake2sp = Some(digest);
                 }
             }
+            // Time record: flags vint (bit0 mtime, bit1 ctime,
+            // bit2 atime, bit3 Unix format), then one value per
+            // set bit in m/c/a order: u32 unix seconds, or u64
+            // FILETIME without bit3.
+            3 => {
+                let flags = read_vint(extra, &mut rp)
+                    .ok_or_else(|| corrupt("time record flags"))?;
+                let unix = flags & 0x08 != 0;
+                let mut take = |bit: u64, rp: &mut usize| -> io::Result<i64> {
+                    if flags & bit == 0 {
+                        return Ok(0);
+                    }
+                    if unix {
+                        let b: [u8; 4] = extra
+                            .get(*rp..*rp + 4)
+                            .filter(|_| *rp + 4 <= rec_end)
+                            .ok_or_else(|| corrupt("time record value"))?
+                            .try_into()
+                            .unwrap();
+                        *rp += 4;
+                        Ok(u32::from_le_bytes(b) as i64)
+                    } else {
+                        let b: [u8; 8] = extra
+                            .get(*rp..*rp + 8)
+                            .filter(|_| *rp + 8 <= rec_end)
+                            .ok_or_else(|| corrupt("time record value"))?
+                            .try_into()
+                            .unwrap();
+                        *rp += 8;
+                        let raw = u64::from_le_bytes(b);
+                        Ok(((raw / 10_000_000).saturating_sub(11644473600)) as i64)
+                    }
+                };
+                let m = take(0x01, &mut rp)?;
+                if m > 0 {
+                    extra_mtime = Some(m.min(u32::MAX as i64) as u32);
+                }
+                ctime = take(0x02, &mut rp)?;
+                atime = take(0x04, &mut rp)?;
+            }
             // Redirection record: kind vint, flags vint,
             // target length vint, target bytes (UTF-8).
             5 => {
@@ -3075,7 +3138,9 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
         packed_size: block.data_size,
         unknown_unpacked_size: file_flags & 0x0008 != 0,
         attributes,
-        mtime,
+        mtime: mtime.filter(|&m| m > 0).or(extra_mtime),
+        ctime,
+        atime,
         data_crc32,
         blake2sp,
         redirection,
@@ -3528,7 +3593,6 @@ mod tests {
             "CMT",
             "سلام comment".as_bytes(),
         ));
-        bytes.extend_from_slice("سلام comment".as_bytes());
         let data = b"hello store";
         let mut body = Vec::new();
         crate::write_vint(&mut body, 0x0004); // CRC present

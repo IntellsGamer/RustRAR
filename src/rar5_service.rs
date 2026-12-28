@@ -1273,9 +1273,7 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
         .collect();
     let comment_block: Option<Vec<u8>> = match &plan.comment {
         Some(Some(text)) if !text.is_empty() => {
-            let mut block = crate::rar5_service_header("CMT", text.as_bytes());
-            block.extend_from_slice(text.as_bytes());
-            Some(block)
+            Some(crate::rar5_service_header("CMT", text.as_bytes()))
         }
         _ => None,
     };

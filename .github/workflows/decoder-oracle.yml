@@ -1132,7 +1132,7 @@ jobs:
             Add-Scenario 'mutate-solid-enc-vol' `
               ($stepsOk -and $r1.Rc -eq 0 -and $r2.Rc -eq 0 -and
                $diffs.Count -eq 0 -and $renamed -and $deleted) `
-              "stepsOk=$stepsOk origRc=$($r1.Rc) nativeRc=$($r2.Rc) renamed=$renamed deleted=$deleted diffs=$($diffs -join ';')" `
+              "stepsOk=$stepsOk stepRcs=$(($steps | ForEach-Object Rc) -join ',') origRc=$($r1.Rc) nativeRc=$($r2.Rc) renamed=$renamed deleted=$deleted diffs=$($diffs -join ';')" `
               @($steps.Log + $r1.Log + $r2.Log)
           } else {
             Add-Scenario 'mutate-solid-enc-vol' $false 'no part1 created' @($steps.Log)

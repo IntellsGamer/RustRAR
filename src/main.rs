@@ -4402,8 +4402,19 @@ fn create_new_file(path: &Path) -> io::Result<File> {
 fn long_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        let s = path.to_string_lossy();
-        if s.len() > 240 && path.is_absolute() && !s.starts_with(r"\\?\") {
+        // Relative paths count too: a relative walk can cross
+        // MAX_PATH once cwd is prepended (oracle
+        // spaces-long-path create rc7), and canonicalize on the
+        // over-long relative path itself already fails.
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let s = abs.to_string_lossy().replace('/', "\\");
+        if s.len() > 240 && !s.starts_with(r"\\?\") {
             if let Some(rest) = s.strip_prefix(r"\\") {
                 return PathBuf::from(format!(r"\\?\UNC\{rest}"));
             }
@@ -7435,11 +7446,9 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         is_dir: bool,
         link_target: Option<String>,
     ) {
-        let disk = if disk.to_string_lossy().len() > 200 {
-            fs::canonicalize(&disk).unwrap_or(disk)
-        } else {
-            disk
-        };
+        // Verbatim form once cwd+relative crosses MAX_PATH,
+        // even when the relative path alone looks short.
+        let disk = long_path(&disk);
         if name.is_empty() {
             return;
         }
@@ -7576,11 +7585,7 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         while let Some((dir, dir_name, ancestors)) = stack.pop() {
             // Long paths: canonicalize yields the \\?\ verbatim
             // form children inherit (oracle spaces-long-path).
-            let dir = if dir.to_string_lossy().len() > 200 {
-                fs::canonicalize(&dir).unwrap_or(dir)
-            } else {
-                dir
-            };
+            let dir = long_path(&dir);
             let mut children: Vec<PathBuf> = Vec::new();
             for e in fs::read_dir(long_path(&dir))? {
                 children.push(e?.path());
@@ -7599,7 +7604,7 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                 } else {
                     format!("{dir_name}/{fname}")
                 };
-                let meta = fs::symlink_metadata(&child)?;
+                let meta = fs::symlink_metadata(long_path(&child))?;
                 if meta.file_type().is_symlink() {
                     if ol_mode().as_deref() == Some("skip") {
                         eprintln!("warning: skipping symlink (-ol-): {}", child.display());
@@ -15616,7 +15621,40 @@ fn rewrite_rar_entries(
 /// in-place append cannot rewrite a solid chain or a volume
 /// set, and `-y` must never recreate part1 alone.
 fn append_rar_repack(archive: &Path, inputs: &[String]) -> io::Result<()> {
-    let entries = collect_entries(archive, inputs)?;
+    append_rar_repack_gated(archive, inputs, None)
+}
+
+/// `gate`: Some(freshen_only) for `u`/`f` — skip entries that
+/// are not newer (same size within mtime granularity counts as
+/// unchanged); plain append passes None and always replaces.
+fn append_rar_repack_gated(
+    archive: &Path,
+    inputs: &[String],
+    gate: Option<bool>,
+) -> io::Result<()> {
+    let mut entries = collect_entries(archive, inputs)?;
+    if let Some(freshen_only) = gate {
+        let existing = list_entry_infos(archive)?;
+        entries.retain(|e| {
+            if e.is_dir {
+                return true;
+            }
+            match existing
+                .iter()
+                .find(|o| o.name.trim_end_matches('/') == e.name.trim_end_matches('/'))
+            {
+                None => !freshen_only,
+                Some(old) => {
+                    let size = fs::metadata(&e.disk).map(|m| m.len()).unwrap_or(0);
+                    e.mtime > old.mtime + 2 || size != old.size
+                }
+            }
+        });
+        if entries.iter().all(|e| e.is_dir) {
+            println!("{} is already up to date", archive.display());
+            return Ok(());
+        }
+    }
     let changed = rewrite_rar_entries(archive, |staging, _infos| {
         let mut n = 0usize;
         for e in &entries {
@@ -16464,13 +16502,34 @@ fn copy_entry_to_writer(
     // Resolve exact-vs-suffix against the listing first, then stream
     // that exact occurrence by index (duplicate-safe).
     let infos = list_entry_infos(path)?;
+    // `p` takes a mask, matched case-insensitively like the
+    // original on Windows (oracle wild-stdout-extract-rr:
+    // exact-name lookup missed the entry entirely).
+    let norm = |n: &str| normalize_entry_name(n).trim_end_matches('/').to_string();
     let chosen = infos
         .iter()
-        .find(|e| e.name == wanted && !e.is_dir)
+        .find(|e| !e.is_dir && norm(&e.name).eq_ignore_ascii_case(&wanted))
+        .or_else(|| {
+            infos.iter().find(|e| {
+                !e.is_dir
+                    && norm(&e.name)
+                        .to_lowercase()
+                        .ends_with(&format!("/{}", wanted.to_lowercase()))
+            })
+        })
         .or_else(|| {
             infos
                 .iter()
-                .find(|e| !e.is_dir && e.name.ends_with(&format!("/{wanted}")))
+                .find(|e| !e.is_dir && mask_matches(&wanted, &norm(&e.name), false))
+        })
+        .or_else(|| {
+            infos.iter().find(|e| {
+                !e.is_dir
+                    && norm(&e.name)
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|base| mask_matches(&wanted, base, false))
+            })
         })
         .ok_or_else(|| bad(&format!("entry {wanted} not found")))?;
     copy_entry_by_index(path, chosen.index, out)
@@ -17447,7 +17506,19 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     } else {
         None
     };
-    let updated = update_archive(archive, inputs, freshen_only || false);
+    // Solid/encrypted/volume RAR update repacks like append
+    // (oracle mutate-solid-enc-vol: `u` on a volume set was
+    // refused while `a`/`rn`/`d` on the same set worked).
+    let updated = if archive.is_file()
+        && matches!(detect(archive), Ok(Format::Rar))
+        && (is_volume_set(archive)
+            || rar5_service::service_info(archive).main_flags & 0x0004 != 0
+            || password().is_some())
+    {
+        append_rar_repack_gated(archive, inputs, Some(freshen_only))
+    } else {
+        update_archive(archive, inputs, freshen_only)
+    };
     restore_tsp_sources();
     updated?;
     if env::var("RUSTAR_POST_DONE").is_err() {
@@ -18531,6 +18602,27 @@ fn rar_get_comment(path: &Path) -> io::Result<Option<String>> {
     {
         return Ok(None); // RAR4 comment blocks are not read here
     }
+    // Decoder first: it decompresses a compressed CMT block
+    // (ours and the original's) and decrypts an encrypted one.
+    if let Some((false, offset, resolved)) = native_format(path) {
+        if let Ok(mut archive) =
+            rar5_decode::Archive::open_at_offset(&resolved, password(), offset)
+        {
+            loop {
+                match archive.next_entry() {
+                    Ok(Some(_)) => {
+                        if archive.comment.is_some() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(text) = archive.comment.take() {
+                return Ok(if text.is_empty() { None } else { Some(text) });
+            }
+        }
+    }
     for h in rar5_headers_file(path) {
         if h.htype == 3 && h.name.as_deref() == Some("CMT") {
             let len = h.data_end - h.header_end;
@@ -18609,7 +18701,6 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
         copy_range(&mut src, &mut out, cursor, end_start)?;
         if !text.is_empty() {
             out.write_all(&rar5_service_header("CMT", text.as_bytes()))?;
-            out.write_all(text.as_bytes())?;
         }
         copy_range(&mut src, &mut out, end_start, file_len)?;
         out.flush()
@@ -18622,18 +18713,37 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// RAR5 service header (type 3, stored data follows the header).
+/// RAR5 service block (type 3): header + data. CMT data is
+/// compressed when that wins, like the original — a stored
+/// 147 KiB comment was truncated by the original's listing
+/// (oracle wild-huge-comment-list-rr).
 fn rar5_service_header(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::new();
+    let method = if data.len() > 1024
+        && rar5_compress::compress_stream(&data[..], &mut packed, 3, 128 * 1024)
+            .is_ok()
+        && packed.len() < data.len()
+    {
+        3
+    } else {
+        packed = data.to_vec();
+        0
+    };
     let mut body = Vec::new();
     write_vint(&mut body, 0x0004); // file flags: data CRC present
     write_vint(&mut body, data.len() as u64); // unpacked size
     write_vint(&mut body, 0); // attributes
     body.extend_from_slice(&crc32(data).to_le_bytes());
-    write_vint(&mut body, 0); // compression info: store
+    write_vint(
+        &mut body,
+        rar5_compress::compression_info(method, 0, false),
+    );
     write_vint(&mut body, 1); // host OS: Unix
     write_vint(&mut body, name.len() as u64);
     body.extend_from_slice(name.as_bytes());
-    rar5_block(3, 0x0002, None, Some(data.len() as u64), &body)
+    let mut out = rar5_block(3, 0x0002, None, Some(packed.len() as u64), &body);
+    out.extend_from_slice(&packed);
+    out
 }
 
 /// One RAR5 header block: CRC32, header-size vint, header data.
@@ -22882,7 +22992,7 @@ mod tests {
         assert_eq!(stats.failed, 0);
         for (name, data) in &expected {
             if name == "file0.txt" {
-                assert_eq!(&fs::read(dest.join(name)).unwrap(), dup);
+                assert_eq!(fs::read(dest.join(name)).unwrap(), dup);
             } else {
                 assert_eq!(&fs::read(dest.join(name)).unwrap(), data, "{name}");
             }
