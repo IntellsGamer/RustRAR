@@ -531,14 +531,50 @@ jobs:
           Start-Sleep -Seconds 2
           $AE = [System.Windows.Automation.AutomationElement]
           $win = $AE::FromHandle($explorer)
+          # Explorer may hide known extensions, so the item's UIA
+          # Name can be 'test' instead of 'test.rar'. Scan all
+          # descendants and match test*, preferring the exact
+          # names; dump every name seen so a miss is diagnosable
+          # from the log instead of a bare throw.
           $item = $null
+          $seenNames = @()
           foreach ($i in 1..40) {
-            $cond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, 'test.rar')
-            $item = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+            $all = $win.FindAll(
+              [System.Windows.Automation.TreeScope]::Descendants,
+              [System.Windows.Automation.Condition]::TrueCondition)
+            $seenNames = @()
+            $fallback = $null
+            $fallbackIsFileItem = $false
+            foreach ($el in $all) {
+              try { $n = $el.Current.Name } catch { continue }
+              if ($n) { $seenNames += $n }
+              if ($n -like 'test*') {
+                try {
+                  $rect = $el.Current.BoundingRectangle
+                  $ct = $el.Current.ControlType
+                } catch { continue }
+                if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+                # Exact name only wins on a file-item control
+                # type, so a search/address box named 'test'
+                # cannot beat the real file item.
+                $isFileItem = $ct -eq [System.Windows.Automation.ControlType]::ListItem -or
+                  $ct -eq [System.Windows.Automation.ControlType]::DataItem -or
+                  $ct -eq [System.Windows.Automation.ControlType]::TreeItem
+                if ($isFileItem -and ($n -eq 'test.rar' -or $n -eq 'test')) { $item = $el; break }
+                if (-not $fallback -or ($isFileItem -and -not $fallbackIsFileItem)) {
+                  $fallback = $el; $fallbackIsFileItem = $isFileItem
+                }
+              }
+            }
+            if (-not $item) { $item = $fallback }
             if ($item) { break }
             Start-Sleep -Milliseconds 500
           }
-          if (-not $item) { throw 'test.rar item not found in Explorer' }
+          if (-not $item) {
+            $dump = ($seenNames | Select-Object -Unique) -join ' | '
+            throw "test.rar item not found in Explorer; names seen: $dump"
+          }
+          Write-Host "Explorer item matched: '$($item.Current.Name)'"
           try {
             $selPat = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
             $selPat.Select()
