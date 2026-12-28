@@ -396,6 +396,69 @@ mod imp {
         }
     }
 
+    fn reg_string(root: HKEY, subkey: &str, name: Option<&str>) -> Option<String> {
+        unsafe {
+            let mut key = HKEY::default();
+            let sub: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+            if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut key).is_err() {
+                return None;
+            }
+            let val: Vec<u16> = name
+                .unwrap_or_default()
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let mut buf = vec![0u16; 1024];
+            let mut len = (buf.len() * 2) as u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            let ok = RegQueryValueExW(
+                key,
+                PCWSTR(val.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut len),
+            )
+            .is_ok();
+            let _ = RegCloseKey(key);
+            if !ok {
+                return None;
+            }
+            let n = (len as usize / 2).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..n])
+                .trim_end_matches('\0')
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            (!s.is_empty()).then_some(s)
+        }
+    }
+
+    /// Registry candidates for rustrar.exe, in trust order:
+    /// installer InstallDir, App Paths default value,
+    /// Capabilities ApplicationIcon ("path,0").
+    fn registry_exe_candidates() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            if let Some(dir) = reg_string(root, "Software\\RustRAR", Some("InstallDir")) {
+                out.push(PathBuf::from(dir).join("rustrar.exe"));
+            }
+            if let Some(exe) = reg_string(
+                root,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\rustrar.exe",
+                None,
+            ) {
+                out.push(PathBuf::from(exe));
+            }
+            if let Some(icon) =
+                reg_string(root, "Software\\RustRAR\\Capabilities", Some("ApplicationIcon"))
+            {
+                out.push(PathBuf::from(icon.rsplit_once(',').map_or(icon.as_str(), |(p, _)| p)));
+            }
+        }
+        out
+    }
+
     fn exe_path() -> PathBuf {
         let module = MODULE.load(Ordering::SeqCst);
         if module != 0 {
@@ -409,6 +472,15 @@ mod imp {
                         return exe;
                     }
                 }
+            }
+        }
+        // DLL copied/registered away from the install dir (or
+        // MODULE never set): installer registry is the truth.
+        // Bare "rustrar.exe" depends on Explorer's PATH/cwd and
+        // silently does nothing when it misses.
+        for cand in registry_exe_candidates() {
+            if cand.is_file() {
+                return cand;
             }
         }
         PathBuf::from("rustrar.exe")
@@ -563,21 +635,47 @@ mod imp {
         true
     }
 
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    /// Spawn flag ladder. Breakaway first (child must outlive
+    /// Explorer's job), but a job without
+    /// JOB_OBJECT_LIMIT_BREAKAWAY_OK makes CreateProcess fail
+    /// outright with ERROR_ACCESS_DENIED (5) — that was the
+    /// dead context menu: every click spawned nothing, error
+    /// swallowed. Drop breakaway, then all flags, on denial.
+    fn spawn_flag_ladder() -> [u32; 3] {
+        [
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            0,
+        ]
+    }
+
     fn spawn_detached(args: &[String]) {
         // Fully detached: no inherited Explorer handles/console,
         // own process group. Inheriting Explorer's handles and
         // job/console state can take Explorer down with us.
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        let _ = std::process::Command::new(exe_path())
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
-            .spawn();
+        let exe = exe_path();
+        for flags in spawn_flag_ladder() {
+            match std::process::Command::new(&exe)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(flags)
+                .spawn()
+            {
+                Ok(_) => return,
+                // Only access-denied (job breakaway refusal)
+                // earns the next rung; other errors (missing
+                // exe) would fail identically every rung.
+                Err(e) if e.raw_os_error() == Some(5) => continue,
+                Err(_) => return,
+            }
+        }
     }
 
     /// One process per action (batch), archives filtered for
@@ -723,8 +821,13 @@ mod imp {
             Ok(ECS_ENABLED.0 as u32)
         }
         fn Invoke(&self, array: Option<&IShellItemArray>, _pbc: Option<&IBindCtx>) -> Result<()> {
-            invoke_kind(self.kind, &selection_paths(array));
-            Ok(())
+            // Guarded like legacy InvokeCommand: a panic here
+            // (selection_paths, is_sfx scan, spawn) must never
+            // unwind across the COM boundary into Explorer.
+            guard(|| {
+                invoke_kind(self.kind, &selection_paths(array));
+                Ok(())
+            })
         }
         fn GetFlags(&self) -> Result<u32> {
             if self.kind == Kind::Root {
@@ -2585,6 +2688,25 @@ mod imp {
     pub extern "system" fn DllUnregisterServer() -> HRESULT {
         unregister();
         S_OK
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn spawn_ladder_drops_breakaway_then_flags() {
+            let ladder = spawn_flag_ladder();
+            assert_ne!(ladder[0] & CREATE_BREAKAWAY_FROM_JOB, 0);
+            assert_eq!(ladder[1] & CREATE_BREAKAWAY_FROM_JOB, 0);
+            assert_ne!(ladder[1] & DETACHED_PROCESS, 0);
+            assert_eq!(ladder[2], 0);
+        }
+
+        #[test]
+        fn exe_path_never_empty() {
+            assert!(!exe_path().as_os_str().is_empty());
+        }
     }
 }
 
