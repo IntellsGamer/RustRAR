@@ -310,10 +310,20 @@ jobs:
             $outLog = Join-Path $w 'last-stdout.txt'
             $errLog = Join-Path $w 'last-stderr.txt'
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
-              -RedirectStandardInput "$w\empty-stdin.txt" `
-              -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
-              -NoNewWindow -PassThru
+            # A launch failure (bad cwd, missing exe) must be
+            # one FAIL row, never a step crash that loses the
+            # whole matrix summary (recovery-vol, 376 PASS).
+            try {
+              $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
+                -RedirectStandardInput "$w\empty-stdin.txt" `
+                -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
+                -NoNewWindow -PassThru -ErrorAction Stop
+            } catch {
+              $sw.Stop()
+              return [pscustomobject]@{ Rc = -998
+                Sec = $sw.Elapsed.TotalSeconds
+                Log = "Start-Process failed: $_ exe=$exePath cwd=$cwd argv=$($argv -join ' ')" }
+            }
             $timedOut = $false
             if (-not $p.WaitForExit(120000)) { $p.Kill(); $timedOut = $true }
             $p.WaitForExit()
@@ -989,8 +999,8 @@ jobs:
             $dir = Join-Path $scen "rev-$who"
             New-Item -ItemType Directory -Force $dir | Out-Null
             $creator = if ($who -eq 'orig') { $orig } else { $rr }
-            $made = Invoke-Tool $creator @('a', '-y', '-r', '-m3', '-v300k', '-rv1',
-              (Join-Path $dir 'set.rar')) + $base $corpus $false
+            $made = Invoke-Tool $creator (@('a', '-y', '-r', '-m3', '-v300k', '-rv1',
+              (Join-Path $dir 'set.rar')) + $base) $corpus $false
             $parts = @(Get-ChildItem $dir -Filter 'set.part*.rar' | Sort-Object Name)
             $revs = @(Get-ChildItem $dir -Filter '*.rev')
             if ($made.Rc -ne 0 -or $parts.Count -lt 2 -or $revs.Count -lt 1) {
@@ -1022,8 +1032,8 @@ jobs:
           # Recovery record + volumes, corrupted volume bytes.
           $dir = Join-Path $scen 'rr-vol-corrupt'
           New-Item -ItemType Directory -Force $dir | Out-Null
-          $made = Invoke-Tool $orig @('a', '-y', '-r', '-m3', '-rr10', '-v300k',
-            (Join-Path $dir 'set.rar')) + $base $corpus $false
+          $made = Invoke-Tool $orig (@('a', '-y', '-r', '-m3', '-rr10', '-v300k',
+            (Join-Path $dir 'set.rar')) + $base) $corpus $false
           $parts = @(Get-ChildItem $dir -Filter 'set.part*.rar' | Sort-Object Name)
           if ($made.Rc -eq 0 -and $parts.Count -ge 2) {
             $bytes = [IO.File]::ReadAllBytes($parts[1].FullName)
@@ -1098,8 +1108,8 @@ jobs:
           [IO.File]::WriteAllText("$dir\added.txt", $words * 200)
           $arc = Join-Path $dir 'mut.rar'
           $steps = @()
-          $steps += Invoke-Tool $rr @('a', '-y', '-r', '-m3', '-s', "-p$pw",
-            '-v300k', $arc) + $base $corpus $false
+          $steps += Invoke-Tool $rr (@('a', '-y', '-r', '-m3', '-s', "-p$pw",
+            '-v300k', $arc) + $base) $corpus $false
           $part = Get-ChildItem $dir -Filter 'mut.part1.rar' | Select-Object -First 1
           if ($part) {
             $steps += Invoke-Tool $rr @('a', '-y', "-p$pw", $part.FullName,
@@ -1155,10 +1165,15 @@ jobs:
           # creators and then byte-diff both extractions.
           function Invoke-ToolFiles($exePath, [string[]]$argv, $cwd, $stdinPath, $stdoutPath) {
             $errLog = Join-Path $w 'wild-stderr.txt'
-            $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
-              -RedirectStandardInput $stdinPath `
-              -RedirectStandardOutput $stdoutPath -RedirectStandardError $errLog `
-              -NoNewWindow -PassThru
+            try {
+              $p = Start-Process $exePath -ArgumentList $argv -WorkingDirectory $cwd `
+                -RedirectStandardInput $stdinPath `
+                -RedirectStandardOutput $stdoutPath -RedirectStandardError $errLog `
+                -NoNewWindow -PassThru -ErrorAction Stop
+            } catch {
+              return [pscustomobject]@{ Rc = -998
+                Log = "Start-Process failed: $_ exe=$exePath cwd=$cwd argv=$($argv -join ' ')" }
+            }
             $timedOut = $false
             if (-not $p.WaitForExit(120000)) { $p.Kill(); $timedOut = $true }
             $p.WaitForExit()
@@ -1376,8 +1391,8 @@ jobs:
             $dir = Join-Path $scen "wild-rename-collide-$who"
             New-Item -ItemType Directory -Force $dir | Out-Null
             $arc = Join-Path $dir 'set.rar'
-            $made = Invoke-Tool $creator @('a', '-y', '-r', '-m3', '-s',
-              $arc) + $base $corpus $false
+            $made = Invoke-Tool $creator (@('a', '-y', '-r', '-m3', '-s',
+              $arc) + $base) $corpus $false
             $ren = Invoke-Tool $creator @('rn', '-y', $arc,
               'text.txt', 'empty.txt') $dir $false
             $renameRc[$who] = $ren.Rc
