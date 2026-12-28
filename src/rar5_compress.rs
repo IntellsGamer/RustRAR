@@ -387,7 +387,7 @@ fn filter_plan(chunk: &[u8], file_offset: u64) -> Option<(Vec<u8>, Vec<FilterSeg
         None
     } else {
         let mut transformed = chunk.to_vec();
-        let mut segments = Vec::new();
+        let mut segments: Vec<FilterSegment> = Vec::new();
         for (start, len, kind, bytes) in judged {
             transformed[start..start + len].copy_from_slice(&bytes);
             // Merge adjacent same-kind segments into one record.
