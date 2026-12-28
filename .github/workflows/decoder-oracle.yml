@@ -248,7 +248,7 @@ jobs:
           [IO.File]::WriteAllBytes("$corpus\image.rgb", $rgb)
           $delta = New-Object byte[] 512KB
           for ($i = 0; $i -lt $delta.Length; $i++) {
-            $delta[$i] = ($i * 3 + ($i / 1024)) % 256
+            $delta[$i] = ($i * 3 + [math]::Floor($i / 1024)) % 256
           }
           [IO.File]::WriteAllBytes("$corpus\columns.bin", $delta)
           $w = Join-Path $env:RUNNER_TEMP 'oracle'
