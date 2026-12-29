@@ -24398,4 +24398,96 @@ mod tests {
         assert_eq!(zsize, Some(4), "smaller zip entry not applied");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn volume_uptodate_resize_all_variants() {
+        // Batch of the stale-tail class: every format and
+        // entry point must apply an explicit -v resize (and a
+        // smaller same-mtime entry) instead of rc0 up-to-date
+        // leaving .001-.011 behind.
+        let dir = unique_temp_dir("rustrar-vol-variants").unwrap();
+        let big = dir.join("big.bin");
+        let data: Vec<u8> = (0..110_000u32).map(|i| (i * 37 % 251) as u8).collect();
+        let big_in = vec![big.to_string_lossy().into_owned()];
+        env::set_var("RUSTAR_LEVEL", "0");
+        env::remove_var("RUSTAR_FORCE");
+        env::remove_var("RUSTAR_AS");
+        // Byte-split formats via u command, unchanged input.
+        for name in ["v.zip", "v.7z", "v.tar"] {
+            fs::write(&big, &data).unwrap();
+            apply_entry_times(&big, 1_700_000_000, 0, 0);
+            let arc = dir.join(name);
+            env::remove_var("RUSTAR_UPDATE");
+            env::remove_var("RUSTAR_FRESHEN");
+            env::set_var("RUSTAR_VOLUME", "10240");
+            create_archive(&arc, &big_in).unwrap();
+            assert!(existing_volume_files(&arc).len() >= 10, "{name} create parts");
+            env::set_var("RUSTAR_VOLUME", "200000");
+            update_cmd(&arc, &big_in, false).unwrap();
+            assert_eq!(existing_volume_files(&arc).len(), 1, "{name} u resize stale");
+            // Freshen entry point, grow back then shrink.
+            env::set_var("RUSTAR_VOLUME", "10240");
+            update_cmd(&arc, &big_in, true).unwrap();
+            assert!(existing_volume_files(&arc).len() >= 10, "{name} f grow parts");
+            env::set_var("RUSTAR_VOLUME", "200000");
+            update_cmd(&arc, &big_in, true).unwrap();
+            assert_eq!(existing_volume_files(&arc).len(), 1, "{name} f resize stale");
+            // Smaller entry, same mtime, via a -u -v create path.
+            env::set_var("RUSTAR_VOLUME", "10240");
+            env::set_var("RUSTAR_UPDATE", "1");
+            create_archive(&arc, &big_in).unwrap();
+            assert!(existing_volume_files(&arc).len() >= 10, "{name} a-u grow parts");
+            fs::write(&big, b"tiny").unwrap();
+            apply_entry_times(&big, 1_700_000_000, 0, 0);
+            env::set_var("RUSTAR_VOLUME", "200000");
+            create_archive(&arc, &big_in).unwrap();
+            assert_eq!(existing_volume_files(&arc).len(), 1, "{name} smaller stale");
+            let first = existing_volume_files(&arc).remove(0);
+            let infos = list_entry_infos(&first).unwrap();
+            assert_eq!(
+                infos.iter().find(|e| e.name.ends_with("big.bin")).map(|e| e.size),
+                Some(4),
+                "{name} smaller entry not applied"
+            );
+            env::remove_var("RUSTAR_UPDATE");
+            for p in existing_volume_files(&arc) {
+                let _ = fs::remove_file(p);
+            }
+            let _ = fs::remove_file(&arc);
+        }
+        // RAR freshen + smaller same-mtime.
+        fs::write(&big, &data).unwrap();
+        apply_entry_times(&big, 1_700_000_000, 0, 0);
+        let arc = dir.join("v.rar");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        create_archive(&arc, &big_in).unwrap();
+        assert!(existing_volume_files(&arc).len() >= 10, "rar create parts");
+        env::set_var("RUSTAR_VOLUME", "200000");
+        update_cmd(&arc, &big_in, true).unwrap();
+        assert_eq!(existing_volume_files(&arc).len(), 1, "rar f resize stale");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        update_cmd(&arc, &big_in, false).unwrap();
+        assert!(existing_volume_files(&arc).len() >= 10, "rar u grow parts");
+        fs::write(&big, b"tiny").unwrap();
+        apply_entry_times(&big, 1_700_000_000, 0, 0);
+        env::set_var("RUSTAR_VOLUME", "200000");
+        update_cmd(&arc, &big_in, false).unwrap();
+        assert_eq!(existing_volume_files(&arc).len(), 1, "rar smaller stale");
+        // Plain archive split by u -v, unchanged input.
+        fs::write(&big, &data).unwrap();
+        apply_entry_times(&big, 1_700_000_000, 0, 0);
+        let parc = dir.join("plain.zip");
+        env::remove_var("RUSTAR_VOLUME");
+        create_archive(&parc, &big_in).unwrap();
+        env::set_var("RUSTAR_VOLUME", "10240");
+        update_cmd(&parc, &big_in, false).unwrap();
+        assert!(existing_volume_files(&parc).len() >= 10, "plain split parts");
+        assert!(!parc.exists(), "plain archive left beside parts");
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_LEVEL");
+        env::remove_var("RUSTAR_UPDATE");
+        env::remove_var("RUSTAR_FRESHEN");
+        env::remove_var("RUSTAR_FORCE");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
