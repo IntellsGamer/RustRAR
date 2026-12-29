@@ -24500,4 +24500,123 @@ mod tests {
         env::remove_var("RUSTAR_FORCE");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn volume_freshen_add_smaller_replaces_all_variants() {
+        // Exact stale-tail variant: 100K random entry in an
+        // 11-part set, the same file rewritten small, then
+        // `a -f -v10K out.zip small` reported rc0 "already up
+        // to date" and left all 11 parts with the old big
+        // entry. Freshen-add must replace the entry (and the
+        // set must shrink to one part) for every format, via
+        // both the `a -f` switch path and the `f` command,
+        // at the same volume size as the original create.
+        let dir = unique_temp_dir("rustrar-vol-freshen-add").unwrap();
+        let small = dir.join("small");
+        let mut state = 0x2545f4914f6cdd1du64;
+        let data: Vec<u8> = (0..100_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let small_in = vec![small.to_string_lossy().into_owned()];
+        env::set_var("RUSTAR_LEVEL", "0");
+        env::remove_var("RUSTAR_FORCE");
+        env::remove_var("RUSTAR_AS");
+        for name in ["out.zip", "out.7z", "out.tar", "out.rar"] {
+            let arc = dir.join(name);
+            // a -f switch path (create_archive + freshen env).
+            fs::write(&small, &data).unwrap();
+            apply_entry_times(&small, 1_700_000_000, 0, 0);
+            env::remove_var("RUSTAR_UPDATE");
+            env::remove_var("RUSTAR_FRESHEN");
+            env::remove_var("RUSTAR_CLI_ADD");
+            env::set_var("RUSTAR_VOLUME", "10240");
+            create_archive(&arc, &small_in).unwrap();
+            assert!(
+                existing_volume_files(&arc).len() >= 10,
+                "{name} create parts"
+            );
+            fs::write(&small, b"hi\n").unwrap();
+            apply_entry_times(&small, 1_700_000_000, 0, 0);
+            env::set_var("RUSTAR_FRESHEN", "1");
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            create_archive(&arc, &small_in).unwrap();
+            env::remove_var("RUSTAR_FRESHEN");
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert_eq!(
+                existing_volume_files(&arc).len(),
+                1,
+                "{name} a -f smaller left stale parts"
+            );
+            let first = existing_volume_files(&arc).remove(0);
+            let infos = list_entry_infos(&first).unwrap();
+            assert_eq!(
+                infos.iter().find(|e| e.name.ends_with("small")).map(|e| e.size),
+                Some(3),
+                "{name} a -f smaller entry not applied"
+            );
+            for p in existing_volume_files(&arc) {
+                let _ = fs::remove_file(p);
+            }
+            let _ = fs::remove_file(&arc);
+            // f command path, same sequence.
+            fs::write(&small, &data).unwrap();
+            apply_entry_times(&small, 1_700_000_000, 0, 0);
+            env::set_var("RUSTAR_VOLUME", "10240");
+            create_archive(&arc, &small_in).unwrap();
+            assert!(
+                existing_volume_files(&arc).len() >= 10,
+                "{name} recreate parts"
+            );
+            fs::write(&small, b"hi\n").unwrap();
+            apply_entry_times(&small, 1_700_000_000, 0, 0);
+            update_cmd(&arc, &small_in, true).unwrap();
+            assert_eq!(
+                existing_volume_files(&arc).len(),
+                1,
+                "{name} f smaller left stale parts"
+            );
+            let first = existing_volume_files(&arc).remove(0);
+            let infos = list_entry_infos(&first).unwrap();
+            assert_eq!(
+                infos.iter().find(|e| e.name.ends_with("small")).map(|e| e.size),
+                Some(3),
+                "{name} f smaller entry not applied"
+            );
+            for p in existing_volume_files(&arc) {
+                let _ = fs::remove_file(p);
+            }
+            let _ = fs::remove_file(&arc);
+        }
+        // Plain (non-volume) a -f smaller, same mtime.
+        let parc = dir.join("plain.zip");
+        fs::write(&small, &data).unwrap();
+        apply_entry_times(&small, 1_700_000_000, 0, 0);
+        env::remove_var("RUSTAR_VOLUME");
+        create_archive(&parc, &small_in).unwrap();
+        fs::write(&small, b"hi\n").unwrap();
+        apply_entry_times(&small, 1_700_000_000, 0, 0);
+        env::set_var("RUSTAR_FRESHEN", "1");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        create_archive(&parc, &small_in).unwrap();
+        env::remove_var("RUSTAR_FRESHEN");
+        env::remove_var("RUSTAR_CLI_ADD");
+        let infos = list_entry_infos(&parc).unwrap();
+        assert_eq!(
+            infos.iter().find(|e| e.name.ends_with("small")).map(|e| e.size),
+            Some(3),
+            "plain a -f smaller entry not applied"
+        );
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_LEVEL");
+        env::remove_var("RUSTAR_UPDATE");
+        env::remove_var("RUSTAR_FRESHEN");
+        env::remove_var("RUSTAR_FORCE");
+        env::remove_var("RUSTAR_CLI_ADD");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
