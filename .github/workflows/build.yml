@@ -748,6 +748,9 @@ jobs:
               }, IntPtr.Zero);
               return sb.ToString();
             }
+            public static IntPtr FindAny(int pid, string cls, bool visibleOnly) {
+              return Find(pid, cls, null, visibleOnly);
+            }
             public static IntPtr Find(int pid, string cls, string title, bool visibleOnly) {
               IntPtr found = IntPtr.Zero;
               EnumWindows((h, p) => {
@@ -761,7 +764,9 @@ jobs:
           '@
           function Wait-Win($proc, $cls, $title, $visibleOnly) {
             foreach ($i in 1..60) {
-              $h = [DriveMsg]::Find($proc.Id, $cls, $title, $visibleOnly)
+              # PowerShell marshals $null string as "", so an
+              # empty title means any title here.
+              $h = if ($title) { [DriveMsg]::Find($proc.Id, $cls, $title, $visibleOnly) } else { [DriveMsg]::FindAny($proc.Id, $cls, $visibleOnly) }
               if ($h -ne [IntPtr]::Zero) { return $h }
               if ($proc.HasExited) { throw "process exited waiting for $cls $title" }
               Start-Sleep -Milliseconds 500
@@ -773,7 +778,7 @@ jobs:
           $s = (Resolve-Path gui-drive\setup.exe).Path
           $proc = Start-Process $exe -ArgumentList @('gui-add', $s, $a) -PassThru
           $dlg = Wait-Win $proc 'RustRARDialogWindow' 'Archive name and parameters' $true
-          $mainVisible = [DriveMsg]::Find($proc.Id, 'RustRARMainWindow', $null, $true)
+          $mainVisible = [DriveMsg]::FindAny($proc.Id, 'RustRARMainWindow', $true)
           if ($mainVisible -ne [IntPtr]::Zero) { throw 'gui-add showed the main window' }
           Write-Host "archive name field: $([DriveMsg]::ItemText($dlg, 101))"
           Write-Host "files field: $([DriveMsg]::ItemText($dlg, 401))"
