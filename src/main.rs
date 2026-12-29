@@ -9644,12 +9644,14 @@ fn rar_portion_header(
         if file_flags & 0x0002 != 0 {
             p += 4;
         }
-        if file_flags & 0x0004 == 0 || p + 4 > body.len() {
-            return Err(bad(
-                "split RAR entry has no data CRC field; cannot write native volumes",
-            ));
+        if file_flags & 0x0004 != 0 && p + 4 <= body.len() {
+            body[p..p + 4].copy_from_slice(&crc.to_le_bytes());
         }
-        body[p..p + 4].copy_from_slice(&crc.to_le_bytes());
+        // No checksum field at all (hash mode none): the
+        // portion header simply carries no packed checksum,
+        // like the final header carries no unpacked one.
+        // Refusing made volume creation fail rc7 for such
+        // entries even though the layout allows splitting.
     }
     Ok(rar5_block(
         block.htype,
