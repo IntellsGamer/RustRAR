@@ -739,6 +739,15 @@ jobs:
             static string Txt(IntPtr h) { var b = new System.Text.StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint GetDlgItemText(IntPtr h, int id, System.Text.StringBuilder b, int n);
             public static string ItemText(IntPtr h, int id) { var b = new System.Text.StringBuilder(1024); GetDlgItemText(h, id, b, 1024); return b.ToString(); }
+            public static string Dump(int pid) {
+              var sb = new System.Text.StringBuilder();
+              EnumWindows((h, p) => {
+                uint wp; GetWindowThreadProcessId(h, out wp);
+                if (wp == (uint)pid) sb.AppendLine(h + " class=" + Cls(h) + " title=" + Txt(h) + " visible=" + IsWindowVisible(h));
+                return true;
+              }, IntPtr.Zero);
+              return sb.ToString();
+            }
             public static IntPtr Find(int pid, string cls, string title, bool visibleOnly) {
               IntPtr found = IntPtr.Zero;
               EnumWindows((h, p) => {
@@ -781,6 +790,9 @@ jobs:
           # 2. Main GUI Add -> file picker -> OK.
           $d = (Resolve-Path gui-drive\d.txt).Path
           $proc = Start-Process $exe -ArgumentList (Resolve-Path gui-drive).Path -PassThru
+          Start-Sleep -Seconds 3
+          Write-Host "windows for main pid $($proc.Id):"
+          Write-Host ([DriveMsg]::Dump($proc.Id))
           $main = Wait-Win $proc 'RustRARMainWindow' $null $true
           Start-Sleep -Seconds 2
           [DriveMsg]::SetForegroundWindow($main) | Out-Null
