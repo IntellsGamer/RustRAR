@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.13-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.14-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.13 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.14 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.13-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.13/RustRAR-10.8.13-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.13-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.13/RustRAR-10.8.13-Portable.zip) |
-| **Source** | [RustRAR-10.8.13-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.13/RustRAR-10.8.13-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.14-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.14/RustRAR-10.8.14-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.14-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.14/RustRAR-10.8.14-Portable.zip) |
+| **Source** | [RustRAR-10.8.14-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.14/RustRAR-10.8.14-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -71,7 +71,7 @@ the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
 
-## What's new in 10.8.13
+## What's new in 10.8.14
 
 - **Context menu fix.** Explorer context menu items could do
   nothing when clicked because spawning the app used a
@@ -554,4 +554,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.13.
+Version 10.8.14.
