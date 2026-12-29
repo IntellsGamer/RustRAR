@@ -1705,21 +1705,11 @@ fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::remove_file(src).map_err(|e| e.to_string())
 }
 fn volume_part_files(dir: &Path, file_name: &str) -> Vec<PathBuf> {
-    let mut parts: Vec<(u32, PathBuf)> = Vec::new();
-    if let Ok(read) = std::fs::read_dir(dir) {
-        for entry in read.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(rest) = name.strip_prefix(&format!("{file_name}.")) {
-                if rest.len() == 3 && rest.chars().all(|c| c.is_ascii_digit()) {
-                    if let Ok(n) = rest.parse::<u32>() {
-                        parts.push((n, entry.path()));
-                    }
-                }
-            }
-        }
-    }
-    parts.sort();
-    parts.into_iter().map(|(_, p)| p).collect()
+    // All volume namings (byte-split .NNN, native .partN.rar,
+    // old .rNN, recovery .rev): matching only .NNN made RAR
+    // volume creation report "no parts" and left the previous
+    // set's parts stale when recreating smaller.
+    crate::existing_volume_files(&dir.join(file_name))
 }
 /// Build in sibling temp (volumes: sibling temp dir), move into
 /// place with rollback; cancel/failure preserves existing target
