@@ -1981,7 +1981,12 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
             let lower = name.to_lowercase();
             let byte_split = lower
                 .strip_prefix(&split_prefix)
-                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                // Foreign split namings for the same base
+                // (`vol.zip.part001`, `vol.part1.zip`): a stale
+                // tail in either scheme must go with the set.
+                || parse_volume_name(&name)
+                    .is_some_and(|(_, _, _, _, base)| base.eq_ignore_ascii_case(&fname));
             let native_part = native
                 && lower.strip_prefix(&part_prefix).is_some_and(|rest| {
                     rest.strip_suffix(".rar")
@@ -8814,9 +8819,14 @@ fn post_create(archive: &Path) -> io::Result<()> {
     // the outer call on the volume-set name skips them and the
     // SFX conversion (the volume writer emits the stub).
     let tmp_post = env::var("RUSTAR_VOLUME_TMP_POST").is_ok_and(|v| v == "1");
+    // A finished volume set has no plain archive file (byte-split
+    // ZIP/7z/TAR parts, native RAR partN): comment/RR/lock were
+    // applied to the reassembled temp before splitting, so the
+    // outer call must not apply them to the missing base name
+    // (rc7 after a successful split) or to part 1 (corruption).
     let volume_set = !tmp_post
-        && volume_size().is_some()
-        && native_rar_volumes(archive);
+        && ((volume_size().is_some() && native_rar_volumes(archive))
+            || (!archive.is_file() && first_volume_path(archive).is_file()));
     if !volume_set {
         if let Some(text) = comment_text_from_env()? {
             set_comment_dispatch(archive, &text)?;
@@ -8881,7 +8891,9 @@ fn post_create(archive: &Path) -> io::Result<()> {
     }
     if !tmp_post && env::var("RUSTAR_TEST_AFTER").is_ok_and(|v| v == "1") {
         // With volumes the archive itself does not exist; test part 1.
-        let target = if volume_size().is_some() {
+        let target = if volume_size().is_some()
+            || (!archive.is_file() && first_volume_path(archive).is_file())
+        {
             first_volume_path(archive)
         } else {
             archive.to_path_buf()
@@ -8907,7 +8919,9 @@ fn post_create(archive: &Path) -> io::Result<()> {
         // SFX the .exe is the finished file. A percent spec resolves
         // against the finished set's volume count in rv_cmd_spec.
         let exe = archive.with_extension("exe");
-        let target = if volume_size().is_some() {
+        let target = if volume_size().is_some()
+            || (!archive.is_file() && first_volume_path(archive).is_file())
+        {
             first_volume_path(archive)
         } else if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") && exe.is_file() {
             exe
@@ -9049,9 +9063,12 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
                         return append_rar_repack_gated(&set, inputs, Some(freshen));
                     }
                     Some(_) => {
-                        return Err(bad(
-                            "-u/-f update of an existing volume set is only supported for RAR archives",
-                        ));
+                        // Byte-split set (ZIP/7z/TAR .001...):
+                        // reassemble, gated-update, resplit at
+                        // the requested size, stale tail removed.
+                        // Refusing here left .zip.001-.011 stale
+                        // with rc7 on every -u/-f shrink.
+                        return update_split_volume_set(archive, inputs, freshen);
                     }
                     None if freshen => {
                         return Err(bad(&format!("{} does not exist", archive.display())));
@@ -9246,14 +9263,18 @@ fn create_volumes(archive: &Path, inputs: &[String], sizes: &[u64]) -> io::Resul
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if native {
-        // Comment/QO/RR/lock go on the temp archive; the volume
-        // writer carries the service blocks (and main-header
-        // lock flag) into the set. Headers are still plain here
+    {
+        // Comment/QO/RR/lock go on the temp archive before
+        // splitting (native: the volume writer carries the
+        // service blocks into the set; byte-split: reassembling
+        // the parts yields the finished archive). Applying them
+        // in the outer post_create instead targeted the missing
+        // plain name for ZIP sets and failed rc7 after the parts
+        // were already written. Headers are still plain here
         // even under -hp, so service rebuilds can parse them.
         env::set_var("RUSTAR_VOLUME_TMP_POST", "1");
         let posted = post_create(&tmp).and_then(|()| {
-            if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+            if native && env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
                 apply_sfx_options(&tmp)
             } else {
                 Ok(())
@@ -9282,12 +9303,11 @@ fn create_volumes(archive: &Path, inputs: &[String], sizes: &[u64]) -> io::Resul
         for p in &existing_files {
             let _ = fs::remove_file(p);
         }
-        if vn_active() || native {
-            // The set replaces the plain archive name; leaving a
-            // stale name.rar beside partN parts would make .rev
-            // volume discovery ambiguous.
-            let _ = fs::remove_file(archive);
-        }
+        // The set replaces the plain archive name in every
+        // scheme: a stale plain vol.zip beside new .zip.001
+        // parts (or name.rar beside partN, ambiguous for .rev
+        // discovery) would shadow the recreated smaller set.
+        let _ = fs::remove_file(archive);
     }
     if native {
         let result = write_native_rar_volumes(&tmp, archive, sizes);
@@ -16330,6 +16350,181 @@ fn append_rar_repack_gated(
     Ok(())
 }
 
+/// `-u`/`-f` update of a byte-split volume set (ZIP/7z/TAR
+/// `vol.zip.001`...), or of a plain archive being split by the
+/// update (`u -v<size> vol.zip`): reassemble the contiguous
+/// parts, run the gated update on the whole archive, apply
+/// post switches (comment/RR) before splitting, then replace
+/// the whole old set at the requested volume size (the first
+/// part's size when no -v was given). Replacing the set whole
+/// is what removes the stale tail when the update shrinks it;
+/// refusing non-RAR sets here left `.zip.001`-`.011` stale
+/// behind an rc7. The old set is touched only after the new
+/// parts are fully built beside it in a temp dir.
+fn update_split_volume_set(
+    archive: &Path,
+    inputs: &[String],
+    freshen_only: bool,
+) -> io::Result<()> {
+    // The set may be named by its first part (vol.zip.001)
+    // rather than its base (vol.zip).
+    let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let base_name = match parse_volume_name(&name) {
+        Some((_, _, _, _, base))
+            if is_zip_name(&base) || ends_with_ci(&base, ".7z") || is_tar_name(&base) =>
+        {
+            base
+        }
+        _ => name.clone(),
+    };
+    let base = if base_name == name {
+        archive.to_path_buf()
+    } else {
+        archive.with_file_name(&base_name)
+    };
+    let dir = base.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let dir = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
+    if fs::symlink_metadata(&base).is_ok_and(|m| m.is_dir()) {
+        return Err(bad(&format!("{} is a directory", base.display())));
+    }
+    let existing = existing_volume_files(&base);
+    // First part in whatever split naming the set uses
+    // (.001, .part001, .part1.zip); output is normalized to
+    // .001 and the old naming is removed with the set.
+    let first = existing.iter().find_map(|p| {
+        let fname = p.file_name()?.to_string_lossy().into_owned();
+        let (prefix, num, width, suffix, parsed_base) = parse_volume_name(&fname)?;
+        (num == 1 && parsed_base.eq_ignore_ascii_case(&base_name))
+            .then_some((p.clone(), prefix, width, suffix))
+    });
+    let sizes = {
+        let requested = volume_sizes();
+        if !requested.is_empty() {
+            requested
+        } else if let Some((first_path, _, _, _)) = &first {
+            vec![fs::metadata(first_path).map(|m| m.len()).unwrap_or(0).max(1)]
+        } else {
+            return Err(bad(&format!("{} does not exist", base.display())));
+        }
+    };
+    let tmp_dir = unique_temp_dir("rustrar-vol-update")?;
+    let result = (|| -> io::Result<usize> {
+        let tmp_arc = tmp_dir.join(&base_name);
+        {
+            let mut out = create_private_file(&tmp_arc)?;
+            if let Some((_, prefix, width, suffix)) = &first {
+                // Contiguous parts only: a gapped stale tail
+                // beyond the real set is not reassembled (and
+                // is removed below); a genuinely missing middle
+                // part makes the gated update fail on the
+                // truncated archive before anything is replaced.
+                let mut part = 1u32;
+                loop {
+                    let p = dir.join(format!("{prefix}{part:0width$}{suffix}"));
+                    if !p.is_file() {
+                        break;
+                    }
+                    copy_cancel(&mut File::open(&p)?, &mut out)?;
+                    part += 1;
+                    if part > 10000 {
+                        break;
+                    }
+                }
+            } else if base.is_file() {
+                copy_cancel(&mut File::open(&base)?, &mut out)?;
+            } else if !existing.is_empty() {
+                return Err(bad(&format!(
+                    "missing first volume {} (only stale parts of {} remain)",
+                    first_volume_path(&base).display(),
+                    base.display()
+                )));
+            } else {
+                return Err(bad(&format!("{} does not exist", base.display())));
+            }
+            out.flush()?;
+        }
+        // Gated update of the reassembled archive. Volume and
+        // update env must not re-enter volume handling or force
+        // a fresh recreate (-af) inside; freshen_only is the gate.
+        let saved: Vec<(&str, Option<String>)> = [
+            "RUSTAR_VOLUME", "RUSTAR_VOLUME_LIST", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_CLI_ADD", "RUSTAR_FORCE_ADD",
+            "RUSTAR_AF",
+        ]
+        .iter()
+        .map(|k| (*k, env::var(k).ok()))
+        .collect();
+        for (k, _) in &saved {
+            env::remove_var(k);
+        }
+        let updated = update_archive(&tmp_arc, inputs, freshen_only);
+        for (k, v) in saved {
+            match v {
+                Some(v) => env::set_var(k, v),
+                None => env::remove_var(k),
+            }
+        }
+        updated?;
+        // Comment/RR on the whole archive, before splitting;
+        // the outer post_create skips them for a volume set.
+        env::set_var("RUSTAR_VOLUME_TMP_POST", "1");
+        let posted = post_create(&tmp_arc);
+        env::remove_var("RUSTAR_VOLUME_TMP_POST");
+        posted?;
+        // Split into a temp parts dir first: a failure here
+        // leaves the old set intact.
+        let parts_dir = tmp_dir.join("parts");
+        fs::create_dir(&parts_dir)?;
+        let mut input = File::open(&tmp_arc)?;
+        let total = input.metadata()?.len();
+        if total == 0 {
+            return Err(bad(&format!("{} is empty", base.display())));
+        }
+        let mut part = 1u32;
+        let mut written = 0u64;
+        let mut buf = vec![0u8; 1024 * 1024];
+        while written < total {
+            let size = volume_size_for(&sizes, part);
+            let part_path = parts_dir.join(format!("{base_name}.{part:03}"));
+            let mut out = create_new_file(&part_path)?;
+            let mut remaining = size.min(total - written);
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = input.read(&mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
+                written += n as u64;
+                remaining -= n as u64;
+            }
+            out.flush()?;
+            part += 1;
+        }
+        drop(input);
+        let count = part - 1;
+        // Replace the whole old set (every naming, stale tail
+        // included) plus any stale plain archive beside it.
+        for p in &existing {
+            let _ = fs::remove_file(p);
+        }
+        let _ = fs::remove_file(&base);
+        for e in fs::read_dir(&parts_dir)?.flatten() {
+            move_file(&e.path(), &dir.join(e.file_name()))?;
+        }
+        Ok(count as usize)
+    })();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let count = result?;
+    println!(
+        "{} {} ({} volumes)",
+        if freshen_only { "freshened" } else { "updated" },
+        base.display(),
+        count
+    );
+    Ok(())
+}
+
 pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
     if let Ok(Format::Legacy(kind)) = detect(path) {
         return Err(bad(&format!("{} archives are unpack-only; entries cannot be deleted", kind.label())));
@@ -18224,6 +18419,20 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     {
         set_path = first_volume_path(archive);
         &set_path
+    } else if archive.is_file() && is_volume_set(archive) {
+        // Byte-split set named by its first part (vol.zip.001):
+        // normalize to the base so post switches target the set,
+        // not part 1.
+        let fname = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match parse_volume_name(&fname) {
+            Some((_, _, _, _, base))
+                if is_zip_name(&base) || ends_with_ci(&base, ".7z") || is_tar_name(&base) =>
+            {
+                set_path = archive.with_file_name(base);
+                &set_path
+            }
+            _ => archive,
+        }
     } else {
         archive
     };
@@ -18235,6 +18444,17 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
             || password().is_some())
     {
         append_rar_repack_gated(archive, inputs, Some(freshen_only))
+    } else if !native_rar_volumes(archive)
+        && ((!archive.is_file() && first_volume_path(archive).is_file())
+            || (archive.is_file() && volume_size().is_some()))
+    {
+        // Byte-split set named by its base (vol.zip, parts
+        // .001... beside it), or a plain archive the update
+        // splits with -v: gated update + resplit, stale tail
+        // removed. This used to fall into update_archive and
+        // fail rc7 ("cannot update a volume set in place" /
+        // does-not-exist), leaving the old parts stale.
+        update_split_volume_set(archive, inputs, freshen_only)
     } else {
         update_archive(archive, inputs, freshen_only)
     };
@@ -23967,9 +24187,51 @@ mod tests {
         env::set_var("RUSTAR_VOLUME", "200000");
         let shrunk = create_archive(&arc, &small_in);
         let parts_shrunk = existing_volume_files(&arc).len();
+        // ZIP byte-split set, same lifecycle: recreate smaller
+        // and -u/-f update of the existing set used to fail rc7
+        // ("only supported for RAR") leaving .zip.001-.011 and
+        // a stale plain vol.zip behind.
+        let zarc = dir.join("vol.zip");
+        env::remove_var("RUSTAR_UPDATE");
+        env::remove_var("RUSTAR_FORCE");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        fs::write(&small, b"small").unwrap();
+        let zcreated = create_archive(&zarc, &big_in);
+        let zparts_before = existing_volume_files(&zarc).len();
+        let zrefused = create_archive(&zarc, &small_in);
+        fs::write(dir.join("vol.zip.099"), b"stale").unwrap();
+        fs::write(&zarc, b"stale plain archive").unwrap();
+        env::set_var("RUSTAR_FORCE", "1");
+        let zrecreated = create_archive(&zarc, &small_in);
+        let zparts_after = existing_volume_files(&zarc).len();
+        let zplain_after_recreate = zarc.exists();
+        env::remove_var("RUSTAR_FORCE");
+        env::set_var("RUSTAR_UPDATE", "1");
+        let zupdated = create_archive(&zarc, &big_in);
+        let zparts_updated = existing_volume_files(&zarc).len();
+        fs::write(&small, b"small newer copy v2").unwrap();
+        apply_entry_times(&small, 1_900_000_000, 0, 0);
+        env::set_var("RUSTAR_VOLUME", "200000");
+        let zshrunk = create_archive(&zarc, &small_in);
+        let zparts_shrunk = existing_volume_files(&zarc).len();
+        // f command on the base name, then u command naming
+        // the first part directly (no -v: first part's size).
+        env::remove_var("RUSTAR_UPDATE");
+        fs::write(&small, b"small newer copy v3").unwrap();
+        apply_entry_times(&small, 1_900_000_100, 0, 0);
+        let zfreshened = update_cmd(&zarc, &small_in, true);
+        let zparts_freshened = existing_volume_files(&zarc).len();
+        env::remove_var("RUSTAR_VOLUME");
+        fs::write(&small, b"small newer copy v4").unwrap();
+        apply_entry_times(&small, 1_900_000_200, 0, 0);
+        let zupdated_first = update_cmd(&dir.join("vol.zip.001"), &small_in, false);
+        let zparts_final = existing_volume_files(&zarc);
+        let zplain_final = zarc.exists();
         env::remove_var("RUSTAR_VOLUME");
         env::remove_var("RUSTAR_LEVEL");
         env::remove_var("RUSTAR_UPDATE");
+        env::remove_var("RUSTAR_FRESHEN");
+        env::remove_var("RUSTAR_FORCE");
         created.unwrap();
         assert!(parts_before >= 10, "expected ~11 parts, got {parts_before}");
         assert!(refused.is_err(), "recreate without force must refuse");
@@ -23982,6 +24244,27 @@ mod tests {
         let infos = list_entry_infos(&dir.join("vol.part1.rar")).unwrap();
         assert!(infos.iter().any(|e| e.name.ends_with("big.bin")));
         assert!(infos.iter().any(|e| e.name.ends_with("small.txt")));
+        zcreated.unwrap();
+        assert!(zparts_before >= 10, "expected ~11 zip parts, got {zparts_before}");
+        assert!(zrefused.is_err(), "zip recreate without force must refuse");
+        zrecreated.unwrap();
+        assert_eq!(zparts_after, 1, "stale zip parts left after recreate");
+        assert!(!zplain_after_recreate, "stale plain vol.zip left beside parts");
+        zupdated.unwrap();
+        assert!(zparts_updated >= 10, "zip update -v parts {zparts_updated}");
+        zshrunk.unwrap();
+        assert_eq!(zparts_shrunk, 1, "zip update shrink left stale tail");
+        zfreshened.unwrap();
+        assert_eq!(zparts_freshened, 1, "zip freshen left stale tail");
+        zupdated_first.unwrap();
+        assert!(!zplain_final, "plain vol.zip reappeared beside parts");
+        assert!(
+            zparts_final.len() <= 2,
+            "zip u on first part left stale parts: {zparts_final:?}"
+        );
+        let zinfos = list_entry_infos(&dir.join("vol.zip.001")).unwrap();
+        assert!(zinfos.iter().any(|e| e.name.ends_with("big.bin")));
+        assert!(zinfos.iter().any(|e| e.name.ends_with("small.txt")));
         let _ = fs::remove_dir_all(&dir);
     }
 }
