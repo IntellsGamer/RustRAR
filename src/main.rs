@@ -4502,6 +4502,18 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             if args.len() < 2 {
                 return Err(bad("a needs an archive"));
             }
+            // `a -f` is freshen-add: replace the archive with
+            // the given files. It used to fall into the
+            // freshen gate, so a new small input was skipped
+            // as "already up to date" and the old 11-part set
+            // with the big entry stayed stale. The `f`
+            // command keeps freshen-existing-only semantics,
+            // and `x -f` keeps extract-freshen.
+            if env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1") {
+                env::remove_var("RUSTAR_FRESHEN");
+                env::set_var("RUSTAR_FORCE", "1");
+                env::set_var("RUSTAR_FRESHEN_ADD", "1");
+            }
             env::set_var("RUSTAR_CLI_ADD", "1");
             let archive = ag_archive_path(Path::new(&args[1]));
             let default_inputs;
@@ -9030,6 +9042,21 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
                     "method {m} is not a RAR method; RAR compression is chosen with -m0 (store) to -m5 (best)"
                 )));
             }
+        }
+    }
+    // Freshen-add (`a -f`) replaces the whole archive: with
+    // volumes create_volumes(force) removes the old set, but
+    // a plain archive would otherwise go through the append
+    // path and keep its old entries beside the new input.
+    if env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1")
+        && volume_size().is_none()
+        && env::var("RUSTAR_VOLUME_ACTIVE").is_err()
+    {
+        for p in existing_volume_files(archive) {
+            let _ = fs::remove_file(p);
+        }
+        if archive.is_file() {
+            fs::remove_file(archive)?;
         }
     }
     // Volume splitting: build the whole archive to a temp sibling,
@@ -24503,15 +24530,17 @@ mod tests {
 
     #[test]
     fn volume_freshen_add_smaller_replaces_all_variants() {
-        // Exact stale-tail variant: 100K random entry in an
-        // 11-part set, the same file rewritten small, then
-        // `a -f -v10K out.zip small` reported rc0 "already up
-        // to date" and left all 11 parts with the old big
-        // entry. Freshen-add must replace the entry (and the
-        // set must shrink to one part) for every format, via
-        // both the `a -f` switch path and the `f` command,
-        // at the same volume size as the original create.
+        // Exact stale-tail variant: 100K random big entry in
+        // an 11-part set, then `a -f -v10K out.zip small`
+        // reported rc0 "already up to date" and left all 11
+        // parts with the old big entry. Freshen-add must
+        // replace the archive (one part, only the small
+        // entry) for every format at the same volume size
+        // as the original create; the `f` command keeps
+        // freshen-existing-only and must replace a smaller
+        // same-name entry instead of leaving the tail.
         let dir = unique_temp_dir("rustrar-vol-freshen-add").unwrap();
+        let big = dir.join("big");
         let small = dir.join("small");
         let mut state = 0x2545f4914f6cdd1du64;
         let data: Vec<u8> = (0..100_000)
@@ -24523,30 +24552,47 @@ mod tests {
             })
             .collect();
         let small_in = vec![small.to_string_lossy().into_owned()];
+        let big_in = vec![big.to_string_lossy().into_owned()];
         env::set_var("RUSTAR_LEVEL", "0");
         env::remove_var("RUSTAR_FORCE");
         env::remove_var("RUSTAR_AS");
         for name in ["out.zip", "out.7z", "out.tar", "out.rar"] {
             let arc = dir.join(name);
-            // a -f switch path (create_archive + freshen env).
-            fs::write(&small, &data).unwrap();
-            apply_entry_times(&small, 1_700_000_000, 0, 0);
+            // Exact CLI: a -v10k out.<ext> big (11 parts),
+            // then a -f -v10k out.<ext> small.
+            fs::write(&big, &data).unwrap();
+            apply_entry_times(&big, 1_700_000_000, 0, 0);
+            fs::write(&small, b"hi\n").unwrap();
             env::remove_var("RUSTAR_UPDATE");
             env::remove_var("RUSTAR_FRESHEN");
             env::remove_var("RUSTAR_CLI_ADD");
-            env::set_var("RUSTAR_VOLUME", "10240");
-            create_archive(&arc, &small_in).unwrap();
+            env::remove_var("RUSTAR_VOLUME");
+            env::remove_var("RUSTAR_VOLUME_LIST");
+            run(&[
+                "a".into(),
+                "-v10k".into(),
+                arc.to_string_lossy().into_owned(),
+                big.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
             assert!(
                 existing_volume_files(&arc).len() >= 10,
                 "{name} create parts"
             );
-            fs::write(&small, b"hi\n").unwrap();
-            apply_entry_times(&small, 1_700_000_000, 0, 0);
-            env::set_var("RUSTAR_FRESHEN", "1");
-            env::set_var("RUSTAR_CLI_ADD", "1");
-            create_archive(&arc, &small_in).unwrap();
+            run(&[
+                "a".into(),
+                "-f".into(),
+                "-v10k".into(),
+                arc.to_string_lossy().into_owned(),
+                small.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
             env::remove_var("RUSTAR_FRESHEN");
+            env::remove_var("RUSTAR_FRESHEN_ADD");
+            env::remove_var("RUSTAR_FORCE");
             env::remove_var("RUSTAR_CLI_ADD");
+            env::remove_var("RUSTAR_VOLUME");
+            env::remove_var("RUSTAR_VOLUME_LIST");
             assert_eq!(
                 existing_volume_files(&arc).len(),
                 1,
@@ -24558,6 +24604,10 @@ mod tests {
                 infos.iter().find(|e| e.name.ends_with("small")).map(|e| e.size),
                 Some(3),
                 "{name} a -f smaller entry not applied"
+            );
+            assert!(
+                !infos.iter().any(|e| e.name.ends_with("big")),
+                "{name} a -f left old big entry"
             );
             for p in existing_volume_files(&arc) {
                 let _ = fs::remove_file(p);
@@ -24592,24 +24642,37 @@ mod tests {
             }
             let _ = fs::remove_file(&arc);
         }
-        // Plain (non-volume) a -f smaller, same mtime.
+        // Plain (non-volume) a -f replace, plus a stale part
+        // beside it that must not survive.
         let parc = dir.join("plain.zip");
-        fs::write(&small, &data).unwrap();
-        apply_entry_times(&small, 1_700_000_000, 0, 0);
-        env::remove_var("RUSTAR_VOLUME");
-        create_archive(&parc, &small_in).unwrap();
+        fs::write(&big, &data).unwrap();
+        apply_entry_times(&big, 1_700_000_000, 0, 0);
         fs::write(&small, b"hi\n").unwrap();
-        apply_entry_times(&small, 1_700_000_000, 0, 0);
-        env::set_var("RUSTAR_FRESHEN", "1");
-        env::set_var("RUSTAR_CLI_ADD", "1");
-        create_archive(&parc, &small_in).unwrap();
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_VOLUME_LIST");
+        create_archive(&parc, &big_in).unwrap();
+        fs::write(dir.join("plain.zip.001"), b"stale").unwrap();
+        run(&[
+            "a".into(),
+            "-f".into(),
+            parc.to_string_lossy().into_owned(),
+            small.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
         env::remove_var("RUSTAR_FRESHEN");
+        env::remove_var("RUSTAR_FRESHEN_ADD");
+        env::remove_var("RUSTAR_FORCE");
         env::remove_var("RUSTAR_CLI_ADD");
+        assert!(!dir.join("plain.zip.001").exists(), "plain a -f left stale part");
         let infos = list_entry_infos(&parc).unwrap();
         assert_eq!(
             infos.iter().find(|e| e.name.ends_with("small")).map(|e| e.size),
             Some(3),
             "plain a -f smaller entry not applied"
+        );
+        assert!(
+            !infos.iter().any(|e| e.name.ends_with("big")),
+            "plain a -f left old big entry"
         );
         env::remove_var("RUSTAR_VOLUME");
         env::remove_var("RUSTAR_LEVEL");
