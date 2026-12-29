@@ -84,6 +84,9 @@ the file-associations component. Windows 11 may still show its one-time
   ratio, because creation never set a progress total. Creation
   now counts unpacked input bytes across RAR/ZIP/7z/TAR and
   reports a real compression ratio.
+- **Dialog OK buttons work.** The dialog framework cleared its
+  result while destroying the window after OK, so confirming
+  the Add dialog (and other dialogs) silently acted as Cancel.
 - **Add flow is drive-tested in CI.** The workflow now clicks
   through context Add and main-window Add (file picker included)
   and asserts the archive is actually created.

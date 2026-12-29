@@ -8314,6 +8314,9 @@ fn run_dialog_inner(
             let _ = EnableWindow(owner, true);
             let _ = SetForegroundWindow(owner);
         }
+        // Take the result before destroying: WM_DESTROY must
+        // not be able to turn an OK into a Cancel.
+        let result = (*state_ptr).result.take();
         if IsWindow(hwnd).as_bool() {
             let _ = DestroyWindow(hwnd);
         }
@@ -8332,7 +8335,7 @@ fn run_dialog_inner(
             Some(Err(e)) if e == "Cancelled." => None,
             other => other,
         };
-        (state.result, worker_result)
+        (result, worker_result)
     }
 }
 
@@ -8568,9 +8571,12 @@ unsafe fn dlg_wndproc_inner(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // Never clear result here: run_dialog_inner destroys
+            // the window after OK and then reads the result.
+            // Clearing it made every dialog OK act as Cancel
+            // (Add dialog OK did nothing).
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DlgState;
             if !state.is_null() {
-                (*state).result = None;
                 (*state).done = true;
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
