@@ -24407,7 +24407,17 @@ mod tests {
         // leaving .001-.011 behind.
         let dir = unique_temp_dir("rustrar-vol-variants").unwrap();
         let big = dir.join("big.bin");
-        let data: Vec<u8> = (0..110_000u32).map(|i| (i * 37 % 251) as u8).collect();
+        // Incompressible: 7z ignores the store level env here
+        // and a patterned file collapses to one part.
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let data: Vec<u8> = (0..110_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
         let big_in = vec![big.to_string_lossy().into_owned()];
         env::set_var("RUSTAR_LEVEL", "0");
         env::remove_var("RUSTAR_FORCE");
