@@ -739,6 +739,14 @@ jobs:
             static string Txt(IntPtr h) { var b = new System.Text.StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint GetDlgItemText(IntPtr h, int id, System.Text.StringBuilder b, int n);
             public static string ItemText(IntPtr h, int id) { var b = new System.Text.StringBuilder(1024); GetDlgItemText(h, id, b, 1024); return b.ToString(); }
+            [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, string l);
+            public static bool SetItemText(IntPtr h, int id, string text) {
+              IntPtr ctl = GetDlgItem(h, id);
+              if (ctl == IntPtr.Zero) return false;
+              SendMessage(ctl, 0x000C, IntPtr.Zero, text); // WM_SETTEXT
+              return true;
+            }
             public static string Dump(int pid) {
               var sb = new System.Text.StringBuilder();
               EnumWindows((h, p) => {
@@ -805,8 +813,13 @@ jobs:
           $picker = Wait-Win $proc '#32770' $null $true
           [DriveMsg]::SetForegroundWindow($picker) | Out-Null
           Start-Sleep -Seconds 1
-          [System.Windows.Forms.SendKeys]::SendWait($d)
-          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          # Filename edit is id 1148 in the common dialog; set it
+          # directly instead of trusting keyboard focus, then OK.
+          if (-not [DriveMsg]::SetItemText($picker, 1148, $d)) { throw 'picker filename edit not found' }
+          [DriveMsg]::PostMessage($picker, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
+          Start-Sleep -Seconds 1
+          Write-Host "windows after picker OK:"
+          Write-Host ([DriveMsg]::Dump($proc.Id))
           $dlg = Wait-Win $proc 'RustRARDialogWindow' 'Archive name and parameters' $true
           [DriveMsg]::PostMessage($dlg, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
           foreach ($i in 1..60) {
