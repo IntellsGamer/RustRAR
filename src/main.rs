@@ -3180,9 +3180,85 @@ const PROFILE_EXTRAS: [(&str, &str); 2] = [
     ("extra_gui", "gui-extra.txt"),
 ];
 
+/// Overlay switches already parsed into env (e.g. `-m5 -s profile
+/// save x`) onto a settings snapshot. Without this the snapshot
+/// silently kept file defaults (level 5 = -m3, solid=false).
+fn overlay_env_switches(s: &mut Settings) {
+    if let Ok(v) = env::var("RUSTAR_LEVEL") {
+        if let Ok(n) = v.parse::<i64>() {
+            s.level = n.clamp(0, 9);
+        }
+    }
+    if let Ok(v) = env::var("RUSTAR_SOLID") {
+        s.solid = v == "1";
+    }
+    if let Ok(v) = env::var("RUSTAR_METHOD") {
+        if !v.is_empty() {
+            s.method = v;
+        }
+    }
+    if let Ok(v) = env::var("RUSTAR_OVERWRITE") {
+        if !v.is_empty() {
+            s.overwrite_mode = v;
+        }
+    }
+    if let Ok(v) = env::var("RUSTAR_DICT") {
+        if let Ok(n) = v.parse::<u64>() {
+            s.dictionary = n;
+        }
+    }
+    if let Ok(v) = env::var("RUSTAR_THREADS") {
+        if let Ok(n) = v.parse::<usize>() {
+            s.threads = n.min(64);
+        }
+    }
+}
+
+/// Parse trailing switches on `profile save <name> -m5 -s ...`.
+/// The profile command is literal-operand, so the main switch
+/// parser never sees these; dropping them silently saved defaults.
+fn profile_save_switches(s: &mut Settings, args: &[String]) -> io::Result<()> {
+    for a in args {
+        match a.as_str() {
+            "-s" | "--solid" => s.solid = true,
+            "-s-" | "--no-solid" => s.solid = false,
+            "-o+" => s.overwrite_mode = "overwrite".into(),
+            "-o-" => s.overwrite_mode = "skip".into(),
+            "-or" => s.overwrite_mode = "rename".into(),
+            _ if a.starts_with("-m") && a.len() == 3 => {
+                s.level = match &a[2..] {
+                    "0" => 0, "1" => 1, "2" => 3, "3" => 5, "4" => 7, "5" => 9,
+                    _ => return Err(bad(&format!("bad compression level {a} (use -m0..-m5)"))),
+                };
+            }
+            _ if a.starts_with("-md") && a.len() > 3 => {
+                s.dictionary = parse_dict_size(&a[3..])?;
+            }
+            _ if a.starts_with("-mt") && a.len() > 3 => {
+                s.threads = a[3..].parse::<usize>()
+                    .map_err(|_| bad("-mt needs a number, e.g. -mt4"))?.min(64);
+            }
+            _ if a.starts_with("--method=") => {
+                s.method = a["--method=".len()..].to_string();
+            }
+            _ => return Err(bad(&format!(
+                "unsupported profile save switch {a} (use -m0..-m5, -s/-s-, -md<size>, -mt<n>, --method=<name>, -o+/-o-/-or)"
+            ))),
+        }
+    }
+    Ok(())
+}
+
 pub fn profile_save(name: &str) -> io::Result<()> {
+    profile_save_args(name, &[])
+}
+
+pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
     let path = profile_path(name)?;
-    save_settings_to(&load_settings(), &path)?;
+    let mut snapshot = load_settings();
+    overlay_env_switches(&mut snapshot);
+    profile_save_switches(&mut snapshot, switches)?;
+    save_settings_to(&snapshot, &path)?;
     // Full snapshot: append both GUI extra files (default format,
     // dictionary text, dialog options, ...) as prefixed lines.
     let mut text = fs::read_to_string(&path).unwrap_or_default();
@@ -3293,7 +3369,7 @@ pub fn profile_delete(name: &str) -> io::Result<()> {
 
 fn profile_cmd(args: &[String]) -> io::Result<()> {
     match args.get(1).map(|s| s.as_str()) {
-        Some("save") => profile_save(req(args, 2)?),
+        Some("save") => profile_save_args(req(args, 2)?, &args[3.min(args.len())..]),
         Some("list") | None => {
             let names = list_profiles();
             if names.is_empty() {
@@ -21782,6 +21858,13 @@ mod tests {
     // are process-global, so parallel tests would race each other.
     #[test]
     fn cancel_password_and_duplicate_index() {
+        // Profile save switches: -m5 -s must capture level 9 +
+        // solid, not file defaults (level 5 = -m3, solid=false).
+        let mut ps = Settings::default();
+        profile_save_switches(&mut ps, &["-m5".into(), "-s".into()]).unwrap();
+        assert_eq!(ps.level, 9);
+        assert!(ps.solid);
+        assert!(profile_save_switches(&mut ps, &["-zz".into()]).is_err());
         // CLI gaps: exit codes, RAR units, idn, time selector.
         assert_eq!(exit_code_for(&bad("wrong password")), 11);
         assert_eq!(exit_code_for(&bad("unknown switch -zz")), 7);
