@@ -4409,7 +4409,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         return run_gui(None);
     }
-    if args.len() == 1 && Path::new(&args[0]).is_file() {
+    if args.len() == 1
+        && (Path::new(&args[0]).is_file() || Path::new(&args[0]).is_dir())
+    {
         return run_gui(Some(PathBuf::from(&args[0])));
     }
     // exact-arg-count validation helper

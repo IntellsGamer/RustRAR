@@ -3242,7 +3242,13 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
         // actions carry input files and must never open the
         // first selected .exe/.msi as an archive.
         if let Some(path) = initial {
-            open_archive(app_ptr, path);
+            if path.is_dir() {
+                // Launched with a folder: browse it.
+                (*app_ptr).last_dir = path;
+                (*app_ptr).refresh_rows();
+            } else {
+                open_archive(app_ptr, path);
+            }
         }
         if action == "add" {
             if let Some(parent) = files.first().and_then(|f| f.parent()) {
