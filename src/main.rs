@@ -33,9 +33,42 @@ fn run_gui(initial: Option<PathBuf>) -> io::Result<()> {
 fn run_gui(initial: Option<PathBuf>) -> io::Result<()> {
     gui::run(initial)
 }
+/// Which shell action seeds the main window with an archive to
+/// open. Add/compress actions take INPUT files: seeding the
+/// first selected file as the initial archive made
+/// "Add to archive..." on a multi-selection try to open the
+/// first .exe/.msi as an archive ("unknown archive format")
+/// and left the main GUI open in Explorer's cwd (System32).
+/// Only extract/convert/test act on an existing archive.
+pub fn gui_action_initial(action: &str, files: &[PathBuf]) -> Option<PathBuf> {
+    match action {
+        "extract" | "convert" | "test" => files.first().cloned(),
+        _ => None,
+    }
+}
+
+/// Shell actions that show only their dialog/progress, never
+/// the main window (original behavior for every context item).
+pub fn gui_action_dialog_only(action: &str) -> bool {
+    matches!(
+        action,
+        "add"
+            | "extract"
+            | "convert"
+            | "test"
+            | "extract-here"
+            | "extract-to"
+            | "extract-each"
+            | "add-to-rar"
+            | "add-to-zip"
+            | "compress-email"
+            | "compress-rar-email"
+    )
+}
+
 #[cfg(windows)]
 fn run_gui_action(action: &str, files: Vec<PathBuf>) -> io::Result<()> {
-    let initial = files.first().cloned();
+    let initial = gui_action_initial(action, &files);
     win32::run_action(initial, action, files)
 }
 #[cfg(not(windows))]
@@ -666,21 +699,84 @@ pub fn cancel_requested() -> bool {
 
 #[derive(Clone, Default)]
 pub struct Progress {
+    /// Unpacked bytes processed so far.
     pub done: u64,
+    /// Unpacked bytes total (0 = unknown: dialog shows --%).
     pub total: u64,
+    /// Packed bytes written so far (compression ratio).
+    pub packed: u64,
     pub current: String,
     pub action: String,
 }
 static PROGRESS: std::sync::Mutex<Progress> = std::sync::Mutex::new(Progress {
     done: 0,
     total: 0,
+    packed: 0,
     current: String::new(),
     action: String::new(),
 });
 pub fn progress_begin(total: u64, action: &str) {
     if let Ok(mut p) = PROGRESS.lock() {
-        *p = Progress { done: 0, total, current: String::new(), action: action.into() };
+        *p = Progress {
+            done: 0,
+            total,
+            packed: 0,
+            current: String::new(),
+            action: action.into(),
+        };
     }
+}
+pub fn progress_add_packed(n: u64) {
+    if let Ok(mut p) = PROGRESS.lock() {
+        p.packed = p.packed.saturating_add(n);
+    }
+}
+/// Compression ratio percent: packed / processed unpacked.
+/// None until both are known (dialog keeps --%).
+pub fn progress_ratio(packed: u64, done: u64) -> Option<u64> {
+    if packed == 0 || done == 0 {
+        None
+    } else {
+        Some(packed.saturating_mul(100) / done)
+    }
+}
+/// Reader wrapper counting unpacked bytes consumed into
+/// `progress.done`. Create paths that compress from a stream
+/// (RAR/7z/TAR) reported nothing, so direct "Add to x.rar"
+/// showed only elapsed time with --% everywhere: total was
+/// never set for creation and done never moved.
+pub struct ProgressReader<R: Read> {
+    pub inner: R,
+}
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        progress_add(n as u64);
+        Ok(n)
+    }
+}
+/// Seed creation progress from the collected entries: total
+/// is the unpacked input size. Writers count done as they
+/// consume each file (copy_cancel / ProgressReader / explicit
+/// per-entry adds), so the bar, processed % and time-left
+/// all move during compression, not just at the end.
+fn progress_begin_create(entries: &[CollectEntry]) {
+    let total: u64 = entries
+        .iter()
+        .filter(|e| !e.is_dir && e.link_target.is_none() && e.hard_link.is_none())
+        .map(|e| fs::metadata(&e.disk).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    progress_begin(total, "Creating");
+}
+fn progress_finish_create(archive: &Path) {
+    // Formats without per-entry packed accounting (ZIP/7z/TAR)
+    // still get a final ratio from the finished archive size.
+    if progress_snapshot().packed == 0 {
+        if let Ok(m) = fs::metadata(archive) {
+            progress_add_packed(m.len());
+        }
+    }
+    progress_done();
 }
 pub fn progress_set_total(total: u64) {
     if let Ok(mut p) = PROGRESS.lock() { p.total = total; }
@@ -725,9 +821,28 @@ pub fn check_cancel() -> io::Result<()> {
 
 /// Chunked copy that polls the cancel flag between chunks; replaces
 /// io::copy on every long-running path. Returns bytes copied.
+/// Counts copied bytes as progress.done (unpacked bytes).
 fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
     reader: &mut R,
     writer: &mut W,
+) -> io::Result<u64> {
+    copy_cancel_counted(reader, writer, true)
+}
+
+/// Same copy without progress accounting: for packed-byte
+/// moves (compressed spool -> archive) whose unpacked input
+/// was already counted while compressing.
+fn copy_cancel_no_progress<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<u64> {
+    copy_cancel_counted(reader, writer, false)
+}
+
+fn copy_cancel_counted<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    counted: bool,
 ) -> io::Result<u64> {
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -743,7 +858,9 @@ fn copy_cancel<R: Read + ?Sized, W: Write + ?Sized>(
         }
         writer.write_all(&buf[..n])?;
         total += n as u64;
-        progress_add(n as u64);
+        if counted {
+            progress_add(n as u64);
+        }
         // -ri<p>:<sleep>: throttle between chunks. Cached: env
         // lookup per chunk is a lock + allocation on Windows.
         static RI_SLEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -9221,16 +9338,20 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
         check_create_target(archive)?;
     }
     let entries = collect_entries(archive, inputs)?;
-    if is_rar {
-        return create_rar5(archive, &entries);
+    progress_begin_create(&entries);
+    let result = if is_rar {
+        create_rar5(archive, &entries)
+    } else if is_7z {
+        create_7z(archive, &entries)
+    } else if tar_name {
+        create_tar(archive, &entries, &name.to_lowercase())
+    } else {
+        create_zip_entries(archive, &entries)
+    };
+    if result.is_ok() {
+        progress_finish_create(archive);
     }
-    if is_7z {
-        return create_7z(archive, &entries);
-    }
-    if tar_name {
-        return create_tar(archive, &entries, &name.to_lowercase());
-    }
-    create_zip_entries(archive, &entries)
+    result
 }
 
 fn create_volumes(archive: &Path, inputs: &[String], sizes: &[u64]) -> io::Result<()> {
@@ -10177,7 +10298,12 @@ pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
     }
     check_create_target(archive)?;
     let entries = collect_entries(archive, inputs)?;
-    create_zip_entries(archive, &entries)
+    progress_begin_create(&entries);
+    let result = create_zip_entries(archive, &entries);
+    if result.is_ok() {
+        progress_finish_create(archive);
+    }
+    result
 }
 
 fn zip_method() -> io::Result<zip::CompressionMethod> {
@@ -11078,6 +11204,7 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
             zip.start_file(&entry.name, options).map_err(io::Error::other)?;
             zip.write_all(target.as_bytes())?;
         } else {
+            progress_file(&entry.name);
             zip.start_file(&entry.name, options).map_err(io::Error::other)?;
             let mut f = open_source(&entry.disk)?;
             copy_cancel(&mut f, &mut zip)?;
@@ -11207,7 +11334,10 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             let block_entries: Vec<_> = block.iter().map(|e| make_entry(e)).collect();
             let mut readers = Vec::new();
             for entry in &block {
-                readers.push(sevenz_rust::SourceReader::new(entry_source(entry)?));
+                progress_file(&entry.name);
+                readers.push(sevenz_rust::SourceReader::new(ProgressReader {
+                    inner: entry_source(entry)?,
+                }));
             }
             writer
                 .push_archive_entries(block_entries, sevenz_rust::SeqReader::new(readers))
@@ -11220,7 +11350,15 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             if entry.is_dir {
                 writer.push_archive_entry::<&[u8]>(e, None).map_err(io::Error::other)?;
             } else {
-                writer.push_archive_entry(e, Some(entry_source(entry)?)).map_err(io::Error::other)?;
+                progress_file(&entry.name);
+                writer
+                    .push_archive_entry(
+                        e,
+                        Some(ProgressReader {
+                            inner: entry_source(entry)?,
+                        }),
+                    )
+                    .map_err(io::Error::other)?;
             }
         }
     }
@@ -11359,9 +11497,11 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
             header.set_link_name(target)?;
             builder.append_data(&mut header, &entry.name, io::empty())?;
         } else {
-            let mut f = open_source(&entry.disk)?;
+            let f = open_source(&entry.disk)?;
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(f.metadata()?.len());
+            progress_file(&entry.name);
+            let mut f = ProgressReader { inner: f };
             builder.append_data(&mut header, &entry.name, &mut f)?;
         }
     }
@@ -20637,6 +20777,11 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                         if blake.is_none() && spool.is_none() && crc == 0 {
                             crc = crc32_file(&entry.disk)?.0;
                         }
+                        // Parallel pre-compression is the long
+                        // phase: count each finished file so
+                        // the bar moves before the write phase.
+                        progress_file(&name);
+                        progress_add(size);
                         out.push((i, PreEntry { crc, size, blake, spool }));
                     }
                     Ok(out)
@@ -20700,6 +20845,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             let name = normalize_entry_name(entry.name.trim_end_matches('/'));
             if name.is_empty() {
                 continue;
+            }
+            if !entry.is_dir {
+                progress_file(&name);
             }
             let mtime = entry.mtime.max(0) as u32;
             // -ts: extra-area time record (type 3) in Unix format;
@@ -20810,7 +20958,12 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 let method = method_loop;
                 let mut spool: Option<Spool> = pre_entry.and_then(|p| p.spool);
                 let mut file_solid = false;
+                // Unpacked input counted exactly once: parallel
+                // pre-compression, serial compress stream, or
+                // (store/no-compress) at the write below.
+                let mut counted = had_pre;
                 if spool.is_none() && !had_pre && method > 0 && size > 0 && !store_type_matches(&name) {
+                    counted = true;
                     if solid_rar && chain_active {
                         let boundary = (solid_par == "e"
                             && chain_ext.as_deref() != Some(ext_of(entry).as_str()))
@@ -20833,7 +20986,9 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                             let (p, f) = sibling_temp_file(archive)?;
                             (Some(p), Box::new(io::BufWriter::new(f)))
                         };
-                    let mut source = open_source(&entry.disk)?;
+                    let mut source = ProgressReader {
+                        inner: open_source(&entry.disk)?,
+                    };
                     let window = window_loop;
                     let compressed = if solid_rar {
                         rar5_compress::compress_stream_state(
@@ -20982,7 +21137,11 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                             if let (Some(c), Some(iv)) = (&crypto, &file_iv) {
                                 aes256_cbc_encrypt_stream(&c.key, iv, &mut f, &mut out)?
                             } else {
-                                copy_cancel(&mut f, &mut out)?
+                                // Packed bytes: unpacked input
+                                // was counted while compressing
+                                // (or is added just below for
+                                // stored entries).
+                                copy_cancel_no_progress(&mut f, &mut out)?
                             }
                         }
                     };
@@ -20993,6 +21152,10 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                         return Err(bad(&format!("{} changed size while archiving", entry.disk.display())));
                     }
                 }
+                if !counted {
+                    progress_add(size);
+                }
+                progress_add_packed(packed_size);
                 if let Some(s) = &spool {
                     s.cleanup();
                 }
@@ -23819,6 +23982,76 @@ mod tests {
         assert_eq!((p.done, p.total, p.current.as_str()), (50, 200, "a.txt"));
         progress_add(999);
         assert_eq!(progress_snapshot().done, 200);
+    }
+
+    #[test]
+    fn gui_add_action_never_opens_input_as_archive() {
+        // Context "Add to archive..." on a multi-selection of
+        // installers/archives: the first selected file is an
+        // input, never an archive to open, and the main window
+        // stays hidden behind the dialog.
+        let files = vec![
+            PathBuf::from("Git-2.52.0-64-bit.exe"),
+            PathBuf::from("vlc-3.0.23-win64.exe"),
+            PathBuf::from("GlassWire.Elite.3.4.768.rar"),
+        ];
+        assert_eq!(gui_action_initial("add", &files), None);
+        assert!(gui_action_dialog_only("add"));
+        for action in [
+            "extract-here",
+            "extract-to",
+            "extract-each",
+            "add-to-rar",
+            "add-to-zip",
+            "compress-email",
+            "compress-rar-email",
+        ] {
+            assert_eq!(gui_action_initial(action, &files), None, "{action}");
+            assert!(gui_action_dialog_only(action), "{action}");
+        }
+        for action in ["extract", "convert", "test"] {
+            assert_eq!(
+                gui_action_initial(action, &files),
+                Some(files[0].clone()),
+                "{action}"
+            );
+            assert!(gui_action_dialog_only(action), "{action}");
+        }
+        assert!(!gui_action_dialog_only(""));
+        assert_eq!(gui_action_initial("", &files), Some(files[0].clone()));
+    }
+
+    #[test]
+    fn create_progress_counts_input_and_packed() {
+        // Direct "Add to name.rar" showed --% forever because
+        // creation never set a total. Both RAR and ZIP create
+        // must finish with done == total and a real ratio.
+        assert_eq!(progress_ratio(0, 100), None);
+        assert_eq!(progress_ratio(25, 100), Some(25));
+        assert_eq!(progress_ratio(300, 100), Some(300));
+        let dir = env::temp_dir().join(format!(
+            "rustrar-create-progress-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("big.txt");
+        fs::write(&src, "hello rustrar progress\n".repeat(4000)).unwrap();
+        let size = fs::metadata(&src).unwrap().len();
+        for (name, zip) in [("out.rar", false), ("out.zip", true)] {
+            let archive = dir.join(name);
+            let inputs = vec![src.display().to_string()];
+            if zip {
+                create_zip(&archive, &inputs).unwrap();
+            } else {
+                create_archive(&archive, &inputs).unwrap();
+            }
+            let p = progress_snapshot();
+            assert_eq!(p.total, size, "{name} total");
+            assert_eq!(p.done, size, "{name} done");
+            assert!(p.packed > 0, "{name} packed");
+            assert!(progress_ratio(p.packed, p.done).is_some(), "{name} ratio");
+        }
     }
 
     #[test]

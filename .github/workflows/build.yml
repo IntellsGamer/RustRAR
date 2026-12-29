@@ -707,6 +707,88 @@ jobs:
           Start-Sleep -Seconds 1
           Write-Host 'explorer context menu: cascade verified alive'
           Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
+      # Hard GUI drive (not evidence): context "Add to
+      # archive..." on a multi-selection incl. an .exe must
+      # show only the Add dialog, OK must create the archive
+      # and exit; main-window Add -> picker -> OK must create.
+      - name: GUI add drive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Process .\RustRAR-Setup.exe -ArgumentList '/S' -Wait
+          $dir = (Get-ItemProperty 'HKLM:\Software\RustRAR').InstallDir
+          $exe = Join-Path $dir 'rustrar.exe'
+          New-Item -ItemType Directory -Force gui-drive | Out-Null
+          'hello drive' * 200 | Out-File -Encoding utf8 gui-drive\a.txt
+          'not an archive' | Out-File -Encoding utf8 gui-drive\setup.exe
+          'second file' * 200 | Out-File -Encoding utf8 gui-drive\d.txt
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DriveMsg {
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr p);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder b, int n);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder b, int n);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            delegate bool EnumProc(IntPtr h, IntPtr p);
+            static string Cls(IntPtr h) { var b = new System.Text.StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
+            static string Txt(IntPtr h) { var b = new System.Text.StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
+            public static IntPtr Find(int pid, string cls, string title, bool visibleOnly) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, p) => {
+                uint wp; GetWindowThreadProcessId(h, out wp);
+                if (wp == (uint)pid && Cls(h) == cls && (title == null || Txt(h) == title) && (!visibleOnly || IsWindowVisible(h))) { found = h; return false; }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+          }
+          '@
+          function Wait-Win($proc, $cls, $title, $visibleOnly) {
+            foreach ($i in 1..60) {
+              $h = [DriveMsg]::Find($proc.Id, $cls, $title, $visibleOnly)
+              if ($h -ne [IntPtr]::Zero) { return $h }
+              if ($proc.HasExited) { throw "process exited waiting for $cls $title" }
+              Start-Sleep -Milliseconds 500
+            }
+            throw "window $cls $title not found"
+          }
+          # 1. Context gui-add, multi-select incl. .exe first.
+          $a = (Resolve-Path gui-drive\a.txt).Path
+          $s = (Resolve-Path gui-drive\setup.exe).Path
+          $proc = Start-Process $exe -ArgumentList @('gui-add', $s, $a) -PassThru
+          $dlg = Wait-Win $proc 'RustRARDialogWindow' 'Archive name and parameters' $true
+          $mainVisible = [DriveMsg]::Find($proc.Id, 'RustRARMainWindow', $null, $true)
+          if ($mainVisible -ne [IntPtr]::Zero) { throw 'gui-add showed the main window' }
+          [DriveMsg]::PostMessage($dlg, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
+          if (-not $proc.WaitForExit(30000)) { $proc.Kill(); throw 'gui-add did not exit after OK' }
+          if (-not (Test-Path gui-drive\setup.rar)) { throw 'gui-add OK created no setup.rar' }
+          Write-Host 'gui-add multi-select OK: archive created, process exited, no main window'
+          # 2. Main GUI Add -> file picker -> OK.
+          $d = (Resolve-Path gui-drive\d.txt).Path
+          $proc = Start-Process $exe -ArgumentList (Resolve-Path gui-drive).Path -PassThru
+          $main = Wait-Win $proc 'RustRARMainWindow' $null $true
+          Start-Sleep -Seconds 2
+          [DriveMsg]::SetForegroundWindow($main) | Out-Null
+          [DriveMsg]::PostMessage($main, 0x0111, [IntPtr]1020, [IntPtr]::Zero) | Out-Null
+          $picker = Wait-Win $proc '#32770' $null $true
+          [DriveMsg]::SetForegroundWindow($picker) | Out-Null
+          Start-Sleep -Seconds 1
+          [System.Windows.Forms.SendKeys]::SendWait($d)
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          $dlg = Wait-Win $proc 'RustRARDialogWindow' 'Archive name and parameters' $true
+          [DriveMsg]::PostMessage($dlg, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
+          foreach ($i in 1..60) {
+            if (Test-Path gui-drive\d.rar) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not (Test-Path gui-drive\d.rar)) { throw 'main Add picker OK created no d.rar' }
+          Write-Host 'main Add picker OK: archive created'
+          if (-not $proc.HasExited) { $proc.Kill() }
       - uses: actions/upload-artifact@v4
         with:
           name: RustRAR-windows

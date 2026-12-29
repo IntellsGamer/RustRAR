@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.15-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.16-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.15 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.16 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.15-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.15/RustRAR-10.8.15-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.15-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.15/RustRAR-10.8.15-Portable.zip) |
-| **Source** | [RustRAR-10.8.15-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.15/RustRAR-10.8.15-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.16-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.16/RustRAR-10.8.16-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.16-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.16/RustRAR-10.8.16-Portable.zip) |
+| **Source** | [RustRAR-10.8.16-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.16/RustRAR-10.8.16-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,23 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.16
+
+- **Context "Add to archive..." fixed.** On a multi-selection it
+  tried to open the first selected file (an .exe/.msi installer)
+  as an archive, errored "unknown archive format", and left the
+  main window open in Explorer's working directory. Shell add
+  actions now show only the Add dialog, seed it with every
+  selected file, and exit when the dialog closes.
+- **Progress dialog moves again.** Direct "Add to name.rar" only
+  advanced the elapsed timer and showed `--%` for processed and
+  ratio, because creation never set a progress total. Creation
+  now counts unpacked input bytes across RAR/ZIP/7z/TAR and
+  reports a real compression ratio.
+- **Add flow is drive-tested in CI.** The workflow now clicks
+  through context Add and main-window Add (file picker included)
+  and asserts the archive is actually created.
 
 ## What's new in 10.8.15
 
@@ -554,4 +571,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.15.
+Version 10.8.16.

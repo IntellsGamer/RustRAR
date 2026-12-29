@@ -3176,6 +3176,11 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
         let app_ptr = Box::into_raw(app);
         MAIN.with(|m| m.set(app_ptr));
 
+        // Context-menu actions show only their dialog/progress:
+        // the main window is never created visible for them
+        // (it used to flash/open in Explorer's cwd, System32,
+        // for "Add to archive...").
+        let dialog_only = crate::gui_action_dialog_only(action);
         let class_w = wide(MAIN_CLASS);
         let title_w = wide("RustRAR");
         let hwnd = CreateWindowExW(
@@ -3183,7 +3188,14 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
             WS_EX_ACCEPTFILES,
             pcw(&class_w),
             pcw(&title_w),
-            WS_OVERLAPPED | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN
+            WS_OVERLAPPED
+                | WS_SYSMENU
+                | if dialog_only {
+                    WINDOW_STYLE(0)
+                } else {
+                    WS_VISIBLE
+                }
+                | WS_CLIPCHILDREN
                 | WINDOW_STYLE(0x0004_0000) // WS_THICKFRAME
                 | WINDOW_STYLE(0x0002_0000) // WS_MINIMIZEBOX
                 | WINDOW_STYLE(0x0001_0000), // WS_MAXIMIZEBOX
@@ -3214,31 +3226,49 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
             log_line(&e);
         }
         (*app_ptr).apply_theme_colors();
-        let shell_extract = matches!(
-            action,
-            "extract-here"
-                | "extract-to"
-                | "extract-each"
-                | "add-to-rar"
-                | "add-to-zip"
-                | "compress-email"
-                | "compress-rar-email"
-        );
+        // Only archive actions seed an archive to open; add
+        // actions carry input files and must never open the
+        // first selected .exe/.msi as an archive.
         if let Some(path) = initial {
-            if !shell_extract {
-                open_archive(app_ptr, path);
+            open_archive(app_ptr, path);
+        }
+        if action == "add" {
+            if let Some(parent) = files.first().and_then(|f| f.parent()) {
+                if !parent.as_os_str().is_empty() {
+                    (*app_ptr).last_dir = parent.to_path_buf();
+                }
             }
         }
-        // Original shell extract: ONLY the progress dialog, no main
-        // window, and it appears instantly (no archive scan first).
-        let _ = ShowWindow(hwnd, if shell_extract { SW_HIDE } else { SW_SHOWNORMAL });
+        let _ = ShowWindow(hwnd, if dialog_only { SW_HIDE } else { SW_SHOWNORMAL });
         let _ = UpdateWindow(hwnd);
         set_focus((*app_ptr).list);
         match action {
-            "extract" => extract_dialog(app_ptr),
-            "add" => add_dialog(app_ptr, files),
-            "convert" => convert_dialog(app_ptr),
-            "test" => do_test(app_ptr),
+            // Dialog-only shell actions: after the dialog the
+            // process exits instead of leaving the main GUI.
+            // A failed archive open already showed its error;
+            // do not stack a second "no archive" dialog.
+            "extract" => {
+                if (*app_ptr).archive.is_some() {
+                    extract_dialog(app_ptr);
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+            "add" => {
+                add_dialog(app_ptr, files);
+                let _ = DestroyWindow(hwnd);
+            }
+            "convert" => {
+                if (*app_ptr).archive.is_some() {
+                    convert_dialog(app_ptr);
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+            "test" => {
+                if (*app_ptr).archive.is_some() {
+                    do_test(app_ptr);
+                }
+                let _ = DestroyWindow(hwnd);
+            }
             // Shell Extract Here / to folder / each: progress dialog
             // immediately, never silent detached CLI extraction.
             "extract-here" | "extract-to" | "extract-each" => {
@@ -8417,6 +8447,11 @@ unsafe fn dlg_wndproc_inner(
                     set_text(*h, &text);
                 }
                 let p = crate::progress_snapshot();
+                if !p.current.is_empty() {
+                    if let Some(h) = (*state).controls.get(&9005) {
+                        set_text(*h, &p.current.replace('&', "&&"));
+                    }
+                }
                 if p.total > 0 {
                     let pct = crate::progress_percent(p.done, p.total);
                     for bar in [9007, 9012] {
@@ -8424,18 +8459,18 @@ unsafe fn dlg_wndproc_inner(
                             send(*h, 0x0402, pct as usize, 0);
                         }
                     }
+                    // 9006/9011 processed %, 9010 compression
+                    // ratio (packed/processed, --% until known).
+                    let ratio = crate::progress_ratio(p.packed, p.done)
+                        .map(|r| format!("{r}%"))
+                        .unwrap_or_else(|| "--%".to_string());
                     for (id, val) in [
                         (9006, format!("{pct}%")),
-                        (9010, format!("{pct}%")),
+                        (9010, ratio),
                         (9011, format!("{pct}%")),
                     ] {
                         if let Some(h) = (*state).controls.get(&id) {
                             set_text(*h, &val);
-                        }
-                    }
-                    if !p.current.is_empty() {
-                        if let Some(h) = (*state).controls.get(&9005) {
-                            set_text(*h, &p.current.replace('&', "&&"));
                         }
                     }
                     if p.done > 0 && secs > 0 {
