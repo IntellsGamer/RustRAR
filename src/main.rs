@@ -18419,14 +18419,20 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     {
         set_path = first_volume_path(archive);
         &set_path
-    } else if archive.is_file() && is_volume_set(archive) {
+    } else if archive.is_file() {
         // Byte-split set named by its first part (vol.zip.001):
         // normalize to the base so post switches target the set,
-        // not part 1.
+        // not part 1. A lone first part holding the whole
+        // archive is not is_volume_set (it parses complete), so
+        // also normalize when no plain base archive exists
+        // beside it; otherwise u/f on it fell through to the
+        // in-place ZIP update and failed the name check rc7.
         let fname = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match parse_volume_name(&fname) {
-            Some((_, _, _, _, base))
-                if is_zip_name(&base) || ends_with_ci(&base, ".7z") || is_tar_name(&base) =>
+            Some((_, num, _, _, base))
+                if num == 1
+                    && (is_zip_name(&base) || ends_with_ci(&base, ".7z") || is_tar_name(&base))
+                    && (is_volume_set(archive) || !archive.with_file_name(&base).exists()) =>
             {
                 set_path = archive.with_file_name(base);
                 &set_path
