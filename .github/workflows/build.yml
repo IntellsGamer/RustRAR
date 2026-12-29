@@ -771,6 +771,11 @@ jobs:
           [DriveMsg]::PostMessage($dlg, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
           if (-not $proc.WaitForExit(30000)) { $proc.Kill(); throw 'gui-add did not exit after OK' }
           Get-ChildItem gui-drive | ForEach-Object { Write-Host "gui-drive: $($_.Name) $($_.Length)" }
+          $cfg = Join-Path $env:APPDATA 'RustRAR'
+          foreach ($f in @('rustrar.log','win32-extra.txt','config.toml')) {
+            $p = Join-Path $cfg $f
+            if (Test-Path $p) { Write-Host "--- $f"; Get-Content $p -Tail 30 | ForEach-Object { Write-Host $_ } }
+          }
           if (-not (Test-Path gui-drive\setup.rar)) { throw 'gui-add OK created no setup.rar' }
           Write-Host 'gui-add multi-select OK: archive created, process exited, no main window'
           # 2. Main GUI Add -> file picker -> OK.

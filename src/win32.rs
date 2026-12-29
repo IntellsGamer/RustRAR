@@ -1039,6 +1039,7 @@ fn dark_msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> Option<i3
     Some(choice.get())
 }
 fn err_box(owner: HWND, text: &str) {
+    log_line(&format!("Error: {text}"));
     msg_box(owner, text, "RustRAR", MB_OK | MB_ICONERROR);
 }
 fn info_box(owner: HWND, text: &str) {
@@ -13329,8 +13330,14 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             DlgAction::Stay
         });
         let Some(result) = run_dialog((*app).hwnd, spec, initial, lists, Some(callback)) else {
+            log_line("Add dialog cancelled");
             return;
         };
+        log_line(&format!(
+            "Add dialog OK: name={:?} files={:?}",
+            result.get(101),
+            result.get(401)
+        ));
         // Files to add text is authoritative when edited
         // (semicolon-separated paths); untouched text keeps the
         // exact picked paths (which may contain semicolons).
