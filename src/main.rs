@@ -16305,8 +16305,24 @@ fn append_rar_repack_gated(
     gate: Option<bool>,
 ) -> io::Result<()> {
     let mut entries = collect_entries(archive, inputs)?;
+    let mut stale: Vec<String> = Vec::new();
     if let Some(freshen_only) = gate {
         let existing = list_entry_infos(archive)?;
+        let collected_names: HashSet<String> = entries
+            .iter()
+            .map(|e| e.name.trim_end_matches('/').to_string())
+            .collect();
+        // -as synchronize: entries absent from the input set
+        // are stale and must drop even when nothing is newer.
+        stale = if as_active() {
+            existing
+                .iter()
+                .map(|e| e.name.trim_end_matches('/').to_string())
+                .filter(|n| !collected_names.contains(n))
+                .collect()
+        } else {
+            Vec::new()
+        };
         entries.retain(|e| {
             if e.is_dir {
                 return true;
@@ -16323,11 +16339,42 @@ fn append_rar_repack_gated(
             }
         });
         if entries.iter().all(|e| e.is_dir) {
+            // An explicit -v is itself the requested change:
+            // repack at the new volume size (fewer/larger or
+            // more/smaller parts, stale tail removed) even
+            // when every entry is up to date. Returning
+            // "already up to date" here left the old 11-part
+            // set in place and the smaller set never applied;
+            // the byte-split ZIP path always resplits.
+            if volume_size().is_some() || !stale.is_empty() {
+                let removed = stale.len();
+                rewrite_rar_entries(archive, |staging, _infos| {
+                    for name in &stale {
+                        let p = staging.join(name);
+                        if p.is_dir() {
+                            let _ = fs::remove_dir_all(&p);
+                        } else {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                    Ok(removed.max(1))
+                })?;
+                println!("updated {}", archive.display());
+                return Ok(());
+            }
             println!("{} is already up to date", archive.display());
             return Ok(());
         }
     }
     let changed = rewrite_rar_entries(archive, |staging, _infos| {
+        for name in &stale {
+            let p = staging.join(name);
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
         let mut n = 0usize;
         for e in &entries {
             let dst = staging.join(e.name.trim_end_matches('/'));
@@ -16738,11 +16785,13 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
     let entries = collect_entries(path, inputs)?;
     // Existing names/mtimes from the CD (legacy decoding, duplicates).
     let records = zip_cd_records(path)?;
-    let mut existing: HashMap<String, i64> = HashMap::new();
+    let mut existing: HashMap<String, (i64, u64)> = HashMap::new();
     for r in &records {
         let key = r.name.trim_end_matches('/').to_string();
-        let slot = existing.entry(key).or_insert(r.mtime);
-        *slot = (*slot).max(r.mtime);
+        let slot = existing.entry(key).or_insert((r.mtime, r.uncomp));
+        if r.mtime >= slot.0 {
+            *slot = (r.mtime, r.uncomp);
+        }
     }
     // Plain `a`/`m` (RUSTAR_FORCE_ADD) always replaces; `u`/`f` are
     // mtime-gated.
@@ -16755,8 +16804,17 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
                     to_add.push(entry);
                 }
             }
-            Some(&archived) => {
-                if force_add || entry.is_dir || entry.mtime > archived + 2 {
+            Some(&(archived, archived_size)) => {
+                // Size change at the same/older mtime is still
+                // a change (smaller recreate): mtime-only gate
+                // reported "already up to date" and kept the
+                // old larger entry / stale volume tail.
+                let size = fs::metadata(&entry.disk).map(|m| m.len()).unwrap_or(0);
+                if force_add
+                    || entry.is_dir
+                    || entry.mtime > archived + 2
+                    || size != archived_size
+                {
                     to_add.push(entry);
                 }
             }
@@ -18597,7 +18655,12 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                 }
             }
             Some(old) => {
-                if force_add || entry.is_dir || entry.mtime > old.mtime + 2 {
+                let size = fs::metadata(&entry.disk).map(|m| m.len()).unwrap_or(0);
+                if force_add
+                    || entry.is_dir
+                    || entry.mtime > old.mtime + 2
+                    || size != old.size
+                {
                     incoming.push(entry);
                 }
             }
@@ -24271,6 +24334,68 @@ mod tests {
         let zinfos = list_entry_infos(&dir.join("vol.zip.001")).unwrap();
         assert!(zinfos.iter().any(|e| e.name.ends_with("big.bin")));
         assert!(zinfos.iter().any(|e| e.name.ends_with("small.txt")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_update_uptodate_still_applies_smaller_set() {
+        // Explicit -v with every entry up to date must still
+        // repack at the new size, and a smaller file at the
+        // same mtime is a change: both used to return rc0
+        // "already up to date" leaving .001-.011 stale.
+        let dir = unique_temp_dir("rustrar-vol-uptodate").unwrap();
+        let big = dir.join("big.bin");
+        let data: Vec<u8> = (0..110_000u32).map(|i| (i * 37 % 251) as u8).collect();
+        fs::write(&big, &data).unwrap();
+        apply_entry_times(&big, 1_700_000_000, 0, 0);
+        let big_in = vec![big.to_string_lossy().into_owned()];
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_LEVEL", "0");
+        env::remove_var("RUSTAR_FORCE");
+        env::remove_var("RUSTAR_UPDATE");
+        env::remove_var("RUSTAR_FRESHEN");
+        env::remove_var("RUSTAR_AS");
+        let arc = dir.join("vol.rar");
+        let created = create_archive(&arc, &big_in);
+        let parts_before = existing_volume_files(&arc).len();
+        // Unchanged input, larger volume size: 11 parts -> 1.
+        env::set_var("RUSTAR_UPDATE", "1");
+        env::set_var("RUSTAR_VOLUME", "200000");
+        let shrunk = create_archive(&arc, &big_in);
+        let parts_after = existing_volume_files(&arc).len();
+        // ZIP set, then smaller big.bin at the same mtime.
+        env::remove_var("RUSTAR_UPDATE");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        let zarc = dir.join("vol.zip");
+        let zcreated = create_archive(&zarc, &big_in);
+        let zparts_before = existing_volume_files(&zarc).len();
+        fs::write(&big, b"tiny").unwrap();
+        apply_entry_times(&big, 1_700_000_000, 0, 0);
+        env::set_var("RUSTAR_VOLUME", "200000");
+        let zupdated = update_cmd(&zarc, &big_in, false);
+        let zparts_after = existing_volume_files(&zarc).len();
+        let zsize = list_entry_infos(&dir.join("vol.zip.001"))
+            .ok()
+            .and_then(|infos| {
+                infos
+                    .iter()
+                    .find(|e| e.name.ends_with("big.bin"))
+                    .map(|e| e.size)
+            });
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_LEVEL");
+        env::remove_var("RUSTAR_UPDATE");
+        env::remove_var("RUSTAR_FRESHEN");
+        env::remove_var("RUSTAR_FORCE");
+        created.unwrap();
+        assert!(parts_before >= 10, "expected ~11 parts, got {parts_before}");
+        shrunk.unwrap();
+        assert_eq!(parts_after, 1, "uptodate -v update left stale RAR parts");
+        zcreated.unwrap();
+        assert!(zparts_before >= 10, "expected ~11 zip parts, got {zparts_before}");
+        zupdated.unwrap();
+        assert_eq!(zparts_after, 1, "smaller same-mtime zip left stale parts");
+        assert_eq!(zsize, Some(4), "smaller zip entry not applied");
         let _ = fs::remove_dir_all(&dir);
     }
 }
