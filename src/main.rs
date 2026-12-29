@@ -535,6 +535,7 @@ fn usage() {
         ("ep1", "Exclude base directory from names"),
         ("ep2", "Expand paths to full"),
         ("ep3", "Expand paths to full including the drive letter"),
+        ("f", "Freshen existing files only"),
         ("hp[password]", "Encrypt both file data and headers"),
         ("id[c,d,p,q]", "Disable messages [copyright,done,percentage,quiet]"),
         ("ieml[address]", "Send archive by email"),
@@ -3579,7 +3580,12 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             // Bare -p prompts / reads stdin, never consumes archive.
             env::set_var("RUSTAR_HP", "0");
             set_password(Some(prompt_password()?));
-        } else if a == "-f" || a == "--force" {
+        } else if a == "-f" {
+            // -f is freshen (existing files only, archive copy must
+            // be newer), not force: it was aliased to --force, so
+            // `x -f` overwrote even newer destination files.
+            env::set_var("RUSTAR_FRESHEN", "1");
+        } else if a == "--force" {
             env::set_var("RUSTAR_FORCE", "1");
         } else if a == "--method" {
             match it.next() {
@@ -6611,7 +6617,7 @@ fn legacy_extract(
                 continue;
             }
         }
-        let resolved = match resolve_target(&target) {
+        let resolved = match resolve_target_mtime(&target, Some(entry.mtime)) {
             Ok(r) => r,
             Err(e) => {
                 stats.fail(&entry.name, &e);
@@ -7156,9 +7162,79 @@ fn target_for(dest: &Path, name: &str, keep_paths: bool, is_dir: bool) -> io::Re
     })
 }
 
+/// Extraction update gate from -u/-f, armed only for x/e commands
+/// (extract_cmd sets RUSTAR_EXTRACT_GATE) so internal extraction
+/// during repack/update never inherits it. Some(true) = freshen
+/// (existing destination only), Some(false) = update (missing or
+/// older destination). Freshen wins when both switches are given.
+fn extract_gate() -> Option<bool> {
+    if !env::var("RUSTAR_EXTRACT_GATE").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    if env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1") {
+        Some(true)
+    } else if env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn dest_mtime_secs(m: &fs::Metadata) -> i64 {
+    match m.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        },
+        Err(_) => i64::MAX,
+    }
+}
+
+/// True when the -u/-f gate refuses this entry: freshen with no
+/// existing destination, or an existing destination that is not
+/// older than the archive copy (newer/equal destination is kept).
+/// Unknown archive mtime (None, links) only applies the
+/// existing-only half of freshen.
+fn extract_gate_skips(target: &Path, entry_mtime: Option<i64>) -> bool {
+    let Some(freshen_only) = extract_gate() else {
+        return false;
+    };
+    match fs::symlink_metadata(target) {
+        Err(_) => {
+            if freshen_only {
+                println!("skipping {} (freshen: not existing)", target.display());
+            }
+            freshen_only
+        }
+        Ok(m) if m.is_dir() => false,
+        Ok(m) => match entry_mtime {
+            Some(t) if t <= dest_mtime_secs(&m) => {
+                println!(
+                    "skipping {} (destination is newer or equal)",
+                    target.display()
+                );
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
 /// Resolve a file target under the overwrite mode. Ok(None) = skip this
 /// entry (-o- and it exists). -or picks `name (1).ext`, `name (2).ext`...
 fn resolve_target(target: &Path) -> io::Result<Option<PathBuf>> {
+    resolve_target_mtime(target, None)
+}
+
+fn resolve_target_mtime(
+    target: &Path,
+    entry_mtime: Option<i64>,
+) -> io::Result<Option<PathBuf>> {
+    // Gate first: a skipped entry creates no parent directories
+    // and never touches the newer destination file.
+    if extract_gate_skips(target, entry_mtime) {
+        return Ok(None);
+    }
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             thread_local! {
@@ -7177,9 +7253,25 @@ fn resolve_target(target: &Path) -> io::Result<Option<PathBuf>> {
     match fs::symlink_metadata(target) {
         Err(_) => Ok(Some(target.to_path_buf())),
         Ok(m) if m.is_dir() => Err(bad(&format!("{} is a directory", target.display()))),
-        Ok(_) if ver_active() && overwrite_mode() != OverwriteMode::Overwrite => Err(bad(
-            "-ver keeps previous versions instead of overwriting; it cannot be combined with -o- (skip) or -or (rename)",
-        )),
+        Ok(_) if ver_active()
+            && extract_gate().is_none()
+            && overwrite_mode() != OverwriteMode::Overwrite =>
+        {
+            Err(bad(
+                "-ver keeps previous versions instead of overwriting; it cannot be combined with -o- (skip) or -or (rename)",
+            ))
+        }
+        // Gate passed (destination older): -u/-f themselves are
+        // the overwrite decision, like the GUI update modes;
+        // -o-/ask/rename do not re-decide it.
+        Ok(_) if extract_gate().is_some() => {
+            if let Some(cap) = ver_cap() {
+                rotate_disk_versions(target, cap)?;
+            } else {
+                fs::remove_file(target)?;
+            }
+            Ok(Some(target.to_path_buf()))
+        }
         Ok(_) => match overwrite_mode() {
             OverwriteMode::Overwrite => {
                 // -ver: keep the previous copy as name;1 instead of
@@ -7465,7 +7557,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                         }
                         return Ok(true);
                     }
-                    let Some(target) = resolve_target(&target)? else {
+                    let Some(target) = resolve_target_mtime(&target, Some(rec.mtime))? else {
                         return Ok(false);
                     };
                     // Re-check symlink escape after parent creation,
@@ -7573,7 +7665,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                         let link = String::from_utf8_lossy(&bytes).into_owned();
                         return finish_link_extract(dest_ref, &target, &link, &name);
                     } else {
-                        let Some(target) = resolve_target(&target)? else {
+                        let Some(target) = resolve_target_mtime(&target, Some(mtime))? else {
                             copy_cancel(r, &mut io::sink())?;
                             return Ok(false);
                         };
@@ -7701,7 +7793,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                             dir_modes.push((target, mode, mtime, ctime, atime));
                         }
                     } else {
-                        let Some(target) = resolve_target(&target)? else {
+                        let Some(target) = resolve_target_mtime(&target, Some(mtime))? else {
                             return Ok(false);
                         };
                         ensure_no_symlink_escape(&dest, &target)?;
@@ -7758,7 +7850,8 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                 Format::Zst => Box::new(zstd::Decoder::new(file)?),
                 _ => unreachable!(),
             };
-            match resolve_target(&target)? {
+            let archive_mtime = fs::metadata(path).map(|m| dest_mtime_secs(&m)).ok();
+            match resolve_target_mtime(&target, archive_mtime)? {
                 None => stats.skipped += 1,
                 Some(target) => {
                     ensure_no_symlink_escape(&dest, &target)?;
@@ -8879,8 +8972,11 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // archive.001, archive.002, ... for other formats.
     if volume_size().is_some() {
         if env::var("RUSTAR_VOLUME_ACTIVE").is_err() {
-            if env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1") || false || as_active() {
-                return Err(bad("-u/-as update modes cannot be combined with volumes (-v)"));
+            if env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1")
+                || env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1")
+                || as_active()
+            {
+                return Err(bad("-u/-f/-as update modes cannot be combined with volumes (-v)"));
             }
             return create_volumes(archive, inputs, &volume_sizes());
         }
@@ -8888,7 +8984,8 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // -u update mode, and plain `a`/`m` onto an existing archive, add or
     // replace entries instead of failing / overwriting the whole archive.
     // (-y/--force still overwrites from scratch, as before.)
-    let update_mode = env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1");
+    let freshen_mode = env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1");
+    let update_mode = freshen_mode || env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1");
     let cli_add = env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1");
     if ver_active() && archive.is_file() && force() {
         // -y/--force recreates the archive from scratch; every old
@@ -8976,19 +9073,24 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             || rar5_service::service_info(archive).main_flags & 0x0004 != 0
             || password().is_some())
     {
-        return append_rar_repack(archive, inputs);
+        return append_rar_repack_gated(
+            archive,
+            inputs,
+            update_mode.then_some(freshen_mode),
+        );
     }
-    if archive.is_file() && !format_mismatch && (update_mode || cli_add || false || as_active()) {
+    if archive.is_file() && !format_mismatch && (update_mode || cli_add || as_active()) {
         // Plain `a`/`m` always add/replace the given files, even when
         // their mtime is older than the archived copy; only `u`/`-u`
-        // is mtime-gated. (Otherwise `m` deleted unarchived sources.)
-        if cli_add && !update_mode && !false {
+        // and `f`/`-f` are mtime-gated. (Otherwise `m` deleted
+        // unarchived sources.)
+        if cli_add && !update_mode {
             env::set_var("RUSTAR_FORCE_ADD", "1");
             let r = update_archive(archive, inputs, false);
             env::remove_var("RUSTAR_FORCE_ADD");
             return r;
         }
-        return update_archive(archive, inputs, false);
+        return update_archive(archive, inputs, freshen_mode);
     }
     if !format_mismatch {
         check_create_target(archive)?;
@@ -12489,6 +12591,11 @@ where
             outcomes[index] = Some(NativeOutcome::Duplicate(p.name));
             continue;
         }
+        let times = merged_times(entry_times.get(&p.name).copied(), p.entry.mtime());
+        if extract_gate_skips(&target, Some(times.0)) {
+            outcomes[index] = Some(NativeOutcome::Skipped(None));
+            continue;
+        }
         if let Some(parent) = target.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(err) = fs::create_dir_all(parent) {
@@ -12507,13 +12614,17 @@ where
                 ));
                 continue;
             }
-            Ok(_) if ver_active() && overwrite_mode() != OverwriteMode::Overwrite => {
+            Ok(_) if ver_active()
+                && extract_gate().is_none()
+                && overwrite_mode() != OverwriteMode::Overwrite =>
+            {
                 outcomes[index] = Some(NativeOutcome::Failed(
                     p.name,
                     bad("-ver keeps previous versions instead of overwriting; it cannot be combined with -o- (skip) or -or (rename)"),
                 ));
                 continue;
             }
+            Ok(_) if extract_gate().is_some() => replace = true,
             Ok(_) => match overwrite_mode() {
                 OverwriteMode::Skip => {
                     outcomes[index] = Some(NativeOutcome::Skipped(Some(format!(
@@ -12526,7 +12637,6 @@ where
             },
         }
         max_dictionary = max_dictionary.max(p.entry.dictionary_size());
-        let times = merged_times(entry_times.get(&p.name).copied(), p.entry.mtime());
         jobs.push(NativeJob {
             index,
             name: p.name,
@@ -12835,7 +12945,8 @@ where
             if !claim_target(seen_targets, &target, &name) {
                 return Ok(false);
             }
-            let Some(target) = resolve_target(&target)? else {
+            let (m, c, a) = merged_times(entry_times.get(&name).copied(), e.mtime());
+            let Some(target) = resolve_target_mtime(&target, Some(m))? else {
                 return Ok(false);
             };
             let mut out = io::BufWriter::with_capacity(256 * 1024, create_new_file(&target)?);
@@ -12847,7 +12958,6 @@ where
             out.flush()?;
             drop(out);
             apply_mode(&target, mode);
-            let (m, c, a) = merged_times(entry_times.get(&name).copied(), e.mtime());
             apply_entry_times(&target, m, c, a);
             println!("{}", target.display());
             Ok(true)
@@ -16047,7 +16157,7 @@ fn rewrite_rar_entries(
         let saved: Vec<(&str, Option<String>)> = [
             "RUSTAR_SOLID", "RUSTAR_VOLUME", "RUSTAR_VOLUME_LIST",
             "RUSTAR_HP", "RUSTAR_FORCE", "RUSTAR_CLI_ADD",
-            "RUSTAR_UPDATE", "RUSTAR_OVERWRITE", "RUSTAR_SFX",
+            "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_OVERWRITE", "RUSTAR_SFX",
             "RUSTAR_POST_ACTIVE", "RUSTAR_VN",
         ]
         .iter()
@@ -16067,7 +16177,7 @@ fn rewrite_rar_entries(
         }
         env::set_var("RUSTAR_FORCE", "1");
         env::set_var("RUSTAR_OVERWRITE", "overwrite");
-        for k in ["RUSTAR_CLI_ADD", "RUSTAR_UPDATE", "RUSTAR_SFX", "RUSTAR_POST_ACTIVE", "RUSTAR_VN"] {
+        for k in ["RUSTAR_CLI_ADD", "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_SFX", "RUSTAR_POST_ACTIVE", "RUSTAR_VN"] {
             env::remove_var(k);
         }
         let prev_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -17345,6 +17455,15 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
 /// operand it is the destination, unless it matches archive entries
 /// (then it is a filter and extraction goes to the current directory).
 fn extract_cmd(args: &[String], keep_paths: bool) -> io::Result<()> {
+    // Arm the -u/-f extraction gate for this command only;
+    // internal extraction (repack, convert, SFX) never sees it.
+    env::set_var("RUSTAR_EXTRACT_GATE", "1");
+    let result = extract_cmd_inner(args, keep_paths);
+    env::remove_var("RUSTAR_EXTRACT_GATE");
+    result
+}
+
+fn extract_cmd_inner(args: &[String], keep_paths: bool) -> io::Result<()> {
     let archive = Path::new(req(args, 1)?);
     if let Ok(mdx) = env::var("RUSTAR_DICT_X") {
         let limit: u64 = mdx.parse().unwrap_or(0);
@@ -17600,7 +17719,7 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
                 };
                 return finish_link_extract(&dest, &target, &link, &entry.name);
             }
-            let Some(target) = resolve_target(&target)? else {
+            let Some(target) = resolve_target_mtime(&target, Some(entry.mtime))? else {
                 return Ok(false);
             };
             // Stream (never whole-entry RAM), create_new so a planted
@@ -17608,8 +17727,17 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let Some(target) = resolve_target(&target)? else {
-                return Ok(false);
+            // Second resolve only without the gate: gate-passed
+            // older destination was already removed above, and
+            // re-resolving would freshen-skip the now-missing
+            // target and lose the file entirely.
+            let target = if extract_gate().is_some() {
+                target
+            } else {
+                let Some(target) = resolve_target(&target)? else {
+                    return Ok(false);
+                };
+                target
             };
             match fs::symlink_metadata(&target) {
                 Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
@@ -18118,13 +18246,19 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     // carrying its entries over (same rule as `a -afrar`).
     if env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
         let prev_update = env::var("RUSTAR_UPDATE").ok();
+        let prev_freshen = env::var("RUSTAR_FRESHEN").ok();
         let prev_cli_add = env::var("RUSTAR_CLI_ADD").ok();
         env::remove_var("RUSTAR_UPDATE");
+        env::remove_var("RUSTAR_FRESHEN");
         env::remove_var("RUSTAR_CLI_ADD");
         let r = create_archive_inner(archive, inputs);
         match prev_update {
             Some(v) => env::set_var("RUSTAR_UPDATE", v),
             None => env::remove_var("RUSTAR_UPDATE"),
+        }
+        match prev_freshen {
+            Some(v) => env::set_var("RUSTAR_FRESHEN", v),
+            None => env::remove_var("RUSTAR_FRESHEN"),
         }
         match prev_cli_add {
             Some(v) => env::set_var("RUSTAR_CLI_ADD", v),
@@ -23656,6 +23790,80 @@ mod tests {
             // Freshen with no newer input: no error, contents kept.
             add_update_archive(&arc, &[a.to_string_lossy().into_owned()], 2).unwrap();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_freshen_preserves_newer_dest() {
+        // `x -f`: existing older destination is replaced, existing
+        // newer destination is preserved, missing file is not
+        // created. -f used to alias --force and overwrote both.
+        let dir = unique_temp_dir("rustrar-extract-freshen").unwrap();
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let archive_time = 1_700_000_000i64;
+        for name in ["newer.txt", "older.txt", "missing.txt"] {
+            let p = src.join(name);
+            fs::write(&p, b"archive copy").unwrap();
+            apply_entry_times(&p, archive_time, 0, 0);
+        }
+        let arc = dir.join("arc.zip");
+        create_archive(
+            &arc,
+            &[
+                src.join("newer.txt").to_string_lossy().into_owned(),
+                src.join("older.txt").to_string_lossy().into_owned(),
+                src.join("missing.txt").to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        // Destination paths follow the archived entry names.
+        let infos = list_entry_infos(&arc).unwrap();
+        let entry_dir = infos
+            .iter()
+            .find(|e| e.name.ends_with("newer.txt"))
+            .map(|e| {
+                e.name
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.to_string())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let out_src = if entry_dir.is_empty() {
+            dest.clone()
+        } else {
+            dest.join(&entry_dir)
+        };
+        fs::create_dir_all(&out_src).unwrap();
+        fs::write(out_src.join("newer.txt"), b"newer dest").unwrap();
+        apply_entry_times(&out_src.join("newer.txt"), archive_time + 3600, 0, 0);
+        fs::write(out_src.join("older.txt"), b"older dest").unwrap();
+        apply_entry_times(&out_src.join("older.txt"), archive_time - 3600, 0, 0);
+        env::set_var("RUSTAR_FRESHEN", "1");
+        env::set_var("RUSTAR_EXTRACT_GATE", "1");
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        let extracted = extract(&arc, dest.clone(), true);
+        env::remove_var("RUSTAR_FRESHEN");
+        env::remove_var("RUSTAR_EXTRACT_GATE");
+        env::remove_var("RUSTAR_OVERWRITE");
+        extracted.unwrap();
+        assert_eq!(fs::read(out_src.join("newer.txt")).unwrap(), b"newer dest");
+        assert_eq!(fs::read(out_src.join("older.txt")).unwrap(), b"archive copy");
+        assert!(!out_src.join("missing.txt").exists());
+        // Update (-u) differs only in creating the missing file,
+        // still preserving the newer destination.
+        env::set_var("RUSTAR_UPDATE", "1");
+        env::set_var("RUSTAR_EXTRACT_GATE", "1");
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        let extracted = extract(&arc, dest.clone(), true);
+        env::remove_var("RUSTAR_UPDATE");
+        env::remove_var("RUSTAR_EXTRACT_GATE");
+        env::remove_var("RUSTAR_OVERWRITE");
+        extracted.unwrap();
+        assert_eq!(fs::read(out_src.join("newer.txt")).unwrap(), b"newer dest");
+        assert_eq!(fs::read(out_src.join("missing.txt")).unwrap(), b"archive copy");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -282,7 +282,8 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   `RUSTAR_SAVED_PASSWORD` or stdin, never argv); use one with
   `-pm<name>`. GUI: Options > Password manager.
   Options: `-p<password>` (ZIP AES-256, 7z AES-256; tar refuses),
-  `-0`..`-9` compression level (0 = store), `-f`/`--force` overwrite,
+  `-0`..`-9` compression level (0 = store), `-f` freshen existing
+  files only, `-u` update files, `--force` overwrite,
   `--method store|deflate|bzip2|xz|zstd|lzma2` where the format supports
   it, `--solid`/`-s[=e|d|N]` for 7z and RAR (ZIP has no solid
   concept in its spec, TAR is uncompressed; each refuses with its

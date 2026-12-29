@@ -10102,6 +10102,8 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
             ("RUSTAR_SFX_TEMP_TITLE", None),
             ("RUSTAR_SFX_FORMAT", None),
             ("RUSTAR_UPDATE", None),
+            ("RUSTAR_FRESHEN", None),
+            ("RUSTAR_EXTRACT_GATE", None),
             ]);
             let mut password_guard = opts
                 .password
@@ -14124,6 +14126,8 @@ fn create_from_add(
             ("RUSTAR_LOCK", None),
             ("RUSTAR_TEST_AFTER", None),
             ("RUSTAR_UPDATE", None),
+            ("RUSTAR_FRESHEN", None),
+            ("RUSTAR_EXTRACT_GATE", None),
                 ("RUSTAR_SFX", None),
                 ("RUSTAR_FORCE", Some(if force { "1" } else { "0" })),
             ]);
