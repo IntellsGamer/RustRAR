@@ -42,7 +42,9 @@ fn run_gui(initial: Option<PathBuf>) -> io::Result<()> {
 /// Only extract/convert/test act on an existing archive.
 pub fn gui_action_initial(action: &str, files: &[PathBuf]) -> Option<PathBuf> {
     match action {
-        "extract" | "convert" | "test" => files.first().cloned(),
+        // "" is plain GUI launch: first arg is the archive/folder
+        // to open. Add/compress inputs are never opened.
+        "" | "extract" | "convert" | "test" => files.first().cloned(),
         _ => None,
     }
 }

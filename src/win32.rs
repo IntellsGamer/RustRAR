@@ -91,7 +91,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW,
     DrawMenuBar, EnableMenuItem, GetAncestor, GetClientRect, GetCursorPos, GetDlgItem, GetMenu,
     GetMenuItemCount, GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow,
+    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow, IsWindowVisible,
     LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetForegroundWindow, SetMenu, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TrackPopupMenu, UnregisterClassW,
@@ -918,11 +918,22 @@ fn window_text(hwnd: HWND) -> String {
 /// recycled by an unrelated window.
 fn valid_owner(owner: HWND) -> HWND {
     unsafe {
-        if !owner.is_invalid() && IsWindow(owner).as_bool() {
+        // A hidden owner (dialog-only shell actions keep the
+        // main window hidden) makes owned dialogs/message
+        // boxes invisible or fail outright, so OK looked like
+        // it did nothing. Only visible windows may own.
+        if !owner.is_invalid()
+            && IsWindow(owner).as_bool()
+            && IsWindowVisible(owner).as_bool()
+        {
             return owner;
         }
         let app = main_app();
-        if !app.is_null() && !(*app).hwnd.is_invalid() && IsWindow((*app).hwnd).as_bool() {
+        if !app.is_null()
+            && !(*app).hwnd.is_invalid()
+            && IsWindow((*app).hwnd).as_bool()
+            && IsWindowVisible((*app).hwnd).as_bool()
+        {
             return (*app).hwnd;
         }
         HWND::default()

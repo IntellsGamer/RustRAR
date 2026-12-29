@@ -737,6 +737,8 @@ jobs:
             delegate bool EnumProc(IntPtr h, IntPtr p);
             static string Cls(IntPtr h) { var b = new System.Text.StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
             static string Txt(IntPtr h) { var b = new System.Text.StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint GetDlgItemText(IntPtr h, int id, System.Text.StringBuilder b, int n);
+            public static string ItemText(IntPtr h, int id) { var b = new System.Text.StringBuilder(1024); GetDlgItemText(h, id, b, 1024); return b.ToString(); }
             public static IntPtr Find(int pid, string cls, string title, bool visibleOnly) {
               IntPtr found = IntPtr.Zero;
               EnumWindows((h, p) => {
@@ -764,8 +766,11 @@ jobs:
           $dlg = Wait-Win $proc 'RustRARDialogWindow' 'Archive name and parameters' $true
           $mainVisible = [DriveMsg]::Find($proc.Id, 'RustRARMainWindow', $null, $true)
           if ($mainVisible -ne [IntPtr]::Zero) { throw 'gui-add showed the main window' }
+          Write-Host "archive name field: $([DriveMsg]::ItemText($dlg, 101))"
+          Write-Host "files field: $([DriveMsg]::ItemText($dlg, 401))"
           [DriveMsg]::PostMessage($dlg, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null
           if (-not $proc.WaitForExit(30000)) { $proc.Kill(); throw 'gui-add did not exit after OK' }
+          Get-ChildItem gui-drive | ForEach-Object { Write-Host "gui-drive: $($_.Name) $($_.Length)" }
           if (-not (Test-Path gui-drive\setup.rar)) { throw 'gui-add OK created no setup.rar' }
           Write-Host 'gui-add multi-select OK: archive created, process exited, no main window'
           # 2. Main GUI Add -> file picker -> OK.
