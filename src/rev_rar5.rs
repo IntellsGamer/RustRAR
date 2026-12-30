@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     bad, check_cancel, crc32, crc32_update, file_crc32, force,
-    install_staged_set, read_exact_at, sibling_temp_file,
+    install_staged_set, read_exact_at, rename_preserving_mode, sibling_temp_file,
 };
 
 const MARK: &[u8; 8] = b"Rar!\x1aRev";
