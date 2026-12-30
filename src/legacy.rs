@@ -3961,14 +3961,22 @@ mod tests {
     }
 
     fn lzx_write_main_lengths(w: &mut LzxWriter, lengths: &[u8]) {
-        // Pretree: symbol 8 -> code 0 (1 bit), 9 -> 10, 19 -> 11.
+        // Pretree: symbols 7/8/9/19, all 2-bit codes 00/01/10/11
+        // (deltas for code lengths 10/9/8 and the repeat run).
         let mut pretree = [0u8; 20];
-        pretree[8] = 1;
+        pretree[7] = 2;
+        pretree[8] = 2;
         pretree[9] = 2;
         pretree[19] = 2;
         for l in pretree {
             w.write(l as u32, 4);
         }
+        let write_delta = |w: &mut LzxWriter, delta: u32| match delta {
+            7 => w.write(0b00, 2),
+            8 => w.write(0b01, 2),
+            9 => w.write(0b10, 2),
+            other => panic!("unexpected delta {other}"),
+        };
         let deltas: Vec<u32> = lengths.iter().map(|&l| (17 - l as u32) % 17).collect();
         let mut i = 0;
         while i < deltas.len() {
@@ -3981,20 +3989,11 @@ mod tests {
                 let take = remaining.min(19);
                 w.write(0b11, 2); // symbol 19
                 w.write((take - 4) as u32, 4);
-                // delta symbol
-                match deltas[i] {
-                    8 => w.write(0, 1),
-                    9 => w.write(0b10, 2),
-                    other => panic!("unexpected delta {other}"),
-                }
+                write_delta(w, deltas[i]);
                 remaining -= take;
             }
             for _ in 0..remaining {
-                match deltas[i] {
-                    8 => w.write(0, 1),
-                    9 => w.write(0b10, 2),
-                    other => panic!("unexpected delta {other}"),
-                }
+                write_delta(w, deltas[i]);
             }
             i += run;
         }
@@ -4080,6 +4079,172 @@ mod tests {
         let path = temp_file("lzx.cab", &cab);
         assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), expected);
         assert_eq!(test_all(&path, Kind::Cab).unwrap(), 1);
+    }
+
+    #[test]
+    fn cab_lzx_aligned_repeat_e8_and_window21() {
+        // Aligned-offset block (type 2) with an extended length,
+        // all three repeat-offset slots, Intel E8 translation
+        // (in-range rewritten, out-of-range left alone), split
+        // across two CFDATA blocks, plus a second file sliced
+        // from the same folder.
+        let mut main_lengths = vec![9u8; 496];
+        for l in main_lengths[..16].iter_mut() {
+            *l = 8;
+        }
+        let code = |sym: usize| -> (u32, u32) {
+            if sym < 16 {
+                (sym as u32, 8)
+            } else {
+                (32 + (sym - 16) as u32, 9)
+            }
+        };
+        let mut expected: Vec<u8> = Vec::new();
+        let mut copy_match = |expected: &mut Vec<u8>, offset: usize, len: usize| {
+            for _ in 0..len {
+                let byte = expected[expected.len() - offset];
+                expected.push(byte);
+            }
+        };
+        let mut w = LzxWriter::new();
+        w.write(1, 1); // Intel E8 translation, file size 1000
+        w.write(0, 16);
+        w.write(1000, 16);
+        // 32 literals + match 22 + repeat 4 + match 3 +
+        // repeat-1 5 + repeat-2 2 + two E8 sequences of 5.
+        w.write(2, 3); // aligned-offset block
+        w.write(0, 16);
+        w.write(78, 8);
+        for _ in 0..8 {
+            w.write(3, 3); // aligned tree: eight 3-bit codes
+        }
+        lzx_write_main_lengths(&mut w, &main_lengths[..256]);
+        lzx_write_main_lengths(&mut w, &main_lengths[256..]);
+        lzx_write_main_lengths(&mut w, &vec![8u8; 249]); // length tree
+        let literals = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+        for &b in literals {
+            let (c, n) = code(b as usize);
+            w.write(c, n);
+            expected.push(b);
+        }
+        // Match length 22 (header 7 + length symbol 13),
+        // offset 20: slot 8 (base 16), aligned value 6.
+        let (c, n) = code(256 + 8 * 8 + 7);
+        w.write(c, n);
+        w.write(13, 8);
+        w.write(6, 3);
+        copy_match(&mut expected, 20, 22);
+        // Repeat slot 0: offset 20 again, length 4.
+        let (c, n) = code(256 + 2);
+        w.write(c, n);
+        copy_match(&mut expected, 20, 4);
+        // Slot 4, offset 3, length 3; repeats become [3, 20, 1].
+        let (c, n) = code(256 + 4 * 8 + 1);
+        w.write(c, n);
+        w.write(1, 1);
+        copy_match(&mut expected, 3, 3);
+        // Repeat slot 1: offset 20, length 5; repeats [20, 3, 1].
+        let (c, n) = code(256 + 8 + 3);
+        w.write(c, n);
+        copy_match(&mut expected, 20, 5);
+        // Repeat slot 2: offset 1, length 2.
+        let (c, n) = code(256 + 2 * 8);
+        w.write(c, n);
+        copy_match(&mut expected, 1, 2);
+        assert_eq!(expected.len(), 68);
+        // E8 with absolute target 500 at position 68 becomes
+        // relative 432; E8 with target 5000 (>= file size)
+        // passes through unchanged.
+        for (abs, stored) in [(500i32, 432i32), (5000, 5000)] {
+            let (c, n) = code(0xe8);
+            w.write(c, n);
+            for byte in abs.to_le_bytes() {
+                let (c, n) = code(byte as usize);
+                w.write(c, n);
+            }
+            expected.push(0xe8);
+            expected.extend_from_slice(&stored.to_le_bytes());
+        }
+        assert_eq!(expected.len(), 78);
+        let stream = w.finish();
+        let mid = stream.len() / 2;
+        let cab = build_cab(
+            &[(
+                3 | (15 << 8),
+                vec![
+                    cab_block(&stream[..mid], 39),
+                    cab_block(&stream[mid..], 39),
+                ],
+            )],
+            &[("lzx2.txt", 78, 0, 0), ("tail.txt", 10, 0, 68)],
+        );
+        let path = temp_file("lzx-aligned.cab", &cab);
+        assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), expected);
+        assert_eq!(copy_bytes(&path, Kind::Cab, 1).unwrap(), expected[68..]);
+        assert_eq!(test_all(&path, Kind::Cab).unwrap(), 2);
+
+        // Largest window (21 bits, 50 slots, 656 main symbols:
+        // 16 codes of 8 bits, the rest 10 bits).
+        let mut main_lengths = vec![10u8; 656];
+        for l in main_lengths[..16].iter_mut() {
+            *l = 8;
+        }
+        let code21 = |sym: usize| -> (u32, u32) {
+            if sym < 16 {
+                (sym as u32, 8)
+            } else {
+                (64 + (sym - 16) as u32, 10)
+            }
+        };
+        let mut w = LzxWriter::new();
+        w.write(0, 1);
+        w.write(1, 3);
+        w.write(0, 16);
+        w.write(12, 8);
+        lzx_write_main_lengths(&mut w, &main_lengths[..256]);
+        lzx_write_main_lengths(&mut w, &main_lengths[256..]);
+        lzx_write_main_lengths(&mut w, &vec![8u8; 249]);
+        for &b in b"abc" {
+            let (c, n) = code21(b as usize);
+            w.write(c, n);
+        }
+        let (c, n) = code21(256 + 4 * 8 + 4);
+        w.write(c, n);
+        w.write(1, 1); // offset 3, length 6
+        for &b in b"XYZ" {
+            let (c, n) = code21(b as usize);
+            w.write(c, n);
+        }
+        let stream = w.finish();
+        let cab = build_cab(
+            &[(3 | (21 << 8), vec![cab_block(&stream, 12)])],
+            &[("lzx21.txt", 12, 0, 0)],
+        );
+        let path = temp_file("lzx21.cab", &cab);
+        assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), b"abcabcabcXYZ");
+
+        // Invalid window size and invalid block type are clear
+        // errors, never panics or wrong bytes.
+        let cab = build_cab(
+            &[(3 | (22 << 8), vec![cab_block(&stream, 12)])],
+            &[("bad.txt", 12, 0, 0)],
+        );
+        let path = temp_file("lzx-badwin.cab", &cab);
+        let err = copy_bytes(&path, Kind::Cab, 0).unwrap_err().to_string();
+        assert!(err.contains("window"), "{err}");
+        let mut w = LzxWriter::new();
+        w.write(0, 1);
+        w.write(7, 3);
+        w.write(0, 16);
+        w.write(1, 8);
+        let stream = w.finish();
+        let cab = build_cab(
+            &[(3 | (15 << 8), vec![cab_block(&stream, 1)])],
+            &[("bad.txt", 1, 0, 0)],
+        );
+        let path = temp_file("lzx-badblock.cab", &cab);
+        let err = copy_bytes(&path, Kind::Cab, 0).unwrap_err().to_string();
+        assert!(err.contains("block type"), "{err}");
     }
 
     /// Plaintext shared by the -lh1-/-lh2-/-lh3- and Quantum
@@ -4368,11 +4533,27 @@ mod tests {
         orig: u32,
         crc: u32,
     ) -> Vec<u8> {
+        arj_header_full(name, method, file_type, flags, comp, orig, crc, 0, 0, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arj_header_full(
+        name: &str,
+        method: u8,
+        file_type: u8,
+        flags: u8,
+        comp: u32,
+        orig: u32,
+        crc: u32,
+        host_os: u8,
+        access_mode: u16,
+        extended: &[u8],
+    ) -> Vec<u8> {
         let mut basic = vec![0u8; 30];
         basic[0] = 30;
         basic[1] = 11;
         basic[2] = 1;
-        basic[3] = 0; // host MS-DOS
+        basic[3] = host_os;
         basic[4] = flags;
         basic[5] = method;
         basic[6] = file_type;
@@ -4381,6 +4562,7 @@ mod tests {
         basic[12..16].copy_from_slice(&comp.to_le_bytes());
         basic[16..20].copy_from_slice(&orig.to_le_bytes());
         basic[20..24].copy_from_slice(&crc.to_le_bytes());
+        basic[26..28].copy_from_slice(&access_mode.to_le_bytes());
         basic.extend_from_slice(name.as_bytes());
         basic.push(0);
         basic.push(0); // comment
@@ -4388,7 +4570,12 @@ mod tests {
         out.extend_from_slice(&(basic.len() as u16).to_le_bytes());
         out.extend_from_slice(&basic);
         out.extend_from_slice(&crc32(&basic).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // no extended header
+        if !extended.is_empty() {
+            out.extend_from_slice(&(extended.len() as u16).to_le_bytes());
+            out.extend_from_slice(extended);
+            out.extend_from_slice(&crc32(extended).to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes()); // end of extended headers
         out
     }
 
@@ -4428,6 +4615,11 @@ mod tests {
     /// p-symbols of 5 bits (canonical codes = symbol values).
     fn arj_encode(symbols: &[(Option<u8>, usize, usize)]) -> Vec<u8> {
         let mut w = MsbWriter::new();
+        arj_encode_block(&mut w, symbols);
+        w.finish()
+    }
+
+    fn arj_encode_block(w: &mut MsbWriter, symbols: &[(Option<u8>, usize, usize)]) {
         w.write(symbols.len() as u32, 16);
         // pt tree (NT=19, TBIT=5, special 3): lengths[0]=1, [11]=1
         w.write(12, 5);
@@ -4459,7 +4651,6 @@ mod tests {
                 }
             }
         }
-        w.finish()
     }
 
     #[test]
@@ -4558,6 +4749,80 @@ mod tests {
         arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
         let path = temp_file("corrupt.arj", &arj);
         assert!(copy_bytes(&path, Kind::Arj, 0).is_err());
+    }
+
+    #[test]
+    fn arj_methods_2_to_4_multiblock_large_offset_ext_header() {
+        // Methods 2-4 share the method-1 bitstream grammar; what
+        // still needs evidence per method is a stream spanning
+        // two Huffman blocks (dictionary persists across the
+        // block boundary, bitstream is not byte-aligned there)
+        // and a match at the full 64 KiB window edge.
+        for method in 2..=4u8 {
+            let mut w = MsbWriter::new();
+            let block1: Vec<(Option<u8>, usize, usize)> =
+                b"pattern!".iter().map(|&b| (Some(b), 0, 0)).collect();
+            arj_encode_block(&mut w, &block1);
+            arj_encode_block(&mut w, &[(None, 16, 8), (Some(b'z'), 0, 0)]);
+            let comp = w.finish();
+            let expected = b"pattern!pattern!pattern!z";
+            let large = arj_encode(&[
+                (None, 256, 65536),
+                (None, 256, 65536),
+                (Some(b'y'), 0, 0),
+                (None, 10, 1),
+            ]);
+            let mut expected_large = vec![b' '; 512];
+            expected_large.extend_from_slice(&[b'y'; 11]);
+            let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+            // Comment and volume-label headers are not entries.
+            arj.extend_from_slice(&arj_header("comment", 0, 2, 0, 0, 0, 0));
+            arj.extend_from_slice(&arj_header("label", 0, 4, 0, 0, 0, 0));
+            arj.extend_from_slice(&arj_header(
+                "multi.txt",
+                method,
+                0,
+                0,
+                comp.len() as u32,
+                expected.len() as u32,
+                crc32(expected),
+            ));
+            arj.extend_from_slice(&comp);
+            arj.extend_from_slice(&arj_header(
+                "large.txt",
+                method,
+                0,
+                0,
+                large.len() as u32,
+                expected_large.len() as u32,
+                crc32(&expected_large),
+            ));
+            arj.extend_from_slice(&large);
+            // Unix host, executable mode, extended header present.
+            let stored = b"unix payload";
+            arj.extend_from_slice(&arj_header_full(
+                "run.sh",
+                0,
+                0,
+                0,
+                stored.len() as u32,
+                stored.len() as u32,
+                crc32(stored),
+                3,
+                0o755,
+                b"extended-header-bytes",
+            ));
+            arj.extend_from_slice(stored);
+            arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            let path = temp_file(&format!("multi{method}.arj"), &arj);
+            let entries = list(&path, Kind::Arj).unwrap();
+            assert_eq!(entries.len(), 3, "method {method}");
+            assert_eq!(entries[2].mode, 0o100755, "method {method}");
+            assert_eq!(copy_bytes(&path, Kind::Arj, 0).unwrap(), expected);
+            assert_eq!(copy_bytes(&path, Kind::Arj, 1).unwrap(), expected_large);
+            assert_eq!(copy_bytes(&path, Kind::Arj, 2).unwrap(), stored);
+            assert_eq!(test_all(&path, Kind::Arj).unwrap(), 3);
+        }
     }
 
     // -- LZH fixture builders --
@@ -5055,6 +5320,128 @@ mod tests {
         assert_eq!(entries[1].name, "link");
         assert_eq!(entries[1].link_target.as_deref(), Some("target.txt"));
         assert_eq!(copy_bytes(&path, Kind::Iso, 0).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn iso_joliet_rock_ridge_combined_and_ce_continuation() {
+        let utf16 = |s: &str| -> Vec<u8> {
+            s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect()
+        };
+        // Combined image: primary tree carries Rock Ridge names,
+        // Joliet tree (escape %/E, surrogate-pair name) wins.
+        let primary_root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+            iso_record(b"PLAIN.TXT;1", 22, 5, 0, &[]),
+        ]);
+        let joliet_root = dir_sector(&[
+            iso_record(&[0], 21, 2048, 2, &[]),
+            iso_record(&[1], 21, 2048, 2, &[]),
+            iso_record(&utf16("Music \u{1d11e}.txt;1"), 22, 5, 0, &[]),
+        ]);
+        let mut joliet_desc = iso_descriptor(2, 21, true);
+        joliet_desc[88..91].copy_from_slice(b"%/E");
+        let image = iso_image(&[
+            (16, iso_descriptor(1, 20, false)),
+            (17, joliet_desc),
+            (18, iso_descriptor(255, 0, false)),
+            (20, primary_root),
+            (21, joliet_root),
+            (22, b"hello".to_vec()),
+        ]);
+        let path = temp_file("combined.iso", &image);
+        let entries = list(&path, Kind::Iso).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Music \u{1d11e}.txt");
+        assert_eq!(copy_bytes(&path, Kind::Iso, 0).unwrap(), b"hello");
+
+        // Rock Ridge continuation area (CE): the NM name is split
+        // between the directory record and a continuation block
+        // that also carries PX; SL targets cover ../ and /.
+        let nm = |name: &str, flags: u8| -> Vec<u8> {
+            let mut su = vec![b'N', b'M', (5 + name.len()) as u8, 1, flags];
+            su.extend_from_slice(name.as_bytes());
+            su
+        };
+        let px = |mode: u32| -> Vec<u8> {
+            let mut su = vec![b'P', b'X', 44, 1];
+            for value in [mode, 1, 1000, 1000, 0] {
+                su.extend_from_slice(&value.to_le_bytes());
+                su.extend_from_slice(&value.to_be_bytes());
+            }
+            su
+        };
+        let sl = |components: &[(u8, &str)]| -> Vec<u8> {
+            let body: usize = components.iter().map(|(_, c)| 2 + c.len()).sum();
+            let mut su = vec![b'S', b'L', (5 + body) as u8, 1, 0];
+            for (flags, comp) in components {
+                su.push(*flags);
+                su.push(comp.len() as u8);
+                su.extend_from_slice(comp.as_bytes());
+            }
+            su
+        };
+        let mut continuation = nm("Name.txt", 0);
+        continuation.extend_from_slice(&px(0o100755));
+        let mut ce = vec![b'C', b'E', 28, 1];
+        for value in [30u32, 0, continuation.len() as u32] {
+            ce.extend_from_slice(&value.to_le_bytes());
+            ce.extend_from_slice(&value.to_be_bytes());
+        }
+        let mut file_su = nm("VeryLong", 1); // CONTINUE flag
+        file_su.extend_from_slice(&ce);
+        let mut up_su = nm("up-link", 0);
+        up_su.extend_from_slice(&px(0o120777));
+        up_su.extend_from_slice(&sl(&[(4, ""), (0, "target.txt")]));
+        let mut abs_su = nm("abs-link", 0);
+        abs_su.extend_from_slice(&px(0o120777));
+        abs_su.extend_from_slice(&sl(&[(8, ""), (0, "etc"), (0, "passwd")]));
+        let root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+            iso_record(b"VERYLONG.TXT;1", 22, 2, 0, &file_su),
+            iso_record(b"UPLINK;1", 0, 0, 0, &up_su),
+            iso_record(b"ABSLINK;1", 0, 0, 0, &abs_su),
+        ]);
+        let image = iso_image(&[
+            (16, iso_descriptor(1, 20, false)),
+            (17, iso_descriptor(255, 0, false)),
+            (20, root),
+            (22, b"hi".to_vec()),
+            (30, continuation),
+        ]);
+        let path = temp_file("ce.iso", &image);
+        let entries = list(&path, Kind::Iso).unwrap();
+        assert_eq!(entries[0].name, "VeryLongName.txt");
+        assert_eq!(entries[0].mode, 0o100755);
+        assert_eq!(entries[1].link_target.as_deref(), Some("../target.txt"));
+        assert_eq!(entries[2].link_target.as_deref(), Some("/etc/passwd"));
+        assert_eq!(copy_bytes(&path, Kind::Iso, 0).unwrap(), b"hi");
+
+        // Directory spanning two sectors: records resume after
+        // the zero padding at the logical-block boundary.
+        let mut primary_desc = iso_descriptor(1, 20, false);
+        primary_desc[156 + 10..156 + 14].copy_from_slice(&4096u32.to_le_bytes());
+        primary_desc[156 + 14..156 + 18].copy_from_slice(&4096u32.to_be_bytes());
+        let first = dir_sector(&[
+            iso_record(&[0], 20, 4096, 2, &[]),
+            iso_record(&[1], 20, 4096, 2, &[]),
+            iso_record(b"A.TXT;1", 22, 1, 0, &[]),
+        ]);
+        let second = dir_sector(&[iso_record(b"B.TXT;1", 23, 1, 0, &[])]);
+        let image = iso_image(&[
+            (16, primary_desc),
+            (17, iso_descriptor(255, 0, false)),
+            (20, first),
+            (21, second),
+            (22, b"a".to_vec()),
+            (23, b"b".to_vec()),
+        ]);
+        let path = temp_file("twosector.iso", &image);
+        let entries = list(&path, Kind::Iso).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["A.TXT", "B.TXT"]);
+        assert_eq!(copy_bytes(&path, Kind::Iso, 1).unwrap(), b"b");
     }
 
     #[test]
