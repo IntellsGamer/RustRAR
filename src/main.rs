@@ -68,8 +68,18 @@ pub fn gui_action_dialog_only(action: &str) -> bool {
     )
 }
 
+/// Last GUI action and its files, so an elevation relaunch
+/// reopens the same action instead of a bare window.
+pub static LAST_GUI_ACTION: std::sync::Mutex<Option<Vec<String>>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(windows)]
 fn run_gui_action(action: &str, files: Vec<PathBuf>) -> io::Result<()> {
+    if let Ok(mut slot) = LAST_GUI_ACTION.lock() {
+        let mut recorded = vec![format!("gui-{action}")];
+        recorded.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+        *slot = Some(recorded);
+    }
     let initial = gui_action_initial(action, &files);
     win32::run_action(initial, action, files)
 }
@@ -1871,8 +1881,27 @@ fn main() -> ExitCode {
         }
     }
     init_quiet_level(&args);
-    if args.iter().any(|a| a == "-ibck") && env::var("RUSTAR_IBCK_CHILD").is_err() {
-        let child_args: Vec<String> = args.iter().filter(|a| *a != "-ibck").cloned().collect();
+    // -ibck in switch position only (a literal operand after
+    // -- stays), and never under the dry seam: a background
+    // child would swallow the elevation report and exit 0.
+    let ibck_pos = args
+        .iter()
+        .take_while(|a| *a != "--" && *a != "-")
+        .position(|a| a == "-ibck");
+    if let Some(pos) = ibck_pos {
+        if env::var("RUSTAR_IBCK_CHILD").is_err()
+            && !env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1")
+        {
+            let mut child_args: Vec<String> = Vec::new();
+            if env::var("RUSTAR_ELEVATED_RETRY").is_ok() {
+                child_args.push(ELEVATED_RETRY_ARG.to_string());
+            }
+            child_args.extend(
+                args.iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != pos)
+                    .map(|(_, a)| a.clone()),
+            );
         match env::current_exe().and_then(|exe| {
             std::process::Command::new(exe)
                 .args(&child_args)
@@ -1890,6 +1919,7 @@ fn main() -> ExitCode {
             Err(e) => {
                 eprintln!("rustrar: could not start background process: {e}");
                 return ExitCode::from(2);
+            }
             }
         }
     }
@@ -1933,15 +1963,18 @@ fn main() -> ExitCode {
                     Ok(code) => return ExitCode::from(code),
                     Err(declined) => {
                         eprintln!("rustrar: {declined}");
-                        return ExitCode::from(exit_code_for(&declined));
+                        write_ilog(&args, &Err(declined));
+                        return ExitCode::from(5);
                     }
                 }
             }
             ElevationPreflight::ReadOnly(path) => {
-                eprintln!(
-                    "rustrar: {} is read-only; clear the read-only attribute first (administrator rights do not clear it)",
+                let msg = format!(
+                    "{} is read-only; clear the read-only attribute first (administrator rights do not clear it)",
                     path.display()
                 );
+                eprintln!("rustrar: {msg}");
+                write_ilog(&args, &Err(bad_write(msg)));
                 return ExitCode::from(5);
             }
             ElevationPreflight::Writable => {}
@@ -1983,7 +2016,8 @@ fn main() -> ExitCode {
                 Ok(code) => return ExitCode::from(code),
                 Err(declined) => {
                     eprintln!("rustrar: {declined}");
-                    return ExitCode::from(exit_code_for(&declined));
+                    write_ilog(&args, &Err(declined));
+                    return ExitCode::from(5);
                 }
             }
         }

@@ -1101,10 +1101,16 @@ fn err_box(owner: HWND, text: &str) {
             // Declining is remembered for this process: a batch
             // must not re-prompt for every remaining archive.
         } else {
-            let mut args: Vec<String> = std::env::args_os()
-                .skip(1)
-                .map(|a| crate::decode_raw_name(&crate::os_bytes(&a)))
-                .collect();
+            let mut args: Vec<String> = crate::LAST_GUI_ACTION
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .unwrap_or_else(|| {
+                    std::env::args_os()
+                        .skip(1)
+                        .map(|a| crate::decode_raw_name(&crate::os_bytes(&a)))
+                        .collect()
+                });
             if args.first().is_some_and(|a| a == crate::ELEVATED_RETRY_ARG) {
                 args.remove(0);
                 if args
