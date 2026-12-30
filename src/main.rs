@@ -29771,7 +29771,7 @@ mod tests {
             vec![PathBuf::from("out.rar")]
         );
         assert!(ibck_position(&["-ibck".into(), "a".into(), "x.rar".into()]).is_some());
-        assert!(ibck_position(&["a".into(), "x.rar".into(), "-ibck".into()]).is_none());
+        assert!(ibck_position(&["a".into(), "x.rar".into(), "f.txt".into(), "-ibck".into()]).is_none());
         assert!(!elevation_applies(&["c".into(), "a.rar".into()]));
         assert!(elevation_applies(&["config".into()]));
     }
