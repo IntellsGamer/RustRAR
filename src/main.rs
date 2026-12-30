@@ -87,6 +87,56 @@ use std::process::ExitCode;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Help topics with a search index: (title, index keywords, body).
+/// The Help dialog filters this table live as the user types;
+/// every query word must appear in the title, keywords or body.
+pub(crate) const HELP_TOPICS: &[(&str, &str, &str)] = &[
+    ("Getting started", "open add extract test basics first", "RustRAR opens RAR, ZIP, 7z and many other archives, and creates RAR and ZIP archives.\r\n\r\nOpen archive: Ctrl+O. Add files: Alt+A. Extract: Alt+E. Test: Alt+T."),
+    ("Creating archives", "add pack compress new format level solid password volume recovery", "Add files to archive (Alt+A) packs files into a new or existing archive.\r\n\r\nChoose format, compression level, dictionary size, solid archiving, volumes, password and recovery record in the Add dialog. Normal level is the default."),
+    ("Extracting archives", "unpack unzip destination overwrite broken absolute update freshen", "Extract to a specified folder (Alt+E) unpacks with destination and overwrite options.\r\n\r\nExtract without confirmation (Alt+W) unpacks next to the archive. Keep broken files, absolute paths and update modes are in the Extract dialog."),
+    ("Testing archives", "verify integrity damaged crc check", "Test archived files (Alt+T) verifies archive integrity without extracting.\r\n\r\nErrors name the damaged file and volume when known."),
+    ("Viewing and editing", "view delete rename print edit editor update back", "View file (F3 / Alt+V), Delete (Del), Rename (F2), Print (Ctrl+I).\r\n\r\nFiles opened from an archive can be edited and updated back when the editor closes."),
+    ("Finding files", "find search mask text hex pattern grep", "Find files searches by name mask, text string or hexadecimal pattern in folders and archives."),
+    ("Archive information", "info comment dictionary recovery lock encryption sfx properties", "Show information (Alt+I): archive, comment, file, options and SFX pages, including dictionary size, recovery record, lock and encryption state."),
+    ("Selecting files", "select deselect invert group flat folders mask", "Select group (Numpad +), Deselect group (Numpad -), Invert selection (Numpad *). Flat folders view: Ctrl+H."),
+    ("Passwords", "password encrypt names header protection key", "Set default password (Ctrl+P) for encrypted archives. Encrypt file names hides the file list until the password is entered."),
+    ("Recovery record", "protect repair damage rr rev parity", "Protect archive from damage (Alt+P) adds a recovery record. Repair archive (Alt+R) rebuilds a damaged archive using it."),
+    ("Converting archives", "convert format sfx self extracting exe", "Convert archives (Alt+Q) changes format or options. Convert to SFX (Alt+X) makes a self-extracting archive."),
+    ("Volumes", "split volumes parts size multivolume part rar zip", "Split to volumes by size in the Add dialog. Extraction asks for the next volume when needed; -v sets the size on the command line."),
+    ("Solid archives", "solid stream smaller similar random access", "Solid archiving treats files as one stream: smaller archives, slower random access. Best for many similar files."),
+    ("Dictionary size", "dictionary window md memory match distance", "Larger dictionaries find matches further back. -md sets the size (128 KB to 1 GB used; larger requests declare the cap). Extraction can refuse oversized dictionaries with -mdx."),
+    ("Compression levels", "store fastest fast normal good best level method ratio", "Store, Fastest, Fast, Normal, Good, Best. Normal is the default. Higher levels search harder for matches."),
+    ("Profiles", "profile preset save settings context menu default", "Compression profiles remember Add dialog settings. A profile can also appear in the Explorer context menu."),
+    ("Context menus", "explorer right click cascade shell integration menu", "Settings > Integration chooses cascaded or flat Explorer menus and which items appear. Test and Convert are off by default. Single archives show extraction items; groups also show archiving items."),
+    ("Settings", "settings options general compression paths viewer security integration", "Settings (Ctrl+S): general, compression, paths, file list, viewer, security and integration pages."),
+    ("Favorites", "favorites bookmarks quick open folders archives", "Favorites (Ctrl+F) remember archives and folders for quick opening."),
+    ("Wizard", "wizard step by step guided create extract", "The Wizard creates or extracts an archive step by step."),
+    ("Command line", "cli switches commands add extract list delete update freshen comment lock", "a add, x extract with paths, e extract flat, t test, l list, v verbose list, d delete, u update, f freshen, c comment, k lock, rr recovery record, s convert to SFX, cw write comment.\r\n\r\nSwitches include -r recurse, -ep paths, -p password, -hp encrypt names, -m level, -md dictionary, -v volumes, -s solid, -o overwrite, -y assume yes, -ts timestamps."),
+    ("Virus scan", "virus scan antivirus security check", "Scan archive for viruses (Alt+D) uses the scan command from Settings > Security."),
+    ("Benchmark", "benchmark speed performance dictionary test machine", "Tools > Benchmark measures compression speed and dictionary behavior on this machine."),
+    ("Keyboard shortcuts", "keyboard shortcuts hotkeys ctrl alt keys", "Ctrl+O open, Alt+A add, Alt+E extract, Alt+W extract here, Alt+T test, Alt+I information, Ctrl+P password, Ctrl+S settings, Ctrl+F favorites, F3 view/find, F2 rename, Del delete."),
+];
+
+/// Indices of help topics matching `query`: every whitespace-
+/// separated word must occur (case-insensitively) in the topic
+/// title, its index keywords, or its body. An empty query
+/// matches every topic, in table order.
+pub(crate) fn help_search(query: &str) -> Vec<usize> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .collect();
+    HELP_TOPICS
+        .iter()
+        .enumerate()
+        .filter(|(_, (title, keywords, body))| {
+            let hay = format!("{title} {keywords} {body}").to_lowercase();
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 // ---- message control: -idq / -inul / -idc ----
 //
 // -idq (quiet): only error messages. -inul: no messages at all,
@@ -9994,8 +10044,9 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
             let mut out = io::BufWriter::new(file);
             if sfx && part == 1 {
                 // Stub prefix; the volume size budget counts
-                // archive bytes only, as in the original.
-                let (stub, stub_tmp) = sfx_stub_source()?;
+                // archive bytes only, as in the original. Volume
+                // payloads are RAR, so the full stub is used.
+                let (stub, stub_tmp) = sfx_stub_source(Format::Rar, None)?;
                 let copied = copy_cancel(&mut File::open(&stub)?, &mut out);
                 if let Some(t) = &stub_tmp {
                     let _ = fs::remove_file(t);
@@ -14158,6 +14209,53 @@ fn sfx_temp_dir() -> io::Result<PathBuf> {
     Err(bad("cannot create a temporary folder for SFX TempMode"))
 }
 
+/// Whether the small dedicated stub (rustrar-sfx, shipped next
+/// to the main executable) can extract this payload exactly:
+/// ZIP, stored/deflate entries only, unencrypted, no links, and
+/// names it can decode (UTF-8 flag or plain ASCII). Shortcuts
+/// in the script also need the full executable. Anything else
+/// keeps the full-executable stub, so no SFX archive loses a
+/// feature to the size saving.
+fn small_sfx_stub_eligible(format: Format, payload: Option<&Path>) -> bool {
+    if format != Format::Zip {
+        return false;
+    }
+    if !SfxOptions::from_env().shortcuts.is_empty() {
+        return false;
+    }
+    let Some(payload) = payload else {
+        return false;
+    };
+    // The small stub reads the classic end-of-central-directory
+    // only, so ZIP64-sized payloads keep the full stub.
+    if fs::metadata(payload).map(|m| m.len()).unwrap_or(u64::MAX) >= 0xFFFF_FFFF {
+        return false;
+    }
+    let Ok(records) = zip_cd_records(payload) else {
+        return false;
+    };
+    records.len() < 0xFFFF
+        && records.iter().all(|r| {
+        matches!(r.method, 0 | 8)
+            && r.flags & 1 == 0
+            && r.mode & 0o170000 != 0o120000
+            && (r.flags & 0x800 != 0 || r.name_bytes.iter().all(|b| b.is_ascii()))
+    })
+}
+
+/// The small stub next to this executable, when installed.
+fn small_sfx_stub() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let name = if cfg!(windows) {
+        "rustrar-sfx.exe"
+    } else {
+        "rustrar-sfx"
+    };
+    let candidate = dir.join(name);
+    (candidate.is_file() && candidate != exe).then_some(candidate)
+}
+
 /// The stub executable to prepend. With Icon= / --sfx-icon= on
 /// Windows the icon resource of a temp copy is replaced BEFORE
 /// the payload is appended (a resource update rewrites the PE
@@ -14165,10 +14263,21 @@ fn sfx_temp_dir() -> io::Result<PathBuf> {
 /// icon is recorded in the script and used for shortcuts; the
 /// stub keeps its own icon and that is said out loud.
 /// Returns (stub path, temp copy to delete afterwards).
-fn sfx_stub_source() -> io::Result<(PathBuf, Option<PathBuf>)> {
+fn sfx_stub_source(
+    format: Format,
+    payload: Option<&Path>,
+) -> io::Result<(PathBuf, Option<PathBuf>)> {
     let exe = env::current_exe()?;
+    // Eligible ZIP payloads get the small dedicated stub when
+    // it is installed beside us; everything else gets this
+    // executable, exactly as before.
+    let base = if small_sfx_stub_eligible(format, payload) {
+        small_sfx_stub().unwrap_or_else(|| exe.clone())
+    } else {
+        exe.clone()
+    };
     let Some(icon) = SfxOptions::from_env().icon else {
-        return Ok((exe, None));
+        return Ok((base, None));
     };
     let icon_path = PathBuf::from(&icon);
     if !icon_path.is_file() {
@@ -14178,7 +14287,7 @@ fn sfx_stub_source() -> io::Result<(PathBuf, Option<PathBuf>)> {
     {
         let (tmp, tmp_file) = unique_temp_file("rustrar-sfx-stub", ".exe")?;
         drop(tmp_file);
-        let result = fs::copy(&exe, &tmp)
+        let result = fs::copy(&base, &tmp)
             .map_err(io::Error::from)
             .and_then(|_| win32::replace_exe_icon(&tmp, &icon_path));
         if let Err(e) = result {
@@ -14193,7 +14302,7 @@ fn sfx_stub_source() -> io::Result<(PathBuf, Option<PathBuf>)> {
             "note: SFX Icon={icon} is stored in the script (shortcut icon); \
              replacing the stub icon needs Windows"
         );
-        Ok((exe, None))
+        Ok((base, None))
     }
 }
 
@@ -14239,7 +14348,7 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    let (stub, stub_tmp) = match sfx_stub_source() {
+    let (stub, stub_tmp) = match sfx_stub_source(format, Some(&tmp)) {
         Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_file(&tmp);
@@ -20138,7 +20247,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     }
     // Stub (and its icon replacement) first: if that fails, the
     // source archive's comment has not been touched yet.
-    let (stub, stub_tmp) = sfx_stub_source()?;
+    let (stub, stub_tmp) = sfx_stub_source(format, Some(archive))?;
     if let Err(e) = apply_sfx_options(archive) {
         if let Some(t) = &stub_tmp {
             let _ = fs::remove_file(t);
@@ -23919,6 +24028,33 @@ mod tests {
             assert_eq!(n, size as u64, "size {size}");
             assert_eq!(out, aes256_cbc_encrypt(&key, &iv, &data), "size {size}");
         }
+    }
+
+    #[test]
+    fn help_search_index_matches_title_keywords_and_body() {
+        // Empty query lists everything, in order.
+        assert_eq!(
+            help_search(""),
+            (0..HELP_TOPICS.len()).collect::<Vec<_>>()
+        );
+        let titles = |q: &str| {
+            help_search(q)
+                .iter()
+                .map(|&i| HELP_TOPICS[i].0)
+                .collect::<Vec<_>>()
+        };
+        // Keyword-only hit: "split" is indexed under Volumes.
+        assert!(titles("split").contains(&"Volumes"));
+        // Case-insensitive, title hit first in table order.
+        assert_eq!(titles("PASSWORDS")[0], "Passwords");
+        // Every word must match (AND across title/keywords/body).
+        let hits = titles("encrypt names");
+        assert!(hits.contains(&"Passwords"), "{hits:?}");
+        assert!(!hits.contains(&"Volumes"), "{hits:?}");
+        // No match is an empty list, never a panic.
+        assert!(help_search("zzzqqq").is_empty());
+        // Index sanity: every topic carries keywords.
+        assert!(HELP_TOPICS.iter().all(|(_, k, _)| !k.is_empty()));
     }
 
     #[test]

@@ -130,6 +130,16 @@ jobs:
             $p = Start-Process .\setup.exe -Wait -PassThru -NoNewWindow
             if ($p.ExitCode -ne 0) { throw "SFX stub failed: $($p.ExitCode)" }
             if (-not (Get-ChildItem -Recurse sfxout -Filter plain.txt)) { throw 'SFX extract missing plain.txt' }
+            # ZIP SFX uses the small dedicated stub: much smaller
+            # than the full-executable stub, same silent extract.
+            Run @('a', '-sfx', '--sfx-format=zip', '--sfx-title=Smoke', '--sfx-path=sfxzipout', '--sfx-silent', 'setupzip.exe', 'plain.txt')
+            $zipSfx = (Get-Item .\setupzip.exe).Length
+            $fullExe = (Get-Item $exe).Length
+            Write-Host "ZIP SFX $zipSfx bytes, full exe $fullExe bytes"
+            if ($zipSfx -ge $fullExe / 2) { throw "ZIP SFX did not use the small stub: $zipSfx vs $fullExe" }
+            $p = Start-Process .\setupzip.exe -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode -ne 0) { throw "ZIP SFX stub failed: $($p.ExitCode)" }
+            if (-not (Get-ChildItem -Recurse sfxzipout -Filter plain.txt)) { throw 'ZIP SFX extract missing plain.txt' }
           } finally { Pop-Location }
           # Shell DLL loads and exports the COM entry points
           $dll = (Resolve-Path .\target\release\RustRARExt.dll).Path
@@ -150,6 +160,7 @@ jobs:
         run: |
           New-Item -ItemType Directory portable | Out-Null
           Copy-Item target\release\rustrar.exe portable\
+          Copy-Item target\release\rustrar-sfx.exe portable\
           Copy-Item target\release\RustRARExt.dll portable\
           Copy-Item target\release\RustRARExt32.dll portable\
           Copy-Item README.md portable\
@@ -160,6 +171,28 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: '& "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$env:VERSION" installer.nsi'
+      # Sparse MSIX for the Windows 11 first-level context menu:
+      # pack unsigned on every build so manifest/packaging
+      # breakage is caught early. Signing needs a certificate
+      # decision (see msix/README.md); until then the package is
+      # a build artifact only and the installer does not
+      # register it.
+      - name: Pack sparse MSIX (unsigned)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content msix\AppxManifest.xml -Raw
+          if ($manifest -notmatch "Version=`"$env:VERSION\.0`"") {
+            throw "msix/AppxManifest.xml Identity Version is not $env:VERSION.0"
+          }
+          New-Item -ItemType Directory -Force msix\Assets | Out-Null
+          Copy-Item assets\rustrar-logo.png msix\Assets\logo.png
+          $makeappx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' |
+            Sort-Object FullName | Select-Object -Last 1
+          if (-not $makeappx) { throw 'makeappx.exe not found in Windows SDK' }
+          & $makeappx.FullName pack /d msix /p RustRAR.msix /nv /o
+          if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed: $LASTEXITCODE" }
+          Write-Host "MSIX packed: $((Get-Item RustRAR.msix).Length) bytes (unsigned)"
       # Embedded-manifest guard: every shipped binary must carry
       # its manifest (exe ID 1 full, DLL ID 2 isolation-aware,
       # NSIS Setup/Uninstall DPI+long-path+supportedOS). Missing
@@ -181,6 +214,9 @@ jobs:
           Assert-Manifest 'target\release\rustrar.exe' @(
             'Microsoft.Windows.Common-Controls', 'PerMonitorV2',
             'longPathAware', 'supportedOS')
+          Assert-Manifest 'target\release\rustrar-sfx.exe' @(
+            'Microsoft.Windows.Common-Controls', 'PerMonitorV2',
+            'longPathAware', 'supportedOS')
           # Shell DLL deliberately has NO manifest (SxS activation
           # inside Explorer is a crash suspect; it creates no windows).
           $dll = [Text.Encoding]::ASCII.GetString(
@@ -200,7 +236,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Start-Process .\RustRAR-Setup.exe -ArgumentList '/S' -Wait
           $dir = (Get-ItemProperty 'HKLM:\Software\RustRAR' -ErrorAction Stop).InstallDir
-          foreach ($f in 'rustrar.exe', 'RustRARExt.dll', 'Uninstall.exe') {
+          foreach ($f in 'rustrar.exe', 'rustrar-sfx.exe', 'RustRARExt.dll', 'Uninstall.exe') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "installed $f missing in $dir" }
           }
           if (-not (Test-Path 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell\RustRAR.Open')) {
@@ -835,4 +871,5 @@ jobs:
           path: |
             RustRAR-Portable.zip
             RustRAR-Setup.exe
+            RustRAR.msix
             gui-evidence/

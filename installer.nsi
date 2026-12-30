@@ -11,7 +11,7 @@
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "10.8.18"
+  !define VERSION "10.8.19"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"
@@ -228,6 +228,8 @@ Section "RustRAR" SecMain
   ClearErrors
   File "target\release\rustrar.exe"
   IfErrors install_file_failed
+  File "target\release\rustrar-sfx.exe"
+  IfErrors install_file_failed
   File "target\release\RustRARExt.dll"
   IfErrors install_file_failed
   File "target\release\RustRARExt32.dll"
@@ -431,6 +433,7 @@ Section "Uninstall"
   Delete "$INSTDIR\mesa\libgallium_wgl.dll"
   Delete "$INSTDIR\mesa\libglapi.dll"
   RMDir "$INSTDIR\mesa"
+  Delete "$INSTDIR\rustrar-sfx.exe"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"

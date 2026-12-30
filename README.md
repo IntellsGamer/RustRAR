@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.18-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.19-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.18 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.19 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.18-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.18/RustRAR-10.8.18-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.18-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.18/RustRAR-10.8.18-Portable.zip) |
-| **Source** | [RustRAR-10.8.18-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.18/RustRAR-10.8.18-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.19-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.19/RustRAR-10.8.19-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.19-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.19/RustRAR-10.8.19-Portable.zip) |
+| **Source** | [RustRAR-10.8.19-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.19/RustRAR-10.8.19-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,25 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.19
+
+- **Small SFX stub for ZIP payloads.** Self-extracting ZIP
+  archives now prepend a small dedicated stub instead of the
+  whole RustRAR executable, so a small payload is no longer
+  mostly stub. The stub honors the SFX script (title, text,
+  license, extraction path, run-after, silent mode, overwrite
+  mode, TempMode). RAR payloads, encrypted entries, other
+  compression methods, links and shortcut scripts keep the
+  full-executable stub, so nothing loses a feature.
+- **Help search.** The Help topics dialog has a search box:
+  topics filter live through a keyword index over titles,
+  keywords and body text.
+- **Windows 11 menu packaging.** The sparse MSIX package for
+  the first-level Explorer context menu is now packed on every
+  CI build (unsigned) so packaging breakage is caught early;
+  signing options are documented in `msix/README.md`. The
+  installer does not register it yet.
 
 ## What's new in 10.8.18
 
@@ -609,4 +628,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.18.
+Version 10.8.19.
