@@ -676,7 +676,7 @@ mod tests {
         let mut bad = vols[1].clone();
         bad[10] ^= 0xff;
         fs::write(dir.join("set.part2.rar"), &bad).unwrap();
-        fs::write(dir.join("set.part3.rar"), &vols[2][..50]).unwrap();
+        fs::write(dir.join("set.part3.rar"), &vols[2][..10]).unwrap();
         try_rc(&dir, "set").unwrap().unwrap();
         assert_eq!(fs::read(dir.join("set.part2.rar")).unwrap(), vols[1]);
         assert_eq!(fs::read(dir.join("set.part3.rar")).unwrap(), vols[2]);

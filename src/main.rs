@@ -288,6 +288,7 @@ fn exit_code_for(e: &io::Error) -> u8 {
     else if has(&["write", "writing"]) { 5 }
     else if has(&["read", "reading"]) { 12 }
     else if has(&["open", "opening"]) { 6 }
+    else if has(&["fatal"]) { 2 }
     else if e.kind() == io::ErrorKind::InvalidInput { 7 }
     else { 2 }
 }
