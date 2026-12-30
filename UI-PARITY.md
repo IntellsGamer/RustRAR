@@ -84,12 +84,12 @@ the product.
   ListView header sort arrow, menu checkmarks/radio glyphs, dialog
   group-box etching, or ClearType text. The Windows build is native
   Win32 and does not have these deltas.
-- Settings keys are consumed by the GUI/core (paths, file list,
-  viewer variants, shortcuts, MOTW/prohibited types, interface,
-  security, logging) except seven persisted-but-inert keys, listed
-  with reasons in `wizard_settings::INERT_SETTINGS`:
-  max_dict_extract_gb, ntfs_color, lock_toolbars, reuse_window,
-  windows_progress_bars, taskbar_progress_bar, large_memory_pages.
+- Settings keys are all consumed by the GUI/core (paths, file
+  list incl. NTFS colors, viewer variants, shortcuts,
+  MOTW/prohibited types, dictionary extraction cap, interface
+  incl. lock toolbars/reuse window/progress bar styles/taskbar
+  progress, security, logging, large memory pages);
+  `wizard_settings::INERT_SETTINGS` is empty.
 - File-list row icons are Explorer shell icons on Windows.
 - Menu items with no logic yet (themes, favorites organize,
   import/export) are present with exact captions and report status;

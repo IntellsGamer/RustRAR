@@ -18329,7 +18329,50 @@ fn extract_cmd_inner(args: &[String], keep_paths: bool) -> io::Result<()> {
 /// Settings consumers on user extraction (exported by the GUI
 /// settings dialog as RUSTAR_* env): prohibited file types are
 /// refused before anything is written.
+/// Largest declared dictionary window among a RAR archive's
+/// entries (RAR4/RAR5 header compression info), or None for
+/// other formats / unreadable headers. Header-encrypted
+/// archives need the password store populated, same as listing.
+pub fn max_declared_dictionary(path: &Path) -> Option<u64> {
+    fn scan<A: NativeArchive>(mut archive: A) -> Option<u64> {
+        let mut max = 0u64;
+        loop {
+            match archive.next_entry() {
+                Ok(Some(e)) => max = max.max(e.dictionary_size()),
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        (max > 0).then_some(max)
+    }
+    let (is_rar4, offset, resolved) = native_format(path)?;
+    if is_rar4 {
+        scan(rar4_decode::Archive::open_at_offset(&resolved, password(), offset).ok()?)
+    } else {
+        scan(rar5_decode::Archive::open_at_offset(&resolved, password(), offset).ok()?)
+    }
+}
+
 fn settings_pre_extract(archive: &Path, filters: &[String]) -> io::Result<()> {
+    // Settings > Compression "Maximum dictionary size for
+    // extraction": refuse before writing anything when the
+    // declared dictionary exceeds the configured whole-GB cap.
+    if let Ok(v) = env::var("RUSTAR_MAX_DICT_EXTRACT_GB") {
+        // Whole GB from the dialog; fractional values are also
+        // accepted so the cap can bite below the 1 GB format
+        // maximum of current archives.
+        if let Ok(limit_gb) = v.trim().parse::<f64>() {
+            let limit_bytes = (limit_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+            let declared = max_declared_dictionary(archive);
+            if wizard_settings::dict_extract_refused(declared, limit_bytes) {
+                return Err(bad(&format!(
+                    "archive dictionary size {} MB exceeds the maximum dictionary size for extraction ({} GB, Settings > Compression); extraction refused",
+                    declared.unwrap_or(0).div_ceil(1024 * 1024),
+                    limit_gb
+                )));
+            }
+        }
+    }
     if !env::var("RUSTAR_PROHIBITED_ENABLED").is_ok_and(|v| v == "1") {
         return Ok(());
     }
@@ -22605,6 +22648,7 @@ pub fn archive_meta(path: &Path) -> ArchiveMeta {
                 meta.version_to_extract = Some("5.0".to_string());
             }
             meta.sfx_size = signature_offset(path, b"Rar!\x1a\x07", 64 * 1024 * 1024);
+            meta.dictionary_size = max_declared_dictionary(path);
         }
         Ok(Format::SevenZ) => {
             let mut head = [0u8; 8];
@@ -24197,6 +24241,35 @@ mod tests {
         // Disabled: extraction proceeds.
         extract_user(&arc, out.clone(), true).unwrap();
         assert!(out.join("ok.txt").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_max_dict_extract_consumer() {
+        // Settings > Compression dictionary cap, exported as env,
+        // refuses user extraction of a RAR whose declared
+        // dictionary exceeds it; archive_meta exposes the size.
+        let dir = unique_temp_dir("rustrar-maxdict-test").unwrap();
+        let src = dir.join("payload.bin");
+        fs::write(&src, vec![7u8; 50_000]).unwrap();
+        let arc = dir.join("a.rar");
+        create_archive(&arc, &[src.to_string_lossy().into_owned()]).unwrap();
+        let declared = max_declared_dictionary(&arc).expect("RAR dictionary");
+        assert!(declared >= 128 * 1024);
+        assert_eq!(archive_meta(&arc).dictionary_size, Some(declared));
+        // Cap far below the declared dictionary: refused, no file.
+        env::set_var("RUSTAR_MAX_DICT_EXTRACT_GB", "0.00001");
+        let out = dir.join("out");
+        let refused = extract_user(&arc, out.clone(), true);
+        env::remove_var("RUSTAR_MAX_DICT_EXTRACT_GB");
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(!out.join("payload.bin").exists());
+        // Dialog default (64 GB) and no cap: extraction proceeds.
+        env::set_var("RUSTAR_MAX_DICT_EXTRACT_GB", "64");
+        let allowed = extract_user(&arc, out.clone(), true);
+        env::remove_var("RUSTAR_MAX_DICT_EXTRACT_GB");
+        allowed.unwrap();
+        assert!(out.join("payload.bin").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 

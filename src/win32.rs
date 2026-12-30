@@ -80,10 +80,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog,
-    SHBrowseForFolderW, SHGetFileInfoW, SHGetPathFromIDListW, ShellExecuteW, BROWSEINFOW,
-    DROPFILES, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, HDROP,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
-    SIGDN_FILESYSPATH,
+    ITaskbarList3, SHBrowseForFolderW, SHGetFileInfoW, SHGetPathFromIDListW, ShellExecuteW,
+    TaskbarList, BROWSEINFOW, DROPFILES, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, HDROP, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
+    SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SIGDN_FILESYSPATH, TBPF_INDETERMINATE,
+    TBPF_NOPROGRESS, TBPF_NORMAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CheckMenuItem, CreateIconIndirect, CreateMenu, CreatePopupMenu,
@@ -508,6 +509,8 @@ const BIF_EDITBOX: u32 = 0x0010;
 
 const MAIN_CLASS: &str = "RustRARMainWindow";
 const DLG_CLASS: &str = "RustRARDialogWindow";
+/// WM_COPYDATA dwData tag for reuse-window path forwarding.
+const REUSE_WINDOW_MAGIC: usize = 0x5252_5757; // "RRWW"
 
 // Command ids (menu / toolbar / accelerators share these).
 mod cmd {
@@ -3431,6 +3434,48 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
     // Set the preferred app mode BEFORE any window/menu exists;
     // menus created first keep classic light/no-shadow rendering.
     apply_dark_chrome(HWND::default());
+    // Settings > Interface "Reuse window": a plain second launch
+    // forwards its path to the existing main window (WM_COPYDATA)
+    // and exits. Shell dialog actions always run their own
+    // dialog and are never forwarded.
+    if action.is_empty() && setting_flag("reuse_window") {
+        #[link(name = "user32")]
+        extern "system" {
+            fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
+            fn SendMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
+            fn AllowSetForegroundWindow(pid: u32) -> i32;
+        }
+        #[repr(C)]
+        struct CopyData {
+            data: usize,
+            bytes: u32,
+            ptr: *const u16,
+        }
+        let class_w = wide(MAIN_CLASS);
+        let existing = unsafe { FindWindowW(class_w.as_ptr(), std::ptr::null()) };
+        if !existing.is_invalid() && unsafe { IsWindowVisible(existing) }.as_bool() {
+            let path_w: Vec<u16> = initial
+                .as_ref()
+                .map(|p| p.to_string_lossy().encode_utf16().collect())
+                .unwrap_or_default();
+            let cds = CopyData {
+                data: REUSE_WINDOW_MAGIC,
+                bytes: (path_w.len() * 2) as u32,
+                ptr: path_w.as_ptr(),
+            };
+            unsafe {
+                let _ = AllowSetForegroundWindow(0xFFFF_FFFF); // ASFW_ANY
+                let _ = SetForegroundWindow(existing);
+                SendMessageW(
+                    existing,
+                    0x004A, // WM_COPYDATA
+                    0,
+                    &cds as *const CopyData as isize,
+                );
+            }
+            return Ok(());
+        }
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
@@ -3498,6 +3543,23 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
 
         (*app_ptr).hwnd = hwnd;
         DragAcceptFiles(hwnd, true);
+        // Reuse-window forwarding must reach us even when the
+        // second launch runs at a lower integrity level.
+        #[link(name = "user32")]
+        extern "system" {
+            fn ChangeWindowMessageFilterEx(
+                hwnd: HWND,
+                msg: u32,
+                action: u32,
+                filter: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd,
+            0x004A, // WM_COPYDATA
+            1,      // MSGFLT_ALLOW
+            std::ptr::null_mut(),
+        );
         apply_settings_env(&crate::load_settings());
         if let Err(e) = apply_priority() {
             log_line(&e);
@@ -4164,6 +4226,23 @@ const TOOLBAR_BUTTONS: &[(u32, i32, &str)] = &[
 
 impl App {
     fn build_toolbar(&mut self) {
+        // Settings > Interface "Lock toolbars": locked removes
+        // CCS_ADJUSTABLE (customize dialog) and TBSTYLE_ALTDRAG
+        // (Alt+drag button rearrange); unlocked restores both.
+        // build_toolbar runs at startup and after Settings.
+        if !self.toolbar.is_invalid() {
+            let (mask, value) = crate::wizard_settings::toolbar_lock_bits(
+                setting_flag("lock_toolbars"),
+            );
+            unsafe {
+                let style = GetWindowLongPtrW(self.toolbar, GWL_STYLE) as u32;
+                SetWindowLongPtrW(
+                    self.toolbar,
+                    GWL_STYLE,
+                    ((style & !mask) | value) as isize,
+                );
+            }
+        }
         // Drop previous artwork.
         for bmp in self.toolbar_bitmaps.drain(..) {
             unsafe {
@@ -5910,6 +5989,42 @@ unsafe fn main_wndproc_inner(
             }
             LRESULT(0)
         }
+        0x004A => {
+            // WM_COPYDATA: Settings > Interface "Reuse window" —
+            // a second plain launch forwards its archive/folder
+            // path here instead of opening another main window.
+            // Payload is the UTF-16 path (empty = just activate).
+            let app = app_from(hwnd);
+            if !app.is_null() && lparam.0 != 0 {
+                #[repr(C)]
+                struct CopyData {
+                    data: usize,
+                    bytes: u32,
+                    ptr: *const u16,
+                }
+                let cds = &*(lparam.0 as *const CopyData);
+                if cds.data == REUSE_WINDOW_MAGIC && !cds.ptr.is_null() {
+                    let units = (cds.bytes as usize) / 2;
+                    let path = String::from_utf16_lossy(
+                        std::slice::from_raw_parts(cds.ptr, units),
+                    );
+                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                    let _ = SetForegroundWindow(hwnd);
+                    if !path.is_empty() && (*app).modal_depth == 0 {
+                        let path = PathBuf::from(path);
+                        if path.is_dir() {
+                            (*app).archive = None;
+                            (*app).last_dir = path;
+                            (*app).refresh_rows();
+                        } else if path.is_file() {
+                            open_archive(app, path);
+                        }
+                    }
+                    return LRESULT(1);
+                }
+            }
+            LRESULT(0)
+        }
         WM_NOTIFY => {
             let app = app_from(hwnd);
             if !app.is_null() && lparam.0 != 0 {
@@ -7315,6 +7430,40 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                 _ => return CDRF_DODEFAULT,
             }
         }
+        // Settings > File list "Use NTFS color scheme": disk rows
+        // with the NTFS compressed/encrypted attributes get
+        // Explorer's blue/green row text via list custom draw.
+        // Archive rows carry no NTFS attributes and stay default;
+        // selected rows keep the selection colors for contrast.
+        if hdr.code == NM_CUSTOMDRAW && hdr.hwndFrom == (*app).list {
+            if !setting_flag("ntfs_color") {
+                return CDRF_DODEFAULT;
+            }
+            let cd = &*(lparam as *const NmCustomDraw);
+            match cd.draw_stage {
+                CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW,
+                CDDS_ITEMPREPAINT => {
+                    if cd.item_state & CDIS_SELECTED == 0 {
+                        if let Some(row) = (*app).rows.get(cd.item_spec) {
+                            if let Some(color) = crate::wizard_settings::ntfs_text_color(
+                                row.dos_attrs,
+                                dark_theme(),
+                            ) {
+                                // NMLVCUSTOMDRAW: clrText follows
+                                // NMCUSTOMDRAW, then clrTextBk.
+                                let base = lparam as *mut u8;
+                                let clr = base
+                                    .add(std::mem::size_of::<NmCustomDraw>())
+                                    as *mut u32;
+                                *clr = color;
+                            }
+                        }
+                    }
+                    return CDRF_DODEFAULT;
+                }
+                _ => return CDRF_DODEFAULT,
+            }
+        }
         if hdr.code == NM_CUSTOMDRAW {
             let header = HWND(send((*app).list, LVM_GETHEADER, 0, 0) as *mut c_void);
             if !header.is_invalid() && hdr.hwndFrom == header {
@@ -8475,6 +8624,71 @@ fn run_dialog(
     run_dialog_inner(owner, spec, initial, initial_lists, callback, None).0
 }
 
+/// Settings > Interface "Taskbar progress bar": mirror the
+/// progress dialog percent onto the taskbar button via
+/// ITaskbarList3. `pct` None = indeterminate, Some(0..=100) =
+/// determinate; clearing is taskbar_progress_clear. No-op when
+/// the setting is off or COM creation fails (old shell).
+fn taskbar_progress(hwnd: HWND, pct: Option<u32>) {
+    if hwnd.is_invalid() || !setting_flag("taskbar_progress_bar") {
+        return;
+    }
+    thread_local! {
+        static TASKBAR: std::cell::RefCell<Option<ITaskbarList3>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    TASKBAR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = unsafe {
+                CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()
+            };
+        }
+        if let Some(tb) = slot.as_ref() {
+            unsafe {
+                match pct {
+                    Some(p) => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_NORMAL);
+                        let _ = tb.SetProgressValue(hwnd, p.min(100) as u64, 100);
+                    }
+                    None => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_INDETERMINATE);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn taskbar_progress_clear(hwnd: HWND) {
+    if hwnd.is_invalid() || !setting_flag("taskbar_progress_bar") {
+        return;
+    }
+    if let Ok(tb) =
+        unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) }
+    {
+        unsafe {
+            let _ = tb.SetProgressState(hwnd, TBPF_NOPROGRESS);
+        }
+    }
+}
+
+/// The window whose taskbar button carries progress: the
+/// dialog's owner when there is one (main window), else the
+/// progress dialog itself (shell dialog-only actions).
+fn taskbar_target(dialog: HWND) -> HWND {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindow(hwnd: HWND, cmd: u32) -> HWND;
+    }
+    let owner = unsafe { GetWindow(dialog, 4) }; // GW_OWNER
+    if owner.is_invalid() {
+        dialog
+    } else {
+        owner
+    }
+}
+
 /// Run a long operation on a worker thread behind a modal progress
 /// dialog, so the UI thread never blocks inside the operation and no
 /// second operation can start concurrently. Cancel sets the flag the
@@ -8528,6 +8742,9 @@ fn run_worker(
         None,
         Some(Box::new(work)),
     );
+    // Dialog destroyed: clear the owner's taskbar progress
+    // (a dialog-only action's own button died with it).
+    taskbar_progress_clear(owner);
     crate::reset_cancel();
     // Settings > Interface "Enable sound": completion beep for
     // real operations, not for plain navigation.
@@ -8992,6 +9209,7 @@ unsafe fn dlg_wndproc_inner(
                 }
                 if p.total > 0 {
                     let pct = crate::progress_percent(p.done, p.total);
+                    taskbar_progress(taskbar_target(hwnd), Some(pct));
                     for bar in [9007, 9012] {
                         if let Some(h) = (*state).controls.get(&bar) {
                             send(*h, 0x0402, pct as usize, 0);
@@ -9017,6 +9235,8 @@ unsafe fn dlg_wndproc_inner(
                             set_text(*h, &format!("{:02}:{:02}:{:02}", left / 3600, (left / 60) % 60, left % 60));
                         }
                     }
+                } else {
+                    taskbar_progress(taskbar_target(hwnd), None);
                 }
             }
             LRESULT(0)
@@ -9342,10 +9562,27 @@ fn dlg_create_controls(state: *mut DlgState) {
                 let _ = SetWindowTheme(child, empty.as_ptr(), empty.as_ptr());
             }
             if matches!(c.kind, CtlKind::Progress) {
-                // Native Win32 themed progress bar, no custom paint,
-                // default theme (DarkMode_Explorer fill is invisible).
+                // Settings > Interface "Windows progress bars":
+                // on (default) = native Win32 themed bar, default
+                // theme (DarkMode_Explorer fill is invisible);
+                // off = our own flat rounded paint via subclass.
                 send(child, 0x0410, 1, 0); // PBM_SETSTATE PBST_NORMAL
                 send(child, 0x0406, 0, 100); // PBM_SETRANGE32 0..100
+                if !setting_flag("windows_progress_bars") {
+                    let orig = SetWindowLongPtrW(
+                        child,
+                        GWLP_WNDPROC,
+                        progress_subclass_proc as *const () as isize,
+                    );
+                    if orig != 0
+                        && ORIG_PROGRESS_PROC
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            == 0
+                    {
+                        ORIG_PROGRESS_PROC
+                            .store(orig, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             let x = du_x(c.x, dpi);
             let y = du_y(c.y + if c.tab == ALWAYS { 0 } else { origin_y }, dpi);

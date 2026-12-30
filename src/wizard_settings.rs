@@ -146,36 +146,47 @@ pub fn flag_or_default(saved: Option<&str>, key: &str) -> bool {
 /// Persisted Settings keys with no real consumer yet, and why.
 /// Everything else the Settings dialog writes is read by the GUI,
 /// the shell integration, or the core extraction path.
-pub const INERT_SETTINGS: &[(&str, &str)] = &[
-    (
-        "max_dict_extract_gb",
-        "declared dictionary size is not exposed by EntryInfo/archive_meta, and the 1 GB floor is at the RAR format maximum",
-    ),
-    (
-        "ntfs_color",
-        "per-row text color needs list custom-draw, owned by the theme work",
-    ),
-    (
-        "lock_toolbars",
-        "the toolbar is fixed in the main window; there is no movable toolbar to lock",
-    ),
-    (
-        "reuse_window",
-        "single-instance forwarding needs an IPC channel to hand the archive path to the existing window",
-    ),
-    (
-        "windows_progress_bars",
-        "progress bars are custom-painted; native-vs-custom paint is theme work",
-    ),
-    (
-        "taskbar_progress_bar",
-        "needs ITaskbarList3 COM plumbing in the progress dialog",
-    ),
-    (
-        "large_memory_pages",
-        "decoder windows are ordinary allocations; large pages need VirtualAlloc with SeLockMemoryPrivilege",
-    ),
-];
+pub const INERT_SETTINGS: &[(&str, &str)] = &[];
+
+/// Settings > Compression "Maximum dictionary size for
+/// extraction" (whole GB, dialog-clamped 1..=1024, default 64):
+/// refuse when the archive's declared dictionary exceeds it.
+/// `declared` is None for formats that store no dictionary size;
+/// those are never refused by this setting.
+pub fn dict_extract_refused(declared: Option<u64>, limit_bytes: u64) -> bool {
+    match declared {
+        Some(bytes) => limit_bytes > 0 && bytes > limit_bytes,
+        None => false,
+    }
+}
+
+/// Settings > File list "Use NTFS color scheme": Explorer colors
+/// compressed entries blue and encrypted entries green. Returns
+/// a COLORREF (0x00BBGGRR) for the row text, or None for the
+/// default color. Encrypted wins when both bits are set (the
+/// NTFS states are mutually exclusive in practice).
+pub fn ntfs_text_color(dos_attrs: u32, dark: bool) -> Option<u32> {
+    const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0000_0800;
+    const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
+    if dos_attrs & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+        Some(if dark { 0x0070_D060 } else { 0x0000_8000 })
+    } else if dos_attrs & FILE_ATTRIBUTE_COMPRESSED != 0 {
+        Some(if dark { 0x00F0_A060 } else { 0x00FF_0000 })
+    } else {
+        None
+    }
+}
+
+/// Settings > Interface "Lock toolbars": unlocked toolbars carry
+/// CCS_ADJUSTABLE (customize dialog) and TBSTYLE_ALTDRAG
+/// (Alt+drag button rearrange); locked toolbars carry neither.
+/// Returns (mask, value) style bits to apply.
+pub fn toolbar_lock_bits(locked: bool) -> (u32, u32) {
+    const CCS_ADJUSTABLE: u32 = 0x0000_0020;
+    const TBSTYLE_ALTDRAG: u32 = 0x0000_0400;
+    let bits = CCS_ADJUSTABLE | TBSTYLE_ALTDRAG;
+    (bits, if locked { 0 } else { bits })
+}
 
 /// Does `name`'s extension appear in a user extension list such as
 /// "*.exe; dll, *.html"? Empty list matches nothing.
@@ -889,8 +900,30 @@ mod tests {
 
     #[test]
     fn inert_settings_documented() {
-        assert!(INERT_SETTINGS.iter().all(|(_, why)| !why.is_empty()));
-        assert!(INERT_SETTINGS.iter().any(|(k, _)| *k == "large_memory_pages"));
+        // Every persisted Settings key has a consumer now.
+        assert!(INERT_SETTINGS.is_empty());
+    }
+
+    #[test]
+    fn last_seven_settings_decisions() {
+        // Dictionary cap: at the limit passes, over refuses,
+        // unknown dictionary never refuses.
+        assert!(!dict_extract_refused(Some(1 << 30), 1 << 30));
+        assert!(dict_extract_refused(Some((1 << 30) + 1), 1 << 30));
+        assert!(!dict_extract_refused(Some(64 << 30), 64 << 30));
+        assert!(!dict_extract_refused(None, 1 << 30));
+        assert!(!dict_extract_refused(Some(1 << 30), 0));
+        // NTFS colors: compressed blue, encrypted green.
+        assert_eq!(ntfs_text_color(0x800, false), Some(0x00FF_0000));
+        assert_eq!(ntfs_text_color(0x4000, false), Some(0x0000_8000));
+        assert_eq!(ntfs_text_color(0x4800, false), Some(0x0000_8000));
+        assert_eq!(ntfs_text_color(0x20, false), None);
+        assert!(ntfs_text_color(0x800, true).is_some());
+        // Toolbar lock bits.
+        let (mask, locked) = toolbar_lock_bits(true);
+        assert_eq!(locked & mask, 0);
+        let (_, unlocked) = toolbar_lock_bits(false);
+        assert_eq!(unlocked & mask, mask);
     }
 
     #[test]

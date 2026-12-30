@@ -239,6 +239,35 @@ mod lz_tests {
     }
 
     #[test]
+    fn window_buf_growth_and_large_page_fallback() {
+        // Heap path, then the large-pages setting on: on
+        // Windows this attempts VirtualAlloc(MEM_LARGE_PAGES)
+        // past 2 MiB and falls back to the heap without the
+        // privilege; bytes must be identical either way.
+        for large in [false, true] {
+            if large {
+                std::env::set_var("RUSTAR_LARGE_MEMORY_PAGES", "1");
+            }
+            let mut w = WindowBuf::default();
+            let chunk: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+            for _ in 0..30 {
+                w.extend_from_slice(&chunk);
+            }
+            assert_eq!(w.len(), 3_000_000);
+            w.extend_from_within(0..10);
+            assert_eq!(&w[3_000_000..], &chunk[..10]);
+            w.drain_front(1_000_000);
+            assert_eq!(w.len(), 2_000_010);
+            assert_eq!(w[0], chunk[0]);
+            w.clear();
+            assert_eq!(w.len(), 0);
+            if large {
+                std::env::remove_var("RUSTAR_LARGE_MEMORY_PAGES");
+            }
+        }
+    }
+
+    #[test]
     fn lz_solid_chain_and_skip() {
         let dir = temp_dir("lz-solid");
         let first = compressible(80_000);
@@ -2365,11 +2394,266 @@ struct Tables {
     length: Huffman,
 }
 
+/// Decoder window buffer. Ordinary heap storage, unless
+/// Settings > System "Use large memory pages" is on
+/// (RUSTAR_LARGE_MEMORY_PAGES=1, exported by the GUI) and the
+/// window grows past 2 MiB: then growth tries a Windows
+/// large-page VirtualAlloc (SeLockMemoryPrivilege enabled
+/// best-effort) and falls back to the heap when the privilege
+/// or contiguous physical memory is unavailable. Contents and
+/// semantics are identical either way.
+#[derive(Default)]
+struct WindowBuf {
+    heap: Vec<u8>,
+    large_ptr: *mut u8,
+    large_len: usize,
+    large_cap: usize,
+}
+
+// The buffer is owned by one DecodeState and only ever moved
+// whole between threads, never shared.
+unsafe impl Send for WindowBuf {}
+
+impl WindowBuf {
+    fn len(&self) -> usize {
+        if self.large_ptr.is_null() {
+            self.heap.len()
+        } else {
+            self.large_len
+        }
+    }
+    fn capacity(&self) -> usize {
+        if self.large_ptr.is_null() {
+            self.heap.capacity()
+        } else {
+            self.large_cap
+        }
+    }
+    fn clear(&mut self) {
+        self.heap.clear();
+        self.large_len = 0;
+    }
+    fn as_slice(&self) -> &[u8] {
+        if self.large_ptr.is_null() {
+            &self.heap
+        } else {
+            unsafe { std::slice::from_raw_parts(self.large_ptr, self.large_len) }
+        }
+    }
+    fn reserve_for(&mut self, needed: usize) {
+        if needed <= self.capacity() {
+            return;
+        }
+        let new_cap = needed.max(self.capacity().saturating_mul(2)).max(256 * 1024);
+        #[cfg(windows)]
+        if self.large_ptr.is_null()
+            && new_cap >= 2 * 1024 * 1024
+            && std::env::var("RUSTAR_LARGE_MEMORY_PAGES").is_ok_and(|v| v == "1")
+        {
+            if let Some((ptr, cap)) = large_page_alloc(new_cap) {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.heap.as_ptr(),
+                        ptr,
+                        self.heap.len(),
+                    );
+                }
+                self.large_len = self.heap.len();
+                self.heap = Vec::new();
+                self.large_ptr = ptr;
+                self.large_cap = cap;
+                return;
+            }
+        }
+        if self.large_ptr.is_null() {
+            self.heap.reserve(new_cap - self.heap.len());
+        } else {
+            // Large-page buffer full: grow into a fresh large
+            // allocation when possible, else back to the heap.
+            #[cfg(windows)]
+            if let Some((ptr, cap)) = large_page_alloc(new_cap) {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.large_ptr, ptr, self.large_len);
+                    large_page_free(self.large_ptr);
+                }
+                self.large_ptr = ptr;
+                self.large_cap = cap;
+                return;
+            }
+            let mut heap = Vec::with_capacity(new_cap);
+            heap.extend_from_slice(self.as_slice());
+            #[cfg(windows)]
+            unsafe {
+                large_page_free(self.large_ptr);
+            }
+            self.large_ptr = std::ptr::null_mut();
+            self.large_len = 0;
+            self.large_cap = 0;
+            self.heap = heap;
+        }
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.reserve_for(self.len() + bytes.len());
+        if self.large_ptr.is_null() {
+            self.heap.extend_from_slice(bytes);
+        } else {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.large_ptr.add(self.large_len),
+                    bytes.len(),
+                );
+            }
+            self.large_len += bytes.len();
+        }
+    }
+    fn extend_from_within(&mut self, range: std::ops::Range<usize>) {
+        let n = range.end - range.start;
+        self.reserve_for(self.len() + n);
+        if self.large_ptr.is_null() {
+            self.heap.extend_from_within(range);
+        } else {
+            unsafe {
+                std::ptr::copy(
+                    self.large_ptr.add(range.start),
+                    self.large_ptr.add(self.large_len),
+                    n,
+                );
+            }
+            self.large_len += n;
+        }
+    }
+    fn drain_front(&mut self, n: usize) {
+        if self.large_ptr.is_null() {
+            self.heap.drain(..n);
+        } else {
+            unsafe {
+                std::ptr::copy(
+                    self.large_ptr.add(n),
+                    self.large_ptr,
+                    self.large_len - n,
+                );
+            }
+            self.large_len -= n;
+        }
+    }
+}
+
+impl std::ops::Deref for WindowBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Drop for WindowBuf {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.large_ptr.is_null() {
+            unsafe { large_page_free(self.large_ptr) };
+            self.large_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Try to allocate `needed` bytes in Windows large pages.
+/// Enables SeLockMemoryPrivilege first (best effort; the
+/// privilege must also be granted to the account). Returns
+/// (ptr, capacity) with capacity rounded up to the large-page
+/// size, or None on any failure.
+#[cfg(windows)]
+fn large_page_alloc(needed: usize) -> Option<(*mut u8, usize)> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLargePageMinimum() -> usize;
+        fn VirtualAlloc(
+            addr: *mut std::ffi::c_void,
+            size: usize,
+            alloc_type: u32,
+            protect: u32,
+        ) -> *mut std::ffi::c_void;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process: *mut std::ffi::c_void,
+            access: u32,
+            token: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn LookupPrivilegeValueW(
+            system: *const u16,
+            name: *const u16,
+            luid: *mut u64,
+        ) -> i32;
+        fn AdjustTokenPrivileges(
+            token: *mut std::ffi::c_void,
+            disable_all: i32,
+            new_state: *const u8,
+            buffer_len: u32,
+            prev_state: *mut u8,
+            return_len: *mut u32,
+        ) -> i32;
+    }
+    unsafe {
+        let page = GetLargePageMinimum();
+        if page == 0 {
+            return None;
+        }
+        // TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY.
+        let mut token: *mut std::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), 0x0020 | 0x0008, &mut token) != 0 {
+            let name: Vec<u16> = "SeLockMemoryPrivilege\0".encode_utf16().collect();
+            let mut luid: u64 = 0;
+            if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0 {
+                // TOKEN_PRIVILEGES { count=1, {luid, SE_PRIVILEGE_ENABLED} }
+                let mut tp = [0u8; 16];
+                tp[0..4].copy_from_slice(&1u32.to_le_bytes());
+                tp[4..12].copy_from_slice(&luid.to_le_bytes());
+                tp[12..16].copy_from_slice(&2u32.to_le_bytes());
+                let _ = AdjustTokenPrivileges(
+                    token,
+                    0,
+                    tp.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+            let _ = CloseHandle(token);
+        }
+        let cap = needed.div_ceil(page) * page;
+        // MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE.
+        let ptr = VirtualAlloc(
+            std::ptr::null_mut(),
+            cap,
+            0x2000 | 0x1000 | 0x2000_0000,
+            0x04,
+        );
+        if ptr.is_null() {
+            None
+        } else {
+            Some((ptr as *mut u8, cap))
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn large_page_free(ptr: *mut u8) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, free_type: u32) -> i32;
+    }
+    // MEM_RELEASE.
+    let _ = VirtualFree(ptr as *mut std::ffi::c_void, 0, 0x8000);
+}
+
 #[derive(Default)]
 struct DecodeState {
     /// Transformed bytes retained for match distances. Grows
     /// only with decoded output; trimmed to `window_cap`.
-    window: Vec<u8>,
+    window: WindowBuf,
     window_cap: usize,
     old_dist: [usize; 4],
     last_len: usize,
@@ -2400,7 +2684,7 @@ impl DecodeState {
         let cap = self.window_cap.max(128 * 1024);
         if self.window.len() > cap + 32 * 1024 * 1024 {
             let excess = self.window.len() - cap;
-            self.window.drain(..excess);
+            self.window.drain_front(excess);
         }
     }
 }
