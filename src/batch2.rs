@@ -92,6 +92,95 @@ pub fn theme_color(v: &str) -> Option<u32> {
     let n = u32::from_str_radix(h, 16).ok()?;
     Some(((n & 0xff) << 16) | (n & 0xff00) | (n >> 16))
 }
+/// Chrome palette derived from a theme package `accent` color.
+/// All values are Win32 COLORREFs (0x00BBGGRR), like `theme_color`.
+/// Pure logic so the contrast rules are unit-testable off Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccentPalette {
+    /// Accent adjusted only as far as needed to reach 3:1 contrast
+    /// against the surface it sits on (WCAG non-text minimum); an
+    /// already-visible accent is kept exactly as the theme wrote it.
+    pub accent: u32,
+    /// Black or white, whichever reads better on `accent`.
+    pub on_accent: u32,
+    /// Accent washed over the surface for hover backgrounds; the
+    /// wash is thinned until `text` on it keeps 4.5:1 contrast.
+    pub tint: u32,
+    /// Stronger wash for pressed/selected backgrounds, same rule.
+    pub tint_strong: u32,
+    /// Lighter accent for the progress-bar sheen half.
+    pub sheen: u32,
+}
+fn rgb(c: u32) -> (f64, f64, f64) {
+    ((c & 0xff) as f64, ((c >> 8) & 0xff) as f64, ((c >> 16) & 0xff) as f64)
+}
+fn colorref(r: f64, g: f64, b: f64) -> u32 {
+    let ch = |v: f64| v.round().clamp(0.0, 255.0) as u32;
+    ch(r) | (ch(g) << 8) | (ch(b) << 16)
+}
+/// Blend `a` toward `b` by fraction `t` (0 = a, 1 = b), per channel.
+pub fn color_blend(a: u32, b: u32, t: f64) -> u32 {
+    let (ar, ag, ab) = rgb(a);
+    let (br, bg, bb) = rgb(b);
+    let t = t.clamp(0.0, 1.0);
+    colorref(ar + (br - ar) * t, ag + (bg - ag) * t, ab + (bb - ab) * t)
+}
+/// WCAG relative luminance of a COLORREF.
+pub fn color_luminance(c: u32) -> f64 {
+    let lin = |v: f64| {
+        let s = v / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    let (r, g, b) = rgb(c);
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+/// WCAG contrast ratio (1.0..=21.0) between two COLORREFs.
+pub fn color_contrast(a: u32, b: u32) -> f64 {
+    let (la, lb) = (color_luminance(a), color_luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+/// Derive the chrome palette for `accent` painted on `surface`
+/// with `text` as the foreground that must stay readable on tints.
+pub fn accent_palette(accent: u32, surface: u32, text: u32) -> AccentPalette {
+    // Push toward whichever of black/white contrasts more with the
+    // surface; that endpoint always reaches >= ~4.58:1, so the 3:1
+    // target is always reachable.
+    let endpoint = if color_contrast(0x00FF_FFFF, surface) >= color_contrast(0, surface) {
+        0x00FF_FFFF
+    } else {
+        0
+    };
+    let mut adjusted = accent;
+    if color_contrast(accent, surface) < 3.0 {
+        for step in 1..=20 {
+            adjusted = color_blend(accent, endpoint, step as f64 / 20.0);
+            if color_contrast(adjusted, surface) >= 3.0 { break; }
+        }
+    }
+    let on_accent = if color_contrast(0, adjusted) >= color_contrast(0x00FF_FFFF, adjusted) {
+        0
+    } else {
+        0x00FF_FFFF
+    };
+    // Thin the wash until text keeps 4.5:1; worst case it fades to
+    // the bare surface, never worse than no accent at all.
+    let wash = |start: f64| {
+        let mut t = start;
+        loop {
+            let c = color_blend(surface, adjusted, t);
+            if t <= 0.0 || color_contrast(text, c) >= 4.5 { return c; }
+            t -= 0.04;
+        }
+    };
+    AccentPalette {
+        accent: adjusted,
+        on_accent,
+        tint: wash(0.20),
+        tint_strong: wash(0.36),
+        sheen: color_blend(adjusted, 0x00FF_FFFF, 0.28),
+    }
+}
 pub fn theme_parse(text: &str) -> Result<BTreeMap<String, String>, String> {
     let bundle = bundle_decode(text)?;
     bundle.get("theme").or_else(|| bundle.get("core")).cloned()
@@ -211,6 +300,44 @@ mod tests {
         assert!(theme_install(&dir, "bad3", "[theme]\ntoolbar_size_set=9\n").is_err());
         assert_eq!(theme_color("#112233"), Some(0x332211));
         assert_eq!(theme_color("112233"), None);
+    }
+    #[test] fn accent_palette_contrast() {
+        // COLORREFs: blue #3a7bd5, white surface, black text (light).
+        let blue = theme_color("#3a7bd5").unwrap();
+        let p = accent_palette(blue, 0x00FF_FFFF, 0);
+        assert_eq!(p.accent, blue, "visible accent kept exactly");
+        assert!(color_contrast(p.accent, 0x00FF_FFFF) >= 3.0);
+        assert!(color_contrast(0, p.tint) >= 4.5);
+        assert!(color_contrast(0, p.tint_strong) >= 4.5);
+        // Black on #3a7bd5 is ~5.0:1, white only ~4.2:1.
+        assert_eq!(p.on_accent, 0);
+        // Dark surface #202020, light text #f0f0f0.
+        let p = accent_palette(blue, 0x0020_2020, 0x00F0_F0F0);
+        assert!(color_contrast(p.accent, 0x0020_2020) >= 3.0);
+        assert!(color_contrast(0x00F0_F0F0, p.tint) >= 4.5);
+        assert!(color_contrast(0x00F0_F0F0, p.tint_strong) >= 4.5);
+        // Near-white accent on white must darken; near-black on
+        // near-black must lighten; both end up visible.
+        let p = accent_palette(theme_color("#fefefe").unwrap(), 0x00FF_FFFF, 0);
+        assert!(color_contrast(p.accent, 0x00FF_FFFF) >= 3.0);
+        assert_eq!(p.on_accent, 0);
+        let p = accent_palette(theme_color("#050505").unwrap(), 0x0020_2020, 0x00F0_F0F0);
+        assert!(color_contrast(p.accent, 0x0020_2020) >= 3.0);
+        assert_eq!(p.on_accent, 0);
+        // Saturated yellow: black reads on it, white does not.
+        let p = accent_palette(theme_color("#ffd400").unwrap(), 0x0020_2020, 0x00F0_F0F0);
+        assert_eq!(p.on_accent, 0);
+        // Tint never makes unreadable text worse: fades to surface.
+        let p = accent_palette(blue, 0x0080_8080, 0x0088_8888);
+        assert!(color_contrast(0x0088_8888, p.tint)
+            >= color_contrast(0x0088_8888, 0x0080_8080) - 0.01);
+        // Blend/luminance/contrast primitives.
+        assert_eq!(color_blend(0, 0x00FF_FFFF, 0.0), 0);
+        assert_eq!(color_blend(0, 0x00FF_FFFF, 1.0), 0x00FF_FFFF);
+        assert_eq!(color_blend(0x0000_00FF, 0x00FF_0000, 0.5), 0x0080_0080);
+        assert!((color_luminance(0x00FF_FFFF) - 1.0).abs() < 1e-9);
+        assert_eq!(color_luminance(0), 0.0);
+        assert!((color_contrast(0, 0x00FF_FFFF) - 21.0).abs() < 0.01);
     }
     #[test] fn theme_package_picker_files() {
         use std::io::Write;

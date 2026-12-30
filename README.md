@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.23-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.24-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.23 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.24 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.23-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.23/RustRAR-10.8.23-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.23-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.23/RustRAR-10.8.23-Portable.zip) |
-| **Source** | [RustRAR-10.8.23-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.23/RustRAR-10.8.23-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.24-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.24/RustRAR-10.8.24-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.24-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.24/RustRAR-10.8.24-Portable.zip) |
+| **Source** | [RustRAR-10.8.24-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.24/RustRAR-10.8.24-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,23 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.24
+
+- **Settings that were saved but did nothing now work.** Paths,
+  file-list display, viewer, integration shortcuts, history,
+  sounds, comment display, always-on-top, title paths, wipe
+  mode, virus-scanner proposal and log-size limits are wired
+  to real behaviour; the few still without a consumer are
+  documented as known limits.
+- **Theme accent paints the chrome.** An installed theme's
+  accent colour now drives progress, header, toolbar,
+  selection, status bar, tabs, buttons and checkboxes, with
+  contrast-checked tints; no accent means the previous look.
+- **Dark confirmation dialogs fixed and driven in CI.**
+  Clicking No or Cancel in a dark Yes/No or Yes/No/Cancel
+  dialog no longer acts as Yes; CI screenshots and clicks
+  through those dialogs and the archive Info dialog.
 
 ## What's new in 10.8.23
 
@@ -701,4 +718,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.23.
+Version 10.8.24.

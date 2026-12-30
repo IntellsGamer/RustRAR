@@ -285,7 +285,9 @@ const NM_CUSTOMDRAW: u32 = 0xFFFF_FFF4; // -12
 const CDDS_PREPAINT: u32 = 0x0000_0001;
 const CDDS_ITEMPREPAINT: u32 = 0x0001_0001;
 const CDDS_ITEMPOSTPAINT: u32 = 0x0001_0002;
+const CDDS_SUBITEM: u32 = 0x0002_0000;
 const CDRF_DODEFAULT: isize = 0x0000_0000;
+const CDRF_NEWFONT: isize = 0x0000_0002;
 const CDRF_NOTIFYITEMDRAW: isize = 0x0000_0020;
 const CDRF_NOTIFYPOSTPAINT: isize = 0x0000_0010;
 const CDRF_SKIPDEFAULT: isize = 0x0000_0004;
@@ -793,12 +795,44 @@ fn is_reparse_point(path: &Path) -> bool {
 /// Unique, unpredictable temp directory, created with create_dir
 /// (fails if it already exists) so a pre-planted symlink at a
 /// predictable path is never followed or recursively deleted.
+/// Whether the currently open archive sits on a removable disk,
+/// for Settings > Paths "Use only for removable disks". An atomic
+/// because temp dirs are created on worker threads.
+static ARCHIVE_ON_REMOVABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn drive_is_removable(path: &Path) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let text = path.to_string_lossy();
+    let mut chars = text.chars();
+    let root = match (chars.next(), chars.next()) {
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+            format!("{drive}:\\")
+        }
+        _ => return false,
+    };
+    let root_w = wide(&root);
+    // DRIVE_REMOVABLE = 2.
+    unsafe { GetDriveTypeW(root_w.as_ptr()) == 2 }
+}
 fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
-    let base = extra_get("temp_folder")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
+    // Settings > Paths temp folder; with "Use only for removable
+    // disks" it applies only while the open archive is removable.
+    let custom_applies = crate::wizard_settings::temp_folder_applies(
+        extra_get("temp_removable_only").as_deref() == Some("1"),
+        ARCHIVE_ON_REMOVABLE.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let base = if custom_applies {
+        extra_get("temp_folder")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::temp_dir()
+    };
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..100 {
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1013,7 +1047,10 @@ fn dark_msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> Option<i3
         let _ = id;
         x += bw + 6;
     }
-    let choice = std::rc::Rc::new(std::cell::Cell::new(esc_result));
+    // Sentinel, not esc_result: an explicit No/Cancel click sets
+    // choice to IDNO/IDCANCEL, which must not be mistaken below
+    // for "callback never ran" (that rewrote No/Cancel to Yes).
+    let choice = std::rc::Rc::new(std::cell::Cell::new(i32::MIN));
     let choice_cb = choice.clone();
     let ids: Vec<i32> = buttons.iter().map(|(id, _)| *id).collect();
     let result = run_dialog(
@@ -1032,9 +1069,14 @@ fn dark_msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> Option<i3
     );
     // Enter reaches dlg_command as IDOK and closes with a result
     // without touching the callback: that is the default button
-    // (first), like native. Esc/close yields no result.
-    if result.is_some() && choice.get() == esc_result && buttons.len() > 1 {
-        choice.set(buttons[0].0);
+    // (first), like native. Esc/close yields no result and maps
+    // to esc_result. An explicit click already set choice.
+    if choice.get() == i32::MIN {
+        choice.set(if result.is_some() {
+            buttons[0].0
+        } else {
+            esc_result
+        });
     }
     Some(choice.get())
 }
@@ -1155,6 +1197,21 @@ fn log_line(text: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{text}");
     }
+    // Settings > System "Limit log file size": keep the newest
+    // whole lines within the configured KiB budget.
+    if extra_get("limit_log_size").as_deref() == Some("1") {
+        let limit_kb: usize = extra_get("log_limit_kb")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(100)
+            .clamp(1, 100_000);
+        if let Ok(current) = std::fs::read_to_string(&path) {
+            let tail =
+                crate::wizard_settings::truncate_log_tail(&current, limit_kb * 1024);
+            if tail.len() < current.len() {
+                let _ = crate::atomic_write(&path, tail.as_bytes());
+            }
+        }
+    }
 }
 fn extra_get(key: &str) -> Option<String> {
     load_kv(&extra_path()).get(key).cloned()
@@ -1274,6 +1331,44 @@ fn extra_flag(key: &str) -> bool {
 fn extra_flag_default_on(key: &str) -> bool {
     extra_get(key).as_deref() != Some("0")
 }
+/// Persisted Settings flag with its original default when the key
+/// was never saved (wizard_settings::settings_default).
+fn setting_flag(key: &str) -> bool {
+    crate::wizard_settings::flag_or_default(extra_get(key).as_deref(), key)
+}
+/// Settings > Security "Wipe temporary files" (never / always /
+/// encrypted only), with the legacy wipe_temp mirror as fallback.
+fn wipe_temp_now(password_involved: bool) -> bool {
+    match extra_get("wipe_mode") {
+        Some(mode) => {
+            crate::wizard_settings::wipe_applies(&mode, password_involved)
+        }
+        None => extra_flag("wipe_temp"),
+    }
+}
+/// Apply the File list settings (grid lines, full row select,
+/// checkboxes, single/double click, underline names) to the list.
+/// Double-buffer and header drag-drop are always on and untouched
+/// by the mask.
+fn apply_list_style(list: HWND) {
+    let underline: usize = extra_get("underline_names")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+        .min(2);
+    let (mask, value) = crate::wizard_settings::list_style_bits(
+        setting_flag("grid_lines"),
+        setting_flag("full_row_select"),
+        setting_flag("list_checkboxes"),
+        setting_flag("single_click"),
+        underline,
+    );
+    send(
+        list,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        (mask | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP) as usize,
+        value | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP,
+    );
+}
 fn high_contrast() -> bool {
     #[link(name = "user32")]
     extern "system" {
@@ -1290,6 +1385,79 @@ fn high_contrast() -> bool {
 fn installed_theme() -> Option<std::collections::BTreeMap<String, String>> {
     let name = extra_get("theme_package").filter(|s| !s.trim().is_empty())?;
     crate::batch2::theme_load(&config_dir().join("themes"), &name).ok()
+}
+/// Accent COLORREF from the selected theme package, if it sets one.
+/// Paint handlers ask per item/column, so the file read is cached
+/// for a second; apply_theme_colors clears the cache on every
+/// theme flip, so a change never paints with the stale accent.
+/// High Contrast: system colors win, accent stays out entirely.
+thread_local! {
+    static ACCENT_CACHE: std::cell::RefCell<Option<(std::time::Instant, Option<u32>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+fn theme_accent() -> Option<u32> {
+    if high_contrast() {
+        return None;
+    }
+    ACCENT_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((at, v)) = *c {
+            if at.elapsed() < std::time::Duration::from_secs(1) {
+                return v;
+            }
+        }
+        let v = installed_theme()
+            .and_then(|kv| kv.get("accent").cloned())
+            .and_then(|v| crate::batch2::theme_color(&v));
+        *c = Some((std::time::Instant::now(), v));
+        v
+    })
+}
+fn accent_cache_clear() {
+    ACCENT_CACHE.with(|c| *c.borrow_mut() = None);
+    SELECTION_CACHE.with(|c| *c.borrow_mut() = None);
+}
+thread_local! {
+    static SELECTION_CACHE: std::cell::RefCell<
+        Option<(std::time::Instant, Option<(crate::batch2::AccentPalette, u32)>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+/// Palette + text color for list/tree selection, derived from the
+/// same package background/foreground apply_theme_colors paints
+/// the list with. Cached like theme_accent (per-row paint asks).
+fn selection_palette() -> Option<(crate::batch2::AccentPalette, u32)> {
+    if high_contrast() {
+        return None;
+    }
+    SELECTION_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((at, v)) = *c {
+            if at.elapsed() < std::time::Duration::from_secs(1) {
+                return v;
+            }
+        }
+        let dark = dark_theme();
+        let pkg = installed_theme();
+        let pkg_color = |k: &str| {
+            pkg.as_ref()
+                .and_then(|kv| kv.get(k))
+                .and_then(|v| crate::batch2::theme_color(v))
+        };
+        let bg = pkg_color("background")
+            .unwrap_or(if dark { DARK_LIST } else { 0x00FF_FFFF });
+        let fg = pkg_color("foreground")
+            .unwrap_or(if dark { 0x00F0_F0F0 } else { 0x0000_0000 });
+        let v = pkg_color("accent")
+            .map(|a| (crate::batch2::accent_palette(a, bg, fg), fg));
+        *c = Some((std::time::Instant::now(), v));
+        v
+    })
+}
+/// Accent palette for chrome painted on `surface` with `text`
+/// foreground, or None when the theme sets no accent (callers
+/// then keep their exact pre-accent colors).
+fn accent_palette_for(surface: u32, text: u32) -> Option<crate::batch2::AccentPalette> {
+    theme_accent().map(|a| crate::batch2::accent_palette(a, surface, text))
 }
 fn dark_theme() -> bool {
     // High Contrast: system colors must win; custom dark
@@ -1984,6 +2152,88 @@ fn apply_priority() -> Result<(), String> {
     };
     unsafe { SetPriorityClass(GetCurrentProcess(), class) }
         .map_err(|e| format!("SetPriorityClass failed: {e}"))
+}
+
+/// Settings > Interface "Always on top".
+fn apply_always_on_top(app: *mut App) {
+    unsafe {
+        if (*app).hwnd.is_invalid() {
+            return;
+        }
+        // HWND_TOPMOST = -1, HWND_NOTOPMOST = -2;
+        // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE.
+        let insert_after = if setting_flag("always_on_top") {
+            HWND(-1isize as *mut c_void)
+        } else {
+            HWND(-2isize as *mut c_void)
+        };
+        let _ = SetWindowPos(
+            (*app).hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SET_WINDOW_POS_FLAGS(0x0001 | 0x0002 | SWP_NOACTIVATE.0),
+        );
+    }
+}
+
+/// Path of the RustRAR shortcut for a known-folder dest type
+/// ('D' Desktop, 'S' Start Menu, 'P' Programs), mirroring
+/// create_sfx_shortcut's folder resolution.
+fn shortcut_link_path(dest_type: char, dest_folder: &str) -> Option<PathBuf> {
+    let guid: [u8; 16] = match dest_type {
+        'D' => [
+            0x3a, 0xcc, 0xbf, 0xb4, 0x2c, 0xdb, 0x4c, 0x42, 0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87,
+            0xc6, 0x41,
+        ],
+        'P' => [
+            0x77, 0x5d, 0x7f, 0xa7, 0x2b, 0x2e, 0xc3, 0x44, 0xa6, 0xa2, 0xab, 0xa6, 0x01, 0x05,
+            0x4a, 0x51,
+        ],
+        _ => [
+            0xc3, 0x53, 0x5b, 0x62, 0x48, 0xab, 0xc1, 0x4e, 0xba, 0x1f, 0xa1, 0xef, 0x41, 0x46,
+            0xfc, 0x19,
+        ],
+    };
+    let base = known_folder(guid)?;
+    let folder = if dest_folder.is_empty() {
+        base
+    } else {
+        base.join(dest_folder)
+    };
+    Some(folder.join("RustRAR.lnk"))
+}
+
+/// Settings > Integration shortcut checkboxes: create the .lnk
+/// when checked, remove ours when unchecked. Failures are logged,
+/// never fatal to saving settings.
+fn apply_shortcut_settings() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    for (key, dest_type, dest_folder) in [
+        ("desktop_shortcut", 'D', ""),
+        ("start_menu_shortcut", 'S', ""),
+        ("program_group", 'P', "RustRAR"),
+    ] {
+        if setting_flag(key) {
+            let shortcut = crate::SfxShortcut {
+                dest_type,
+                src: String::new(),
+                dest_folder: dest_folder.to_string(),
+                description: "RustRAR archive manager".to_string(),
+                name: "RustRAR".to_string(),
+                icon: String::new(),
+            };
+            if let Err(e) = create_sfx_shortcut(&shortcut, &exe, None) {
+                log_line(&format!("Shortcut {key} failed: {e}"));
+            }
+        } else if let Some(path) = shortcut_link_path(dest_type, dest_folder) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2815,9 +3065,11 @@ struct Row {
 }
 
 fn is_archive_path(p: &Path) -> bool {
-    matches!(
-        p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
-        Some("rar" | "zip" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "jar" | "iso" | "cab")
+    // Built-in archive types plus Settings > Compression "File
+    // types to open as archives first".
+    crate::wizard_settings::opens_as_archive(
+        &p.to_string_lossy(),
+        &extra_get("archive_first_types").unwrap_or_default(),
     )
 }
 fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
@@ -2857,12 +3109,39 @@ fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
             });
         }
     }
+    // Settings > File list "Merge volumes contents": a volume
+    // set shows as its first volume only.
+    if setting_flag("merge_volumes") {
+        rows.retain(|r| {
+            r.info.is_dir
+                || r.display == ".."
+                || !crate::wizard_settings::is_nonfirst_volume(&r.display)
+        });
+    }
     let skip = if rows.first().map(|r| r.display.as_str()) == Some("..") { 1 } else { 0 };
     let (head, tail) = rows.split_at_mut(skip);
     let _ = head;
+    let folders_first = setting_flag("folders_first");
+    let archives_first = setting_flag("archives_first");
+    let archive_types = extra_get("archive_first_types").unwrap_or_default();
     tail.sort_by(|a, b| {
-        let d = b.info.is_dir.cmp(&a.info.is_dir);
-        if d != std::cmp::Ordering::Equal { return d; }
+        if sort_col == 0 && folders_first {
+            let d = b.info.is_dir.cmp(&a.info.is_dir);
+            if d != std::cmp::Ordering::Equal { return d; }
+        }
+        if sort_col == 0 && !a.info.is_dir && !b.info.is_dir {
+            let ra = crate::wizard_settings::archive_first_rank(
+                &a.display,
+                archives_first,
+                &archive_types,
+            );
+            let rb = crate::wizard_settings::archive_first_rank(
+                &b.display,
+                archives_first,
+                &archive_types,
+            );
+            if ra != rb { return ra.cmp(&rb); }
+        }
         let ord = match sort_col {
             1 => a.info.size.cmp(&b.info.size),
             3 => {
@@ -3224,6 +3503,25 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
             log_line(&e);
         }
         (*app_ptr).apply_theme_colors();
+        apply_always_on_top(app_ptr);
+        // Settings > Paths start-up folder / restore last working
+        // folder, when nothing was launched explicitly.
+        if initial.is_none() && action.is_empty() {
+            let startup = extra_get("startup_folder").unwrap_or_default();
+            let last = extra_get("last_folder").unwrap_or_default();
+            if let Some(dir) = crate::wizard_settings::startup_choice(
+                &startup,
+                setting_flag("restore_last_folder"),
+                &last,
+            ) {
+                let dir = PathBuf::from(dir);
+                if dir.is_dir() {
+                    (*app_ptr).last_dir = dir;
+                }
+            }
+            (*app_ptr).refresh_rows();
+        }
+        let had_initial = initial.is_some();
         // Only archive actions seed an archive to open; add
         // actions carry input files and must never open the
         // first selected .exe/.msi as an archive.
@@ -3246,6 +3544,10 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
         let _ = ShowWindow(hwnd, if dialog_only { SW_HIDE } else { SW_SHOWNORMAL });
         let _ = UpdateWindow(hwnd);
         set_focus((*app_ptr).list);
+        // Settings > Interface "Activate Wizard on start".
+        if action.is_empty() && !had_initial && setting_flag("wizard_on_start") {
+            wizard_dialog(app_ptr);
+        }
         match action {
             // Dialog-only shell actions: after the dialog the
             // process exits instead of leaving the main GUI.
@@ -4220,17 +4522,7 @@ impl App {
             2004,
             self.font,
         );
-        let grid = if extra_get("grid_lines").as_deref() == Some("1") {
-            0x0000_0001isize // LVS_EX_GRIDLINES
-        } else {
-            0
-        };
-        send(
-            self.list,
-            LVM_SETEXTENDEDLISTVIEWSTYLE,
-            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | grid) as usize,
-            LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | grid,
-        );
+        apply_list_style(self.list);
         // No SBARS_SIZEGRIP and no parts: the stock status bar paints
         // sunken beveled panels plus a grip corner, the same ugly edge
         // as the old header. We subclass it and paint flat ourselves
@@ -4600,13 +4892,31 @@ impl App {
         }
         let col = self.sort_col;
         let asc = self.sort_asc;
-        let folders_first = extra_get("folders_first").as_deref() != Some("0");
+        let folders_first = setting_flag("folders_first");
+        let archives_first = setting_flag("archives_first");
+        let archive_types = extra_get("archive_first_types").unwrap_or_default();
         rows.sort_by(|a, b| {
             // Folders first when sorting by name, like RustRAR.
             if col == 0 && folders_first {
                 let d = b.info.is_dir.cmp(&a.info.is_dir);
                 if d != std::cmp::Ordering::Equal {
                     return d;
+                }
+            }
+            // Settings > File list "Show archives first".
+            if col == 0 && !a.info.is_dir && !b.info.is_dir {
+                let ra = crate::wizard_settings::archive_first_rank(
+                    &a.display,
+                    archives_first,
+                    &archive_types,
+                );
+                let rb = crate::wizard_settings::archive_first_rank(
+                    &b.display,
+                    archives_first,
+                    &archive_types,
+                );
+                if ra != rb {
+                    return ra.cmp(&rb);
                 }
             }
             let ord = match col {
@@ -4642,6 +4952,15 @@ impl App {
     }
 
     fn refresh_rows(&mut self) {
+        // Persist the working folder for Settings > Paths
+        // "Restore last working folder on start-up" (only on
+        // change, so refreshes do not rewrite the file).
+        if self.archive.is_none() {
+            let dir = self.last_dir.to_string_lossy().into_owned();
+            if extra_get("last_folder").as_deref() != Some(dir.as_str()) {
+                extra_set(&[("last_folder", &dir)]);
+            }
+        }
         // Inside/outside column set follows archive presence.
         let inside = self.archive.is_some();
         if inside != self.col_inside {
@@ -4693,6 +5012,9 @@ impl App {
         self.notify_suppress += 1;
         send(self.list, LVM_DELETEALLITEMS, 0, 0);
         // Precompute type names / icons (needs &mut self).
+        // Settings > File list "Exact sizes" / "Show seconds".
+        let exact_sizes = setting_flag("exact_sizes");
+        let show_seconds = setting_flag("show_seconds");
         let mut cells: Vec<[String; 10]> = Vec::with_capacity(self.rows.len());
         let mut icons: Vec<i32> = Vec::with_capacity(self.rows.len());
         for row in self.rows.clone() {
@@ -4714,12 +5036,27 @@ impl App {
             };
             cells.push([
                 row.display.clone(),
-                thousands(row.info.size),
-                row.info.packed.map(thousands).unwrap_or_default(),
+                crate::wizard_settings::size_text(row.info.size, exact_sizes),
+                row.info
+                    .packed
+                    .map(|p| crate::wizard_settings::size_text(p, exact_sizes))
+                    .unwrap_or_default(),
                 type_name,
-                row.info.modified.clone(),
-                crate::fmt_unix_time(row.info.ctime.max(0) as u64),
-                crate::fmt_unix_time(row.info.atime.max(0) as u64),
+                crate::wizard_settings::time_text(
+                    &row.info.modified,
+                    row.info.mtime,
+                    show_seconds,
+                ),
+                crate::wizard_settings::time_text(
+                    &crate::fmt_unix_time(row.info.ctime.max(0) as u64),
+                    row.info.ctime,
+                    show_seconds,
+                ),
+                crate::wizard_settings::time_text(
+                    &crate::fmt_unix_time(row.info.atime.max(0) as u64),
+                    row.info.atime,
+                    show_seconds,
+                ),
                 crate::mainui::attributes_text(
                     row.info.is_dir,
                     row.info.mode,
@@ -4873,18 +5210,24 @@ impl App {
         })
     }
     fn update_title(&mut self) {
+        // Settings > Interface "Full paths in title bar".
+        let full = setting_flag("full_paths_title");
         let title = match &self.archive {
-            Some(p) => p
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            None => self
-                .last_dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "RustRAR".to_string()),
+            Some(p) => crate::wizard_settings::title_text(
+                full,
+                &p.to_string_lossy(),
+            ),
+            None => {
+                let t = crate::wizard_settings::title_text(
+                    full,
+                    &self.last_dir.to_string_lossy(),
+                );
+                if t.is_empty() {
+                    "RustRAR".to_string()
+                } else {
+                    t
+                }
+            }
         };
         set_text(self.hwnd, &title);
     }
@@ -4982,13 +5325,16 @@ impl App {
             .count()
     }
     fn cleanup_view_temps(&mut self) {
-        let wipe = extra_flag("wipe_temp");
+        let wipe = wipe_temp_now(
+            crate::password().is_some() || self.password_bound.is_some(),
+        );
         for dir in self.view_temp_dirs.drain(..) {
             remove_temp_tree(&dir, wipe);
         }
         self.last_view_file = None;
     }
     fn apply_theme_colors(&mut self) {
+        accent_cache_clear();
         apply_dark_chrome(self.hwnd);
         retheme_children(self.hwnd);
         self.build_toolbar();
@@ -5006,7 +5352,12 @@ impl App {
         if !self.tree.is_invalid() {
             send(self.tree, 0x111D, 0, bg); // TVM_SETBKCOLOR
             send(self.tree, 0x111E, 0, fg); // TVM_SETTEXTCOLOR
-            send(self.tree, 0x1128, 0, if dark { 0x0050_5050 } else { -1 }); // TVM_SETLINECOLOR
+            // Tree connector lines take the accent when the theme
+            // sets one; -1 restores the system default otherwise.
+            let line = accent_palette_for(bg as u32, fg as u32)
+                .map(|p| p.accent as isize)
+                .unwrap_or(if dark { 0x0050_5050 } else { -1 });
+            send(self.tree, 0x1128, 0, line); // TVM_SETLINECOLOR
         }
         self.style_header();
         unsafe {
@@ -5758,7 +6109,13 @@ unsafe fn main_wndproc_inner(
                 let dis = &*(lparam.0 as *const DrawItemStruct);
                 if dis.ctl_type == 1 {
                     let hot = dis.item_state & (0x0040 | 0x0001) != 0;
-                    let bg = if hot { DARK_CTL } else { DARK_DLG };
+                    let bg = if hot {
+                        accent_palette_for(DARK_DLG, 0x00F0_F0F0)
+                            .map(|p| p.tint)
+                            .unwrap_or(DARK_CTL)
+                    } else {
+                        DARK_DLG
+                    };
                     let _ = FillRect(
                         dis.hdc,
                         &dis.rc_item,
@@ -5833,7 +6190,13 @@ unsafe fn main_wndproc_inner(
                 let item = &*(lparam.0 as *const UahDrawMenuItem);
                 let dis = &item.dis;
                 let hot = dis.item_state & (0x0040 | 0x0001) != 0;
-                let bg = if hot { DARK_CTL } else { DARK_DLG };
+                let bg = if hot {
+                    accent_palette_for(DARK_DLG, 0x00F0_F0F0)
+                        .map(|p| p.tint)
+                        .unwrap_or(DARK_CTL)
+                } else {
+                    DARK_DLG
+                };
                 let _ = FillRect(
                     dis.hdc,
                     &dis.rc_item,
@@ -6116,7 +6479,21 @@ unsafe extern "system" fn dark_button_proc(
             let state = send(hwnd, 0x00F2, 0, 0); // BM_GETSTATE
             let pushed = state & 0x0004 != 0;
             let focused = state & 0x0008 != 0;
-            let face = if pushed { 0x0045_4545 } else { DARK_CTL };
+            // Theme accent: pushed face is the strong tint, and
+            // the default (BS_DEFPUSHBUTTON) or focused button
+            // gets the accent border. Light buttons stay native
+            // themed; there is no unthemed overpaint for them.
+            let pal = accent_palette_for(DARK_DLG, 0x00F0_F0F0);
+            let face = if pushed {
+                pal.map(|p| p.tint_strong).unwrap_or(0x0045_4545)
+            } else {
+                DARK_CTL
+            };
+            let is_default = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & 0x000F == 1;
+            let border = match pal {
+                Some(p) if focused || is_default => p.accent,
+                _ => 0x006E_6E6E,
+            };
             // Rounded corners like native themed Win32 buttons.
             let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
             #[link(name = "gdi32")]
@@ -6125,7 +6502,7 @@ unsafe extern "system" fn dark_button_proc(
                 fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
             }
             unsafe {
-                let pen = CreatePen(0, 1, 0x006E_6E6E);
+                let pen = CreatePen(0, 1, border);
                 let old_pen = SelectObject(hdc, HGDIOBJ(pen));
                 let old_brush = SelectObject(hdc, HGDIOBJ(solid_brush(face) as *mut c_void));
                 RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
@@ -6286,14 +6663,31 @@ unsafe extern "system" fn dark_check_proc(
                     bottom: cy + 7,
                 };
                 let _ = FillRect(hdc, &glyph, HBRUSH(solid_brush(DARK_DLG) as *mut c_void));
-                let pen = CreatePen(0, 1, 0x0066_6666);
+                // Checked + enabled takes the theme accent: filled
+                // checkbox with an on-accent check, accent radio
+                // dot. Disabled keeps the grey glyph.
+                let pal = if checked && enabled {
+                    accent_palette_for(DARK_DLG, 0x00F0_F0F0)
+                } else {
+                    None
+                };
+                let is_radio = kind == 4 || kind == 9;
+                let pen_color = match pal {
+                    Some(p) if !is_radio => p.accent,
+                    _ => 0x0066_6666,
+                };
+                let pen = CreatePen(0, 1, pen_color);
                 let old_pen = SelectObject(hdc, HPEN(pen as *mut c_void));
-                let brush = solid_brush(DARK_CTL);
+                let glyph_bg = match pal {
+                    Some(p) if !is_radio => p.accent,
+                    _ => DARK_CTL,
+                };
+                let brush = solid_brush(glyph_bg);
                 let old_brush = SelectObject(hdc, HBRUSH(brush as *mut c_void));
-                if kind == 4 || kind == 9 {
+                if is_radio {
                     let _ = Ellipse(hdc, glyph.left, glyph.top, glyph.right, glyph.bottom);
                     if checked {
-                        let dot = solid_brush(glyph_fg);
+                        let dot = solid_brush(pal.map(|p| p.accent).unwrap_or(glyph_fg));
                         let _ = SelectObject(hdc, HBRUSH(dot as *mut c_void));
                         let _ = Ellipse(hdc, glyph.left + 4, glyph.top + 4, glyph.right - 4, glyph.bottom - 4);
                     }
@@ -6315,7 +6709,11 @@ unsafe extern "system" fn dark_check_proc(
                         RoundRect(hdc, glyph.left, glyph.top, glyph.right, glyph.bottom, 4, 4);
                     }
                     if checked {
-                        let check_pen = CreatePen(0, 2, glyph_fg);
+                        let check_pen = CreatePen(
+                            0,
+                            2,
+                            pal.map(|p| p.on_accent).unwrap_or(glyph_fg),
+                        );
                         let _ = SelectObject(hdc, HPEN(check_pen as *mut c_void));
                         let _ = MoveToEx(hdc, glyph.left + 3, cy, std::ptr::null_mut());
                         let _ = LineTo(hdc, glyph.left + 5, cy + 3);
@@ -6463,7 +6861,13 @@ unsafe extern "system" fn header_subclass_proc(
                         right: rc.right,
                         bottom: rc.bottom,
                     };
-                    let line_bg = if dark_theme() { 0x003A_3A3A } else { 0x00D9_D9D9 };
+                    let dark = dark_theme();
+                    let line_bg = accent_palette_for(
+                        if dark { DARK_LIST } else { 0x00FF_FFFF },
+                        if dark { 0x00F0_F0F0 } else { 0 },
+                    )
+                    .map(|p| p.tint_strong)
+                    .unwrap_or(if dark { 0x003A_3A3A } else { 0x00D9_D9D9 });
                     let _ = FillRect(hdc, &line, HBRUSH(solid_brush(line_bg) as *mut c_void));
                 }
                 let _ = ReleaseDC(hwnd, hdc);
@@ -6511,12 +6915,17 @@ unsafe extern "system" fn progress_subclass_proc(
             // PBM_GETPOS = WM_USER+8; range is 0..100.
             let pos = send(hwnd, 0x0408, 0, 0).clamp(0, 100);
             if pos > 0 {
+                // Theme accent replaces the green fill (adjusted to
+                // stay visible on the track); no accent, same green.
+                let pal = accent_palette_for(track, if dark { 0x00F0_F0F0 } else { 0 });
+                let fill = pal.map(|p| p.accent).unwrap_or(0x0025_B006);
+                let sheen_color = pal.map(|p| p.sheen).unwrap_or(0x0040_C828);
                 let fw = ((rc.right - rc.left - 2) * pos as i32 / 100).max(radius);
-                let green_pen = CreatePen(0, 1, 0x0025_B006);
+                let green_pen = CreatePen(0, 1, fill);
                 SelectObject(hdc, HGDIOBJ(green_pen));
                 SelectObject(
                     hdc,
-                    HGDIOBJ(solid_brush(0x0025_B006) as *mut c_void),
+                    HGDIOBJ(solid_brush(fill) as *mut c_void),
                 );
                 RoundRect(
                     hdc,
@@ -6527,10 +6936,10 @@ unsafe extern "system" fn progress_subclass_proc(
                     radius,
                     radius,
                 );
-                // Top sheen half, lighter green.
+                // Top sheen half, lighter fill color.
                 SelectObject(
                     hdc,
-                    HGDIOBJ(solid_brush(0x0040_C828) as *mut c_void),
+                    HGDIOBJ(solid_brush(sheen_color) as *mut c_void),
                 );
                 let sheen = RECT {
                     left: rc.left + 2,
@@ -6542,7 +6951,7 @@ unsafe extern "system" fn progress_subclass_proc(
                     let _ = FillRect(
                         hdc,
                         &sheen,
-                        HBRUSH(solid_brush(0x0040_C828) as *mut c_void),
+                        HBRUSH(solid_brush(sheen_color) as *mut c_void),
                     );
                 }
                 DeleteObject(HGDIOBJ(green_pen));
@@ -6584,7 +6993,10 @@ unsafe extern "system" fn status_subclass_proc(
         let dark = dark_theme();
         let bg: u32 = if dark { DARK_DLG } else { 0x00F0_F0F0 };
         let fg: u32 = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
-        let line: u32 = if dark { 0x003A_3A3A } else { 0x00D9_D9D9 };
+        // Top hairline carries the theme accent when set.
+        let line: u32 = accent_palette_for(bg, fg)
+            .map(|p| p.accent)
+            .unwrap_or(if dark { 0x003A_3A3A } else { 0x00D9_D9D9 });
         let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(bg) as *mut c_void));
         let top = RECT {
             left: rc.left,
@@ -6704,14 +7116,16 @@ unsafe extern "system" fn up_subclass_proc(
         let _ = GetClientRect(hwnd, &mut rc);
         let dark = dark_theme();
         let enabled = IsWindowEnabled(hwnd).as_bool();
+        let face: u32 = if dark { DARK_DLG } else { 0x00F0_F0F0 };
+        let pal = accent_palette_for(face, if dark { 0x00F0_F0F0 } else { 0x0030_3030 });
         let bg: u32 = if (*app).up_pressed && enabled {
-            if dark { 0x0033_3333 } else { 0x00E0_E0E0 }
+            pal.map(|p| p.tint_strong)
+                .unwrap_or(if dark { 0x0033_3333 } else { 0x00E0_E0E0 })
         } else if (*app).up_hot && enabled {
-            if dark { 0x002E_2E2E } else { 0x00E8_E8E8 }
-        } else if dark {
-            DARK_DLG
+            pal.map(|p| p.tint)
+                .unwrap_or(if dark { 0x002E_2E2E } else { 0x00E8_E8E8 })
         } else {
-            0x00F0_F0F0
+            face
         };
         let _ = FillRect(hdc, &rc, HBRUSH(solid_brush(bg) as *mut c_void));
         let fg: u32 = if !enabled {
@@ -6737,7 +7151,9 @@ unsafe extern "system" fn up_subclass_proc(
             let _ = FillRect(hdc, &row, HBRUSH(solid_brush(fg) as *mut c_void));
         }
         if GetFocus() == hwnd && enabled {
-            let line: u32 = if dark { 0x0050_5050 } else { 0x00C0_C0C0 };
+            let line: u32 = pal
+                .map(|p| p.accent)
+                .unwrap_or(if dark { 0x0050_5050 } else { 0x00C0_C0C0 });
             for edge in [
                 RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.top + 2 },
                 RECT { left: rc.left + 1, top: rc.bottom - 2, right: rc.right - 1, bottom: rc.bottom - 1 },
@@ -6791,13 +7207,35 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
             match cd.draw_stage {
                 CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT,
                 CDDS_ITEMPREPAINT => {
-                    if dark_theme() {
+                    let dark = dark_theme();
+                    let face = if dark { DARK_DLG } else { 0x00F0_F0F0 };
+                    let pal = accent_palette_for(face, if dark { 0x00F0_F0F0 } else { 0 });
+                    if dark || pal.is_some() {
+                        // NMTBCUSTOMDRAW color fields follow
+                        // NMCUSTOMDRAW: clrText, clrBtnFace,
+                        // clrBtnHighlight, clrBtnShadow,
+                        // clrBtnDkShadow, clrTextHighlight, clrMark,
+                        // clrHighlight, clrHighlightHotTrack.
                         let base = lparam as *mut u8;
                         let clr = base.add(std::mem::size_of::<NmCustomDraw>()) as *mut u32;
-                        let disabled = cd.item_state & CDIS_DISABLED != 0;
-                        *clr = if disabled { 0x0080_8080 } else { 0x00F0_F0F0 };
-                        *clr.add(1) = DARK_DLG; // clrBtnFace
-                        *clr.add(2) = DARK_CTL; // clrBtnHighlight
+                        if dark {
+                            let disabled = cd.item_state & CDIS_DISABLED != 0;
+                            *clr = if disabled { 0x0080_8080 } else { 0x00F0_F0F0 };
+                            *clr.add(1) = DARK_DLG; // clrBtnFace
+                            *clr.add(2) = pal.map(|p| p.tint_strong).unwrap_or(DARK_CTL);
+                        }
+                        if let Some(p) = pal {
+                            // Hot/pressed toolbar buttons wash in
+                            // the accent tint; mark is the accent
+                            // itself. Themed light toolbar may
+                            // ignore these, classic honors them.
+                            if !dark {
+                                *clr.add(2) = p.tint_strong; // clrBtnHighlight
+                            }
+                            *clr.add(6) = p.accent; // clrMark
+                            *clr.add(7) = p.tint_strong; // clrHighlight
+                            *clr.add(8) = p.tint; // clrHighlightHotTrack
+                        }
                     }
                     return CDRF_NOTIFYPOSTPAINT;
                 }
@@ -6825,10 +7263,20 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                                 right: cd.rc.right,
                                 bottom: cd.rc.bottom,
                             };
+                            // Hot/selected label strip matches the
+                            // accent-tinted button face above it.
+                            let hot = cd.item_state & (CDIS_HOT | CDIS_SELECTED) != 0;
+                            let strip = if hot {
+                                accent_palette_for(DARK_DLG, 0x00F0_F0F0)
+                                    .map(|p| p.tint_strong)
+                                    .unwrap_or(DARK_DLG)
+                            } else {
+                                DARK_DLG
+                            };
                             let _ = FillRect(
                                 cd.hdc,
                                 &area,
-                                HBRUSH(solid_brush(DARK_DLG) as *mut c_void),
+                                HBRUSH(solid_brush(strip) as *mut c_void),
                             );
                             if !(*app).font.is_invalid() {
                                 let _ = SelectObject(cd.hdc, (*app).font);
@@ -6874,7 +7322,10 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                 let dark = dark_theme();
                 let bg: u32 = if dark { DARK_LIST } else { 0x00FF_FFFF };
                 let fg: u32 = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
-                let line: u32 = if dark { 0x003A_3A3A } else { 0x00D9_D9D9 };
+                let pal = accent_palette_for(bg, fg);
+                let line: u32 = pal
+                    .map(|p| p.tint_strong)
+                    .unwrap_or(if dark { 0x003A_3A3A } else { 0x00D9_D9D9 });
                 let sep: u32 = if dark { 0x002E_2E2E } else { 0x00E5_E5E5 };
                 match cd.draw_stage {
                     CDDS_PREPAINT => {
@@ -6902,7 +7353,8 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                         }
                         let hot = cd.item_state & (CDIS_HOT | CDIS_SELECTED) != 0;
                         let item_bg: u32 = if hot {
-                            if dark { 0x002A_2A2A } else { 0x00F5_F5F5 }
+                            pal.map(|p| p.tint)
+                                .unwrap_or(if dark { 0x002A_2A2A } else { 0x00F5_F5F5 })
                         } else {
                             bg
                         };
@@ -6996,10 +7448,12 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                                     right: cx + half + 1,
                                     bottom: y + 1,
                                 };
+                                // Sort arrow carries the accent.
+                                let arrow = pal.map(|p| p.accent).unwrap_or(fg);
                                 let _ = FillRect(
                                     cd.hdc,
                                     &row,
-                                    HBRUSH(solid_brush(fg) as *mut c_void),
+                                    HBRUSH(solid_brush(arrow) as *mut c_void),
                                 );
                             }
                             let _ = bottom;
@@ -7009,6 +7463,39 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                     _ => return CDRF_DODEFAULT,
                 }
             }
+        }
+        // List/tree selection in the theme accent tint.
+        // NMLVCUSTOMDRAW and NMTVCUSTOMDRAW share the clrText /
+        // clrTextBk layout after NMCUSTOMDRAW. Where the themed
+        // control keeps its own Explorer highlight this is simply
+        // ignored; classic/dark painting honors it. No accent:
+        // DODEFAULT at prepaint, painting exactly as before.
+        if hdr.code == NM_CUSTOMDRAW
+            && (hdr.hwndFrom == (*app).list || hdr.hwndFrom == (*app).tree)
+        {
+            let Some((pal, fg)) = selection_palette() else {
+                return CDRF_DODEFAULT;
+            };
+            let cd = &*(lparam as *const NmCustomDraw);
+            if cd.draw_stage == CDDS_PREPAINT {
+                return CDRF_NOTIFYITEMDRAW;
+            }
+            if cd.draw_stage == CDDS_ITEMPREPAINT
+                || cd.draw_stage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)
+            {
+                if cd.item_state & CDIS_SELECTED != 0 {
+                    let clr = (lparam as *mut u8)
+                        .add(std::mem::size_of::<NmCustomDraw>())
+                        as *mut u32;
+                    *clr = fg; // clrText, readable on the tint
+                    *clr.add(1) = pal.tint_strong; // clrTextBk
+                    // NEWFONT applies the colors; NOTIFYITEMDRAW
+                    // (== NOTIFYSUBITEMDRAW) reaches subitem
+                    // columns of a full-row selection.
+                    return CDRF_NEWFONT | CDRF_NOTIFYITEMDRAW;
+                }
+            }
+            return CDRF_DODEFAULT;
         }
         // Header drag-reorder / width-resize finished: persist.
         if hdr.code == HDN_ENDDRAG || hdr.code == HDN_ENDTRACKW {
@@ -7653,6 +8140,9 @@ struct Ctl {
     w: i32,
     h: i32,
     text: String,
+    /// Multiline edit without word wrap (horizontal scroll instead):
+    /// comment/viewer word-wrap settings off.
+    no_wrap: bool,
 }
 fn ctl(id: i32, tab: usize, kind: CtlKind, x: i32, y: i32, w: i32, h: i32, text: &str) -> Ctl {
     Ctl {
@@ -7664,6 +8154,7 @@ fn ctl(id: i32, tab: usize, kind: CtlKind, x: i32, y: i32, w: i32, h: i32, text:
         w,
         h,
         text: text.to_string(),
+        no_wrap: false,
     }
 }
 const ALWAYS: usize = usize::MAX;
@@ -8038,6 +8529,20 @@ fn run_worker(
         Some(Box::new(work)),
     );
     crate::reset_cancel();
+    // Settings > Interface "Enable sound": completion beep for
+    // real operations, not for plain navigation.
+    if matches!(result, Some(Ok(_)))
+        && setting_flag("enable_sound")
+        && crate::wizard_settings::sound_for_operation(title)
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBeep(kind: u32) -> i32;
+        }
+        unsafe {
+            let _ = MessageBeep(0); // MB_OK
+        }
+    }
     result
 }
 
@@ -8387,12 +8892,33 @@ unsafe fn dlg_wndproc_inner(
                 let dis = &*(lparam.0 as *const DrawItemStruct);
                 if dis.hwnd_item == (*state).tab_ctrl {
                     let selected = dis.item_state & 0x0001 != 0; // ODS_SELECTED
-                    let bg = if selected { DARK_CTL } else { DARK_DLG };
+                    let pal = accent_palette_for(DARK_DLG, 0x00F0_F0F0);
+                    let bg = if selected {
+                        pal.map(|p| p.tint_strong).unwrap_or(DARK_CTL)
+                    } else {
+                        DARK_DLG
+                    };
                     let _ = FillRect(
                         dis.hdc,
                         &dis.rc_item,
                         HBRUSH(solid_brush(bg) as *mut c_void),
                     );
+                    if selected {
+                        if let Some(p) = pal {
+                            // Accent underline on the selected tab.
+                            let strip = RECT {
+                                left: dis.rc_item.left,
+                                top: dis.rc_item.bottom - 2,
+                                right: dis.rc_item.right,
+                                bottom: dis.rc_item.bottom,
+                            };
+                            let _ = FillRect(
+                                dis.hdc,
+                                &strip,
+                                HBRUSH(solid_brush(p.accent) as *mut c_void),
+                            );
+                        }
+                    }
                     let title = (*state)
                         .spec
                         .tabs
@@ -8758,6 +9284,11 @@ fn dlg_create_controls(state: *mut DlgState) {
                     style |= WS_TABSTOP.0 | WS_BORDER.0;
                     if *multiline {
                         style |= ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL.0;
+                        if c.no_wrap {
+                            // Word wrap off: long lines scroll
+                            // horizontally instead of wrapping.
+                            style |= ES_AUTOHSCROLL | 0x0010_0000; // WS_HSCROLL
+                        }
                     } else {
                         style |= ES_AUTOHSCROLL;
                     }
@@ -9314,6 +9845,31 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
                     handle_command(app, 9101, 0, (*app).hwnd);
                     std::env::remove_var("RUSTRAR_EVIDENCE_DROPDOWN");
                 }
+                9130 => {
+                    // Yes/No message box (themed dialog in dark,
+                    // native in light). The workflow screenshots
+                    // it, asserts Yes/No, clicks No; the logged
+                    // result proves IDNO came back, not just that
+                    // the dialog closed.
+                    let r = msg_box(
+                        (*app).hwnd,
+                        "Delete the selected files?\r\n\r\nسلام.txt",
+                        "RustRAR",
+                        MB_YESNO | MB_ICONQUESTION,
+                    );
+                    log_line(&format!("evidence yes-no result {r}"));
+                }
+                9131 => {
+                    // Yes/No/Cancel message box; workflow clicks
+                    // Cancel and checks IDCANCEL in the log.
+                    let r = msg_box(
+                        (*app).hwnd,
+                        "Overwrite the existing file?\r\n\r\nسلام.txt",
+                        "RustRAR",
+                        MB_YESNOCANCEL | MB_ICONQUESTION,
+                    );
+                    log_line(&format!("evidence yes-no-cancel result {r}"));
+                }
                 9129 => settings_dialog(app, crate::wizard_settings::TAB_COMPRESSION),
                 9111 => settings_dialog(app, crate::wizard_settings::TAB_INTEGRATION),
                 9112 => wizard_dialog(app),
@@ -9587,7 +10143,8 @@ fn open_archive(app: *mut App, path: PathBuf) {
                 }
             }
         }
-        if (*app).archive.as_ref() != Some(&path) {
+        let fresh_open = (*app).archive.as_ref() != Some(&path);
+        if fresh_open {
             (*app).cleanup_view_temps();
         }
         // Listing can block on a large/slow archive: worker thread,
@@ -9636,8 +10193,22 @@ fn open_archive(app: *mut App, path: PathBuf) {
                     (*app).history.truncate(cap.clamp(1, 100));
                     let _ = save_lines(&history_path(), &(*app).history);
                 }
+                ARCHIVE_ON_REMOVABLE.store(
+                    drive_is_removable(&path),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 log_line(&format!("Opened {}", path.display()));
                 (*app).refresh_rows();
+                // Settings > Interface "Show archive comment":
+                // present a non-empty comment once per fresh open
+                // of a visible main window (never for dialog-only
+                // shell actions or post-operation reloads).
+                if fresh_open
+                    && setting_flag("show_comment")
+                    && IsWindowVisible((*app).hwnd).as_bool()
+                {
+                    show_archive_comment(app, &path);
+                }
             }
             Some(Err(e)) => {
                 // Never keep the previous archive loaded on failure:
@@ -9663,6 +10234,7 @@ fn close_archive(app: *mut App) {
             (*app).password_bound = None;
         }
         (*app).archive = None;
+        ARCHIVE_ON_REMOVABLE.store(false, std::sync::atomic::Ordering::Relaxed);
         (*app).entries.clear();
         (*app).current_dir.clear();
         (*app).refresh_rows();
@@ -10421,13 +10993,155 @@ fn selected_file(app: *mut App) -> Option<crate::EntryInfo> {
         None
     }
 }
+/// Internal viewer: read-only text window honoring the Viewer
+/// settings (autodetect encoding, word wrap, tab size).
+fn internal_viewer_dialog(app: *mut App, entry_name: &str, file: &Path) {
+    unsafe {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(file).and_then(|f| {
+            f.take(4 * 1024 * 1024).read_to_end(&mut bytes)
+        });
+        if let Err(e) = read {
+            err_box((*app).hwnd, &format!("View failed: {e}"));
+            return;
+        }
+        let text = crate::wizard_settings::decode_viewer_text(
+            &bytes,
+            setting_flag("viewer_autodetect_encoding"),
+        );
+        let tab_size: usize = extra_get("viewer_tab_size")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(8);
+        let text = crate::wizard_settings::expand_tabs(&text, tab_size);
+        let mut spec = DlgSpec::new(entry_name, 420, 300);
+        let mut edit = ctl(
+            101,
+            ALWAYS,
+            CtlKind::Edit {
+                password: false,
+                multiline: true,
+                readonly: true,
+            },
+            8,
+            8,
+            404,
+            252,
+            "",
+        );
+        edit.no_wrap = !setting_flag("viewer_word_wrap");
+        spec.controls = vec![edit];
+        spec.ok_text = "Close";
+        spec.cancel_text = None;
+        let mut initial = DlgResult::default();
+        initial
+            .text
+            .insert(101, text.replace('\n', "\r\n").replace("\r\r\n", "\r\n"));
+        let _ = run_dialog((*app).hwnd, spec, initial, HashMap::new(), None);
+    }
+}
 fn do_view(app: *mut App) {
     unsafe {
+        use crate::wizard_settings::ViewerAction;
         let Some(archive) = require_archive(app) else { return };
         let Some(entry) = selected_file(app) else { return };
         let viewer = extra_get("viewer_program").unwrap_or_default();
-        let internal = extra_get("internal_viewer").as_deref() != Some("0");
-        if !internal && !viewer.is_empty() {
+        // viewer_type is the persisted radio; internal_viewer is
+        // its legacy mirror for older config files.
+        let kind = extra_get("viewer_type").unwrap_or_else(|| {
+            if extra_get("internal_viewer").as_deref() == Some("0") {
+                "external".to_string()
+            } else {
+                "internal".to_string()
+            }
+        });
+        let mut action = crate::wizard_settings::viewer_action(
+            &kind,
+            &entry.name,
+            &extra_get("unpack_everything_for").unwrap_or_default(),
+            &extra_get("ignore_modifications_for").unwrap_or_default(),
+        );
+        if action == ViewerAction::Ask {
+            // "Ask": choose the viewer for this file.
+            let choice = std::rc::Rc::new(std::cell::Cell::new(0i32));
+            let choice_cb = choice.clone();
+            let mut spec = DlgSpec::new("View file", 300, 90);
+            spec.controls = vec![
+                label(ALWAYS, 8, 8, 284, "Open this file with:"),
+                button(101, ALWAYS, 8, 24, 90, "&Internal viewer"),
+                button(102, ALWAYS, 102, 24, 90, "&External viewer"),
+                button(103, ALWAYS, 196, 24, 96, "&Associated program"),
+            ];
+            spec.cancel_text = Some("Cancel");
+            let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> =
+                Box::new(move |_ctx, id| {
+                    if (101..=103).contains(&id) {
+                        choice_cb.set(id);
+                        DlgAction::CloseOk
+                    } else {
+                        DlgAction::Stay
+                    }
+                });
+            if run_dialog(
+                (*app).hwnd,
+                spec,
+                DlgResult::default(),
+                HashMap::new(),
+                Some(callback),
+            )
+            .is_none()
+            {
+                return;
+            }
+            action = match choice.get() {
+                102 => ViewerAction::External,
+                103 => ViewerAction::Associated,
+                _ => ViewerAction::Internal,
+            };
+        }
+        if action == ViewerAction::UnpackAll {
+            // "Unpack everything for": extract the whole archive
+            // to a temp folder (so relative references resolve),
+            // then open the entry from there.
+            let owner = (*app).hwnd;
+            let archive_worker = archive.clone();
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(
+                None::<Result<PathBuf, String>>,
+            ));
+            let slot_worker = slot.clone();
+            let outcome = run_worker(owner, "Opening file", move |_cancel| {
+                let result = unique_temp_dir("view-all")
+                    .map_err(|e| e.to_string())
+                    .and_then(|dir| {
+                        crate::extract_user(&archive_worker, dir.clone(), true)
+                            .map(|_| dir)
+                            .map_err(|e| e.to_string())
+                    });
+                if let Ok(mut s) = slot_worker.lock() {
+                    *s = Some(result);
+                }
+                Ok(String::new())
+            });
+            if outcome.is_none() {
+                return;
+            }
+            match slot.lock().ok().and_then(|mut s| s.take()) {
+                Some(Ok(dir)) => {
+                    let out = dir.join(entry.name.replace('\\', "/"));
+                    (*app).view_temp_dirs.push(dir);
+                    (*app).last_view_file = Some(out.clone());
+                    if shell_open(owner, "open", &out) {
+                        log_line(&format!("Viewed {} -> {}", entry.name, out.display()));
+                    } else {
+                        err_box(owner, &format!("cannot open {}", out.display()));
+                    }
+                }
+                Some(Err(e)) => err_box(owner, &format!("View failed: {e}")),
+                None => {}
+            }
+            return;
+        }
+        if action == ViewerAction::External && !viewer.is_empty() {
             match view_entry_worker(app, archive, entry.clone(), false) {
                 Some(Ok(out)) => {
                     if shell_execute_params(
@@ -10448,6 +11162,20 @@ fn do_view(app: *mut App) {
             }
             return;
         }
+        if action == ViewerAction::Internal {
+            match view_entry_worker(app, archive, entry.clone(), false) {
+                Some(Ok(out)) => {
+                    log_line(&format!("Viewed {} -> {}", entry.name, out.display()));
+                    internal_viewer_dialog(app, &entry.name, &out);
+                }
+                Some(Err(e)) => err_box((*app).hwnd, &format!("View failed: {e}")),
+                None => {}
+            }
+            return;
+        }
+        // Associated program, and "ignore modifications" types:
+        // open with the shell association; modifications to the
+        // temp copy are never watched or repacked.
         match view_entry_worker(app, archive, entry.clone(), true) {
             Some(Ok(out)) => {
                 log_line(&format!("Viewed {} -> {}", entry.name, out.display()))
@@ -10648,6 +11376,45 @@ fn zip_comment_text(path: &Path) -> String {
     }
     String::new()
 }
+/// Settings > Interface "Show archive comment": present a
+/// non-empty archive comment read-only on open. Word wrap follows
+/// "Word wrap in comment".
+fn show_archive_comment(app: *mut App, archive: &Path) {
+    unsafe {
+        let comment = crate::get_comment(archive)
+            .ok()
+            .flatten()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| zip_comment_text(archive));
+        if comment.trim().is_empty() {
+            return;
+        }
+        let mut spec = DlgSpec::new("Archive comment", 320, 200);
+        let mut edit = ctl(
+            101,
+            ALWAYS,
+            CtlKind::Edit {
+                password: false,
+                multiline: true,
+                readonly: true,
+            },
+            8,
+            8,
+            304,
+            152,
+            "",
+        );
+        edit.no_wrap = !setting_flag("comment_word_wrap");
+        spec.controls = vec![edit];
+        spec.ok_text = "Close";
+        spec.cancel_text = None;
+        let mut initial = DlgResult::default();
+        initial
+            .text
+            .insert(101, comment.replace('\n', "\r\n").replace("\r\r\n", "\r\n"));
+        let _ = run_dialog((*app).hwnd, spec, initial, HashMap::new(), None);
+    }
+}
 fn comment_dialog(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
@@ -10672,6 +11439,9 @@ fn comment_dialog(app: *mut App) {
             button(103, ALWAYS, 92, 166, 80, "Save to file..."),
             button(104, ALWAYS, 176, 166, 80, "&Find..."),
         ];
+        if let Some(edit) = spec.controls.iter_mut().find(|c| c.id == 101) {
+            edit.no_wrap = !setting_flag("comment_word_wrap");
+        }
         let mut initial = DlgResult::default();
         initial.text.insert(101, zip_comment_text(&archive));
         let find_from = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -11294,6 +12064,14 @@ fn apply_settings_env(s: &crate::Settings) {
         ("append_archive_name","RUSTAR_APPEND_ARCHIVE_NAME"),("remove_redundant_folders","RUSTAR_REMOVE_REDUNDANT_FOLDERS"),
         ("viewer_word_wrap","RUSTAR_VIEWER_WORD_WRAP"),("viewer_tab_size","RUSTAR_VIEWER_TAB_SIZE"),
         ("reuse_viewer","RUSTAR_REUSE_VIEWER"),("viewer_autodetect_encoding","RUSTAR_VIEWER_AUTODETECT"),
+        ("motw_zone_only","RUSTAR_MOTW_ZONE_ONLY"),("single_click","RUSTAR_SINGLE_CLICK"),
+        ("underline_names","RUSTAR_UNDERLINE_NAMES"),("ntfs_color","RUSTAR_NTFS_COLOR"),
+        ("folders_first","RUSTAR_FOLDERS_FIRST"),("program_group","RUSTAR_PROGRAM_GROUP"),
+        ("shell_integration","RUSTAR_SHELL_INTEGRATION"),("user_extensions","RUSTAR_USER_EXTENSIONS"),
+        ("wizard_on_start","RUSTAR_WIZARD_ON_START"),("enable_sound","RUSTAR_ENABLE_SOUND"),
+        ("show_comment","RUSTAR_SHOW_COMMENT"),("comment_word_wrap","RUSTAR_COMMENT_WORD_WRAP"),
+        ("reuse_window","RUSTAR_REUSE_WINDOW"),("windows_progress_bars","RUSTAR_WINDOWS_PROGRESS_BARS"),
+        ("write_log","RUSTAR_WRITE_LOG"),("details_view","RUSTAR_DETAILS_VIEW"),
     ] {
         match extra_get(key) {
             Some(v) => std::env::set_var(env_key, v),
@@ -12177,7 +12955,7 @@ fn copy_files_to_clipboard(app: *mut App) {
             return;
         };
         if files.is_empty() {
-            remove_temp_tree(&dir, extra_flag("wipe_temp"));
+            remove_temp_tree(&dir, wipe_temp_now(crate::password().is_some()));
             err_box(
                 (*app).hwnd,
                 &format!("Nothing copied.\n{}", errors.join("\n")),
@@ -12260,11 +13038,20 @@ fn do_scan(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
         if crate::load_settings().scan_cmd.trim().is_empty() {
-            if confirm(
-                (*app).hwnd,
-                "No virus scan command is configured.\n\nOpen Settings to configure one?",
-            ) {
-                settings_dialog(app, crate::wizard_settings::TAB_SECURITY);
+            // Settings > Security "Propose to select virus
+            // scanner": offer Settings, or just report it.
+            if setting_flag("propose_virus_scanner") {
+                if confirm(
+                    (*app).hwnd,
+                    "No virus scan command is configured.\n\nOpen Settings to configure one?",
+                ) {
+                    settings_dialog(app, crate::wizard_settings::TAB_SECURITY);
+                }
+            } else {
+                err_box(
+                    (*app).hwnd,
+                    "No virus scan command is configured.",
+                );
             }
             return;
         }
@@ -13009,11 +13796,17 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
                 10,
                 20,
                 269,
-                (*app)
-                    .history
-                    .iter()
-                    .map(|h| path_from_storage(h).display().to_string())
-                    .collect(),
+                // Archive history in the combo, unless Settings >
+                // Interface "Allow history in dialogs" is off.
+                if setting_flag("history_in_dialogs") {
+                    (*app)
+                        .history
+                        .iter()
+                        .map(|h| path_from_storage(h).display().to_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 false,
             ),
             button(102, 0, 229, 4, 50, "&Browse..."),
@@ -13147,13 +13940,28 @@ fn add_dialog(app: *mut App, files: Vec<PathBuf>) {
             archive.to_string_lossy().into_owned()
         } else if let Some(first) = files.first() {
             let stem = first.file_stem().unwrap_or_default().to_string_lossy();
-            let parent = first.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            // Settings > Paths "Default folder for archives" wins
+            // over the first input's folder when set.
+            let default_folder = get("default_archive_folder");
+            let parent = if !default_folder.trim().is_empty() {
+                PathBuf::from(default_folder.trim())
+            } else {
+                first.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+            };
             parent
                 .join(format!("{stem}.{default_ext}"))
                 .to_string_lossy()
                 .into_owned()
         } else {
-            format!("archive.{default_ext}")
+            let default_folder = get("default_archive_folder");
+            if default_folder.trim().is_empty() {
+                format!("archive.{default_ext}")
+            } else {
+                PathBuf::from(default_folder.trim())
+                    .join(format!("archive.{default_ext}"))
+                    .to_string_lossy()
+                    .into_owned()
+            }
         };
         let mut initial = DlgResult::default();
         initial.text.insert(101, default_name);
@@ -14630,6 +15438,13 @@ fn extract_dialog(app: *mut App) {
         } else {
             default_dest
         };
+        // Settings > Paths "Remove redundant folders from
+        // extraction path" (…\foo\foo -> …\foo).
+        let default_dest = if setting_flag("remove_redundant_folders") {
+            crate::wizard_settings::collapse_redundant_dest(&default_dest)
+        } else {
+            default_dest
+        };
         let selected = (*app).selected_rows();
         // GETEXTRPATH 340x230 / ADV 340x219 / OPT 340x230 pages
         // + tab strip + button row.
@@ -15042,6 +15857,10 @@ fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
 // and the small Find dialog (FINDDLG 218x74) used in text.
 // ---------------------------------------------------------------------------
 fn find_history(key: &str) -> Vec<String> {
+    // Settings > Interface "Allow history in dialogs".
+    if !setting_flag("history_in_dialogs") {
+        return Vec::new();
+    }
     extra_get(key)
         .map(|v| {
             v.split('|')
@@ -15052,6 +15871,9 @@ fn find_history(key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 fn find_history_push(key: &str, value: &str) {
+    if !setting_flag("history_in_dialogs") {
+        return;
+    }
     let value = value.trim();
     if value.is_empty() {
         return;
@@ -16237,8 +17059,9 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
                 }
                 .into(),
             ),
+            // 3113 is "Show archives first" only; folders_first
+            // has no Settings control and keeps its stored value.
             ("archives_first".into(), f(3113).into()),
-            ("folders_first".into(), f(3113).into()),
             ("ntfs_color".into(), f(3114).into()),
             ("merge_volumes".into(), f(3115).into()),
             ("show_seconds".into(), f(3116).into()),
@@ -16347,23 +17170,9 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         // persisted values instead of resetting them.
         set_details_view(app, result.is_checked(3102));
         (*app).update_sort_arrow();
-        let style = (if result.is_checked(3104) {
-            LVS_EX_FULLROWSELECT
-        } else {
-            0
-        }) | LVS_EX_DOUBLEBUFFER
-            | if result.is_checked(3103) { 0x0000_0001 } else { 0 }
-            | if result.is_checked(3105) { 0x0000_0004 } else { 0 };
-        send(
-            (*app).list,
-            LVM_SETEXTENDEDLISTVIEWSTYLE,
-            (LVS_EX_FULLROWSELECT
-                | LVS_EX_DOUBLEBUFFER
-                | LVS_EX_HEADERDRAGDROP
-                | 0x0000_0001
-                | 0x0000_0004) as usize,
-            style | LVS_EX_HEADERDRAGDROP,
-        );
+        apply_list_style((*app).list);
+        apply_always_on_top(app);
+        apply_shortcut_settings();
         if let Some(font_name) = extra_get("list_font").filter(|n| !n.trim().is_empty()) {
             let size_pt: i32 = extra_get("list_font_size")
                 .and_then(|v| v.parse().ok())

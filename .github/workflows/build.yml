@@ -354,6 +354,7 @@ jobs:
           function Dialog-Title($name) {
             if ($name -match 'add') { return 'Archive name and parameters' }
             if ($name -match 'settings') { return 'Settings' }
+            if ($name -match 'info') { return 'Archive information' }
             return $null
           }
           # $proc.MainWindowHandle is racy (can be zero or a
@@ -622,7 +623,214 @@ jobs:
           if (-not (Test-Path gui-drive\d.rar)) { throw 'main Add picker OK created no d.rar' }
           Write-Host 'main Add picker OK: archive created'
           if (-not $proc.HasExited) { $proc.Kill() }
+      # Hard GUI drive (not evidence): dark-theme Yes/No and
+      # Yes/No/Cancel message boxes (evidence triggers 9130/9131
+      # in win32.rs, inert without RUSTRAR_GUI_EVIDENCE) and the
+      # Info dialog (9109). Each dialog is screenshot cropped to
+      # its window rect into gui-evidence/, its buttons asserted
+      # present/visible/enabled with the right labels, then
+      # clicked for real (BM_CLICK): No, Cancel, OK. The message
+      # box results are asserted from rustrar.log (IDNO=7,
+      # IDCANCEL=2), so a dialog that merely closes on Esc or a
+      # mis-wired button fails here.
+      - name: GUI dialog drive (dark Yes/No, Yes/No/Cancel, Info)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Process .\RustRAR-Setup.exe -ArgumentList '/S' -Wait
+          $dir = (Get-ItemProperty 'HKLM:\Software\RustRAR').InstallDir
+          $exe = Join-Path $dir 'rustrar.exe'
+          New-Item -ItemType Directory -Force gui-evidence | Out-Null
+          if (-not (Test-Path gui-evidence\test.rar)) {
+            'سلام GUI test' | Out-File -Encoding utf8 gui-evidence\سلام.txt
+            Start-Process $exe -ArgumentList @('a','-m5','gui-evidence\test.rar','gui-evidence\سلام.txt') -Wait -NoNewWindow
+          }
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DialogDrive {
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr p);
+            [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumProc cb, IntPtr p);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder b, int n);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder b, int n);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+            [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            public struct RECT { public int Left, Top, Right, Bottom; }
+            delegate bool EnumProc(IntPtr h, IntPtr p);
+            static string Cls(IntPtr h) { var b = new System.Text.StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
+            static string Txt(IntPtr h) { var b = new System.Text.StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
+            public static string Text(IntPtr h) { return Txt(h); }
+            public static bool Visible(IntPtr h) { return IsWindowVisible(h); }
+            public static IntPtr Find(int pid, string cls, string title) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, p) => {
+                uint wp; GetWindowThreadProcessId(h, out wp);
+                if (wp == (uint)pid && Cls(h) == cls && Txt(h) == title && IsWindowVisible(h)) { found = h; return false; }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+            public static IntPtr FindAny(int pid, string cls) {
+              IntPtr found = IntPtr.Zero;
+              EnumWindows((h, p) => {
+                uint wp; GetWindowThreadProcessId(h, out wp);
+                if (wp == (uint)pid && Cls(h) == cls && IsWindowVisible(h)) { found = h; return false; }
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+            public static string ChildTexts(IntPtr h) {
+              var sb = new System.Text.StringBuilder();
+              EnumChildWindows(h, (c, p) => { sb.AppendLine(Txt(c)); return true; }, IntPtr.Zero);
+              return sb.ToString();
+            }
+            public static string Dump(int pid) {
+              var sb = new System.Text.StringBuilder();
+              EnumWindows((h, p) => {
+                uint wp; GetWindowThreadProcessId(h, out wp);
+                if (wp == (uint)pid) sb.AppendLine(h + " class=" + Cls(h) + " title=" + Txt(h) + " visible=" + IsWindowVisible(h));
+                return true;
+              }, IntPtr.Zero);
+              return sb.ToString();
+            }
+          }
+          '@
+          $env:RUSTRAR_GUI_EVIDENCE = '1'
+          $env:RUSTRAR_THEME = 'dark'
+          $proc = Start-Process $exe -ArgumentList 'gui-evidence\test.rar' -PassThru
+          try {
+            function Wait-Dialog($title) {
+              foreach ($i in 1..60) {
+                $h = [DialogDrive]::Find($proc.Id, 'RustRARDialogWindow', $title)
+                if ($h -ne [IntPtr]::Zero) { return $h }
+                if ($proc.HasExited) { throw "GUI exited waiting for dialog '$title'" }
+                Start-Sleep -Milliseconds 500
+              }
+              Write-Host ([DialogDrive]::Dump($proc.Id))
+              throw "dialog '$title' did not open"
+            }
+            function Wait-Closed($title) {
+              foreach ($i in 1..20) {
+                if ([DialogDrive]::Find($proc.Id, 'RustRARDialogWindow', $title) -eq [IntPtr]::Zero) { return }
+                Start-Sleep -Milliseconds 500
+              }
+              throw "dialog '$title' did not close after click"
+            }
+            function Assert-Button($dlg, $id, $label) {
+              $btn = [DialogDrive]::GetDlgItem($dlg, $id)
+              if ($btn -eq [IntPtr]::Zero) { throw "button $id ($label) missing" }
+              if (-not [DialogDrive]::Visible($btn)) { throw "button $id ($label) not visible" }
+              if (-not [DialogDrive]::IsWindowEnabled($btn)) { throw "button $id ($label) disabled" }
+              $text = [DialogDrive]::Text($btn) -replace '&', ''
+              if ($text -ne $label) { throw "button $id text '$text', expected '$label'" }
+              return $btn
+            }
+            function Save-CroppedShot($name, $hwnd) {
+              [DialogDrive]::SetForegroundWindow($hwnd) | Out-Null
+              Start-Sleep -Milliseconds 700
+              $r = New-Object 'DialogDrive+RECT'
+              if (-not [DialogDrive]::GetWindowRect($hwnd, [ref]$r)) { throw "GetWindowRect failed for $name" }
+              $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
+              if ($w -lt 100 -or $h -lt 50) { throw "$name dialog rect too small: ${w}x${h}" }
+              $bmp = New-Object System.Drawing.Bitmap $w, $h
+              $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+              $gfx.CopyFromScreen($r.Left, $r.Top, 0, 0, (New-Object System.Drawing.Size $w, $h))
+              $bmp.Save("$PWD\gui-evidence\$name.png")
+              $gfx.Dispose(); $bmp.Dispose()
+              Write-Host "shot $name (${w}x${h})"
+            }
+            function Click-Button($btn) {
+              # BM_CLICK: the real button click path, not a
+              # WM_COMMAND shortcut around the control.
+              if (-not [DialogDrive]::PostMessage($btn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                throw 'BM_CLICK PostMessage failed'
+              }
+            }
+            function Wait-Log($needle) {
+              $log = Join-Path $env:APPDATA 'RustRAR\rustrar.log'
+              foreach ($i in 1..20) {
+                if ((Test-Path $log) -and ((Get-Content $log -Raw) -match [regex]::Escape($needle))) { return }
+                Start-Sleep -Milliseconds 500
+              }
+              throw "rustrar.log missing '$needle'"
+            }
+            # Main title varies with the open archive: match
+            # class + pid + visible, any title.
+            $main = [IntPtr]::Zero
+            foreach ($i in 1..60) {
+              $main = [DialogDrive]::FindAny($proc.Id, 'RustRARMainWindow')
+              if ($main -ne [IntPtr]::Zero) { break }
+              if ($proc.HasExited) { throw 'dark GUI exited before dialog drive' }
+              Start-Sleep -Milliseconds 500
+            }
+            if ($main -eq [IntPtr]::Zero) { throw 'dark main window not found' }
+            Start-Sleep -Seconds 2
+            # 1. Dark Yes/No: Yes(9201)/No(9202), no Cancel; click No.
+            [DialogDrive]::SetForegroundWindow($main) | Out-Null
+            [DialogDrive]::PostMessage($main, 0x0111, [IntPtr]9130, [IntPtr]::Zero) | Out-Null
+            $dlg = Wait-Dialog 'RustRAR'
+            if ([DialogDrive]::ChildTexts($dlg) -notmatch 'Delete the selected files') {
+              throw 'Yes/No prompt text missing'
+            }
+            Assert-Button $dlg 9201 'Yes' | Out-Null
+            $no = Assert-Button $dlg 9202 'No'
+            if ([DialogDrive]::GetDlgItem($dlg, 9203) -ne [IntPtr]::Zero) {
+              throw 'Yes/No dialog unexpectedly has a third button (9203)'
+            }
+            Save-CroppedShot 'gui-dark-yes-no' $dlg
+            Click-Button $no
+            Wait-Closed 'RustRAR'
+            Wait-Log 'evidence yes-no result 7'
+            Write-Host 'dark Yes/No: buttons ok, No clicked, IDNO logged'
+            # 2. Dark Yes/No/Cancel: 9201/9202/9203; click Cancel.
+            [DialogDrive]::SetForegroundWindow($main) | Out-Null
+            [DialogDrive]::PostMessage($main, 0x0111, [IntPtr]9131, [IntPtr]::Zero) | Out-Null
+            $dlg = Wait-Dialog 'RustRAR'
+            if ([DialogDrive]::ChildTexts($dlg) -notmatch 'Overwrite the existing file') {
+              throw 'Yes/No/Cancel prompt text missing'
+            }
+            Assert-Button $dlg 9201 'Yes' | Out-Null
+            Assert-Button $dlg 9202 'No' | Out-Null
+            $cancel = Assert-Button $dlg 9203 'Cancel'
+            Save-CroppedShot 'gui-dark-yes-no-cancel' $dlg
+            Click-Button $cancel
+            Wait-Closed 'RustRAR'
+            Wait-Log 'evidence yes-no-cancel result 2'
+            Write-Host 'dark Yes/No/Cancel: buttons ok, Cancel clicked, IDCANCEL logged'
+            # 3. Info dialog: tab strip (9000), OK(1)/Cancel(2)/
+            # Help(9001); click OK (defaults are a no-op apply).
+            [DialogDrive]::SetForegroundWindow($main) | Out-Null
+            [DialogDrive]::PostMessage($main, 0x0111, [IntPtr]9109, [IntPtr]::Zero) | Out-Null
+            $dlg = Wait-Dialog 'Archive information'
+            if ([DialogDrive]::ChildTexts($dlg) -notmatch 'Total files') {
+              throw 'Info dialog Archive tab rows missing'
+            }
+            $tab = [DialogDrive]::GetDlgItem($dlg, 9000)
+            if ($tab -eq [IntPtr]::Zero -or -not [DialogDrive]::Visible($tab)) {
+              throw 'Info dialog tab strip (9000) missing/not visible'
+            }
+            $ok = Assert-Button $dlg 1 'OK'
+            Assert-Button $dlg 2 'Cancel' | Out-Null
+            Assert-Button $dlg 9001 'Help' | Out-Null
+            Save-CroppedShot 'gui-dark-info-drive' $dlg
+            Click-Button $ok
+            Wait-Closed 'Archive information'
+            if ($proc.HasExited) { throw 'GUI exited after Info OK' }
+            Write-Host 'dark Info: tabs/buttons ok, OK clicked, dialog closed, GUI alive'
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+            Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
+          }
+      # always(): gui-evidence must upload even when a drive
+      # step fails, that is exactly when the shots are needed.
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: RustRAR-windows
           path: |

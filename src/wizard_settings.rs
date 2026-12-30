@@ -79,6 +79,7 @@ pub fn settings_default(key: &str) -> Option<bool> {
         "grid_lines" => false,
         "full_row_select" => true,
         "list_checkboxes" => false,
+        "single_click" => false,
         "folders_first" => true,
         "archives_first" => true,
         "ntfs_color" => true,
@@ -106,6 +107,7 @@ pub fn settings_default(key: &str) -> Option<bool> {
         "wizard_on_start" => false,
         "enable_sound" => true,
         "show_comment" => true,
+        "comment_word_wrap" => true,
         "reuse_window" => false,
         "always_on_top" => false,
         "full_paths_title" => false,
@@ -132,6 +134,407 @@ pub fn flag_or_default(saved: Option<&str>, key: &str) -> bool {
         Some("0") => false,
         _ => settings_default(key).unwrap_or(false),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Settings consumers: pure decisions shared by the Win32 front end,
+// the core extraction path, and unit tests. A key listed in
+// INERT_SETTINGS is persisted/exported but has no consumer yet; the
+// reason is recorded there instead of faking an effect.
+// ---------------------------------------------------------------------------
+
+/// Persisted Settings keys with no real consumer yet, and why.
+/// Everything else the Settings dialog writes is read by the GUI,
+/// the shell integration, or the core extraction path.
+pub const INERT_SETTINGS: &[(&str, &str)] = &[
+    (
+        "max_dict_extract_gb",
+        "declared dictionary size is not exposed by EntryInfo/archive_meta, and the 1 GB floor is at the RAR format maximum",
+    ),
+    (
+        "ntfs_color",
+        "per-row text color needs list custom-draw, owned by the theme work",
+    ),
+    (
+        "lock_toolbars",
+        "the toolbar is fixed in the main window; there is no movable toolbar to lock",
+    ),
+    (
+        "reuse_window",
+        "single-instance forwarding needs an IPC channel to hand the archive path to the existing window",
+    ),
+    (
+        "windows_progress_bars",
+        "progress bars are custom-painted; native-vs-custom paint is theme work",
+    ),
+    (
+        "taskbar_progress_bar",
+        "needs ITaskbarList3 COM plumbing in the progress dialog",
+    ),
+    (
+        "large_memory_pages",
+        "decoder windows are ordinary allocations; large pages need VirtualAlloc with SeLockMemoryPrivilege",
+    ),
+];
+
+/// Does `name`'s extension appear in a user extension list such as
+/// "*.exe; dll, *.html"? Empty list matches nothing.
+pub fn ext_list_matches(name: &str, list: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let Some((_, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() {
+        return false;
+    }
+    list.split([';', ',', ' '])
+        .map(|t| t.trim().trim_start_matches("*.").trim_start_matches('.'))
+        .any(|t| !t.is_empty() && t.eq_ignore_ascii_case(ext))
+}
+
+/// Built-in archive extensions (the ones double-click opens as an
+/// archive without asking the shell).
+pub const ARCHIVE_EXTS: [&str; 17] = [
+    "rar", "zip", "7z", "tar", "gz", "bz2", "xz", "zst", "jar", "iso", "cab", "arj", "lzh",
+    "tgz", "zipx", "uue", "001",
+];
+
+/// "File types to open as archives first" plus the built-ins.
+pub fn opens_as_archive(name: &str, archive_first_types: &str) -> bool {
+    ext_list_matches(name, &ARCHIVE_EXTS.join(";"))
+        || ext_list_matches(name, archive_first_types)
+}
+
+/// Sort rank for "Show archives first": archives (built-in or user
+/// types) before other files; folders are ranked by the caller.
+pub fn archive_first_rank(name: &str, archives_first: bool, types: &str) -> u8 {
+    if archives_first && opens_as_archive(name, types) {
+        0
+    } else {
+        1
+    }
+}
+
+/// Non-first volume of a multi-volume set: name.part2.rar,
+/// name.r00, name.zip.002, name.002. Part 1 / the plain archive
+/// is never hidden by "Merge volumes contents".
+pub fn is_nonfirst_volume(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_lowercase();
+    // name.partN.<ext> / name.partN
+    if let Some(idx) = base.rfind(".part") {
+        let tail = &base[idx + 5..];
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return digits.parse::<u64>().map(|n| n > 1).unwrap_or(false);
+        }
+    }
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    // Old RAR volumes: name.r00, name.r01, ... (r00 is volume 2).
+    if ext.len() == 3
+        && ext.starts_with('r')
+        && ext[1..].chars().all(|c| c.is_ascii_digit())
+        && !stem.is_empty()
+    {
+        return true;
+    }
+    // Split volumes: name.zip.002 / name.002 (001 is the first).
+    if ext.len() >= 3 && ext.chars().all(|c| c.is_ascii_digit()) {
+        return ext.parse::<u64>().map(|n| n > 1).unwrap_or(false);
+    }
+    false
+}
+
+/// File-list size cell: exact grouped bytes, or a compact human
+/// size when "Exact sizes" is off.
+pub fn size_text(bytes: u64, exact: bool) -> String {
+    if exact {
+        let s = bytes.to_string();
+        let mut out = String::new();
+        for (i, b) in s.bytes().enumerate() {
+            if i > 0 && (s.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(b as char);
+        }
+        return out;
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// File-list time cell. `modified` is "YYYY-MM-DD HH:MM" (or empty);
+/// "Show seconds" appends the seconds from the epoch value when
+/// one is known.
+pub fn time_text(modified: &str, epoch_secs: i64, show_seconds: bool) -> String {
+    if show_seconds && epoch_secs > 0 && modified.len() == 16 {
+        format!("{modified}:{:02}", epoch_secs.rem_euclid(60))
+    } else {
+        modified.to_string()
+    }
+}
+
+/// "Remove redundant folders from extraction path": collapse a
+/// trailing run of identical folder components (…\foo\foo -> …\foo),
+/// which the append-archive-name default produces when the archive
+/// already sits in a folder named after it.
+pub fn collapse_redundant_dest(dest: &str) -> String {
+    let sep = if dest.contains('\\') { '\\' } else { '/' };
+    let mut parts: Vec<&str> = dest.split(sep).collect();
+    while parts.len() >= 3 {
+        let last = parts[parts.len() - 1];
+        let prev = parts[parts.len() - 2];
+        if !last.is_empty() && last.eq_ignore_ascii_case(prev) {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    parts.join(&sep.to_string())
+}
+
+/// Start-up folder choice: an explicit start-up folder wins; else
+/// the restored last folder when that option is on; else None
+/// (keep the process working directory).
+pub fn startup_choice<'a>(
+    startup_folder: &'a str,
+    restore_last: bool,
+    last_folder: &'a str,
+) -> Option<&'a str> {
+    if !startup_folder.trim().is_empty() {
+        Some(startup_folder.trim())
+    } else if restore_last && !last_folder.trim().is_empty() {
+        Some(last_folder.trim())
+    } else {
+        None
+    }
+}
+
+/// "Limit log file size": keep the newest whole lines that fit in
+/// `limit_bytes`. A single oversized last line is kept whole.
+pub fn truncate_log_tail(text: &str, limit_bytes: usize) -> &str {
+    if text.len() <= limit_bytes {
+        return text;
+    }
+    let start = text.len() - limit_bytes;
+    // Advance to the next line boundary (and a char boundary).
+    let mut i = start;
+    while i < text.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    match text[i..].find('\n') {
+        Some(nl) if i + nl + 1 < text.len() => &text[i + nl + 1..],
+        _ => &text[i..],
+    }
+}
+
+/// Title-bar text: full path when "Full paths in title bar" is on,
+/// otherwise just the final component.
+pub fn title_text(full_paths: bool, path: &str) -> String {
+    if full_paths {
+        return path.to_string();
+    }
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Viewer decision for one entry. `kind` is the persisted
+/// viewer_type (internal/external/associated/ask). The
+/// unpack-everything / ignore-modifications extension lists win
+/// over the plain kind, as in the original.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewerAction {
+    Internal,
+    External,
+    Associated,
+    Ask,
+    /// Extract the whole archive to temp, then open the entry.
+    UnpackAll,
+    /// Open associated, but never watch/repack modifications.
+    IgnoreModifications,
+}
+
+pub fn viewer_action(
+    kind: &str,
+    name: &str,
+    unpack_everything_for: &str,
+    ignore_modifications_for: &str,
+) -> ViewerAction {
+    if ext_list_matches(name, ignore_modifications_for) {
+        return ViewerAction::IgnoreModifications;
+    }
+    if ext_list_matches(name, unpack_everything_for) {
+        return ViewerAction::UnpackAll;
+    }
+    match kind {
+        "external" => ViewerAction::External,
+        "associated" => ViewerAction::Associated,
+        "ask" => ViewerAction::Ask,
+        _ => ViewerAction::Internal,
+    }
+}
+
+/// Internal-viewer text decode. Autodetect: UTF-16 LE/BE BOM, UTF-8
+/// BOM, else UTF-8 with lossy fallback. Without autodetect the
+/// bytes are read as Windows-1252 (the legacy ANSI code page).
+pub fn decode_viewer_text(bytes: &[u8], autodetect: bool) -> String {
+    if autodetect {
+        if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return String::from_utf16_lossy(&units);
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            return String::from_utf16_lossy(&units);
+        }
+        let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    // Windows-1252 high range; 0xA0..=0xFF match Latin-1.
+    const CP1252: [char; 32] = [
+        '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}',
+        '\u{017D}', '\u{FFFD}', '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x80..=0x9F => CP1252[(b - 0x80) as usize],
+            _ => b as char,
+        })
+        .collect()
+}
+
+/// Expand tabs to the viewer's tab size (columns reset per line).
+pub fn expand_tabs(text: &str, tab_size: usize) -> String {
+    let tab = tab_size.clamp(1, 32);
+    let mut out = String::with_capacity(text.len());
+    let mut col = 0usize;
+    for c in text.chars() {
+        match c {
+            '\t' => {
+                let spaces = tab - (col % tab);
+                out.extend(std::iter::repeat(' ').take(spaces));
+                col += spaces;
+            }
+            '\n' => {
+                out.push(c);
+                col = 0;
+            }
+            _ => {
+                out.push(c);
+                col += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Zone.Identifier stream content for MOTW propagation. Zone-only
+/// writes just the zone; otherwise the archive is recorded as the
+/// referrer, like a browser download.
+pub fn motw_content(zone_only: bool, archive_path: &str) -> String {
+    if zone_only || archive_path.is_empty() {
+        "[ZoneTransfer]\r\nZoneId=3\r\n".to_string()
+    } else {
+        format!(
+            "[ZoneTransfer]\r\nZoneId=3\r\nRefererUrl=file:///{}\r\n",
+            archive_path.replace('\\', "/").trim_start_matches('/')
+        )
+    }
+}
+
+/// "Wipe temporary files" decision: never / always / encrypted
+/// only (a password was involved in producing the temp files).
+pub fn wipe_applies(mode: &str, password_involved: bool) -> bool {
+    match mode {
+        "always" => true,
+        "encrypted" => password_involved,
+        _ => false,
+    }
+}
+
+/// "Use only for removable disks" (temp folder): the custom temp
+/// folder applies unconditionally, or only when the archive being
+/// worked on sits on a removable disk.
+pub fn temp_folder_applies(removable_only: bool, archive_on_removable: bool) -> bool {
+    !removable_only || archive_on_removable
+}
+
+/// Completion sound: long operations beep, plain navigation
+/// (opening an archive/file) does not.
+pub fn sound_for_operation(title: &str) -> bool {
+    !title.starts_with("Opening")
+}
+
+/// Extended list-view style bits from the File list settings.
+/// Returns (mask, value) for LVM_SETEXTENDEDLISTVIEWSTYLE.
+pub fn list_style_bits(
+    grid_lines: bool,
+    full_row_select: bool,
+    checkboxes: bool,
+    single_click: bool,
+    underline_names: usize,
+) -> (isize, isize) {
+    const GRIDLINES: isize = 0x0000_0001;
+    const CHECKBOXES: isize = 0x0000_0004;
+    const FULLROWSELECT: isize = 0x0000_0020;
+    const ONECLICKACTIVATE: isize = 0x0000_0040;
+    const TWOCLICKACTIVATE: isize = 0x0000_0080;
+    const UNDERLINEHOT: isize = 0x0000_0800;
+    const UNDERLINECOLD: isize = 0x0000_1000;
+    let mask = GRIDLINES
+        | CHECKBOXES
+        | FULLROWSELECT
+        | ONECLICKACTIVATE
+        | TWOCLICKACTIVATE
+        | UNDERLINEHOT
+        | UNDERLINECOLD;
+    let mut value = 0isize;
+    if grid_lines {
+        value |= GRIDLINES;
+    }
+    if checkboxes {
+        value |= CHECKBOXES;
+    }
+    if full_row_select {
+        value |= FULLROWSELECT;
+    }
+    if single_click {
+        value |= ONECLICKACTIVATE | UNDERLINEHOT;
+    } else {
+        value |= TWOCLICKACTIVATE;
+    }
+    match underline_names {
+        1 => value |= UNDERLINEHOT,
+        2 => value |= UNDERLINEHOT | UNDERLINECOLD,
+        _ => {}
+    }
+    (mask, value)
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +765,132 @@ mod tests {
         assert_eq!(parse_split_size("1.5", 2), Ok(Some(1610612736)));
         assert!(parse_split_size("abc", 1).is_err());
         assert!(parse_split_size("-5", 1).is_err());
+    }
+
+    #[test]
+    fn ext_lists_and_archive_first() {
+        assert!(ext_list_matches("a/b.HTML", "*.html; dll"));
+        assert!(ext_list_matches("x.dll", "*.html; dll"));
+        assert!(!ext_list_matches("x.exe", "*.html; dll"));
+        assert!(!ext_list_matches("noext", "html"));
+        assert!(!ext_list_matches("x.html", ""));
+        assert!(opens_as_archive("a.rar", ""));
+        assert!(opens_as_archive("a.epub", "*.epub"));
+        assert!(!opens_as_archive("a.epub", ""));
+        assert_eq!(archive_first_rank("a.zip", true, ""), 0);
+        assert_eq!(archive_first_rank("a.zip", false, ""), 1);
+        assert_eq!(archive_first_rank("a.txt", true, ""), 1);
+    }
+
+    #[test]
+    fn nonfirst_volumes_hidden_only() {
+        assert!(is_nonfirst_volume("a.part2.rar"));
+        assert!(is_nonfirst_volume("a.part10.rar"));
+        assert!(!is_nonfirst_volume("a.part1.rar"));
+        assert!(is_nonfirst_volume("a.r00"));
+        assert!(is_nonfirst_volume("a.zip.002"));
+        assert!(!is_nonfirst_volume("a.zip.001"));
+        assert!(!is_nonfirst_volume("a.rar"));
+        assert!(!is_nonfirst_volume("party.rar"));
+    }
+
+    #[test]
+    fn size_and_time_cells() {
+        assert_eq!(size_text(1234567, true), "1,234,567");
+        assert_eq!(size_text(512, false), "512 B");
+        assert_eq!(size_text(1536, false), "1.5 KB");
+        assert_eq!(
+            time_text("2026-12-30 14:05", 61, true),
+            "2026-12-30 14:05:01"
+        );
+        assert_eq!(time_text("2026-12-30 14:05", 61, false), "2026-12-30 14:05");
+        assert_eq!(time_text("", 61, true), "");
+    }
+
+    #[test]
+    fn redundant_dest_and_startup() {
+        assert_eq!(collapse_redundant_dest(r"C:\dl\foo\foo"), r"C:\dl\foo");
+        assert_eq!(collapse_redundant_dest(r"C:\dl\foo\bar"), r"C:\dl\foo\bar");
+        assert_eq!(collapse_redundant_dest("/dl/Foo/foo"), "/dl/Foo");
+        assert_eq!(startup_choice(" D:\\x ", true, "C:\\y"), Some("D:\\x"));
+        assert_eq!(startup_choice("", true, "C:\\y"), Some("C:\\y"));
+        assert_eq!(startup_choice("", false, "C:\\y"), None);
+        assert_eq!(startup_choice("", true, ""), None);
+    }
+
+    #[test]
+    fn log_tail_keeps_newest_lines() {
+        let text = "one\ntwo\nthree\n";
+        assert_eq!(truncate_log_tail(text, 100), text);
+        assert_eq!(truncate_log_tail(text, 10), "three\n");
+        assert_eq!(truncate_log_tail("abcdefghij", 4), "ghij");
+    }
+
+    #[test]
+    fn title_and_viewer_decisions() {
+        assert_eq!(title_text(true, r"C:\a\b.rar"), r"C:\a\b.rar");
+        assert_eq!(title_text(false, r"C:\a\b.rar"), "b.rar");
+        assert_eq!(title_text(false, "/a/b/"), "b");
+        assert_eq!(
+            viewer_action("internal", "x.html", "*.html", ""),
+            ViewerAction::UnpackAll
+        );
+        assert_eq!(
+            viewer_action("internal", "x.html", "*.html", "*.html"),
+            ViewerAction::IgnoreModifications
+        );
+        assert_eq!(
+            viewer_action("ask", "x.txt", "", ""),
+            ViewerAction::Ask
+        );
+        assert_eq!(
+            viewer_action("bogus", "x.txt", "", ""),
+            ViewerAction::Internal
+        );
+    }
+
+    #[test]
+    fn viewer_decode_and_tabs() {
+        assert_eq!(decode_viewer_text(&[0xFF, 0xFE, b'a', 0], true), "a");
+        assert_eq!(decode_viewer_text(&[0xEF, 0xBB, 0xBF, b'a'], true), "a");
+        assert_eq!(decode_viewer_text(&[0x93], false), "\u{201C}");
+        assert_eq!(decode_viewer_text(&[0xE9], false), "é");
+        assert_eq!(expand_tabs("a\tb", 4), "a   b");
+        assert_eq!(expand_tabs("ab\tc\nd\te", 4), "ab  c\nd   e");
+    }
+
+    #[test]
+    fn motw_wipe_temp_sound() {
+        assert_eq!(motw_content(true, r"C:\a.zip"), "[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert!(motw_content(false, r"C:\a.zip").contains("RefererUrl=file:///C:/a.zip"));
+        assert!(wipe_applies("always", false));
+        assert!(wipe_applies("encrypted", true));
+        assert!(!wipe_applies("encrypted", false));
+        assert!(!wipe_applies("never", true));
+        assert!(temp_folder_applies(false, false));
+        assert!(!temp_folder_applies(true, false));
+        assert!(temp_folder_applies(true, true));
+        assert!(sound_for_operation("Extracting x"));
+        assert!(!sound_for_operation("Opening archive"));
+    }
+
+    #[test]
+    fn list_style_bits_from_settings() {
+        let (mask, value) = list_style_bits(true, true, false, false, 0);
+        assert_eq!(value & 0x1, 0x1); // gridlines
+        assert_eq!(value & 0x20, 0x20); // full row select
+        assert_eq!(value & 0x80, 0x80); // two-click activate
+        assert_eq!(mask & 0x1_0000, 0); // double-buffer untouched
+        let (_, single) = list_style_bits(false, false, true, true, 2);
+        assert_eq!(single & 0x40, 0x40); // one-click
+        assert_eq!(single & 0x4, 0x4); // checkboxes
+        assert_eq!(single & 0x1800, 0x1800); // underline hot+cold
+    }
+
+    #[test]
+    fn inert_settings_documented() {
+        assert!(INERT_SETTINGS.iter().all(|(_, why)| !why.is_empty()));
+        assert!(INERT_SETTINGS.iter().any(|(k, _)| *k == "large_memory_pages"));
     }
 
     #[test]

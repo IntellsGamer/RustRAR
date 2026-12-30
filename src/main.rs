@@ -18359,6 +18359,10 @@ fn settings_post_extract(archive: &Path, dest: &Path, keep_paths: bool, filters:
         return;
     }
     let types = env::var("RUSTAR_MOTW_TYPES").unwrap_or_default();
+    // Settings > Security "Zone value only": stamp just ZoneId,
+    // otherwise record the archive as the referrer too.
+    let zone_only = env::var("RUSTAR_MOTW_ZONE_ONLY").is_ok_and(|v| v == "1");
+    let content = wizard_settings::motw_content(zone_only, &archive.to_string_lossy());
     let Ok(infos) = list_entry_infos(archive) else { return };
     for e in infos.iter().filter(|e| !e.is_dir) {
         if !filters.is_empty() && !filters.iter().any(|f| filter_matches(f, &e.name)) {
@@ -18377,7 +18381,7 @@ fn settings_post_extract(archive: &Path, dest: &Path, keep_paths: bool, filters:
             #[cfg(windows)]
             {
                 let ads = format!("{}:Zone.Identifier", p.display());
-                let _ = fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n");
+                let _ = fs::write(ads, &content);
             }
             #[cfg(not(windows))]
             let _ = &p;
