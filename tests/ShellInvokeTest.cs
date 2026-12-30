@@ -210,9 +210,10 @@ internal static class ShellInvokeTest
             throw new COMException("not implemented", unchecked((int)0x80004001));
         }
 
-        public IEnumSTATDATA EnumDAdvise()
+        public int EnumDAdvise(out IEnumSTATDATA enumAdvise)
         {
-            throw new COMException("not implemented", unchecked((int)0x80004001));
+            enumAdvise = null;
+            return unchecked((int)0x80004001);
         }
     }
 
