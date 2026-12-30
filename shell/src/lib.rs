@@ -810,6 +810,9 @@ mod imp {
             Ok(self.kind.canonical())
         }
         fn GetState(&self, array: Option<&IShellItemArray>, slow: BOOL) -> Result<u32> {
+            if !shell_setting("ShellIntegration") {
+                return Ok(ECS_HIDDEN.0 as u32);
+            }
             if self.kind == Kind::Root && !shell_setting("CascadedMenus") {
                 return Ok(ECS_HIDDEN.0 as u32);
             }
@@ -1024,7 +1027,10 @@ mod imp {
             uflags: u32,
         ) -> Result<u32> {
             self.shown.borrow_mut().clear();
-            if uflags & (CMF_DEFAULTONLY | CMF_VERBSONLY) != 0 {
+            if uflags & (CMF_DEFAULTONLY | CMF_VERBSONLY) != 0
+                || !shell_setting("ShellIntegration")
+                || !shell_setting("LegacyContextMenus")
+            {
                 return Ok(0);
             }
             let drag = self.drag.get();
@@ -2408,7 +2414,7 @@ mod imp {
             Ok(Kind::Root.canonical())
         }
         fn GetState(&self, _array: Option<&IShellItemArray>, _slow: BOOL) -> Result<u32> {
-            if !shell_setting("CascadedMenus") {
+            if !shell_setting("ShellIntegration") || !shell_setting("CascadedMenus") {
                 return Ok(ECS_HIDDEN.0 as u32);
             }
             Ok(ECS_ENABLED.0 as u32)

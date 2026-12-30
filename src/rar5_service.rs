@@ -60,7 +60,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::{bad, check_cancel, crc32, read_exact_at, sibling_temp_file};
+use crate::{
+    bad, check_cancel, crc32, read_exact_at, rename_preserving_mode, sibling_temp_file,
+};
 
 // ----------------------------------------------------------------
 // BLAKE2s / BLAKE2sp (RFC 7693 parameters; sp = 8 parallel lanes)
@@ -654,7 +656,7 @@ fn block_name(body: &[u8]) -> Option<String> {
     vint(body, &mut fp)?; // compression info
     vint(body, &mut fp)?; // host OS
     let name_len = vint(body, &mut fp)? as usize;
-    let bytes = body.get(fp..fp + name_len)?;
+    let bytes = body.get(fp..fp.checked_add(name_len)?)?;
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -783,7 +785,9 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
                         if rec_type == 7 {
                             let mut rp = 0usize;
                             if let Some(pct) = vint(rec_body, &mut rp) {
-                                info.rr_percent = Some(pct as u32);
+                                if info.rr_percent.is_none() {
+                                    info.rr_percent = Some(pct as u32);
+                                }
                             }
                         }
                     }
@@ -1014,7 +1018,7 @@ fn decode_cached_header(header: &[u8]) -> Option<Option<QoEntry>> {
     vint(body, &mut fp)?; // compression info
     vint(body, &mut fp)?; // host OS
     let name_len = vint(body, &mut fp)? as usize;
-    let name_bytes = body.get(fp..fp + name_len)?;
+    let name_bytes = body.get(fp..fp.checked_add(name_len)?)?;
     let name = crate::decode_raw_name(name_bytes).replace('\\', "/");
     let mut entry = QoEntry {
         name,
@@ -1887,21 +1891,35 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             match layout {
                 None => layout = Some(this),
                 Some(l) => {
-                    if l.protected != protected || l.nd != nd || l.sector_size != sector_size {
+                    if l.protected != protected
+                        || l.nd != nd
+                        || l.sector_size != sector_size
+                        || l.np != np
+                    {
                         return Err(bad(
                             "recovery record is inconsistent (mixed sector geometry); cannot repair from it",
                         ));
                     }
                 }
             }
-            records.push(RrRecord {
-                parity_index: index,
-                offset,
-                piece_len: (record_size - header_size) as usize,
-                sector_crcs,
-                parity_pos: pos + header_size,
-                archive_id: u64::from_le_bytes(id_bytes),
-            });
+            let archive_id = u64::from_le_bytes(id_bytes);
+            // Records must agree on archive identity and the
+            // sector CRC table; a disagreeing record is dropped,
+            // never trusted as sector truth.
+            if records.iter().any(|r: &RrRecord| {
+                r.archive_id != archive_id || r.sector_crcs != sector_crcs
+            }) {
+                dropped_records += 1;
+            } else {
+                records.push(RrRecord {
+                    parity_index: index,
+                    offset,
+                    piece_len: (record_size - header_size) as usize,
+                    sector_crcs,
+                    parity_pos: pos + header_size,
+                    archive_id,
+                });
+            }
         } else {
             dropped_records += 1;
         }
@@ -1994,7 +2012,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        fs::rename(&tmp, out_path)?;
+        rename_preserving_mode(&tmp, out_path)?;
         return Ok(Some(RepairOutcome {
             repaired_ranges: 1,
             damaged_sectors: 0,
@@ -2223,7 +2241,22 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
     })();
     match result {
         Ok(outcome) => {
-            fs::rename(&tmp, out_path)?;
+            if outcome.unverified_ranges == 0 {
+                if let Err(e) = crate::test(&tmp) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(bad(&format!(
+                        "repaired archive still fails its test: {e}"
+                    )));
+                }
+            } else if fs::symlink_metadata(out_path).is_ok() {
+                // Unverified repair must not destroy a
+                // pre-existing output.
+                let _ = fs::remove_file(&tmp);
+                return Err(bad(
+                    "repair incomplete: some recovery-record ranges could not be verified; existing output left untouched",
+                ));
+            }
+            rename_preserving_mode(&tmp, out_path)?;
             Ok(Some(outcome))
         }
         Err(e) => {
@@ -2281,12 +2314,32 @@ fn gf16_invert(matrix: &mut [Vec<u16>]) -> Option<Vec<Vec<u16>>> {
 /// as untrusted, to be regenerated rather than copied.
 fn locate_rr(path: &Path) -> Option<RrLocation> {
     if let Ok(s) = scan(path) {
-        let percent = s.info.rr_percent.unwrap_or(0);
-        return s
+        // Prefer the locator-designated RR block: an extra/fake
+        // RR service block must not shadow the real one, and the
+        // percent comes from the chosen block itself.
+        let locator_start = if s.info.rr_offset > 0 {
+            Some(8 + s.info.rr_offset)
+        } else {
+            None
+        };
+        let blocks: Vec<Block> = s
             .blocks
             .into_iter()
-            .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
-            .map(|block| RrLocation { block, percent, header_trusted: true });
+            .filter(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
+            .collect();
+        let chosen = locator_start
+            .and_then(|start| blocks.iter().position(|b| b.start == start))
+            .unwrap_or(0);
+        return blocks.into_iter().nth(chosen).map(|block| {
+            let mut percent = 0u32;
+            for (rec_type, rec_body) in extra_records(&block.extra) {
+                if rec_type == 7 {
+                    let mut rp = 0usize;
+                    percent = vint(rec_body, &mut rp).unwrap_or(0) as u32;
+                }
+            }
+            RrLocation { block, percent, header_trusted: true }
+        });
     }
     // Damaged archive: read signature + main header manually.
     let mut f = File::open(path).ok()?;

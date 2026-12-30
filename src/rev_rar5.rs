@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     bad, check_cancel, crc32, crc32_update, file_crc32, force, prepare_output_file,
-    read_exact_at, sibling_temp_file,
+    read_exact_at, rename_preserving_mode, sibling_temp_file,
 };
 
 const MARK: &[u8; 8] = b"Rar!\x1aRev";
@@ -533,10 +533,7 @@ fn reconstruct(dir: &Path, stem: &str, mut revs: Vec<RarRev>) -> io::Result<()> 
         }
     }
     for (tmp, _f, out) in &out_temps {
-        if fs::symlink_metadata(out).is_ok() {
-            fs::remove_file(out)?;
-        }
-        fs::rename(tmp, out)?;
+        rename_preserving_mode(tmp, out)?;
         println!("rebuilt volume {}", out.display());
     }
     println!("reconstructed {} volume(s) from recovery volumes", missing.len());

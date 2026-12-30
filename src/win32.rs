@@ -1129,7 +1129,8 @@ fn err_box(owner: HWND, text: &str) {
             match crate::relaunch_elevated(&args, true) {
                 Ok(code) => std::process::exit(code as i32),
                 Err(e) => {
-                    ELEVATION_OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // Offered once per process, even on failure:
+                    // a batch must not re-prompt per archive.
                     unsafe {
                         let _ = ShowWindow(owner, SW_SHOWNORMAL);
                     }
@@ -3497,7 +3498,10 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
     // forwards its path to the existing main window (WM_COPYDATA)
     // and exits. Shell dialog actions always run their own
     // dialog and are never forwarded.
-    if action.is_empty() && setting_flag("reuse_window") {
+    if action.is_empty()
+        && setting_flag("reuse_window")
+        && std::env::var("RUSTAR_ELEVATED_RETRY").is_err()
+    {
         #[link(name = "user32")]
         extern "system" {
             fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
@@ -12310,7 +12314,25 @@ fn export_settings(app: *mut App, ini: bool) {
 fn apply_settings_env(s: &crate::Settings) {
     // Session defaults from persisted settings. Operation-specific
     // values (dialog password, force, volume, ...) are layered with
-    // EnvGuard and restored to these afterwards.
+    // EnvGuard and restored to these afterwards. An elevated
+    // retry carries the failed operation's options in env;
+    // settings must not overwrite them.
+    let carried: Vec<(&str, Option<String>)> =
+        if std::env::var("RUSTAR_ELEVATED_RETRY").is_ok() {
+            [
+                "RUSTAR_LEVEL",
+                "RUSTAR_METHOD",
+                "RUSTAR_SOLID",
+                "RUSTAR_OVERWRITE",
+                "RUSTAR_THREADS",
+                "RUSTAR_DICTIONARY",
+            ]
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect()
+        } else {
+            Vec::new()
+        };
     let threads = if s.threads > 0 {
         Some(s.threads.to_string())
     } else {
@@ -12372,6 +12394,12 @@ fn apply_settings_env(s: &crate::Settings) {
         match extra_get(key) {
             Some(v) => std::env::set_var(env_key, v),
             None => std::env::remove_var(env_key),
+        }
+    }
+    for (key, value) in carried {
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
         }
     }
 }
