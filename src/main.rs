@@ -15852,9 +15852,11 @@ fn find_rar4_rr(path: &Path) -> Option<Rar4Rr> {
     }
     // Mark search fallback: "Protect+" sits 34 bytes into the
     // service header, "Protect!" 18 bytes into the old header.
-    for (mark, back) in [(b"Protect+".as_slice(), 34u64), (b"Protect!".as_slice(), 18)] {
+    // Searching the shared 4-byte prefix is enough; candidate
+    // validation checks the full mark and geometry.
+    for back in [34u64, 18] {
         let mut from = 0u64;
-        while let Some(at) = find_signature(&mut f, from, file_len, mark).ok().flatten() {
+        while let Some(at) = find_signature(&mut f, from, file_len, b"Prot").ok().flatten() {
             if at >= back {
                 if let Some(rr) = rar4_rr_at(&mut f, at - back, file_len) {
                     return Some(rr);
