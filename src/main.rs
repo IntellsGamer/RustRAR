@@ -197,7 +197,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Elevated-relaunch output capture: when the elevated copy
+/// cannot inherit this process's stdout/stderr (runas drops
+/// redirection), its output goes to capture files the parent
+/// replays, so pipes and redirected logs keep working.
+pub static CAPTURE_OUT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+pub static CAPTURE_ERR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn capture_write(slot: &std::sync::Mutex<Option<PathBuf>>, msg: &str) -> bool {
+    let Ok(guard) = slot.lock() else { return false };
+    let Some(path) = guard.as_ref() else { return false };
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(msg.as_bytes());
+        let _ = f.write_all(b"\n");
+    }
+    true
+}
+
 fn stdout_line(msg: &str) {
+    if capture_write(&CAPTURE_OUT, msg) {
+        return;
+    }
     use io::IsTerminal;
     if io::stdout().is_terminal() {
         std::println!("{msg}");
@@ -250,7 +270,9 @@ macro_rules! eprintln {
             || (quiet_level() == 1
                 && (msg.starts_with("error") || msg.starts_with("rustrar:")))
         {
-            std::eprintln!("{msg}");
+            if !capture_write(&CAPTURE_ERR, &msg) {
+                std::eprintln!("{msg}");
+            }
         }
     }};
 }
@@ -467,9 +489,11 @@ fn is_access_denied(e: &io::Error) -> bool {
 /// wording never counts.
 pub fn access_denied_message(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
+    // A path containing "locked" or "passwords" is still a
+    // real denial; only password-failure wording is excluded.
     (m.contains("access is denied") || m.contains("permission denied"))
-        && !m.contains("password")
-        && !m.contains("locked")
+        && !m.contains("wrong password")
+        && !m.contains("password is incorrect")
 }
 
 /// Elevation decision, kept pure for unit tests: elevate only
@@ -483,23 +507,47 @@ fn should_elevate(denied: bool, elevated: bool, already_retried: bool) -> bool {
 /// this process is not elevated, and it is not itself the
 /// elevated retry.
 pub fn gui_should_offer_elevation(msg: &str) -> bool {
+    // The dry seam still offers: it stands in for the consent
+    // prompt in automated checks, it must not suppress the offer.
+    // A read-only destination never offers: administrator rights
+    // do not clear the read-only attribute, so prompting would
+    // only fail again elevated.
+    let m = msg.to_ascii_lowercase();
     should_elevate(
-        access_denied_message(msg),
-        is_elevated() && env::var("RUSTAR_ELEVATE_DRY").is_err(),
+        access_denied_message(msg) && !m.contains("read-only") && !m.contains("readonly"),
+        is_elevated(),
         env::var("RUSTAR_ELEVATED_RETRY").is_ok(),
     )
 }
 
-/// Read-only commands never prompt for elevation.
+/// The parsed command token: switches may precede it.
+fn parsed_command(args: &[String]) -> Option<(usize, &str)> {
+    args.iter()
+        .position(|a| !a.starts_with('-'))
+        .map(|i| (i, args[i].as_str()))
+}
+
+/// Only write commands prompt for elevation. Read-only
+/// commands, unknown commands, and list/test variants never
+/// do, wherever switches sit. A bare archive path or no
+/// arguments is a GUI launch, which may write later.
 fn elevation_applies(args: &[String]) -> bool {
-    match args.first().map(String::as_str) {
-        None => true, // plain GUI launch
-        Some(cmd) => !matches!(
+    match parsed_command(args) {
+        None => true,
+        Some((_, cmd)) => matches!(
             cmd,
-            "l" | "v" | "t" | "test" | "p" | "print" | "i" | "find" | "config" | "profile"
-                | "passwords" | "help" | "--help" | "-h" | "version" | "--version" | "hash"
-                | "info" | "cw"
-        ),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "x" | "extract"
+                | "e" | "extract-here" | "extract-to" | "extract-each" | "extract-here-batch"
+                | "add-to" | "add-to-zip" | "add-to-rar" | "compress-email"
+                | "compress-rar-email" | "gui-extract" | "gui-extract-here" | "gui-extract-to"
+                | "gui-extract-each" | "gui-add" | "gui-add-to-rar" | "gui-add-to-zip"
+                | "gui-compress-email" | "gui-compress-rar-email" | "gui-convert" | "ch" | "s"
+                | "sfx" | "s-" | "split" | "join" | "r" | "repair" | "protect" | "rr" | "rv"
+                | "convert" | "cv" | "c" | "comment" | "d" | "delete" | "rn" | "rename" | "k"
+                | "lock" | "unlock" | "sign" | "rc"
+        ) || cmd.contains('.')
+            || cmd.contains('/')
+            || cmd.contains('\\'),
     }
 }
 
@@ -527,6 +575,265 @@ fn quote_windows_arg(arg: &str) -> String {
     out.push_str(&"\\".repeat(backslashes * 2));
     out.push('"');
     out
+}
+
+/// Context carried into the elevated copy. A runas relaunch
+/// does not inherit this process's environment, working
+/// directory guarantees, mapped drives, config/profile
+/// location, in-memory password, or redirected stdout/stderr,
+/// so all of it is written to a private temp file the elevated
+/// copy reads once and deletes. Only leading guard/context
+/// arguments are honoured, so an operand that happens to share
+/// the guard name is never stripped.
+pub const ELEVATED_CONTEXT_PREFIX: &str = "--rustrar-elevated-context=";
+
+/// Last GUI operation's environment options and password,
+/// recorded before the GUI guards restore them, so an
+/// elevation offer after a failed operation relaunches with
+/// the operation's options instead of the initial state.
+pub static LAST_OPERATION_ENV: std::sync::Mutex<Vec<(String, Option<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+pub static LAST_OPERATION_PASSWORD: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+pub fn record_operation_env(pairs: &[(&str, Option<&str>)]) {
+    if let Ok(mut slot) = LAST_OPERATION_ENV.lock() {
+        for (key, value) in pairs {
+            if key.starts_with("RUSTAR_") && *key != "RUSTAR_PASSWORD" {
+                slot.retain(|(k, _)| k != key);
+                slot.push((key.to_string(), value.map(str::to_string)));
+            }
+        }
+    }
+}
+
+pub fn record_operation_password(password: Option<&str>) {
+    if let Ok(mut slot) = LAST_OPERATION_PASSWORD.lock() {
+        *slot = password.map(str::to_string);
+    }
+}
+
+fn context_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+fn context_unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Rewrite a mapped-drive path (Z:\...) to its UNC form so the
+/// elevated copy, which has no drive mappings, finds it.
+fn unc_rewrite(arg: &str) -> String {
+    #[cfg(windows)]
+    {
+        let bytes = arg.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            extern "system" {
+                fn WNetGetConnectionW(
+                    local: *const u16,
+                    remote: *mut u16,
+                    len: *mut u32,
+                ) -> u32;
+            }
+            let local: Vec<u16> = format!("{}:", bytes[0] as char)
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let rc = unsafe { WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len) };
+            if rc == 0 {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let unc = String::from_utf16_lossy(&buf[..end]);
+                if unc.starts_with("\\\\") {
+                    return format!("{}{}", unc.trim_end_matches('\\'), &arg[2..]);
+                }
+            }
+        }
+    }
+    arg.to_string()
+}
+
+struct ElevatedContext {
+    path: PathBuf,
+    capture_out: Option<PathBuf>,
+    capture_err: Option<PathBuf>,
+}
+
+fn write_elevated_context(wait: bool) -> io::Result<ElevatedContext> {
+    let dir = env::temp_dir();
+    let stamp = unique_suffix();
+    let path = dir.join(format!(".rustrar-elevated-{stamp}.ctx"));
+    let (capture_out, capture_err) = if wait {
+        (
+            Some(dir.join(format!(".rustrar-elevated-{stamp}.out"))),
+            Some(dir.join(format!(".rustrar-elevated-{stamp}.err"))),
+        )
+    } else {
+        (None, None)
+    };
+    let mut text = String::new();
+    if let Ok(cwd) = env::current_dir() {
+        text.push_str(&format!("cwd={}\n", context_escape(&unc_rewrite(&cwd.to_string_lossy()))));
+    }
+    // Absolute config path keeps settings and profiles (which
+    // live beside it) pointing at this user's copies even when
+    // elevation switches to a different administrator account.
+    let config = config_path();
+    let config = if config.is_absolute() {
+        config
+    } else {
+        env::current_dir().unwrap_or_default().join(config)
+    };
+    text.push_str(&format!(
+        "env:RUSTAR_CONFIG={}\n",
+        context_escape(&unc_rewrite(&config.to_string_lossy()))
+    ));
+    for (key, value) in env::vars() {
+        if (key.starts_with("RUSTAR_") || key.starts_with("RAR"))
+            && key != "RUSTAR_ELEVATE_DRY"
+            && key != "RUSTAR_ELEVATED_RETRY"
+            && key != "RUSTAR_PASSWORD"
+            && key != "RUSTAR_CONFIG"
+        {
+            text.push_str(&format!("env:{key}={}\n", context_escape(&value)));
+        }
+    }
+    if let Ok(slot) = LAST_OPERATION_ENV.lock() {
+        for (key, value) in slot.iter() {
+            if let Some(value) = value {
+                text.push_str(&format!("env:{key}={}\n", context_escape(value)));
+            }
+        }
+    }
+    let pw = password().or_else(|| {
+        LAST_OPERATION_PASSWORD
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    });
+    if let Some(pw) = pw {
+        text.push_str(&format!("password={}\n", context_escape(&pw)));
+    }
+    if let Some(p) = &capture_out {
+        text.push_str(&format!("capture_out={}\n", context_escape(&p.to_string_lossy())));
+    }
+    if let Some(p) = &capture_err {
+        text.push_str(&format!("capture_err={}\n", context_escape(&p.to_string_lossy())));
+    }
+    let mut file = create_private_file(&path)?;
+    file.write_all(text.as_bytes())?;
+    file.flush()?;
+    Ok(ElevatedContext { path, capture_out, capture_err })
+}
+
+impl ElevatedContext {
+    fn cleanup(&self) {
+        let _ = fs::remove_file(&self.path);
+        if let Some(p) = &self.capture_out {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(p) = &self.capture_err {
+            let _ = fs::remove_file(p);
+        }
+    }
+    /// Replay captured output to this process's stdout/stderr.
+    fn replay(&self) {
+        if let Some(p) = &self.capture_out {
+            if let Ok(bytes) = fs::read(p) {
+                let _ = io::stdout().write_all(&bytes);
+                let _ = io::stdout().flush();
+            }
+        }
+        if let Some(p) = &self.capture_err {
+            if let Ok(bytes) = fs::read(p) {
+                let _ = io::stderr().write_all(&bytes);
+                let _ = io::stderr().flush();
+            }
+        }
+    }
+}
+
+/// Apply and delete an elevated-context file at startup.
+fn apply_elevated_context(path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else { return };
+    let _ = fs::remove_file(path);
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = context_unescape(value);
+        match key {
+            "cwd" => {
+                let _ = env::set_current_dir(&value);
+            }
+            "password" => set_password(Some(value)),
+            "capture_out" => {
+                if let Ok(mut slot) = CAPTURE_OUT.lock() {
+                    *slot = Some(PathBuf::from(&value));
+                }
+                redirect_std_handle(&value, true);
+            }
+            "capture_err" => {
+                if let Ok(mut slot) = CAPTURE_ERR.lock() {
+                    *slot = Some(PathBuf::from(&value));
+                }
+                redirect_std_handle(&value, false);
+            }
+            _ => {
+                if let Some(name) = key.strip_prefix("env:") {
+                    if name.starts_with("RUSTAR_") || name.starts_with("RAR") {
+                        env::set_var(name, value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Point the OS stdout/stderr handle at a capture file so
+/// direct writes (binary extraction to stdout) are captured
+/// too, not only line output.
+fn redirect_std_handle(path: &str, stdout: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::IntoRawHandle;
+        extern "system" {
+            fn SetStdHandle(which: u32, handle: isize) -> i32;
+        }
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
+            let handle = file.into_raw_handle() as isize;
+            SetStdHandle(if stdout { 0xFFFF_FFF5 } else { 0xFFFF_FFF4 }, handle);
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::io::IntoRawFd;
+        extern "C" {
+            fn dup2(old: i32, new: i32) -> i32;
+        }
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
+            dup2(file.into_raw_fd(), if stdout { 1 } else { 2 });
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = (path, stdout);
 }
 
 /// Relaunch this executable elevated with the same arguments
@@ -572,8 +879,13 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
         }
         let exe = env::current_exe()
             .map_err(|e| bad_write(format!("cannot locate own executable to elevate: {e}")))?;
-        let mut params: Vec<String> = vec![ELEVATED_RETRY_ARG.to_string()];
-        params.extend(args.iter().cloned());
+        let context = write_elevated_context(wait)
+            .map_err(|e| bad_write(format!("cannot prepare elevated relaunch: {e}")))?;
+        let mut params: Vec<String> = vec![
+            ELEVATED_RETRY_ARG.to_string(),
+            format!("{ELEVATED_CONTEXT_PREFIX}{}", context.path.display()),
+        ];
+        params.extend(args.iter().map(|a| unc_rewrite(a)));
         let params = params
             .iter()
             .map(|a| quote_windows_arg(a))
@@ -584,7 +896,7 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
         let file = wide(&exe.to_string_lossy());
         let parameters = wide(&params);
         let cwd = env::current_dir().unwrap_or_default();
-        let directory = wide(&cwd.to_string_lossy());
+        let directory = wide(&unc_rewrite(&cwd.to_string_lossy()));
         let mut info = ShellExecuteInfoW {
             cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
             f_mask: 0x0000_0040, // SEE_MASK_NOCLOSEPROCESS
@@ -605,29 +917,48 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
         let ok = unsafe { ShellExecuteExW(&mut info) } != 0;
         if !ok {
             let err = unsafe { GetLastError() };
+            context.cleanup();
             if err == 1223 {
                 // ERROR_CANCELLED: the consent prompt was declined.
+                // The caller reports what partial output, if any,
+                // was removed; never claim nothing was written
+                // when the attempt may already have written some.
                 return Err(bad_write(
-                    "elevation was declined; the target folder needs administrator rights and nothing was written",
+                    "elevation was declined; the target folder needs administrator rights",
                 ));
             }
             return Err(bad_write(format!(
                 "could not start elevated process (Windows error {err}); the target folder needs administrator rights"
             )));
         }
-        if !wait || info.process.is_null() {
+        if !wait {
             if !info.process.is_null() {
                 unsafe { CloseHandle(info.process) };
             }
+            // The elevated copy deletes the context file itself.
             return Ok(0);
         }
-        unsafe {
-            WaitForSingleObject(info.process, u32::MAX);
-            let mut code: u32 = 2;
-            GetExitCodeProcess(info.process, &mut code);
-            CloseHandle(info.process);
-            Ok(code.min(255) as u8)
+        if info.process.is_null() {
+            context.cleanup();
+            return Err(bad_write(
+                "could not start elevated process (no process handle returned)",
+            ));
         }
+        let code = unsafe {
+            let waited = WaitForSingleObject(info.process, u32::MAX);
+            let mut code: u32 = 2;
+            if waited != 0 || GetExitCodeProcess(info.process, &mut code) == 0 {
+                code = 2;
+            }
+            CloseHandle(info.process);
+            // Exit codes are a byte here; a larger value
+            // (including STILL_ACTIVE) is a fatal error, never
+            // a wrapped small code or a fake "stopped" 255.
+            if code > 255 { 2 } else { code as u8 }
+        };
+        context.replay();
+        context.cleanup();
+        Ok(code)
     }
     #[cfg(not(windows))]
     {
@@ -638,23 +969,282 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
     }
 }
 
-/// Archive target named by the command, for partial-output
-/// cleanup when elevation is declined. Only add-like commands
-/// name a target archive as their first operand.
-fn elevation_target(args: &[String]) -> Option<PathBuf> {
-    let cmd = args.first()?.as_str();
-    if !matches!(
-        cmd,
-        "a" | "add" | "f" | "freshen" | "u" | "update" | "m" | "move" | "d" | "delete" | "rn"
-            | "rename" | "ch" | "c" | "comment" | "k" | "lock" | "rr" | "rv" | "r" | "repair"
-            | "convert" | "protect"
-    ) {
-        return None;
+/// Operands of a command: non-switch arguments, honouring the
+/// literal `--`/`-` separator. Switch values are attached in
+/// this CLI, so a bare token is an operand.
+fn command_operands(args: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut literal = false;
+    let start = parsed_command(args).map(|(i, _)| i + 1).unwrap_or(args.len());
+    let mut it = args[start.min(args.len())..].iter();
+    while let Some(a) = it.next() {
+        if !literal && (a == "--" || a == "-") {
+            literal = true;
+            continue;
+        }
+        if !literal && matches!(a.as_str(), "--method" | "--threads" | "--volume") {
+            // Separate-value switches: the next token is the
+            // value, never an operand or output.
+            let _ = it.next();
+            continue;
+        }
+        if literal || !a.starts_with('-') || a.len() == 1 {
+            out.push(PathBuf::from(a));
+        }
     }
-    args[1..]
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .map(PathBuf::from)
+    out
+}
+
+/// Files/directories a command writes to, for the elevation
+/// preflight and for partial-output cleanup when elevation is
+/// declined. This is the output side only: a denied source
+/// read must never prompt, and a source operand must never be
+/// mistaken for partial output and deleted.
+fn elevation_outputs(args: &[String]) -> Vec<PathBuf> {
+    let Some((_, cmd)) = parsed_command(args) else {
+        return Vec::new();
+    };
+    let operands = command_operands(args);
+    let first = operands.first().cloned();
+    match cmd {
+        // Archive is the first operand and is written in place
+        // or created there.
+        "a" | "add" | "f" | "freshen" | "u" | "update" | "m" | "mf" | "move" | "d" | "delete"
+        | "rn" | "rename" | "ch" | "c" | "comment" | "k" | "lock" | "unlock" | "rr" | "rv"
+        | "protect" | "sign" | "rc" | "add-to" | "split" | "join" => {
+            first.into_iter().collect()
+        }
+        "extract-here" | "extract-here-batch" => vec![PathBuf::from(".")],
+        // Extraction destination is the second operand, else the
+        // current directory. Stdout extraction writes no files.
+        "x" | "e" | "extract" => {
+            if args.iter().any(|a| a == "-so") {
+                Vec::new()
+            } else {
+                vec![operands
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from("."))]
+            }
+        }
+        // Convert/repair write their second operand; repair
+        // without one writes a fixed./-repaired sibling.
+        "convert" | "cv" => operands.get(1).cloned().into_iter().collect(),
+        "r" | "repair" => match operands.get(1) {
+            Some(out) => vec![out.clone()],
+            None => match first {
+                Some(input) => {
+                    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+                    vec![
+                        input.with_file_name(format!("{stem}-repaired.rar")),
+                        input.with_file_name(format!("{stem}-repaired.zip")),
+                        input.with_file_name(format!(
+                            "fixed.{}",
+                            input.file_name().unwrap_or_default().to_string_lossy()
+                        )),
+                    ]
+                }
+                None => Vec::new(),
+            },
+        },
+        // SFX conversion writes the .exe sibling.
+        "s" => first
+            .map(|p| p.with_extension("exe"))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+enum ElevationPreflight {
+    Writable,
+    Denied,
+    ReadOnly(PathBuf),
+}
+
+/// Probe whether the write destinations are writable without
+/// modifying anything that matters: a read-only existing
+/// output fails even elevated (administrator rights do not
+/// clear the attribute), and a destination directory that
+/// refuses a probe file is the privileged-folder case that
+/// should prompt before any partial output exists.
+fn elevation_preflight(args: &[String]) -> ElevationPreflight {
+    for output in elevation_outputs(args) {
+        if let Ok(meta) = fs::metadata(&output) {
+            if meta.is_file() && meta.permissions().readonly() {
+                return ElevationPreflight::ReadOnly(output);
+            }
+            if meta.is_dir() {
+                match probe_dir_writable(&output) {
+                    Ok(()) => {}
+                    Err(e) if is_access_denied(&e) => return ElevationPreflight::Denied,
+                    Err(_) => {}
+                }
+                continue;
+            }
+        }
+        // Nearest existing ancestor: a destination inside a
+        // not-yet-created folder under a privileged parent is
+        // still a privileged destination.
+        let mut parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        while !parent.is_dir() {
+            match parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(up) => parent = up.to_path_buf(),
+                None => {
+                    parent = PathBuf::from(".");
+                    break;
+                }
+            }
+        }
+        if parent.is_dir() {
+            match probe_dir_writable(&parent) {
+                Ok(()) => {}
+                Err(e) if is_access_denied(&e) => return ElevationPreflight::Denied,
+                Err(_) => {}
+            }
+        }
+    }
+    ElevationPreflight::Writable
+}
+
+fn probe_dir_writable(dir: &Path) -> io::Result<()> {
+    let probe = dir.join(format!(".rustrar-elev-probe-{}", unique_suffix()));
+    let file = create_private_file(&probe)?;
+    drop(file);
+    fs::remove_file(&probe)
+}
+
+/// Snapshot of candidate outputs before the attempt: path plus
+/// (size, mtime) when it already existed. Archive outputs also
+/// snapshot their volume/recovery siblings, and directory
+/// outputs snapshot their contents, so declined-elevation
+/// cleanup removes exactly what this attempt created.
+struct ElevationSnapshot {
+    entries: Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>,
+    started: std::time::SystemTime,
+}
+
+fn snapshot_path(
+    entries: &mut Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>,
+    path: &Path,
+    depth: usize,
+) {
+    if entries.iter().any(|(p, _)| p == path) {
+        return;
+    }
+    let state = fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
+    let is_dir = fs::metadata(path).is_ok_and(|m| m.is_dir());
+    entries.push((path.to_path_buf(), state));
+    if is_dir && depth < 32 {
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten() {
+                snapshot_path(entries, &entry.path(), depth + 1);
+            }
+        }
+    }
+}
+
+fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
+    let mut entries = Vec::new();
+    for output in elevation_outputs(args) {
+        snapshot_path(&mut entries, &output, 0);
+        // Volume and recovery siblings of an archive output.
+        for part in existing_volume_files(&output) {
+            snapshot_path(&mut entries, &part, 0);
+        }
+        if let Some(parent) = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .or_else(|| Some(PathBuf::from(".")))
+        {
+            let stem = output
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if !stem.is_empty() {
+                if let Ok(rd) = fs::read_dir(&parent) {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with(&stem)
+                            && (name.ends_with(".rev")
+                                || name.contains(".part")
+                                || name.rsplit('.').next().is_some_and(|ext| {
+                                    ext.len() == 3
+                                        && ext.starts_with('r')
+                                        && ext[1..].chars().all(|c| c.is_ascii_digit())
+                                }))
+                        {
+                            snapshot_path(&mut entries, &entry.path(), 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ElevationSnapshot {
+        entries,
+        started: std::time::SystemTime::now(),
+    }
+}
+
+/// Remove partial output after a declined elevation. Only
+/// files this attempt created are removed: a path that
+/// existed beforehand is never deleted, and a new path whose
+/// mtime predates the attempt (created by someone else in the
+/// meantime) is left alone. Returns (removed count, whether a
+/// pre-existing output was modified).
+fn elevation_cleanup(snapshot: &ElevationSnapshot, args: &[String]) -> (usize, bool) {
+    // Re-snapshot the same candidate set to find new siblings
+    // (volume parts, extracted files) created by the attempt.
+    let after = elevation_snapshot(args);
+    let mut removed = 0usize;
+    let mut preexisting_modified = false;
+    let cutoff = snapshot
+        .started
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(snapshot.started);
+    let mut candidates: Vec<&PathBuf> = after.entries.iter().map(|(p, _)| p).collect();
+    candidates.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for path in candidates {
+        let before = snapshot.entries.iter().find(|(p, _)| p == path);
+        match before {
+            Some((_, Some((size, mtime)))) => {
+                if let Ok(meta) = fs::metadata(path) {
+                    if meta.len() != *size
+                        || meta.modified().unwrap_or(std::time::UNIX_EPOCH) != *mtime
+                    {
+                        preexisting_modified = true;
+                    }
+                }
+            }
+            Some((_, None)) | None => {
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    let fresh = meta
+                        .modified()
+                        .is_ok_and(|mtime| mtime >= cutoff);
+                    if fresh {
+                        let gone = if meta.is_dir() {
+                            fs::remove_dir(path).is_ok()
+                        } else {
+                            fs::remove_file(path).is_ok()
+                        };
+                        if gone {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (removed, preexisting_modified)
 }
 
 /// RAR -v size: no unit=1000s, K=1000s,k=KiB,M=millions,m=MiB,
@@ -872,11 +1462,23 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|a| decode_raw_name(&os_bytes(&a)))
         .collect();
-    // Elevated relaunch guard: strip it before command parsing
-    // and remember it so this copy never prompts again.
-    if args.iter().any(|a| a == ELEVATED_RETRY_ARG) {
-        args.retain(|a| a != ELEVATED_RETRY_ARG);
+    // Elevated relaunch guard: only the leading arguments the
+    // relaunch itself prepends are honoured. An operand that
+    // shares the guard name stays an operand, and an ambient
+    // guard variable in the environment never suppresses a
+    // prompt on its own.
+    env::remove_var("RUSTAR_ELEVATED_RETRY");
+    if args.first().is_some_and(|a| a == ELEVATED_RETRY_ARG) {
+        args.remove(0);
         env::set_var("RUSTAR_ELEVATED_RETRY", "1");
+        if let Some(context) = args
+            .first()
+            .and_then(|a| a.strip_prefix(ELEVATED_CONTEXT_PREFIX))
+            .map(|p| p.to_string())
+        {
+            args.remove(0);
+            apply_elevated_context(Path::new(&context));
+        }
     }
     init_quiet_level(&args);
     if args.iter().any(|a| a == "-ibck") && env::var("RUSTAR_IBCK_CHILD").is_err() {
@@ -901,42 +1503,83 @@ fn main() -> ExitCode {
             }
         }
     }
-    // Snapshot the named target so a declined elevation can
-    // remove a partial archive this attempt created, without
-    // ever touching a file that existed beforehand.
-    let elev_target = elevation_target(&args);
-    let elev_target_existed = elev_target.as_ref().is_some_and(|p| p.exists());
-    let elev_parts_before: Vec<PathBuf> = elev_target
-        .as_ref()
-        .map(|p| existing_volume_files(p))
-        .unwrap_or_default();
+    // Snapshot candidate outputs so a declined elevation can
+    // remove partial output this attempt created, without ever
+    // touching a file that existed beforehand.
+    let elev_snapshot = elevation_snapshot(&args);
+    let dry = env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1");
+    let elev_guard = env::var("RUSTAR_ELEVATED_RETRY").is_ok();
+    // Preflight: a privileged destination prompts before any
+    // work, so declining truly writes nothing and no partial
+    // output exists to clean up. A read-only output never
+    // prompts: elevation cannot clear the attribute.
+    if elevation_applies(&args) && !elev_guard && (!is_elevated() || dry) {
+        match elevation_preflight(&args) {
+            ElevationPreflight::Denied => {
+                if args.iter().any(|a| {
+                    a.starts_with("-si") || a == "-z" || a == "-p" || a == "-hp"
+                }) {
+                    eprintln!(
+                        "rustrar: access denied: the target needs administrator rights, and stdin-fed input cannot be carried into an elevated relaunch; re-run elevated or pass the input as a file"
+                    );
+                    return ExitCode::from(5);
+                }
+                flush_stdout();
+                match relaunch_elevated(&args, true) {
+                    Ok(code) => return ExitCode::from(code),
+                    Err(declined) => {
+                        eprintln!("rustrar: {declined}");
+                        return ExitCode::from(exit_code_for(&declined));
+                    }
+                }
+            }
+            ElevationPreflight::ReadOnly(path) => {
+                eprintln!(
+                    "rustrar: {} is read-only; clear the read-only attribute first (administrator rights do not clear it)",
+                    path.display()
+                );
+                return ExitCode::from(5);
+            }
+            ElevationPreflight::Writable => {}
+        }
+    }
     let result = run(&args);
     if let Err(e) = &result {
-        let dry = env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1");
+        // Post-error elevation only when the destination is
+        // actually denied now: a denied source read with a
+        // writable destination must not prompt.
+        let dest_denied = matches!(elevation_preflight(&args), ElevationPreflight::Denied);
         if elevation_applies(&args)
+            && dest_denied
             && should_elevate(
                 is_access_denied(e),
                 is_elevated() && !dry,
-                env::var("RUSTAR_ELEVATED_RETRY").is_ok(),
+                elev_guard,
             )
         {
             flush_stdout();
             match relaunch_elevated(&args, true) {
                 Ok(code) => return ExitCode::from(code),
                 Err(declined) => {
-                    if !elev_target_existed {
-                        if let Some(target) = &elev_target {
-                            if target.is_file() {
-                                let _ = fs::remove_file(target);
-                            }
-                            for part in existing_volume_files(target) {
-                                if !elev_parts_before.contains(&part) {
-                                    let _ = fs::remove_file(part);
-                                }
-                            }
-                        }
+                    if dry {
+                        // Dry seam: report only, never delete
+                        // output as if a prompt was declined.
+                        eprintln!("rustrar: {declined}");
+                        return ExitCode::from(exit_code_for(&declined));
                     }
+                    let (removed, preexisting_modified) =
+                        elevation_cleanup(&elev_snapshot, &args);
                     eprintln!("rustrar: {declined}");
+                    if removed > 0 {
+                        eprintln!(
+                            "rustrar: removed {removed} partial output file(s) from the unelevated attempt"
+                        );
+                    }
+                    if preexisting_modified {
+                        eprintln!(
+                            "rustrar: warning: a pre-existing output file was modified by the unelevated attempt and could not be restored"
+                        );
+                    }
                     return ExitCode::from(exit_code_for(&declined));
                 }
             }
@@ -5439,14 +6082,92 @@ fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
 /// byte: temp staging holds decrypted/plaintext archive contents, so
 /// it must never be world-readable even briefly under a loose umask.
 fn create_private_file(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        // Owner-only DACL from creation: inheriting the parent
+        // folder ACL would expose decrypted staging in shared
+        // or privileged folders. Fail closed if the descriptor
+        // cannot be built.
+        use std::os::windows::io::FromRawHandle;
+        #[repr(C)]
+        struct SecurityAttributes {
+            length: u32,
+            descriptor: *mut u8,
+            inherit: i32,
+        }
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl: *const u16,
+                revision: u32,
+                descriptor: *mut *mut u8,
+                size: *mut u32,
+            ) -> i32;
+            fn LocalFree(mem: *mut u8) -> *mut u8;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                attrs: *mut SecurityAttributes,
+                disposition: u32,
+                flags: u32,
+                template: isize,
+            ) -> isize;
+        }
+        // D:P = protected DACL, owner (OW) full access only.
+        let sddl: Vec<u16> = "D:P(A;;FA;;;OW)".encode_utf16().chain([0]).collect();
+        let mut descriptor: *mut u8 = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || descriptor.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attrs = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor,
+            inherit: 0,
+        };
+        let name: Vec<u16> = long_path(path)
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // GENERIC_READ|GENERIC_WRITE, no sharing, CREATE_NEW.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                0xC000_0000,
+                0,
+                &mut attrs,
+                1,
+                0x80, // FILE_ATTRIBUTE_NORMAL
+                0,
+            )
+        };
+        unsafe {
+            LocalFree(descriptor);
+        }
+        if handle == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(unsafe { File::from_raw_handle(handle as *mut std::ffi::c_void) });
     }
-    opts.open(path)
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(long_path(path))
+    }
 }
 
 /// Unique temp file beside `anchor`, created with create_new so a
@@ -10817,8 +11538,82 @@ fn encrypt_service_block(
 /// post-steps that need plain headers to parse (interop
 /// comment-henc / qo-henc). Main-header locator offsets are
 /// dropped; readers scan service blocks when no locator exists.
+/// Non-locator main-header extra records (metadata), preserved
+/// verbatim across header encryption. Locator records are
+/// dropped: their offsets do not survive encryption.
+fn rar5_main_preserved_extra(path: &Path) -> Vec<u8> {
+    let Ok(mut f) = File::open(path) else { return Vec::new() };
+    let mut prefix = [0u8; 14];
+    if read_exact_at(&mut f, 8, &mut prefix).is_err() {
+        return Vec::new();
+    }
+    let mut p = 4usize;
+    let Some(hsize) = read_vint(&prefix, &mut p) else { return Vec::new() };
+    if hsize > 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut header = vec![0u8; hsize as usize];
+    if read_exact_at(&mut f, 8 + p as u64, &mut header).is_err() {
+        return Vec::new();
+    }
+    let mut hp = 0usize;
+    let (Some(htype), Some(hflags)) =
+        (read_vint(&header, &mut hp), read_vint(&header, &mut hp))
+    else {
+        return Vec::new();
+    };
+    if htype != 1 || hflags & 0x0001 == 0 {
+        return Vec::new();
+    }
+    let Some(extra_size) = read_vint(&header, &mut hp) else {
+        return Vec::new();
+    };
+    let extra_size = extra_size as usize;
+    if extra_size > header.len() {
+        return Vec::new();
+    }
+    let extra = &header[header.len() - extra_size..];
+    let mut preserved = Vec::new();
+    let mut ep = 0usize;
+    while ep < extra.len() {
+        let rec_start = ep;
+        let Some(rec_size) = read_vint(extra, &mut ep) else { break };
+        let rec_end = ep.saturating_add(rec_size as usize);
+        if rec_end > extra.len() {
+            break;
+        }
+        let mut rp = ep;
+        if read_vint(extra, &mut rp) != Some(1) {
+            preserved.extend_from_slice(&extra[rec_start..rec_end]);
+        }
+        ep = rec_end;
+    }
+    preserved
+}
+
 fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
-    let (main_flags, mut blocks) = parse_rar5_blocks(path)?;
+    let (mut main_flags, mut blocks) = parse_rar5_blocks(path)?;
+    if main_flags & 0x0001 != 0 {
+        return Err(bad(
+            "modifying a header-encrypted volume set is not supported",
+        ));
+    }
+    // A recovery record's parity covers the pre-encryption
+    // bytes; carrying it over would ship stale parity that
+    // protects nothing. Drop it, clear the flag, and say so.
+    let rr_present = blocks.iter().any(|b| {
+        b.htype == 3 && rar_block_name(b).as_deref() == Some("RR")
+    });
+    if rr_present {
+        blocks.retain(|b| {
+            !(b.htype == 3 && rar_block_name(b).as_deref() == Some("RR"))
+        });
+        main_flags &= !0x0008;
+        eprintln!(
+            "warning: recovery record removed: its parity does not survive header encryption"
+        );
+    }
+    let preserved_extra = rar5_main_preserved_extra(path);
     let crypto = volume_header_crypto()?
         .ok_or_else(|| bad("header encryption requested without a password"))?;
     let mut src = File::open(path)?;
@@ -10833,7 +11628,11 @@ fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
         out.write_all(&rar5_encryption_header(&crypto))?;
         let mut main_body = Vec::new();
         write_vint(&mut main_body, main_flags);
-        let main = rar5_block(1, 0, None, None, &main_body);
+        let main = if preserved_extra.is_empty() {
+            rar5_block(1, 0, None, None, &main_body)
+        } else {
+            rar5_block(1, 0x0001, Some(&preserved_extra), None, &main_body)
+        };
         write_volume_header(&mut out, &Some(crypto.clone_keys()), &main)?;
         for (block, data) in blocks.iter().zip(&service_data) {
             let header =
@@ -10851,7 +11650,7 @@ fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
         out.flush()
     })();
     match result {
-        Ok(()) => fs::rename(&tmp, path).map_err(io::Error::from),
+        Ok(()) => rename_preserving_mode(&tmp, path),
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             Err(e)
@@ -12917,27 +13716,55 @@ impl NativeArchive for rar4_decode::Archive {
 }
 
 fn rar_entry_infos_native(path: &Path) -> io::Result<Vec<EntryInfo>> {
+    rar_entry_infos_native_mode(path, false).map(|(infos, _)| infos)
+}
+
+/// Partial listing for salvage: entries collected before a
+/// truncation/header error are returned with the error, so
+/// intact preceding entries can still be recovered.
+fn rar_entry_infos_native_partial(
+    path: &Path,
+) -> io::Result<(Vec<EntryInfo>, Option<String>)> {
+    rar_entry_infos_native_mode(path, true)
+}
+
+fn rar_entry_infos_native_mode(
+    path: &Path,
+    partial: bool,
+) -> io::Result<(Vec<EntryInfo>, Option<String>)> {
     let (is_rar4, offset, resolved) =
         native_format(path).ok_or_else(|| bad("not a RAR archive (bad archive)"))?;
     let path = &resolved;
     if is_rar4 {
         let archive = rar4_decode::Archive::open_at_offset(path, password(), offset)?;
-        rar_entry_infos_native_impl(path, archive)
+        rar_entry_infos_native_impl(path, archive, partial)
     } else {
         let archive = rar5_decode::Archive::open_at_offset(path, password(), offset)?;
-        rar_entry_infos_native_impl(path, archive)
+        rar_entry_infos_native_impl(path, archive, partial)
     }
 }
 
 fn rar_entry_infos_native_impl<A: NativeArchive>(
     path: &Path,
     mut archive: A,
-) -> io::Result<Vec<EntryInfo>> {
+    partial: bool,
+) -> io::Result<(Vec<EntryInfo>, Option<String>)> {
     let link_targets = rar5_link_targets(path);
     let entry_times = rar5_entry_times(path);
     let mut out = Vec::new();
+    let mut partial_err: Option<String> = None;
     loop {
-        let Some(e) = archive.next_entry()? else { break };
+        let e = match archive.next_entry() {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => {
+                if partial && !out.is_empty() {
+                    partial_err = Some(e.to_string());
+                    break;
+                }
+                return Err(e);
+            }
+        };
         let index = out.len();
         let name = normalize_entry_name(&decode_raw_name(e.name_bytes()));
         let link = link_targets.get(&name).cloned().or_else(|| {
@@ -12975,7 +13802,7 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
     }
     // Covers list/info surfaces built on entry infos.
     warn_unverified_authenticity(&archive);
-    Ok(out)
+    Ok((out, partial_err))
 }
 
 fn rar_hash_native(path: &Path, emit: &mut dyn FnMut(&str, [u8; 32])) -> io::Result<()> {
@@ -15738,12 +16565,15 @@ struct Rar4Rr {
     data_start: u64,
     rec_sectors: u64,
     total_blocks: u64,
+    /// Sector origin: 0, or the SFX payload offset when the
+    /// record protects only the payload bytes.
+    origin: u64,
 }
 
 /// Validate a candidate RAR4 recovery record at `start`:
 /// geometry must cover exactly the bytes before it and the
 /// data area must fit in the file.
-fn rar4_rr_at(f: &mut File, start: u64, file_len: u64) -> Option<Rar4Rr> {
+fn rar4_rr_at(f: &mut File, start: u64, file_len: u64, base: u64) -> Option<Rar4Rr> {
     let mut head = [0u8; 54];
     let want = ((file_len - start).min(54)) as usize;
     if want < 26 {
@@ -15786,10 +16616,17 @@ fn rar4_rr_at(f: &mut File, start: u64, file_len: u64) -> Option<Rar4Rr> {
     if rec_sectors == 0 || rec_sectors > 524_288 || total_blocks == 0 {
         return None;
     }
-    // Protected bytes are offset 0..start in 512-byte sectors.
-    if total_blocks != start.div_ceil(512) {
+    // Protected bytes are 512-byte sectors from offset 0, or
+    // from the SFX payload offset when the record was made
+    // before the stub was prepended. Geometry decides; the
+    // repair path verifies sector CRCs before trusting it.
+    let origin = if base > 0 && total_blocks == (start - base).div_ceil(512) {
+        base
+    } else if total_blocks == start.div_ceil(512) {
+        0
+    } else {
         return None;
-    }
+    };
     if data_size != 2 * total_blocks + rec_sectors * 512 {
         return None;
     }
@@ -15802,6 +16639,7 @@ fn rar4_rr_at(f: &mut File, start: u64, file_len: u64) -> Option<Rar4Rr> {
         data_start,
         rec_sectors,
         total_blocks,
+        origin,
     })
 }
 
@@ -15814,10 +16652,11 @@ fn find_rar4_rr(path: &Path) -> Option<Rar4Rr> {
     if file_len < 20 {
         return None;
     }
+    let base = rar_offset(path).unwrap_or(0);
     let mut sig = [0u8; 7];
-    read_exact_at(&mut f, 0, &mut sig).ok()?;
+    read_exact_at(&mut f, base, &mut sig).ok()?;
     if &sig == rar4_decode::SIGNATURE {
-        let mut pos = 7u64;
+        let mut pos = base + 7;
         while pos + 7 <= file_len {
             let mut head = [0u8; 11];
             let want = ((file_len - pos).min(11)) as usize;
@@ -15831,7 +16670,7 @@ fn find_rar4_rr(path: &Path) -> Option<Rar4Rr> {
                 break;
             }
             if btype == 0x78 || btype == 0x7a {
-                if let Some(rr) = rar4_rr_at(&mut f, pos, file_len) {
+                if let Some(rr) = rar4_rr_at(&mut f, pos, file_len, base) {
                     return Some(rr);
                 }
             }
@@ -15858,7 +16697,7 @@ fn find_rar4_rr(path: &Path) -> Option<Rar4Rr> {
         let mut from = 0u64;
         while let Some(at) = find_signature(&mut f, from, file_len, b"Prot").ok().flatten() {
             if at >= back {
-                if let Some(rr) = rar4_rr_at(&mut f, at - back, file_len) {
+                if let Some(rr) = rar4_rr_at(&mut f, at - back, file_len, base) {
                     return Some(rr);
                 }
             }
@@ -15870,10 +16709,13 @@ fn find_rar4_rr(path: &Path) -> Option<Rar4Rr> {
 
 /// Repair one RAR4 file (single archive or one volume) from
 /// its recovery record, writing the repaired bytes to `out`.
-/// Returns the number of rebuilt sectors, or None when the
-/// file carries no usable record. Damage beyond one sector
-/// per parity group is an error and leaves no output.
-fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<usize>> {
+/// Returns (rebuilt sectors, regenerated record pieces), or
+/// None when the file carries no usable record. A flipped
+/// parity sector or CRC-table entry is regenerated from the
+/// intact data instead of being carried into the output.
+/// Damage beyond one sector per parity group is an error and
+/// leaves no output.
+fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<(usize, usize)>> {
     let Some(rr) = find_rar4_rr(path) else {
         return Ok(None);
     };
@@ -15886,7 +16728,7 @@ fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<usize>> {
     let sector_crc = |sector: &[u8; 512]| crc32_update(0xFFFF_FFFF, sector) as u16;
     let read_sector = |f: &mut File, index: u64| -> io::Result<[u8; 512]> {
         let mut sector = [0u8; 512];
-        let at = index * 512;
+        let at = rr.origin + index * 512;
         if at < rr.start {
             let want = ((rr.start - at).min(512)) as usize;
             read_exact_at(f, at, &mut sector[..want])?;
@@ -15894,38 +16736,78 @@ fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<usize>> {
         Ok(sector)
     };
     // Find damaged sectors by CRC; group g holds sectors
-    // s with s % rec_sectors == g, one rebuild per group.
-    let mut bad_by_group: Vec<Option<u64>> = vec![None; rr.rec_sectors as usize];
-    let mut bad_count = 0usize;
+    // s with s % rec_sectors == g.
+    let mut bad_by_group: Vec<Vec<u64>> = vec![Vec::new(); rr.rec_sectors as usize];
     for s in 0..rr.total_blocks {
         let sector = read_sector(&mut f, s)?;
         let want = u16le(&crc_table, (2 * s) as usize);
         if sector_crc(&sector) != want {
-            bad_count += 1;
-            let group = (s % rr.rec_sectors) as usize;
-            if bad_by_group[group].is_some() {
-                return Err(bad(&format!(
-                    "recovery record cannot repair {}: more than one damaged sector in a parity group",
-                    path.display()
-                )));
-            }
-            bad_by_group[group] = Some(s);
+            bad_by_group[(s % rr.rec_sectors) as usize].push(s);
         }
     }
-    // Rebuild each damaged sector: parity XOR the other
-    // sectors of its group, verified against its CRC.
-    let mut rebuilt: Vec<(u64, [u8; 512])> = Vec::new();
-    for (group, bad_sector) in bad_by_group.iter().enumerate() {
-        let Some(s) = bad_sector else { continue };
-        let mut sector = [0u8; 512];
-        read_exact_at(
-            &mut f,
-            parity_start + group as u64 * 512,
-            &mut sector,
-        )?;
-        let mut other = group as u64;
+    // Per group, the residual (parity XOR every sector) tells
+    // apart data damage, parity damage, and CRC-table damage:
+    // residual 0 with CRC mismatches means the table entries
+    // are wrong; nonzero residual with all CRCs good means
+    // the parity sector is wrong; one bad sector with a
+    // CRC-verified rebuild is ordinary data damage.
+    let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut rebuilt_count = 0usize;
+    let mut regenerated = 0usize;
+    for group in 0..rr.rec_sectors {
+        let mut parity = [0u8; 512];
+        read_exact_at(&mut f, parity_start + group * 512, &mut parity)?;
+        let mut residual = parity;
+        let mut s = group;
+        while s < rr.total_blocks {
+            let data = read_sector(&mut f, s)?;
+            for i in 0..512 {
+                residual[i] ^= data[i];
+            }
+            s += rr.rec_sectors;
+        }
+        let bad = &bad_by_group[group as usize];
+        if bad.is_empty() {
+            if residual != [0u8; 512] {
+                // Parity damaged, data intact: regenerate it.
+                let mut fresh = [0u8; 512];
+                let mut s = group;
+                while s < rr.total_blocks {
+                    let data = read_sector(&mut f, s)?;
+                    for i in 0..512 {
+                        fresh[i] ^= data[i];
+                    }
+                    s += rr.rec_sectors;
+                }
+                patches.push((parity_start + group * 512, fresh.to_vec()));
+                regenerated += 1;
+            }
+            continue;
+        }
+        if residual == [0u8; 512] {
+            // Parity is consistent with the data as it stands;
+            // the CRC table entries are the damaged part.
+            for &s in bad {
+                let sector = read_sector(&mut f, s)?;
+                patches.push((
+                    rr.data_start + 2 * s,
+                    sector_crc(&sector).to_le_bytes().to_vec(),
+                ));
+                regenerated += 1;
+            }
+            continue;
+        }
+        if bad.len() > 1 {
+            return Err(bad(&format!(
+                "recovery record cannot repair {}: more than one damaged sector in a parity group",
+                path.display()
+            )));
+        }
+        let s = bad[0];
+        let mut sector = parity;
+        let mut other = group;
         while other < rr.total_blocks {
-            if other != *s {
+            if other != s {
                 let data = read_sector(&mut f, other)?;
                 for i in 0..512 {
                     sector[i] ^= data[i];
@@ -15939,8 +16821,12 @@ fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<usize>> {
                 path.display()
             )));
         }
-        rebuilt.push((*s, sector));
+        let at = rr.origin + s * 512;
+        let want = ((rr.start - at).min(512)) as usize;
+        patches.push((at, sector[..want].to_vec()));
+        rebuilt_count += 1;
     }
+    patches.sort_by_key(|(at, _)| *at);
     // Write a repaired copy: original bytes with rebuilt
     // sectors spliced in, streamed through a sibling temp.
     check_create_target(out)?;
@@ -15949,14 +16835,12 @@ fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<usize>> {
         let mut writer = io::BufWriter::new(tmp_file);
         let mut src = File::open(path)?;
         let mut cursor = 0u64;
-        for (index, sector) in &rebuilt {
-            let at = index * 512;
-            if at > cursor {
+        for (at, bytes) in &patches {
+            if *at > cursor {
                 copy_range(&mut src, cursor, at - cursor, &mut writer)?;
             }
-            let want = ((rr.start - at).min(512)) as usize;
-            writer.write_all(&sector[..want])?;
-            cursor = at + want as u64;
+            writer.write_all(bytes)?;
+            cursor = at + bytes.len() as u64;
         }
         if cursor < file_len {
             copy_range(&mut src, cursor, file_len - cursor, &mut writer)?;
@@ -15967,8 +16851,8 @@ fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<usize>> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp, out)?;
-    Ok(Some(bad_count))
+    rename_preserving_mode(&tmp, out)?;
+    Ok(Some((rebuilt_count, regenerated)))
 }
 
 /// Volume parts of a RAR set for repair: partN naming, old
@@ -16025,10 +16909,12 @@ fn rar_repair_out_name(part: &Path, out: Option<&Path>) -> PathBuf {
 /// recovery records. Returns true when a record was found and
 /// the repaired set written and verified by testing it.
 fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
-    if !rar4_decode::is_rar4(path)
-        && !rar_repair_parts(path)
-            .first()
-            .is_some_and(|p| rar4_decode::is_rar4(p))
+    let is_rar4_sfx = |p: &Path| {
+        rar4_decode::is_rar4(p)
+            || rar_offset(p).is_some_and(|off| off > 0 && rar4_decode::is_rar4_at(p, off))
+    };
+    if !is_rar4_sfx(path)
+        && !rar_repair_parts(path).first().is_some_and(|p| is_rar4_sfx(p))
     {
         return Ok(false);
     }
@@ -16036,8 +16922,12 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
     if !parts.iter().any(|p| find_rar4_rr(p).is_some()) {
         return Ok(false);
     }
-    let mut written: Vec<PathBuf> = Vec::new();
+    // (output, existed beforehand): failure cleanup removes
+    // only outputs this repair created, never a pre-existing
+    // file the user forced over, and never an input part.
+    let mut written: Vec<(PathBuf, bool)> = Vec::new();
     let mut total_rebuilt = 0usize;
+    let mut total_regenerated = 0usize;
     let result = (|| -> io::Result<()> {
         for part in &parts {
             let out_part = if parts.len() == 1 {
@@ -16052,10 +16942,17 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
             } else {
                 rar_repair_out_name(part, out)
             };
+            if parts.iter().any(|p| same_path(p, &out_part)) {
+                return Err(bad(
+                    "repair output must differ from the input archive; choose another output name",
+                ));
+            }
+            let existed = fs::symlink_metadata(&out_part).is_ok();
             match repair_rar4_rr_file(part, &out_part)? {
-                Some(rebuilt) => {
+                Some((rebuilt, regenerated)) => {
                     total_rebuilt += rebuilt;
-                    written.push(out_part);
+                    total_regenerated += regenerated;
+                    written.push((out_part, existed));
                 }
                 None => {
                     // A part without a record is copied verbatim
@@ -16074,13 +16971,13 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
                         return Err(e);
                     }
                     fs::rename(&tmp, &out_part)?;
-                    written.push(out_part);
+                    written.push((out_part, existed));
                 }
             }
         }
         // The repaired set must test clean before it is
         // reported as repaired.
-        test(&written[0]).map_err(|e| {
+        test(&written[0].0).map_err(|e| {
             bad(&format!(
                 "recovery record rebuilt {total_rebuilt} sector(s) but the repaired archive still fails its test: {e}"
             ))
@@ -16088,16 +16985,26 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
         Ok(())
     })();
     if let Err(e) = result {
-        for p in &written {
-            let _ = fs::remove_file(p);
+        for (p, existed) in &written {
+            if !existed {
+                let _ = fs::remove_file(p);
+            }
         }
         return Err(e);
     }
-    println!(
-        "repaired {} -> {} ({total_rebuilt} damaged sector(s) rebuilt from the recovery record)",
-        path.display(),
-        written[0].display()
-    );
+    if total_rebuilt == 0 && total_regenerated > 0 {
+        println!(
+            "repaired {} -> {} (data intact; {total_regenerated} damaged recovery-record piece(s) regenerated)",
+            path.display(),
+            written[0].0.display()
+        );
+    } else {
+        println!(
+            "repaired {} -> {} ({total_rebuilt} damaged sector(s) rebuilt from the recovery record)",
+            path.display(),
+            written[0].0.display()
+        );
+    }
     Ok(true)
 }
 
@@ -16108,12 +17015,31 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
 /// never lands in the output. Header damage that prevents listing
 /// at all is reported honestly; parity (.rev/rr) is the fix there.
 fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
-    let infos = list_entry_infos(path).map_err(|e| {
-        bad(&format!(
-            "cannot list {} for repair ({e}); header damage needs recovery volumes (.rev) or a recovery record",
-            path.display()
-        ))
-    })?;
+    // Partial listing: a truncated later header must not lose
+    // the intact entries before it.
+    let (infos, listing_err) = match list_entry_infos_inner(path, false) {
+        Ok((infos, corrupt)) => (infos, corrupt),
+        Err(e) => {
+            if matches!(detect(path), Ok(Format::Rar)) {
+                match rar_entry_infos_native_partial(path) {
+                    Ok((infos, partial)) if !infos.is_empty() => {
+                        (infos, partial.or(Some(e.to_string())))
+                    }
+                    _ => {
+                        return Err(bad(&format!(
+                            "cannot list {} for repair ({e}); header damage needs recovery volumes (.rev) or a recovery record",
+                            path.display()
+                        )));
+                    }
+                }
+            } else {
+                return Err(bad(&format!(
+                    "cannot list {} for repair ({e}); header damage needs recovery volumes (.rev) or a recovery record",
+                    path.display()
+                )));
+            }
+        }
+    };
     check_create_target(out_path)?;
     let (tmp_out, tmp_file) = sibling_temp_file(out_path)?;
     let (spool_path, spool_file) = sibling_temp_file(out_path)?;
@@ -16124,6 +17050,10 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
         .compression_method(zip::CompressionMethod::Deflated)
         .compression_level(Some(compression_level().max(1)));
     let (mut recovered, mut skipped) = (0usize, 0usize);
+    if let Some(err) = &listing_err {
+        println!("warning: archive listing is incomplete ({err}); salvaging what was found");
+        skipped += 1;
+    }
     let mut used_names: HashSet<String> = HashSet::new();
     let result = (|| -> io::Result<()> {
         for entry in &infos {
@@ -16154,8 +17084,20 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
                         if cancel_requested() {
                             return Err(e);
                         }
-                        println!("skipping damaged entry {}: {e}", entry.name);
-                        None
+                        // A full-length entry with only a CRC
+                        // mismatch is kept (counted incomplete),
+                        // matching the ZIP header-scan repair.
+                        if crc_out.written == entry.size && exit_code_for(&e) == 3 {
+                            println!(
+                                "warning: CRC mismatch for {}, recovered anyway",
+                                entry.name
+                            );
+                            skipped += 1;
+                            Some((crc_out.written, crc_out.crc()))
+                        } else {
+                            println!("skipping damaged entry {}: {e}", entry.name);
+                            None
+                        }
                     }
                 }
             };
@@ -16173,9 +17115,11 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
             }
             if let Some(want) = entry.crc {
                 if crc != want {
-                    println!("skipping CRC-damaged entry {}", entry.name);
+                    println!(
+                        "warning: CRC mismatch for {}, recovered anyway",
+                        entry.name
+                    );
                     skipped += 1;
-                    continue;
                 }
             }
             let mut out_name = entry.name.clone();
@@ -16227,7 +17171,95 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// True when two paths name the same existing file, or the
+/// same not-yet-existing location.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => {
+            let abs = |p: &Path| {
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    env::current_dir().unwrap_or_default().join(p)
+                }
+            };
+            abs(a) == abs(b)
+        }
+    }
+}
+
+/// RAR5 SFX recovery-record repair: strip the stub to a temp
+/// payload, repair it with the native record, and write the
+/// stub back verbatim in front of the repaired payload. The
+/// record's own CRCs validate the attempt; failure leaves the
+/// input untouched and the caller falls back to salvage.
+fn repair_rar5_sfx_rr(path: &Path, out: &Path) -> io::Result<bool> {
+    let Some(offset) = rar_offset(path).filter(|&o| o > 0) else {
+        return Ok(false);
+    };
+    let file_len = fs::metadata(path)?.len();
+    let (payload_tmp, payload_file) = sibling_temp_file(path)?;
+    let result = (|| -> io::Result<bool> {
+        let mut writer = io::BufWriter::new(payload_file);
+        let mut src = File::open(path)?;
+        copy_range(&mut src, offset, file_len - offset, &mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        if !rar5_service::has_native_rr(&payload_tmp) {
+            return Ok(false);
+        }
+        check_create_target(out)?;
+        let (repaired_tmp, repaired_file) = sibling_temp_file(out)?;
+        drop(repaired_file);
+        let _ = fs::remove_file(&repaired_tmp);
+        match rar5_service::repair_rr(&payload_tmp, &repaired_tmp) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let (tmp_out, tmp_file) = sibling_temp_file(out)?;
+        let write = (|| -> io::Result<()> {
+            let mut writer = io::BufWriter::new(tmp_file);
+            let mut src = File::open(path)?;
+            copy_range(&mut src, 0, offset, &mut writer)?;
+            copy_cancel(&mut File::open(&repaired_tmp)?, &mut writer)?;
+            writer.flush()
+        })();
+        let _ = fs::remove_file(&repaired_tmp);
+        match write {
+            Ok(()) => rename_preserving_mode(&tmp_out, out)?,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_out);
+                return Err(e);
+            }
+        }
+        println!(
+            "repaired {} -> {} (recovery record, SFX stub preserved)",
+            path.display(),
+            out.display()
+        );
+        Ok(true)
+    })();
+    let _ = fs::remove_file(&payload_tmp);
+    result
+}
+
 pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
+    // Repair output must never be the input itself: several
+    // repair paths replace the output before knowing whether
+    // recovery succeeded, so in-place repair could delete or
+    // truncate the only copy of the damaged archive.
+    if let Some(out) = out {
+        if !out.is_dir() && same_path(path, out) {
+            return Err(bad(
+                "repair output must differ from the input archive; choose another output name",
+            ));
+        }
+    }
     // Fully streamed: no whole-archive load, no size cap beyond the
     // sanity checks in the footer parsers.
     let file_len = fs::metadata(path)?.len();
@@ -16265,6 +17297,13 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                 path.with_file_name(format!("{stem}-repaired.rar"))
             }
         };
+        match repair_rar5_sfx_rr(path, &rar_out) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                println!("recovery record cannot repair this archive ({e}); falling back to salvage");
+            }
+        }
         if rar5_service::has_native_rr(path) {
             check_create_target(&rar_out)?;
         }
@@ -20385,6 +21424,85 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
     protect(path, percent)
 }
 
+/// Raw archive comment bytes, byte-exact (non-UTF8 comments
+/// survive a restore unchanged).
+fn get_comment_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    if let Some((false, offset, resolved)) = native_format(path) {
+        if let Ok(mut archive) =
+            rar5_decode::Archive::open_at_offset(&resolved, password(), offset)
+        {
+            loop {
+                match archive.next_entry() {
+                    Ok(Some(_)) => {
+                        if archive.comment_bytes.is_some() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            return Ok(archive.comment_bytes.take());
+        }
+    }
+    Ok(None)
+}
+
+/// Splice raw comment bytes into a plain-header RAR5 archive,
+/// replacing any existing CMT block. Used on decrypted temps
+/// where QO is already dropped and RR is dropped on encrypt.
+fn splice_rar_comment_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let headers = rar5_headers_file(path);
+    let Some(end) = headers.iter().find(|h| h.htype == 5) else {
+        return Err(bad("not a complete RAR5 archive (missing end header)"));
+    };
+    let end_start = end.start as u64;
+    let file_len = fs::metadata(path)?.len();
+    let (tmp, tmp_file) = sibling_temp_file(path)?;
+    let result = (|| -> io::Result<()> {
+        let mut out = io::BufWriter::new(tmp_file);
+        let mut src = File::open(path)?;
+        let mut cursor: u64 = 0;
+        for h in &headers {
+            if h.htype == 3 && h.name.as_deref() == Some("CMT") {
+                copy_range(&mut src, cursor, h.start as u64 - cursor, &mut out)?;
+                cursor = h.data_end as u64;
+            }
+        }
+        copy_range(&mut src, cursor, end_start - cursor, &mut out)?;
+        if !bytes.is_empty() {
+            out.write_all(&rar5_service_header("CMT", bytes))?;
+        }
+        copy_range(&mut src, end_start, file_len - end_start, &mut out)?;
+        out.flush()
+    })();
+    match result {
+        Ok(()) => rename_preserving_mode(&tmp, path),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Rename a temp over its target, preserving the target's
+/// permissions and removing the temp on failure so no partial
+/// copy is left beside the archive.
+pub fn rename_preserving_mode(tmp: &Path, target: &Path) -> io::Result<()> {
+    let mode = fs::metadata(target).ok().map(|m| m.permissions());
+    match fs::rename(tmp, target) {
+        Ok(()) => {
+            if let Some(mode) = mode {
+                let _ = fs::set_permissions(target, mode);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(tmp);
+            Err(e)
+        }
+    }
+}
+
 /// ch: change archive parameters. Switches may come before the archive
 /// (parsed into env) or after it (parsed here): -rr[N], -qo[-], -k,
 /// -z[file], -sfx. At least one change is required.
@@ -20409,8 +21527,55 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             return Err(bad(&format!("unknown ch switch {a} (use -rr[N], -qo[-], -k, -z[file], -sfx)")));
         }
     }
+    // Prevalidate every requested change before the first
+    // mutation, so a refused combination never half-applies
+    // (comment set, then quick-open refused, and so on).
+    let comment_text = comment_text_from_env()?;
+    let want_rr = env::var("RUSTAR_RR").ok();
+    let want_qo = env::var("RUSTAR_QO").ok();
+    let want_lock = env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1");
+    let want_sfx = env::var("RUSTAR_SFX").is_ok_and(|v| v == "1");
+    if comment_text.is_none()
+        && want_rr.is_none()
+        && want_qo.is_none()
+        && !want_lock
+        && !want_sfx
+    {
+        return Err(bad("ch needs a change: -rr[N] recovery record, -qo[-] quick-open, -k lock, -z[file] comment, or -sfx convert"));
+    }
+    if let Some(pct) = &want_rr {
+        let pct: u32 = pct.parse().map_err(|_| bad("rr percent must be 0-1000"))?;
+        if pct > 1000 {
+            return Err(bad("rr percent must be 0-1000"));
+        }
+    }
+    if let Some(qo) = &want_qo {
+        if detect(archive)? != Format::Rar {
+            return Err(bad("-qo quick-open information is only supported for RAR archives"));
+        }
+        let service = rar5_service::service_info(archive);
+        if qo == "1" && service.is_rar5 && service.header_encrypted {
+            return Err(bad(
+                "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names; remove header encryption first, or use -qo- to remove quick-open",
+            ));
+        }
+    }
+    if want_sfx && !matches!(detect(archive)?, Format::Zip | Format::Rar) {
+        return Err(bad("s conversion is only supported for ZIP and RAR archives (the built-in stub extracts a ZIP or RAR payload)"));
+    }
+    if want_lock {
+        let service = rar5_service::service_info(archive);
+        if service.is_rar5 && service.header_encrypted {
+            return Err(bad(
+                "locking a header-encrypted archive is not supported",
+            ));
+        }
+    }
+    if comment_text.is_some() || want_rr.is_some() || want_qo.is_some() || want_sfx {
+        ensure_unlocked(archive)?;
+    }
     let mut changed = false;
-    if let Some(text) = comment_text_from_env()? {
+    if let Some(text) = comment_text {
         set_comment_dispatch(archive, &text)?;
         println!("comment set on {}", archive.display());
         changed = true;
@@ -20436,13 +21601,13 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
                     "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names; remove header encryption first, or use -qo- to remove quick-open",
                 ));
             }
-            let comment = get_comment(archive).ok().flatten();
+            let comment = get_comment_bytes(archive)?;
             let (tmp, tmp_file) = sibling_temp_file(archive)?;
             let result = (|| -> io::Result<()> {
                 decrypt_rar5_headers(archive, tmp_file)?;
-                if let Some(text) = &comment {
-                    if !text.is_empty() {
-                        rar_set_comment(&tmp, text)?;
+                if let Some(bytes) = &comment {
+                    if !bytes.is_empty() {
+                        splice_rar_comment_bytes(&tmp, bytes)?;
                     }
                 }
                 let prev_hp = env::var("RUSTAR_HP").ok();
@@ -20455,7 +21620,7 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
                 encrypted
             })();
             match result {
-                Ok(()) => fs::rename(&tmp, archive)?,
+                Ok(()) => rename_preserving_mode(&tmp, archive)?,
                 Err(e) => {
                     let _ = fs::remove_file(&tmp);
                     return Err(e);
@@ -21153,7 +22318,7 @@ fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
 /// comment is replaced by the caller and quick-open locators do
 /// not survive re-encryption). File data areas are copied as-is.
 /// Inverse of `encrypt_rar5_headers`.
-fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<()> {
+fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
     let pw = password().ok_or_else(|| {
         bad_password("headers are encrypted; modifying this archive needs the password (-p<password>)")
     })?;
@@ -21215,6 +22380,7 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<()> {
     let mut out = io::BufWriter::new(out_file);
     out.write_all(&sig)?;
     let mut pos = 8 + p as u64 + hsize as u64;
+    let mut qo_present = false;
     loop {
         if pos + 32 > file_len {
             return Err(bad("truncated header-encrypted archive"));
@@ -21270,8 +22436,29 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<()> {
             body: header[hp..body_end].to_vec(),
             data_off,
         };
+        // Any volume part is refused, including the last one:
+        // re-encryption cannot yet preserve volume number and
+        // end-header metadata, so editing one part would break
+        // the whole set.
+        if htype == 1 {
+            let mut mp = 0usize;
+            let main_flags = read_vint(&block.body, &mut mp).unwrap_or(0);
+            if main_flags & 0x0001 != 0 {
+                return Err(bad(
+                    "modifying a header-encrypted volume set is not supported",
+                ));
+            }
+        }
         let name = if htype == 3 { rar_block_name(&block) } else { None };
+        if name.as_deref() == Some("QO") {
+            qo_present = true;
+        }
         let drop_service = matches!(name.as_deref(), Some("CMT") | Some("QO"));
+        if drop_service && hflags & 0x0018 != 0 {
+            return Err(bad(
+                "modifying a header-encrypted volume set is not supported",
+            ));
+        }
         if htype == 5 {
             let mut ep = 0usize;
             let end_flags = read_vint(&block.body, &mut ep).unwrap_or(0);
@@ -21290,7 +22477,8 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<()> {
         }
         pos = data_off + data_size;
     }
-    out.flush()
+    out.flush()?;
+    Ok(qo_present)
 }
 
 /// Insert/replace the CMT service header before the end header.
@@ -21312,8 +22500,22 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
         // private temp, set the comment there, re-encrypt.
         let (tmp, tmp_file) = sibling_temp_file(path)?;
         let result = (|| -> io::Result<()> {
-            decrypt_rar5_headers(path, tmp_file)?;
+            let qo_present = decrypt_rar5_headers(path, tmp_file)?;
             rar_set_comment(&tmp, text)?;
+            if qo_present {
+                // Decryption dropped the QO block; regenerate it
+                // over the new bytes instead of silently losing
+                // quick-open by setting a comment.
+                rar5_service::rebuild(
+                    &tmp,
+                    &rar5_service::ServicePlan {
+                        qo: Some(true),
+                        rr: None,
+                        comment: None,
+                        lock: None,
+                    },
+                )?;
+            }
             let prev_hp = env::var("RUSTAR_HP").ok();
             env::set_var("RUSTAR_HP", "1");
             let encrypted = encrypt_rar5_headers(&tmp);
@@ -21324,7 +22526,7 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
             encrypted
         })();
         return match result {
-            Ok(()) => fs::rename(&tmp, path).map_err(io::Error::from),
+            Ok(()) => rename_preserving_mode(&tmp, path),
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
                 Err(e)
@@ -26801,6 +28003,77 @@ mod tests {
         let dry = relaunch_elevated(&["a".into(), "x.rar".into()], true);
         env::remove_var("RUSTAR_ELEVATE_DRY");
         assert!(dry.unwrap_err().to_string().contains("elevation required"));
+        // Outputs are the write side only: extract destination,
+        // convert/repair output, never the source operand.
+        assert_eq!(
+            elevation_outputs(&["x".into(), "a.rar".into(), "dest".into()]),
+            vec![PathBuf::from("dest")]
+        );
+        assert_eq!(
+            elevation_outputs(&["convert".into(), "a.rar".into(), "b.zip".into()]),
+            vec![PathBuf::from("b.zip")]
+        );
+        assert_eq!(
+            elevation_outputs(&["r".into(), "a.rar".into(), "fixed.rar".into()]),
+            vec![PathBuf::from("fixed.rar")]
+        );
+        assert!(elevation_outputs(&[
+            "x".into(),
+            "-so".into(),
+            "a.rar".into()
+        ])
+        .is_empty());
+        // Context escaping round-trips separators and newlines.
+        let raw = "a\\b\nc\rd=e";
+        assert_eq!(context_unescape(&context_escape(raw)), raw);
+        // Read-only output is its own preflight outcome, never
+        // an elevation prompt.
+        let dir = std::env::temp_dir().join(format!("rustrar-elev-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("arc.rar");
+        fs::write(&target, b"x").unwrap();
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).unwrap();
+        let args = vec![
+            "a".to_string(),
+            target.to_string_lossy().into_owned(),
+            "f.txt".into(),
+        ];
+        assert!(matches!(
+            elevation_preflight(&args),
+            ElevationPreflight::ReadOnly(_)
+        ));
+        // Declined cleanup removes only attempt-created files
+        // and reports pre-existing modification honestly.
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&target, perms).unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("keep.txt"), b"keep").unwrap();
+        let xargs = vec![
+            "x".to_string(),
+            "a.rar".into(),
+            dest.to_string_lossy().into_owned(),
+        ];
+        let snapshot = elevation_snapshot(&xargs);
+        fs::write(dest.join("partial.txt"), b"partial").unwrap();
+        fs::write(dest.join("keep.txt"), b"keep-longer").unwrap();
+        let (removed, modified) = elevation_cleanup(&snapshot, &xargs);
+        assert_eq!(removed, 1);
+        assert!(modified);
+        assert!(dest.join("keep.txt").exists());
+        assert!(!dest.join("partial.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+        // Repair output equal to input is refused untouched.
+        let dir = std::env::temp_dir().join(format!("rustrar-repair-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let arc = dir.join("a.zip");
+        fs::write(&arc, b"not a zip").unwrap();
+        assert!(repair(&arc, Some(&arc)).is_err());
+        assert_eq!(fs::read(&arc).unwrap(), b"not a zip");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Build one RAR4 volume file: signature, main header, one

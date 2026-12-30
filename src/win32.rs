@@ -1093,18 +1093,42 @@ fn err_box(owner: HWND, text: &str) {
         std::sync::atomic::AtomicBool::new(false);
     if crate::gui_should_offer_elevation(text)
         && !ELEVATION_OFFERED.swap(true, std::sync::atomic::Ordering::SeqCst)
-        && confirm(
+    {
+        if !confirm(
             owner,
             "Access to the destination folder was denied. It needs administrator rights.\n\nRestart RustRAR as administrator and try again?",
-        )
-    {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        match crate::relaunch_elevated(&args, false) {
-            Ok(_) => std::process::exit(0),
-            Err(e) => {
-                log_line(&format!("Error: {e}"));
-                msg_box(owner, &e.to_string(), "RustRAR", MB_OK | MB_ICONERROR);
-                return;
+        ) {
+            // Declining the offer does not consume it: a later
+            // privileged destination may still prompt.
+            ELEVATION_OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let mut args: Vec<String> = std::env::args().skip(1).collect();
+            if args.first().is_some_and(|a| a == crate::ELEVATED_RETRY_ARG) {
+                args.remove(0);
+                if args
+                    .first()
+                    .is_some_and(|a| a.starts_with(crate::ELEVATED_CONTEXT_PREFIX))
+                {
+                    args.remove(0);
+                }
+            }
+            // Wait for the elevated copy (hidden meanwhile) so
+            // its failure is reported here instead of exiting 0
+            // and masking it; its exit code becomes ours.
+            unsafe {
+                let _ = ShowWindow(owner, SW_HIDE);
+            }
+            match crate::relaunch_elevated(&args, true) {
+                Ok(code) => std::process::exit(code as i32),
+                Err(e) => {
+                    ELEVATION_OFFERED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    unsafe {
+                        let _ = ShowWindow(owner, SW_SHOWNORMAL);
+                    }
+                    log_line(&format!("Error: {e}"));
+                    msg_box(owner, &e.to_string(), "RustRAR", MB_OK | MB_ICONERROR);
+                    return;
+                }
             }
         }
     }
@@ -1274,6 +1298,7 @@ impl EnvGuard {
         EnvGuard { saved: Vec::new() }
     }
     fn set(&mut self, pairs: &[(&str, Option<&str>)]) {
+        crate::record_operation_env(pairs);
         for (k, v) in pairs {
             if !self.saved.iter().any(|(key, _)| key == k) {
                 self.saved.push((k.to_string(), std::env::var_os(k)));
@@ -1306,6 +1331,7 @@ struct PasswordGuard {
 impl PasswordGuard {
     fn new(password: Option<String>) -> Self {
         let previous = crate::password();
+        crate::record_operation_password(password.as_deref());
         crate::set_password(password);
         // Scrub any inherited env password so children/core fallback
         // cannot resurrect it; the store is authoritative.

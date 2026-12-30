@@ -1153,6 +1153,26 @@ pub fn qo_entries(path: &Path) -> Option<Vec<QoEntry>> {
         return None;
     }
     let cached = parse_qo_data(&data, qo_pos)?;
+    // A subset or stale QO record must not produce a partial
+    // or wrong listing: every file/service block in the scan
+    // (except QO/RR themselves) must be cached at its true
+    // position with byte-identical header bytes.
+    for b in &s.blocks {
+        if b.htype != 2 && b.htype != 3 {
+            continue;
+        }
+        if matches!(b.name.as_deref(), Some("QO") | Some("RR")) {
+            continue;
+        }
+        let Some((_, header)) = cached.iter().find(|(pos, _)| *pos == b.start) else {
+            return None;
+        };
+        let mut actual = vec![0u8; (b.header_end - b.start) as usize];
+        read_exact_at(&mut f, b.start, &mut actual).ok()?;
+        if actual != *header {
+            return None;
+        }
+    }
     let mut entries = Vec::new();
     for (_, header) in &cached {
         match decode_cached_header(header)? {
@@ -1416,10 +1436,15 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
         let mut cached: Vec<(u64, Vec<u8>)> = Vec::new();
         if let Some(block) = &comment_block {
             if want_qo {
-                let header_len = block.len() - match &plan.comment {
-                    Some(Some(text)) => text.len(),
-                    _ => 0,
-                };
+                // The comment data may be compressed, so the
+                // header length comes from the block itself
+                // (CRC + size vint + header), never from
+                // subtracting the plain text length.
+                let mut p = 4usize;
+                let header_len = vint(block, &mut p)
+                    .map(|hsize| p + hsize as usize)
+                    .filter(|&n| n <= block.len())
+                    .unwrap_or(block.len());
                 cached.push((cursor, block[..header_len].to_vec()));
             }
             cursor += block.len() as u64;
@@ -1530,7 +1555,7 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
     })();
     match result {
         Ok(outcome) => {
-            fs::rename(&tmp, path)?;
+            crate::rename_preserving_mode(&tmp, path)?;
             Ok(outcome)
         }
         Err(e) => {

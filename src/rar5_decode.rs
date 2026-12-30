@@ -1162,6 +1162,9 @@ pub struct Archive {
     /// Archive comment from a CMT service block, when seen while
     /// iterating. Iteration must reach the block to populate it.
     pub comment: Option<String>,
+    /// Raw comment bytes, byte-exact for restore paths that
+    /// must not rewrite a non-UTF8 comment lossily.
+    pub comment_bytes: Option<Vec<u8>>,
     finished: bool,
     /// Solid-chain decoder state (window, repeat distances,
     /// tables). Reset before any non-solid entry.
@@ -1227,6 +1230,7 @@ impl Archive {
             header_encrypted: false,
             archive_flags: 0,
             comment: None,
+            comment_bytes: None,
             finished: false,
             state: DecodeState::default(),
             pending: None,
@@ -1330,6 +1334,7 @@ impl Archive {
                             let data = self.read_service_data(&entry)?;
                             self.comment =
                                 Some(String::from_utf8_lossy(&data).into_owned());
+                            self.comment_bytes = Some(data);
                         }
                         continue;
                     }
@@ -1621,6 +1626,7 @@ impl Archive {
                                 self.comment = Some(
                                     String::from_utf8_lossy(&data).into_owned(),
                                 );
+                                self.comment_bytes = Some(data);
                             }
                             need_advance = false;
                             break;
@@ -1629,6 +1635,7 @@ impl Archive {
                             let data = self.read_service_data(&svc)?;
                             self.comment =
                                 Some(String::from_utf8_lossy(&data).into_owned());
+                            self.comment_bytes = Some(data);
                         }
                     }
                     _ if block.hflags & 0x0004 != 0
@@ -1690,12 +1697,14 @@ impl Archive {
                                     self.comment = Some(
                                         String::from_utf8_lossy(&data).into_owned(),
                                     );
+                                    self.comment_bytes = Some(data);
                                 }
                             } else if cand.name_bytes == b"CMT" {
                                 let data = self.read_service_data(&cand)?;
                                 self.comment = Some(
                                     String::from_utf8_lossy(&data).into_owned(),
                                 );
+                                self.comment_bytes = Some(data);
                             }
                             continue;
                         }
