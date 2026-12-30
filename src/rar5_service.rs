@@ -1482,6 +1482,152 @@ struct RrRecord {
     piece_len: usize,
     sector_crcs: Vec<u64>,
     parity_pos: u64, // file position of the parity piece
+    archive_id: u64,
+}
+
+/// Where the RR block is, as far as it can be trusted. When the
+/// RR header itself is damaged, `block.header_end` is the first
+/// parity record (found via the main-header locator plus the
+/// record mark), `block.data_end` is the file end (the claimed
+/// data size is untrusted), `percent` is a best-effort parse that
+/// must be validated against the record geometry, and
+/// `header_trusted` is false.
+struct RrLocation {
+    block: Block,
+    percent: u32,
+    header_trusted: bool,
+}
+
+/// True when the block header bytes at `block.start` carry a
+/// valid header CRC32.
+fn header_crc_ok(f: &mut File, block: &Block) -> bool {
+    if block.header_end <= block.start || block.header_end - block.start > 2 * 1024 * 1024 {
+        return false;
+    }
+    let mut hdr = vec![0u8; (block.header_end - block.start) as usize];
+    read_exact_at(f, block.start, &mut hdr).is_ok()
+        && hdr.len() >= 5
+        && crc32(&hdr[4..]) == u32::from_le_bytes(hdr[..4].try_into().unwrap())
+}
+
+/// First `{RB}` record mark in `[from, bound)`, streamed.
+fn find_record_mark(f: &mut File, from: u64, bound: u64) -> Option<u64> {
+    if from >= bound {
+        return None;
+    }
+    let mut pos = from;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut carry_start = from;
+    while pos < bound {
+        let want = ((bound - pos).min(256 * 1024)) as usize;
+        let mut buf = vec![0u8; want];
+        read_exact_at(f, pos, &mut buf).ok()?;
+        let mut window = carry;
+        window.extend_from_slice(&buf);
+        if let Some(i) = window.windows(4).position(|w| w == b"{RB}") {
+            return Some(carry_start + i as u64);
+        }
+        let keep = window.len().min(3);
+        carry = window[window.len() - keep..].to_vec();
+        carry_start = pos + want as u64 - keep as u64;
+        pos += want as u64;
+    }
+    None
+}
+
+/// True when a plausible first parity record starts at `at`:
+/// mark present and geometry consistent with an RR block at
+/// `rr_start`. Guards the mark search against a `{RB}` byte
+/// sequence that happens to occur inside a damaged RR header.
+fn record_plausible(f: &mut File, at: u64, rr_start: u64) -> bool {
+    let mut head = [0u8; 72];
+    if read_exact_at(f, at, &mut head).is_err() || &head[0..4] != b"{RB}" {
+        return false;
+    }
+    let header_size = u32::from_le_bytes(head[16..20].try_into().unwrap()) as u64;
+    let protected = u64::from_le_bytes(head[34..42].try_into().unwrap());
+    let sector_size = u64::from_le_bytes(head[42..50].try_into().unwrap());
+    let nd = u16::from_le_bytes(head[58..60].try_into().unwrap()) as u64;
+    protected == rr_start
+        && (1..=200).contains(&nd)
+        && header_size == 72 + 8 * nd
+        && sector_size > 0
+}
+
+/// Percent that reproduces this layout's parity count. A parsed
+/// percent that already matches the geometry is kept (the flip
+/// was elsewhere in the header); otherwise the smallest matching
+/// percent is derived from nd/np. When nd is 100 or 200 the match
+/// is unique, so a flipped percent byte is recovered exactly.
+fn percent_for_layout(layout: &RrLayout, parsed: u32) -> u32 {
+    let matches = |p: u32| ((layout.nd as u64 * p as u64) / 100).max(1) as usize == layout.np;
+    if (1..=1000).contains(&parsed) && matches(parsed) {
+        return parsed;
+    }
+    (1..=1000).find(|&p| matches(p)).unwrap_or_else(|| {
+        ((layout.np as u64 * 100) / layout.nd.max(1) as u64).max(1) as u32
+    })
+}
+
+fn random_archive_id() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes)
+    } else {
+        0
+    }
+}
+
+/// Append a regenerated RR block to `tmp`, whose first
+/// `protected_len` bytes are the (repaired) protected region.
+/// Only the RR block is regenerated, in place at its original
+/// offset, with the original percent and archive id: the main
+/// header, quick-open block and file blocks in the protected
+/// region stay byte-verbatim, so their locator offsets remain
+/// true and a RustRAR-created archive comes back byte-identical.
+/// (Regenerating via a whole-archive rebuild instead rewrote the
+/// main header/QO, randomized the archive id, and could not even
+/// scan an output whose copied RR header was the damaged part.)
+/// The original suffix at `suffix_start` (end header plus any
+/// trailing bytes) is copied verbatim when it still starts with
+/// a valid end header; otherwise a fresh end header is written.
+fn append_regenerated_rr(
+    tmp: &Path,
+    src_path: &Path,
+    protected_len: u64,
+    layout: &RrLayout,
+    percent: u32,
+    archive_id: u64,
+    suffix_start: u64,
+) -> io::Result<()> {
+    let src_len = fs::metadata(src_path)?.len();
+    let copy_suffix = suffix_start < src_len && {
+        let mut src = File::open(src_path)?;
+        read_block_at(&mut src, suffix_start, src_len)
+            .is_some_and(|b| b.htype == 5 && header_crc_ok(&mut src, &b))
+    };
+    let mut out = fs::OpenOptions::new().write(true).open(tmp)?;
+    out.set_len(protected_len)?;
+    out.seek(SeekFrom::Start(protected_len))?;
+    let mut out = io::BufWriter::new(out);
+    out.write_all(&rr_header(percent, layout.data_len()))?;
+    out.flush()?;
+    // Parity over the protected bytes just verified in `tmp`.
+    let mut written = File::open(tmp)?;
+    write_rr_data(&mut written, layout, archive_id, &mut out)?;
+    if copy_suffix {
+        let mut src = File::open(src_path)?;
+        src.seek(SeekFrom::Start(suffix_start))?;
+        crate::copy_cancel(
+            &mut Read::by_ref(&mut src).take(src_len - suffix_start),
+            &mut out,
+        )?;
+    } else {
+        let mut end_body = Vec::new();
+        crate::write_vint(&mut end_body, 0);
+        out.write_all(&crate::rar5_block(5, 0, None, None, &end_body))?;
+    }
+    out.flush()
 }
 
 /// Try to repair `path` from its native RR block, writing the
@@ -1495,45 +1641,84 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
     // locator when possible, else by scanning for the RR header
     // name pattern is unreliable; a failed scan with no locator
     // means salvage is the honest fallback.
-    let (rr_block, percent) = match locate_rr(path) {
+    let location = match locate_rr(path) {
         Some(v) => v,
         None => return Ok(None),
     };
+    let rr_block = location.block;
+    let parsed_percent = location.percent;
+    let header_trusted = location.header_trusted;
     let mut f = File::open(path)?;
     let file_len = f.metadata()?.len();
-    let data_len = rr_block.data_end - rr_block.header_end;
-    if rr_block.header_end > file_len || data_len == 0 {
+    if rr_block.header_end > file_len || rr_block.data_end <= rr_block.header_end {
         return Ok(None);
     }
+    let records_start = rr_block.header_end;
+    // A damaged RR header's claimed data size cannot bound the
+    // record scan; the layout learned from surviving records
+    // gives the true record area end instead.
+    let bound = if header_trusted {
+        rr_block.data_end.min(file_len)
+    } else {
+        file_len
+    };
     // Parse records. Records whose own CRC-64 fails are dropped:
-    // a partially damaged recovery record stays usable.
+    // a partially damaged recovery record stays usable. A record
+    // whose mark or size fields are the damaged part must not
+    // hide the records after it, so implausible records resync
+    // to the next record mark instead of ending the scan.
     let mut records: Vec<RrRecord> = Vec::new();
     let mut dropped_records = 0usize;
     let mut layout: Option<RrLayout> = None;
-    let mut pos = rr_block.header_end;
-    let data_end = rr_block.data_end.min(file_len);
-    while pos + 72 <= data_end {
+    let mut pos = records_start;
+    while pos + 72 <= bound {
+        if layout.is_some_and(|l| pos >= records_start + l.data_len()) {
+            break;
+        }
         let mut head = [0u8; 72];
         if read_exact_at(&mut f, pos, &mut head).is_err() {
             break;
         }
         if &head[0..4] != b"{RB}" {
-            break;
+            dropped_records += 1;
+            match find_record_mark(&mut f, pos + 1, bound) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
         }
         let record_size = u32::from_le_bytes(head[12..16].try_into().unwrap()) as u64;
         let header_size = u32::from_le_bytes(head[16..20].try_into().unwrap()) as u64;
-        if record_size < header_size || header_size < 72 || pos + record_size > data_end {
-            break;
-        }
         let nd = u16::from_le_bytes(head[58..60].try_into().unwrap()) as usize;
         let np = u16::from_le_bytes(head[60..62].try_into().unwrap()) as usize;
         let index = u16::from_le_bytes(head[62..64].try_into().unwrap()) as usize;
-        if nd == 0 || nd > 200 || np == 0 || index >= np || header_size != 72 + 8 * nd as u64 {
-            break;
-        }
         let protected = u64::from_le_bytes(head[34..42].try_into().unwrap());
         let sector_size = u64::from_le_bytes(head[42..50].try_into().unwrap());
         let offset = u64::from_le_bytes(head[22..30].try_into().unwrap());
+        let piece_len = record_size.wrapping_sub(header_size);
+        if record_size < header_size
+            || header_size < 72
+            || pos + record_size > bound
+            || nd == 0
+            || nd > 200
+            || np == 0
+            || index >= np
+            || header_size != 72 + 8 * nd as u64
+            || sector_size == 0
+            || offset >= sector_size
+            || piece_len != (sector_size - offset).min(65536)
+        {
+            dropped_records += 1;
+            match find_record_mark(&mut f, pos + 4, bound) {
+                Some(next) => {
+                    pos = next;
+                    continue;
+                }
+                None => break,
+            }
+        }
         // Verify record CRC-64 over header tail + parity piece,
         // streamed.
         let stored_crc = u64::from_le_bytes(head[4..12].try_into().unwrap());
@@ -1559,12 +1744,22 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
                 .chunks_exact(8)
                 .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                 .collect();
+            if protected == 0
+                || (nd as u64 - 1) * sector_size >= protected
+                || protected > nd as u64 * sector_size
+            {
+                return Err(bad(
+                    "recovery record is inconsistent (sector geometry does not cover the protected length); cannot repair from it",
+                ));
+            }
+            let mut id_bytes = [0u8; 8];
+            read_exact_at(&mut f, pos + header_size - 8, &mut id_bytes)?;
             let this = RrLayout {
                 protected,
                 nd,
                 sector_size,
                 np,
-                percent,
+                percent: parsed_percent,
             };
             match layout {
                 None => layout = Some(this),
@@ -1582,15 +1777,31 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
                 piece_len: (record_size - header_size) as usize,
                 sector_crcs,
                 parity_pos: pos + header_size,
+                archive_id: u64::from_le_bytes(id_bytes),
             });
         } else {
             dropped_records += 1;
         }
         pos += record_size;
     }
-    if pos < data_end || data_end < rr_block.data_end {
-        // Malformed/truncated tail: at least one record is gone.
-        dropped_records += 1;
+    if let Some(l) = layout {
+        // Records the scan never reached (truncated tail, resync
+        // past a damaged size field) are dropped too, even when
+        // no individual record was seen failing.
+        let expected = l.np * l.pieces_per_sector() as usize;
+        let mut seen = std::collections::HashSet::new();
+        for r in &records {
+            seen.insert((r.parity_index, r.offset));
+        }
+        if seen.len() < expected {
+            dropped_records = dropped_records.max(expected - seen.len());
+        }
+    }
+    if !header_trusted {
+        // The flip was in the RR header itself: the block must be
+        // regenerated and the repair never reported "intact",
+        // even when every parity record survived.
+        dropped_records = dropped_records.max(1);
     }
     let Some(layout) = layout else {
         // Every parity record is damaged (e.g. the flip landed in
@@ -1599,9 +1810,30 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
         // honest repair is a copy with a regenerated RR block,
         // not salvage-to-ZIP and not "intact clean copy" carrying
         // the damaged record. If they do not test clean, salvage.
-        if percent == 0 || rr_block.start == 0 || rr_block.start > file_len {
+        // This needs a trusted percent to derive the layout; with
+        // the header damaged too there is nothing left to derive
+        // it from, so salvage is the honest fallback.
+        if !header_trusted
+            || !(1..=1000).contains(&parsed_percent)
+            || rr_block.start == 0
+            || rr_block.start > file_len
+        {
             return Ok(None);
         }
+        let percent = parsed_percent;
+        let layout = RrLayout::new(rr_block.start, percent)?;
+        // The archive id still sits in the damaged first record's
+        // header tail unless the flip landed in it; preserving it
+        // keeps the regenerated block byte-identical.
+        let archive_id = {
+            let at = records_start + layout.header_size() - 8;
+            let mut id_bytes = [0u8; 8];
+            if at + 8 <= file_len && read_exact_at(&mut f, at, &mut id_bytes).is_ok() {
+                u64::from_le_bytes(id_bytes)
+            } else {
+                random_archive_id()
+            }
+        };
         let (tmp, tmp_file) = sibling_temp_file(out_path)?;
         let write = (|| -> io::Result<()> {
             let mut out = io::BufWriter::new(tmp_file);
@@ -1623,11 +1855,23 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             let _ = fs::remove_file(&tmp);
             return Ok(None);
         }
+        // Regenerate only the RR block over the verified
+        // protected bytes (the placeholder end header written
+        // for the test is truncated away first).
+        let append = append_regenerated_rr(
+            &tmp,
+            path,
+            rr_block.start,
+            &layout,
+            percent,
+            archive_id,
+            records_start + layout.data_len(),
+        );
+        if let Err(e) = append {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         fs::rename(&tmp, out_path)?;
-        rebuild(
-            out_path,
-            &ServicePlan { qo: None, rr: Some(Some(percent)), comment: None, lock: None },
-        )?;
         return Ok(Some(RepairOutcome {
             repaired_ranges: 1,
             damaged_sectors: 0,
@@ -1644,25 +1888,23 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             "recovery record does not match this archive (protected length differs); it was probably edited after protecting",
         ));
     }
-    // A flip in the RR header itself (bad header CRC, or a percent
-    // that no longer matches the record geometry) is damage too:
-    // count it dropped so the output RR block is regenerated and
-    // the repair is never reported "intact".
-    {
-        let mut hdr = vec![0u8; (rr_block.header_end - rr_block.start) as usize];
-        if read_exact_at(&mut f, rr_block.start, &mut hdr).is_err()
-            || hdr.len() < 5
-            || crc32(&hdr[4..]) != u32::from_le_bytes(hdr[..4].try_into().unwrap())
-        {
-            dropped_records += 1;
-        }
-        if percent > 0 {
-            let expect_np = ((layout.nd as u64 * percent as u64) / 100).max(1) as usize;
-            if expect_np != layout.np {
-                dropped_records += 1;
-            }
-        }
-    }
+    // Percent for the regenerated block: the header's own when
+    // the header is trusted, otherwise validated against (or
+    // derived from) the surviving record geometry, since the
+    // flip may have been the percent byte itself. The archive
+    // id comes from a surviving record. Both are preserved so
+    // regeneration reproduces the original block byte-exactly
+    // instead of minting a fresh one.
+    let percent = if header_trusted && (1..=1000).contains(&parsed_percent) {
+        parsed_percent
+    } else {
+        percent_for_layout(&layout, parsed_percent)
+    };
+    let archive_id = records
+        .first()
+        .map(|r| r.archive_id)
+        .unwrap_or_else(random_archive_id);
+    let suffix_start = records_start + layout.data_len();
     // Group records by piece offset; repair range by range.
     let mut offsets: Vec<u64> = records.iter().map(|r| r.offset).collect();
     offsets.sort_unstable();
@@ -1818,21 +2060,36 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
         }
         patch.flush()?;
         drop(patch);
-        // Append the RR block and end header from the original so
-        // the repaired archive keeps its recovery record.
-        let mut out = fs::OpenOptions::new().append(true).open(&tmp)?;
-        let mut src = File::open(path)?;
-        if rr_block.data_end <= file_len {
+        if dropped_records == 0 && header_trusted && rr_block.data_end <= file_len {
+            // RR block intact: copy it and everything after it
+            // (end header, trailing bytes) verbatim, so the
+            // repaired archive keeps its exact recovery record.
+            let mut out = fs::OpenOptions::new().append(true).open(&tmp)?;
+            let mut src = File::open(path)?;
             src.seek(SeekFrom::Start(rr_block.start))?;
             crate::copy_cancel(
-                &mut Read::by_ref(&mut src).take(rr_block.data_end - rr_block.start),
+                &mut Read::by_ref(&mut src).take(file_len - rr_block.start),
                 &mut out,
             )?;
+            out.flush()?;
+        } else {
+            // Damage was in the RR block itself: regenerate only
+            // that block over the repaired protected bytes. The
+            // damaged block is never copied into the output, so
+            // there is no later rebuild that has to scan past it
+            // (the old copy-then-rebuild flow failed exactly
+            // there when the RR header was the damaged part, and
+            // randomized the archive id when it did succeed).
+            append_regenerated_rr(
+                &tmp,
+                path,
+                layout.protected,
+                &layout,
+                percent,
+                archive_id,
+                suffix_start,
+            )?;
         }
-        let mut end_body = Vec::new();
-        crate::write_vint(&mut end_body, 0);
-        out.write_all(&crate::rar5_block(5, 0, None, None, &end_body))?;
-        out.flush()?;
         Ok(RepairOutcome {
             repaired_ranges,
             damaged_sectors,
@@ -1844,20 +2101,6 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
     match result {
         Ok(outcome) => {
             fs::rename(&tmp, out_path)?;
-            if outcome.dropped_records > 0 && percent > 0 {
-                // The copied RR block contains the damaged
-                // record(s); regenerate it over the repaired
-                // bytes so the output is actually clean.
-                rebuild(
-                    out_path,
-                    &ServicePlan {
-                        qo: None,
-                        rr: Some(Some(percent)),
-                        comment: None,
-                        lock: None,
-                    },
-                )?;
-            }
             Ok(Some(outcome))
         }
         Err(e) => {
@@ -1907,18 +2150,20 @@ fn gf16_invert(matrix: &mut [Vec<u16>]) -> Option<Vec<Vec<u16>>> {
 }
 
 /// Locate the RR block: full scan first; when the scan fails on
-/// damage, fall back to the main-header locator offset and parse
-/// just that header.
-fn locate_rr(path: &Path) -> Option<(Block, u32)> {
+/// damage, fall back to the main-header locator offset. The RR
+/// header at that offset may itself be the damaged part (bad
+/// CRC, flipped name/type/sizes/percent), so a header that does
+/// not parse cleanly is not fatal: the parity records right
+/// after it are found by their mark and the header is treated
+/// as untrusted, to be regenerated rather than copied.
+fn locate_rr(path: &Path) -> Option<RrLocation> {
     if let Ok(s) = scan(path) {
-        if let Some(b) = s
+        let percent = s.info.rr_percent.unwrap_or(0);
+        return s
             .blocks
             .into_iter()
             .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
-        {
-            return Some((b, s.info.rr_percent.unwrap_or(0)));
-        }
-        return None;
+            .map(|block| RrLocation { block, percent, header_trusted: true });
     }
     // Damaged archive: read signature + main header manually.
     let mut f = File::open(path).ok()?;
@@ -1949,18 +2194,74 @@ fn locate_rr(path: &Path) -> Option<(Block, u32)> {
     if rr_offset == 0 {
         return None;
     }
-    let rr = read_block_at(&mut f, 8 + rr_offset, file_len)?;
-    if rr.htype != 3 || rr.name.as_deref() != Some("RR") {
+    let rr_start = 8 + rr_offset;
+    if rr_start >= file_len {
         return None;
     }
-    let mut percent = 0u32;
-    for (rec_type, rec_body) in extra_records(&rr.extra) {
-        if rec_type == 7 {
-            let mut rp = 0usize;
-            percent = vint(rec_body, &mut rp).unwrap_or(0) as u32;
+    let parsed = read_block_at(&mut f, rr_start, file_len);
+    let (percent, header_trusted, parsed_header_end, parsed_data_end) = match &parsed {
+        Some(b) => {
+            let mut percent = 0u32;
+            for (rec_type, rec_body) in extra_records(&b.extra) {
+                if rec_type == 7 {
+                    let mut rp = 0usize;
+                    percent = vint(rec_body, &mut rp).unwrap_or(0) as u32;
+                }
+            }
+            let trusted = b.htype == 3
+                && b.name.as_deref() == Some("RR")
+                && header_crc_ok(&mut f, b);
+            (percent, trusted, b.header_end, b.data_end)
         }
-    }
-    Some((rr, percent))
+        None => (0, false, rr_start, file_len),
+    };
+    // Records start right after the RR header. Prefer the parsed
+    // header end when a record mark actually sits there (flips
+    // in the CRC/name/percent/data-size leave it correct); when
+    // the size fields themselves are damaged, search for the
+    // first record mark near the locator offset instead. An RR
+    // header is a few dozen bytes, so the search stays local.
+    let records_start = if header_trusted || record_plausible(&mut f, parsed_header_end, rr_start)
+    {
+        // Trusted header: records start at its end even when the
+        // first record's mark is the damaged part. Untrusted
+        // header with a plausible record at the parsed end: the
+        // size fields survived, only e.g. CRC/name/percent did
+        // not.
+        parsed_header_end
+    } else {
+        let bound = (rr_start + 256).min(file_len);
+        let mut search_from = rr_start;
+        let mut first_mark = None;
+        loop {
+            match find_record_mark(&mut f, search_from, bound) {
+                Some(at) => {
+                    if first_mark.is_none() {
+                        first_mark = Some(at);
+                    }
+                    if record_plausible(&mut f, at, rr_start) {
+                        break at;
+                    }
+                    search_from = at + 1;
+                }
+                None => break first_mark?,
+            }
+        }
+    };
+    Some(RrLocation {
+        block: Block {
+            start: rr_start,
+            header_end: records_start,
+            data_end: if header_trusted { parsed_data_end } else { file_len },
+            htype: 3,
+            hflags: 0,
+            name: Some("RR".to_string()),
+            extra: Vec::new(),
+            body: Vec::new(),
+        },
+        percent,
+        header_trusted,
+    })
 }
 
 fn read_block_at(f: &mut File, pos: u64, file_len: u64) -> Option<Block> {
@@ -2176,6 +2477,7 @@ mod tests {
         let outcome = repair_rr(&path, &repaired2).unwrap().expect("rr parity repair");
         assert!(outcome.dropped_records > 0, "{outcome:?}");
         assert_eq!(outcome.damaged_sectors, 0);
+        assert_eq!(fs::read(&repaired2).unwrap(), intact);
         crate::test(&repaired2).unwrap();
         // The regenerated record now verifies fully intact.
         let repaired3 = dir.join("fixed3.rar");
@@ -2203,6 +2505,137 @@ mod tests {
         let info = service_info(&path);
         assert!(!info.qo_present && info.qo_offset == 0);
         assert!(qo_entries(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rr_self_repair_every_rr_region_byte_identical() {
+        // A flip inside the RR block itself (header or data) must
+        // repair to the exact original archive: the protected
+        // bytes, percent and archive id all survive somewhere in
+        // the block, so regeneration has no excuse to differ.
+        // nd=100 at 10% gives np=10 and a percent that is uniquely
+        // derivable from the record geometry, which is what makes
+        // even a flipped percent byte recoverable byte-exactly.
+        let dir = crate::unique_temp_dir("rustrar-rr-self-repair-test").unwrap();
+        let payload: Vec<u8> =
+            (0..101_500u32).map(|i| ((i * 31 + i / 7) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "a.rar", &payload);
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(true),
+                rr: Some(Some(10)),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        let intact = fs::read(&path).unwrap();
+        let s = scan(&path).unwrap();
+        let rr = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
+            .unwrap();
+        let (rr_start, records_start, rr_end) =
+            (rr.start as usize, rr.header_end as usize, rr.data_end as usize);
+        let nd = u16::from_le_bytes(
+            intact[records_start + 58..records_start + 60].try_into().unwrap(),
+        );
+        assert_eq!(nd, 100);
+        let name_at = intact[rr_start + 10..records_start]
+            .windows(2)
+            .position(|w| w == b"RR")
+            .unwrap()
+            + rr_start
+            + 10;
+        let mut offsets = vec![
+            rr_start,              // RR header CRC
+            rr_start + 4,          // RR header size
+            rr_start + 5,          // RR header type
+            rr_start + 6,          // RR header flags
+            rr_start + 7,          // RR header extra size
+            rr_start + 8,          // RR header data size
+            name_at,               // RR name
+            records_start - 1,     // recovery percent
+            records_start,         // {RB} mark
+            records_start + 4,     // record CRC-64
+            records_start + 12,    // record size
+            records_start + 16,    // record header size
+            records_start + 22,    // piece offset
+            records_start + 34,    // protected length
+            records_start + 42,    // sector size
+            records_start + 58,    // data sector count
+            records_start + 60,    // parity sector count
+            records_start + 62,    // parity index
+            records_start + 64,    // sector CRCs
+            records_start + 856,   // archive id (64 + 8*100 - 8)
+            records_start + 872,   // parity piece (72 + 8*100)
+            rr_end - 1,            // last parity byte
+        ];
+        offsets.sort_unstable();
+        offsets.dedup();
+        for at in offsets {
+            let mut damaged = intact.clone();
+            damaged[at] ^= 0xff;
+            fs::write(&path, &damaged).unwrap();
+            let repaired = dir.join("fixed.rar");
+            let outcome = repair_rr(&path, &repaired)
+                .unwrap()
+                .unwrap_or_else(|| panic!("no RR repair for flip at {at}"));
+            assert!(outcome.dropped_records > 0, "flip at {at}: {outcome:?}");
+            assert_eq!(outcome.damaged_sectors, 0, "flip at {at}");
+            assert_eq!(
+                fs::read(&repaired).unwrap(),
+                intact,
+                "flip at {at} not byte-identical"
+            );
+            crate::test(&repaired).unwrap();
+        }
+        // Small archive with a single parity record: the whole
+        // record is dropped, so repair must regenerate it from
+        // the verified protected bytes (preserving the archive
+        // id still sitting in the damaged record header).
+        let payload: Vec<u8> =
+            (0..2_000u32).map(|i| ((i * 17 + i / 5) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "small.rar", &payload);
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(false),
+                rr: Some(Some(5)),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        let intact = fs::read(&path).unwrap();
+        let s = scan(&path).unwrap();
+        let rr = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
+            .unwrap();
+        let (rr_start, records_start, rr_end) =
+            (rr.start as usize, rr.header_end as usize, rr.data_end as usize);
+        for at in [rr_start, records_start, records_start + 80, rr_end - 1] {
+            let mut damaged = intact.clone();
+            damaged[at] ^= 0xff;
+            fs::write(&path, &damaged).unwrap();
+            let repaired = dir.join("small-fixed.rar");
+            let outcome = repair_rr(&path, &repaired)
+                .unwrap()
+                .unwrap_or_else(|| panic!("no RR repair for small flip at {at}"));
+            assert!(outcome.dropped_records > 0, "small flip at {at}: {outcome:?}");
+            assert_eq!(outcome.damaged_sectors, 0, "small flip at {at}");
+            assert_eq!(
+                fs::read(&repaired).unwrap(),
+                intact,
+                "small flip at {at} not byte-identical"
+            );
+            crate::test(&repaired).unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

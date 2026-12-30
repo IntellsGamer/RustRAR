@@ -241,97 +241,25 @@ jobs:
           foreach ($f in 'rustrar.exe', 'rustrar-sfx.exe', 'RustRARExt.dll', 'Uninstall.exe') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "installed $f missing in $dir" }
           }
-          if (-not (Test-Path 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell\RustRAR.Open')) {
-            throw 'context menu verb RustRAR.Open missing'
+          # Registration shape: one CLSID handler, no shell verbs.
+          $clsid = '{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}'
+          foreach ($base in '*', 'Folder', 'lnkfile') {
+            $k = "HKLM:\Software\Classes\$base\shellex\ContextMenuHandlers\RustRAR"
+            $v = (Get-ItemProperty -LiteralPath $k -ErrorAction Stop).'(default)'
+            if ($v -ne $clsid) { throw "handler $base = $v" }
+          }
+          if (Test-Path -LiteralPath 'HKLM:\Software\Classes\*\shell\RustRAR') {
+            throw 'registry shell verb RustRAR present'
+          }
+          $zipDefault = (Get-ItemProperty 'HKLM:\Software\Classes\.zip').'(default)'
+          if ($zipDefault -ne 'RustRAR.ZIP') { throw ".zip default = $zipDefault" }
+          foreach ($f in 'rarnew.dat', 'zipnew.dat') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "installed $f missing" }
           }
           $p = Start-Process (Join-Path $dir 'rustrar.exe') -ArgumentList '--version' -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { throw 'installed rustrar.exe --version failed' }
-          # COM probe: instantiate the ExplorerCommand handler exactly
-          # like Explorer does on right-click. LoadLibrary alone never
-          # caught a menu-open crash.
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          [ComImport, Guid("a08ce4d0-fa25-44ab-b57c-c7b1c323e0b9"),
-           InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-          public interface IExplorerCommand {
-            [PreserveSig] int GetTitle(IntPtr psi, out IntPtr name);
-            [PreserveSig] int GetIcon(IntPtr psi, out IntPtr icon);
-            [PreserveSig] int GetToolTip(IntPtr psi, out IntPtr tip);
-            [PreserveSig] int GetCanonicalName(out Guid name);
-            [PreserveSig] int GetState(IntPtr psi, int slow, out uint state);
-            [PreserveSig] int Invoke(IntPtr psi, IntPtr pbc);
-            [PreserveSig] int GetFlags(out uint flags);
-            [PreserveSig] int EnumSubCommands(out IntPtr e);
-          }
-          [ComImport, Guid("a88826f8-186f-4987-aade-ea0cef8fbfe8"),
-           InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-          public interface IEnumExplorerCommand {
-            // out IntPtr, not IntPtr[]: .NET marshals arrays to COM
-            // as SAFEARRAY by default, and the DLL writing the
-            // command pointer into the SAFEARRAY header AVs.
-            [PreserveSig] int Next(uint celt, out IntPtr elt, out uint fetched);
-            [PreserveSig] int Skip(uint celt);
-            [PreserveSig] int Reset();
-            [PreserveSig] int Clone(out IntPtr e);
-          }
-          public static class ComProbe {
-            public static string Run() {
-              string result = null;
-              var th = new System.Threading.Thread(() => {
-                try { result = RunSta(); }
-                catch (Exception ex) { result = "EX " + ex.Message; }
-              });
-              th.SetApartmentState(System.Threading.ApartmentState.STA);
-              th.Start(); th.Join();
-              return result;
-            }
-            [DllImport("ole32.dll")]
-            static extern int CoCreateInstance(ref Guid clsid, IntPtr outer,
-              uint ctx, ref Guid iid, out IntPtr ppv);
-            static string RunSta() {
-              var clsid = new Guid("b7e1c4a2-5d3f-4a9b-8e6c-1f2d3a4b5c6d");
-              var iid = new Guid("a08ce4d0-fa25-44ab-b57c-c7b1c323e0b9");
-              IntPtr ppv;
-              int chr = CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out ppv);
-              if (chr != 0) return "CoCreate hr=0x" + chr.ToString("X8");
-              var root = (IExplorerCommand)Marshal.GetObjectForIUnknown(ppv);
-              IntPtr title; int hr = root.GetTitle(IntPtr.Zero, out title);
-              if (hr != 0) return "GetTitle hr=" + hr;
-              string s = Marshal.PtrToStringUni(title);
-              Marshal.FreeCoTaskMem(title);
-              uint state; hr = root.GetState(IntPtr.Zero, 0, out state);
-              if (hr != 0) return "GetState hr=" + hr;
-              uint flags; hr = root.GetFlags(out flags);
-              if (hr != 0) return "GetFlags hr=" + hr;
-              IntPtr ep; hr = root.EnumSubCommands(out ep);
-              if (hr != 0 || ep == IntPtr.Zero) return "Enum hr=" + hr;
-              var en = (IEnumExplorerCommand)Marshal.GetObjectForIUnknown(ep);
-              int n = 0;
-              while (true) {
-                IntPtr one; uint fetched;
-                hr = en.Next(1, out one, out fetched);
-                if (fetched == 0) break;
-                var sub = (IExplorerCommand)Marshal.GetObjectForIUnknown(one);
-                IntPtr st; int shr = sub.GetTitle(IntPtr.Zero, out st);
-                if (shr != 0) return "sub GetTitle hr=" + shr;
-                Marshal.FreeCoTaskMem(st);
-                uint ss; shr = sub.GetState(IntPtr.Zero, 0, out ss);
-                if (shr != 0) return "sub GetState hr=" + shr;
-                shr = sub.Invoke(IntPtr.Zero, IntPtr.Zero);
-                if (shr != 0) return "sub Invoke hr=" + shr;
-                Marshal.ReleaseComObject(sub);
-                n++;
-                if (n > 20) return "too many subcommands";
-              }
-              return "OK title=" + s + " state=" + state +
-                     " flags=" + flags + " subs=" + n;
-            }
-          }
-          '@
-          $probe = [ComProbe]::Run()
-          Write-Host "COM probe: $probe"
-          if (-not $probe.StartsWith('OK')) { throw "COM probe failed: $probe" }
+          # Native COM invoke checks run in their own step
+          # (tests/ShellInvokeTest.cs); no PowerShell COM here.
           if (Test-Path (Join-Path $dir 'mesa')) { throw 'mesa folder should not be installed' }
           $un = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $dir 'Uninstall.exe')))
           foreach ($n in 'dpiAware', 'longPathAware', 'supportedOS') {
