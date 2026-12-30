@@ -148,6 +148,13 @@ pub(crate) fn help_search(query: &str) -> Vec<usize> {
 // (the p/cat command) is not a message and is never suppressed.
 static QUIET_LEVEL: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(u8::MAX);
+/// A non-fatal warning was emitted: successful CLI runs exit 1,
+/// matching the original, instead of silently reporting 0.
+static WARNING_EMITTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub fn warning_emitted() -> bool {
+    WARNING_EMITTED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn quiet_level() -> u8 {
     // Set once by main() from argv/env so the per-file println! path
@@ -235,6 +242,9 @@ macro_rules! eprintln {
     };
     ($($arg:tt)*) => {{
         let msg = format!($($arg)*);
+        if msg.starts_with("warning:") {
+            WARNING_EMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // Quiet keeps errors, drops warnings/notes; -inul drops all.
         if quiet_level() == 0
             || (quiet_level() == 1
@@ -267,8 +277,9 @@ fn exit_code_for(e: &io::Error) -> u8 {
     else if has(&["crc", "checksum", "hash mismatch"]) { 3 }
     else if has(&["limit exceeded", "user limit", "-lim"]) { 15 }
     else if has(&["out of memory", "memory limit", "allocation"]) { 8 }
+    else if has(&["no space", "disk full"]) { 5 }
     else if has(&["no files", "no matching", "not found in archive", "no such entry", "nothing to"]) { 10 }
-    else if has(&["unknown switch", "unknown command", "needs a", "needs an", "too many arguments", "bad switch", "bad compression", "must be", "only applies", "cannot be combined", "usage"]) { 7 }
+    else if has(&["unknown switch", "unknown command", "needs a", "needs an", "too many arguments", "bad switch", "bad compression", "must be", "only applies", "cannot be combined", "usage", "is not supported", "refusing instead of ignoring", "bad volume size", "bad -", "invalid switch"]) { 7 }
     else if has(&["already exists"]) { 9 }
     else if has(&["bad archive", "corrupt", "not an archive", "invalid archive", "truncated", "unexpected end", "unknown archive format"]) { 13 }
     else if e.kind() == io::ErrorKind::NotFound { 6 }
@@ -536,6 +547,7 @@ fn main() -> ExitCode {
     write_ilog(&args, &result);
     flush_stdout();
     match result {
+        Ok(()) if warning_emitted() => ExitCode::from(1),
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if !env::var("RUSTAR_IERR_STDERR").is_ok() {
@@ -18100,7 +18112,77 @@ fn extract_cmd_inner(args: &[String], keep_paths: bool) -> io::Result<()> {
     finish_extract(archive, dest_dir, keep_paths, &filters)
 }
 
+/// Settings consumers on user extraction (exported by the GUI
+/// settings dialog as RUSTAR_* env): prohibited file types are
+/// refused before anything is written.
+fn settings_pre_extract(archive: &Path, filters: &[String]) -> io::Result<()> {
+    if !env::var("RUSTAR_PROHIBITED_ENABLED").is_ok_and(|v| v == "1") {
+        return Ok(());
+    }
+    let types = env::var("RUSTAR_PROHIBITED_TYPES").unwrap_or_default();
+    let infos = list_entry_infos(archive).unwrap_or_default();
+    let blocked: Vec<&str> = infos.iter()
+        .filter(|e| !e.is_dir)
+        .filter(|e| filters.is_empty() || filters.iter().any(|f| filter_matches(f, &e.name)))
+        .filter(|e| batch2::prohibited_blocked(&e.name, true, &types))
+        .map(|e| e.name.as_str()).collect();
+    if !blocked.is_empty() {
+        return Err(bad(&format!(
+            "prohibited file type(s) in archive (Settings > Security): {}; extraction refused",
+            blocked.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Mark-of-the-Web consumer: after user extraction, stamp
+/// Zone.Identifier on extracted files matching the configured
+/// types (Windows NTFS ADS; a no-op elsewhere).
+fn settings_post_extract(archive: &Path, dest: &Path, keep_paths: bool, filters: &[String]) {
+    let mode: usize = env::var("RUSTAR_MOTW_MODE").ok()
+        .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    if mode == 0 {
+        return;
+    }
+    let types = env::var("RUSTAR_MOTW_TYPES").unwrap_or_default();
+    let Ok(infos) = list_entry_infos(archive) else { return };
+    for e in infos.iter().filter(|e| !e.is_dir) {
+        if !filters.is_empty() && !filters.iter().any(|f| filter_matches(f, &e.name)) {
+            continue;
+        }
+        if !batch2::motw_applies(&e.name, mode, &types) {
+            continue;
+        }
+        let rel = if keep_paths {
+            e.name.clone()
+        } else {
+            e.name.rsplit('/').next().unwrap_or(&e.name).to_string()
+        };
+        let p = dest.join(rel);
+        if p.is_file() {
+            #[cfg(windows)]
+            {
+                let ads = format!("{}:Zone.Identifier", p.display());
+                let _ = fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n");
+            }
+            #[cfg(not(windows))]
+            let _ = &p;
+        }
+    }
+}
+
+/// User-facing extraction with settings consumers applied (GUI
+/// entry point; internal repack/convert extraction uses extract()
+/// directly and is not blocked by user security settings).
+pub fn extract_user(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
+    settings_pre_extract(path, &[])?;
+    extract(path, dest.clone(), keep_paths)?;
+    settings_post_extract(path, &dest, keep_paths, &[]);
+    Ok(())
+}
+
 fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[String]) -> io::Result<()> {
+    settings_pre_extract(archive, filters)?;
     #[cfg(not(windows))]
     if oc_active() {
         return Err(bad("-oc sets the NTFS Compressed attribute and is not available on this platform"));
@@ -18175,6 +18257,7 @@ fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[St
             ow_failures.join("; ")
         )));
     }
+    settings_post_extract(archive, &dest, keep_paths, filters);
     Ok(())
 }
 
@@ -21992,6 +22075,26 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         }
         return Err(e);
     }
+    // Verify every rebuilt volume against its recorded size/CRC
+    // before replacing anything: parity from a mismatched or
+    // corrupt recovery set must never overwrite a damaged volume
+    // with wrong bytes.
+    for (k, (tmp, _, _)) in out_temps.iter().enumerate() {
+        let vol_idx = missing[k];
+        let ok = fs::metadata(tmp).map(|md| md.len() == sizes[vol_idx]).unwrap_or(false)
+            && vol_crcs.get(vol_idx).is_none_or(|&want| {
+                file_crc32(tmp).map(|got| got == want).unwrap_or(false)
+            });
+        if !ok {
+            for (t, _, _) in &out_temps {
+                let _ = fs::remove_file(t);
+            }
+            return Err(bad(&format!(
+                "reconstructed volume {} failed verification; recovery volumes may be corrupt",
+                names[vol_idx]
+            )));
+        }
+    }
     for (k, (tmp, f, out)) in out_temps.into_iter().enumerate() {
         drop(f);
         let vol_idx = missing[k];
@@ -22656,6 +22759,35 @@ mod tests {
         assert_eq!(exit_code_for(&bad("archive is locked")), 4);
         assert_eq!(exit_code_for(&bad("no matching files")), 10);
         assert_eq!(exit_code_for(&bad("cancelled")), 255);
+        // Full exit-code matrix (1 = warning-but-success, set by
+        // the warning flag in main, not by an error).
+        for (msg, code) in [
+            ("fatal error", 2),
+            ("cannot write file: write error", 5),
+            ("no space left on device", 5),
+            ("cannot open archive: open error", 6),
+            ("unknown command zz", 7),
+            ("-ioff is not supported; refusing instead of ignoring it", 7),
+            ("out of memory", 8),
+            ("cannot create archive: already exists", 9),
+            ("cannot read entry: read error", 12),
+            ("unknown archive format", 13),
+            ("header corrupt", 13),
+            ("cannot delete file: delete error", 14),
+            ("-lim limit exceeded", 15),
+            ("password required", 11),
+            ("checksum mismatch", 3),
+        ] {
+            assert_eq!(exit_code_for(&bad(msg)), code, "{msg}");
+        }
+        assert_eq!(
+            exit_code_for(&io::Error::from(io::ErrorKind::NotFound)),
+            6
+        );
+        assert_eq!(
+            exit_code_for(&io::Error::from(io::ErrorKind::InvalidInput)),
+            7
+        );
         assert_eq!(parse_volume_size("100").unwrap(), 100_000);
         assert_eq!(parse_volume_size("1.5M").unwrap(), 1_500_000);
         assert_eq!(parse_volume_size("1m").unwrap(), 1048576);
@@ -23727,6 +23859,70 @@ mod tests {
         assert!(rv_count("500%", 100).is_err()); // 500 > 100 cap
         assert!(rv_count("%", 3).is_err());
         assert!(rv_count("x", 3).is_err());
+    }
+
+    #[test]
+    fn rev_volume_repair_corrupt_and_missing() {
+        // Generic (non-RAR) split set: same-size corruption in one
+        // part plus a deleted part, both rebuilt byte-exact from
+        // .rev parity, with final CRC verification before replace.
+        let dir = unique_temp_dir("rustrar-rev-repair-test").unwrap();
+        let parts: Vec<Vec<u8>> = (0..3u32)
+            .map(|p| (0..(10_001 + p * 777)).map(|i| ((i * 31 + p * 17) % 251) as u8).collect())
+            .collect();
+        for (i, data) in parts.iter().enumerate() {
+            fs::write(dir.join(format!("vol.zip.{:03}", i + 1)), data).unwrap();
+        }
+        rv_cmd(&dir.join("vol.zip.001"), 2).unwrap();
+        // Corrupt part 2 same-size, delete part 3, truncate-proof
+        // via a second run below.
+        let mut bad2 = parts[1].clone();
+        bad2[123] ^= 0xff;
+        fs::write(dir.join("vol.zip.002"), &bad2).unwrap();
+        fs::remove_file(dir.join("vol.zip.003")).unwrap();
+        rc_cmd(&dir.join("vol.zip.001")).unwrap();
+        assert_eq!(fs::read(dir.join("vol.zip.002")).unwrap(), parts[1]);
+        assert_eq!(fs::read(dir.join("vol.zip.003")).unwrap(), parts[2]);
+        // Truncated part also rebuilds.
+        fs::write(dir.join("vol.zip.001"), &parts[0][..100]).unwrap();
+        rc_cmd(&dir.join("vol.zip.002")).unwrap();
+        assert_eq!(fs::read(dir.join("vol.zip.001")).unwrap(), parts[0]);
+        // More missing than recovery volumes: clear error, no
+        // partial replacement.
+        fs::remove_file(dir.join("vol.zip.001")).unwrap();
+        fs::remove_file(dir.join("vol.zip.002")).unwrap();
+        fs::remove_file(dir.join("vol.zip.003")).unwrap();
+        assert!(rc_cmd(&dir.join("vol.zip.001")).is_err());
+        assert!(!dir.join("vol.zip.001").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_prohibited_consumer() {
+        // GUI Settings > Security prohibited types, exported as
+        // env, must actually refuse user extraction.
+        let dir = unique_temp_dir("rustrar-prohibited-test").unwrap();
+        let exe = dir.join("evil.exe");
+        let txt = dir.join("ok.txt");
+        fs::write(&exe, b"MZ").unwrap();
+        fs::write(&txt, b"hi").unwrap();
+        let arc = dir.join("a.zip");
+        create_archive(&arc, &[
+            exe.to_string_lossy().into_owned(),
+            txt.to_string_lossy().into_owned(),
+        ]).unwrap();
+        env::set_var("RUSTAR_PROHIBITED_ENABLED", "1");
+        env::set_var("RUSTAR_PROHIBITED_TYPES", "*.exe;*.bat");
+        let out = dir.join("out");
+        let refused = extract_user(&arc, out.clone(), true);
+        env::remove_var("RUSTAR_PROHIBITED_ENABLED");
+        env::remove_var("RUSTAR_PROHIBITED_TYPES");
+        assert!(refused.is_err());
+        assert!(!out.join("evil.exe").exists());
+        // Disabled: extraction proceeds.
+        extract_user(&arc, out.clone(), true).unwrap();
+        assert!(out.join("ok.txt").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

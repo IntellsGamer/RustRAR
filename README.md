@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.19-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.20-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.19 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.20 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.19-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.19/RustRAR-10.8.19-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.19-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.19/RustRAR-10.8.19-Portable.zip) |
-| **Source** | [RustRAR-10.8.19-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.19/RustRAR-10.8.19-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.20-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.20/RustRAR-10.8.20-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.20-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.20/RustRAR-10.8.20-Portable.zip) |
+| **Source** | [RustRAR-10.8.20-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.20/RustRAR-10.8.20-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,32 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.20
+
+- **Theme packages.** Organize themes now has Install/Remove:
+  pick a theme package (a `.zip` containing `theme.txt`, or a
+  plain theme `.txt`) and it is validated and installed under
+  `config/themes`; selecting it applies its light/dark base,
+  background/foreground colors and toolbar size set. Invalid
+  packages (unknown keys, bad colors) are refused with the
+  reason, and nothing outside `theme.txt` is read from a package.
+- **Settings that act.** Prohibited file types (Settings >
+  Security) now refuse user extraction before anything is
+  written, and Mark-of-the-Web stamping applies
+  `Zone.Identifier` to extracted files of the configured types.
+  Internal repack/convert extraction is not blocked by these
+  user settings.
+- **Exit codes.** A successful run that emitted a warning now
+  exits 1, like the original, instead of 0; the full exit-code
+  matrix (fatal, write, open, usage, memory, create, no-match,
+  password, read, bad archive, delete, limit, stopped) is
+  covered by tests.
+- **Recovery-volume repair proof.** Corrupt (same-size) and
+  truncated volume parts now have byte-exact reconstruction
+  tests for both RAR `.rev` sets and generic split sets, and
+  generic reconstruction verifies each rebuilt volume's CRC
+  before replacing anything.
 
 ## What's new in 10.8.19
 
@@ -628,4 +654,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.19.
+Version 10.8.20.

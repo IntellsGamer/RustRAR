@@ -70,14 +70,81 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
 
 /// Theme package: a folder/zip-name with theme.txt key=value colors.
 pub fn theme_validate(name: &str, kv: &BTreeMap<String, String>) -> Result<(), String> {
-    if name.trim().is_empty() || name.contains(['/', '\\']) { return Err("bad theme name".into()); }
+    if name.trim().is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." { return Err("bad theme name".into()); }
     for k in kv.keys() {
         if !matches!(k.as_str(), "theme"|"accent"|"background"|"foreground"|"toolbar_size_set") {
             return Err(format!("unknown theme key {k}"));
         }
     }
     if let Some(t) = kv.get("theme") { if !matches!(t.as_str(), "light"|"dark"|"system"|"default") { return Err(format!("bad theme value {t}")); } }
+    for k in ["accent", "background", "foreground"] {
+        if let Some(v) = kv.get(k) { theme_color(v).ok_or_else(|| format!("bad theme color {k}={v} (want #RRGGBB)"))?; }
+    }
+    if let Some(v) = kv.get("toolbar_size_set") {
+        if v.parse::<usize>().map(|n| n > 5).unwrap_or(true) { return Err(format!("bad toolbar_size_set {v} (want 0-5)")); }
+    }
     Ok(())
+}
+/// #RRGGBB -> Win32 COLORREF (0x00BBGGRR).
+pub fn theme_color(v: &str) -> Option<u32> {
+    let h = v.strip_prefix('#')?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let n = u32::from_str_radix(h, 16).ok()?;
+    Some(((n & 0xff) << 16) | (n & 0xff00) | (n >> 16))
+}
+pub fn theme_parse(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let bundle = bundle_decode(text)?;
+    bundle.get("theme").or_else(|| bundle.get("core")).cloned()
+        .ok_or_else(|| "theme package has no [theme] section".to_string())
+}
+/// Load an installed theme's validated keys.
+pub fn theme_load(dir: &Path, name: &str) -> Result<BTreeMap<String, String>, String> {
+    if name.contains(['/', '\\']) || name == "." || name == ".." { return Err("bad theme name".into()); }
+    let text = std::fs::read_to_string(dir.join(name).join("theme.txt")).map_err(|e| e.to_string())?;
+    let kv = theme_parse(&text)?;
+    theme_validate(name, &kv)?;
+    Ok(kv)
+}
+/// Install from a picker-chosen file: a theme .txt, or a .zip package
+/// containing exactly one theme.txt (any folder depth). Returns the
+/// installed theme name (file stem). Only theme.txt is ever read out
+/// of the package, capped at 64 KiB, so no entry can escape.
+pub fn theme_install_package(dir: &Path, package: &Path) -> Result<String, String> {
+    let name = package.file_stem().map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty()).ok_or("theme package has no name")?;
+    let is_zip = package.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let text = if is_zip {
+        use std::io::Read;
+        let file = std::fs::File::open(package).map_err(|e| e.to_string())?;
+        let mut z = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let mut found: Option<String> = None;
+        for i in 0..z.len() {
+            let mut entry = z.by_index(i).map_err(|e| e.to_string())?;
+            let ename = entry.name().replace('\\', "/");
+            if ename == "theme.txt" || ename.ends_with("/theme.txt") {
+                if found.is_some() { return Err("theme package has more than one theme.txt".into()); }
+                if entry.size() > 64 * 1024 { return Err("theme.txt is too large".into()); }
+                let mut s = String::new();
+                entry.by_ref().take(64 * 1024 + 1).read_to_string(&mut s).map_err(|e| e.to_string())?;
+                if s.len() > 64 * 1024 { return Err("theme.txt is too large".into()); }
+                found = Some(s);
+            }
+        }
+        found.ok_or("theme package has no theme.txt")?
+    } else {
+        if std::fs::metadata(package).map(|m| m.len()).unwrap_or(0) > 64 * 1024 {
+            return Err("theme file is too large".into());
+        }
+        std::fs::read_to_string(package).map_err(|e| e.to_string())?
+    };
+    theme_install(dir, &name, &text)?;
+    Ok(name)
+}
+pub fn theme_remove(dir: &Path, name: &str) -> Result<(), String> {
+    if name.contains(['/', '\\']) || name == "." || name == ".." || name.trim().is_empty() {
+        return Err("bad theme name".into());
+    }
+    std::fs::remove_dir_all(dir.join(name)).map_err(|e| e.to_string())
 }
 pub fn theme_install(dir: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
     let bundle = bundle_decode(text)?;
@@ -140,5 +207,41 @@ mod tests {
         theme_install(&dir, "mine", "[theme]\ntheme=dark\n").unwrap();
         assert_eq!(theme_list(&dir), vec!["mine"]);
         assert!(theme_install(&dir, "bad", "[theme]\nnope=1\n").is_err());
+        assert!(theme_install(&dir, "bad2", "[theme]\nbackground=red\n").is_err());
+        assert!(theme_install(&dir, "bad3", "[theme]\ntoolbar_size_set=9\n").is_err());
+        assert_eq!(theme_color("#112233"), Some(0x332211));
+        assert_eq!(theme_color("112233"), None);
+    }
+    #[test] fn theme_package_picker_files() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join("rustrar-theme-pkg-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Plain .txt package.
+        let txt = dir.join("ocean.txt");
+        std::fs::write(&txt, "[theme]\ntheme=dark\nbackground=#0a1428\nforeground=#e8f0ff\naccent=#3a7bd5\n").unwrap();
+        assert_eq!(theme_install_package(&dir.join("themes"), &txt).unwrap(), "ocean");
+        let kv = theme_load(&dir.join("themes"), "ocean").unwrap();
+        assert_eq!(kv["background"], "#0a1428");
+        // .zip package with theme.txt in a subfolder; other entries ignored.
+        let zpath = dir.join("sunset.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&zpath).unwrap());
+            z.start_file("sunset/theme.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"[theme]\ntheme=light\nbackground=#fff4e0\n").unwrap();
+            z.start_file("../evil.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"nope").unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(theme_install_package(&dir.join("themes"), &zpath).unwrap(), "sunset");
+        assert_eq!(theme_list(&dir.join("themes")), vec!["ocean", "sunset"]);
+        assert!(!dir.join("evil.txt").exists());
+        // Zip without theme.txt and traversal names are refused.
+        let empty = dir.join("empty.zip");
+        { let z = zip::ZipWriter::new(std::fs::File::create(&empty).unwrap()); z.finish().unwrap(); }
+        assert!(theme_install_package(&dir.join("themes"), &empty).is_err());
+        assert!(theme_load(&dir.join("themes"), "..").is_err());
+        theme_remove(&dir.join("themes"), "ocean").unwrap();
+        assert_eq!(theme_list(&dir.join("themes")), vec!["sunset"]);
     }
 }

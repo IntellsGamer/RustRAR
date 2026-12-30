@@ -1286,6 +1286,11 @@ fn high_contrast() -> bool {
     ok != 0 && u32::from_ne_bytes(hc[4..8].try_into().unwrap()) & 1 != 0 // HCF_HIGHCONTRASTON
 }
 
+/// Keys of the selected installed theme package, if any.
+fn installed_theme() -> Option<std::collections::BTreeMap<String, String>> {
+    let name = extra_get("theme_package").filter(|s| !s.trim().is_empty())?;
+    crate::batch2::theme_load(&config_dir().join("themes"), &name).ok()
+}
 fn dark_theme() -> bool {
     // High Contrast: system colors must win; custom dark
     // palettes can make text invisible (audit 2026-12-27).
@@ -1298,6 +1303,15 @@ fn dark_theme() -> bool {
         }
         if v == "light" {
             return false;
+        }
+    }
+    // An installed theme package (Organize themes > Install)
+    // carries its own light/dark base.
+    if let Some(kv) = installed_theme() {
+        match kv.get("theme").map(|s| s.as_str()) {
+            Some("dark") => return true,
+            Some("light") => return false,
+            _ => {}
         }
     }
     match extra_get("theme").as_deref() {
@@ -3310,7 +3324,7 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
                         &format!("Extracting {name}"),
                         move |_cancel| {
                             crate::progress_begin(total, "Extracting");
-                            crate::extract(&path, dest, true)
+                            crate::extract_user(&path, dest, true)
                                 .map(|_| String::new())
                                 .map_err(|e| e.to_string())
                         },
@@ -5007,8 +5021,13 @@ impl App {
         retheme_children(self.hwnd);
         self.build_toolbar();
         let dark = dark_theme();
-        let bg: isize = if dark { DARK_LIST as isize } else { 0x00FF_FFFF };
-        let fg: isize = if dark { 0x00F0_F0F0 } else { 0x0000_0000 };
+        let pkg = installed_theme();
+        let pkg_color = |k: &str| pkg.as_ref().and_then(|kv| kv.get(k))
+            .and_then(|v| crate::batch2::theme_color(v)).map(|c| c as isize);
+        let bg: isize = pkg_color("background")
+            .unwrap_or(if dark { DARK_LIST as isize } else { 0x00FF_FFFF });
+        let fg: isize = pkg_color("foreground")
+            .unwrap_or(if dark { 0x00F0_F0F0 } else { 0x0000_0000 });
         send(self.list, LVM_SETBKCOLOR, 0, bg);
         send(self.list, LVM_SETTEXTBKCOLOR, 0, bg);
         send(self.list, LVM_SETTEXTCOLOR, 0, fg);
@@ -9482,12 +9501,12 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             cmd::TREE_ARCHIVE => set_tree_mode(app, 2),
             cmd::THEMES_ORGANIZE | cmd::THEMES_MORE => themes_dialog(app),
             cmd::THEME_DEFAULT => {
-                extra_set(&[("theme", "default")]);
+                extra_set(&[("theme", "default"), ("theme_package", "")]);
                 (*app).apply_theme_colors();
                 (*app).update_enablement();
             }
             cmd::THEME_DARK => {
-                extra_set(&[("theme", "dark")]);
+                extra_set(&[("theme", "dark"), ("theme_package", "")]);
                 (*app).apply_theme_colors();
                 (*app).update_enablement();
             }
@@ -10159,7 +10178,7 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
                 .as_ref()
                 .map(|pw| PasswordGuard::new(Some(pw.clone())));
             let result = if !use_selected && opts.update_mode == 0 && !opts.keep_broken {
-                crate::extract(&archive, opts.dest.clone(), opts.keep_paths)
+                crate::extract_user(&archive, opts.dest.clone(), opts.keep_paths)
                     .map(|()| {
                         format!(
                             "Extracted {} files to {}",
@@ -12619,30 +12638,96 @@ fn columns_dialog(app: *mut App, owner: HWND) {
 }
 fn themes_dialog(app: *mut App) {
     unsafe {
-        let mut spec = DlgSpec::new("Organize themes", 300, 180);
+        let themes_dir = config_dir().join("themes");
+        let mut spec = DlgSpec::new("Organize themes", 300, 196);
         spec.controls = vec![
             label(ALWAYS, 8, 8, 284, "Themes:"),
             ctl(101, ALWAYS, CtlKind::ListBox { multi: false }, 8, 20, 284, 100, ""),
-            label(ALWAYS, 8, 126, 284, "Installed themes from config/themes; select to apply."),
+            button(102, ALWAYS, 8, 126, 90, "&Install..."),
+            button(103, ALWAYS, 104, 126, 90, "&Remove"),
+            label(ALWAYS, 8, 146, 284, "Install a theme package (.zip with theme.txt, or a theme .txt); select to apply."),
         ];
         spec.ok_text = "Close";
         spec.cancel_text = None;
+        fn names(dir: &Path) -> Vec<String> {
+            let mut v = vec!["Default theme".to_string(), "Dark theme".to_string()];
+            v.extend(crate::batch2::theme_list(dir));
+            v
+        }
         let mut lists = HashMap::new();
-        let mut theme_names = vec!["Default theme".to_string(), "Dark theme".to_string()];
-        theme_names.extend(crate::batch2::theme_list(&config_dir().join("themes")));
+        let theme_names = names(&themes_dir);
+        let selected_pkg = extra_get("theme_package").unwrap_or_default();
+        let initial_sel = theme_names.iter().position(|n| *n == selected_pkg)
+            .unwrap_or(if dark_theme() { 1 } else { 0 });
         lists.insert(101, theme_names);
         let mut initial = DlgResult::default();
-        initial
-            .list_sel
-            .insert(101, vec![if dark_theme() { 1 } else { 0 }]);
-        if let Some(result) = run_dialog((*app).hwnd, spec, initial, lists, None) {
-            let dark = result
-                .list_sel
-                .get(&101)
-                .and_then(|v| v.first())
-                .map(|i| *i == 1)
-                .unwrap_or(false);
-            extra_set(&[("theme", if dark { "dark" } else { "default" })]);
+        initial.list_sel.insert(101, vec![initial_sel]);
+        let owner = (*app).hwnd;
+        let dir_cb = themes_dir.clone();
+        let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
+            if id == 102 {
+                if let Some(path) = open_file_dialog(
+                    owner,
+                    "Install theme package",
+                    &[("Theme packages", "*.zip;*.txt"), ("All files", "*.*")],
+                    None,
+                ) {
+                    match crate::batch2::theme_install_package(&dir_cb, &path) {
+                        Ok(name) => {
+                            let v = names(&dir_cb);
+                            let pos = v.iter().position(|n| *n == name).unwrap_or(0);
+                            ctx.list_items(101, &v);
+                            if let Some(h) = ctx.controls.get(&101) {
+                                send(*h, LB_SETCURSEL, pos, 0);
+                            }
+                        }
+                        Err(e) => {
+                            msg_box(owner, &format!("Cannot install theme: {e}"), "Organize themes", 0x10);
+                        }
+                    }
+                }
+            } else if id == 103 {
+                if let Some(&sel) = ctx.list_sel(101).first() {
+                    if sel >= 2 {
+                        if let Some(name) = ctx.list_text(101, sel) {
+                            match crate::batch2::theme_remove(&dir_cb, &name) {
+                                Ok(()) => {
+                                    if extra_get("theme_package").as_deref() == Some(&name) {
+                                        extra_set(&[("theme_package", "")]);
+                                    }
+                                    ctx.list_items(101, &names(&dir_cb));
+                                    if let Some(h) = ctx.controls.get(&101) {
+                                        send(*h, LB_SETCURSEL, 0, 0);
+                                    }
+                                }
+                                Err(e) => {
+                                    msg_box(owner, &format!("Cannot remove theme: {e}"), "Organize themes", 0x10);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            DlgAction::Stay
+        });
+        if let Some(result) = run_dialog(owner, spec, initial, lists, Some(callback)) {
+            let sel = result.list_sel.get(&101).and_then(|v| v.first()).copied().unwrap_or(0);
+            // Re-read names: Install/Remove may have changed the list.
+            let current = names(&themes_dir);
+            match sel {
+                0 => extra_set(&[("theme", "default"), ("theme_package", "")]),
+                1 => extra_set(&[("theme", "dark"), ("theme_package", "")]),
+                i => {
+                    if let Some(name) = current.get(i) {
+                        extra_set(&[("theme_package", name.as_str())]);
+                        if let Ok(kv) = crate::batch2::theme_load(&themes_dir, name) {
+                            if let Some(v) = kv.get("toolbar_size_set") {
+                                extra_set(&[("toolbar_size_set", v.as_str())]);
+                            }
+                        }
+                    }
+                }
+            }
             (*app).apply_theme_colors();
         }
         (*app).update_enablement();
