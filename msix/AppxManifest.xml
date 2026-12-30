@@ -9,15 +9,15 @@
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
   xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
-  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap3 desktop desktop4 desktop5 desktop6 rescap">
+  IgnorableNamespaces="uap uap3 uap10 desktop desktop4 desktop5 rescap">
   <Identity Name="RustRAR.Shell" Publisher="CN=RustRAR" Version="10.8.19.0" ProcessorArchitecture="x64"/>
   <Properties>
     <DisplayName>RustRAR</DisplayName>
     <PublisherDisplayName>RustRAR</PublisherDisplayName>
     <Logo>Assets\logo.png</Logo>
-    <desktop6:AllowExternalContent>true</desktop6:AllowExternalContent>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
   </Properties>
   <Dependencies>
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0"/>
