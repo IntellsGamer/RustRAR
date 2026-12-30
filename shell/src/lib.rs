@@ -933,7 +933,7 @@ mod imp {
     // drag) and IShellPropSheetExt (Properties pages), so a
     // host that creates IShellExtInit and then QIs either
     // interface works.
-    #[implement(IShellExtInit, IContextMenu, IShellPropSheetExt)]
+    #[implement(IShellExtInit, IContextMenu, IShellPropSheetExt, IExplorerCommand)]
     struct LegacyMenu {
         paths: RefCell<Vec<PathBuf>>,
         /// Kinds inserted by the last QueryContextMenu, in ID
@@ -2387,6 +2387,47 @@ mod imp {
         }
     }
 
+    // The sparse-package host may create IUnknown and then QI
+    // IExplorerCommand, so the unified object answers it as
+    // the root command (same behavior as Command::Root).
+    impl IExplorerCommand_Impl for LegacyMenu_Impl {
+        fn GetTitle(&self, array: Option<&IShellItemArray>) -> Result<PWSTR> {
+            alloc_pwstr(&kind_title(Kind::Root, &selection_paths(array)))
+        }
+        fn GetIcon(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
+            if shell_setting("MenuIcons") {
+                alloc_pwstr(&format!("{},0", exe_path().display()))
+            } else {
+                Err(Error::from_hresult(HRESULT(0x80004001u32 as i32)))
+            }
+        }
+        fn GetToolTip(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
+            alloc_pwstr(Kind::Root.title())
+        }
+        fn GetCanonicalName(&self) -> Result<GUID> {
+            Ok(Kind::Root.canonical())
+        }
+        fn GetState(&self, _array: Option<&IShellItemArray>, _slow: BOOL) -> Result<u32> {
+            if !shell_setting("CascadedMenus") {
+                return Ok(ECS_HIDDEN.0 as u32);
+            }
+            Ok(ECS_ENABLED.0 as u32)
+        }
+        fn Invoke(&self, array: Option<&IShellItemArray>, _pbc: Option<&IBindCtx>) -> Result<()> {
+            guard(|| {
+                invoke_kind(Kind::Root, &selection_paths(array));
+                Ok(())
+            })
+        }
+        fn GetFlags(&self) -> Result<u32> {
+            Ok(ECF_HASSUBCOMMANDS.0 as u32)
+        }
+        fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
+            let enumerator: IEnumExplorerCommand = Enumerator::new(0).into();
+            Ok(enumerator)
+        }
+    }
+
     impl IShellPropSheetExt_Impl for LegacyMenu_Impl {
         fn AddPages(&self, pfnaddpage: LPFNSVADDPROPSHEETPAGE, lparam: LPARAM) -> Result<()> {
             add_prop_pages(self.paths.borrow().first().cloned(), pfnaddpage, lparam)
@@ -2447,10 +2488,6 @@ mod imp {
                     *riid
                 };
                 match self.class {
-                    ClassKind::Explorer if iid == IExplorerCommand::IID => {
-                        let cmd: IExplorerCommand = Command::new(Kind::Root).into();
-                        cmd.query(riid, ppvobject).ok()
-                    }
                     ClassKind::Explorer
                         if iid == IDropTarget::IID
                             || iid == IPersistFile::IID
