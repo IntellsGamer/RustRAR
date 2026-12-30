@@ -1550,13 +1550,28 @@ fn cab_parse(path: &Path) -> io::Result<Vec<Parsed>> {
                 // Continued from previous: first folder here,
                 // merged with the previous cabinet's last.
                 0xFFFD | 0xFFFF => {
-                    if ci == 0 && cab.prev.is_some() {
-                        (None, cab.prev.clone())
+                    if ci == 0 {
+                        // Continued from a previous cabinet we
+                        // do not have (named or not).
+                        (
+                            None,
+                            Some(
+                                cab.prev
+                                    .clone()
+                                    .unwrap_or_else(|| "(previous cabinet)".into()),
+                            ),
+                        )
                     } else if raw.i_folder == 0xFFFF
                         && ci + 1 == cabinets.len()
-                        && cab.next.is_some()
                     {
-                        (None, cab.next.clone())
+                        (
+                            None,
+                            Some(
+                                cab.next
+                                    .clone()
+                                    .unwrap_or_else(|| "(next cabinet)".into()),
+                            ),
+                        )
                     } else {
                         (
                             folder_map[ci].first().map(|&g| folders[g].clone()),
@@ -1566,8 +1581,15 @@ fn cab_parse(path: &Path) -> io::Result<Vec<Parsed>> {
                 }
                 // Continued to next: last folder here.
                 0xFFFE => {
-                    if ci + 1 == cabinets.len() && cab.next.is_some() {
-                        (None, cab.next.clone())
+                    if ci + 1 == cabinets.len() {
+                        (
+                            None,
+                            Some(
+                                cab.next
+                                    .clone()
+                                    .unwrap_or_else(|| "(next cabinet)".into()),
+                            ),
+                        )
                     } else {
                         (
                             folder_map[ci].last().map(|&g| folders[g].clone()),
@@ -6796,11 +6818,11 @@ mod tests {
         // offset 0, and a far match.
         let mut items: Vec<(Option<u8>, usize, usize)> =
             b"abcabcab".iter().map(|&b| (Some(b), 0, 0)).collect();
-        items.push((None, 10, 2)); // distance 3: "abcabcabca"
+        items.push((None, 10, 2)); // distance 3: repeats "cab"
         items.push((Some(b'!'), 0, 0));
         items.push((None, 256, 0)); // repeat '!'
         let mut expected = b"abcabcab".to_vec();
-        expected.extend_from_slice(b"abcabcabca");
+        expected.extend_from_slice(b"cabcabcabc");
         expected.push(b'!');
         expected.extend_from_slice(&[b'!'; 256]);
         let comp = arj_method4_encode(&items);
