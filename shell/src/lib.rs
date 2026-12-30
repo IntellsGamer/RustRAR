@@ -26,6 +26,8 @@ pub const STUB: &str = "RustRARExt is Windows-only";
 #[cfg(windows)]
 mod imp {
     use std::cell::{Cell, RefCell};
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -220,37 +222,105 @@ mod imp {
         Kind::Convert,
     ];
 
-    fn archive_stem(path: &std::path::Path) -> String {
-        // Never slice by indices from a lowercased copy: Unicode
-        // lowercasing changes byte lengths, and a panic here aborts
-        // Explorer. Suffixes are ASCII, so compare ASCII-insensitively
-        // on the original and strip by char count.
-        let name = path
+    /// Path from wide units, losslessly: NTFS names may hold
+    /// unpaired surrogates, which String conversion would
+    /// replace (a different file) or reject (an empty path).
+    fn path_from_wide(wide: &[u16]) -> PathBuf {
+        let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        PathBuf::from(OsString::from_wide(&wide[..end]))
+    }
+
+    /// Path from a NUL-terminated wide string, losslessly.
+    ///
+    /// # Safety
+    /// `p` must be null or point to a NUL-terminated wide string.
+    unsafe fn path_from_pwstr(p: PCWSTR) -> Option<PathBuf> {
+        if p.0.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *p.0.add(len) != 0 {
+            len += 1;
+        }
+        Some(path_from_wide(std::slice::from_raw_parts(p.0, len)))
+    }
+
+    /// This DLL's path. GetModuleFileNameW truncates silently
+    /// at the buffer size (returning the size, not an error the
+    /// caller can see from the length alone), so grow until the
+    /// result fits with room to spare; a long install path must
+    /// not resolve to a truncated directory.
+    fn module_path() -> Option<PathBuf> {
+        let module = MODULE.load(Ordering::SeqCst);
+        if module == 0 {
+            // A null module handle would return the host
+            // process (Explorer) path, not this DLL's.
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        loop {
+            let len = unsafe { GetModuleFileNameW(HMODULE(module as *mut _), &mut buf) };
+            if len == 0 {
+                return None;
+            }
+            if (len as usize) < buf.len() {
+                return Some(path_from_wide(&buf[..len as usize]));
+            }
+            if buf.len() >= 32768 {
+                return None;
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    }
+
+    fn wide_ends_with_ascii(wide: &[u16], suffix: &str) -> bool {
+        wide.len() >= suffix.len()
+            && wide[wide.len() - suffix.len()..]
+                .iter()
+                .zip(suffix.bytes())
+                .all(|(&c, b)| c < 128 && (c as u8).eq_ignore_ascii_case(&b))
+    }
+
+    fn archive_stem(path: &std::path::Path) -> OsString {
+        // Work on wide units throughout: suffixes are ASCII, and
+        // a stem with unpaired surrogates must survive into the
+        // menu title instead of being lossily rewritten.
+        let name: Vec<u16> = path
             .file_name()
             .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+            .encode_wide()
+            .collect();
         for suf in [
             ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst",
         ] {
-            // Byte compare, never str slicing: len-suf.len() can land
-            // inside a multibyte char and slicing there panics, which
-            // aborts Explorer across the COM boundary.
-            if name.len() > suf.len()
-                && name.as_bytes()[name.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes())
-            {
-                return name[..name.len() - suf.len()].to_string();
+            if name.len() > suf.len() && wide_ends_with_ascii(&name, suf) {
+                return OsString::from_wide(&name[..name.len() - suf.len()]);
             }
         }
-        if name.to_ascii_lowercase().ends_with(".rar") {
-            if let Some(i) = name.to_ascii_lowercase().find(".part") {
-                return name[..i].to_string();
+        for ext in [".rar", ".rev"] {
+            if name.len() > ext.len() && wide_ends_with_ascii(&name, ext) {
+                let base = &name[..name.len() - ext.len()];
+                // Only a trailing .part<digits> is a volume
+                // marker: "my.partial.rar" and "a.part1x.rar"
+                // keep their full stem.
+                if let Some(i) = (0..base.len().saturating_sub(5)).rev().find(|&i| {
+                    wide_ends_with_ascii(&base[..i + 5], ".part")
+                        && i > 0
+                        && base[i + 5..]
+                            .iter()
+                            .all(|&c| (b'0' as u16..=b'9' as u16).contains(&c))
+                        && !base[i + 5..].is_empty()
+                }) {
+                    return OsString::from_wide(&base[..i]);
+                }
+                return OsString::from_wide(base);
             }
         }
-        path.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+        // Plain stem: strip the last extension, if any.
+        match name.iter().rposition(|&c| c == b'.' as u16) {
+            Some(i) if i > 0 => OsString::from_wide(&name[..i]),
+            _ => OsString::from_wide(&name),
+        }
     }
 
     fn shell_setting(name: &str) -> bool {
@@ -304,43 +374,57 @@ mod imp {
         }
     }
 
-    fn shell_setting_string(name: &str) -> String {
+    /// Wide registry string value, growing the buffer on
+    /// ERROR_MORE_DATA instead of truncating a long path/mask.
+    fn reg_value_wide(root: HKEY, subkey: &str, name: Option<&str>) -> Option<Vec<u16>> {
         unsafe {
             let mut key = HKEY::default();
-            let sub: Vec<u16> = "Software\\RustRAR\\Shell\0".encode_utf16().collect();
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(sub.as_ptr()),
-                0,
-                KEY_READ,
-                &mut key,
-            )
-            .is_err()
-            {
-                return String::new();
+            let sub: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+            if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut key).is_err() {
+                return None;
             }
-            let val: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            let mut buf = [0u16; 512];
-            let mut len = (buf.len() * 2) as u32;
-            let mut ty = REG_VALUE_TYPE::default();
-            let ok = RegQueryValueExW(
-                key,
-                PCWSTR(val.as_ptr()),
-                None,
-                Some(&mut ty),
-                Some(buf.as_mut_ptr() as *mut u8),
-                Some(&mut len),
-            )
-            .is_ok();
+            let val: Vec<u16> = name
+                .unwrap_or_default()
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let mut buf = vec![0u16; 512];
+            let result = loop {
+                let mut len = (buf.len() * 2) as u32;
+                let mut ty = REG_VALUE_TYPE::default();
+                let ok = RegQueryValueExW(
+                    key,
+                    PCWSTR(val.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some(buf.as_mut_ptr() as *mut u8),
+                    Some(&mut len),
+                )
+                .is_ok();
+                if ok {
+                    let n = (len as usize / 2).min(buf.len());
+                    buf.truncate(n);
+                    while buf.last() == Some(&0) {
+                        buf.pop();
+                    }
+                    break Some(buf);
+                }
+                // len now holds the required byte count.
+                if (len as usize) > buf.len() * 2 && buf.len() < 32768 {
+                    buf.resize((len as usize / 2 + 1).min(32768), 0);
+                    continue;
+                }
+                break None;
+            };
             let _ = RegCloseKey(key);
-            if !ok {
-                return String::new();
-            }
-            let n = (len as usize / 2).min(buf.len());
-            String::from_utf16_lossy(&buf[..n])
-                .trim_end_matches('\0')
-                .to_string()
+            result
         }
+    }
+
+    fn shell_setting_string(name: &str) -> String {
+        reg_value_wide(HKEY_CURRENT_USER, "Software\\RustRAR\\Shell", Some(name))
+            .map(|wide| String::from_utf16_lossy(&wide))
+            .unwrap_or_default()
     }
 
     /// "Always display archiving items for" masks: space-separated
@@ -394,7 +478,11 @@ mod imp {
     }
 
     fn alloc_pwstr(s: &str) -> Result<PWSTR> {
-        let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
+        alloc_pwstr_os(OsStr::new(s))
+    }
+
+    fn alloc_pwstr_os(s: &OsStr) -> Result<PWSTR> {
+        let wide: Vec<u16> = s.encode_wide().chain([0]).collect();
         unsafe {
             let mem = CoTaskMemAlloc(wide.len() * 2) as *mut u16;
             if mem.is_null() {
@@ -405,42 +493,14 @@ mod imp {
         }
     }
 
-    fn reg_string(root: HKEY, subkey: &str, name: Option<&str>) -> Option<String> {
-        unsafe {
-            let mut key = HKEY::default();
-            let sub: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
-            if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut key).is_err() {
-                return None;
-            }
-            let val: Vec<u16> = name
-                .unwrap_or_default()
-                .encode_utf16()
-                .chain([0])
-                .collect();
-            let mut buf = vec![0u16; 1024];
-            let mut len = (buf.len() * 2) as u32;
-            let mut ty = REG_VALUE_TYPE::default();
-            let ok = RegQueryValueExW(
-                key,
-                PCWSTR(val.as_ptr()),
-                None,
-                Some(&mut ty),
-                Some(buf.as_mut_ptr() as *mut u8),
-                Some(&mut len),
-            )
-            .is_ok();
-            let _ = RegCloseKey(key);
-            if !ok {
-                return None;
-            }
-            let n = (len as usize / 2).min(buf.len());
-            let s = String::from_utf16_lossy(&buf[..n])
-                .trim_end_matches('\0')
-                .trim()
-                .trim_matches('"')
-                .to_string();
-            (!s.is_empty()).then_some(s)
-        }
+    /// Registry path value as OsString (unpaired surrogates in an
+    /// install path survive), trimmed of spaces and quotes.
+    fn reg_path(root: HKEY, subkey: &str, name: Option<&str>) -> Option<OsString> {
+        let wide = reg_value_wide(root, subkey, name)?;
+        let is_trim = |&c: &u16| c == b' ' as u16 || c == b'"' as u16 || c == b'\t' as u16;
+        let start = wide.iter().position(|c| !is_trim(c))?;
+        let end = wide.iter().rposition(|c| !is_trim(c))? + 1;
+        (end > start).then(|| OsString::from_wide(&wide[start..end]))
     }
 
     /// Registry candidates for rustrar.exe, in trust order:
@@ -449,10 +509,10 @@ mod imp {
     fn registry_exe_candidates() -> Vec<PathBuf> {
         let mut out = Vec::new();
         for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            if let Some(dir) = reg_string(root, "Software\\RustRAR", Some("InstallDir")) {
+            if let Some(dir) = reg_path(root, "Software\\RustRAR", Some("InstallDir")) {
                 out.push(PathBuf::from(dir).join("rustrar.exe"));
             }
-            if let Some(exe) = reg_string(
+            if let Some(exe) = reg_path(
                 root,
                 "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\rustrar.exe",
                 None,
@@ -460,26 +520,25 @@ mod imp {
                 out.push(PathBuf::from(exe));
             }
             if let Some(icon) =
-                reg_string(root, "Software\\RustRAR\\Capabilities", Some("ApplicationIcon"))
+                reg_path(root, "Software\\RustRAR\\Capabilities", Some("ApplicationIcon"))
             {
-                out.push(PathBuf::from(icon.rsplit_once(',').map_or(icon.as_str(), |(p, _)| p)));
+                let wide: Vec<u16> = icon.encode_wide().collect();
+                let path = match wide.iter().rposition(|&c| c == b',' as u16) {
+                    Some(i) => OsString::from_wide(&wide[..i]),
+                    None => icon,
+                };
+                out.push(PathBuf::from(path));
             }
         }
         out
     }
 
     fn exe_path() -> PathBuf {
-        let module = MODULE.load(Ordering::SeqCst);
-        if module != 0 {
-            let mut buf = [0u16; 1024];
-            let len = unsafe { GetModuleFileNameW(HMODULE(module as *mut _), &mut buf) };
-            if len > 0 {
-                let dll = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-                if let Some(dir) = dll.parent() {
-                    let exe = dir.join("rustrar.exe");
-                    if exe.is_file() {
-                        return exe;
-                    }
+        if let Some(dll) = module_path() {
+            if let Some(dir) = dll.parent() {
+                let exe = dir.join("rustrar.exe");
+                if exe.is_file() {
+                    return exe;
                 }
             }
         }
@@ -503,7 +562,9 @@ mod imp {
             for i in 0..count {
                 if let Ok(item) = array.GetItemAt(i) {
                     if let Ok(pw) = item.GetDisplayName(SIGDN_FILESYSPATH) {
-                        out.push(PathBuf::from(pw.to_string().unwrap_or_default()));
+                        if let Some(path) = path_from_pwstr(PCWSTR(pw.0)) {
+                            out.push(path);
+                        }
                         CoTaskMemFree(Some(pw.0 as *const _));
                     }
                 }
@@ -590,15 +651,23 @@ mod imp {
         buf.windows(4).any(|w| w == b"PK\x05\x06" || w == b"Rar!")
     }
 
-    fn kind_title(kind: Kind, paths: &[PathBuf]) -> String {
+    fn kind_title(kind: Kind, paths: &[PathBuf]) -> OsString {
+        // OsString so a stem with unpaired surrogates reaches
+        // the menu/title verbatim instead of lossily rewritten.
+        let titled = |prefix: &str, p: &PathBuf, suffix: &str| {
+            let mut title = OsString::from(prefix);
+            title.push(archive_stem(p));
+            title.push(suffix);
+            title
+        };
         match (kind, paths.first()) {
-            (Kind::ExtractTo, Some(p)) => format!("Extract to {}\\", archive_stem(p)),
-            (Kind::AddToRar, Some(p)) => format!("Add to {}.rar", archive_stem(p)),
-            (Kind::AddToZip, Some(p)) => format!("Add to {}.zip", archive_stem(p)),
+            (Kind::ExtractTo, Some(p)) => titled("Extract to ", p, "\\"),
+            (Kind::AddToRar, Some(p)) => titled("Add to ", p, ".rar"),
+            (Kind::AddToZip, Some(p)) => titled("Add to ", p, ".zip"),
             (Kind::CompressRarEmail, Some(p)) => {
-                format!("Compress to {}.rar and email", archive_stem(p))
+                titled("Compress to ", p, ".rar and email")
             }
-            _ => kind.title().to_string(),
+            _ => OsString::from(kind.title()),
         }
     }
 
@@ -662,7 +731,7 @@ mod imp {
         ]
     }
 
-    fn spawn_detached(args: &[String]) {
+    fn spawn_detached(args: &[OsString]) {
         // Fully detached: no inherited Explorer handles/console,
         // own process group. Inheriting Explorer's handles and
         // job/console state can take Explorer down with us.
@@ -693,17 +762,20 @@ mod imp {
         if paths.is_empty() || kind == Kind::Root {
             return;
         }
-        let archives: Vec<String> = paths
+        // OsString args: display() would lossily rewrite a path
+        // with unpaired surrogates to a different file.
+        let archives: Vec<OsString> = paths
             .iter()
             .filter(|p| is_archive(p))
-            .map(|p| p.display().to_string())
+            .map(|p| p.as_os_str().to_os_string())
             .collect();
-        let all: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-        let batch = |cmd: &str, items: &[String]| {
+        let all: Vec<OsString> =
+            paths.iter().map(|p| p.as_os_str().to_os_string()).collect();
+        let batch = |cmd: &str, items: &[OsString]| {
             if items.is_empty() {
                 return;
             }
-            let mut args = vec![cmd.to_string()];
+            let mut args = vec![OsString::from(cmd)];
             args.extend(items.iter().cloned());
             spawn_detached(&args);
         };
@@ -754,9 +826,7 @@ mod imp {
                     let mut buf = vec![0u16; len as usize + 1];
                     let got = DragQueryFileW(hdrop, i, Some(&mut buf));
                     if got > 0 {
-                        out.push(PathBuf::from(String::from_utf16_lossy(
-                            &buf[..got as usize],
-                        )));
+                        out.push(path_from_wide(&buf[..got as usize]));
                     }
                 }
             }
@@ -803,11 +873,13 @@ mod imp {
 
     impl IExplorerCommand_Impl for Command_Impl {
         fn GetTitle(&self, array: Option<&IShellItemArray>) -> Result<PWSTR> {
-            alloc_pwstr(&kind_title(self.kind, &selection_paths(array)))
+            alloc_pwstr_os(&kind_title(self.kind, &selection_paths(array)))
         }
         fn GetIcon(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
             if shell_setting("MenuIcons") {
-                alloc_pwstr(&format!("{},0", exe_path().display()))
+                let mut icon = exe_path().into_os_string();
+                icon.push(",0");
+                alloc_pwstr_os(&icon)
             } else {
                 Err(Error::from_hresult(HRESULT(0x80004001u32 as i32))) // E_NOTIMPL
             }
@@ -1114,7 +1186,7 @@ mod imp {
                     }
                     prev_group = Some(kind.group());
                     let title: Vec<u16> = kind_title(*kind, &paths)
-                        .encode_utf16()
+                        .encode_wide()
                         .chain([0])
                         .collect();
                     if InsertMenuW(
@@ -1161,23 +1233,38 @@ mod imp {
                 return Err(Error::from_hresult(E_POINTER));
             }
             let info = unsafe { &*pici };
-            let verb_ptr = info.lpVerb.0 as usize;
-            let kind = if verb_ptr >> 16 != 0 {
-                // String verb: Unicode only when the EX struct
-                // and CMIC_MASK_UNICODE say so.
-                const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
-                let verb = if info.fMask & CMIC_MASK_UNICODE != 0
-                    && info.cbSize as usize >= std::mem::size_of::<CMINVOKECOMMANDINFOEX>()
-                {
-                    unsafe {
-                        (*(pici as *const CMINVOKECOMMANDINFOEX))
-                            .lpVerbW
-                            .to_string()
-                    }
-                    .unwrap_or_default()
+            if (info.cbSize as usize) < std::mem::size_of::<CMINVOKECOMMANDINFO>() {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            // The verb field is either a string pointer or a
+            // MAKEINTRESOURCE offset (high word zero). Which
+            // field is authoritative depends on CMIC_MASK_UNICODE:
+            // with it, lpVerbW decides (lpVerb may be null or an
+            // offset while lpVerbW carries the string, and vice
+            // versa); without it, only the ANSI lpVerb may be
+            // read. Reading the wrong field misroutes the invoke.
+            const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
+            let unicode = info.fMask & CMIC_MASK_UNICODE != 0
+                && info.cbSize as usize >= std::mem::size_of::<CMINVOKECOMMANDINFOEX>();
+            let (verb_ptr, verb) = if unicode {
+                let lp_verb_w = unsafe { (*(pici as *const CMINVOKECOMMANDINFOEX)).lpVerbW };
+                let ptr = lp_verb_w.0 as usize;
+                let verb = if ptr >> 16 != 0 {
+                    unsafe { lp_verb_w.to_string() }.unwrap_or_default()
                 } else {
-                    unsafe { info.lpVerb.to_string() }.unwrap_or_default()
+                    String::new()
                 };
+                (ptr, verb)
+            } else {
+                let ptr = info.lpVerb.0 as usize;
+                let verb = if ptr >> 16 != 0 {
+                    unsafe { info.lpVerb.to_string() }.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                (ptr, verb)
+            };
+            let kind = if verb_ptr >> 16 != 0 {
                 SUBCOMMANDS
                     .iter()
                     .copied()
@@ -1206,13 +1293,23 @@ mod imp {
                 .get(idcmd)
                 .copied()
                 .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+            // GCS_VALIDATEA/W (2, plus GCS_UNICODE for W): the
+            // caller only asks whether the command exists; the
+            // buffer may be null and nothing is written. The
+            // idcmd lookup above already answered it.
+            const GCS_VALIDATE: u32 = 2;
+            if utype & !GCS_UNICODE == GCS_VALIDATE {
+                return Ok(());
+            }
             if pszname.0.is_null() || cchmax == 0 {
                 return Err(Error::from_hresult(E_POINTER));
             }
-            let text = if utype == GCS_HELPTEXTA || utype == GCS_HELPTEXTW {
-                kind.help()
-            } else {
-                kind.verb()
+            let text = match utype & !GCS_UNICODE {
+                // GCS_VERBA/W
+                0 => kind.verb(),
+                // GCS_HELPTEXTA/W
+                1 => kind.help(),
+                _ => return Err(Error::from_hresult(E_INVALIDARG)),
             };
             unsafe {
                 if utype & GCS_UNICODE != 0 {
@@ -1313,20 +1410,21 @@ mod imp {
             guard(|| {
                 self.accept.set(false);
                 let archive = self.archive.borrow().clone();
-                let files: Vec<String> = match (archive.as_ref(), pdataobj) {
+                let files: Vec<OsString> = match (archive.as_ref(), pdataobj) {
                     (Some(archive), Some(data))
                         if shell_enabled() && shell_setting("DragAdd") =>
                     {
                         hdrop_paths(data)
-                        .into_iter()
-                        .filter(|p| p != archive)
-                            .map(|p| p.display().to_string())
+                            .into_iter()
+                            .filter(|p| p != archive)
+                            .map(|p| p.into_os_string())
                             .collect()
                     }
                     _ => Vec::new(),
                 };
                 if let (Some(archive), false) = (archive, files.is_empty()) {
-                    let mut args = vec!["add-to".to_string(), archive.display().to_string()];
+                    let mut args =
+                        vec![OsString::from("add-to"), archive.into_os_string()];
                     args.extend(files);
                     spawn_detached(&args);
                     self.set_effect(pdweffect, true);
@@ -1350,9 +1448,9 @@ mod imp {
         }
         fn Load(&self, pszfilename: &PCWSTR, _dwmode: STGM) -> Result<()> {
             guard(|| {
-                let path = unsafe { pszfilename.to_string() }
-                    .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
-                *self.archive.borrow_mut() = Some(PathBuf::from(path));
+                let path = unsafe { path_from_pwstr(*pszfilename) }
+                    .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+                *self.archive.borrow_mut() = Some(path);
                 Ok(())
             })
         }
@@ -1364,7 +1462,7 @@ mod imp {
         }
         fn GetCurFile(&self) -> Result<PWSTR> {
             match &*self.archive.borrow() {
-                Some(path) => alloc_pwstr(&path.display().to_string()),
+                Some(path) => alloc_pwstr_os(path.as_os_str()),
                 None => Err(Error::from_hresult(HRESULT(0x8000_4005u32 as i32))),
             }
         }
@@ -2435,11 +2533,13 @@ mod imp {
     // the root command (same behavior as Command::Root).
     impl IExplorerCommand_Impl for LegacyMenu_Impl {
         fn GetTitle(&self, array: Option<&IShellItemArray>) -> Result<PWSTR> {
-            alloc_pwstr(&kind_title(Kind::Root, &selection_paths(array)))
+            alloc_pwstr_os(&kind_title(Kind::Root, &selection_paths(array)))
         }
         fn GetIcon(&self, _array: Option<&IShellItemArray>) -> Result<PWSTR> {
             if shell_setting("MenuIcons") {
-                alloc_pwstr(&format!("{},0", exe_path().display()))
+                let mut icon = exe_path().into_os_string();
+                icon.push(",0");
+                alloc_pwstr_os(&icon)
             } else {
                 Err(Error::from_hresult(HRESULT(0x80004001u32 as i32)))
             }
@@ -2585,10 +2685,10 @@ mod imp {
     // ---- registry helpers for DllRegisterServer / DllUnregisterServer ----
 
     fn set_reg_string(key: &str, name: Option<&str>, value: &str) -> Result<()> {
-        set_reg_string_root(HKEY_CLASSES_ROOT, key, name, value)
+        set_reg_string_root(HKEY_CLASSES_ROOT, key, name, OsStr::new(value))
     }
 
-    fn set_reg_string_root(root: HKEY, key: &str, name: Option<&str>, value: &str) -> Result<()> {
+    fn set_reg_string_root(root: HKEY, key: &str, name: Option<&str>, value: &OsStr) -> Result<()> {
         unsafe {
             let mut hkey = HKEY::default();
             let subkey = HSTRING::from(key);
@@ -2606,7 +2706,7 @@ mod imp {
             if status.is_err() {
                 return Err(Error::from_hresult(HRESULT::from_win32(status.0)));
             }
-            let wide: Vec<u16> = value.encode_utf16().chain([0]).collect();
+            let wide: Vec<u16> = value.encode_wide().chain([0]).collect();
             let bytes: &[u8] =
                 std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             let value_name = name.map(HSTRING::from);
@@ -2658,11 +2758,10 @@ mod imp {
         }
     }
 
-    fn dll_path_string() -> String {
-        let module = MODULE.load(Ordering::SeqCst);
-        let mut buf = [0u16; 1024];
-        let len = unsafe { GetModuleFileNameW(HMODULE(module as *mut _), &mut buf) };
-        String::from_utf16_lossy(&buf[..len as usize])
+    fn dll_path() -> OsString {
+        module_path()
+            .map(|p| p.into_os_string())
+            .unwrap_or_else(|| OsString::from("RustRARExt.dll"))
     }
 
     const EXTS: [&str; 22] = [
@@ -2735,17 +2834,19 @@ mod imp {
         for (clsid, name) in CLASSES {
             let clsid_key = format!(r"CLSID\{clsid}");
             set_reg_string(&clsid_key, None, name)?;
-            set_reg_string(
+            set_reg_string_root(
+                HKEY_CLASSES_ROOT,
                 &format!(r"{clsid_key}\InprocServer32"),
                 None,
-                &dll_path_string(),
+                &dll_path(),
             )?;
             set_reg_string(
                 &format!(r"{clsid_key}\InprocServer32"),
                 Some("ThreadingModel"),
                 "Apartment",
             )?;
-            let _ = set_reg_string_root(HKEY_LOCAL_MACHINE, APPROVED_KEY, Some(clsid), name);
+            let _ =
+                set_reg_string_root(HKEY_LOCAL_MACHINE, APPROVED_KEY, Some(clsid), OsStr::new(name));
         }
         for key in handler_keys() {
             set_reg_string(&key, None, CLSID_STR)?;

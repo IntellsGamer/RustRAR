@@ -1287,6 +1287,7 @@ fn extra_set(pairs: &[(&str, &str)]) {
 /// removes the variable so a stale value from an earlier operation can
 /// never leak into the next one.
 fn set_env(pairs: &[(&str, Option<&str>)]) {
+    crate::record_operation_env(pairs);
     for (k, v) in pairs {
         match v {
             Some(v) => std::env::set_var(k, v),
@@ -1295,17 +1296,145 @@ fn set_env(pairs: &[(&str, Option<&str>)]) {
     }
 }
 
+/// Every operation variable the core reads, cleared before each
+/// GUI operation and restored afterwards. A leaked session value
+/// (an -ep4 prefix, large-memory-pages, rar-filters opt-out, a
+/// stale limit, carried ini switches, ...) must never resurrect
+/// into a GUI operation. Persisted settings are re-applied on
+/// top of the cleared state (so the large-memory-pages setting
+/// still works, from the settings file rather than ambient
+/// env), then the dialog's own values. Keep in sync with the
+/// identical list in gui.rs. Process-role markers (config
+/// location, elevation/ibck guards) are not operation options
+/// and are not cleared.
+const CANONICAL_OP_ENV: &[&str] = &[
+    "RUSTAR_LEVEL", "RUSTAR_METHOD", "RUSTAR_SOLID", "RUSTAR_OVERWRITE",
+    "RUSTAR_DICTIONARY", "RUSTAR_NAME_ENCODING", "RUSTAR_FORCE", "RUSTAR_SFX",
+    "RUSTAR_KB", "RUSTAR_HP", "RUSTAR_VOLUME", "RUSTAR_THREADS",
+    "RUSTAR_EP", "RUSTAR_AG", "RUSTAR_RECURSE", "RUSTAR_WILDCARD_INPUTS",
+    "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL", "RUSTAR_SM",
+    "RUSTAR_TA", "RUSTAR_TB", "RUSTAR_AP", "RUSTAR_ED",
+    "RUSTAR_TL", "RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK",
+    "RUSTAR_MS", "RUSTAR_CFG_OFF", "RUSTAR_QUIET", "RUSTAR_INUL",
+    "RUSTAR_IDC", "RUSTAR_ILOG", "RUSTAR_WORKDIR", "RUSTAR_RI",
+    "RUSTAR_RI_SLEEP", "RUSTAR_SI", "RUSTAR_SO", "RUSTAR_C_OFF",
+    "RUSTAR_OL", "RUSTAR_OP", "RUSTAR_OH", "RUSTAR_AD",
+    "RUSTAR_AS", "RUSTAR_AI", "RUSTAR_DS", "RUSTAR_VER",
+    "RUSTAR_TS", "RUSTAR_DELETE_MODE", "RUSTAR_SC_G", "RUSTAR_SC_L",
+    "RUSTAR_SC_C", "RUSTAR_EN", "RUSTAR_RV", "RUSTAR_RR",
+    "RUSTAR_HT", "RUSTAR_QO", "RUSTAR_SOLID_PAR", "RUSTAR_VP",
+    "RUSTAR_VN", "RUSTAR_ISND", "RUSTAR_AC", "RUSTAR_AO",
+    "RUSTAR_DH", "RUSTAR_OC", "RUSTAR_IEML", "RUSTAR_SE",
+    "RUSTAR_IERR", "RUSTAR_OI", "RUSTAR_OS", "RUSTAR_OW",
+    "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_PATH", "RUSTAR_SFX_SETUP",
+    "RUSTAR_SFX_SILENT", "RUSTAR_SFX_OVERWRITE", "RUSTAR_SFX_LICENSE", "RUSTAR_SFX_LICENSE_TITLE",
+    "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON", "RUSTAR_SFX_TEMPMODE", "RUSTAR_SFX_TEMP_QUESTION",
+    "RUSTAR_SFX_TEMP_TITLE", "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_CLEAR", "RUSTAR_AF",
+    "RUSTAR_COMMENT_TEXT", "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN", "RUSTAR_LOCK",
+    "RUSTAR_TEST_AFTER", "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_EXTRACT_GATE",
+    "RUSTAR_AG_BEFORE", "RUSTAR_AM", "RUSTAR_CLI_ADD", "RUSTAR_CP",
+    "RUSTAR_DA", "RUSTAR_DICT", "RUSTAR_DICT_X", "RUSTAR_DICT_X_LIMIT",
+    "RUSTAR_EATTR", "RUSTAR_FILES_ONLY", "RUSTAR_FORCE_ADD", "RUSTAR_FRESHEN_ADD",
+    "RUSTAR_HENC_ENCRYPT_AFTER_POST", "RUSTAR_HENC_PLAIN_TMP", "RUSTAR_IADM", "RUSTAR_IDN",
+    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG", "RUSTAR_INI_CARRIED",
+    "RUSTAR_IOFF", "RUSTAR_IVER", "RUSTAR_LIM", "RUSTAR_LIM_DEADLINE",
+    "RUSTAR_LIM_DISK", "RUSTAR_LIM_MEM", "RUSTAR_LISTFILES", "RUSTAR_LOG",
+    "RUSTAR_MA", "RUSTAR_MAX_DICT_EXTRACT_GB", "RUSTAR_MAX_TOTAL_BYTES", "RUSTAR_MC",
+    "RUSTAR_ME", "RUSTAR_MES", "RUSTAR_MLP", "RUSTAR_MOTW_MODE",
+    "RUSTAR_MOTW_TYPES", "RUSTAR_MOTW_ZONE_ONLY", "RUSTAR_NOPE_X", "RUSTAR_OI_MIN",
+    "RUSTAR_OI_MODE", "RUSTAR_OM", "RUSTAR_ONI", "RUSTAR_OPEN",
+    "RUSTAR_POST_ACTIVE", "RUSTAR_POST_DONE", "RUSTAR_PRESERVE_QO", "RUSTAR_PRESERVE_RR",
+    "RUSTAR_PROHIBITED_ENABLED", "RUSTAR_PROHIBITED_TYPES", "RUSTAR_SFX_ADMIN", "RUSTAR_SFX_MODULE",
+    "RUSTAR_SV", "RUSTAR_TIME_SEL", "RUSTAR_TK_DATE", "RUSTAR_TL_MTIME",
+    "RUSTAR_VD", "RUSTAR_VD_ACTIVE", "RUSTAR_VOLUME_ACTIVE", "RUSTAR_VOLUME_AUTO",
+    "RUSTAR_VOLUME_LIST", "RUSTAR_VOLUME_TMP_POST", "RUSTAR_EP4", "RUSTAR_LARGE_MEMORY_PAGES",
+    "RUSTAR_RAR_FILTERS",
+];
+
+/// Process-global env is shared by every worker: one operation
+/// at a time may hold it. A backgrounded operation keeps the
+/// lock until it finishes; the next operation's worker waits
+/// instead of racing the env (and the password store) under it.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Guards alive on any thread; settings env application from
+/// another thread defers while this is nonzero.
+static ENV_OP_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Settings whose env application was deferred during an
+/// operation; applied when the outermost guard drops.
+static PENDING_SETTINGS_ENV: std::sync::Mutex<Option<crate::Settings>> =
+    std::sync::Mutex::new(None);
+thread_local! {
+    /// Guards alive on this thread. A nested guard inherits the
+    /// outer operation's env instead of re-locking (deadlock)
+    /// or re-clearing the outer dialog's values.
+    static ENV_GUARD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn env_op_active() -> bool {
+    ENV_OP_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+fn env_guard_depth() -> usize {
+    ENV_GUARD_DEPTH.with(|d| d.get())
+}
+
 /// RAII env snapshot: values set through the guard are restored to
 /// their previous state on drop (including early returns and panics),
 /// so a dialog password, FORCE flag, or TMP override for one operation
 /// never leaks into the next one or into child processes afterwards.
+/// The outermost guard holds ENV_LOCK for the whole operation,
+/// clears the canonical operation env, and re-applies persisted
+/// settings on top; dialog values layer over that via `set`.
 struct EnvGuard {
     saved: Vec<(String, Option<std::ffi::OsString>)>,
+    outermost: bool,
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
 }
 impl EnvGuard {
     fn new() -> Self {
-        crate::begin_operation();
-        EnvGuard { saved: Vec::new() }
+        let outermost = env_guard_depth() == 0;
+        let lock = if outermost {
+            Some(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        };
+        ENV_GUARD_DEPTH.with(|d| d.set(d.get() + 1));
+        ENV_OP_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut guard = EnvGuard {
+            saved: Vec::new(),
+            outermost,
+            _lock: lock,
+        };
+        if outermost {
+            // An elevated retry carries the failed operation's
+            // core options in env; capture them before clearing
+            // so settings re-application cannot overwrite them.
+            let carried: Vec<(&str, Option<String>)> =
+                if std::env::var("RUSTAR_ELEVATED_RETRY").is_ok() {
+                    [
+                        "RUSTAR_LEVEL",
+                        "RUSTAR_METHOD",
+                        "RUSTAR_SOLID",
+                        "RUSTAR_OVERWRITE",
+                        "RUSTAR_THREADS",
+                        "RUSTAR_DICTIONARY",
+                    ]
+                    .iter()
+                    .map(|k| (*k, std::env::var(k).ok()))
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+            crate::begin_operation();
+            let clear: Vec<(&str, Option<&str>)> =
+                CANONICAL_OP_ENV.iter().map(|k| (*k, None)).collect();
+            guard.set(&clear);
+            apply_settings_env(&crate::load_settings());
+            for (key, value) in &carried {
+                guard.set(&[(*key, value.as_deref())]);
+            }
+        }
+        guard
     }
     fn set(&mut self, pairs: &[(&str, Option<&str>)]) {
         crate::record_operation_env(pairs);
@@ -1326,6 +1455,21 @@ impl Drop for EnvGuard {
             match v {
                 Some(v) => std::env::set_var(&k, v),
                 None => std::env::remove_var(&k),
+            }
+        }
+        ENV_GUARD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        ENV_OP_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if self.outermost {
+            // Flush settings env deferred during the operation
+            // while still holding the lock, so the next
+            // operation cannot start on half-applied settings.
+            let pending = PENDING_SETTINGS_ENV
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(settings) = pending {
+                // This guard still holds ENV_LOCK here.
+                apply_settings_env_locked(&settings);
             }
         }
     }
@@ -3722,6 +3866,7 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
                         HWND::default(),
                         &format!("Extracting {name}"),
                         move |_cancel| {
+                            let _guard = EnvGuard::new();
                             crate::progress_begin(total, "Extracting");
                             crate::extract_user(&path, dest, true)
                                 .map(|_| String::new())
@@ -3758,6 +3903,7 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
                         out.file_name().unwrap_or_default().to_string_lossy()
                     );
                     let outcome = run_worker(HWND::default(), &title, move |_cancel| {
+                        let _guard = EnvGuard::new();
                         crate::progress_begin(0, "Creating");
                         let r = if ext == "rar" {
                             crate::create_archive(&out, &inputs)
@@ -10396,7 +10542,9 @@ fn set_tree_mode(app: *mut App, mode: i32) {
 }
 fn set_encoding(app: *mut App, value: &str) {
     extra_set(&[("name_encoding", value)]);
-    std::env::set_var("RUSTAR_NAME_ENCODING", value);
+    // Env projection defers while an operation runs on another
+    // thread; the persisted value applies when it finishes.
+    apply_settings_env(&crate::load_settings());
     unsafe {
         (*app).update_enablement();
         // Display transcoding applies on refresh; stored names and
@@ -10456,6 +10604,7 @@ fn open_archive(app: *mut App, path: PathBuf) {
         let path_worker = path.clone();
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Opening archive", move |_cancel| {
+            let _guard = EnvGuard::new();
             let result = crate::list_entry_infos_verified(&path_worker)
                 .map_err(|e| e.to_string());
             if let Ok(mut s) = slot_worker.lock() {
@@ -10576,6 +10725,9 @@ fn save_copy(app: *mut App) {
             let owner = (*app).hwnd;
             let out_worker = out.clone();
             let outcome = run_worker(owner, "Saving archive copy", move |cancel| {
+                // Serialize against an operation mutating the
+                // archive, so the copy cannot be torn.
+                let _guard = EnvGuard::new();
                 let tmp = unique_sibling_temp(&out_worker, "copy");
                 let result = std::fs::copy(&src, &tmp)
                     .map_err(|e| format!("Save failed: {e}"))
@@ -10951,9 +11103,10 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
         let outcome = run_worker(owner, "Extracting", move |cancel| {
             crate::progress_set_total(total_bytes);
-            // Env is process-global: guard restores overwrite/EP and
-            // any dialog password on every exit, and the modal worker
-            // prevents a concurrent operation from racing it.
+            // Env is process-global: the guard clears the canonical
+            // operation env, layers overwrite/EP and any dialog
+            // password, restores everything on every exit, and its
+            // lock serializes against concurrent operations.
             let mut guard = EnvGuard::new();
             guard.set(&[
                 ("RUSTAR_OVERWRITE", Some(overwrite.as_str())),
@@ -11185,6 +11338,7 @@ fn do_test(app: *mut App) {
         let owner = (*app).hwnd;
         let archive_worker = archive.clone();
         let outcome = run_worker(owner, "Testing archive", move |_cancel| {
+            let _guard = EnvGuard::new();
             crate::test(&archive_worker)
                 .map(|()| format!("{}: OK ({files} files)", archive_worker.display()))
                 .map_err(|e| format!("Test failed: {e}"))
@@ -11199,8 +11353,9 @@ fn do_test(app: *mut App) {
         }
     }
 }
-/// view_entry on a worker with TMP/TEMP scoped by EnvGuard (restored
-/// afterwards instead of leaking into the process environment).
+/// View one entry on a worker under EnvGuard: canonical env
+/// clearing plus persisted settings (temp folder included),
+/// serialized against any other operation.
 fn view_entry_worker(
     app: *mut App,
     archive: PathBuf,
@@ -11218,6 +11373,7 @@ fn view_entry_worker(
         None
     };
     let outcome = run_worker(owner, "Opening file", move |_cancel| {
+        let _guard = EnvGuard::new();
         let result = (|| -> Result<(PathBuf, PathBuf), String> {
             let base = entry
                 .name
@@ -11410,6 +11566,7 @@ fn do_view(app: *mut App) {
             ));
             let slot_worker = slot.clone();
             let outcome = run_worker(owner, "Opening file", move |_cancel| {
+                let _guard = EnvGuard::new();
                 let result = unique_temp_dir("view-all")
                     .map_err(|e| e.to_string())
                     .and_then(|dir| {
@@ -11533,6 +11690,7 @@ fn do_delete(app: *mut App) {
         let archive_worker = archive.clone();
         let names_worker = names.clone();
         let outcome = run_worker(owner, "Deleting entries", move |_cancel| {
+            let _guard = EnvGuard::new();
             crate::delete_entries(&archive_worker, &names_worker)
                 .map(|()| {
                     format!(
@@ -11609,6 +11767,7 @@ fn do_rename(app: *mut App) {
             let old_name = row.info.name.clone();
             let new_worker = new_name.clone();
             let outcome = run_worker(owner, "Renaming entry", move |_cancel| {
+                let _guard = EnvGuard::new();
                 crate::rename_entry(&archive_worker, &old_name, &new_worker)
                     .map(|()| format!("Renamed {old_name} -> {new_worker}"))
                     .map_err(|e| format!("Rename failed: {e}"))
@@ -11681,6 +11840,12 @@ fn zip_comment_text(path: &Path) -> String {
 /// "Word wrap in comment".
 fn show_archive_comment(app: *mut App, archive: &Path) {
     unsafe {
+        // Optional display: never block the UI on the env lock
+        // behind a backgrounded operation.
+        if env_op_active() {
+            return;
+        }
+        let _guard = EnvGuard::new();
         let comment = crate::get_comment(archive)
             .ok()
             .flatten()
@@ -11814,6 +11979,7 @@ fn comment_dialog(app: *mut App) {
             let archive_worker = archive.clone();
             let text = result.get(101).to_string();
             let outcome = run_worker(owner, "Setting comment", move |_cancel| {
+                let _guard = EnvGuard::new();
                 crate::comment(&archive_worker, Some(&text))
                     .map(|()| format!("Comment set on {}", archive_worker.display()))
                     .map_err(|e| format!("Comment failed: {e}"))
@@ -11833,6 +11999,16 @@ fn comment_dialog(app: *mut App) {
 fn sfx_dialog(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
+        // The script prefill reads the archive comment through
+        // the core; refuse rather than freeze the UI on the env
+        // lock or silently lose the existing script options.
+        if env_op_active() {
+            err_box(
+                (*app).hwnd,
+                "An operation is running; wait for it to finish before converting to SFX.",
+            );
+            return;
+        }
         let stem = archive
             .file_stem()
             .unwrap_or_default()
@@ -11862,7 +12038,10 @@ fn sfx_dialog(app: *mut App) {
         }
         // SFX options, prefilled from any script already stored
         // in the archive comment; cancel aborts the conversion.
-        let existing = crate::get_comment(&archive)
+        let existing = {
+            let _guard = EnvGuard::new();
+            crate::get_comment(&archive)
+        }
             .ok()
             .flatten()
             .map(|c| crate::SfxOptions::parse(&c))
@@ -12311,7 +12490,28 @@ fn export_settings(app: *mut App, ini: bool) {
         }
     }
 }
+/// Apply persisted settings to the process env, unless an
+/// operation is running on another thread (a backgrounded
+/// worker): then defer, and the outermost EnvGuard applies the
+/// latest deferred settings when it drops. Settings themselves
+/// are already persisted by the caller; only the env projection
+/// waits, so it cannot change under the running operation.
 fn apply_settings_env(s: &crate::Settings) {
+    if env_guard_depth() > 0 {
+        // The operating thread itself (EnvGuard re-application).
+        apply_settings_env_locked(s);
+        return;
+    }
+    match ENV_LOCK.try_lock() {
+        Ok(_lock) => apply_settings_env_locked(s),
+        Err(_) => {
+            *PENDING_SETTINGS_ENV
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+        }
+    }
+}
+fn apply_settings_env_locked(s: &crate::Settings) {
     // Session defaults from persisted settings. Operation-specific
     // values (dialog password, force, volume, ...) are layered with
     // EnvGuard and restored to these afterwards. An elevated
@@ -12391,12 +12591,15 @@ fn apply_settings_env(s: &crate::Settings) {
         ("reuse_window","RUSTAR_REUSE_WINDOW"),("windows_progress_bars","RUSTAR_WINDOWS_PROGRESS_BARS"),
         ("write_log","RUSTAR_WRITE_LOG"),("details_view","RUSTAR_DETAILS_VIEW"),
     ] {
-        match extra_get(key) {
+        let value = extra_get(key);
+        crate::record_operation_env(&[(env_key, value.as_deref())]);
+        match value {
             Some(v) => std::env::set_var(env_key, v),
             None => std::env::remove_var(env_key),
         }
     }
     for (key, value) in carried {
+        crate::record_operation_env(&[(key, value.as_deref())]);
         match value {
             Some(v) => std::env::set_var(key, v),
             None => std::env::remove_var(key),
@@ -13025,48 +13228,39 @@ fn info_dialog(app: *mut App) {
             return;
         }
         // SFX script options travel through the environment, as in
-        // the Add flow; the guard restores them afterwards.
-        let mut guard = EnvGuard::new();
-        if sfx_add {
-            let title = extra_get("sfx_title").unwrap_or_default();
-            let text = extra_get("sfx_text").unwrap_or_default();
-            let path = extra_get("sfx_path").unwrap_or_default();
-            let setup = extra_get("sfx_setup").unwrap_or_default();
-            let silent = if extra_flag("sfx_silent") { "1" } else { "0" };
-            let overwrite = extra_get("sfx_overwrite").unwrap_or_default();
-            guard.set(&[
+        // the Add flow. The guard is created inside the worker:
+        // holding it (and the env lock) on the UI thread across
+        // run_worker would deadlock against the worker's own guard.
+        let sfx_env: Vec<(&'static str, Option<String>)> = if sfx_add {
+            let non_empty = |key: &str| {
+                extra_get(key).filter(|v| !v.is_empty())
+            };
+            vec![
+                ("RUSTAR_SFX_TITLE", non_empty("sfx_title")),
+                ("RUSTAR_SFX_TEXT", non_empty("sfx_text")),
+                ("RUSTAR_SFX_PATH", non_empty("sfx_path")),
+                ("RUSTAR_SFX_SETUP", non_empty("sfx_setup")),
                 (
-                    "RUSTAR_SFX_TITLE",
-                    if title.is_empty() { None } else { Some(title.as_str()) },
+                    "RUSTAR_SFX_SILENT",
+                    Some(if extra_flag("sfx_silent") { "1" } else { "0" }.to_string()),
                 ),
-                (
-                    "RUSTAR_SFX_TEXT",
-                    if text.is_empty() { None } else { Some(text.as_str()) },
-                ),
-                (
-                    "RUSTAR_SFX_PATH",
-                    if path.is_empty() { None } else { Some(path.as_str()) },
-                ),
-                (
-                    "RUSTAR_SFX_SETUP",
-                    if setup.is_empty() { None } else { Some(setup.as_str()) },
-                ),
-                ("RUSTAR_SFX_SILENT", Some(silent)),
                 (
                     "RUSTAR_SFX_OVERWRITE",
-                    if overwrite.is_empty() || overwrite == "0" {
-                        None
-                    } else {
-                        Some(overwrite.as_str())
-                    },
+                    non_empty("sfx_overwrite").filter(|v| v != "0"),
                 ),
-            ]);
-        }
+            ]
+        } else {
+            Vec::new()
+        };
         let owner = (*app).hwnd;
         let archive_worker = archive.clone();
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
         let slot_worker = slot.clone();
         let outcome = run_worker(owner, "Applying archive options", move |_cancel| {
+            let mut guard = EnvGuard::new();
+            let refs: Vec<(&str, Option<&str>)> =
+                sfx_env.iter().map(|(k, v)| (*k, v.as_deref())).collect();
+            guard.set(&refs);
             let mut current = archive_worker.clone();
             let mut done: Vec<String> = Vec::new();
             let step = |name: &str, r: io::Result<()>| -> Result<(), String> {
@@ -13247,6 +13441,7 @@ fn copy_files_to_clipboard(app: *mut App) {
         let dir_worker = dir.clone();
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Copying files", move |cancel| {
+            let _guard = EnvGuard::new();
             let mut files: Vec<PathBuf> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             for e in &entries {
@@ -13317,6 +13512,7 @@ fn benchmark_dialog(app: *mut App) {
         // cancellation is honored between passes via check_cancel.
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Benchmark", move |_cancel| {
+            let _guard = EnvGuard::new();
             match crate::run_benchmark(128 * 1024 * 1024) {
                 Ok(r) => Ok(format!(
                     "Benchmark\r\n\r\nDictionary: {} KiB\r\nThreads: {}\r\nProcessed: {} bytes\r\nPacked: {} bytes\r\nTime: {:.2} s\r\nResult: {:.0} KB/s",
@@ -13381,6 +13577,7 @@ fn do_scan(app: *mut App) {
         }
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Scanning archive", move |_cancel| {
+            let _guard = EnvGuard::new();
             crate::scan_archive(&archive)
                 .map(|()| "Scan finished: no threats reported.".to_string())
                 .map_err(|e| format!("Scan: {e}"))
@@ -13535,6 +13732,7 @@ fn protect_dialog(app: *mut App) {
             let owner = (*app).hwnd;
             let archive_worker = archive.clone();
             let outcome = run_worker(owner, "Adding recovery record", move |_cancel| {
+                let _guard = EnvGuard::new();
                 crate::protect(&archive_worker, percent)
                     .map(|()| {
                         format!(
@@ -13577,6 +13775,7 @@ fn lock_dialog(app: *mut App) {
         let owner = (*app).hwnd;
         let archive_worker = archive.clone();
         let outcome = run_worker(owner, "Locking archive", move |_cancel| {
+            let _guard = EnvGuard::new();
             crate::lock_archive(&archive_worker, !locked)
                 .map(|()| {
                     format!(
@@ -16146,6 +16345,16 @@ fn password_prompt(owner: HWND, title: &str, confirm_needed: bool) -> Option<Str
 }
 fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
     unsafe {
+        // The password store is process-global: changing it while
+        // a backgrounded operation runs would swap the password
+        // under that operation.
+        if env_op_active() {
+            err_box(
+                owner,
+                "An operation is running; wait for it to finish before changing the password.",
+            );
+            return;
+        }
         if let Some(password) = password_prompt(owner, "Enter password", true) {
             if password.is_empty() {
                 crate::set_password(None);
@@ -16493,6 +16702,7 @@ fn find_dialog(app: *mut App) {
         ));
         let slot_worker = slot.clone();
         let outcome = run_worker((*app).hwnd, "Find files", move |cancel| {
+            let _guard = EnvGuard::new();
             let found = crate::find_search(&area_path, &params, cancel);
             if let Ok(mut s) = slot_worker.lock() {
                 *s = Some(found);
@@ -17550,6 +17760,9 @@ fn integrate_shell(app: *mut App, assoc_checked: &[bool; 18], user_extensions: &
         }
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Updating shell integration", move |cancel| {
+            // Serialize with archive operations; reg.exe children
+            // must not inherit a running operation's env either.
+            let _guard = EnvGuard::new();
             let mut failures: Vec<String> = Vec::new();
             for (ext, enabled) in exts {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -18282,6 +18495,17 @@ fn help_dialog(owner: HWND) {
 /// profile_use sets process env itself; snapshot/restore around it,
 /// then apply the profile settings deliberately via apply_settings_env.
 fn profile_use_guarded(name: &str) -> io::Result<crate::Settings> {
+    // profile_use sets process env itself; never under a running
+    // operation. The caller applies the returned settings via
+    // apply_settings_env, which defers the same way.
+    let _lock = match ENV_LOCK.try_lock() {
+        Ok(lock) => lock,
+        Err(_) => {
+            return Err(io::Error::other(
+                "an operation is running; wait for it to finish before using a profile",
+            ));
+        }
+    };
     let keys = [
         "RUSTAR_LEVEL",
         "RUSTAR_METHOD",

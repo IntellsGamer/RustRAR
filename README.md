@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.35-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.36-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.35 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.36 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.35-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.35/RustRAR-10.8.35-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.35-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.35/RustRAR-10.8.35-Portable.zip) |
-| **Source** | [RustRAR-10.8.35-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.35/RustRAR-10.8.35-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.36-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.36/RustRAR-10.8.36-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.36-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.36/RustRAR-10.8.36-Portable.zip) |
+| **Source** | [RustRAR-10.8.36-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.36/RustRAR-10.8.36-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,26 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.36
+
+- **Recovery and header encryption.** Header-encrypted
+  archives carrying a parity trailer can be edited again
+  (comment, quick-open removal, `-rr0`), a damaged end
+  header is regenerated instead of reported intact, an
+  embedded fake recovery record cannot shadow the real one,
+  and a derived recovery percent is labelled as derived.
+- **Volumes and SFX.** Mixed-suffix and spanned volume sets
+  are recognised by every mutator, multi-disk ZIP64 fields
+  are validated, SFX stripping refuses volume sets and
+  trailers, and rename/delete/comment refuse SFX payloads
+  instead of destroying the stub. Recovery-volume installs
+  refuse hard-linked, symlinked, or directory targets.
+- **GUI, shell, switches.** GUI operations run under one
+  canonical cleared option set with settings deferred during
+  operations, Explorer shell paths survive non-UTF-8 names,
+  and `-ma`, `-ep4`, `-ilog`, and `-ibck` behave as
+  documented.
 
 ## What's new in 10.8.35
 
@@ -90,25 +110,6 @@ the file-associations component. Windows 11 may still show its one-time
   session option before running, partial switch spellings
   are rejected, and mapped-drive paths in more switch values
   survive an administrator retry.
-
-## What's new in 10.8.34
-
-- **Repair safety.** Repairing an SFX volume set refuses any
-  sibling part as the output, recovery-volume sets are staged
-  and renamed into place only when complete, and a damaged
-  recovery-record or end header is regenerated instead of
-  being reported intact.
-- **Header-encrypted archives.** Setting a comment or
-  removing quick-open keeps the recovery protection (at the
-  percent you asked for), and `-rr0` combinations that would
-  silently resurrect a record are refused.
-- **Elevation, shell, and metadata.** Dialog actions no
-  longer prompt for administrator rights before you choose a
-  destination, turning shell integration off gates invoke,
-  enumeration, drag-drop, and property pages too, partial
-  output detection is budget-bounded, archive replacement
-  respects the umask and inherited ACLs, and SFX files stay
-  executable on Unix.
 
 ## Screenshots
 
@@ -142,11 +143,14 @@ the file-associations component. Windows 11 may still show its one-time
 
 ## Benchmarks
 
-Measured head-to-head against the original archiver in CI on the same
-runner, same files, same settings. Lower is better. Every benchmark
-cell archives, extracts, and then verifies every extracted file
-byte-for-byte (SHA-256) — a fast wrong answer fails the run. The
-current matrix is **72 cells, 0 failures**.
+Measured head-to-head against the original archiver in a manually
+dispatched CI benchmark run (the workflows do not run on every
+push), on the same runner, same files, same settings. Lower is
+better. Every benchmark cell archives, extracts, and then verifies
+every extracted file byte-for-byte (SHA-256) — a fast wrong answer
+fails the run. The recorded matrix behind the tables below is
+**72 cells, 0 failures**; numbers are from that run, not a live
+guarantee for every later commit.
 
 ### Small and many-file corpora
 
@@ -245,9 +249,12 @@ Exit codes follow the classic convention (`0` success, `6` missing archive,
 ## Join us ⭐
 
 RustRAR is built in the open and moving fast — new releases land
-constantly, every dialog screenshot-tested in CI, and interoperability
-is byte-checked both ways against the original archiver: a
-**442-pass / 0-fail** oracle matrix (24 documented skips where the
+constantly, dialogs are screenshot-tested in the manually
+dispatched CI build workflow, and interoperability is byte-checked
+both ways against the original archiver in the decoder-oracle
+workflow (manually dispatched, and on pushes that touch the RAR
+decoders): the most recent recorded oracle run was
+**442 pass / 0 fail** (24 documented skips where the
 original console tool cannot read a format at all) covering
 solid/encrypted/header-encrypted/volume/recovery/comment/SFX
 combinations, hostile names, corruption and wrong-password
@@ -258,8 +265,10 @@ byte-for-byte.
 - ⭐ **Star the repo** so more people find a free, faster alternative.
 - 🐛 **Found a bug or a weird archive?** Open an issue — hostile test
   files are especially welcome.
-- 🔧 **Want to contribute?** The codebase is plain Rust, CI builds
-  everything, and the CLI/GUI/format layers are cleanly separated.
+- 🔧 **Want to contribute?** The codebase is plain Rust, the
+  manually dispatched CI workflows build and test everything
+  (see [Building and testing](#building-and-testing)), and the
+  CLI/GUI/format layers are cleanly separated.
 - 📣 **Tell a friend** who's still clicking through trial dialogs.
 
 The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
@@ -548,26 +557,63 @@ uncompressed contents plus a combined digest.
   (payload format follows Archive format) and Convert archive
   to SFX, prefilled from a script already in the archive.
 
+## Building and testing
+
+You need a stable Rust toolchain. On Windows the GUI is native
+Win32 and the Explorer extension is a separate DLL crate; on
+other platforms the same binary builds with the fallback GUI and
+the shell crate is an empty stub.
+
+```sh
+cargo build --release                    # rustrar(.exe)
+cargo build --release -p rustrar-shell   # RustRARExt.dll (Windows)
+```
+
+Tests drive switches through process-global environment
+variables, so the unit suite runs serially:
+
+```sh
+cargo test --release -- --test-threads=1
+cargo test --release -p rustrar-shell -- --test-threads=1
+bash tests/crosscheck.sh ./target/release/rustrar
+```
+
+The cross-check needs independent readers on PATH (7-Zip with
+its RAR codec, libarchive/bsdtar, unar; on Ubuntu:
+`7zip 7zip-rar libarchive-tools unar`). Its rarpar leg only runs
+where rarpar is installed locally — rarpar is not in the Ubuntu
+archives, so that leg skips (and says so) in CI and is covered
+there by the `.rev` spec-conformance unit test instead.
+
+CI is not per-push: the build, benchmark and release workflows
+are manually dispatched (`workflow_dispatch`), and the
+decoder-oracle workflow additionally runs on pushes that touch
+the RAR decoders. A green badge therefore means the last
+dispatched run passed, not that every commit was built by CI.
+
 ## License
 
 MIT — see `LICENSE`. Free for everyone, forever. The vendored
 sevenz-rust under `vendor/` is Apache-2.0 (see `NOTICE`).
 
 Interoperability is oracle-checked both ways against the original
-archiver in CI (442 pass / 0 fail / 24 documented skips: methods,
+archiver in the decoder-oracle workflow (most recent recorded run:
+442 pass / 0 fail / 24 documented skips: methods,
 solid, encryption, header encryption, volumes, recovery, comments,
 SFX, Unicode names, hostile names, corruption negatives, and
 append/update/rename/delete mutation, with byte-identical tree
 comparison), and cross-checked against independent readers
-(7-Zip, libarchive, unar, rarpar) by `tests/crosscheck.sh`, which
-CI runs on Ubuntu: RustRAR RAR (compressed, solid, stored, and
-native multi-volume `stem.partN.rar`), ZIP and 7z archives with
-Persian names must extract byte-identical in those tools, their
-ZIP/7z archives must extract byte-identical in RustRAR, and
-rarpar must rebuild a deleted volume from RustRAR `.rev` files
-with no renaming. Known limit: bsdtar does not open sibling RAR
-volumes by itself (the cross-check feeds it the concatenated
-volume stream, which it extracts byte-identical; 7-Zip, unar,
-rarpar and RustRAR chain partN sets from part1).
+(7-Zip, libarchive, unar) by `tests/crosscheck.sh`, which the
+manually dispatched CI build runs on Ubuntu: RustRAR RAR
+(compressed, solid, stored, and native multi-volume
+`stem.partN.rar`), ZIP and 7z archives with Persian names must
+extract byte-identical in those tools, and their ZIP/7z archives
+must extract byte-identical in RustRAR. Where rarpar is installed
+locally, the same script also checks that rarpar rebuilds a
+deleted volume from RustRAR `.rev` files with no renaming; that
+leg is local-only, as noted above. Known limit: bsdtar does not
+open sibling RAR volumes by itself (the cross-check feeds it the
+concatenated volume stream, which it extracts byte-identical;
+7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.35.
+Version 10.8.36.

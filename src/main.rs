@@ -782,12 +782,11 @@ fn unc_rewrite_arg(arg: &str) -> String {
         "@",
         "-x@",
         "-n@",
-        "-pm",
-        "--sfx-path=",
+        // Not path-valued: -pm is a saved-password name and
+        // --sfx-path/--sfx-license/--sfx-setup are target-machine
+        // script text; rewriting them corrupts their meaning.
         "--sfx-icon=",
         "--sfx-image=",
-        "--sfx-license=",
-        "--sfx-setup=",
     ] {
         if let Some(rest) = arg.strip_prefix(prefix) {
             let rewritten = unc_rewrite(rest);
@@ -821,8 +820,30 @@ fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedCon
     // Arguments travel in the context file, not the command
     // line: ShellExecuteEx parameters cap near 32k characters,
     // which many-file selections exceed.
+    // Literal-operand commands (rename entry names, comment
+    // text, find patterns): only the archive operand and
+    // switches are paths; the rest must travel verbatim.
+    let literal_cmd = parsed_command(args).is_some_and(|(_, cmd)| {
+        matches!(
+            cmd.to_ascii_lowercase().as_str(),
+            "c" | "comment" | "rn" | "rename" | "d" | "delete" | "cat" | "p" | "find"
+                | "i" | "config" | "profile" | "cw"
+        )
+    });
+    let mut operands_seen = 0usize;
     for arg in args {
-        text.push_str(&format!("arg={}\n", context_escape(&unc_rewrite_arg(arg))));
+        let is_operand = !arg.starts_with('-');
+        if is_operand {
+            operands_seen += 1;
+        }
+        // operands_seen counts the command itself as first.
+        let verbatim = literal_cmd && is_operand && operands_seen > 2;
+        let carried = if verbatim {
+            arg.clone()
+        } else {
+            unc_rewrite_arg(arg)
+        };
+        text.push_str(&format!("arg={}\n", context_escape(&carried)));
     }
     if let Ok(cwd) = env::current_dir() {
         text.push_str(&format!("cwd={}\n", context_escape(&unc_rewrite(&cwd.to_string_lossy()))));
@@ -1367,6 +1388,7 @@ fn switch_value(args: &[String], name: &str) -> Option<String> {
             break;
         }
         if let Some(v) = a.strip_prefix(name) {
+            let v = v.strip_prefix('=').unwrap_or(v);
             if !v.is_empty() {
                 found = Some(v.to_string());
             }
@@ -2184,7 +2206,7 @@ fn ibck_position(args: &[String]) -> Option<usize> {
             i += 2;
             continue;
         }
-        if a == "-ibck" && (i < cmd_idx || (!literal_cmd && operands <= 1)) {
+        if a == "-ibck" && (i < cmd_idx || !literal_cmd) {
             return Some(i);
         }
         if i > cmd_idx && !a.starts_with('-') {
@@ -2260,6 +2282,15 @@ fn main() -> ExitCode {
     let ibck_pos = ibck_position(&args);
     let ibck_ini = ini_default_switches(&args).iter().any(|a| a == "-ibck");
     if ibck_pos.is_some() || ibck_ini {
+        // The background child has no stdin/stdout: stdin-fed
+        // or stdout-producing switches would fail silently
+        // while the parent reports success.
+        if args.iter().any(|a| {
+            a.starts_with("-si") || a == "-so" || a == "-p" || a == "-hp" || a == "-z"
+        }) {
+            eprintln!("rustrar: -ibck cannot be combined with -si, -so, or bare -p/-hp/-z (background process has no stdin/stdout)");
+            return ExitCode::from(7);
+        }
         let pos = ibck_pos.unwrap_or(usize::MAX);
         if env::var("RUSTAR_IBCK_CHILD").is_err()
             && !env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1")
@@ -2310,10 +2341,19 @@ fn main() -> ExitCode {
     });
     // -ilog (argv or ini) must be known before preflight
     // returns, or declined/readonly runs log nothing.
-    if let Some(file) = switch_value(&elev_args, "-ilog") {
-        env::set_var("RUSTAR_ILOG", file);
-    } else if elev_args.iter().any(|a| a == "-ilog") {
-        env::set_var("RUSTAR_ILOG", "rar.log");
+    // Last -ilog wins, bare or with file, matching the parser.
+    for a in &elev_args {
+        if a == "--" {
+            break;
+        }
+        if a == "-ilog" {
+            env::set_var("RUSTAR_ILOG", "rar.log");
+        } else if let Some(file) = a.strip_prefix("-ilog") {
+            let file = file.strip_prefix('=').unwrap_or(file);
+            if !file.is_empty() {
+                env::set_var("RUSTAR_ILOG", file);
+            }
+        }
     }
     // Preflight: a privileged destination prompts before any
     // work, so declining truly writes nothing and no partial
@@ -5707,7 +5747,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                     | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
                     | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
                     | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-os" | "-ow" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc" | "-mes"
+                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-os" | "-ow" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc" | "-mes" | "-ibck"
             ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-rv", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se", "-ai", "-as", "-ds", "-oi", "-pm", "-ad", "-ed", "-tk", "-ep4", "-ht", "-lim", "-log", "-mc", "-me", "-om", "-af", "-cp", "-ma", "-qo", "-r0", "-sv", "-da", "-oni", "-vd", "-am", "-e", "--sfx-"]
                 .iter()
                 .any(|p| a.starts_with(p))
@@ -5932,6 +5972,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad("-md dictionary must be 64k..64g"));
             }
             env::set_var("RUSTAR_DICT", bytes.to_string());
+        } else if let Some(v) = a.strip_prefix("-ma") {
+            if !matches!(v, "" | "4" | "5") {
+                return Err(bad("-ma must be -ma4 or -ma5"));
+            }
+            env::set_var("RUSTAR_MA", if v.is_empty() { "5" } else { v });
         } else if a.starts_with("-m") {
             // RAR -m0..-m5 -> level 0,1,3,5,7,9; anything else is an error.
             let rest = &a[2..];
@@ -7505,7 +7550,18 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
                                 let rec_size = u64::from_le_bytes(tail[rec + 4..rec + 12].try_into().unwrap());
                                 let rec_abs = tail_start + rec as u64;
                                 if rec_abs + 12 + rec_size == loc_abs {
+                                    // Multi-disk ZIP64: locator and
+                                    // record disk fields must say
+                                    // single-disk, like the plain EOCD.
+                                    let loc_disk = u32::from_le_bytes(tail[i - 16..i - 12].try_into().unwrap());
+                                    let loc_total_disks = u32::from_le_bytes(tail[i - 4..i].try_into().unwrap());
+                                    let rec_disk = u32::from_le_bytes(tail[rec + 16..rec + 20].try_into().unwrap());
+                                    let rec_cd_disk = u32::from_le_bytes(tail[rec + 20..rec + 24].try_into().unwrap());
+                                    let rec_entries_disk = u64::from_le_bytes(tail[rec + 24..rec + 32].try_into().unwrap());
                                     let total = u64::from_le_bytes(tail[rec + 32..rec + 40].try_into().unwrap());
+                                    if loc_disk != 0 || loc_total_disks > 1 || rec_disk != 0 || rec_cd_disk != 0 || rec_entries_disk != total {
+                                        return None;
+                                    }
                                     let cd_size = u64::from_le_bytes(tail[rec + 40..rec + 48].try_into().unwrap());
                                     let cd_off = u64::from_le_bytes(tail[rec + 48..rec + 56].try_into().unwrap());
                                     // CD ends where the ZIP64 record begins.
@@ -8115,12 +8171,32 @@ fn present_volume_numbers(path: &Path, prefix: &str, suffix: &str) -> Vec<u32> {
     let scan_dir = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
     let mut nums = Vec::new();
     if let Ok(rd) = fs::read_dir(&scan_dir) {
+        // Case-insensitive, and .rar/.exe first parts chain to
+        // .rar siblings: an SFX set is part1.exe + part2.rar.
+        let alt_suffix = if ends_with_ci(suffix, ".exe") {
+            Some(format!("{}.rar", &suffix[..suffix.len() - 4]))
+        } else if ends_with_ci(suffix, ".rar") {
+            Some(format!("{}.exe", &suffix[..suffix.len() - 4]))
+        } else {
+            None
+        };
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
-            if let Some(mid) = fname
-                .strip_prefix(prefix)
-                .and_then(|s| if suffix.is_empty() { Some(s) } else { s.strip_suffix(suffix) })
-            {
+            let lower = fname.to_lowercase();
+            let prefix_l = prefix.to_lowercase();
+            let suffix_l = suffix.to_lowercase();
+            let stripped = lower.strip_prefix(&prefix_l).and_then(|s| {
+                if suffix_l.is_empty() {
+                    Some(s.to_string())
+                } else if let Some(m) = s.strip_suffix(&suffix_l) {
+                    Some(m.to_string())
+                } else if let Some(alt) = &alt_suffix {
+                    s.strip_suffix(&alt.to_lowercase()).map(|m| m.to_string())
+                } else {
+                    None
+                }
+            });
+            if let Some(mid) = stripped.as_deref() {
                 if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(n) = mid.parse::<u32>() {
                         nums.push(n);
@@ -8225,7 +8301,47 @@ fn old_volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
 /// True when `path` belongs to a multi-part (or gapped) volume set,
 /// including sets volume_parts() alone would miss because of a gap.
 fn is_volume_set(path: &Path) -> bool {
+    // Payload-declared volume state wins over the filename:
+    // a renamed first volume is still a volume.
+    let service = rar5_service::service_info(path);
+    if service.volume {
+        return true;
+    }
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
+    // Spanned ZIP: vol.z01 beside vol.zip, or vol.zip.001.
+    if ends_with_ci(&name, ".zip") {
+        let stem = &name[..name.len() - 4];
+        let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+        if let Ok(rd) = fs::read_dir(if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir }) {
+            for e in rd.flatten() {
+                let f = e.file_name().to_string_lossy().to_lowercase();
+                let stem_l = stem.to_lowercase();
+                if f == format!("{stem_l}.z01")
+                    || f == format!("{stem_l}.zip.001")
+                    || f == format!("{stem_l}.001")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    // Renamed SFX first volume: set.exe beside set.part2.rar.
+    if ends_with_ci(&name, ".exe") {
+        let stem = &name[..name.len() - 4];
+        let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+        let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
+        if let Ok(rd) = fs::read_dir(&scan) {
+            for e in rd.flatten() {
+                let f = e.file_name().to_string_lossy().to_lowercase();
+                if f.starts_with(&format!("{}.part", stem.to_lowercase()))
+                    && (f.ends_with(".rar") || f.ends_with(".exe"))
+                    && f != name.to_lowercase()
+                {
+                    return true;
+                }
+            }
+        }
+    }
     if is_rar_volume_name(&name) {
         // A lone part1 is a complete single-volume archive and
         // must stay modifiable; only a
@@ -8595,9 +8711,19 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
                 if local_off == 0xFFFF_FFFF {
                     local_off = take(&mut q).ok_or_else(|| bad("corrupt ZIP64 extra field"))?;
                 }
-                let _ = disk_start;
+                if disk_start == 0xFFFF {
+                    // ZIP64 disk field is u32 after the sizes.
+                    if q + 4 > e + 4 + sz
+                        || u32::from_le_bytes(extra[q..q + 4].try_into().unwrap()) != 0
+                    {
+                        return Err(bad("corrupt ZIP: multi-disk entry"));
+                    }
+                }
             }
             e += 4 + sz;
+        }
+        if disk_start == 0xFFFF && !extra.windows(2).any(|w| w == [0x01, 0x00]) {
+            return Err(bad("corrupt ZIP: multi-disk entry"));
         }
         // Stored entries carry identical sizes (AES adds salt+verifier
         // +tag = 28); directory entries carry no data.
@@ -10434,6 +10560,24 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                     format!("{full}/")
                 } else {
                     full
+                }
+            }
+            _ => name,
+        };
+        // -ep4<prefix>: exclude that leading path prefix from
+        // stored names (component boundary only).
+        let name = match env::var("RUSTAR_EP4") {
+            Ok(prefix) if !prefix.is_empty() => {
+                let p = prefix.replace('\\', "/");
+                let p = p.trim_matches('/');
+                let lower = name.to_lowercase();
+                let pl = p.to_lowercase();
+                if lower == pl {
+                    name.rsplit('/').next().unwrap_or(&name).to_string()
+                } else if lower.starts_with(&format!("{pl}/")) {
+                    name[p.len() + 1..].to_string()
+                } else {
+                    name
                 }
             }
             _ => name,
@@ -12640,7 +12784,10 @@ fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
         let mut main_body = Vec::new();
         write_vint(&mut main_body, main_flags);
         if main_flags & 0x0002 != 0 {
-            write_vint(&mut main_body, volume_number.unwrap_or(0));
+            let n = volume_number.ok_or_else(|| {
+                bad("corrupt RAR5 main header: volume-number flag set but no number present")
+            })?;
+            write_vint(&mut main_body, n);
         }
         let main = if preserved_extra.is_empty() {
             rar5_block(1, 0, None, None, &main_body)
@@ -16997,6 +17144,11 @@ fn protect_inner(path: &Path, percent: u32, allow_locked: bool) -> io::Result<()
     if !allow_locked {
         ensure_unlocked(path)?;
     }
+    if is_volume_set(path) {
+        return Err(bad(
+            "protect (rr) does not support volume sets; use recovery volumes (rv) for the set",
+        ));
+    }
     if format == Format::Rar {
         let info = rar5_service::service_info(path);
         if info.is_rar5 && !info.header_encrypted && !info.volume {
@@ -18672,12 +18824,17 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                     );
                 } else {
                     println!(
-                        "repaired {} -> {} ({} damaged sector(s) in {} range(s) rebuilt from the {}% native recovery record)",
+                        "repaired {} -> {} ({} damaged sector(s) in {} range(s) rebuilt from the {}% native recovery record{})",
                         path.display(),
                         rar_out.display(),
                         outcome.damaged_sectors,
                         outcome.repaired_ranges,
-                        outcome.percent
+                        outcome.percent,
+                        if outcome.percent_derived {
+                            "; percent derived from record geometry, original percent unrecoverable"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 return Ok(());
@@ -19884,6 +20041,9 @@ fn rewrite_rar_entries(
     } else {
         None
     };
+    // Archive comment survives the repack (byte-exact where
+    // possible); dropping it on rename/delete was silent loss.
+    let saved_comment = get_comment_bytes(path).ok().flatten();
     let volume = is_volume_set(path) || info.volume || requested_volume.is_some();
     let solid = info.main_flags & 0x0004 != 0;
     let part_size = requested_volume
@@ -19924,7 +20084,8 @@ fn rewrite_rar_entries(
             "RUSTAR_SOLID", "RUSTAR_VOLUME", "RUSTAR_VOLUME_LIST",
             "RUSTAR_HP", "RUSTAR_FORCE", "RUSTAR_CLI_ADD",
             "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_OVERWRITE", "RUSTAR_SFX",
-            "RUSTAR_POST_ACTIVE", "RUSTAR_VN",
+            "RUSTAR_POST_ACTIVE", "RUSTAR_VN", "RUSTAR_COMMENT_TEXT",
+            "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN",
         ]
         .iter()
         .map(|k| (*k, env::var(k).ok()))
@@ -19943,8 +20104,12 @@ fn rewrite_rar_entries(
         }
         env::set_var("RUSTAR_FORCE", "1");
         env::set_var("RUSTAR_OVERWRITE", "overwrite");
-        for k in ["RUSTAR_CLI_ADD", "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_SFX", "RUSTAR_POST_ACTIVE", "RUSTAR_VN"] {
+        for k in ["RUSTAR_CLI_ADD", "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_SFX", "RUSTAR_POST_ACTIVE", "RUSTAR_VN", "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN"] {
             env::remove_var(k);
+        }
+        match saved_comment.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
+            Some(text) => env::set_var("RUSTAR_COMMENT_TEXT", text),
+            None => env::remove_var("RUSTAR_COMMENT_TEXT"),
         }
         let prev_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let _ = env::set_current_dir(&staging);
@@ -19971,6 +20136,11 @@ fn rewrite_rar_entries(
                     );
                 }
                 return Ok(());
+            }
+            if let Some(bytes) = &saved_comment {
+                if std::str::from_utf8(bytes).is_err() && !info.header_encrypted {
+                    splice_rar_comment_bytes(&build_arc, bytes)?;
+                }
             }
             if info.qo_present || info.rr_percent.is_some() {
                 rar5_service::rebuild(
@@ -20313,7 +20483,28 @@ fn update_split_volume_set(
     Ok(())
 }
 
+/// SFX payload offset for ZIP/RAR, 0 for plain archives.
+fn sfx_offset_of(path: &Path) -> u64 {
+    match detect(path) {
+        Ok(Format::Zip) => zip_offset(path).unwrap_or(0),
+        Ok(Format::Rar) => rar_offset(path).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// In-place mutators rewrite the payload at offset 0; on an
+/// SFX that silently destroys the stub. Refuse clearly.
+fn ensure_not_sfx(path: &Path, what: &str) -> io::Result<()> {
+    if sfx_offset_of(path) > 0 {
+        return Err(bad(&format!(
+            "{what} cannot modify an SFX archive in place; remove the stub with s- first"
+        )));
+    }
+    Ok(())
+}
+
 pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
+    ensure_not_sfx(path, "delete")?;
     if let Ok(Format::Legacy(kind)) = detect(path) {
         return Err(bad(&format!("{} archives are unpack-only; entries cannot be deleted", kind.label())));
     }
@@ -20375,6 +20566,7 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
 }
 
 pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
+    ensure_not_sfx(path, "rename")?;
     if let Ok(Format::Legacy(kind)) = detect(path) {
         return Err(bad(&format!("{} archives are unpack-only; entries cannot be renamed", kind.label())));
     }
@@ -22792,6 +22984,11 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
         return Err(bad("rr percent must be 0-1000"));
     }
     if percent == 0 {
+        if is_volume_set(path) {
+            return Err(bad(
+                "rr0 does not support volume sets; recovery volumes handle the set",
+            ));
+        }
         ensure_unlocked(path)?;
         // Native RAR5 RR block first (quick-open is preserved and
         // regenerated so its offsets stay true).
@@ -23099,6 +23296,34 @@ pub fn hard_link_count(path: &Path) -> u64 {
 /// are moved aside first and restored if any rename fails, so
 /// a failure midway never leaves a half-new set in place.
 pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    // Preflight every target before moving anything aside:
+    // once a target is renamed to its backup, the per-file
+    // safeguards in rename_preserving_mode can no longer see
+    // it (hard links, symlinks, directories, mode/ACL).
+    for (stage, out) in staged {
+        if let Ok(meta) = fs::symlink_metadata(out) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(bad(&format!(
+                    "{} is a {}; refusing to replace it",
+                    out.display(),
+                    if meta.is_dir() { "directory" } else { "symlink" }
+                )));
+            }
+            if hard_link_count(out) > 1 {
+                return Err(bad(&format!(
+                    "{} is hard-linked; refusing to replace it and split the link",
+                    out.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                copy_xattrs(out, stage);
+                let _ = fs::set_permissions(stage, meta.permissions());
+            }
+            #[cfg(windows)]
+            copy_dacl(out, stage);
+        }
+    }
     let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     let rollback = |backups: &[(PathBuf, Option<PathBuf>)]| {
         for (out, backup) in backups.iter().rev() {
@@ -23124,6 +23349,9 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
     }
     for (stage, out) in staged {
         if let Err(e) = rename_preserving_mode(stage, out) {
+            for (s, _) in staged {
+                let _ = fs::remove_file(s);
+            }
             rollback(&backups);
             return Err(e);
         }
@@ -23784,6 +24012,12 @@ fn get_comment(path: &Path) -> io::Result<Option<String>> {
 fn set_comment_dispatch(path: &Path, text: &str) -> io::Result<()> {
     match detect(path)? {
         Format::Zip => {
+            ensure_not_sfx(path, "comment")?;
+            if header_encrypt() {
+                return Err(bad(
+                    "header encryption (-hp) is not supported for ZIP archives; names would remain visible",
+                ));
+            }
             ensure_unlocked(path)?;
             if text.len() > 0xFFFF {
                 return Err(bad(&format!(
@@ -24401,7 +24635,12 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
         bad_password("headers are encrypted; modifying this archive needs the password (-p<password>)")
     })?;
     let mut src = File::open(path)?;
-    let file_len = src.metadata()?.len();
+    let raw_len = src.metadata()?.len();
+    // A plain parity trailer after the end header is not part
+    // of the encrypted archive: callers capture its percent
+    // and re-protect after editing. Carrying it into the
+    // decrypted temp made re-encryption reject the archive.
+    let file_len = recovery_info_at(path, raw_len).map_or(raw_len, |i| i.orig_len);
     let mut sig = [0u8; 8];
     src.read_exact(&mut sig)?;
     if &sig != b"Rar!\x1a\x07\x01\x00" {
@@ -24960,6 +25199,16 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
 fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
     if is_volume_set(path) {
         return Err(bad("s- conversion does not support volumes"));
+    }
+    // Stripping must not silently drop a signature/recovery
+    // trailer appended after the payload.
+    let raw_len = fs::metadata(path)?.len();
+    if sign_orig_len_at(path, raw_len).is_some()
+        || recovery_info_at(path, raw_len).is_some()
+    {
+        return Err(bad(
+            "SFX archive carries a signature or recovery trailer; remove it before s- conversion",
+        ));
     }
     let (offset, format) = match zip_offset(path).filter(|&o| o > 0) {
         Some(o) => (o, Format::Zip),
@@ -29632,6 +29881,34 @@ mod tests {
             .map(|e| e.name.clone())
             .collect();
         assert!(names.iter().any(|n| n.ends_with("B.txt")), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_and_sfx_mutator_guards() {
+        let dir = unique_temp_dir("rustrar-volguard").unwrap();
+        let a = dir.join("a.txt");
+        fs::write(&a, b"alpha").unwrap();
+        // Spanned ZIP sibling makes vol.zip a volume set.
+        let arc = dir.join("vol.zip");
+        create_archive(&arc, &[a.to_string_lossy().into_owned()]).unwrap();
+        fs::write(dir.join("vol.z01"), b"span").unwrap();
+        assert!(is_volume_set(&arc));
+        assert!(rename_entry(&arc, "a.txt", "b.txt").is_err());
+        // Mixed-suffix SFX set: part1.exe beside part2.rar.
+        let exe = dir.join("set.part1.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        fs::write(dir.join("set.part2.rar"), b"Rar!").unwrap();
+        assert!(is_volume_set(&exe));
+        assert!(convert_from_sfx(&exe).is_err());
+        assert!(protect(&exe, 5).is_err());
+        // ZIP comment refuses -hp instead of ignoring it.
+        let plain = dir.join("plain.zip");
+        create_archive(&plain, &[a.to_string_lossy().into_owned()]).unwrap();
+        env::set_var("RUSTAR_HP", "1");
+        let hp_result = set_comment_dispatch(&plain, "hi");
+        env::remove_var("RUSTAR_HP");
+        assert!(hp_result.is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

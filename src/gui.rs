@@ -440,12 +440,76 @@ struct OpEnv {
     keep_password: bool,
 }
 
+/// Every operation variable the core reads, cleared before each
+/// GUI operation and restored afterwards. A leaked session value
+/// (an -ep4 prefix, large-memory-pages, rar-filters opt-out, a
+/// stale limit, carried ini switches, ...) must never resurrect
+/// into a GUI operation; the operation's own snapshot is layered
+/// on top of the cleared state. Keep in sync with the identical
+/// list in win32.rs. Process-role markers (config location,
+/// elevation/ibck guards) are deliberately not operation options
+/// and are not cleared.
+const CANONICAL_OP_ENV: &[&str] = &[
+    "RUSTAR_LEVEL", "RUSTAR_METHOD", "RUSTAR_SOLID", "RUSTAR_OVERWRITE",
+    "RUSTAR_DICTIONARY", "RUSTAR_NAME_ENCODING", "RUSTAR_FORCE", "RUSTAR_SFX",
+    "RUSTAR_KB", "RUSTAR_HP", "RUSTAR_VOLUME", "RUSTAR_THREADS",
+    "RUSTAR_EP", "RUSTAR_AG", "RUSTAR_RECURSE", "RUSTAR_WILDCARD_INPUTS",
+    "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL", "RUSTAR_SM",
+    "RUSTAR_TA", "RUSTAR_TB", "RUSTAR_AP", "RUSTAR_ED",
+    "RUSTAR_TL", "RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK",
+    "RUSTAR_MS", "RUSTAR_CFG_OFF", "RUSTAR_QUIET", "RUSTAR_INUL",
+    "RUSTAR_IDC", "RUSTAR_ILOG", "RUSTAR_WORKDIR", "RUSTAR_RI",
+    "RUSTAR_RI_SLEEP", "RUSTAR_SI", "RUSTAR_SO", "RUSTAR_C_OFF",
+    "RUSTAR_OL", "RUSTAR_OP", "RUSTAR_OH", "RUSTAR_AD",
+    "RUSTAR_AS", "RUSTAR_AI", "RUSTAR_DS", "RUSTAR_VER",
+    "RUSTAR_TS", "RUSTAR_DELETE_MODE", "RUSTAR_SC_G", "RUSTAR_SC_L",
+    "RUSTAR_SC_C", "RUSTAR_EN", "RUSTAR_RV", "RUSTAR_RR",
+    "RUSTAR_HT", "RUSTAR_QO", "RUSTAR_SOLID_PAR", "RUSTAR_VP",
+    "RUSTAR_VN", "RUSTAR_ISND", "RUSTAR_AC", "RUSTAR_AO",
+    "RUSTAR_DH", "RUSTAR_OC", "RUSTAR_IEML", "RUSTAR_SE",
+    "RUSTAR_IERR", "RUSTAR_OI", "RUSTAR_OS", "RUSTAR_OW",
+    "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_PATH", "RUSTAR_SFX_SETUP",
+    "RUSTAR_SFX_SILENT", "RUSTAR_SFX_OVERWRITE", "RUSTAR_SFX_LICENSE", "RUSTAR_SFX_LICENSE_TITLE",
+    "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON", "RUSTAR_SFX_TEMPMODE", "RUSTAR_SFX_TEMP_QUESTION",
+    "RUSTAR_SFX_TEMP_TITLE", "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_CLEAR", "RUSTAR_AF",
+    "RUSTAR_COMMENT_TEXT", "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN", "RUSTAR_LOCK",
+    "RUSTAR_TEST_AFTER", "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_EXTRACT_GATE",
+    "RUSTAR_AG_BEFORE", "RUSTAR_AM", "RUSTAR_CLI_ADD", "RUSTAR_CP",
+    "RUSTAR_DA", "RUSTAR_DICT", "RUSTAR_DICT_X", "RUSTAR_DICT_X_LIMIT",
+    "RUSTAR_EATTR", "RUSTAR_FILES_ONLY", "RUSTAR_FORCE_ADD", "RUSTAR_FRESHEN_ADD",
+    "RUSTAR_HENC_ENCRYPT_AFTER_POST", "RUSTAR_HENC_PLAIN_TMP", "RUSTAR_IADM", "RUSTAR_IDN",
+    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG", "RUSTAR_INI_CARRIED",
+    "RUSTAR_IOFF", "RUSTAR_IVER", "RUSTAR_LIM", "RUSTAR_LIM_DEADLINE",
+    "RUSTAR_LIM_DISK", "RUSTAR_LIM_MEM", "RUSTAR_LISTFILES", "RUSTAR_LOG",
+    "RUSTAR_MA", "RUSTAR_MAX_DICT_EXTRACT_GB", "RUSTAR_MAX_TOTAL_BYTES", "RUSTAR_MC",
+    "RUSTAR_ME", "RUSTAR_MES", "RUSTAR_MLP", "RUSTAR_MOTW_MODE",
+    "RUSTAR_MOTW_TYPES", "RUSTAR_MOTW_ZONE_ONLY", "RUSTAR_NOPE_X", "RUSTAR_OI_MIN",
+    "RUSTAR_OI_MODE", "RUSTAR_OM", "RUSTAR_ONI", "RUSTAR_OPEN",
+    "RUSTAR_POST_ACTIVE", "RUSTAR_POST_DONE", "RUSTAR_PRESERVE_QO", "RUSTAR_PRESERVE_RR",
+    "RUSTAR_PROHIBITED_ENABLED", "RUSTAR_PROHIBITED_TYPES", "RUSTAR_SFX_ADMIN", "RUSTAR_SFX_MODULE",
+    "RUSTAR_SV", "RUSTAR_TIME_SEL", "RUSTAR_TK_DATE", "RUSTAR_TL_MTIME",
+    "RUSTAR_VD", "RUSTAR_VD_ACTIVE", "RUSTAR_VOLUME_ACTIVE", "RUSTAR_VOLUME_AUTO",
+    "RUSTAR_VOLUME_LIST", "RUSTAR_VOLUME_TMP_POST", "RUSTAR_EP4", "RUSTAR_LARGE_MEMORY_PAGES",
+    "RUSTAR_RAR_FILTERS",
+];
+
 fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut keys: Vec<&'static str> = env.vars.iter().map(|(k, _)| *k).collect();
+    // Save the canonical set plus anything the snapshot adds, so
+    // even a default OpEnv (profile use) runs on cleared state
+    // and every prior value is restored afterwards.
+    let mut keys: Vec<&'static str> = CANONICAL_OP_ENV.to_vec();
+    for (k, _) in &env.vars {
+        if !keys.contains(k) {
+            keys.push(k);
+        }
+    }
     keys.push("RUSTAR_PASSWORD");
     let saved: Vec<(&str, Option<std::ffi::OsString>)> =
         keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+    for k in CANONICAL_OP_ENV {
+        std::env::remove_var(k);
+    }
     for (k, v) in &env.vars {
         match v {
             Some(v) => std::env::set_var(k, v),
@@ -1348,6 +1412,11 @@ impl App {
     }
     fn flush_settings(&mut self) {
         if self.settings_dirty_since.is_none() { return; }
+        // Defer while an operation runs: the core re-reads the
+        // settings file for some defaults mid-operation, so a
+        // settings edit must not land under a running worker.
+        // The dirty mark stays; update() retries after the job.
+        if self.job.is_some() { return; }
         self.settings_dirty_since = None;
         let _ = crate::save_settings(&self.current_settings());
         let flag = |b: bool| if b { "1" } else { "0" };
@@ -1523,7 +1592,6 @@ impl App {
             ("RUSTAR_COMMENT_TEXT", None),
             ("RUSTAR_COMMENT_FILE", None),
             ("RUSTAR_COMMENT_STDIN", None),
-            ("RUSTAR_RR", None),
             ("RUSTAR_LOCK", None),
             ("RUSTAR_TEST_AFTER", None),
             ("RUSTAR_UPDATE", None),
@@ -1595,6 +1663,9 @@ impl App {
             ("RUSTAR_VOLUME_AUTO", None),
             ("RUSTAR_VOLUME_LIST", None),
             ("RUSTAR_VOLUME_TMP_POST", None),
+            ("RUSTAR_EP4", None),
+            ("RUSTAR_LARGE_MEMORY_PAGES", None),
+            ("RUSTAR_RAR_FILTERS", None),
         ];
         for (k, v) in extra {
             if let Some(slot) = snap.iter_mut().find(|(key, _)| key == k) {
@@ -3322,8 +3393,12 @@ impl eframe::App for App {
             i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
         });
         if !dropped.is_empty() && !self.busy() {
-            let is_archive =
-                dropped.len() == 1 && crate::list_entry_infos(&dropped[0]).is_ok();
+            // Probe under the cleared operation env, like every
+            // other core call: leaked filter/limit switches must
+            // not decide whether a dropped file is an archive.
+            let snapshot = self.env_snapshot(&[]);
+            let is_archive = dropped.len() == 1
+                && with_env(&snapshot, || crate::list_entry_infos(&dropped[0])).is_ok();
             if is_archive {
                 self.open(dropped[0].clone());
             } else {
