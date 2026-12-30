@@ -18274,7 +18274,7 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
         return true;
     }
     // Hardlink aliases share identity but not canonical path.
-    if let (Some(x), Some(y)) = (file_identity(a), file_identity(b)) {
+    if let (Some(x), Some(y)) = (stable_file_identity(a), stable_file_identity(b)) {
         if x == y {
             return true;
         }
@@ -22715,7 +22715,7 @@ fn splice_rar_comment_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Stable identity of an existing file (device+inode on Unix,
 /// volume serial + file index on Windows), for hardlink-alias
 /// detection that path comparison cannot see.
-pub fn file_identity(path: &Path) -> Option<(u64, u64)> {
+pub fn stable_file_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -29749,9 +29749,9 @@ mod tests {
         // explicit output is refused, never overwritten.
         let exe_out = dir.join("fixed.exe");
         fs::write(&exe_out, b"MZ sentinel").unwrap();
-        assert!(salvage_output_guard(&exe_out, true).is_err());
+        assert!(salvage_output_guard(&exe_out).is_err());
         assert_eq!(fs::read(&exe_out).unwrap(), b"MZ sentinel");
-        assert!(salvage_output_guard(&dir.join("fixed.zip"), true).is_ok());
+        assert!(salvage_output_guard(&dir.join("fixed.zip")).is_ok());
         // Hardlink alias is the same file for output checks.
         let alias = dir.join("alias.zip");
         if fs::hard_link(&arc, &alias).is_ok() {
@@ -29770,12 +29770,8 @@ mod tests {
             ]),
             vec![PathBuf::from("out.rar")]
         );
-        assert!(ibck_position(&["-ibck".into(), "a".into(), "x.rar".into()]));
-        assert!(!ibck_position(&[
-            "a".into(),
-            "x.rar".into(),
-            "-ibck".into()
-        ]));
+        assert!(ibck_position(&["-ibck".into(), "a".into(), "x.rar".into()]).is_some());
+        assert!(ibck_position(&["a".into(), "x.rar".into(), "-ibck".into()]).is_none());
         assert!(!elevation_applies(&["c".into(), "a.rar".into()]));
         assert!(elevation_applies(&["config".into()]));
     }
