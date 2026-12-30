@@ -7444,7 +7444,7 @@ fn handle_notify(app: *mut App, hdr: &NMHDR, lparam: isize) -> isize {
                 CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW,
                 CDDS_ITEMPREPAINT => {
                     if cd.item_state & CDIS_SELECTED == 0 {
-                        if let Some(row) = (*app).rows.get(cd.item_spec) {
+                        if let Some(row) = (&(*app).rows).get(cd.item_spec) {
                             if let Some(color) = crate::wizard_settings::ntfs_text_color(
                                 row.dos_attrs,
                                 dark_theme(),
