@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.29-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.30-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.29 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.30 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.29-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.29/RustRAR-10.8.29-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.29-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.29/RustRAR-10.8.29-Portable.zip) |
-| **Source** | [RustRAR-10.8.29-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.29/RustRAR-10.8.29-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.30-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.30/RustRAR-10.8.30-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.30-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.30/RustRAR-10.8.30-Portable.zip) |
+| **Source** | [RustRAR-10.8.30-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.30/RustRAR-10.8.30-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -71,36 +71,29 @@ the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
 
+## What's new in 10.8.30
+
+- **Elevation for privileged folders.** Creating or
+  extracting into a folder that needs administrator rights
+  now asks for elevation and retries the same command
+  elevated, instead of failing with access denied. The GUI
+  offers the same restart; declining leaves no partial
+  archive behind.
+- **RAR4 recovery-record repair.** Repair now uses the
+  per-volume recovery record in RAR 1.5-4.x archives and
+  volume sets: damaged sectors are rebuilt from parity,
+  the repaired set is written as `fixed.*` parts and
+  verified before it is reported repaired.
+- **Quick-open on header-encrypted archives.** Adding
+  quick-open there is refused with the reason (its cached
+  headers would leak the encrypted names); removing it
+  works with the password and keeps the archive encrypted.
+
 ## What's new in 10.8.29
 
 - **Documentation cleanup.** This README now keeps only the
   two most recent "What's new" sections; older release notes
   live on the releases page instead of stacking up here.
-
-## What's new in 10.8.28
-
-- **Multi-cabinet CAB sets.** Opening any cabinet of a set
-  follows the prev/next cabinet links; a folder split
-  across cabinets decodes as one stream, and a missing
-  neighbour is named in the error for just the entries
-  continued into it.
-- **ARJ garble, volumes, and real method 4.** Password-
-  garbled entries decrypt with `-p` (wrong password is a
-  clear password error), files split across `.arj`/`.a01`
-  volumes merge into one entry, and method 4 now uses its
-  actual bit-level coding instead of the methods 1-3
-  Huffman grammar.
-- **Interleaved ISO 9660 files** extract correctly,
-  honouring the interleave unit/gap sizes.
-- **UDF images** list, test and extract (physical and
-  metadata partitions, inline data, symlinks); hybrid
-  ISO/UDF images keep the ISO 9660 tree. Virtual (VAT)
-  and sparable partitions refuse clearly.
-- **RAR authenticity signatures are reported, not
-  silently skipped.** An AV signature in a RAR4 archive
-  warns that verification is not supported and the
-  contents are unverified. RAR 1.3/1.4 archives are
-  rejected as explicitly unsupported.
 
 ## Screenshots
 
@@ -562,4 +555,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.29.
+Version 10.8.30.

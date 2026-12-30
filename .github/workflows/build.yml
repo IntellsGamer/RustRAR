@@ -123,6 +123,20 @@ jobs:
             $p = Start-Process $exe -ArgumentList @('passwords','list') -Wait -PassThru -NoNewWindow
             if ($p.ExitCode -eq 0) { throw 'wrong master password accepted' }
             $env:RUSTAR_MASTER_PASSWORD = 'master-test'
+            # Elevation path: creating in an ACL-denied folder
+            # must take the elevation route (dry seam: reports
+            # instead of showing a consent prompt, never hangs)
+            # and leave no partial archive behind.
+            New-Item -ItemType Directory -Force denied | Out-Null
+            icacls denied /deny "$($env:USERNAME):(W)" | Out-Null
+            $env:RUSTAR_ELEVATE_DRY = '1'
+            $p = Start-Process $exe -ArgumentList @('a','denied\arc.rar','plain.txt') -Wait -PassThru -NoNewWindow -RedirectStandardError elev-err.txt -RedirectStandardOutput elev-out.txt
+            Remove-Item Env:RUSTAR_ELEVATE_DRY
+            icacls denied /remove:d "$($env:USERNAME)" | Out-Null
+            $elevErr = Get-Content elev-err.txt -Raw
+            if ($p.ExitCode -eq 0) { throw 'denied-folder create unexpectedly succeeded' }
+            if ($elevErr -notmatch 'elevation required') { throw "elevation path not taken: $elevErr" }
+            if (Test-Path denied\arc.rar) { throw 'partial archive left in denied folder' }
             # SFX stub run: silent extract to scripted path
             Run @('a', '-sfx', '--sfx-title=Smoke', '--sfx-path=sfxout', '--sfx-silent', 'setup.exe', 'plain.txt')
             $p = Start-Process .\setup.exe -Wait -PassThru -NoNewWindow

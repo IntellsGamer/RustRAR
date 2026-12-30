@@ -379,6 +379,284 @@ fn exit_code_for(e: &io::Error) -> u8 {
 /// (GUI / --volume) has always enforced.
 const MAX_VOLUME_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 
+// ---- Elevation on access denied ----
+//
+// Creating or extracting into a privileged folder asks for
+// elevation instead of failing: when a write target returns
+// access denied and this process is not elevated, the same
+// command is relaunched elevated (ShellExecuteEx "runas") with
+// a guard flag so the elevated copy never prompts again, and
+// its exit code becomes ours. Declining the prompt is a clear
+// error, and a target archive that did not exist before the
+// attempt is removed so no partial archive is left behind.
+
+/// Guard flag carried by the elevated relaunch.
+pub const ELEVATED_RETRY_ARG: &str = "--rustrar-elevated-retry";
+
+/// True when this process already runs with administrator
+/// rights (Windows token elevation; root on Unix).
+pub fn is_elevated() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+            fn GetTokenInformation(
+                token: isize,
+                class: u32,
+                info: *mut u8,
+                len: u32,
+                ret_len: *mut u32,
+            ) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        let mut token: isize = 0;
+        // TOKEN_QUERY = 0x0008, TokenElevation = 20.
+        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            20,
+            &mut elevation as *mut u32 as *mut u8,
+            4,
+            &mut ret_len,
+        ) != 0;
+        CloseHandle(token);
+        ok && elevation != 0
+    }
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        geteuid() == 0
+    }
+    #[cfg(not(any(windows, unix)))]
+    false
+}
+
+/// True when the error is an operating-system access denial,
+/// as opposed to a typed archive error that merely shares the
+/// PermissionDenied kind (wrong password, locked archive).
+fn is_access_denied(e: &io::Error) -> bool {
+    if let Some(code) = e.raw_os_error() {
+        #[cfg(windows)]
+        if code == 5 {
+            return true; // ERROR_ACCESS_DENIED
+        }
+        #[cfg(unix)]
+        if code == 13 || code == 1 {
+            return true; // EACCES / EPERM
+        }
+    }
+    if e.kind() == io::ErrorKind::PermissionDenied
+        && e.get_ref()
+            .and_then(|r| r.downcast_ref::<ExitError>())
+            .is_none()
+    {
+        return true;
+    }
+    access_denied_message(&e.to_string())
+}
+
+/// Message-level denial check for errors that crossed a string
+/// boundary (GUI worker results). Password and locked-archive
+/// wording never counts.
+pub fn access_denied_message(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    (m.contains("access is denied") || m.contains("permission denied"))
+        && !m.contains("password")
+        && !m.contains("locked")
+}
+
+/// Elevation decision, kept pure for unit tests: elevate only
+/// on a real denial, only when not already elevated, and only
+/// once (the guard flag marks the elevated retry).
+fn should_elevate(denied: bool, elevated: bool, already_retried: bool) -> bool {
+    denied && !elevated && !already_retried
+}
+
+/// GUI-side decision: the error text says access was denied,
+/// this process is not elevated, and it is not itself the
+/// elevated retry.
+pub fn gui_should_offer_elevation(msg: &str) -> bool {
+    should_elevate(
+        access_denied_message(msg),
+        is_elevated() && env::var("RUSTAR_ELEVATE_DRY").is_err(),
+        env::var("RUSTAR_ELEVATED_RETRY").is_ok(),
+    )
+}
+
+/// Read-only commands never prompt for elevation.
+fn elevation_applies(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        None => true, // plain GUI launch
+        Some(cmd) => !matches!(
+            cmd,
+            "l" | "v" | "t" | "test" | "p" | "print" | "i" | "find" | "config" | "profile"
+                | "passwords" | "help" | "--help" | "-h" | "version" | "--version" | "hash"
+                | "info" | "cw"
+        ),
+    }
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Relaunch this executable elevated with the same arguments
+/// plus the guard flag. With `wait`, returns the elevated
+/// process exit code; without, returns once it has started
+/// (GUI relaunch). Declining the elevation prompt, or any
+/// launch failure, is a typed write error naming the cause.
+/// RUSTAR_ELEVATE_DRY=1 is a test seam: it reports that the
+/// elevation path was taken instead of prompting, so automated
+/// checks never wait on a consent dialog.
+pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
+    if env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1") {
+        return Err(bad_write(
+            "elevation required: the target needs administrator rights (dry run, no prompt shown)",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ShellExecuteInfoW {
+            cb_size: u32,
+            f_mask: u32,
+            hwnd: *mut u8,
+            verb: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+            inst_app: *mut u8,
+            id_list: *mut u8,
+            class: *const u16,
+            key_class: *mut u8,
+            hot_key: u32,
+            icon_or_monitor: *mut u8,
+            process: *mut u8,
+        }
+        extern "system" {
+            fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+            fn WaitForSingleObject(handle: *mut u8, ms: u32) -> u32;
+            fn GetExitCodeProcess(handle: *mut u8, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut u8) -> i32;
+            fn GetLastError() -> u32;
+        }
+        let exe = env::current_exe()
+            .map_err(|e| bad_write(format!("cannot locate own executable to elevate: {e}")))?;
+        let mut params: Vec<String> = vec![ELEVATED_RETRY_ARG.to_string()];
+        params.extend(args.iter().cloned());
+        let params = params
+            .iter()
+            .map(|a| quote_windows_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+        let verb = wide("runas");
+        let file = wide(&exe.to_string_lossy());
+        let parameters = wide(&params);
+        let cwd = env::current_dir().unwrap_or_default();
+        let directory = wide(&cwd.to_string_lossy());
+        let mut info = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: 0x0000_0040, // SEE_MASK_NOCLOSEPROCESS
+            hwnd: std::ptr::null_mut(),
+            verb: verb.as_ptr(),
+            file: file.as_ptr(),
+            parameters: parameters.as_ptr(),
+            directory: directory.as_ptr(),
+            show: 1, // SW_SHOWNORMAL
+            inst_app: std::ptr::null_mut(),
+            id_list: std::ptr::null_mut(),
+            class: std::ptr::null(),
+            key_class: std::ptr::null_mut(),
+            hot_key: 0,
+            icon_or_monitor: std::ptr::null_mut(),
+            process: std::ptr::null_mut(),
+        };
+        let ok = unsafe { ShellExecuteExW(&mut info) } != 0;
+        if !ok {
+            let err = unsafe { GetLastError() };
+            if err == 1223 {
+                // ERROR_CANCELLED: the consent prompt was declined.
+                return Err(bad_write(
+                    "elevation was declined; the target folder needs administrator rights and nothing was written",
+                ));
+            }
+            return Err(bad_write(format!(
+                "could not start elevated process (Windows error {err}); the target folder needs administrator rights"
+            )));
+        }
+        if !wait || info.process.is_null() {
+            if !info.process.is_null() {
+                unsafe { CloseHandle(info.process) };
+            }
+            return Ok(0);
+        }
+        unsafe {
+            WaitForSingleObject(info.process, u32::MAX);
+            let mut code: u32 = 2;
+            GetExitCodeProcess(info.process, &mut code);
+            CloseHandle(info.process);
+            Ok(code.min(255) as u8)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (args, wait);
+        Err(bad_write(
+            "access denied: the target needs administrator rights (elevation prompts are a Windows feature; re-run with sufficient privileges)",
+        ))
+    }
+}
+
+/// Archive target named by the command, for partial-output
+/// cleanup when elevation is declined. Only add-like commands
+/// name a target archive as their first operand.
+fn elevation_target(args: &[String]) -> Option<PathBuf> {
+    let cmd = args.first()?.as_str();
+    if !matches!(
+        cmd,
+        "a" | "add" | "f" | "freshen" | "u" | "update" | "m" | "move" | "d" | "delete" | "rn"
+            | "rename" | "ch" | "c" | "comment" | "k" | "lock" | "rr" | "rv" | "r" | "repair"
+            | "convert" | "protect"
+    ) {
+        return None;
+    }
+    args[1..]
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(PathBuf::from)
+}
+
 /// RAR -v size: no unit=1000s, K=1000s,k=KiB,M=millions,m=MiB,
 /// G=10^9,g=GiB,T=10^12,t=TiB, decimals allowed. Exact decimal
 /// arithmetic, never f64: an overflowing size must be an error,
@@ -590,10 +868,16 @@ fn main() -> ExitCode {
     // args_os + legacy decode: non-UTF8 argv must not panic
     // (env::args does) nor become replacement characters; CP1256/
     // CP1252 names decode to the same form used for entry names.
-    let args: Vec<String> = env::args_os()
+    let mut args: Vec<String> = env::args_os()
         .skip(1)
         .map(|a| decode_raw_name(&os_bytes(&a)))
         .collect();
+    // Elevated relaunch guard: strip it before command parsing
+    // and remember it so this copy never prompts again.
+    if args.iter().any(|a| a == ELEVATED_RETRY_ARG) {
+        args.retain(|a| a != ELEVATED_RETRY_ARG);
+        env::set_var("RUSTAR_ELEVATED_RETRY", "1");
+    }
     init_quiet_level(&args);
     if args.iter().any(|a| a == "-ibck") && env::var("RUSTAR_IBCK_CHILD").is_err() {
         let child_args: Vec<String> = args.iter().filter(|a| *a != "-ibck").cloned().collect();
@@ -617,7 +901,47 @@ fn main() -> ExitCode {
             }
         }
     }
+    // Snapshot the named target so a declined elevation can
+    // remove a partial archive this attempt created, without
+    // ever touching a file that existed beforehand.
+    let elev_target = elevation_target(&args);
+    let elev_target_existed = elev_target.as_ref().is_some_and(|p| p.exists());
+    let elev_parts_before: Vec<PathBuf> = elev_target
+        .as_ref()
+        .map(|p| existing_volume_files(p))
+        .unwrap_or_default();
     let result = run(&args);
+    if let Err(e) = &result {
+        let dry = env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1");
+        if elevation_applies(&args)
+            && should_elevate(
+                is_access_denied(e),
+                is_elevated() && !dry,
+                env::var("RUSTAR_ELEVATED_RETRY").is_ok(),
+            )
+        {
+            flush_stdout();
+            match relaunch_elevated(&args, true) {
+                Ok(code) => return ExitCode::from(code),
+                Err(declined) => {
+                    if !elev_target_existed {
+                        if let Some(target) = &elev_target {
+                            if target.is_file() {
+                                let _ = fs::remove_file(target);
+                            }
+                            for part in existing_volume_files(target) {
+                                if !elev_parts_before.contains(&part) {
+                                    let _ = fs::remove_file(part);
+                                }
+                            }
+                        }
+                    }
+                    eprintln!("rustrar: {declined}");
+                    return ExitCode::from(exit_code_for(&declined));
+                }
+            }
+        }
+    }
     if let Err(e) = &result {
         // -ierr = messages to stderr (original). Email is -ieml.
         if env::var("RUSTAR_IERR_STDERR").is_ok() {
@@ -15406,6 +15730,375 @@ fn find_signature(
     Ok(None)
 }
 
+/// RAR 1.5-4.x recovery record location in one archive file
+/// (one volume of a set carries its own record protecting that
+/// volume's bytes from offset 0 to the record start).
+struct Rar4Rr {
+    start: u64,
+    data_start: u64,
+    rec_sectors: u64,
+    total_blocks: u64,
+}
+
+/// Validate a candidate RAR4 recovery record at `start`:
+/// geometry must cover exactly the bytes before it and the
+/// data area must fit in the file.
+fn rar4_rr_at(f: &mut File, start: u64, file_len: u64) -> Option<Rar4Rr> {
+    let mut head = [0u8; 54];
+    let want = ((file_len - start).min(54)) as usize;
+    if want < 26 {
+        return None;
+    }
+    read_exact_at(f, start, &mut head[..want]).ok()?;
+    let btype = head[2];
+    let flags = u16le(&head, 3);
+    let head_size = u16le(&head, 5) as u64;
+    if flags & 0x8000 == 0 || head_size < 7 || start + head_size > file_len {
+        return None;
+    }
+    let data_size = u32le(&head, 7) as u64;
+    let (rec_sectors, total_blocks) = match btype {
+        // Old-style record: version, rec sectors u16, total
+        // blocks u32, "Protect!" mark.
+        0x78 => {
+            if head_size != 26 || &head[18..26] != b"Protect!" {
+                return None;
+            }
+            (u16le(&head, 12) as u64, u32le(&head, 14) as u64)
+        }
+        // Service block named RR: file-header fields, then
+        // "Protect+", rec sectors u32, total blocks u64.
+        0x7a => {
+            if head_size != 54 || want < 54 {
+                return None;
+            }
+            let name_size = u16le(&head, 26) as usize;
+            if name_size != 2 || &head[32..34] != b"RR" || &head[34..42] != b"Protect+" {
+                return None;
+            }
+            (
+                u32le(&head, 42) as u64,
+                u64::from_le_bytes(head[46..54].try_into().unwrap()),
+            )
+        }
+        _ => return None,
+    };
+    if rec_sectors == 0 || rec_sectors > 524_288 || total_blocks == 0 {
+        return None;
+    }
+    // Protected bytes are offset 0..start in 512-byte sectors.
+    if total_blocks != start.div_ceil(512) {
+        return None;
+    }
+    if data_size != 2 * total_blocks + rec_sectors * 512 {
+        return None;
+    }
+    let data_start = start + head_size;
+    if data_start + data_size > file_len {
+        return None;
+    }
+    Some(Rar4Rr {
+        start,
+        data_start,
+        rec_sectors,
+        total_blocks,
+    })
+}
+
+/// Locate the RAR4 recovery record: walk the block chain, and
+/// if header damage breaks the walk, search for the record
+/// marks and validate geometry at each candidate.
+fn find_rar4_rr(path: &Path) -> Option<Rar4Rr> {
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len < 20 {
+        return None;
+    }
+    let mut sig = [0u8; 7];
+    read_exact_at(&mut f, 0, &mut sig).ok()?;
+    if &sig == rar4_decode::SIGNATURE {
+        let mut pos = 7u64;
+        while pos + 7 <= file_len {
+            let mut head = [0u8; 11];
+            let want = ((file_len - pos).min(11)) as usize;
+            if read_exact_at(&mut f, pos, &mut head[..want]).is_err() {
+                break;
+            }
+            let btype = head[2];
+            let flags = u16le(&head, 3);
+            let head_size = u16le(&head, 5) as u64;
+            if head_size < 7 || pos + head_size > file_len {
+                break;
+            }
+            if btype == 0x78 || btype == 0x7a {
+                if let Some(rr) = rar4_rr_at(&mut f, pos, file_len) {
+                    return Some(rr);
+                }
+            }
+            if btype == 0x7b {
+                break;
+            }
+            let add_size = if flags & 0x8000 != 0 && want >= 11 {
+                u32le(&head, 7) as u64
+            } else {
+                0
+            };
+            let next = pos + head_size + add_size;
+            if next <= pos || next > file_len {
+                break;
+            }
+            pos = next;
+        }
+    }
+    // Mark search fallback: "Protect+" sits 34 bytes into the
+    // service header, "Protect!" 18 bytes into the old header.
+    for (mark, back) in [(b"Protect+".as_slice(), 34u64), (b"Protect!".as_slice(), 18)] {
+        let mut from = 0u64;
+        while let Some(at) = find_signature(&mut f, from, file_len, mark).ok().flatten() {
+            if at >= back {
+                if let Some(rr) = rar4_rr_at(&mut f, at - back, file_len) {
+                    return Some(rr);
+                }
+            }
+            from = at + 1;
+        }
+    }
+    None
+}
+
+/// Repair one RAR4 file (single archive or one volume) from
+/// its recovery record, writing the repaired bytes to `out`.
+/// Returns the number of rebuilt sectors, or None when the
+/// file carries no usable record. Damage beyond one sector
+/// per parity group is an error and leaves no output.
+fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<usize>> {
+    let Some(rr) = find_rar4_rr(path) else {
+        return Ok(None);
+    };
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    // Sector CRC table, then parity sectors.
+    let mut crc_table = vec![0u8; (2 * rr.total_blocks) as usize];
+    read_exact_at(&mut f, rr.data_start, &mut crc_table)?;
+    let parity_start = rr.data_start + 2 * rr.total_blocks;
+    let sector_crc = |sector: &[u8; 512]| crc32_update(0xFFFF_FFFF, sector) as u16;
+    let read_sector = |f: &mut File, index: u64| -> io::Result<[u8; 512]> {
+        let mut sector = [0u8; 512];
+        let at = index * 512;
+        if at < rr.start {
+            let want = ((rr.start - at).min(512)) as usize;
+            read_exact_at(f, at, &mut sector[..want])?;
+        }
+        Ok(sector)
+    };
+    // Find damaged sectors by CRC; group g holds sectors
+    // s with s % rec_sectors == g, one rebuild per group.
+    let mut bad_by_group: Vec<Option<u64>> = vec![None; rr.rec_sectors as usize];
+    let mut bad_count = 0usize;
+    for s in 0..rr.total_blocks {
+        let sector = read_sector(&mut f, s)?;
+        let want = u16le(&crc_table, (2 * s) as usize);
+        if sector_crc(&sector) != want {
+            bad_count += 1;
+            let group = (s % rr.rec_sectors) as usize;
+            if bad_by_group[group].is_some() {
+                return Err(bad(&format!(
+                    "recovery record cannot repair {}: more than one damaged sector in a parity group",
+                    path.display()
+                )));
+            }
+            bad_by_group[group] = Some(s);
+        }
+    }
+    // Rebuild each damaged sector: parity XOR the other
+    // sectors of its group, verified against its CRC.
+    let mut rebuilt: Vec<(u64, [u8; 512])> = Vec::new();
+    for (group, bad_sector) in bad_by_group.iter().enumerate() {
+        let Some(s) = bad_sector else { continue };
+        let mut sector = [0u8; 512];
+        read_exact_at(
+            &mut f,
+            parity_start + group as u64 * 512,
+            &mut sector,
+        )?;
+        let mut other = group as u64;
+        while other < rr.total_blocks {
+            if other != *s {
+                let data = read_sector(&mut f, other)?;
+                for i in 0..512 {
+                    sector[i] ^= data[i];
+                }
+            }
+            other += rr.rec_sectors;
+        }
+        if sector_crc(&sector) != u16le(&crc_table, (2 * s) as usize) {
+            return Err(bad(&format!(
+                "recovery record cannot repair {}: rebuilt sector failed its CRC (parity data is damaged too)",
+                path.display()
+            )));
+        }
+        rebuilt.push((*s, sector));
+    }
+    // Write a repaired copy: original bytes with rebuilt
+    // sectors spliced in, streamed through a sibling temp.
+    check_create_target(out)?;
+    let (tmp, tmp_file) = sibling_temp_file(out)?;
+    let result = (|| -> io::Result<()> {
+        let mut writer = io::BufWriter::new(tmp_file);
+        let mut src = File::open(path)?;
+        let mut cursor = 0u64;
+        for (index, sector) in &rebuilt {
+            let at = index * 512;
+            if at > cursor {
+                copy_range(&mut src, cursor, at - cursor, &mut writer)?;
+            }
+            let want = ((rr.start - at).min(512)) as usize;
+            writer.write_all(&sector[..want])?;
+            cursor = at + want as u64;
+        }
+        if cursor < file_len {
+            copy_range(&mut src, cursor, file_len - cursor, &mut writer)?;
+        }
+        writer.flush()
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, out)?;
+    Ok(Some(bad_count))
+}
+
+/// Volume parts of a RAR set for repair: partN naming, old
+/// naming, or the single file itself.
+fn rar_repair_parts(path: &Path) -> Vec<PathBuf> {
+    if let Ok(parts) = volume_set_files(path) {
+        if parts.len() > 1 {
+            return parts;
+        }
+    }
+    if let Some((_base, parts)) = old_volume_parts(path) {
+        return parts;
+    }
+    // Opened on a later part: resolve the whole set from it.
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if is_old_volume_part(&name) {
+        let first = path.with_extension("rar");
+        if let Some((_base, parts)) = old_volume_parts(&first) {
+            return parts;
+        }
+    }
+    vec![path.to_path_buf()]
+}
+
+/// Repaired output name for one part of a set: an explicit
+/// output names the set (its stem replaces the part stem, the
+/// part suffix is kept); otherwise "fixed." prefixes the part
+/// name, matching the original repair naming.
+fn rar_repair_out_name(part: &Path, out: Option<&Path>) -> PathBuf {
+    let part_name = part.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    match out {
+        Some(out) if out.is_dir() => out.join(format!("fixed.{part_name}")),
+        Some(out) => {
+            let dir = out.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let out_name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let out_stem = out_name
+                .strip_suffix(".rar")
+                .or_else(|| out_name.strip_suffix(".RAR"))
+                .unwrap_or(&out_name);
+            if let Some(idx) = ascii_ci_find(&part_name, ".part") {
+                dir.join(format!("{out_stem}{}", &part_name[idx..]))
+            } else if is_old_volume_part(&part_name) {
+                let ext = part_name.rsplit('.').next().unwrap_or("r00");
+                dir.join(format!("{out_stem}.{ext}"))
+            } else {
+                out.to_path_buf()
+            }
+        }
+        None => part.with_file_name(format!("fixed.{part_name}")),
+    }
+}
+
+/// Repair a RAR4 archive or volume set from the per-volume
+/// recovery records. Returns true when a record was found and
+/// the repaired set written and verified by testing it.
+fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
+    if !rar4_decode::is_rar4(path)
+        && !rar_repair_parts(path)
+            .first()
+            .is_some_and(|p| rar4_decode::is_rar4(p))
+    {
+        return Ok(false);
+    }
+    let parts = rar_repair_parts(path);
+    if !parts.iter().any(|p| find_rar4_rr(p).is_some()) {
+        return Ok(false);
+    }
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut total_rebuilt = 0usize;
+    let result = (|| -> io::Result<()> {
+        for part in &parts {
+            let out_part = if parts.len() == 1 {
+                match out {
+                    Some(out) if !out.is_dir() => out.to_path_buf(),
+                    Some(out) => rar_repair_out_name(part, Some(out)),
+                    None => {
+                        let stem = part.file_stem().unwrap_or_default().to_string_lossy();
+                        part.with_file_name(format!("{stem}-repaired.rar"))
+                    }
+                }
+            } else {
+                rar_repair_out_name(part, out)
+            };
+            match repair_rar4_rr_file(part, &out_part)? {
+                Some(rebuilt) => {
+                    total_rebuilt += rebuilt;
+                    written.push(out_part);
+                }
+                None => {
+                    // A part without a record is copied verbatim
+                    // so the repaired set is complete.
+                    check_create_target(&out_part)?;
+                    let (tmp, mut tmp_file) = sibling_temp_file(&out_part)?;
+                    let copied = copy_range(
+                        &mut File::open(part)?,
+                        0,
+                        fs::metadata(part)?.len(),
+                        &mut tmp_file,
+                    )
+                    .and_then(|_| tmp_file.flush());
+                    if let Err(e) = copied {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    fs::rename(&tmp, &out_part)?;
+                    written.push(out_part);
+                }
+            }
+        }
+        // The repaired set must test clean before it is
+        // reported as repaired.
+        test(&written[0]).map_err(|e| {
+            bad(&format!(
+                "recovery record rebuilt {total_rebuilt} sector(s) but the repaired archive still fails its test: {e}"
+            ))
+        })?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for p in &written {
+            let _ = fs::remove_file(p);
+        }
+        return Err(e);
+    }
+    println!(
+        "repaired {} -> {} ({total_rebuilt} damaged sector(s) rebuilt from the recovery record)",
+        path.display(),
+        written[0].display()
+    );
+    Ok(true)
+}
+
 /// Repair for non-ZIP archives (RAR/7z/TAR/...): salvage every entry
 /// that still decodes into a rebuilt ZIP, skipping (and reporting)
 /// entries whose data is damaged. Entry contents spool through a
@@ -15546,6 +16239,20 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
             path.with_file_name(format!("{stem}-repaired.zip"))
         }
     };
+    // RAR4 recovery records are per volume: repair every part
+    // of the set from its own record. Salvaging entries from a
+    // damaged solid set cannot recover anything, so this runs
+    // before the salvage fallback. A record that exists but
+    // cannot repair the damage is reported, not hidden.
+    if matches!(detect(path), Ok(Format::Rar)) {
+        match repair_rar4(path, out) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                println!("recovery record cannot repair this archive ({e}); falling back to salvage");
+            }
+        }
+    }
     // Native RAR5 recovery record first: exact reconstruction of
     // the protected bytes beats salvaging entries into a ZIP.
     if matches!(detect(path), Ok(Format::Rar)) {
@@ -19715,15 +20422,54 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             return Err(bad("-qo quick-open information is only supported for RAR archives"));
         }
         ensure_unlocked(archive)?;
-        rar5_service::rebuild(
-            archive,
-            &rar5_service::ServicePlan {
-                qo: Some(qo == "1"),
-                rr: None,
-                comment: None,
-                lock: None,
-            },
-        )?;
+        let service = rar5_service::service_info(archive);
+        if service.is_rar5 && service.header_encrypted {
+            // Adding quick-open here would store cached plain
+            // headers beside encrypted ones, leaking exactly
+            // what -hp protects: refuse clearly. Removing it
+            // decrypts to a private temp (dropping the QO
+            // block), restores the comment, and re-encrypts.
+            if qo == "1" {
+                return Err(bad(
+                    "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names; remove header encryption first, or use -qo- to remove quick-open",
+                ));
+            }
+            let comment = get_comment(archive).ok().flatten();
+            let (tmp, tmp_file) = sibling_temp_file(archive)?;
+            let result = (|| -> io::Result<()> {
+                decrypt_rar5_headers(archive, tmp_file)?;
+                if let Some(text) = &comment {
+                    if !text.is_empty() {
+                        rar_set_comment(&tmp, text)?;
+                    }
+                }
+                let prev_hp = env::var("RUSTAR_HP").ok();
+                env::set_var("RUSTAR_HP", "1");
+                let encrypted = encrypt_rar5_headers(&tmp);
+                match prev_hp {
+                    Some(v) => env::set_var("RUSTAR_HP", v),
+                    None => env::remove_var("RUSTAR_HP"),
+                }
+                encrypted
+            })();
+            match result {
+                Ok(()) => fs::rename(&tmp, archive)?,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        } else {
+            rar5_service::rebuild(
+                archive,
+                &rar5_service::ServicePlan {
+                    qo: Some(qo == "1"),
+                    rr: None,
+                    comment: None,
+                    lock: None,
+                },
+            )?;
+        }
         println!(
             "quick-open information {} {}",
             if qo == "1" { "added to" } else { "removed from" },
@@ -20407,7 +21153,7 @@ fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
 /// Inverse of `encrypt_rar5_headers`.
 fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<()> {
     let pw = password().ok_or_else(|| {
-        bad_password("headers are encrypted; setting a comment needs the password (-p<password>)")
+        bad_password("headers are encrypted; modifying this archive needs the password (-p<password>)")
     })?;
     let mut src = File::open(path)?;
     let file_len = src.metadata()?.len();
@@ -20529,7 +21275,7 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<()> {
             let end_flags = read_vint(&block.body, &mut ep).unwrap_or(0);
             if end_flags & 0x0001 != 0 {
                 return Err(bad(
-                    "setting a comment on a header-encrypted volume set is not supported",
+                    "modifying a header-encrypted volume set is not supported",
                 ));
             }
             out.write_all(plain)?;
@@ -26013,6 +26759,202 @@ mod tests {
         env::remove_var("RUSTAR_FRESHEN");
         env::remove_var("RUSTAR_FORCE");
         env::remove_var("RUSTAR_CLI_ADD");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elevation_decision_matrix() {
+        // Denied + not elevated + first attempt: elevate.
+        assert!(should_elevate(true, false, false));
+        // Already elevated: never re-prompt.
+        assert!(!should_elevate(true, true, false));
+        // Elevated retry copy: guard flag stops any loop.
+        assert!(!should_elevate(true, false, true));
+        // No denial: no prompt.
+        assert!(!should_elevate(false, false, false));
+        // Typed password/locked errors share the
+        // PermissionDenied kind but are not OS denials.
+        assert!(!is_access_denied(&bad_password("wrong password")));
+        assert!(!is_access_denied(&typed(4, "archive is locked")));
+        assert!(is_access_denied(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(access_denied_message(
+            "cannot create C:\\Program Files\\a.rar: Access is denied. (os error 5)"
+        ));
+        assert!(!access_denied_message("wrong password: permission denied"));
+        // Read-only commands never prompt; write commands do.
+        assert!(!elevation_applies(&["l".into(), "a.rar".into()]));
+        assert!(!elevation_applies(&["t".into(), "a.rar".into()]));
+        assert!(elevation_applies(&["a".into(), "a.rar".into()]));
+        assert!(elevation_applies(&["x".into(), "a.rar".into()]));
+        assert!(elevation_applies(&["gui-add".into(), "f.txt".into()]));
+        // Windows argument quoting round-trips spaces/quotes.
+        assert_eq!(quote_windows_arg("plain"), "plain");
+        assert_eq!(quote_windows_arg("a b"), "\"a b\"");
+        assert_eq!(quote_windows_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_windows_arg("a b\\"), "\"a b\\\\\"");
+        // Dry seam reports the elevation path without prompting.
+        env::set_var("RUSTAR_ELEVATE_DRY", "1");
+        let dry = relaunch_elevated(&["a".into(), "x.rar".into()], true);
+        env::remove_var("RUSTAR_ELEVATE_DRY");
+        assert!(dry.unwrap_err().to_string().contains("elevation required"));
+    }
+
+    /// Build one RAR4 volume file: signature, main header, one
+    /// stored entry portion, RR service block, end block.
+    /// `split` flags mark continuation across volumes.
+    fn rar4_volume_bytes(
+        main_flags: u16,
+        entry_flags: u16,
+        name: &str,
+        data: &[u8],
+        unpacked: u64,
+        file_crc: u32,
+        end_flags: u16,
+    ) -> Vec<u8> {
+        fn block(btype: u8, flags: u16, extra: &[u8], data: &[u8]) -> Vec<u8> {
+            let head_size = 7 + extra.len();
+            let mut header = vec![0u8, 0, btype];
+            header.extend_from_slice(&flags.to_le_bytes());
+            header.extend_from_slice(&(head_size as u16).to_le_bytes());
+            header.extend_from_slice(extra);
+            let crc = crc32(&header[2..]) as u16;
+            header[0..2].copy_from_slice(&crc.to_le_bytes());
+            header.extend_from_slice(data);
+            header
+        }
+        let mut out = rar4_decode::SIGNATURE.to_vec();
+        out.extend_from_slice(&block(0x73, main_flags, &[0u8; 6], &[]));
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        extra.extend_from_slice(&(unpacked as u32).to_le_bytes());
+        extra.push(2); // host: Windows
+        extra.extend_from_slice(&file_crc.to_le_bytes());
+        extra.extend_from_slice(&0u32.to_le_bytes()); // time
+        extra.push(29); // unpack version
+        extra.push(0x30); // stored
+        extra.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        extra.extend_from_slice(&0u32.to_le_bytes()); // attr
+        extra.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&block(0x74, entry_flags | 0x8000, &extra, data));
+        // Recovery record protecting everything before it.
+        let protected = out.len() as u64;
+        let total_blocks = protected.div_ceil(512);
+        let rec_sectors = 4u64;
+        let mut rr_data = Vec::new();
+        for s in 0..total_blocks {
+            let mut sector = [0u8; 512];
+            let at = (s * 512) as usize;
+            let want = ((protected as usize - at).min(512)) as usize;
+            sector[..want].copy_from_slice(&out[at..at + want]);
+            rr_data.extend_from_slice(
+                &(crc32_update(0xFFFF_FFFF, &sector) as u16).to_le_bytes(),
+            );
+        }
+        for g in 0..rec_sectors {
+            let mut parity = [0u8; 512];
+            let mut s = g;
+            while s < total_blocks {
+                let at = (s * 512) as usize;
+                let want = ((protected as usize - at).min(512)) as usize;
+                for i in 0..want {
+                    parity[i] ^= out[at + i];
+                }
+                s += rec_sectors;
+            }
+            rr_data.extend_from_slice(&parity);
+        }
+        let mut rr_extra = Vec::new();
+        rr_extra.extend_from_slice(&(rr_data.len() as u32).to_le_bytes());
+        rr_extra.extend_from_slice(&(rr_data.len() as u32).to_le_bytes());
+        rr_extra.push(2);
+        rr_extra.extend_from_slice(&crc32(&rr_data).to_le_bytes());
+        rr_extra.extend_from_slice(&0u32.to_le_bytes());
+        rr_extra.push(20);
+        rr_extra.push(0x30);
+        rr_extra.extend_from_slice(&2u16.to_le_bytes());
+        rr_extra.extend_from_slice(&0u32.to_le_bytes());
+        rr_extra.extend_from_slice(b"RR");
+        rr_extra.extend_from_slice(b"Protect+");
+        rr_extra.extend_from_slice(&(rec_sectors as u32).to_le_bytes());
+        rr_extra.extend_from_slice(&total_blocks.to_le_bytes());
+        out.extend_from_slice(&block(0x7a, 0xc000, &rr_extra, &rr_data));
+        out.extend_from_slice(&block(0x7b, end_flags, &[], &[]));
+        out
+    }
+
+    #[test]
+    fn rar4_rr_repairs_solid_volume_set() {
+        let dir = env::temp_dir().join(format!("rustrar-rar4rr-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        // One stored entry split across two volumes, each with
+        // its own recovery record (the solid-set shape).
+        let content: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        let crc = crc32(&content);
+        let part1 = rar4_volume_bytes(
+            0x0001 | 0x0010 | 0x0040 | 0x0100,
+            0x0002, // split after
+            "data.bin",
+            &content[..1500],
+            content.len() as u64,
+            crc,
+            0x0001, // next volume
+        );
+        let part2 = rar4_volume_bytes(
+            0x0001 | 0x0010 | 0x0040,
+            0x0001, // split before
+            "data.bin",
+            &content[1500..],
+            content.len() as u64,
+            crc,
+            0,
+        );
+        let p1 = dir.join("candidate.part01.rar");
+        let p2 = dir.join("candidate.part02.rar");
+        fs::write(&p1, &part1).unwrap();
+        let mut damaged = part2.clone();
+        damaged[500] ^= 0xFF;
+        fs::write(&p2, &damaged).unwrap();
+        assert!(test(&p1).is_err(), "damaged set must fail test");
+        repair(&p1, None).unwrap();
+        let fixed1 = dir.join("fixed.candidate.part01.rar");
+        let fixed2 = dir.join("fixed.candidate.part02.rar");
+        assert_eq!(fs::read(&fixed1).unwrap(), part1);
+        assert_eq!(fs::read(&fixed2).unwrap(), part2);
+        test(&fixed1).unwrap();
+        let out_dir = dir.join("out");
+        extract_user(&fixed1, out_dir.clone(), true).unwrap();
+        assert_eq!(fs::read(out_dir.join("data.bin")).unwrap(), content);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hp_quick_open_add_refused_remove_works() {
+        let dir = env::temp_dir().join(format!("rustrar-hpqo-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("f.txt");
+        fs::write(&src, b"hello quick open").unwrap();
+        let arc = dir.join("hp.rar");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("secret".to_string()));
+        create_archive(&arc, &[src.to_string_lossy().into_owned()]).unwrap();
+        env::remove_var("RUSTAR_HP");
+        assert!(rar5_service::service_info(&arc).header_encrypted);
+        // Adding quick-open to encrypted headers is refused
+        // with the leak reason, never a plain QO block.
+        env::set_var("RUSTAR_QO", "1");
+        let err = ch_cmd(&["ch".into(), arc.to_string_lossy().into_owned()]).unwrap_err();
+        env::remove_var("RUSTAR_QO");
+        assert!(err.to_string().contains("leak"), "{err}");
+        // Removing quick-open works with the password and the
+        // archive stays header-encrypted and readable.
+        env::set_var("RUSTAR_QO", "0");
+        ch_cmd(&["ch".into(), arc.to_string_lossy().into_owned()]).unwrap();
+        env::remove_var("RUSTAR_QO");
+        assert!(rar5_service::service_info(&arc).header_encrypted);
+        test(&arc).unwrap();
+        set_password(None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

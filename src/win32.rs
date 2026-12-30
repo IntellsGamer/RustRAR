@@ -1085,6 +1085,29 @@ fn dark_msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> Option<i3
 }
 fn err_box(owner: HWND, text: &str) {
     log_line(&format!("Error: {text}"));
+    // A privileged target folder asks for elevation instead of
+    // failing, like the original: offer it once per process,
+    // relaunch the same command elevated (the dialog reopens
+    // there), and close this copy. Declining shows the error.
+    static ELEVATION_OFFERED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if crate::gui_should_offer_elevation(text)
+        && !ELEVATION_OFFERED.swap(true, std::sync::atomic::Ordering::SeqCst)
+        && confirm(
+            owner,
+            "Access to the destination folder was denied. It needs administrator rights.\n\nRestart RustRAR as administrator and try again?",
+        )
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        match crate::relaunch_elevated(&args, false) {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                log_line(&format!("Error: {e}"));
+                msg_box(owner, &e.to_string(), "RustRAR", MB_OK | MB_ICONERROR);
+                return;
+            }
+        }
+    }
     msg_box(owner, text, "RustRAR", MB_OK | MB_ICONERROR);
 }
 fn info_box(owner: HWND, text: &str) {
