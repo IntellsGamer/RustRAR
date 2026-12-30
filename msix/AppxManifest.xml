@@ -10,7 +10,7 @@
   xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
   xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
-  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10/4"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap uap3 uap10 desktop desktop4 desktop5 com rescap">
   <Identity Name="RustRAR.Shell" Publisher="CN=RustRAR" Version="10.8.19.0" ProcessorArchitecture="x64"/>
@@ -42,18 +42,16 @@
         <uap3:Extension Category="windows.appExecutionAlias">
           <uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="rustrar.exe"/></uap3:AppExecutionAlias>
         </uap3:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="RustRAR Explorer Command">
+              <com:Class Id="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D" Path="RustRARExt.dll" ThreadingModel="STA"/>
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
       </Extensions>
     </Application>
   </Applications>
-  <Extensions>
-    <com:Extension Category="windows.comServer">
-      <com:ComServer>
-        <com:SurrogateServer DisplayName="RustRAR Explorer Command">
-          <com:Class Id="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D" Path="RustRARExt.dll" ThreadingModel="STA"/>
-        </com:SurrogateServer>
-      </com:ComServer>
-    </com:Extension>
-  </Extensions>
   <Capabilities>
     <rescap:Capability Name="runFullTrust"/>
     <rescap:Capability Name="unvirtualizedResources"/>
