@@ -77,7 +77,12 @@ fn bad(msg: impl Into<String>) -> io::Error {
 }
 
 fn corrupt(kind: Kind, what: &str) -> io::Error {
-    bad(format!("corrupt {} archive: {what}", kind.label()))
+    let lower = what.to_ascii_lowercase();
+    if (lower.contains("crc") || lower.contains("checksum")) && !lower.contains("header") {
+        crate::bad_checksum(format!("corrupt {} archive: {what}", kind.label()))
+    } else {
+        crate::bad_archive(format!("corrupt {} archive: {what}", kind.label()))
+    }
 }
 
 // ---- shared helpers ----

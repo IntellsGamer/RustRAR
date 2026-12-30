@@ -267,22 +267,64 @@ fn parse_id_flags(flags: &str) -> io::Result<()> {
 /// RAR exit codes: 0 ok,1 nonfatal,2 fatal,3 checksum,4 locked,
 /// 5 write,6 open,7 usage,8 memory,9 create,10 no match,
 /// 11 password,12 read,13 bad archive,14 delete,15 limit,255 stopped.
+///
+/// Errors that know their class carry it typed in the io::Error
+/// payload; exit_code_for reads that first. Message matching is
+/// only a fallback for untyped errors (crate/OS errors, legacy
+/// bad() sites): it must never let a usage keyword buried in a
+/// corrupt/password/no-match message downgrade it to 7, which is
+/// how wrong-password, no-match and corrupt-test all became rc7.
+#[derive(Debug)]
+pub struct ExitError {
+    pub code: u8,
+    msg: String,
+}
+impl std::fmt::Display for ExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+impl std::error::Error for ExitError {}
+
+/// Typed error: message plus the exact RAR exit code for its class.
+pub fn typed(code: u8, msg: impl Into<String>) -> io::Error {
+    let kind = match code {
+        6 | 10 => io::ErrorKind::NotFound,
+        3 | 13 => io::ErrorKind::InvalidData,
+        7 => io::ErrorKind::InvalidInput,
+        9 => io::ErrorKind::AlreadyExists,
+        4 | 11 => io::ErrorKind::PermissionDenied,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, ExitError { code, msg: msg.into() })
+}
+pub fn bad_password(msg: impl Into<String>) -> io::Error { typed(11, msg) }
+pub fn bad_nomatch(msg: impl Into<String>) -> io::Error { typed(10, msg) }
+pub fn bad_checksum(msg: impl Into<String>) -> io::Error { typed(3, msg) }
+pub fn bad_archive(msg: impl Into<String>) -> io::Error { typed(13, msg) }
+pub fn bad_usage(msg: impl Into<String>) -> io::Error { typed(7, msg) }
+
 fn exit_code_for(e: &io::Error) -> u8 {
+    if let Some(t) = e.get_ref().and_then(|r| r.downcast_ref::<ExitError>()) {
+        return t.code;
+    }
     let m = e.to_string().to_ascii_lowercase();
     let has = |p: &[&str]| p.iter().any(|x| m.contains(x));
     if has(&["cancel", "stopped", "interrupted", "user abort"]) { 255 }
-    else if has(&["wrong password", "bad password", "password required", "password is incorrect", "decrypt"]) { 11 }
+    else if has(&["wrong password", "bad password", "password required", "password is incorrect", "password incorrect", "incorrect password", "provided password", "authentication failed", "encrypted entry", "headers are encrypted", "header encryption requested without", "decrypt"]) { 11 }
     else if has(&["locked archive", "archive is locked", "is locked"]) { 4 }
-    else if has(&["header corrupt"]) { 13 }
     else if has(&["crc", "checksum", "hash mismatch"]) { 3 }
+    else if has(&["header corrupt", "bad archive", "corrupt", "not an archive", "invalid archive", "truncated", "unexpected end", "unknown archive format", "damaged archive", "archive is damaged"]) { 13 }
+    else if has(&["no files", "no matching", "no entries match", "no file entries match", "no entries could", "not found in archive", "no such entry", "nothing to", "entries match the selection"]) { 10 }
+    else if m.starts_with("entry ") && m.contains(" not found") { 10 }
     else if has(&["limit exceeded", "user limit", "-lim"]) { 15 }
     else if has(&["out of memory", "memory limit", "allocation"]) { 8 }
     else if has(&["no space", "disk full"]) { 5 }
-    else if has(&["no files", "no matching", "not found in archive", "no such entry", "nothing to"]) { 10 }
-    else if has(&["unknown switch", "unknown command", "needs a", "needs an", "too many arguments", "bad switch", "bad compression", "must be", "only applies", "cannot be combined", "usage", "is not supported", "refusing instead of ignoring", "bad volume size", "bad -", "invalid switch"]) { 7 }
     else if has(&["already exists"]) { 9 }
-    else if has(&["bad archive", "corrupt", "not an archive", "invalid archive", "truncated", "unexpected end", "unknown archive format"]) { 13 }
+    else if has(&["unknown switch", "unknown command", "needs a", "needs an", "too many arguments", "bad switch", "bad compression", "only applies", "cannot be combined", "usage", "is not supported", "refusing instead of ignoring", "bad volume size", "bad -", "invalid switch", "must be"]) { 7 }
     else if e.kind() == io::ErrorKind::NotFound { 6 }
+    else if e.kind() == io::ErrorKind::InvalidData { 13 }
+    else if e.kind() == io::ErrorKind::AlreadyExists { 9 }
     else if has(&["create", "creating"]) { 9 }
     else if has(&["delete", "deleting", "remove"]) { 14 }
     else if has(&["write", "writing"]) { 5 }
@@ -4409,7 +4451,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         } else if a.starts_with('-') && a.len() > 1 {
             // Unknown switches are errors, never positional operands.
             // Use '-' to stop switch scanning for names starting with '-'.
-            return Err(bad(&format!("unknown switch {a}")));
+            return Err(bad_usage(format!("unknown switch {a}")));
         } else {
             owned.push(a.clone());
         }
@@ -4905,7 +4947,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "scan" => { exact(1)?; scan_archive(Path::new(req(args, 1)?)) }
         "lock" | "k" => { exact(1)?; lock_archive(Path::new(req(args, 1)?), true) }
         "unlock" => { exact(1)?; lock_archive(Path::new(req(args, 1)?), false) }
-        other => Err(bad(&format!("unknown command {other}"))),
+        other => Err(bad_usage(format!("unknown command {other}"))),
     }
 }
 
@@ -5625,12 +5667,31 @@ impl Seek for OffsetFile {
     }
 }
 
+/// Map a zip-crate error to its typed exit class (InvalidPassword
+/// must exit 11, FileNotFound 10, InvalidArchive 13; io::Error::other
+/// flattened all of them to fatal/usage).
+fn zip_err(e: zip::result::ZipError) -> io::Error {
+    use zip::result::ZipError as E;
+    match e {
+        E::InvalidPassword => {
+            bad_password("wrong password: provided password is incorrect for this ZIP archive")
+        }
+        E::UnsupportedArchive(zip::result::ZipError::PASSWORD_REQUIRED) => {
+            bad_password("password required: this ZIP entry is encrypted")
+        }
+        E::FileNotFound => bad_nomatch("no matching entry in ZIP archive"),
+        E::InvalidArchive(msg) => bad_archive(format!("corrupt ZIP archive: {msg}")),
+        E::Io(inner) => inner,
+        other => typed(2, format!("ZIP error: {other}")),
+    }
+}
+
 fn open_zip(path: &Path) -> io::Result<zip::ZipArchive<OffsetFile>> {
     let offset = zip_offset(path).unwrap_or(0);
     let file = File::open(path)?;
     let total = effective_zip_len(path, file.metadata().map(|m| m.len()).unwrap_or(0));
     let reader = OffsetFile { file, offset, len: total.saturating_sub(offset) };
-    zip::ZipArchive::new(reader).map_err(io::Error::other)
+    zip::ZipArchive::new(reader).map_err(zip_err)
 }
 
 fn detect(path: &Path) -> io::Result<Format> {
@@ -5901,8 +5962,7 @@ fn sevenz_open(path: &Path) -> io::Result<sevenz_rust::SevenZReader<SevenZPatche
         }
     }
     let reader = SevenZPatchedReader { file, head, pos: 0, len };
-    sevenz_rust::SevenZReader::new(reader, len, sevenz_password())
-        .map_err(|e| bad(&format!("corrupt 7z archive (Header corrupt: {e})")))
+    sevenz_rust::SevenZReader::new(reader, len, sevenz_password()).map_err(sevenz_err)
 }
 
 /// Entry list for a 7z archive, recovering from header CRC damage:
@@ -5924,7 +5984,7 @@ fn sevenz_archive_files(
             let next_off = u64::from_le_bytes(head[12..20].try_into().unwrap());
             let next_size = u64::from_le_bytes(head[20..28].try_into().unwrap());
             if next_size > 64 * 1024 * 1024 {
-                return Err(bad(&format!("corrupt 7z archive (Header corrupt: {e})")));
+                return Err(sevenz_err(e));
             }
             src.seek(SeekFrom::Start(32 + next_off))?;
             let mut next = vec![0u8; next_size as usize];
@@ -5939,7 +5999,7 @@ fn sevenz_archive_files(
                 copy_cancel(&mut src, &mut tmp)?;
                 drop(tmp);
                 let reader = sevenz_rust::SevenZReader::open(&tmp_path, sevenz_password())
-                    .map_err(|e| bad(&format!("corrupt 7z archive (Header corrupt: {e})")))?;
+                    .map_err(sevenz_err)?;
                 Ok(reader.archive().files.clone())
             })();
             let _ = fs::remove_file(&tmp_path);
@@ -6738,6 +6798,28 @@ pub fn sanitize_display(name: &str) -> String {
     out
 }
 
+/// Map a sevenz-rust error to its typed exit class. The crate's
+/// Display is its Debug form ("MaybeBadPassword(..)",
+/// "PasswordRequired", "ChecksumVerificationFailed"), which no
+/// message-keyword matcher can classify: wrong 7z passwords used
+/// to exit 13 (wrapped as header corrupt) or 7.
+fn sevenz_err(e: sevenz_rust::Error) -> io::Error {
+    use sevenz_rust::Error as E;
+    let msg = e.to_string();
+    match e {
+        E::PasswordRequired => bad_password("password required: this 7z archive is encrypted"),
+        E::MaybeBadPassword(inner) => {
+            bad_password(format!("wrong password: password is incorrect for this 7z archive ({inner})"))
+        }
+        E::ChecksumVerificationFailed | E::NextHeaderCrcMismatch => {
+            bad_checksum(format!("corrupt 7z archive (checksum verification failed: {msg})"))
+        }
+        E::MaxMemLimited { .. } => typed(8, format!("7z memory limit exceeded: {msg}")),
+        E::Io(inner, _) => inner,
+        _ => bad_archive(format!("corrupt 7z archive (Header corrupt: {msg})")),
+    }
+}
+
 fn sevenz_password() -> sevenz_rust::Password {
     match password() {
         Some(pw) => sevenz_rust::Password::from(pw.as_str()),
@@ -7260,16 +7342,35 @@ struct Stats {
     ok: usize,
     failed: usize,
     skipped: usize,
+    /// Exit class + message of the first failure. finish() used to
+    /// replace every cause with a generic "N of M entries failed"
+    /// bad() (InvalidInput), so corrupt test, wrong password and
+    /// checksum failures all exited 7 (usage) instead of 13/11/3.
+    first_code: u8,
+    first_msg: String,
 }
 impl Stats {
     fn fail(&mut self, name: &str, e: &io::Error) {
         eprintln!("error: {name}: {e}");
+        if self.failed == 0 {
+            self.first_code = exit_code_for(e);
+            self.first_msg = e.to_string();
+        }
         self.failed += 1;
     }
     fn finish(self, what: &str) -> io::Result<()> {
         if self.failed > 0 {
             println!("{what}: {} extracted, {} failed, {} skipped", self.ok, self.failed, self.skipped);
-            return Err(bad(&format!("{} of {} entries failed", self.failed, self.ok + self.failed)));
+            let code = if self.first_code == 0 { 2 } else { self.first_code };
+            return Err(typed(
+                code,
+                format!(
+                    "{} of {} entries failed: {}",
+                    self.failed,
+                    self.ok + self.failed,
+                    self.first_msg
+                ),
+            ));
         }
         if self.skipped > 0 {
             println!("{what}: {} extracted, {} skipped", self.ok, self.skipped);
@@ -7643,7 +7744,7 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
         }
         let actual = actual.ok_or_else(|| bad("corrupt ZIP AES entry (no AES extra field)"))?;
         let pw = password()
-            .ok_or_else(|| bad("encrypted entry cannot be extracted (password required)"))?;
+            .ok_or_else(|| bad_password("encrypted entry cannot be extracted (password required)"))?;
         let (tmp, tmp_file) = unique_temp_file("rustrar-aes", ".bin")?;
         let result = decrypt_winzip_aes(
             &mut f.take(rec.comp),
@@ -7830,7 +7931,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
                                 Err(e) => Err(e),
                             }
                         } else {
-                            Err(bad("encrypted entry cannot be extracted (password required)"))
+                            Err(bad_password("encrypted entry cannot be extracted (password required)"))
                         }
                     } else {
                         copy_zip_raw_entry(path, rec, &mut out).map(|_| ())
@@ -10817,7 +10918,7 @@ fn decrypt_winzip_aes<R: Read, W: Write>(
     let mut dk = winzip_aes_derive(password, &salt, key_len)?;
     let result = (|| -> io::Result<()> {
         if dk[2 * key_len..] != verifier {
-            return Err(bad("provided password is incorrect"));
+            return Err(bad_password("provided password is incorrect"));
         }
         let enc_key = &dk[..key_len];
         let mac_key = &dk[key_len..2 * key_len];
@@ -10887,7 +10988,7 @@ fn decrypt_winzip_aes<R: Read, W: Write>(
         }
         let tag = hmac.finalize().into_bytes();
         if tag[..10] != hold[..] {
-            return Err(bad("ZIP AES authentication failed (corrupt entry or wrong password)"));
+            return Err(bad_password("ZIP AES authentication failed (corrupt entry or wrong password)"));
         }
         out.flush()
     })();
@@ -11599,7 +11700,7 @@ pub fn test(path: &Path) -> io::Result<()> {
             }
         }
         if files == 0 {
-            return Err(bad("no entries match the selection switches"));
+            return Err(bad_nomatch("no entries match the selection switches"));
         }
         stats.finish("test")?;
         println!("{}: OK ({files} files)", path.display());
@@ -11636,7 +11737,7 @@ pub fn test(path: &Path) -> io::Result<()> {
                             Ok(mut e) => copy_cancel(&mut e, &mut io::sink()).map(|_| ()),
                             Err(e) => Err(e),
                         },
-                        _ => Err(bad("encrypted entry (password required)")),
+                        _ => Err(bad_password("encrypted entry (password required)")),
                     }
                 } else {
                     copy_zip_raw_entry(path, rec, io::sink()).map(|_| ())
@@ -11660,7 +11761,7 @@ pub fn test(path: &Path) -> io::Result<()> {
                     copy_cancel(r, &mut sink)?;
                     Ok(true)
                 })
-                .map_err(io::Error::other)?;
+                .map_err(sevenz_err)?;
             println!("{}: OK ({files} files)", path.display());
         }
         f if is_tar(f) => {
@@ -12094,8 +12195,8 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
 
 fn zip_entry<'a>(z: &'a mut zip::ZipArchive<OffsetFile>, i: usize) -> io::Result<zip::read::ZipFile<'a, OffsetFile>> {
     match password() {
-        Some(pw) => z.by_index_decrypt(i, pw.as_bytes()).map_err(io::Error::other),
-        None => z.by_index(i).map_err(io::Error::other),
+        Some(pw) => z.by_index_decrypt(i, pw.as_bytes()).map_err(zip_err),
+        None => z.by_index(i).map_err(zip_err),
     }
 }
 
@@ -15140,7 +15241,7 @@ pub fn hash_archive(path: &Path) -> io::Result<()> {
                     }
                     Ok(true)
                 })
-                .map_err(io::Error::other)?;
+                .map_err(sevenz_err)?;
             for (name, digest) in &collected {
                 emit(name, *digest);
             }
@@ -15352,11 +15453,26 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                         outcome.unverified_ranges
                     );
                 }
-                if outcome.repaired_ranges == 0 {
+                if outcome.repaired_ranges == 0
+                    && outcome.dropped_records == 0
+                    && outcome.unverified_ranges == 0
+                {
                     println!(
                         "recovery record: all verified sectors intact, wrote clean copy {} -> {}",
                         path.display(),
                         rar_out.display()
+                    );
+                } else if outcome.damaged_sectors == 0 {
+                    // Damage was in the recovery record itself (or
+                    // ranges could not be verified): data sectors
+                    // checked out, RR block regenerated. Never
+                    // report this as "intact".
+                    println!(
+                        "repaired {} -> {} ({} damaged recovery-record(s) regenerated from the {}% native recovery record; data sectors verified)",
+                        path.display(),
+                        rar_out.display(),
+                        outcome.dropped_records,
+                        outcome.percent
                     );
                 } else {
                     println!(
@@ -16472,6 +16588,19 @@ fn rewrite_rar_entries(
     ensure_unlocked(path)?;
     let infos = list_entry_infos(path)?;
     let info = rar5_service::service_info(path);
+    // Trailer/service state the repack must not silently drop:
+    // native QO/RR are regenerated over the rebuilt bytes below,
+    // a parity trailer is re-protected at its percent, and a
+    // signature trailer (which cannot survive any edit) warns
+    // loudly so the run exits 1 instead of pretending rc0.
+    // Deleting from a protected/signed RAR used to lose all of
+    // these silently with rc0 (stale delete-trailer).
+    let orig_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let has_trailer = effective_zip_len(path, orig_len) < orig_len;
+    let sign_len = sign_orig_len_at(path, orig_len);
+    let trailer_recovery_pct = recovery_info_at(path, orig_len)
+        .or_else(|| sign_len.and_then(|n| recovery_info_at(path, n)))
+        .map(|i| i.percent);
     // An explicit -v size (u/f/a update of a set, or splitting a
     // single archive on update) wins over the old part size;
     // otherwise a volume set repacks at its first part's size.
@@ -16553,6 +16682,50 @@ fn rewrite_rar_entries(
             }
         }
         if let Err(e) = built {
+            let _ = fs::remove_dir_all(&build_dir);
+            return Err(e);
+        }
+        // Regenerate service blocks / parity over the rebuilt
+        // bytes (never carry the old, now-stale ones across).
+        let regen = (|| -> io::Result<()> {
+            if volume {
+                if has_trailer {
+                    eprintln!(
+                        "warning: modifying {} removes its signature/recovery trailer (it would no longer be valid)",
+                        path.display()
+                    );
+                }
+                return Ok(());
+            }
+            if info.qo_present || info.rr_percent.is_some() {
+                rar5_service::rebuild(
+                    &build_arc,
+                    &rar5_service::ServicePlan {
+                        qo: Some(info.qo_present),
+                        rr: Some(info.rr_percent),
+                        comment: None,
+                        lock: None,
+                    },
+                )?;
+            } else if let Some(pct) = trailer_recovery_pct {
+                if sign_len.is_none() {
+                    protect(&build_arc, pct)?;
+                }
+            }
+            if sign_len.is_some() {
+                eprintln!(
+                    "warning: modifying {} removes its signature trailer (it would no longer be valid)",
+                    path.display()
+                );
+            } else if has_trailer && trailer_recovery_pct.is_none() {
+                eprintln!(
+                    "warning: modifying {} removes its signature/recovery trailer (it would no longer be valid)",
+                    path.display()
+                );
+            }
+            Ok(())
+        })();
+        if let Err(e) = regen {
             let _ = fs::remove_dir_all(&build_dir);
             return Err(e);
         }
@@ -16892,7 +17065,7 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
                 }
             }
             if removed == 0 {
-                return Err(bad(&format!("no matching entries in {}", path.display())));
+                return Err(bad_nomatch(format!("no matching entries in {}", path.display())));
             }
             Ok(removed)
         })?;
@@ -16914,7 +17087,7 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
     // Precheck: no match means no rewrite (trailers/duplicates intact).
     let records = zip_cd_records(path)?;
     if !records.iter().any(|r| hit(&r.name)) {
-        return Err(bad(&format!("no matching entries in {}", path.display())));
+        return Err(bad_nomatch(format!("no matching entries in {}", path.display())));
     }
     let (copied, removed) = rewrite_zip_manual(
         path,
@@ -17327,7 +17500,7 @@ pub fn find_entries(path: &Path, pattern: &str) -> io::Result<()> {
     }
     println!("{hits} matches");
     if hits == 0 {
-        return Err(bad(&format!("no entries match {pattern}")));
+        return Err(bad_nomatch(format!("no entries match {pattern}")));
     }
     Ok(())
 }
@@ -17584,7 +17757,7 @@ pub fn copy_entry_by_index(
                         seen += 1;
                     }
                 }
-                return Err(bad("encrypted entry cannot be read (password required)"));
+                return Err(bad_password("encrypted entry cannot be read (password required)"));
             }
             copy_zip_raw_entry(path, rec, out)
         }
@@ -17672,9 +17845,9 @@ pub fn copy_entry_by_index(
             if let Some(e) = copy_err {
                 return Err(e);
             }
-            result.map_err(io::Error::other)?;
+            result.map_err(sevenz_err)?;
             found.ok_or_else(|| {
-                bad(&format!("entry index {index} out of range or a directory"))
+                bad_nomatch(format!("entry index {index} out of range or a directory"))
             })
         }
         f => {
@@ -18276,7 +18449,7 @@ fn extract_to_stdout(path: &Path, filters: &[String]) -> io::Result<()> {
         })
         .collect();
     if selected.is_empty() {
-        return Err(bad(&format!(
+        return Err(bad_nomatch(format!(
             "no file entries match {}",
             if filters.is_empty() {
                 "the selection switches".to_string()
@@ -18315,7 +18488,7 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
         })
         .collect();
     if selected.is_empty() {
-        return Err(bad(&format!(
+        return Err(bad_nomatch(format!(
             "no entries match {}",
             if filters.is_empty() {
                 "the selection switches".to_string()
@@ -22789,6 +22962,51 @@ mod tests {
             exit_code_for(&io::Error::from(io::ErrorKind::InvalidInput)),
             7
         );
+        // Typed errors carry their class regardless of wording;
+        // untyped no-match/password/corrupt phrasings must not
+        // fall through to usage 7.
+        assert_eq!(exit_code_for(&bad_password("nope")), 11);
+        assert_eq!(exit_code_for(&bad_nomatch("nope")), 10);
+        assert_eq!(exit_code_for(&bad_checksum("nope")), 3);
+        assert_eq!(exit_code_for(&bad_archive("nope")), 13);
+        for (msg, code) in [
+            ("no entries match xyz", 10),
+            ("no file entries match xyz", 10),
+            ("no matching entries in a.rar", 10),
+            ("entry xyz not found in a.rar", 10),
+            ("provided password is incorrect", 11),
+            ("ZIP AES authentication failed (corrupt entry or wrong password)", 11),
+            ("encrypted entry cannot be extracted (password required)", 11),
+            ("corrupt ZIP entry x: CRC mismatch, must be rebuilt", 3),
+            ("corrupt 7z archive (Header corrupt: BadTerminatedheader(1))", 13),
+        ] {
+            assert_eq!(exit_code_for(&bad(msg)), code, "{msg}");
+        }
+        assert_eq!(exit_code_for(&sevenz_err(sevenz_rust::Error::PasswordRequired)), 11);
+        assert_eq!(
+            exit_code_for(&sevenz_err(sevenz_rust::Error::ChecksumVerificationFailed)),
+            3
+        );
+        assert_eq!(
+            exit_code_for(&zip_err(zip::result::ZipError::InvalidPassword)),
+            11
+        );
+        assert_eq!(
+            exit_code_for(&zip_err(zip::result::ZipError::FileNotFound)),
+            10
+        );
+        // Stats.finish preserves the first failure's class instead
+        // of flattening corrupt/password/checksum to usage 7.
+        for (err, code) in [
+            (bad_password("wrong password"), 11),
+            (bad_checksum("CRC mismatch"), 3),
+            (bad_archive("header corrupt"), 13),
+        ] {
+            let mut stats = Stats::default();
+            stats.fail("x.bin", &err);
+            let out = stats.finish("test").unwrap_err();
+            assert_eq!(exit_code_for(&out), code, "{out}");
+        }
         assert_eq!(parse_volume_size("100").unwrap(), 100_000);
         assert_eq!(parse_volume_size("1.5M").unwrap(), 1_500_000);
         assert_eq!(parse_volume_size("1m").unwrap(), 1048576);
@@ -24700,6 +24918,52 @@ mod tests {
         // Unpack-only: mutation refused clearly.
         assert!(delete_entries(&arc, &["hello.txt".into()]).is_err());
         assert!(add_update_archive(&arc, &[], 1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_from_protected_rar_regenerates_rr() {
+        // Stale delete-trailer: deleting from an RR-protected RAR
+        // must regenerate the recovery record over the rebuilt
+        // bytes, not silently drop it (or keep stale parity).
+        let dir = unique_temp_dir("rustrar-delete-rr").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 5000]).unwrap();
+        fs::write(&b, vec![b'B'; 5000]).unwrap();
+        let arc = dir.join("arc.rar");
+        create_archive(
+            &arc,
+            &[
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        protect(&arc, 10).unwrap();
+        assert_eq!(rar5_service::service_info(&arc).rr_percent, Some(10));
+        delete_entries(&arc, &["b.txt".into()]).unwrap();
+        let names: Vec<String> = list_entry_infos(&arc)
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("a.txt")), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with("b.txt")), "{names:?}");
+        assert_eq!(
+            rar5_service::service_info(&arc).rr_percent,
+            Some(10),
+            "RR regenerated after delete, not dropped/stale"
+        );
+        test(&arc).unwrap();
+        // And the regenerated record actually repairs a flip.
+        let mut bytes = fs::read(&arc).unwrap();
+        let at = bytes.len() / 4;
+        bytes[at] ^= 0xff;
+        fs::write(&arc, &bytes).unwrap();
+        let fixed = dir.join("fixed.rar");
+        repair(&arc, Some(&fixed)).unwrap();
+        test(&fixed).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

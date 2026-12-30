@@ -97,21 +97,26 @@ fn bad(msg: impl Into<String>) -> io::Error {
 }
 
 fn corrupt(what: &str) -> io::Error {
-    bad(format!("corrupt RAR4 archive: {what} (bad archive)"))
+    let lower = what.to_ascii_lowercase();
+    if (lower.contains("crc") || lower.contains("checksum")) && !lower.contains("header") {
+        crate::bad_checksum(format!("corrupt RAR4 archive: {what} (bad archive)"))
+    } else {
+        crate::bad_archive(format!("corrupt RAR4 archive: {what} (bad archive)"))
+    }
 }
 
 fn unsupported(what: &str) -> io::Error {
-    bad(format!(
+    crate::bad_archive(format!(
         "unsupported RAR4 feature: {what} is not supported by the native decoder yet (bad archive)"
     ))
 }
 
 fn wrong_password() -> io::Error {
-    bad("wrong password: password is incorrect for this archive")
+    crate::bad_password("wrong password: password is incorrect for this archive")
 }
 
 fn password_required() -> io::Error {
-    bad("password required: this archive is encrypted")
+    crate::bad_password("password required: this archive is encrypted")
 }
 
 // CRC32 (IEEE). Duplicated from rar5_decode (private there);

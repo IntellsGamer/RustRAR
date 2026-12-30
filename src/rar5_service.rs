@@ -1468,6 +1468,11 @@ pub struct RepairOutcome {
     /// Piece ranges with no surviving parity record: their data
     /// sectors could not be verified against sector CRCs.
     pub unverified_ranges: usize,
+    /// Parity records dropped for failing their own CRC-64 (the
+    /// flip was in the recovery record itself). The output's RR
+    /// block is regenerated, never copied damaged, and callers
+    /// must not call such a repair "intact".
+    pub dropped_records: usize,
     pub percent: u32,
 }
 
@@ -1503,6 +1508,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
     // Parse records. Records whose own CRC-64 fails are dropped:
     // a partially damaged recovery record stays usable.
     let mut records: Vec<RrRecord> = Vec::new();
+    let mut dropped_records = 0usize;
     let mut layout: Option<RrLayout> = None;
     let mut pos = rr_block.header_end;
     let data_end = rr_block.data_end.min(file_len);
@@ -1577,11 +1583,58 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
                 sector_crcs,
                 parity_pos: pos + header_size,
             });
+        } else {
+            dropped_records += 1;
         }
         pos += record_size;
     }
+    if pos < data_end || data_end < rr_block.data_end {
+        // Malformed/truncated tail: at least one record is gone.
+        dropped_records += 1;
+    }
     let Some(layout) = layout else {
-        return Ok(None);
+        // Every parity record is damaged (e.g. the flip landed in
+        // the recovery record of a small archive with one record).
+        // If the protected bytes themselves still test clean, the
+        // honest repair is a copy with a regenerated RR block,
+        // not salvage-to-ZIP and not "intact clean copy" carrying
+        // the damaged record. If they do not test clean, salvage.
+        if percent == 0 || rr_block.start == 0 || rr_block.start > file_len {
+            return Ok(None);
+        }
+        let (tmp, tmp_file) = sibling_temp_file(out_path)?;
+        let write = (|| -> io::Result<()> {
+            let mut out = io::BufWriter::new(tmp_file);
+            let mut src = File::open(path)?;
+            crate::copy_cancel(
+                &mut Read::by_ref(&mut src).take(rr_block.start),
+                &mut out,
+            )?;
+            let mut end_body = Vec::new();
+            crate::write_vint(&mut end_body, 0);
+            out.write_all(&crate::rar5_block(5, 0, None, None, &end_body))?;
+            out.flush()
+        })();
+        if let Err(e) = write {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if crate::test(&tmp).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
+        fs::rename(&tmp, out_path)?;
+        rebuild(
+            out_path,
+            &ServicePlan { qo: None, rr: Some(Some(percent)), comment: None, lock: None },
+        )?;
+        return Ok(Some(RepairOutcome {
+            repaired_ranges: 1,
+            damaged_sectors: 0,
+            unverified_ranges: 0,
+            dropped_records: dropped_records.max(1),
+            percent,
+        }));
     };
     if layout.protected != rr_block.start {
         // Protected region must end where the RR header starts;
@@ -1590,6 +1643,25 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
         return Err(bad(
             "recovery record does not match this archive (protected length differs); it was probably edited after protecting",
         ));
+    }
+    // A flip in the RR header itself (bad header CRC, or a percent
+    // that no longer matches the record geometry) is damage too:
+    // count it dropped so the output RR block is regenerated and
+    // the repair is never reported "intact".
+    {
+        let mut hdr = vec![0u8; (rr_block.header_end - rr_block.start) as usize];
+        if read_exact_at(&mut f, rr_block.start, &mut hdr).is_err()
+            || hdr.len() < 5
+            || crc32(&hdr[4..]) != u32::from_le_bytes(hdr[..4].try_into().unwrap())
+        {
+            dropped_records += 1;
+        }
+        if percent > 0 {
+            let expect_np = ((layout.nd as u64 * percent as u64) / 100).max(1) as usize;
+            if expect_np != layout.np {
+                dropped_records += 1;
+            }
+        }
     }
     // Group records by piece offset; repair range by range.
     let mut offsets: Vec<u64> = records.iter().map(|r| r.offset).collect();
@@ -1714,6 +1786,25 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
                     let table = cache.table(inverse[row][col]);
                     xor_mul(&mut rebuilt, &rhs[col], &table);
                 }
+                // Verify the rebuilt sector against its stored
+                // CRC before patching: parity math that does not
+                // reproduce the sector is an error, never a
+                // silently "repaired" archive.
+                let real = if j + 1 == layout.nd {
+                    let last = layout.protected - (layout.nd as u64 - 1) * layout.sector_size;
+                    if offset >= last {
+                        0
+                    } else {
+                        (last - offset).min(piece_len as u64) as usize
+                    }
+                } else {
+                    piece_len
+                };
+                if crc64_sector(&rebuilt[..real]) != range_records[0].sector_crcs[j] {
+                    return Err(crate::bad_checksum(
+                        "recovery record rebuilt a sector that fails its CRC; cannot repair",
+                    ));
+                }
                 let start = j as u64 * layout.sector_size + offset;
                 if start < layout.protected {
                     let write_len =
@@ -1746,12 +1837,27 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             repaired_ranges,
             damaged_sectors,
             unverified_ranges,
+            dropped_records,
             percent,
         })
     })();
     match result {
         Ok(outcome) => {
             fs::rename(&tmp, out_path)?;
+            if outcome.dropped_records > 0 && percent > 0 {
+                // The copied RR block contains the damaged
+                // record(s); regenerate it over the repaired
+                // bytes so the output is actually clean.
+                rebuild(
+                    out_path,
+                    &ServicePlan {
+                        qo: None,
+                        rr: Some(Some(percent)),
+                        comment: None,
+                        lock: None,
+                    },
+                )?;
+            }
             Ok(Some(outcome))
         }
         Err(e) => {
@@ -2058,6 +2164,25 @@ mod tests {
         }
         fs::write(&path, &wrecked).unwrap();
         assert!(repair_rr(&path, &dir.join("nope.rar")).is_err());
+        // Flip inside the recovery record itself: data sectors
+        // verify, but the repair must report dropped records and
+        // regenerate the RR block, never "intact clean copy"
+        // carrying the damaged record.
+        let mut parity_flip = intact.clone();
+        let at = parity_flip.len() - 20;
+        parity_flip[at] ^= 0xff;
+        fs::write(&path, &parity_flip).unwrap();
+        let repaired2 = dir.join("fixed2.rar");
+        let outcome = repair_rr(&path, &repaired2).unwrap().expect("rr parity repair");
+        assert!(outcome.dropped_records > 0, "{outcome:?}");
+        assert_eq!(outcome.damaged_sectors, 0);
+        crate::test(&repaired2).unwrap();
+        // The regenerated record now verifies fully intact.
+        let repaired3 = dir.join("fixed3.rar");
+        let outcome = repair_rr(&repaired2, &repaired3).unwrap().expect("rr re-repair");
+        assert_eq!(outcome.dropped_records, 0);
+        assert_eq!(outcome.damaged_sectors, 0);
+        assert_eq!(outcome.unverified_ranges, 0);
         // Removing RR keeps QO; removing QO keeps nothing stale.
         fs::write(&path, &intact).unwrap();
         rebuild(

@@ -569,7 +569,13 @@ fn bad(msg: impl Into<String>) -> io::Error {
 }
 
 fn corrupt(what: &str) -> io::Error {
-    bad(format!("corrupt RAR5 archive: {what} (bad archive)"))
+    // Typed class: data CRC/checksum = 3, header/structure = 13.
+    let lower = what.to_ascii_lowercase();
+    if (lower.contains("crc") || lower.contains("checksum")) && !lower.contains("header") {
+        crate::bad_checksum(format!("corrupt RAR5 archive: {what} (bad archive)"))
+    } else {
+        crate::bad_archive(format!("corrupt RAR5 archive: {what} (bad archive)"))
+    }
 }
 
 /// Bounded vint: 7-bit little-endian groups, at most 10 bytes,
@@ -787,11 +793,11 @@ struct Keys {
 }
 
 fn wrong_password() -> io::Error {
-    bad("wrong password: password is incorrect for this archive")
+    crate::bad_password("wrong password: password is incorrect for this archive")
 }
 
 fn password_required() -> io::Error {
-    bad("password required: this archive is encrypted")
+    crate::bad_password("password required: this archive is encrypted")
 }
 
 /// AES-256-CBC decrypt one block in place chain.
