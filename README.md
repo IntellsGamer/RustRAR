@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.27-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.28-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.27 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.28 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.27-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.27/RustRAR-10.8.27-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.27-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.27/RustRAR-10.8.27-Portable.zip) |
-| **Source** | [RustRAR-10.8.27-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.27/RustRAR-10.8.27-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.28-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.28/RustRAR-10.8.28-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.28-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.28/RustRAR-10.8.28-Portable.zip) |
+| **Source** | [RustRAR-10.8.28-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.28/RustRAR-10.8.28-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,31 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.28
+
+- **Multi-cabinet CAB sets.** Opening any cabinet of a set
+  follows the prev/next cabinet links; a folder split
+  across cabinets decodes as one stream, and a missing
+  neighbour is named in the error for just the entries
+  continued into it.
+- **ARJ garble, volumes, and real method 4.** Password-
+  garbled entries decrypt with `-p` (wrong password is a
+  clear password error), files split across `.arj`/`.a01`
+  volumes merge into one entry, and method 4 now uses its
+  actual bit-level coding instead of the methods 1-3
+  Huffman grammar.
+- **Interleaved ISO 9660 files** extract correctly,
+  honouring the interleave unit/gap sizes.
+- **UDF images** list, test and extract (physical and
+  metadata partitions, inline data, symlinks); hybrid
+  ISO/UDF images keep the ISO 9660 tree. Virtual (VAT)
+  and sparable partitions refuse clearly.
+- **RAR authenticity signatures are reported, not
+  silently skipped.** An AV signature in a RAR4 archive
+  warns that verification is not supported and the
+  contents are unverified. RAR 1.3/1.4 archives are
+  rejected as explicitly unsupported.
 
 ## What's new in 10.8.27
 
@@ -554,18 +579,22 @@ fully built-in native decoder (solid, encrypted, header-encrypted,
 multi-volume, PPMd, delta/E8/E8E9/ARM/RGB/audio filters, comments,
 redirection entries; no third-party RAR code anywhere in the tree),
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
-Unpack-only legacy formats: CAB, ARJ, LZH, UUE, compress (.Z) and
-ISO 9660 (Joliet / Rock Ridge) are dispatched by format detection
-for list/extract/test/info/hash in CLI and GUI; update/delete/
-rename refuse clearly. CAB covers stored, MSZIP, Quantum and
-LZX folders; LZH covers -lh0- to -lh7-. A method without a
-decoder is a clear error, never silent empty success.
-Known legacy limits: multi-cabinet CAB sets, garbled
-(password) and multi-volume ARJ, and interleaved ISO 9660
-files are refused with a clear error; on ISO images with both
-Joliet and Rock Ridge trees the Joliet tree is listed (Rock
-Ridge modes/symlinks apply when no Joliet tree is present);
-UDF images are not supported.
+Unpack-only legacy formats: CAB (including multi-cabinet
+sets), ARJ (methods 0-4, garbled entries with a password,
+multi-volume sets), LZH, UUE, compress (.Z), ISO 9660
+(Joliet / Rock Ridge, interleaved files) and UDF (physical
+and metadata partitions) are dispatched by format
+detection for list/extract/test/info/hash in CLI and GUI;
+update/delete/rename refuse clearly. CAB covers stored,
+MSZIP, Quantum and LZX folders; LZH covers -lh0- to -lh7-.
+A method without a decoder is a clear error, never silent
+empty success.
+Known legacy limits: on ISO images with both Joliet and
+Rock Ridge trees the Joliet tree is listed (Rock Ridge
+modes/symlinks apply when no Joliet tree is present);
+hybrid ISO/UDF images list the ISO tree; UDF virtual
+(VAT) and sparable partitions are refused with a clear
+error.
 Deflate64 (ZIP method 9) is also supported.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
 tokens, dictionary declared up to 64 MiB via `-md` (128 KiB–64 MiB
@@ -777,4 +806,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.27.
+Version 10.8.28.

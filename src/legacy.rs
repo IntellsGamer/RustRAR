@@ -30,6 +30,7 @@ pub enum Kind {
     Uue,
     Z,
     Iso,
+    Udf,
 }
 
 impl Kind {
@@ -41,6 +42,7 @@ impl Kind {
             Kind::Uue => "UUE",
             Kind::Z => "Z",
             Kind::Iso => "ISO",
+            Kind::Udf => "UDF",
         }
     }
 }
@@ -867,6 +869,13 @@ pub fn sniff(path: &Path, head: &[u8]) -> Option<Kind> {
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let ext = name.rsplit('.').next().unwrap_or("");
+    // UDF: volume recognition sequence (BEA01/NSR02/NSR03)
+    // at sector 16+. A hybrid ISO/UDF image keeps the ISO
+    // 9660 tree (existing behaviour); UDF-only images and
+    // .udf files route to the UDF reader.
+    if ext == "udf" || (is_udf(path) && !is_iso(path)) {
+        return Some(Kind::Udf);
+    }
     // ISO 9660: 'CD001' at sector 16 + 1.
     if ext == "iso" || ext == "img" || is_iso(path) {
         if is_iso(path) {
@@ -894,6 +903,26 @@ pub fn sniff(path: &Path, head: &[u8]) -> Option<Kind> {
     }
 }
 
+fn is_udf(path: &Path) -> bool {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    for sector in 16..24u64 {
+        let mut buf = [0u8; 6];
+        if read_at(&mut f, sector * 2048, &mut buf).is_err() {
+            return false;
+        }
+        if matches!(&buf[1..6], b"NSR02" | b"NSR03") {
+            return true;
+        }
+        if !matches!(&buf[1..6], b"BEA01" | b"BOOT2" | b"CD001" | b"CDW02" | b"TEA01") {
+            return false;
+        }
+    }
+    false
+}
+
 fn is_iso(path: &Path) -> bool {
     let mut f = match File::open(path) {
         Ok(f) => f,
@@ -914,6 +943,17 @@ pub fn list(path: &Path, kind: Kind) -> io::Result<Vec<LegacyEntry>> {
 /// Decode entry `index` to `out`, verifying size and checksum
 /// where the format stores one. Returns bytes written.
 pub fn copy_entry(path: &Path, kind: Kind, index: usize, out: &mut dyn Write) -> io::Result<u64> {
+    copy_entry_pw(path, kind, index, out, None)
+}
+
+/// `copy_entry` with a password for garbled ARJ entries.
+pub fn copy_entry_pw(
+    path: &Path,
+    kind: Kind,
+    index: usize,
+    out: &mut dyn Write,
+    password: Option<&str>,
+) -> io::Result<u64> {
     let entries = parse(path, kind)?;
     let entry = entries
         .get(index)
@@ -921,12 +961,16 @@ pub fn copy_entry(path: &Path, kind: Kind, index: usize, out: &mut dyn Write) ->
     if entry.info.is_dir {
         return Err(bad(format!("entry {} is a directory", entry.info.name)));
     }
-    copy_parsed(path, kind, entry, out)
+    copy_parsed(path, kind, entry, out, password)
 }
 
 /// Test every file entry (full decode + checksum). Returns the
 /// number of files tested.
 pub fn test_all(path: &Path, kind: Kind) -> io::Result<usize> {
+    test_all_pw(path, kind, None)
+}
+
+pub fn test_all_pw(path: &Path, kind: Kind, password: Option<&str>) -> io::Result<usize> {
     let entries = parse(path, kind)?;
     let mut files = 0;
     for entry in &entries {
@@ -934,7 +978,7 @@ pub fn test_all(path: &Path, kind: Kind) -> io::Result<usize> {
             continue;
         }
         files += 1;
-        copy_parsed(path, kind, entry, &mut io::sink())
+        copy_parsed(path, kind, entry, &mut io::sink(), password)
             .map_err(|e| bad(format!("{}: {e}", entry.info.name)))?;
     }
     Ok(files)
@@ -945,57 +989,116 @@ struct Parsed {
     data: DataRef,
 }
 
+/// One CFDATA run of a CAB folder inside one cabinet file.
+/// A folder split across cabinets has one segment per cabinet.
+#[derive(Clone)]
+struct CabSegment {
+    path: std::path::PathBuf,
+    data_offset: u64,
+    blocks: u16,
+    data_reserve: usize,
+}
+
+#[derive(Clone)]
+struct CabFolderRef {
+    compression: u16,
+    segments: Vec<CabSegment>,
+}
+
+/// One volume piece of an ARJ entry. A file split across
+/// volumes has one piece per volume; each piece decodes
+/// independently and the outputs concatenate.
+#[derive(Clone)]
+struct ArjPiece {
+    path: std::path::PathBuf,
+    offset: u64,
+    comp: u64,
+    size: u64,
+    method: u8,
+    garbled: bool,
+    modifier: u8,
+    crc: u32,
+}
+
 enum DataRef {
-    Cab { folder: Option<usize>, offset: u64 },
-    Arj { offset: u64, comp: u64, method: u8, garbled: bool, volume: bool },
+    /// `folder` is None when the cabinet holding the rest of
+    /// the folder was not found next to this one; `missing`
+    /// names it for the error message.
+    Cab { folder: Option<CabFolderRef>, offset: u64, missing: Option<String> },
+    Arj { pieces: Vec<ArjPiece>, missing: Option<String> },
     Lzh { offset: u64, comp: u64, method: [u8; 5], crc16: Option<u16> },
     Uue { start: u64, end: u64, base64: bool },
     Z,
     Iso { extents: Vec<(u64, u64)> },
+    Udf { extents: Vec<(u64, u64)>, inline: Option<Vec<u8>> },
 }
 
 fn parse(path: &Path, kind: Kind) -> io::Result<Vec<Parsed>> {
     match kind {
-        Kind::Cab => cab_parse(path).map(|c| c.entries),
+        Kind::Cab => cab_parse(path),
         Kind::Arj => arj_parse(path),
         Kind::Lzh => lzh_parse(path),
         Kind::Uue => uue_parse(path),
         Kind::Z => z_parse(path),
         Kind::Iso => iso_parse(path),
+        Kind::Udf => udf_parse(path),
     }
 }
 
-fn copy_parsed(path: &Path, kind: Kind, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64> {
+fn copy_parsed(
+    path: &Path,
+    kind: Kind,
+    entry: &Parsed,
+    out: &mut dyn Write,
+    password: Option<&str>,
+) -> io::Result<u64> {
     // Symlink entries (ISO Rock Ridge) carry their target as data.
     if let Some(target) = &entry.info.link_target {
         out.write_all(target.as_bytes())?;
         return Ok(target.len() as u64);
     }
     let written = match (&entry.data, kind) {
-        (DataRef::Cab { folder, offset }, _) => {
-            let folder = folder.ok_or_else(|| {
+        (DataRef::Cab { folder, offset, missing }, _) => {
+            let folder = folder.as_ref().ok_or_else(|| {
                 bad(format!(
-                    "{} is continued in another cabinet part; multi-cabinet sets are not supported",
-                    entry.info.name
+                    "{} is continued in cabinet {}, which was not found next to this cabinet",
+                    entry.info.name,
+                    missing.as_deref().unwrap_or("(unknown)")
                 ))
             })?;
-            cab_copy(path, folder, *offset, entry.info.size, out)?
+            cab_copy(folder, *offset, entry.info.size, out)?
         }
-        (DataRef::Arj { .. }, _) => arj_copy(path, entry, out)?,
+        (DataRef::Arj { .. }, _) => arj_copy(entry, out, password)?,
         (DataRef::Lzh { .. }, _) => lzh_copy(path, entry, out)?,
         (DataRef::Uue { start, end, base64 }, _) => uue_copy(path, *start, *end, *base64, out)?,
         (DataRef::Z, _) => {
             let mut reader = z_reader(path)?;
             io::copy(&mut reader, out)?
         }
-        (DataRef::Iso { extents }, _) => {
+        (DataRef::Iso { extents }, _) | (DataRef::Udf { extents, inline: None }, _) => {
             let mut file = File::open(path)?;
             let mut total = 0u64;
             for &(off, size) in extents {
+                if off == u64::MAX {
+                    // UDF unrecorded/unallocated extent: zeros.
+                    let zeros = [0u8; 32768];
+                    let mut remaining = size;
+                    while remaining > 0 {
+                        let n = remaining.min(zeros.len() as u64);
+                        out.write_all(&zeros[..n as usize])?;
+                        remaining -= n;
+                    }
+                    total += size;
+                    continue;
+                }
                 file.seek(SeekFrom::Start(off))?;
                 total += io::copy(&mut Read::by_ref(&mut file).take(size), out)?;
             }
             total
+        }
+        (DataRef::Udf { inline: Some(data), .. }, _) => {
+            out.write_all(data)?;
+            data.len() as u64
         }
     };
     if written != entry.info.size {
@@ -1206,10 +1309,20 @@ struct CabFolder {
     compression: u16,
 }
 
-struct Cab {
+struct CabRawEntry {
+    info: LegacyEntry,
+    i_folder: u16,
+    offset: u64,
+}
+
+/// One cabinet file of a (possibly multi-cabinet) set.
+struct CabOne {
+    path: std::path::PathBuf,
     folders: Vec<CabFolder>,
-    entries: Vec<Parsed>,
+    entries: Vec<CabRawEntry>,
     data_reserve: usize,
+    prev: Option<String>,
+    next: Option<String>,
 }
 
 fn cab_checksum(data: &[u8], mut seed: u32) -> u32 {
@@ -1243,7 +1356,7 @@ fn cab_read_cstring(file: &mut File, pos: &mut u64) -> io::Result<Vec<u8>> {
     }
 }
 
-fn cab_parse(path: &Path) -> io::Result<Cab> {
+fn cab_parse_one(path: &Path) -> io::Result<CabOne> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut header = [0u8; 36];
@@ -1265,12 +1378,14 @@ fn cab_parse(path: &Path) -> io::Result<Cab> {
         data_reserve = reserve[3] as usize;
         pos += 4 + header_reserve;
     }
+    let mut prev = None;
+    let mut next = None;
     if flags & 0x0001 != 0 {
-        cab_read_cstring(&mut file, &mut pos)?; // previous cabinet
+        prev = Some(decode_name(&cab_read_cstring(&mut file, &mut pos)?));
         cab_read_cstring(&mut file, &mut pos)?; // previous disk
     }
     if flags & 0x0002 != 0 {
-        cab_read_cstring(&mut file, &mut pos)?; // next cabinet
+        next = Some(decode_name(&cab_read_cstring(&mut file, &mut pos)?));
         cab_read_cstring(&mut file, &mut pos)?; // next disk
     }
     let mut folders = Vec::new();
@@ -1309,41 +1424,186 @@ fn cab_parse(path: &Path) -> io::Result<Cab> {
         } else if attribs & 0x01 != 0 {
             info.mode = 0o100444; // read-only attribute
         }
-        let folder = match i_folder {
-            0xFFFD | 0xFFFE | 0xFFFF => None, // continued across cabinets
-            i if (i as usize) < folders.len() => Some(i as usize),
-            i => {
-                return Err(corrupt(
-                    Kind::Cab,
-                    &format!("file references missing folder {i}"),
-                ))
-            }
-        };
-        entries.push(Parsed {
-            info,
-            data: DataRef::Cab { folder, offset: folder_offset },
-        });
+        if !matches!(i_folder, 0xFFFD | 0xFFFE | 0xFFFF)
+            && (i_folder as usize) >= folders.len()
+        {
+            return Err(corrupt(
+                Kind::Cab,
+                &format!("file references missing folder {i_folder}"),
+            ));
+        }
+        entries.push(CabRawEntry { info, i_folder, offset: folder_offset });
     }
     let _ = file_len;
+    Ok(CabOne {
+        path: path.to_path_buf(),
+        folders,
+        entries,
+        data_reserve,
+        prev,
+        next,
+    })
+}
+
+/// Resolve a prev/next cabinet name next to `path`. Only the
+/// file-name part is honoured, so a stored path cannot make
+/// us read outside the cabinet's own directory.
+fn cab_sibling(path: &Path, name: &str) -> Option<std::path::PathBuf> {
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    if base.is_empty() {
+        return None;
+    }
+    let candidate = path.with_file_name(base);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Parse a cabinet set: follow prev/next cabinet links so a
+/// folder (and the files in it) split across cabinets decodes
+/// as one stream. A missing neighbour does not fail listing;
+/// only the entries continued into it fail, naming the file.
+fn cab_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    // Walk to the first cabinet of the set.
+    let mut first = cab_parse_one(path)?;
+    let mut guard = 0;
+    while let Some(prev_name) = first.prev.clone() {
+        guard += 1;
+        if guard > 256 {
+            return Err(corrupt(Kind::Cab, "cabinet chain too long"));
+        }
+        match cab_sibling(&first.path, &prev_name) {
+            Some(prev_path) if prev_path != first.path => {
+                first = cab_parse_one(&prev_path)?;
+            }
+            _ => break,
+        }
+    }
+    let mut cabinets = vec![first];
+    loop {
+        let last = cabinets.last().unwrap();
+        let Some(next_name) = last.next.clone() else { break };
+        if cabinets.len() > 256 {
+            return Err(corrupt(Kind::Cab, "cabinet chain too long"));
+        }
+        match cab_sibling(&last.path, &next_name) {
+            Some(next_path) if cabinets.iter().all(|c| c.path != next_path) => {
+                cabinets.push(cab_parse_one(&next_path)?);
+            }
+            _ => break,
+        }
+    }
+
+    // Global folder list. A folder split across a boundary
+    // is the last folder of one cabinet and the first folder
+    // of the next; merge those into one segment list.
+    let mut folders: Vec<CabFolderRef> = Vec::new();
+    // Per cabinet: global index of each of its folders.
+    let mut folder_map: Vec<Vec<usize>> = Vec::new();
+    for (ci, cab) in cabinets.iter().enumerate() {
+        let split_from_prev = ci > 0
+            && !cab.folders.is_empty()
+            && !cabinets[ci - 1].folders.is_empty()
+            && (cab.entries.iter().any(|e| matches!(e.i_folder, 0xFFFD | 0xFFFF))
+                || cabinets[ci - 1]
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e.i_folder, 0xFFFE | 0xFFFF)));
+        let mut map = Vec::new();
+        for (fi, folder) in cab.folders.iter().enumerate() {
+            let segment = CabSegment {
+                path: cab.path.clone(),
+                data_offset: folder.data_offset,
+                blocks: folder.blocks,
+                data_reserve: cab.data_reserve,
+            };
+            if fi == 0 && split_from_prev {
+                let global = *folder_map[ci - 1].last().unwrap();
+                if folders[global].compression != folder.compression {
+                    return Err(corrupt(
+                        Kind::Cab,
+                        "split folder compression changes across cabinets",
+                    ));
+                }
+                folders[global].segments.push(segment);
+                map.push(global);
+            } else {
+                folders.push(CabFolderRef {
+                    compression: folder.compression,
+                    segments: vec![segment],
+                });
+                map.push(folders.len() - 1);
+            }
+        }
+        folder_map.push(map);
+    }
+
+    let mut entries: Vec<Parsed> = Vec::new();
+    let mut seen: HashSet<(String, u64, u64)> = HashSet::new();
+    for (ci, cab) in cabinets.iter().enumerate() {
+        for raw in &cab.entries {
+            // A continued file is listed in every cabinet it
+            // spans, with the same name/size/folder offset.
+            let key = (raw.info.name.clone(), raw.info.size, raw.offset);
+            if matches!(raw.i_folder, 0xFFFD | 0xFFFE | 0xFFFF) && !seen.insert(key) {
+                continue;
+            }
+            let (folder, missing) = match raw.i_folder {
+                // Continued from previous: first folder here,
+                // merged with the previous cabinet's last.
+                0xFFFD | 0xFFFF => {
+                    if ci == 0 && cab.prev.is_some() {
+                        (None, cab.prev.clone())
+                    } else if raw.i_folder == 0xFFFF
+                        && ci + 1 == cabinets.len()
+                        && cab.next.is_some()
+                    {
+                        (None, cab.next.clone())
+                    } else {
+                        (
+                            folder_map[ci].first().map(|&g| folders[g].clone()),
+                            None,
+                        )
+                    }
+                }
+                // Continued to next: last folder here.
+                0xFFFE => {
+                    if ci + 1 == cabinets.len() && cab.next.is_some() {
+                        (None, cab.next.clone())
+                    } else {
+                        (
+                            folder_map[ci].last().map(|&g| folders[g].clone()),
+                            None,
+                        )
+                    }
+                }
+                i => (Some(folders[folder_map[ci][i as usize]].clone()), None),
+            };
+            entries.push(Parsed {
+                info: raw.info.clone(),
+                data: DataRef::Cab { folder, offset: raw.offset, missing },
+            });
+        }
+    }
     if entries.is_empty() {
         return Err(corrupt(Kind::Cab, "no entries found"));
     }
-    Ok(Cab { folders, entries, data_reserve })
+    Ok(entries)
 }
 
-/// Read one folder's CFDATA blocks: (compressed payload, uncompressed size).
-fn cab_blocks(path: &Path, cab: &Cab, folder: &CabFolder) -> io::Result<Vec<(Vec<u8>, u16)>> {
-    let mut file = File::open(path)?;
-    let mut pos = folder.data_offset;
+/// Read one folder's CFDATA blocks across every cabinet
+/// segment: (compressed payload, uncompressed size).
+fn cab_blocks(folder: &CabFolderRef) -> io::Result<Vec<(Vec<u8>, u16)>> {
     let mut blocks = Vec::new();
-    for _ in 0..folder.blocks {
+    for segment in &folder.segments {
+        let mut file = File::open(&segment.path)?;
+        let mut pos = segment.data_offset;
+        for _ in 0..segment.blocks {
         let mut dh = [0u8; 8];
         read_at(&mut file, pos, &mut dh)
             .map_err(|_| corrupt(Kind::Cab, "truncated data block header"))?;
         let csum = u32le(&dh[0..4]);
         let cb_data = u16le(&dh[4..6]) as usize;
         let cb_uncomp = u16le(&dh[6..8]);
-        let mut payload = vec![0u8; cab.data_reserve + cb_data];
+        let mut payload = vec![0u8; segment.data_reserve + cb_data];
         read_at(&mut file, pos + 8, &mut payload)
             .map_err(|_| corrupt(Kind::Cab, "truncated data block"))?;
         if csum != 0 {
@@ -1355,22 +1615,20 @@ fn cab_blocks(path: &Path, cab: &Cab, folder: &CabFolder) -> io::Result<Vec<(Vec
                 return Err(corrupt(Kind::Cab, "data block checksum mismatch"));
             }
         }
-        blocks.push((payload[cab.data_reserve..].to_vec(), cb_uncomp));
+        blocks.push((payload[segment.data_reserve..].to_vec(), cb_uncomp));
         pos += 8 + payload.len() as u64;
+        }
     }
     Ok(blocks)
 }
 
 fn cab_copy(
-    path: &Path,
-    folder_index: usize,
+    folder: &CabFolderRef,
     offset: u64,
     size: u64,
     out: &mut dyn Write,
 ) -> io::Result<u64> {
-    let cab = cab_parse(path)?;
-    let folder = &cab.folders[folder_index];
-    let blocks = cab_blocks(path, &cab, folder)?;
+    let blocks = cab_blocks(folder)?;
     let total_uncomp: u64 = blocks.iter().map(|(_, n)| *n as u64).sum();
     if offset + size > total_uncomp {
         return Err(corrupt(Kind::Cab, "file extends past end of its folder"));
@@ -2057,13 +2315,22 @@ fn arj_offset(path: &Path) -> Option<u64> {
     None
 }
 
-fn arj_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+struct ArjOne {
+    /// Entries with their local-header flags (0x01 garbled,
+    /// 0x04 continues in next volume, 0x08 continued from
+    /// previous volume).
+    entries: Vec<(Parsed, u8)>,
+    main_volume: bool,
+}
+
+fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut pos = arj_offset(path)
         .ok_or_else(|| corrupt(Kind::Arj, "no ARJ header found"))?;
     let mut entries = Vec::new();
     let mut first = true;
+    let mut main_volume = false;
     loop {
         let mut magic = [0u8; 4];
         if read_at(&mut file, pos, &mut magic).is_err() {
@@ -2117,6 +2384,7 @@ fn arj_parse(path: &Path) -> io::Result<Vec<Parsed>> {
         let access_mode = u16le(&basic[26..28]);
         if first {
             first = false; // main header: archive name/comment only
+            main_volume = flags & 0x04 != 0;
         } else if file_type == 4 || file_type == 5 {
             // volume / chapter label: not a file entry
         } else if file_type == 2 {
@@ -2140,21 +2408,163 @@ fn arj_parse(path: &Path) -> io::Result<Vec<Parsed>> {
             } else {
                 0o100644
             };
-            entries.push(Parsed {
-                info,
-                data: DataRef::Arj {
-                    offset: data_pos,
-                    comp: comp_size,
-                    method,
-                    garbled: flags & 0x01 != 0,
-                    volume: flags & 0x02 != 0,
+            let piece = ArjPiece {
+                path: path.to_path_buf(),
+                offset: data_pos,
+                comp: comp_size,
+                size: orig_size,
+                method,
+                garbled: flags & 0x01 != 0,
+                modifier: basic[7],
+                crc: file_crc,
+            };
+            entries.push((
+                Parsed {
+                    info,
+                    data: DataRef::Arj { pieces: vec![piece], missing: None },
                 },
-            });
+                flags,
+            ));
         }
         if data_pos + comp_size > file_len {
             return Err(corrupt(Kind::Arj, "entry data past end of file"));
         }
         pos = data_pos + comp_size;
+    }
+    Ok(ArjOne { entries, main_volume })
+}
+
+/// Volume file name for index `n` of a set whose first volume
+/// is `first` (`.arj`, then `.a01`, `.a02`, ...).
+fn arj_volume_name(first: &Path, n: usize) -> std::path::PathBuf {
+    if n == 0 {
+        return first.to_path_buf();
+    }
+    let name = first.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+    let upper = name.chars().any(|c| c.is_ascii_uppercase())
+        && !name.chars().any(|c| c.is_ascii_lowercase());
+    let ext = if upper {
+        format!("A{n:02}")
+    } else {
+        format!("a{n:02}")
+    };
+    first.with_file_name(format!("{stem}.{ext}"))
+}
+
+/// Parse an ARJ volume set. Opening any volume finds the
+/// first (`.arj`) when present and follows `.a01`, `.a02`, ...
+/// while volumes say another follows. A file split across
+/// volumes merges into one entry; a missing volume leaves
+/// the entry listed with a clear extraction error.
+fn arj_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    // Locate the first volume: strip a .aNN suffix back to .arj.
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let lower = name.to_lowercase();
+    let first_path = if lower.len() > 4
+        && lower.as_bytes()[lower.len() - 4] == b'.'
+        && lower.as_bytes()[lower.len() - 3] == b'a'
+        && lower[lower.len() - 2..].chars().all(|c| c.is_ascii_digit())
+    {
+        let stem = &name[..name.len() - 4];
+        let upper = name.chars().any(|c| c.is_ascii_uppercase())
+            && !name.chars().any(|c| c.is_ascii_lowercase());
+        let candidate =
+            path.with_file_name(format!("{stem}.{}", if upper { "ARJ" } else { "arj" }));
+        if candidate.is_file() {
+            candidate
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut volumes = vec![arj_parse_one(&first_path)?];
+    loop {
+        let last = volumes.last().unwrap();
+        let continues = last.main_volume
+            || last.entries.iter().any(|(_, flags)| flags & 0x04 != 0);
+        if !continues || volumes.len() > 100 {
+            break;
+        }
+        let next = arj_volume_name(&first_path, volumes.len());
+        if !next.is_file() {
+            break;
+        }
+        volumes.push(arj_parse_one(&next)?);
+    }
+    let last_continues = volumes
+        .last()
+        .map(|v| v.main_volume || v.entries.iter().any(|(_, f)| f & 0x04 != 0))
+        .unwrap_or(false);
+    let missing_next = if last_continues {
+        Some(
+            arj_volume_name(&first_path, volumes.len())
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        None
+    };
+
+    let volume_count = volumes.len();
+    let mut continuing_name: Option<String> = None;
+    let mut entries: Vec<Parsed> = Vec::new();
+    for (vi, volume) in volumes.into_iter().enumerate() {
+        for (mut parsed, flags) in volume.entries {
+            if vi + 1 == volume_count && flags & 0x04 != 0 {
+                continuing_name = Some(parsed.info.name.clone());
+            }
+            if flags & 0x08 != 0 {
+                // Continued piece: append to the previous
+                // entry of the same name.
+                if let Some(prev) = entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.info.name == parsed.info.name)
+                {
+                    if let (
+                        DataRef::Arj { pieces, .. },
+                        DataRef::Arj { pieces: mut more, .. },
+                    ) = (&mut prev.data, parsed.data)
+                    {
+                        pieces.append(&mut more);
+                    }
+                    prev.info.size += parsed.info.size;
+                    prev.info.packed = Some(
+                        prev.info.packed.unwrap_or(0) + parsed.info.packed.unwrap_or(0),
+                    );
+                    continue;
+                }
+                // No previous piece: opened mid-set.
+                if let DataRef::Arj { missing, .. } = &mut parsed.data {
+                    *missing = Some(format!(
+                        "the previous ARJ volume (this file starts in an earlier volume{})",
+                        if vi == 0 { "" } else { " that was not found" }
+                    ));
+                }
+            }
+            entries.push(parsed);
+        }
+    }
+    if let (Some(missing), Some(name)) = (missing_next, continuing_name) {
+        // Only the entry that continues into the missing
+        // volume is incomplete. (A volume flag on the main
+        // header alone, with every file whole, still lists
+        // and extracts cleanly.)
+        for entry in entries.iter_mut().rev() {
+            if entry.info.name == name {
+                if let DataRef::Arj { missing: slot, .. } = &mut entry.data {
+                    if slot.is_none() {
+                        *slot = Some(missing);
+                    }
+                }
+                break;
+            }
+        }
     }
     if entries.is_empty() {
         return Err(corrupt(Kind::Arj, "no entries found"));
@@ -2162,28 +2572,59 @@ fn arj_parse(path: &Path) -> io::Result<Vec<Parsed>> {
     Ok(entries)
 }
 
-fn arj_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64> {
-    let DataRef::Arj { offset, comp, method, garbled, volume } = entry.data else {
+fn arj_copy(
+    entry: &Parsed,
+    out: &mut dyn Write,
+    password: Option<&str>,
+) -> io::Result<u64> {
+    let DataRef::Arj { pieces, missing } = &entry.data else {
         return Err(bad("internal error: ARJ entry expected"));
     };
-    if garbled {
+    if let Some(missing) = missing {
         return Err(bad(format!(
-            "{} is password-encrypted (ARJ garbled); decryption is not supported",
+            "{} is split across ARJ volumes and {missing} was not found next to this volume",
             entry.info.name
         )));
     }
-    if volume {
-        return Err(bad(format!(
-            "{} continues in another ARJ volume; multi-volume ARJ is not supported",
-            entry.info.name
-        )));
+    let mut total = 0u64;
+    for piece in pieces {
+        total += arj_copy_piece(entry, piece, out, password)?;
     }
-    if entry.info.size == 0 {
+    Ok(total)
+}
+
+fn arj_copy_piece(
+    entry: &Parsed,
+    piece: &ArjPiece,
+    out: &mut dyn Write,
+    password: Option<&str>,
+) -> io::Result<u64> {
+    if piece.size == 0 {
         return Ok(0);
     }
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let reader = file.take(comp);
+    // Read the compressed piece (bounded by the header) so a
+    // garbled piece can be decrypted in place: classic ARJ
+    // garble XORs each compressed byte with the cycling
+    // password byte and the header's modifier byte.
+    let mut data = vec![0u8; piece.comp as usize];
+    {
+        let mut file = File::open(&piece.path)?;
+        file.seek(SeekFrom::Start(piece.offset))?;
+        file.read_exact(&mut data)
+            .map_err(|_| corrupt(Kind::Arj, "truncated entry data"))?;
+    }
+    if piece.garbled {
+        let password = password.filter(|p| !p.is_empty()).ok_or_else(|| {
+            crate::bad_password(format!(
+                "password required: {} is password-encrypted (ARJ garbled)",
+                entry.info.name
+            ))
+        })?;
+        let pw = password.as_bytes();
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte ^= pw[i % pw.len()] ^ piece.modifier;
+        }
+    }
     let mut crc = Crc32::new();
     let mut total = 0u64;
     let mut write_chunk = |chunk: &[u8], out: &mut dyn Write| -> io::Result<()> {
@@ -2192,48 +2633,155 @@ fn arj_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64>
         total += chunk.len() as u64;
         Ok(())
     };
-    match method {
+    let decode_result = match piece.method {
         0 => {
-            if comp != entry.info.size {
+            if piece.comp != piece.size {
                 return Err(corrupt(Kind::Arj, "stored entry size mismatch"));
             }
-            let mut reader = reader;
-            let mut buf = [0u8; 65536];
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                write_chunk(&buf[..n], out)?;
-            }
+            write_chunk(&data, out)
         }
-        // Methods 1-4 share the static-Huffman LZSS coding
+        // Methods 1-3 share the static-Huffman LZSS coding
         // (510 character/length symbols, 17 position symbols,
         // 64 KiB dictionary, space-filled); they differ in
-        // encoder search effort and effective window, neither
-        // of which changes the bitstream grammar. Decoding
-        // with the full 64 KiB window is exact for the smaller
-        // method-4 window too: the encoder never references
-        // past its own window, and the space-filled prefix
-        // reads identically at any window size.
-        1..=4 => {
-            static_huffman_decode(reader, Kind::Arj, 16, entry.info.size, &mut |chunk| {
-                write_chunk(chunk, out)
-            })?;
-        }
-        _ => {
+        // encoder search effort, which does not change the
+        // bitstream grammar.
+        1..=3 => static_huffman_decode(
+            io::Cursor::new(data),
+            Kind::Arj,
+            16,
+            piece.size,
+            &mut |chunk| write_chunk(chunk, out),
+        ),
+        // Method 4 is a different, bit-level LZ77 with no
+        // Huffman stage (see arj_method4_decode).
+        4 => arj_method4_decode(&data, piece.size, &mut |chunk| {
+            write_chunk(chunk, out)
+        }),
+        method => {
             return Err(bad(format!(
                 "ARJ compression method {method} for {} is not supported (stored method 0 and methods 1-4 are)",
                 entry.info.name
             )))
         }
-    }
-    if let Some(expected) = entry.info.crc {
-        if crc.finish() != expected {
-            return Err(corrupt(Kind::Arj, &format!("CRC mismatch for {}", entry.info.name)));
+    };
+    if let Err(e) = decode_result {
+        if piece.garbled {
+            return Err(crate::bad_password(format!(
+                "wrong password: decryption of {} failed ({e})",
+                entry.info.name
+            )));
         }
+        return Err(e);
+    }
+    if crc.finish() != piece.crc {
+        if piece.garbled {
+            return Err(crate::bad_password(format!(
+                "wrong password: CRC mismatch decrypting {}",
+                entry.info.name
+            )));
+        }
+        return Err(corrupt(
+            Kind::Arj,
+            &format!("CRC mismatch for {}", entry.info.name),
+        ));
     }
     Ok(total)
+}
+
+/// ARJ method 4 ("fastest"): MSB-first bit stream. Each item
+/// starts with a length code: up to 7 one bits in unary,
+/// ended early by a zero bit, then as many payload bits as
+/// there were ones, added to the sizes of the ranges skipped
+/// (code 0 is a literal, followed by 8 bits; any other code
+/// c is a match of c + 2 bytes). A match then carries a
+/// position code of the same shape with up to 4 ones and
+/// 9 + ones payload bits, giving offsets 0..=15871 where
+/// offset 0 means the previous byte. The dictionary starts
+/// space-filled, like methods 1-3.
+fn arj_method4_decode(
+    data: &[u8],
+    size: u64,
+    write: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl Bits<'_> {
+        fn bit(&mut self) -> io::Result<u32> {
+            let byte = self
+                .data
+                .get(self.pos / 8)
+                .ok_or_else(|| corrupt(Kind::Arj, "truncated method 4 stream"))?;
+            let bit = (byte >> (7 - (self.pos % 8))) & 1;
+            self.pos += 1;
+            Ok(bit as u32)
+        }
+        fn bits(&mut self, n: u32) -> io::Result<u32> {
+            let mut value = 0u32;
+            for _ in 0..n {
+                value = (value << 1) | self.bit()?;
+            }
+            Ok(value)
+        }
+        /// Unary-ones code: `max_ones` ones max, payload of
+        /// `base_bits + ones` bits when base_bits > 0, else
+        /// `ones` payload bits. Returns the code value.
+        fn code(&mut self, max_ones: u32, base_bits: u32) -> io::Result<u32> {
+            let mut ones = 0u32;
+            while ones < max_ones && self.bit()? == 1 {
+                ones += 1;
+            }
+            if base_bits == 0 {
+                if ones == 0 {
+                    return Ok(0);
+                }
+                let base = (1u32 << ones) - 1;
+                Ok(base + self.bits(ones)?)
+            } else {
+                let base: u32 = (0..ones).map(|i| 1u32 << (base_bits + i)).sum();
+                Ok(base + self.bits(base_bits + ones)?)
+            }
+        }
+    }
+    let mut bits = Bits { data, pos: 0 };
+    let mut window = vec![b' '; 15872];
+    let mut wpos = 0usize;
+    let mut produced = 0u64;
+    let mut chunk: Vec<u8> = Vec::with_capacity(32768);
+    while produced < size {
+        let code = bits.code(7, 0)?;
+        if code == 0 {
+            let byte = bits.bits(8)? as u8;
+            window[wpos] = byte;
+            wpos = (wpos + 1) % window.len();
+            chunk.push(byte);
+            produced += 1;
+        } else {
+            let length = (code + 2) as u64;
+            if produced + length > size {
+                return Err(corrupt(Kind::Arj, "method 4 match past end of file"));
+            }
+            let offset = bits.code(4, 9)? as usize;
+            let distance = offset + 1;
+            for _ in 0..length {
+                let idx = (wpos + window.len() - distance) % window.len();
+                let byte = window[idx];
+                window[wpos] = byte;
+                wpos = (wpos + 1) % window.len();
+                chunk.push(byte);
+                produced += 1;
+            }
+        }
+        if chunk.len() >= 32768 {
+            write(&chunk)?;
+            chunk.clear();
+        }
+    }
+    if !chunk.is_empty() {
+        write(&chunk)?;
+    }
+    Ok(())
 }
 
 // ---- LZH ----
@@ -3512,9 +4060,9 @@ fn iso_walk(
         let flags = rec[25];
         let is_dir = flags & 2 != 0;
         let multi = flags & 128 != 0;
-        if rec[26] != 0 || rec[27] != 0 {
-            return Err(bad("interleaved ISO 9660 files are not supported"));
-        }
+        // Interleaved file: data in units of rec[26] logical
+        // blocks separated by gaps of rec[27] blocks.
+        let interleave = (rec[26] as u64, rec[27] as u64);
         let name_len = rec[32] as usize;
         if 33 + name_len > rec.len() {
             return Err(corrupt(Kind::Iso, "name past end of directory record"));
@@ -3590,12 +4138,10 @@ fn iso_walk(
         } else if let Some((prev_name, idx)) = &continuing {
             if *prev_name == full {
                 // Next extent of the same multi-extent file.
-                if extent * block_size + size > file_len {
-                    return Err(corrupt(Kind::Iso, "file extent past end of image"));
-                }
+                let more = iso_extents(extent, size, block_size, interleave, file_len)?;
                 entries[*idx].info.size += size;
                 if let DataRef::Iso { extents } = &mut entries[*idx].data {
-                    extents.push((extent * block_size, size));
+                    extents.extend(more);
                 }
                 if !multi {
                     continuing = None;
@@ -3603,9 +4149,9 @@ fn iso_walk(
                 continue;
             }
             continuing = None;
-            iso_push_file(entries, full, size, extent, block_size, file_len, mtime, mode, link_target, multi, &mut continuing)?;
+            iso_push_file(entries, full, size, extent, block_size, file_len, mtime, mode, link_target, multi, interleave, &mut continuing)?;
         } else {
-            iso_push_file(entries, full, size, extent, block_size, file_len, mtime, mode, link_target, multi, &mut continuing)?;
+            iso_push_file(entries, full, size, extent, block_size, file_len, mtime, mode, link_target, multi, interleave, &mut continuing)?;
         }
         if entries.len() > 1_000_000 {
             return Err(corrupt(Kind::Iso, "too many entries"));
@@ -3615,6 +4161,46 @@ fn iso_walk(
         iso_walk(file, file_len, block_size, joliet, sub, depth + 1, visited, entries)?;
     }
     Ok(())
+}
+
+/// Byte extents of one ISO file record, honouring
+/// interleaving: units of `unit` logical blocks separated
+/// by gaps of `gap` blocks (both zero = contiguous).
+fn iso_extents(
+    extent: u64,
+    size: u64,
+    block_size: u64,
+    interleave: (u64, u64),
+    file_len: u64,
+) -> io::Result<Vec<(u64, u64)>> {
+    let (unit, gap) = interleave;
+    if unit == 0 {
+        if gap != 0 {
+            return Err(corrupt(Kind::Iso, "interleave gap without unit size"));
+        }
+        if extent * block_size + size > file_len && size > 0 {
+            return Err(corrupt(Kind::Iso, "file extent past end of image"));
+        }
+        return Ok(vec![(extent * block_size, size)]);
+    }
+    let unit_bytes = unit * block_size;
+    let stride = (unit + gap) * block_size;
+    let mut extents = Vec::new();
+    let mut remaining = size;
+    let mut pos = extent * block_size;
+    while remaining > 0 {
+        let take = remaining.min(unit_bytes);
+        if pos + take > file_len {
+            return Err(corrupt(Kind::Iso, "interleaved file extent past end of image"));
+        }
+        extents.push((pos, take));
+        remaining -= take;
+        pos += stride;
+        if extents.len() > 1_000_000 {
+            return Err(corrupt(Kind::Iso, "too many interleave units"));
+        }
+    }
+    Ok(extents)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3629,11 +4215,9 @@ fn iso_push_file(
     mode: u32,
     link_target: Option<String>,
     multi: bool,
+    interleave: (u64, u64),
     continuing: &mut Option<(String, usize)>,
 ) -> io::Result<()> {
-    if extent * block_size + size > file_len && size > 0 {
-        return Err(corrupt(Kind::Iso, "file extent past end of image"));
-    }
     let mut info = LegacyEntry::file(full.clone(), size);
     info.packed = Some(size);
     info.mtime = mtime;
@@ -3642,7 +4226,7 @@ fn iso_push_file(
     let extents = if size == 0 && extent == 0 {
         Vec::new()
     } else {
-        vec![(extent * block_size, size)]
+        iso_extents(extent, size, block_size, interleave, file_len)?
     };
     entries.push(Parsed { info, data: DataRef::Iso { extents } });
     if multi {
@@ -3744,6 +4328,537 @@ fn iso_rock_ridge(
         pos += len;
     }
     Ok((name, mode, link))
+}
+
+// ---- UDF ----
+//
+// Read-only UDF (ECMA-167 / OSTA): anchor volume descriptor
+// pointer, volume descriptor sequence, physical and metadata
+// partition maps, file set descriptor, file entries (261)
+// and extended file entries (266), directory file identifier
+// descriptors, short/long/extended allocation descriptors
+// and inline data. Virtual (VAT) and sparable partitions
+// are a clear unsupported error.
+
+struct UdfPartition {
+    /// Byte offset of partition block 0 for a physical
+    /// partition; for a metadata partition, the translated
+    /// extents of the metadata file (block -> byte offset
+    /// runs of (first_block, byte_offset, byte_len)).
+    physical_start: u64,
+    metadata_extents: Option<Vec<(u64, u64, u64)>>,
+}
+
+struct Udf {
+    block_size: u64,
+    partitions: Vec<UdfPartition>,
+}
+
+impl Udf {
+    /// Byte offset of `block` in partition map `part_ref`.
+    fn byte_offset(&self, part_ref: u16, block: u32) -> io::Result<u64> {
+        let part = self.partitions.get(part_ref as usize).ok_or_else(|| {
+            corrupt(Kind::Udf, &format!("unknown partition reference {part_ref}"))
+        })?;
+        match &part.metadata_extents {
+            None => Ok(part.physical_start + block as u64 * self.block_size),
+            Some(extents) => {
+                for &(first, byte_off, byte_len) in extents {
+                    let blocks = byte_len / self.block_size;
+                    if (block as u64) >= first && (block as u64) < first + blocks {
+                        return Ok(byte_off + (block as u64 - first) * self.block_size);
+                    }
+                }
+                Err(corrupt(Kind::Udf, "metadata partition block out of range"))
+            }
+        }
+    }
+
+    fn read_block(&self, file: &mut File, part_ref: u16, block: u32) -> io::Result<Vec<u8>> {
+        let off = self.byte_offset(part_ref, block)?;
+        let mut data = vec![0u8; self.block_size as usize];
+        read_at(file, off, &mut data)
+            .map_err(|_| corrupt(Kind::Udf, "block past end of image"))?;
+        Ok(data)
+    }
+}
+
+fn udf_tag(data: &[u8]) -> u16 {
+    if data.len() < 16 {
+        return 0;
+    }
+    u16le(&data[0..2])
+}
+
+fn udf_long_ad(data: &[u8]) -> (u32, u32, u16) {
+    // length, block, partition reference
+    (u32le(&data[0..4]), u32le(&data[4..8]), u16le(&data[8..10]))
+}
+
+fn udf_timestamp(data: &[u8]) -> i64 {
+    if data.len() < 12 {
+        return 0;
+    }
+    let year = i16::from_le_bytes([data[2], data[3]]) as i64;
+    civil_to_unix(
+        year,
+        data[4] as i64,
+        data[5] as i64,
+        data[6] as i64,
+        data[7] as i64,
+        data[8] as i64,
+    )
+}
+
+struct UdfEntry {
+    file_type: u8,
+    size: u64,
+    mtime: i64,
+    mode: u32,
+    extents: Vec<(u64, u64)>,
+    inline: Option<Vec<u8>>,
+}
+
+/// Parse one file entry at (part_ref, block), resolving its
+/// allocation descriptors to byte extents (u64::MAX offset =
+/// zero run for unrecorded/unallocated extents).
+fn udf_file_entry(
+    udf: &Udf,
+    file: &mut File,
+    part_ref: u16,
+    block: u32,
+    depth: usize,
+) -> io::Result<UdfEntry> {
+    if depth > 8 {
+        return Err(corrupt(Kind::Udf, "allocation descriptor chain too deep"));
+    }
+    let data = udf.read_block(file, part_ref, block)?;
+    let (size_off, mtime_off, ea_len_off, ad_len_off, ad_off) = match udf_tag(&data) {
+        261 => (56usize, 84usize, 168usize, 172usize, 176usize),
+        266 => (68, 104, 204, 208, 216),
+        tag => {
+            return Err(corrupt(
+                Kind::Udf,
+                &format!("expected file entry, found descriptor tag {tag}"),
+            ))
+        }
+    };
+    let file_type = data[27];
+    let permissions = u32le(&data[44..48]);
+    let size = u64::from_le_bytes(data[size_off..size_off + 8].try_into().unwrap());
+    let mtime = udf_timestamp(&data[mtime_off..mtime_off + 12]);
+    let ad_type = u16le(&data[34..36]) & 0x0007;
+    let ea_len = u32le(&data[ea_len_off..ea_len_off + 4]) as usize;
+    let ad_len = u32le(&data[ad_len_off..ad_len_off + 4]) as usize;
+    let ad_start = ad_off + ea_len;
+    if ad_start + ad_len > data.len() {
+        return Err(corrupt(Kind::Udf, "allocation descriptors past end of file entry"));
+    }
+    let ads = &data[ad_start..ad_start + ad_len];
+    let mode = {
+        let kind_bits = match file_type {
+            4 => 0o040000,
+            12 => 0o120000,
+            _ => 0o100000,
+        };
+        // UDF permissions: owner/group/other rwx in bits
+        // 0-2/5-7/10-12 (delete/attribute bits interleaved).
+        let mut perm = 0u32;
+        for (shift, out_shift) in [(0u32, 6u32), (5, 3), (10, 0)] {
+            let bits = (permissions >> shift) & 0x7;
+            // UDF order within a group is execute/write/read
+            // from the low bit; POSIX is read/write/execute.
+            let posix = ((bits & 0x4) >> 2) | (bits & 0x2) | ((bits & 0x1) << 2);
+            perm |= posix << out_shift;
+        }
+        kind_bits | if perm == 0 { 0o644 } else { perm }
+    };
+    let mut entry = UdfEntry {
+        file_type,
+        size,
+        mtime,
+        mode,
+        extents: Vec::new(),
+        inline: None,
+    };
+    if ad_type == 3 {
+        // Inline data in the allocation descriptor area.
+        let take = (size as usize).min(ads.len());
+        entry.inline = Some(ads[..take].to_vec());
+        return Ok(entry);
+    }
+    let ad_size = match ad_type {
+        0 => 8,
+        1 => 16,
+        2 => 20,
+        other => {
+            return Err(bad(format!(
+                "unsupported UDF allocation descriptor type {other}"
+            )))
+        }
+    };
+    let mut pos = 0usize;
+    let mut remaining = size;
+    while pos + ad_size <= ads.len() && remaining > 0 {
+        let ad = &ads[pos..pos + ad_size];
+        pos += ad_size;
+        let (extent_len, extent_block, extent_part) = match ad_type {
+            0 => (u32le(&ad[0..4]), u32le(&ad[4..8]), part_ref),
+            1 => udf_long_ad(ad),
+            _ => (
+                u32le(&ad[4..8]), // recorded length
+                u32le(&ad[12..16]),
+                u16le(&ad[16..18]),
+            ),
+        };
+        let kind = extent_len >> 30;
+        let len = (extent_len & 0x3fff_ffff) as u64;
+        if len == 0 {
+            break;
+        }
+        if kind == 3 {
+            // Next extent holds more allocation descriptors.
+            let next = udf_file_entry(udf, file, extent_part, extent_block, depth + 1)?;
+            entry.extents.extend(next.extents);
+            break;
+        }
+        let take = len.min(remaining);
+        if kind == 0 {
+            let off = udf.byte_offset(extent_part, extent_block)?;
+            entry.extents.push((off, take));
+        } else {
+            // Allocated-but-not-recorded / not allocated: zeros.
+            entry.extents.push((u64::MAX, take));
+        }
+        remaining -= take;
+    }
+    Ok(entry)
+}
+
+fn udf_read_entry_data(
+    file: &mut File,
+    entry: &UdfEntry,
+    cap: u64,
+) -> io::Result<Vec<u8>> {
+    if entry.size > cap {
+        return Err(corrupt(Kind::Udf, "directory too large"));
+    }
+    if let Some(inline) = &entry.inline {
+        return Ok(inline.clone());
+    }
+    let mut out = Vec::with_capacity(entry.size as usize);
+    for &(off, len) in &entry.extents {
+        if off == u64::MAX {
+            out.resize(out.len() + len as usize, 0);
+        } else {
+            let start = out.len();
+            out.resize(start + len as usize, 0);
+            read_at(file, off, &mut out[start..])
+                .map_err(|_| corrupt(Kind::Udf, "file extent past end of image"))?;
+        }
+    }
+    out.truncate(entry.size as usize);
+    Ok(out)
+}
+
+fn udf_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    // Anchor volume descriptor pointer at sector 256 (also
+    // allowed at 512 / last sector; 256 is the norm).
+    let mut anchor = vec![0u8; 2048];
+    let mut vds: Option<(u32, u32)> = None;
+    for sector in [256u64, 512] {
+        if read_at(&mut file, sector * 2048, &mut anchor).is_ok() && udf_tag(&anchor) == 2 {
+            vds = Some((u32le(&anchor[16..20]), u32le(&anchor[20..24])));
+            break;
+        }
+    }
+    let (vds_len, vds_loc) = vds.ok_or_else(|| {
+        corrupt(Kind::Udf, "no anchor volume descriptor pointer (not a UDF image?)")
+    })?;
+    let mut physical: Vec<(u16, u64, u64)> = Vec::new(); // number, start block, blocks
+    let mut block_size = 2048u64;
+    let mut partition_maps: Vec<Vec<u8>> = Vec::new();
+    let vds_blocks = (vds_len as u64).div_ceil(2048).min(1024);
+    for i in 0..vds_blocks {
+        let mut desc = vec![0u8; 2048];
+        if read_at(&mut file, (vds_loc as u64 + i) * 2048, &mut desc).is_err() {
+            break;
+        }
+        match udf_tag(&desc) {
+            5 => {
+                // Partition descriptor.
+                let number = u16le(&desc[22..24]);
+                let start = u32le(&desc[188..192]) as u64;
+                let length = u32le(&desc[192..196]) as u64;
+                physical.push((number, start, length));
+            }
+            6 => {
+                // Logical volume descriptor.
+                block_size = u32le(&desc[212..216]) as u64;
+                let map_count = u32le(&desc[268..272]) as usize;
+                let map_len = u32le(&desc[272..276]) as usize;
+                let mut pos = 440usize;
+                for _ in 0..map_count {
+                    if pos + 2 > desc.len() || pos + map_len > desc.len() + 440 {
+                        break;
+                    }
+                    let len = desc[pos + 1] as usize;
+                    if len < 2 || pos + len > desc.len() {
+                        break;
+                    }
+                    partition_maps.push(desc[pos..pos + len].to_vec());
+                    pos += len;
+                }
+            }
+            8 => break, // terminating descriptor
+            _ => {}
+        }
+    }
+    if block_size == 0 || !block_size.is_power_of_two() || block_size > 65536 {
+        return Err(corrupt(Kind::Udf, "invalid logical block size"));
+    }
+    if partition_maps.is_empty() {
+        return Err(corrupt(Kind::Udf, "no partition maps in logical volume descriptor"));
+    }
+    let find_physical = |number: u16| -> io::Result<u64> {
+        physical
+            .iter()
+            .find(|(n, _, _)| *n == number)
+            .map(|(_, start, _)| start * block_size)
+            .ok_or_else(|| corrupt(Kind::Udf, &format!("partition {number} not described")))
+    };
+    // First pass: physical partitions, so metadata maps can
+    // resolve their metadata file through them.
+    let mut partitions: Vec<UdfPartition> = Vec::new();
+    for map in &partition_maps {
+        match map[0] {
+            1 => {
+                let number = u16le(&map[4..6]);
+                partitions.push(UdfPartition {
+                    physical_start: find_physical(number)?,
+                    metadata_extents: None,
+                });
+            }
+            2 => partitions.push(UdfPartition {
+                physical_start: 0,
+                metadata_extents: Some(Vec::new()),
+            }),
+            other => {
+                return Err(bad(format!(
+                    "unsupported UDF partition map type {other}"
+                )))
+            }
+        }
+    }
+    let mut udf = Udf { block_size, partitions };
+    for (idx, map) in partition_maps.iter().enumerate() {
+        if map[0] != 2 {
+            continue;
+        }
+        let type_id = &map[4..36];
+        let id_text = String::from_utf8_lossy(&type_id[1..24]).into_owned();
+        if !id_text.starts_with("*UDF Metadata Partition") {
+            return Err(bad(format!(
+                "unsupported UDF partition type {} (only physical and metadata partitions are supported)",
+                id_text.trim_end_matches('\0')
+            )));
+        }
+        if map.len() < 44 {
+            return Err(corrupt(Kind::Udf, "short metadata partition map"));
+        }
+        let partition_number = u16le(&map[38..40]);
+        let metadata_location = u32le(&map[40..44]);
+        // The metadata file entry lives in the physical
+        // partition; read it with a temporary partition view.
+        let phys_start = find_physical(partition_number)?;
+        let saved = std::mem::replace(
+            &mut udf.partitions[idx],
+            UdfPartition { physical_start: phys_start, metadata_extents: None },
+        );
+        let metadata = udf_file_entry(&udf, &mut file, idx as u16, metadata_location, 0);
+        udf.partitions[idx] = saved;
+        let metadata = metadata?;
+        let mut extents = Vec::new();
+        let mut first_block = 0u64;
+        for &(off, len) in &metadata.extents {
+            if off == u64::MAX {
+                return Err(corrupt(Kind::Udf, "metadata file has unrecorded extents"));
+            }
+            extents.push((first_block, off, len));
+            first_block += len / block_size;
+        }
+        udf.partitions[idx].metadata_extents = Some(extents);
+    }
+
+    // File set descriptor: search the logical volume
+    // integrity / file set area. The FSD is pointed to by
+    // the logical volume descriptor's contents use, but in
+    // practice it sits at a partition-relative block named
+    // there; simpler and robust: scan the first blocks of
+    // each partition for tag 256.
+    let mut root: Option<(u16, u32)> = None;
+    'scan: for part_ref in 0..udf.partitions.len() {
+        for block in 0..64u32 {
+            let Ok(data) = udf.read_block(&mut file, part_ref as u16, block) else {
+                break;
+            };
+            if udf_tag(&data) == 256 {
+                let (_, root_block, root_part) = udf_long_ad(&data[400..416]);
+                root = Some((root_part, root_block));
+                break 'scan;
+            }
+        }
+    }
+    let (root_part, root_block) =
+        root.ok_or_else(|| corrupt(Kind::Udf, "no file set descriptor found"))?;
+    let mut entries = Vec::new();
+    let mut visited: HashSet<(u16, u32)> = HashSet::new();
+    udf_walk(
+        &udf,
+        &mut file,
+        file_len,
+        root_part,
+        root_block,
+        "",
+        0,
+        &mut visited,
+        &mut entries,
+    )?;
+    if entries.is_empty() {
+        return Err(corrupt(Kind::Udf, "no entries found"));
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn udf_walk(
+    udf: &Udf,
+    file: &mut File,
+    file_len: u64,
+    part_ref: u16,
+    block: u32,
+    dir_path: &str,
+    depth: usize,
+    visited: &mut HashSet<(u16, u32)>,
+    entries: &mut Vec<Parsed>,
+) -> io::Result<()> {
+    if depth > 64 {
+        return Err(corrupt(Kind::Udf, "directory nesting too deep"));
+    }
+    if !visited.insert((part_ref, block)) {
+        return Err(corrupt(Kind::Udf, "directory cycle"));
+    }
+    let dir = udf_file_entry(udf, file, part_ref, block, 0)?;
+    if dir.file_type != 4 {
+        return Err(corrupt(Kind::Udf, "root/directory ICB is not a directory"));
+    }
+    let data = udf_read_entry_data(file, &dir, 256 * 1024 * 1024)?;
+    let mut pos = 0usize;
+    let mut subdirs: Vec<(u16, u32, String)> = Vec::new();
+    while pos + 38 <= data.len() {
+        let fid = &data[pos..];
+        if udf_tag(fid) != 257 {
+            break;
+        }
+        let characteristics = fid[18];
+        let name_len = fid[19] as usize;
+        let (_, icb_block, icb_part) = udf_long_ad(&fid[20..36]);
+        let impl_len = u16le(&fid[36..38]) as usize;
+        let name_start = 38 + impl_len;
+        if name_start + name_len > fid.len() {
+            return Err(corrupt(Kind::Udf, "file identifier past end of directory"));
+        }
+        let raw_name = &fid[name_start..name_start + name_len];
+        let record_len = (name_start + name_len + 3) & !3;
+        pos += record_len;
+        if characteristics & 0x08 != 0 {
+            continue; // parent entry
+        }
+        if characteristics & 0x04 != 0 {
+            continue; // deleted
+        }
+        let name = udf_decode_name(raw_name);
+        if name.is_empty() || name.contains('/') {
+            continue;
+        }
+        let full = if dir_path.is_empty() {
+            name.clone()
+        } else {
+            format!("{dir_path}/{name}")
+        };
+        let entry = udf_file_entry(udf, file, icb_part, icb_block, 0)?;
+        let is_dir = entry.file_type == 4;
+        let mut info = LegacyEntry::file(full.clone(), if is_dir { 0 } else { entry.size });
+        info.is_dir = is_dir;
+        info.mtime = entry.mtime;
+        info.mode = entry.mode;
+        info.packed = Some(entry.size);
+        if entry.file_type == 12 {
+            // Symlink: data is path components.
+            if let Ok(raw) = udf_read_entry_data(file, &entry, 65536) {
+                info.link_target = Some(udf_symlink_target(&raw));
+            }
+        }
+        for &(off, len) in &entry.extents {
+            if off != u64::MAX && off + len > file_len {
+                return Err(corrupt(Kind::Udf, "file extent past end of image"));
+            }
+        }
+        entries.push(Parsed {
+            info,
+            data: DataRef::Udf { extents: entry.extents, inline: entry.inline },
+        });
+        if entries.len() > 1_000_000 {
+            return Err(corrupt(Kind::Udf, "too many entries"));
+        }
+        if is_dir {
+            subdirs.push((icb_part, icb_block, full));
+        }
+    }
+    for (part, blk, path) in subdirs {
+        udf_walk(udf, file, file_len, part, blk, &path, depth + 1, visited, entries)?;
+    }
+    Ok(())
+}
+
+fn udf_decode_name(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    match raw[0] {
+        8 => decode_name(&raw[1..]),
+        16 => {
+            let units: Vec<u16> = raw[1..]
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => decode_name(raw),
+    }
+}
+
+fn udf_symlink_target(raw: &[u8]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= raw.len() {
+        let kind = raw[pos];
+        let len = raw[pos + 1] as usize;
+        if pos + 4 + len > raw.len() {
+            break;
+        }
+        let name = udf_decode_name(&raw[pos + 4..pos + 4 + len]);
+        match kind {
+            1 => parts.push("..".into()),
+            2 => {}
+            3 | 4 => parts.clear(),
+            _ => parts.push(name),
+        }
+        pos += 4 + len;
+    }
+    parts.join("/")
 }
 
 // ---- tests with generated fixtures ----
@@ -4659,7 +5774,7 @@ mod tests {
     }
 
     #[test]
-    fn arj_methods_1_to_4() {
+    fn arj_methods_1_to_3() {
         // "hello " + match(11, 6) + "world", plus a leading
         // space-fill match and a maximum-length 256 match.
         let mut symbols: Vec<(Option<u8>, usize, usize)> =
@@ -4668,7 +5783,7 @@ mod tests {
         symbols.extend(b" world".iter().map(|&b| (Some(b), 0, 0)));
         let expected = b"hello hello hello world";
         let comp = arj_encode(&symbols);
-        for method in 1..=4u8 {
+        for method in 1..=3u8 {
             let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
             arj.extend_from_slice(&arj_header(
                 "packed.txt",
@@ -4700,8 +5815,9 @@ mod tests {
             assert_eq!(copy_bytes(&path, Kind::Arj, 1).unwrap(), expected2, "method {method}");
             assert_eq!(test_all(&path, Kind::Arj).unwrap(), 2);
         }
-        // Garbled and multi-volume stay clear errors.
-        for (flags, needle) in [(1u8, "garbled"), (2, "volume")] {
+        // Garbled without a password and a volume piece whose
+        // next volume is missing stay clear errors.
+        for (flags, needle) in [(1u8, "password required"), (4, "split across ARJ volumes")] {
             let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
             arj.extend_from_slice(&arj_header(
                 "packed.txt",
@@ -4757,13 +5873,14 @@ mod tests {
     }
 
     #[test]
-    fn arj_methods_2_to_4_multiblock_large_offset_ext_header() {
-        // Methods 2-4 share the method-1 bitstream grammar; what
+    fn arj_methods_2_to_3_multiblock_large_offset_ext_header() {
+        // Methods 2-3 share the method-1 bitstream grammar; what
         // still needs evidence per method is a stream spanning
         // two Huffman blocks (dictionary persists across the
         // block boundary, bitstream is not byte-aligned there)
-        // and a match at the full 64 KiB window edge.
-        for method in 2..=4u8 {
+        // and a match at the full 64 KiB window edge. Method 4
+        // is a different bit-level coding, tested separately.
+        for method in 2..=3u8 {
             let mut w = MsbWriter::new();
             let block1: Vec<(Option<u8>, usize, usize)> =
                 b"pattern!".iter().map(|&b| (Some(b), 0, 0)).collect();
@@ -5497,5 +6614,494 @@ mod tests {
         assert_eq!(sniff(&uu, b"begin 64"), Some(Kind::Uue));
         let plain = temp_file("plain.bin", b"just some text, no archive here");
         assert_eq!(sniff(&plain, b"just som"), None);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "rustrar-legacy-{}-{n}-{tag}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // -- multi-cabinet CAB --
+
+    fn build_cab_linked(
+        folders: &[(u16, Vec<Vec<u8>>)],
+        files: &[(&str, u32, u16, u32)],
+        prev: Option<&str>,
+        next: Option<&str>,
+    ) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let mut flags = 0u16;
+        if let Some(prev) = prev {
+            flags |= 0x0001;
+            strings.extend_from_slice(prev.as_bytes());
+            strings.push(0);
+            strings.extend_from_slice(b"disk\0");
+        }
+        if let Some(next) = next {
+            flags |= 0x0002;
+            strings.extend_from_slice(next.as_bytes());
+            strings.push(0);
+            strings.extend_from_slice(b"disk\0");
+        }
+        let coff_files = 36 + strings.len() + 8 * folders.len();
+        let mut file_table = Vec::new();
+        for (name, size, i_folder, offset) in files {
+            file_table.extend_from_slice(&size.to_le_bytes());
+            file_table.extend_from_slice(&offset.to_le_bytes());
+            file_table.extend_from_slice(&i_folder.to_le_bytes());
+            file_table.extend_from_slice(&0x5821u16.to_le_bytes());
+            file_table.extend_from_slice(&0x4a21u16.to_le_bytes());
+            file_table.extend_from_slice(&0x20u16.to_le_bytes());
+            file_table.extend_from_slice(name.as_bytes());
+            file_table.push(0);
+        }
+        let data_start = coff_files + file_table.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MSCF");
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(coff_files as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.push(3);
+        out.push(1);
+        out.extend_from_slice(&(folders.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0x1234u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&strings);
+        let mut folder_data = Vec::new();
+        let mut offsets = Vec::new();
+        for (_, blocks) in folders {
+            offsets.push(data_start + folder_data.len());
+            for block in blocks {
+                folder_data.extend_from_slice(block);
+            }
+        }
+        for (i, (compression, blocks)) in folders.iter().enumerate() {
+            out.extend_from_slice(&(offsets[i] as u32).to_le_bytes());
+            out.extend_from_slice(&(blocks.len() as u16).to_le_bytes());
+            out.extend_from_slice(&compression.to_le_bytes());
+        }
+        out.extend_from_slice(&file_table);
+        out.extend_from_slice(&folder_data);
+        let total = out.len() as u32;
+        out[8..12].copy_from_slice(&total.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn cab_multi_cabinet_split_folder() {
+        // One stored folder split across two cabinets: first
+        // block in part1, second in part2. The file spanning
+        // the split is listed in both (0xFFFE / 0xFFFD); a
+        // whole file lives only in part2.
+        let dir = temp_dir("cabset");
+        let part1_data = b"first half of the folder stream, ".to_vec();
+        let part2_data = b"second half here.".to_vec();
+        let whole = b"whole file in second cabinet".to_vec();
+        let split_size = (part1_data.len() + part2_data.len()) as u32;
+        let cab1 = build_cab_linked(
+            &[(0, vec![cab_block(&part1_data, part1_data.len() as u16)])],
+            &[("split.txt", split_size, 0xFFFE, 0)],
+            None,
+            Some("set2.cab"),
+        );
+        let cab2 = build_cab_linked(
+            &[
+                (0, vec![cab_block(&part2_data, part2_data.len() as u16)]),
+                (0, vec![cab_block(&whole, whole.len() as u16)]),
+            ],
+            &[
+                ("split.txt", split_size, 0xFFFD, 0),
+                ("whole.txt", whole.len() as u32, 1, 0),
+            ],
+            Some("set1.cab"),
+            None,
+        );
+        std::fs::write(dir.join("set1.cab"), &cab1).unwrap();
+        std::fs::write(dir.join("set2.cab"), &cab2).unwrap();
+        let mut expected = part1_data.clone();
+        expected.extend_from_slice(&part2_data);
+        for start in ["set1.cab", "set2.cab"] {
+            let path = dir.join(start);
+            let entries = list(&path, Kind::Cab).unwrap();
+            assert_eq!(entries.len(), 2, "{start}");
+            assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), expected, "{start}");
+            assert_eq!(copy_bytes(&path, Kind::Cab, 1).unwrap(), whole, "{start}");
+            assert_eq!(test_all(&path, Kind::Cab).unwrap(), 2, "{start}");
+        }
+        // Missing second cabinet: listing works, the split
+        // file fails naming the missing cabinet.
+        std::fs::remove_file(dir.join("set2.cab")).unwrap();
+        let path = dir.join("set1.cab");
+        assert_eq!(list(&path, Kind::Cab).unwrap().len(), 1);
+        let err = copy_bytes(&path, Kind::Cab, 0).unwrap_err().to_string();
+        assert!(err.contains("set2.cab"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- ARJ method 4 / garble / volumes --
+
+    fn arj_method4_encode(items: &[(Option<u8>, usize, usize)]) -> Vec<u8> {
+        fn code(w: &mut MsbWriter, value: u32, max_ones: u32, base_bits: u32) {
+            let mut ones = 0u32;
+            loop {
+                let (base, next) = if base_bits == 0 {
+                    ((1u32 << ones) - 1, (1u32 << (ones + 1)) - 1)
+                } else {
+                    (
+                        (0..ones).map(|i| 1u32 << (base_bits + i)).sum(),
+                        (0..=ones).map(|i| 1u32 << (base_bits + i)).sum(),
+                    )
+                };
+                if value < next || ones == max_ones {
+                    for _ in 0..ones {
+                        w.write(1, 1);
+                    }
+                    if ones < max_ones {
+                        w.write(0, 1);
+                    }
+                    let payload = if base_bits == 0 { ones } else { base_bits + ones };
+                    if payload > 0 {
+                        w.write(value - base, payload);
+                    }
+                    return;
+                }
+                ones += 1;
+            }
+        }
+        let mut w = MsbWriter::new();
+        for &(literal, match_len, match_offset) in items {
+            if let Some(b) = literal {
+                code(&mut w, 0, 7, 0);
+                w.write(b as u32, 8);
+            } else {
+                code(&mut w, (match_len - 2) as u32, 7, 0);
+                code(&mut w, match_offset as u32, 4, 9);
+            }
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn arj_method4_garble_and_volumes() {
+        // Method 4: literals, a match, a max-length match at
+        // offset 0, and a far match.
+        let mut items: Vec<(Option<u8>, usize, usize)> =
+            b"abcabcab".iter().map(|&b| (Some(b), 0, 0)).collect();
+        items.push((None, 10, 2)); // distance 3: "abcabcabca"
+        items.push((Some(b'!'), 0, 0));
+        items.push((None, 256, 0)); // repeat '!'
+        let mut expected = b"abcabcab".to_vec();
+        expected.extend_from_slice(b"abcabcabca");
+        expected.push(b'!');
+        expected.extend_from_slice(&[b'!'; 256]);
+        let comp = arj_method4_encode(&items);
+        let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+        arj.extend_from_slice(&arj_header(
+            "fast.txt",
+            4,
+            0,
+            0,
+            comp.len() as u32,
+            expected.len() as u32,
+            crc32(&expected),
+        ));
+        arj.extend_from_slice(&comp);
+        arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let path = temp_file("method4.arj", &arj);
+        assert_eq!(copy_bytes(&path, Kind::Arj, 0).unwrap(), expected);
+
+        // Garbled stored entry: XOR password + modifier.
+        let plain = b"secret arj payload, garbled";
+        let password = b"hunter2";
+        let modifier = 0x5au8;
+        let garbled: Vec<u8> = plain
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ password[i % password.len()] ^ modifier)
+            .collect();
+        let mut header = arj_header(
+            "secret.txt",
+            0,
+            0,
+            1,
+            garbled.len() as u32,
+            plain.len() as u32,
+            crc32(plain),
+        );
+        let basic_size = u16le(&header[2..4]) as usize;
+        header[4 + 7] = modifier;
+        let crc = crc32(&header[4..4 + basic_size]);
+        header[4 + basic_size..8 + basic_size].copy_from_slice(&crc.to_le_bytes());
+        let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+        arj.extend_from_slice(&header);
+        arj.extend_from_slice(&garbled);
+        arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let path = temp_file("garbled.arj", &arj);
+        let mut out = Vec::new();
+        copy_entry_pw(&path, Kind::Arj, 0, &mut out, Some("hunter2")).unwrap();
+        assert_eq!(out, plain);
+        let err = copy_bytes(&path, Kind::Arj, 0).unwrap_err().to_string();
+        assert!(err.contains("password required"), "{err}");
+        let mut out = Vec::new();
+        let err = copy_entry_pw(&path, Kind::Arj, 0, &mut out, Some("wrong"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wrong password"), "{err}");
+
+        // Multi-volume: split stored file across .arj + .a01,
+        // plus a whole file in the second volume.
+        let dir = temp_dir("arjvol");
+        let mut vol1 = arj_header("set.arj", 0, 2, 0x04, 0, 0, 0);
+        vol1.extend_from_slice(&arj_header(
+            "split.txt",
+            0,
+            0,
+            0x04,
+            6,
+            6,
+            crc32(b"hello "),
+        ));
+        vol1.extend_from_slice(b"hello ");
+        vol1.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let mut vol2 = arj_header("set.arj", 0, 2, 0, 0, 0, 0);
+        vol2.extend_from_slice(&arj_header(
+            "split.txt",
+            0,
+            0,
+            0x08,
+            5,
+            5,
+            crc32(b"world"),
+        ));
+        vol2.extend_from_slice(b"world");
+        vol2.extend_from_slice(&arj_header(
+            "whole.txt",
+            0,
+            0,
+            0,
+            4,
+            4,
+            crc32(b"done"),
+        ));
+        vol2.extend_from_slice(b"done");
+        vol2.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        std::fs::write(dir.join("set.arj"), &vol1).unwrap();
+        std::fs::write(dir.join("set.a01"), &vol2).unwrap();
+        for start in ["set.arj", "set.a01"] {
+            let path = dir.join(start);
+            let entries = list(&path, Kind::Arj).unwrap();
+            assert_eq!(entries.len(), 2, "{start}");
+            assert_eq!(entries[0].size, 11, "{start}");
+            assert_eq!(copy_bytes(&path, Kind::Arj, 0).unwrap(), b"hello world");
+            assert_eq!(copy_bytes(&path, Kind::Arj, 1).unwrap(), b"done");
+        }
+        // Missing second volume: clear error naming it.
+        std::fs::remove_file(dir.join("set.a01")).unwrap();
+        let path = dir.join("set.arj");
+        let err = copy_bytes(&path, Kind::Arj, 0).unwrap_err().to_string();
+        assert!(err.contains("set.a01"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iso_interleaved_file() {
+        // Unit 1 block, gap 1 block: data at sectors 30/32/34,
+        // junk in the gap sectors 31/33.
+        let mut record = iso_record(b"INTER.TXT;1", 30, 5000, 0, &[]);
+        record[26] = 1;
+        record[27] = 1;
+        let root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+            record,
+        ]);
+        let unit = |byte: u8, len: usize| vec![byte; len];
+        let image = iso_image(&[
+            (16, iso_descriptor(1, 20, false)),
+            (17, iso_descriptor(255, 0, false)),
+            (20, root),
+            (30, unit(b'A', 2048)),
+            (31, unit(b'X', 2048)),
+            (32, unit(b'B', 2048)),
+            (33, unit(b'Y', 2048)),
+            (34, unit(b'C', 904)),
+        ]);
+        let path = temp_file("interleaved.iso", &image);
+        let mut expected = unit(b'A', 2048);
+        expected.extend_from_slice(&unit(b'B', 2048));
+        expected.extend_from_slice(&unit(b'C', 904));
+        assert_eq!(copy_bytes(&path, Kind::Iso, 0).unwrap(), expected);
+        assert_eq!(test_all(&path, Kind::Iso).unwrap(), 1);
+    }
+
+    // -- UDF fixture builder --
+
+    fn udf_sector(tag: u16) -> Vec<u8> {
+        let mut sector = vec![0u8; 2048];
+        sector[0..2].copy_from_slice(&tag.to_le_bytes());
+        sector
+    }
+
+    fn udf_fe(file_type: u8, size: u64, ad_type: u16, ads: &[u8]) -> Vec<u8> {
+        let mut fe = udf_sector(261);
+        fe[27] = file_type;
+        fe[34..36].copy_from_slice(&ad_type.to_le_bytes());
+        fe[44..48].copy_from_slice(&0x0000_15a5u32.to_le_bytes()); // permissions
+        fe[56..64].copy_from_slice(&size.to_le_bytes());
+        fe[84..96].copy_from_slice(&[0, 0, 0xea, 0x07, 1, 2, 3, 4, 5, 0, 0, 0]);
+        fe[172..176].copy_from_slice(&(ads.len() as u32).to_le_bytes());
+        fe[176..176 + ads.len()].copy_from_slice(ads);
+        fe
+    }
+
+    fn udf_short_ad(len: u32, block: u32) -> Vec<u8> {
+        let mut ad = Vec::new();
+        ad.extend_from_slice(&len.to_le_bytes());
+        ad.extend_from_slice(&block.to_le_bytes());
+        ad
+    }
+
+    fn udf_fid(name: &str, characteristics: u8, icb_block: u32) -> Vec<u8> {
+        let mut raw_name = vec![8u8];
+        raw_name.extend_from_slice(name.as_bytes());
+        let len = (38 + raw_name.len() + 3) & !3;
+        let mut fid = vec![0u8; len];
+        fid[0..2].copy_from_slice(&257u16.to_le_bytes());
+        fid[18] = characteristics;
+        fid[19] = raw_name.len() as u8;
+        fid[20..24].copy_from_slice(&2048u32.to_le_bytes());
+        fid[24..28].copy_from_slice(&icb_block.to_le_bytes());
+        fid[38..38 + raw_name.len()].copy_from_slice(&raw_name);
+        fid
+    }
+
+    fn udf_image(metadata: bool) -> Vec<u8> {
+        // Partition starts at sector 40. Physical layout
+        // (partition blocks): 0 FSD, 1 root FE, 2 root dir
+        // data, 3 file FE, 4 sub FE, 5 inline FE, 6 file
+        // data, 7 sub dir data, 8 inner FE, 9 inner data.
+        // Metadata layout: metadata FE at physical block 20,
+        // metadata extents at physical blocks 21.., holding
+        // the same 0..9 layout shifted by 21.
+        let shift = if metadata { 21usize } else { 0 };
+        let file_data = b"udf file contents here";
+        let inner_data = b"inner udf data";
+        let mut root_dir = Vec::new();
+        root_dir.extend_from_slice(&udf_fid("", 0x0a, 1));
+        root_dir.extend_from_slice(&udf_fid("file.txt", 0, 3));
+        root_dir.extend_from_slice(&udf_fid("sub", 0x02, 4));
+        root_dir.extend_from_slice(&udf_fid("inline.txt", 0, 5));
+        let mut sub_dir = Vec::new();
+        sub_dir.extend_from_slice(&udf_fid("", 0x0a, 4));
+        sub_dir.extend_from_slice(&udf_fid("inner.txt", 0, 8));
+
+        let mut fsd = udf_sector(256);
+        fsd[400..404].copy_from_slice(&2048u32.to_le_bytes());
+        fsd[404..408].copy_from_slice(&1u32.to_le_bytes()); // root block, part 0
+
+        let mut sectors: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut recognition = |sector: usize, id: &[u8]| {
+            let mut data = vec![0u8; 2048];
+            data[1..6].copy_from_slice(id);
+            sectors.push((sector, data));
+        };
+        recognition(16, b"BEA01");
+        recognition(17, b"NSR03");
+        recognition(18, b"TEA01");
+        // VDS at sector 32: partition, logical volume, terminator.
+        let mut partition = udf_sector(5);
+        partition[22..24].copy_from_slice(&0u16.to_le_bytes());
+        partition[188..192].copy_from_slice(&40u32.to_le_bytes());
+        partition[192..196].copy_from_slice(&200u32.to_le_bytes());
+        sectors.push((32, partition));
+        let mut lvd = udf_sector(6);
+        lvd[212..216].copy_from_slice(&2048u32.to_le_bytes());
+        lvd[268..272].copy_from_slice(&1u32.to_le_bytes());
+        if metadata {
+            lvd[272..276].copy_from_slice(&64u32.to_le_bytes());
+            let map = &mut lvd[440..440 + 64];
+            map[0] = 2;
+            map[1] = 64;
+            map[4] = 0;
+            map[5..5 + 23].copy_from_slice(b"*UDF Metadata Partition");
+            map[38..40].copy_from_slice(&0u16.to_le_bytes());
+            map[40..44].copy_from_slice(&20u32.to_le_bytes());
+        } else {
+            lvd[272..276].copy_from_slice(&6u32.to_le_bytes());
+            let map = &mut lvd[440..446];
+            map[0] = 1;
+            map[1] = 6;
+            map[4..6].copy_from_slice(&0u16.to_le_bytes());
+        }
+        sectors.push((33, lvd));
+        sectors.push((34, udf_sector(8)));
+        let mut anchor = udf_sector(2);
+        anchor[16..20].copy_from_slice(&(3u32 * 2048).to_le_bytes());
+        anchor[20..24].copy_from_slice(&32u32.to_le_bytes());
+        sectors.push((256, anchor));
+        if metadata {
+            // Metadata file FE at physical block 20 (sector
+            // 60), extent covering physical blocks 21..31.
+            let fe = udf_fe(5, 10 * 2048, 0, &udf_short_ad(10 * 2048, 21));
+            sectors.push((60, fe));
+        }
+        let at = |block: usize| 40 + shift + block;
+        sectors.push((at(0), fsd));
+        sectors.push((at(1), udf_fe(4, root_dir.len() as u64, 0, &udf_short_ad(2048, 2))));
+        let mut root_sector = root_dir.clone();
+        root_sector.resize(2048, 0);
+        sectors.push((at(2), root_sector));
+        sectors.push((
+            at(3),
+            udf_fe(5, file_data.len() as u64, 0, &udf_short_ad(2048, 6)),
+        ));
+        sectors.push((at(4), udf_fe(4, sub_dir.len() as u64, 0, &udf_short_ad(2048, 7))));
+        sectors.push((at(5), udf_fe(5, 5, 3, b"hello")));
+        let mut data_sector = file_data.to_vec();
+        data_sector.resize(2048, 0);
+        sectors.push((at(6), data_sector));
+        let mut sub_sector = sub_dir.clone();
+        sub_sector.resize(2048, 0);
+        sectors.push((at(7), sub_sector));
+        sectors.push((
+            at(8),
+            udf_fe(5, inner_data.len() as u64, 0, &udf_short_ad(2048, 9)),
+        ));
+        let mut inner_sector = inner_data.to_vec();
+        inner_sector.resize(2048, 0);
+        sectors.push((at(9), inner_sector));
+        iso_image(&sectors)
+    }
+
+    #[test]
+    fn udf_physical_and_metadata_partitions() {
+        for metadata in [false, true] {
+            let image = udf_image(metadata);
+            let path = temp_file(
+                if metadata { "meta.udf" } else { "plain.udf" },
+                &image,
+            );
+            assert_eq!(sniff(&path, &image[..8]), Some(Kind::Udf));
+            let entries = list(&path, Kind::Udf).unwrap();
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["file.txt", "sub", "inline.txt", "sub/inner.txt"],
+                "metadata={metadata}"
+            );
+            assert_eq!(copy_bytes(&path, Kind::Udf, 0).unwrap(), b"udf file contents here");
+            assert_eq!(copy_bytes(&path, Kind::Udf, 2).unwrap(), b"hello");
+            assert_eq!(copy_bytes(&path, Kind::Udf, 3).unwrap(), b"inner udf data");
+            assert_eq!(test_all(&path, Kind::Udf).unwrap(), 3);
+        }
     }
 }

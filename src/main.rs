@@ -5764,6 +5764,16 @@ fn detect(path: &Path) -> io::Result<Format> {
     if m.starts_with(b"Rar!\x1a\x07\x00") || m.starts_with(b"Rar!\x1a\x07\x01\x00") {
         return Ok(Format::Rar);
     }
+    if m.starts_with(rar4_decode::OLD_SIGNATURE) {
+        // RAR 1.3/1.4: a real archive in a format the
+        // native decoder does not read. Say so plainly
+        // instead of falling through to the damaged-
+        // signature "Header corrupt" verdict below.
+        return Err(bad_archive(
+            "unsupported RAR 1.3/1.4 archive (RE~^ signature): \
+             this old format is not supported (bad archive)",
+        ));
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let tar = name.ends_with(".tar") || name.ends_with(".tar.gz") || name.ends_with(".tar.bz2")
         || name.ends_with(".tar.xz") || name.ends_with(".tar.zst") || name.ends_with(".tgz")
@@ -7016,7 +7026,7 @@ fn legacy_extract(
         }
         let result = (|| -> io::Result<()> {
             let mut out = create_new_file(&target)?;
-            legacy::copy_entry(path, kind, index, &mut out)?;
+            legacy::copy_entry_pw(path, kind, index, &mut out, password().as_deref())?;
             out.flush()?;
             Ok(())
         })();
@@ -11843,7 +11853,7 @@ pub fn test(path: &Path) -> io::Result<()> {
             println!("{}: OK ({files} files)", path.display());
         }
         Format::Legacy(kind) => {
-            let files = legacy::test_all(path, kind)?;
+            let files = legacy::test_all_pw(path, kind, password().as_deref())?;
             println!("{}: OK ({files} files)", path.display());
         }
         f => {
@@ -12494,6 +12504,32 @@ trait NativeArchive {
     fn next_entry(&mut self) -> io::Result<Option<Self::Entry>>;
     fn extract_to(&mut self, entry: &Self::Entry, out: &mut dyn Write) -> io::Result<u64>;
     fn test_entry(&mut self, entry: &Self::Entry) -> io::Result<()>;
+    /// An authenticity signature was seen while iterating
+    /// but is not verified (RAR4 AV). Only meaningful
+    /// after iteration finishes: the AV block commonly
+    /// sits after the last entry.
+    fn authenticity_unverified(&self) -> bool {
+        false
+    }
+}
+
+/// Warn once per archive open when a RAR4 archive carries
+/// an AV authenticity signature we cannot verify, so a
+/// clean listing/test is never mistaken for an authentic
+/// one. Deliberate exit-code decision: this goes through
+/// the `warning:` eprintln path, so a successful
+/// list/test/info on an AV archive exits 1 (nonfatal
+/// warning), matching how other unverified/damaged-but-
+/// readable archives report; it is not a failure (the
+/// contents still list/test normally) and must not be
+/// rc0-clean either.
+fn warn_unverified_authenticity<A: NativeArchive>(archive: &A) {
+    if archive.authenticity_unverified() {
+        eprintln!(
+            "warning: archive carries an AV authenticity signature; \
+             verification is not supported, contents are unverified"
+        );
+    }
 }
 
 impl NativeEntry for rar5_decode::Entry {
@@ -12550,6 +12586,9 @@ impl NativeArchive for rar4_decode::Archive {
     }
     fn test_entry(&mut self, entry: &Self::Entry) -> io::Result<()> {
         rar4_decode::Archive::test_entry(self, entry)
+    }
+    fn authenticity_unverified(&self) -> bool {
+        self.has_authenticity_signature()
     }
 }
 
@@ -12610,6 +12649,8 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
             gid: e.owner().1,
         });
     }
+    // Covers list/info surfaces built on entry infos.
+    warn_unverified_authenticity(&archive);
     Ok(out)
 }
 
@@ -12756,6 +12797,7 @@ fn rar_list_native_impl<A: NativeArchive>(
     if out.is_empty() {
         return Err(bad("no entries found (corrupt or empty RAR archive)"));
     }
+    warn_unverified_authenticity(&archive);
     Ok((out, files))
 }
 
@@ -12803,6 +12845,9 @@ fn rar_test_native_impl<A: NativeArchive>(mut archive: A) -> io::Result<usize> {
     if !seen_any && stats.failed == 0 {
         return Err(bad("no entries found (corrupt or empty RAR archive)"));
     }
+    // Before finish: an otherwise-clean test of an AV
+    // archive still warns (and exits 1), never rc0.
+    warn_unverified_authenticity(&archive);
     stats.finish("test")?;
     Ok(files)
 }
@@ -15321,7 +15366,7 @@ pub fn hash_archive(path: &Path) -> io::Result<()> {
                     continue;
                 }
                 let mut hasher = Sha256::new();
-                legacy::copy_entry(path, kind, index, &mut hasher)?;
+                legacy::copy_entry_pw(path, kind, index, &mut hasher, password().as_deref())?;
                 emit(&e.name, hasher.finalize());
             }
         }
@@ -17866,7 +17911,9 @@ pub fn copy_entry_by_index(
             Err(bad(&format!("entry index {index} out of range")))
         }
         Format::Rar => rar_copy_index_native(path, index, out),
-        Format::Legacy(kind) => legacy::copy_entry(path, kind, index, out),
+        Format::Legacy(kind) => {
+            legacy::copy_entry_pw(path, kind, index, out, password().as_deref())
+        }
         Format::SevenZ => {
             validate_7z_header(path)?;
             let mut reader = sevenz_open(path)?;
@@ -23692,6 +23739,15 @@ mod tests {
         fs::write(&sig7z, &bytes).unwrap();
         let err = detect(&sig7z).unwrap_err();
         assert!(err.to_string().contains("Header corrupt"));
+        assert_eq!(exit_code_for(&err), 13);
+        // RAR 1.3/1.4 signature: clear unsupported, not
+        // the damaged-signature Header corrupt verdict.
+        let old_rar = dir.join("ancient.rar");
+        let mut bytes = rar4_decode::OLD_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&[0u8; 64]);
+        fs::write(&old_rar, &bytes).unwrap();
+        let err = detect(&old_rar).unwrap_err();
+        assert!(err.to_string().contains("unsupported RAR 1.3/1.4"), "{err}");
         assert_eq!(exit_code_for(&err), 13);
 
         let rar_path = dir.join("dup.rar");

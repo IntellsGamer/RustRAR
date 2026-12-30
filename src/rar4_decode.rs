@@ -32,7 +32,12 @@
 //! - Pre-2.9 LZ generations (UNP_VER 15/20/26 compressed
 //!   entries), the pre-AES proprietary cipher, and
 //!   compressed comments in those generations.
-//! - AV authenticity verification (blocks skipped).
+//! - AV authenticity verification: presence is recorded
+//!   (`Archive::has_authenticity_signature`) so the caller
+//!   can warn that contents are unverified; the signature
+//!   itself is never checked.
+//! - RAR 1.3/1.4 archives (`RE~^` signature): rejected
+//!   with a clear unsupported error, never parsed.
 //!
 //! Interop status: confirmed against original-created
 //! RAR4 fixtures in the CI interop matrix (442 pass /
@@ -73,6 +78,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const SIGNATURE: &[u8; 7] = b"Rar!\x1a\x07\x00";
+/// RAR 1.3/1.4 signature, predating the RAR4 block
+/// framing above. Recognised only so it can be rejected
+/// as explicitly unsupported instead of "corrupt".
+pub const OLD_SIGNATURE: &[u8; 4] = b"RE~^";
 /// Name cap: hostile name lengths must not force allocation.
 /// HEAD_SIZE is u16 so headers are inherently bounded.
 const MAX_NAME_SIZE: usize = 64 * 1024;
@@ -92,6 +101,26 @@ pub fn is_rar4_at(path: &Path, offset: u64) -> bool {
             f.read_exact(&mut sig)
         })
         .is_ok_and(|()| &sig == SIGNATURE)
+}
+
+/// RAR 1.3/1.4 (`RE~^`) signature check at an offset.
+pub fn is_old_rar_at(path: &Path, offset: u64) -> bool {
+    let mut sig = [0u8; 4];
+    File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut sig)
+        })
+        .is_ok_and(|()| &sig == OLD_SIGNATURE)
+}
+
+/// Clear rejection for the pre-RAR4 format, shared by
+/// every signature site so it never reads as corruption.
+fn old_rar_unsupported() -> io::Error {
+    crate::bad_archive(
+        "unsupported RAR 1.3/1.4 archive (RE~^ signature): \
+         this old format is not supported (bad archive)",
+    )
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -3467,6 +3496,14 @@ pub struct Archive {
     /// 0x0080): each following header is salt + AES-CBC.
     headers_encrypted: bool,
     pub archive_flags: u16,
+    /// An AV authenticity signature is present: the main
+    /// header's AV flag (0x0020), an `AV` subblock, or an
+    /// old AV/sign block (0x76/0x79) was seen. Set while
+    /// iterating and sticky across volumes; the AV block
+    /// often sits after the last entry, so callers that
+    /// warn on it must check after iteration finishes,
+    /// not at open. The signature is never verified.
+    pub authenticity_signature: bool,
     /// Archive comment from a CMT subblock or old comment
     /// block, when seen while iterating.
     pub comment: Option<String>,
@@ -3506,8 +3543,15 @@ impl Archive {
         let file_len = file.metadata()?.len();
         file.seek(SeekFrom::Start(offset))?;
         let mut sig = [0u8; 7];
-        file.read_exact(&mut sig)
-            .map_err(|_| corrupt("truncated signature"))?;
+        let sig_len = file.read(&mut sig)?;
+        if sig_len >= OLD_SIGNATURE.len()
+            && &sig[..OLD_SIGNATURE.len()] == OLD_SIGNATURE.as_slice()
+        {
+            return Err(old_rar_unsupported());
+        }
+        if sig_len < SIGNATURE.len() {
+            return Err(corrupt("truncated signature"));
+        }
         if &sig != SIGNATURE {
             return Err(corrupt("not a RAR4 archive"));
         }
@@ -3522,6 +3566,7 @@ impl Archive {
             main_seen: false,
             headers_encrypted: false,
             archive_flags: 0,
+            authenticity_signature: false,
             comment: None,
             file_comments: Vec::new(),
             last_entry_name: None,
@@ -3554,6 +3599,14 @@ impl Archive {
 
     pub fn has_recovery_record(&self) -> bool {
         self.archive_flags & 0x0040 != 0
+    }
+
+    /// AV authenticity signature present (see the
+    /// `authenticity_signature` field). Presence only:
+    /// verification is not supported, so a true result
+    /// means the contents are unverified, not authentic.
+    pub fn has_authenticity_signature(&self) -> bool {
+        self.authenticity_signature
     }
 
     pub fn volume_number(&self) -> u32 {
@@ -3693,10 +3746,17 @@ impl Archive {
     fn advance_volume(&mut self) -> io::Result<()> {
         let next = self.volume + 1;
         let candidates = volume_candidates(&self.first_path, next, self.new_naming);
+        let mut saw_old_rar = false;
         for candidate in &candidates {
             if let Ok(mut file) = File::open(candidate) {
                 let mut sig = [0u8; 7];
-                if file.read_exact(&mut sig).is_ok() && &sig == SIGNATURE {
+                let sig_len = file.read(&mut sig).unwrap_or(0);
+                if sig_len >= OLD_SIGNATURE.len()
+                    && &sig[..OLD_SIGNATURE.len()] == OLD_SIGNATURE.as_slice()
+                {
+                    saw_old_rar = true;
+                }
+                if sig_len == SIGNATURE.len() && &sig == SIGNATURE {
                     self.file_len = file.metadata()?.len();
                     self.file = file;
                     self.cur_path = candidate.clone();
@@ -3707,6 +3767,9 @@ impl Archive {
                     return Ok(());
                 }
             }
+        }
+        if saw_old_rar {
+            return Err(old_rar_unsupported());
         }
         Err(self.missing_volume(next, &candidates))
     }
@@ -3720,6 +3783,12 @@ impl Archive {
         }
         self.main_seen = true;
         self.archive_flags = block.flags;
+        if block.flags & 0x0020 != 0 {
+            // MHD_AV: an authenticity signature is present
+            // somewhere in the set, even if its block sits
+            // in a later volume or after the last entry.
+            self.authenticity_signature = true;
+        }
         self.new_naming = Some(block.flags & 0x0010 != 0);
         self.headers_encrypted = block.flags & 0x0080 != 0;
         // Embedded old-format archive comment (flag
@@ -3962,14 +4031,20 @@ impl Archive {
                 }
                 0x7a => {
                     // Subblock: CMT comment, AV authenticity,
-                    // RR recovery record, and others. Only
-                    // the comment is surfaced; the rest are
+                    // RR recovery record, and others. The
+                    // comment is surfaced and AV presence is
+                    // recorded (never verified); the rest are
                     // skipped by size (repair lives outside
                     // the decoder).
                     self.pos = block.data_end;
+                    self.note_authenticity_block(&block);
                     if self.main_seen {
                         if let Ok(sub) = parse_file_header(&block, &self.cur_path.clone()) {
-                            if sub.name_bytes == b"CMT" {
+                            if sub.name_bytes == b"AV" {
+                                // Unicode-encoded name form,
+                                // which the raw check misses.
+                                self.authenticity_signature = true;
+                            } else if sub.name_bytes == b"CMT" {
                                 self.capture_comment(&sub);
                             }
                         }
@@ -3998,10 +4073,36 @@ impl Archive {
                     // Marker (0x72, only as the signature),
                     // old AV/subblock/recovery/sign blocks
                     // (0x76-0x79), and unknown types: skip
-                    // by header + add-size.
+                    // by header + add-size. Old AV (0x76)
+                    // and sign (0x79) blocks still record
+                    // authenticity-signature presence; the
+                    // subblock (0x77) and recovery (0x78)
+                    // types do not.
+                    self.note_authenticity_block(&block);
                     self.pos = block.data_end;
                 }
             }
+        }
+    }
+
+    /// Record AV authenticity-signature presence from a
+    /// block: old AV/sign types outright, an `AV`
+    /// subblock by its raw stored name (independent of
+    /// full header validation, so a malformed AV header
+    /// still flags the archive as signed-but-unverified
+    /// rather than silently clean).
+    fn note_authenticity_block(&mut self, block: &Block) {
+        match block.btype {
+            0x76 | 0x79 => self.authenticity_signature = true,
+            0x7a => {
+                let h = &block.header;
+                let name_size = u16le(h, 26).unwrap_or(0) as usize;
+                let name_off = 32 + if block.flags & 0x0100 != 0 { 8 } else { 0 };
+                if h.get(name_off..name_off + name_size) == Some(b"AV".as_slice()) {
+                    self.authenticity_signature = true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4057,6 +4158,7 @@ impl Archive {
                     entry.portions.extend(portion.portions);
                 }
                 _ => {
+                    self.note_authenticity_block(&block);
                     self.pos = block.data_end;
                 }
             }
@@ -5490,6 +5592,208 @@ mod tests {
         let mut archive = Archive::open(&path).unwrap();
         assert!(archive.next_entry().unwrap().is_some());
         assert_eq!(archive.comment.as_deref(), Some("old style comment"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn av_subblock_sets_authenticity_flag_and_lists_entries() {
+        let dir = temp_dir("avsub");
+        // AV subblock after the file entry, where signed
+        // archives carry it: the flag only turns true
+        // once iteration reaches it, and the entry still
+        // lists/extracts normally (unverified, not refused).
+        let av = file_block_typed(0x7a, "AV", &[0x5au8; 64], &FileOpts::default());
+        let path = write_archive(
+            &dir,
+            "signed.rar",
+            &[
+                main_block(0),
+                file_block("f.txt", b"data", &FileOpts::default()),
+                av,
+                end_block(0),
+            ],
+        );
+        let mut archive = Archive::open(&path).unwrap();
+        assert!(!archive.has_authenticity_signature());
+        let entry = archive.next_entry().unwrap().unwrap();
+        assert_eq!(entry.name_lossy(), "f.txt");
+        assert!(!archive.has_authenticity_signature());
+        let mut data = Vec::new();
+        archive.extract_to(&entry, &mut data).unwrap();
+        assert_eq!(data, b"data");
+        assert!(archive.next_entry().unwrap().is_none());
+        assert!(archive.has_authenticity_signature());
+        assert!(archive.authenticity_signature);
+
+        // No AV anywhere: flag stays false.
+        let path = write_archive(
+            &dir,
+            "plain.rar",
+            &[
+                main_block(0),
+                file_block("f.txt", b"data", &FileOpts::default()),
+                end_block(0),
+            ],
+        );
+        let mut archive = Archive::open(&path).unwrap();
+        while archive.next_entry().unwrap().is_some() {}
+        assert!(!archive.has_authenticity_signature());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn av_main_header_flag_sets_authenticity_flag() {
+        let dir = temp_dir("avmain");
+        // MHD_AV (0x0020) alone, no AV block in this
+        // volume: still signed-but-unverified.
+        let path = write_archive(
+            &dir,
+            "signed.rar",
+            &[
+                main_block(0x0020),
+                file_block("f.txt", b"data", &FileOpts::default()),
+                end_block(0),
+            ],
+        );
+        let mut archive = Archive::open(&path).unwrap();
+        assert!(archive.next_entry().unwrap().is_some());
+        assert!(archive.has_authenticity_signature());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_av_and_sign_blocks_set_authenticity_flag() {
+        let dir = temp_dir("avold");
+        for (btype, signed) in [(0x76u8, true), (0x79, true), (0x77, false), (0x78, false)] {
+            let payload = [0xa5u8; 32];
+            let block = make_block(
+                btype,
+                0x8000,
+                &(payload.len() as u32).to_le_bytes(),
+                &payload,
+            );
+            let path = write_archive(
+                &dir,
+                &format!("old{btype:02x}.rar"),
+                &[
+                    main_block(0),
+                    file_block("f.txt", b"data", &FileOpts::default()),
+                    block,
+                    end_block(0),
+                ],
+            );
+            let mut archive = Archive::open(&path).unwrap();
+            let entry = archive.next_entry().unwrap().unwrap();
+            assert_eq!(entry.name_lossy(), "f.txt");
+            assert!(archive.next_entry().unwrap().is_none());
+            assert_eq!(
+                archive.has_authenticity_signature(),
+                signed,
+                "block type {btype:#04x}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre29_stored_extracts_compressed_and_encrypted_clear_errors() {
+        let dir = temp_dir("pre29");
+        // Stored entries are generation-independent.
+        let path = write_archive(
+            &dir,
+            "stored15.rar",
+            &[
+                main_block(0),
+                file_block(
+                    "f.txt",
+                    b"old but stored",
+                    &FileOpts { unp_ver: 15, ..Default::default() },
+                ),
+                end_block(0),
+            ],
+        );
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, b"old but stored");
+
+        // Pre-2.9 compressed: lists, extraction is a
+        // clear unsupported error naming the generation.
+        let path = write_archive(
+            &dir,
+            "compressed26.rar",
+            &[
+                main_block(0),
+                file_block(
+                    "f.bin",
+                    &[1, 2, 3],
+                    &FileOpts {
+                        method: 0x33,
+                        unp_ver: 26,
+                        unpacked: Some(10),
+                        crc: Some(0),
+                        ..Default::default()
+                    },
+                ),
+                end_block(0),
+            ],
+        );
+        let mut archive = Archive::open(&path).unwrap();
+        assert!(archive.next_entry().unwrap().is_some());
+        let err = extract_all(&path, None).unwrap_err();
+        assert!(err.to_string().contains("unsupported"), "{err}");
+        assert!(err.to_string().contains("UNP_VER 26"), "{err}");
+
+        // Pre-AES encrypted (stored, so the cipher is the
+        // only unsupported part): clear cipher error,
+        // never a wrong-password or corrupt verdict.
+        let path = write_archive(
+            &dir,
+            "encrypted26.rar",
+            &[
+                main_block(0),
+                file_block(
+                    "f.bin",
+                    &[0u8; 16],
+                    &FileOpts {
+                        flags: 0x00c0 | 0x0004,
+                        unp_ver: 26,
+                        unpacked: Some(16),
+                        crc: Some(0),
+                        ..Default::default()
+                    },
+                ),
+                end_block(0),
+            ],
+        );
+        let err = extract_all(&path, Some("pw".to_string())).unwrap_err();
+        assert!(err.to_string().contains("pre-AES proprietary cipher"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_rar_signature_clear_unsupported_error() {
+        let dir = temp_dir("oldsig");
+        let path = dir.join("ancient.rar");
+        let mut bytes = OLD_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&[0u8; 64]);
+        fs::write(&path, &bytes).unwrap();
+        assert!(is_old_rar_at(&path, 0));
+        assert!(!is_rar4(&path));
+        let err = Archive::open(&path).err().expect("old format must be refused");
+        assert!(err.to_string().contains("unsupported"), "{err}");
+        assert!(err.to_string().contains("RAR 1.3/1.4"), "{err}");
+
+        // Same verdict behind an SFX-style prefix offset.
+        let sfx = dir.join("ancient.exe");
+        let mut bytes = b"MZstub".to_vec();
+        let offset = bytes.len() as u64;
+        bytes.extend_from_slice(OLD_SIGNATURE);
+        bytes.extend_from_slice(&[0u8; 64]);
+        fs::write(&sfx, &bytes).unwrap();
+        assert!(is_old_rar_at(&sfx, offset));
+        let err = Archive::open_at_offset(&sfx, None, offset)
+            .err()
+            .expect("old format must be refused");
+        assert!(err.to_string().contains("RAR 1.3/1.4"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
