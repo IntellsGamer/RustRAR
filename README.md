@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.28-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.29-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.28 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.29 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.28-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.28/RustRAR-10.8.28-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.28-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.28/RustRAR-10.8.28-Portable.zip) |
-| **Source** | [RustRAR-10.8.28-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.28/RustRAR-10.8.28-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.29-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.29/RustRAR-10.8.29-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.29-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.29/RustRAR-10.8.29-Portable.zip) |
+| **Source** | [RustRAR-10.8.29-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.29/RustRAR-10.8.29-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,12 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.29
+
+- **Documentation cleanup.** This README now keeps only the
+  two most recent "What's new" sections; older release notes
+  live on the releases page instead of stacking up here.
 
 ## What's new in 10.8.28
 
@@ -95,256 +101,6 @@ the file-associations component. Windows 11 may still show its one-time
   warns that verification is not supported and the
   contents are unverified. RAR 1.3/1.4 archives are
   rejected as explicitly unsupported.
-
-## What's new in 10.8.27
-
-- **Stale recovery volumes are cleaned up with the set.**
-  Recreating or shrinking a volume set now also removes old
-  `.rev` recovery volumes in every naming (`stem.partN.rev`
-  and `stem[N].rev`), so repair can never rebuild from parity
-  that belongs to a previous set.
-- **Comments work on header-encrypted archives.** Setting a
-  comment on an `-hp` archive decrypts the headers, applies
-  the comment and re-encrypts, instead of splicing a plain
-  comment block into encrypted headers. A wrong password
-  refuses and leaves the archive untouched.
-- **Owner/group parity for RAR.** `-ow` now saves and
-  restores Unix uid/gid in RAR archives (owner extra record),
-  matching ZIP and TAR; listing and quick-open report the
-  stored ids.
-- **Dictionaries past 4 GiB.** `-md` sizes up to 64 GiB are
-  declared in the archive header and the Add dialog offers
-  them; archives declaring dictionaries up to 64 GiB open and
-  extract, with the retained window growing only with decoded
-  output.
-
-## What's new in 10.8.26
-
-- **Legacy RAR filters decode correctly.** The Itanium
-  executable filter now uses the right instruction templates
-  and sign handling, and the custom filter virtual machine
-  fixes its stack push/pop, arithmetic shift, value wrapping,
-  register exchange and carry-flag behaviour. Full-archive
-  test fixtures cover these paths end to end.
-- **PPMd restart accounting fixed.** The PPMd sub-allocator
-  now accounts correctly across model restarts, with tests
-  covering the restart path.
-- **Quick-open data is rebuilt per volume part.** Multi-volume
-  archives get quick-open records with true locator offsets
-  for each part, instead of offsets that only made sense for
-  a single file. Volume sets no longer carry quick-open
-  entries where they cannot be honoured, combining quick-open
-  with volume creation is refused with a pointer to the
-  `ch -qo` route for adding it afterwards, and
-  header-encrypted archives refuse quick-open honestly
-  instead of writing records that could not be used.
-
-## What's new in 10.8.25
-
-- **The last seven inert Settings keys now work.** Maximum
-  dictionary size for extraction refuses oversized archives
-  before anything is written (the declared dictionary is also
-  shown in archive Info); NTFS color scheme paints compressed
-  disk entries blue and encrypted green; Lock toolbars removes
-  toolbar customization/Alt+drag rearrange; Reuse window
-  forwards a second launch's archive to the existing window;
-  Windows progress bars switches between the native themed bar
-  and the built-in paint; Taskbar progress bar mirrors
-  operation progress onto the taskbar button; Use large memory
-  pages backs the decoder window with large pages when the
-  privilege and memory allow, falling back silently otherwise.
-  No persisted Settings key is inert anymore.
-
-## What's new in 10.8.24
-
-- **Settings that were saved but did nothing now work.** Paths,
-  file-list display, viewer, integration shortcuts, history,
-  sounds, comment display, always-on-top, title paths, wipe
-  mode, virus-scanner proposal and log-size limits are wired
-  to real behaviour; the few still without a consumer are
-  documented as known limits.
-- **Theme accent paints the chrome.** An installed theme's
-  accent colour now drives progress, header, toolbar,
-  selection, status bar, tabs, buttons and checkboxes, with
-  contrast-checked tints; no accent means the previous look.
-- **Dark confirmation dialogs fixed and driven in CI.**
-  Clicking No or Cancel in a dark Yes/No or Yes/No/Cancel
-  dialog no longer acts as Yes; CI screenshots and clicks
-  through those dialogs and the archive Info dialog.
-
-## What's new in 10.8.23
-
-- **Exit codes cannot be injected by filenames.** Typed error
-  classes now cover open/create/read/delete producers, real OS
-  errors classify by kind, and the message-wording fallback
-  strips quoted and path-like tokens first, so a missing
-  `fixed.rec-corrupt.rar` exits 6 (open), not 13 (bad archive),
-  and `overwrite-already-exists.rar` cannot fake rc9 wording.
-- **Recovery percent flip.** When the recovery-record percent
-  byte itself is damaged on a small archive, several percents
-  reproduce the same parity count; repair now picks the centre
-  of that interval and recovers protected bytes, parity records
-  and archive id byte-identically (exact percent recovery when
-  the geometry makes it unique, as before).
-
-## What's new in 10.8.22
-
-- **Shell registration matches the original shape.** One COM
-  class answers the classic context menu
-  (`ContextMenuHandlers` on all files, folders, shortcuts and
-  the archive ProgIds), right-drag, drop-onto-archive and
-  Properties pages; there are no registry shell verbs.
-  Cascaded menus off inserts the items flat, from the handler.
-  ProgIds are `RustRAR`, `RustRAR.ZIP` and `RustRAR.REV`;
-  "New archive" templates are real empty archives. The
-  Windows 11 first-level menu comes from the sparse package
-  verb on all files and folders.
-## What's new in 10.8.21
-
-- **Typed exit codes.** Errors now carry their exit class
-  (password 11, no-match 10, checksum 3, bad archive 13, usage
-  7, …) instead of being guessed from message wording.
-  Wrong-password, no-matching-entry and corrupt-archive test
-  failures previously exited 7; aggregated test/extract
-  failures preserve the first failure's class and cause, and
-  ZIP/7z library errors are mapped by variant.
-- **Delete keeps protection.** Deleting or renaming entries in
-  a recovery-record/quick-open RAR regenerates those blocks
-  over the rebuilt archive; a parity trailer is re-protected,
-  and a signature trailer that cannot survive the edit warns
-  loudly (exit 1) instead of vanishing silently.
-- **Recovery-record self-repair.** A damaged byte inside the
-  recovery record itself is now reported as such and the
-  record is regenerated in the repaired copy — never reported
-  as "intact" with the damaged record copied across. Rebuilt
-  sectors are CRC-verified before patching.
-
-## What's new in 10.8.20
-
-- **Theme packages.** Organize themes now has Install/Remove:
-  pick a theme package (a `.zip` containing `theme.txt`, or a
-  plain theme `.txt`) and it is validated and installed under
-  `config/themes`; selecting it applies its light/dark base,
-  background/foreground colors and toolbar size set. Invalid
-  packages (unknown keys, bad colors) are refused with the
-  reason, and nothing outside `theme.txt` is read from a package.
-- **Settings that act.** Prohibited file types (Settings >
-  Security) now refuse user extraction before anything is
-  written, and Mark-of-the-Web stamping applies
-  `Zone.Identifier` to extracted files of the configured types.
-  Internal repack/convert extraction is not blocked by these
-  user settings.
-- **Exit codes.** A successful run that emitted a warning now
-  exits 1, like the original, instead of 0; the full exit-code
-  matrix (fatal, write, open, usage, memory, create, no-match,
-  password, read, bad archive, delete, limit, stopped) is
-  covered by tests.
-- **Recovery-volume repair proof.** Corrupt (same-size) and
-  truncated volume parts now have byte-exact reconstruction
-  tests for both RAR `.rev` sets and generic split sets, and
-  generic reconstruction verifies each rebuilt volume's CRC
-  before replacing anything.
-
-## What's new in 10.8.19
-
-- **Small SFX stub for ZIP payloads.** Self-extracting ZIP
-  archives now prepend a small dedicated stub instead of the
-  whole RustRAR executable, so a small payload is no longer
-  mostly stub. The stub honors the SFX script (title, text,
-  license, extraction path, run-after, silent mode, overwrite
-  mode, TempMode). RAR payloads, encrypted entries, other
-  compression methods, links and shortcut scripts keep the
-  full-executable stub, so nothing loses a feature.
-- **Help search.** The Help topics dialog has a search box:
-  topics filter live through a keyword index over titles,
-  keywords and body text.
-- **Windows 11 menu packaging.** The sparse MSIX package for
-  the first-level Explorer context menu is now packed on every
-  CI build (unsigned) so packaging breakage is caught early;
-  signing options are documented in `msix/README.md`. The
-  installer does not register it yet.
-
-## What's new in 10.8.18
-
-- **Legacy decoder fixtures deepened.** CAB LZX now has
-  byte-exact fixture coverage for aligned-offset blocks,
-  extended match lengths, all three repeat-offset slots,
-  Intel E8 call translation, the largest (21-bit) window and
-  folders split across data blocks. ARJ methods 2–4 are
-  covered with multi-block streams (dictionary persisting
-  across block boundaries), matches at the full 64 KiB window
-  edge, extended headers and Unix modes. ISO 9660 coverage
-  adds combined Joliet + Rock Ridge images, Rock Ridge
-  continuation areas (split long names, modes), `../` and
-  absolute symlink targets, and directories spanning multiple
-  sectors. Invalid LZX window sizes and block types fail with
-  clear errors.
-
-## What's new in 10.8.17
-
-- **Legacy decoders completed.** CAB Quantum (adaptive
-  arithmetic coding, all window sizes) and the old LZH methods
-  -lh1- (dynamic Huffman), -lh2- (dynamic Huffman with a
-  growing position tree) and -lh3- (early static-Huffman
-  blocks) now extract instead of refusing. That closes the
-  last unpack-only decoder gaps; CAB now covers stored,
-  MSZIP, Quantum and LZX, and LZH covers -lh0- to -lh7-.
-- **Folder launch browses.** Launching RustRAR with a folder
-  path opens the main window browsing that folder.
-
-## What's new in 10.8.16
-
-- **Context "Add to archive..." fixed.** On a multi-selection it
-  tried to open the first selected file (an .exe/.msi installer)
-  as an archive, errored "unknown archive format", and left the
-  main window open in Explorer's working directory. Shell add
-  actions now show only the Add dialog, seed it with every
-  selected file, and exit when the dialog closes.
-- **Progress dialog moves again.** Direct "Add to name.rar" only
-  advanced the elapsed timer and showed `--%` for processed and
-  ratio, because creation never set a progress total. Creation
-  now counts unpacked input bytes across RAR/ZIP/7z/TAR and
-  reports a real compression ratio.
-- **Dialog OK buttons work.** The dialog framework cleared its
-  result while destroying the window after OK, so confirming
-  the Add dialog (and other dialogs) silently acted as Cancel.
-- **Add flow is drive-tested in CI.** The workflow now clicks
-  through context Add and main-window Add (file picker included)
-  and asserts the archive is actually created.
-
-## What's new in 10.8.15
-
-- **Context menu fix.** Explorer context menu items could do
-  nothing when clicked because spawning the app used a
-  breakaway-from-job flag Explorer can deny. Spawn now retries
-  without it and resolves the executable through registry
-  fallbacks.
-- **Best compression is faster and smaller.** On the ~550 MiB
-  benchmark corpus, Best mode now beats the original archiver on
-  both archive time and archive size in every measured
-  configuration (see [Benchmarks](#benchmarks)). Parallel and solid
-  encoding now search across chunk and file boundaries instead of
-  restarting with an empty history.
-- **Archive update modes** in the Add dialog and core: add and
-  replace, add and update newer files, freshen existing files only,
-  and synchronize (delete archive entries whose files are gone),
-  across RAR, ZIP, 7z and TAR.
-- **Compression profiles**: save named snapshots of the Add-dialog
-  options, pick a default profile that is pre-selected for new
-  archives, organize profiles (rename, reorder, set or clear the
-  default), and select one from the command line with `-cp<name>`;
-  `-cfg-` ignores the saved default for one run.
-- **Settings now take effect everywhere**: the Settings pages
-  (Compression, Paths, File list, Viewer, Integration, Interface,
-  Security, System) are wired to their consumers, and
-  import/export round-trips the full configuration, favorites
-  included.
-- **Legacy formats open directly**: CAB, ARJ, LZH, UUE, compress
-  (.Z) and ISO archives are detected by content and can be listed,
-  tested and extracted (unpack-only). Unsupported legacy variants
-  fail with a clear error instead of silently doing nothing.
-- Command-line switches that previously parsed but did nothing now
-  either work or report a clear unsupported error.
 
 ## Screenshots
 
@@ -806,4 +562,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.28.
+Version 10.8.29.
