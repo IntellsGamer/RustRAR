@@ -9209,7 +9209,7 @@ unsafe fn dlg_wndproc_inner(
                 }
                 if p.total > 0 {
                     let pct = crate::progress_percent(p.done, p.total);
-                    taskbar_progress(taskbar_target(hwnd), Some(pct));
+                    taskbar_progress(taskbar_target(hwnd), Some(pct.min(100) as u32));
                     for bar in [9007, 9012] {
                         if let Some(h) = (*state).controls.get(&bar) {
                             send(*h, 0x0402, pct as usize, 0);
