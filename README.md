@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.31-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.32-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.31 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.32 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.31-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.31/RustRAR-10.8.31-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.31-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.31/RustRAR-10.8.31-Portable.zip) |
-| **Source** | [RustRAR-10.8.31-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.31/RustRAR-10.8.31-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.32-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.32/RustRAR-10.8.32-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.32-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.32/RustRAR-10.8.32-Portable.zip) |
+| **Source** | [RustRAR-10.8.32-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.32/RustRAR-10.8.32-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,26 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.32
+
+- **Elevation safety.** Declining the administrator prompt
+  never deletes files by guesswork, partial output is
+  reported instead of silently rerun over, and the elevated
+  retry works when a different administrator account
+  approves it: settings, profiles, password, working
+  directory, mapped drives, and console output are carried
+  across, and a lost context fails loudly instead of
+  reporting success.
+- **Repair safety.** Repair refuses an output that is any
+  part of the input volume set, stages and tests the
+  repaired set before replacing existing outputs, and
+  reports truncated-tail salvage as incomplete.
+- **Archive metadata.** Quick-open listings must match the
+  archive exactly, combined `ch` changes restore the
+  original on failure, large and empty comments round-trip,
+  and archive replacement preserves permissions, ACLs, and
+  extended attributes.
 
 ## What's new in 10.8.31
 
@@ -90,24 +110,6 @@ the file-associations component. Windows 11 may still show its one-time
   set, comments round-trip byte-exactly, stale recovery
   records are dropped with a warning, and combined `ch`
   changes are validated before anything is applied.
-
-## What's new in 10.8.30
-
-- **Elevation for privileged folders.** Creating or
-  extracting into a folder that needs administrator rights
-  now asks for elevation and retries the same command
-  elevated, instead of failing with access denied. The GUI
-  offers the same restart; declining leaves no partial
-  archive behind.
-- **RAR4 recovery-record repair.** Repair now uses the
-  per-volume recovery record in RAR 1.5-4.x archives and
-  volume sets: damaged sectors are rebuilt from parity,
-  the repaired set is written as `fixed.*` parts and
-  verified before it is reported repaired.
-- **Quick-open on header-encrypted archives.** Adding
-  quick-open there is refused with the reason (its cached
-  headers would leak the encrypted names); removing it
-  works with the password and keeps the archive encrypted.
 
 ## Screenshots
 
@@ -569,4 +571,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.31.
+Version 10.8.32.

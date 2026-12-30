@@ -1925,9 +1925,10 @@ impl Archive {
     }
 
     fn read_service_data(&mut self, entry: &Entry) -> io::Result<Vec<u8>> {
-        // Only for small service data (comment). Cap hard.
-        if entry.packed_size > 16 * 1024 * 1024
-            || entry.unpacked_size > 16 * 1024 * 1024
+        // Service data (comment). Cap hard, but large comments
+        // are legitimate and must not be dropped.
+        if entry.packed_size > 256 * 1024 * 1024
+            || entry.unpacked_size > 256 * 1024 * 1024
         {
             return Err(corrupt("service data too large"));
         }

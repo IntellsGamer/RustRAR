@@ -1157,13 +1157,22 @@ pub fn qo_entries(path: &Path) -> Option<Vec<QoEntry>> {
     // or wrong listing: every file/service block in the scan
     // (except QO/RR themselves) must be cached at its true
     // position with byte-identical header bytes.
-    for b in &s.blocks {
-        if b.htype != 2 && b.htype != 3 {
-            continue;
-        }
-        if matches!(b.name.as_deref(), Some("QO") | Some("RR")) {
-            continue;
-        }
+    // Exact set equality: a superset cache would list phantom
+    // entries that are not in the archive. Only service blocks
+    // named QO/RR are exempt; a regular file named QO or RR is
+    // an entry like any other.
+    let eligible: Vec<_> = s
+        .blocks
+        .iter()
+        .filter(|b| {
+            (b.htype == 2 || b.htype == 3)
+                && !(b.htype == 3 && matches!(b.name.as_deref(), Some("QO") | Some("RR")))
+        })
+        .collect();
+    if cached.len() != eligible.len() {
+        return None;
+    }
+    for b in eligible {
         let Some((_, header)) = cached.iter().find(|(pos, _)| *pos == b.start) else {
             return None;
         };
