@@ -53,12 +53,14 @@
 //! fixtures, not merely self-consistent.
 //!
 //! Remaining coverage boundaries (not interop-proven):
-//! custom VM bytecode programs (unit-tested only; the
-//! original emits standard programs, so no
-//! original-created custom-opcode fixture exists),
-//! Itanium filter fixture, PPMd memory-exhaustion
-//! restart accounting (approximate), and the
-//! unsupported generations above. Inline UNVERIFIED
+//! custom VM bytecode programs and the Itanium filter
+//! (full-archive self-constructed fixtures in unit
+//! tests; the original emits standard programs and no
+//! Itanium fixture exists in the corpus, so neither is
+//! original-created), PPMd memory-exhaustion restart
+//! accounting (sub-allocator layout/unit accounting
+//! with an approximated free-block search order), and
+//! the unsupported generations above. Inline UNVERIFIED
 //! markers remain at sites whose exact sub-case is
 //! narrower than the fixtures exercised; a mismatch
 //! surfaces as a CRC failure, never silent wrong bytes
@@ -894,6 +896,11 @@ struct VmFilterInstance {
     program: VmProgram,
     program_index: Option<usize>,
     regs: [u32; 7],
+    /// The definition carried fresh global data
+    /// (flag 0x08), so a queued earlier execution of
+    /// the same program must not overwrite it with
+    /// its own global update.
+    global_explicit: bool,
 }
 
 /// Standard program fingerprints: (bytecode length,
@@ -1193,32 +1200,64 @@ fn audio_decode(data: &[u8], channels_reg: u32) -> io::Result<Vec<u8>> {
 }
 
 /// Inverse Itanium transform: 16-byte IA-64 bundles,
-/// three 41-bit slots + 5-bit template. In slots whose
-/// op type is 5 (branch) the encoder made the 20-bit
-/// target absolute; convert it back relative to the
-/// bundle position. File offset is r6 >> 4 (bundles).
-/// UNVERIFIED slot bit layout and target field.
+/// three 41-bit slots + 5-bit template. Only slots the
+/// template assigns to a branch unit can hold a branch:
+/// major opcode 5 in a memory/integer slot is a load or
+/// store encoding, and rewriting its bits would corrupt
+/// ordinary code, so the template's branch-slot mask
+/// gates the conversion (MIB/MMB/MFB: slot 2, MBB:
+/// slots 1-2, BBB: all three, each with and without the
+/// stop bit). In a branch slot, opcode 5 with bits
+/// 9..12 clear is the immediate branch form; its target
+/// is a signed 21-bit bundle offset split across bits
+/// 13..33 (low 20 bits) and bit 36 (sign bit). The
+/// encoder made that target absolute; convert it back
+/// relative to the bundle position. File offset is
+/// r6 >> 4 (bundles). UNVERIFIED against an
+/// original-created Itanium fixture (none exists in the
+/// interop corpus; the archive-level test fixture is
+/// self-constructed), and the <21-byte segment cutoff
+/// is retained from the earlier implementation.
 fn itanium_decode(data: &[u8], offset_reg: u32, _segment_offset: u64) -> Vec<u8> {
+    // Branch-slot mask per template value.
+    const BRANCH_MASK: [u8; 32] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0-15: no B slot
+        4, 4, // 16-17 MIB
+        6, 6, // 18-19 MBB
+        7, 7, // 20-21 BBB
+        4, 4, // 22-23 MMB
+        4, 4, // 24-25 MFB
+        0, 0, 0, 0, 0, 0, // 26-31 reserved
+    ];
     let mut out = data.to_vec();
     if out.len() < 21 {
         return out;
     }
-    let mut file_offset = (offset_reg >> 4) as u64;
+    let mut file_offset = (offset_reg >> 4) as i64;
     let mut pos = 0usize;
     while pos + 16 <= out.len() {
         // Little-endian 128-bit bundle: template in the
         // low 5 bits, then three 41-bit slots.
         let mut bundle = u128::from_le_bytes(out[pos..pos + 16].try_into().unwrap());
+        let branch_mask = BRANCH_MASK[(bundle & 0x1F) as usize];
         for slot in 0..3 {
+            if branch_mask & (1 << slot) == 0 {
+                continue;
+            }
             let shift = 5 + slot * 41;
             let instr = ((bundle >> shift) & ((1u128 << 41) - 1)) as u64;
-            if instr >> 37 == 5 {
-                // Branch: 20-bit target at bits 13..33.
-                let target = ((instr >> 13) & 0xF_FFFF) as i64;
-                let relative = target - file_offset as i64;
-                let masked = (relative as u64) & 0xF_FFFF;
-                let cleared = instr & !(0xF_FFFFu64 << 13);
-                let updated = cleared | (masked << 13);
+            if instr >> 37 == 5 && (instr >> 9) & 0x7 == 0 {
+                // Signed 21-bit target: low 20 bits at
+                // bits 13..33, sign bit at bit 36.
+                let target21 = (((instr >> 13) & 0xF_FFFF) as u32)
+                    | ((((instr >> 36) & 1) as u32) << 20);
+                let absolute = ((target21 as i32) << 11) >> 11;
+                let relative = absolute as i64 - file_offset;
+                let masked = (relative as u64) & 0x1F_FFFF;
+                let cleared = instr & !((0xF_FFFFu64 << 13) | (1u64 << 36));
+                let updated = cleared
+                    | ((masked & 0xF_FFFF) << 13)
+                    | (((masked >> 20) & 1) << 36);
                 bundle &= !(((1u128 << 41) - 1) << shift);
                 bundle |= (updated as u128) << shift;
             }
@@ -1392,19 +1431,42 @@ struct VmMachine {
 
 impl VmMachine {
     fn mem_read(&self, addr: u32, byte_mode: bool) -> u32 {
-        let at = (addr as usize) & (VM_MEM_SIZE - 1);
+        // Addresses mask into the 0x40000-byte space per
+        // byte, so a dword access straddling the end
+        // wraps to the start instead of reading the
+        // padding past the buffer.
         if byte_mode {
-            self.mem[at] as u32
+            self.mem[(addr as usize) & (VM_MEM_SIZE - 1)] as u32
         } else {
-            u32::from_le_bytes(self.mem[at..at + 4].try_into().unwrap())
+            let mut bytes = [0u8; 4];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte =
+                    self.mem[(addr as usize).wrapping_add(i) & (VM_MEM_SIZE - 1)];
+            }
+            u32::from_le_bytes(bytes)
         }
     }
     fn mem_write(&mut self, addr: u32, byte_mode: bool, value: u32) {
-        let at = (addr as usize) & (VM_MEM_SIZE - 1);
         if byte_mode {
-            self.mem[at] = value as u8;
+            self.mem[(addr as usize) & (VM_MEM_SIZE - 1)] = value as u8;
         } else {
-            self.mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            for (i, byte) in value.to_le_bytes().iter().enumerate() {
+                self.mem[(addr as usize).wrapping_add(i) & (VM_MEM_SIZE - 1)] =
+                    *byte;
+            }
+        }
+    }
+    /// Resolve an operand to a register or a concrete
+    /// masked address before any write, so a two-write
+    /// instruction (xchg) cannot have its second
+    /// address shifted by the first write when the base
+    /// register is also the other operand.
+    fn resolve(&self, op: VmOperand) -> VmOperand {
+        match op {
+            VmOperand::RegMem(r, offset) => {
+                VmOperand::Direct(self.regs[r].wrapping_add(offset))
+            }
+            other => other,
         }
     }
     fn get(&self, op: VmOperand, byte_mode: bool) -> u32 {
@@ -1627,11 +1689,29 @@ fn vm_execute(
             23 => machine.set(op1.unwrap(), bm, !val1 & mask), // not
             24 | 25 | 26 => {
                 let shift = val2 & 31;
+                // Byte-mode sar sign-extends from bit 7,
+                // not from bit 31 of the masked value.
+                let signed = if bm {
+                    val1 as u8 as i8 as i32
+                } else {
+                    val1 as i32
+                };
                 let result = match cmd.opcode {
                     24 => val1 << shift,
                     25 => val1 >> shift,
-                    _ => ((val1 as i32) >> shift) as u32,
+                    _ => (signed >> shift) as u32,
                 } & mask;
+                if shift > 0 {
+                    // CF is the last bit shifted out.
+                    machine.flag_c = match cmd.opcode {
+                        24 => {
+                            let width = if bm { 8 } else { 32 };
+                            shift <= width
+                                && (val1 >> (width - shift)) & 1 != 0
+                        }
+                        _ => (val1 >> (shift - 1)) & 1 != 0,
+                    };
+                }
                 machine.set(op1.unwrap(), bm, result);
                 machine.set_flags(result, bm);
             }
@@ -1642,13 +1722,21 @@ fn vm_execute(
                 machine.set_flags(result, bm);
             }
             28 => {
-                for r in 0..8 {
+                // Push the original stack pointer, not
+                // the value after seven pushes; popa
+                // discards that slot (x86 pusha/popa
+                // shape), so the pair round-trips r7
+                // instead of leaving it 28 bytes low.
+                let saved_sp = machine.regs[7];
+                for r in 0..7 {
                     let value = machine.regs[r];
                     machine.push(value);
                 }
+                machine.push(saved_sp);
             }
             29 => {
-                for r in (0..8).rev() {
+                let _saved_sp = machine.pop();
+                for r in (0..7).rev() {
                     machine.regs[r] = machine.pop();
                 }
             }
@@ -1671,8 +1759,10 @@ fn vm_execute(
                 machine.set(op1.unwrap(), false, value);
             }
             34 => {
-                machine.set(op1.unwrap(), bm, val2);
-                machine.set(op2.unwrap(), bm, val1);
+                let dst1 = machine.resolve(op1.unwrap());
+                let dst2 = machine.resolve(op2.unwrap());
+                machine.set(dst1, bm, val2);
+                machine.set(dst2, bm, val1);
             }
             35 => {
                 let result = val1.wrapping_mul(val2) & mask;
@@ -1737,11 +1827,22 @@ fn execute_filter(
 // probabilities drift and decoding diverges a few
 // hundred symbols in (seed2 at 164, small at 891).
 //
-// Memory-exhaustion restart accounting is approximate
-// (unit estimate vs the header-declared cap); streams
-// that exhaust the declared model memory in the
-// original may restart at a different point here and
-// surface as a CRC failure, never silent wrong output.
+// Memory-exhaustion restart accounting follows the
+// published sub-allocator layout: text from the start
+// of the declared memory up to cap/8, state blocks in
+// 12-byte units (two 6-byte states per unit, a single
+// state inside its context) allocated upward from
+// cap/8, 12-byte contexts allocated downward from the
+// end, freed blocks reused and coalesced, expansion
+// in place at the top of the units area. A restart
+// keeps the binary/SEE probability tables. The
+// approximated part is the allocator's search order
+// (exact free block, then smallest larger split, then
+// fresh space; eager coalescing instead of glue on
+// demand), so a stream that exhausts the declared
+// memory in the original may still restart at a
+// different symbol here and surface as a CRC failure,
+// never silent wrong output.
 
 const PPMD_MAX_ORDER: usize = 64;
 const PPMD_BIN_SCALE: u32 = 1 << 14;
@@ -1981,6 +2082,13 @@ struct PpmdContext {
     summ: u32,
     /// Context one order shorter (None only at root).
     suffix: Option<usize>,
+    /// Sub-allocator block holding the states as
+    /// (address, 12-byte units), for memory-exhaustion
+    /// accounting. A one-state context stores its state
+    /// inside the context itself and holds no block;
+    /// two states share one unit, so the block is
+    /// ceil(num / 2) units once num reaches 2.
+    stats_alloc: Option<(usize, usize)>,
 }
 
 impl PpmdContext {
@@ -2021,9 +2129,25 @@ struct PpmdModel {
     bin_summ: [[u16; 64]; 128],
     see2: [[PpmdSee2; 16]; 25],
     dummy_see: PpmdSee2,
-    /// Approximate model memory accounting against the
-    /// header-declared cap (see section comment).
-    approx_used: usize,
+    /// Sub-allocator accounting against the
+    /// header-declared cap (see section comment): the
+    /// declared memory is laid out as text from the
+    /// start up to cap/8, state blocks allocated in
+    /// 12-byte units upward from cap/8 (`alloc_lo`),
+    /// and 12-byte contexts allocated downward from
+    /// the end (`alloc_hi`). Freed blocks are kept for
+    /// reuse and coalesced with neighbours.
+    alloc_lo: usize,
+    alloc_hi: usize,
+    free_blocks: Vec<(usize, usize)>,
+    /// An allocation during the current update could
+    /// not be satisfied; the model restarts at the end
+    /// of that update.
+    alloc_failed: bool,
+    /// Memory-exhaustion restarts since creation
+    /// (observability for tests; the initial model
+    /// start is not counted).
+    restarts: u64,
     mem_cap: usize,
     escape_char: u8,
 }
@@ -2050,7 +2174,11 @@ impl PpmdModel {
             bin_summ: [[0; 64]; 128],
             see2: [[PpmdSee2 { summ: 0, shift: 3, count: 4 }; 16]; 25],
             dummy_see: PpmdSee2 { summ: 0, shift: 7, count: 64 },
-            approx_used: 0,
+            alloc_lo: 0,
+            alloc_hi: 0,
+            free_blocks: Vec::new(),
+            alloc_failed: false,
+            restarts: 0,
             mem_cap: mem_cap.max(1 << 20),
             escape_char,
         };
@@ -2084,9 +2212,159 @@ impl PpmdModel {
         self.dummy_see = PpmdSee2 { summ: 0, shift: 7, count: 64 };
     }
 
+    /// Start of the units area; the text area below it
+    /// holds one byte per learned symbol.
+    fn units_start(&self) -> usize {
+        self.mem_cap / 8
+    }
+
+    /// Allocate `units` 12-byte units for a state block:
+    /// an exact-size free block first, then the smallest
+    /// larger free block split in two, then fresh space
+    /// upward from `alloc_lo`. The search order and the
+    /// eager coalescing in `free_units` are the
+    /// approximated part of the accounting (see section
+    /// comment); sizes, layout, and reuse are exact.
+    fn alloc_units(&mut self, units: usize) -> Option<usize> {
+        if units == 0 {
+            return Some(self.alloc_lo);
+        }
+        if let Some(pos) =
+            self.free_blocks.iter().position(|&(_, u)| u == units)
+        {
+            return Some(self.free_blocks.remove(pos).0);
+        }
+        let mut best: Option<usize> = None;
+        for (pos, &(_, block_units)) in self.free_blocks.iter().enumerate() {
+            if block_units > units
+                && best.is_none_or(|b| block_units < self.free_blocks[b].1)
+            {
+                best = Some(pos);
+            }
+        }
+        if let Some(pos) = best {
+            let (addr, block_units) = self.free_blocks.remove(pos);
+            self.free_blocks
+                .push((addr + units * 12, block_units - units));
+            return Some(addr);
+        }
+        let bytes = units * 12;
+        if self.alloc_lo + bytes <= self.alloc_hi {
+            let addr = self.alloc_lo;
+            self.alloc_lo += bytes;
+            Some(addr)
+        } else {
+            self.alloc_failed = true;
+            None
+        }
+    }
+
+    /// Allocate one 12-byte context: a freed one-unit
+    /// block if there is one, else fresh space downward
+    /// from `alloc_hi`.
+    fn alloc_context(&mut self) -> Option<usize> {
+        if let Some(pos) =
+            self.free_blocks.iter().position(|&(_, u)| u == 1)
+        {
+            return Some(self.free_blocks.remove(pos).0);
+        }
+        if self.alloc_hi >= self.alloc_lo + 12 {
+            self.alloc_hi -= 12;
+            Some(self.alloc_hi)
+        } else {
+            self.alloc_failed = true;
+            None
+        }
+    }
+
+    fn free_units(&mut self, addr: usize, units: usize) {
+        if units == 0 {
+            return;
+        }
+        let mut addr = addr;
+        let mut units = units;
+        // Coalesce with adjacent free blocks.
+        loop {
+            let neighbour = self.free_blocks.iter().position(|&(a, u)| {
+                a + u * 12 == addr || addr + units * 12 == a
+            });
+            match neighbour {
+                Some(pos) => {
+                    let (a, u) = self.free_blocks.remove(pos);
+                    addr = addr.min(a);
+                    units += u;
+                }
+                None => break,
+            }
+        }
+        self.free_blocks.push((addr, units));
+    }
+
+    /// Grow a state block. In place when it sits at the
+    /// top of the units area; otherwise a fresh block
+    /// is allocated and the old one freed.
+    fn expand_units(
+        &mut self,
+        addr: usize,
+        old_units: usize,
+        new_units: usize,
+    ) -> Option<usize> {
+        if new_units <= old_units {
+            return Some(addr);
+        }
+        let extra = (new_units - old_units) * 12;
+        if addr + old_units * 12 == self.alloc_lo
+            && self.alloc_lo + extra <= self.alloc_hi
+        {
+            self.alloc_lo += extra;
+            return Some(addr);
+        }
+        let new_addr = self.alloc_units(new_units)?;
+        self.free_units(addr, old_units);
+        Some(new_addr)
+    }
+
+    /// Account for a state about to be added to context
+    /// `ctx`, which currently holds `old_num` states.
+    /// Growing 1 -> 2 allocates the first unit (the
+    /// single state lived inside the context); growing
+    /// from an even count expands by one unit; growing
+    /// from an odd count above 1 fits the spare half
+    /// unit already allocated.
+    fn note_state_added(&mut self, ctx: usize, old_num: usize) {
+        if old_num == 1 {
+            let alloc = self.alloc_units(1).map(|addr| (addr, 1));
+            self.contexts[ctx].stats_alloc = alloc;
+        } else if old_num % 2 == 0 && old_num > 0 {
+            let new_units = old_num / 2 + 1;
+            let expanded = match self.contexts[ctx].stats_alloc {
+                Some((addr, old_units)) => self
+                    .expand_units(addr, old_units, new_units)
+                    .map(|addr| (addr, new_units)),
+                None => self
+                    .alloc_units(new_units)
+                    .map(|addr| (addr, new_units)),
+            };
+            self.contexts[ctx].stats_alloc = expanded;
+        }
+    }
+
     /// Fresh model: root context with all 256 symbols at
-    /// frequency 1, summ 257 (escape frequency 1).
+    /// frequency 1, summ 257 (escape frequency 1). The
+    /// probability tables (bin_summ, see2) are NOT
+    /// reset here: a memory-exhaustion restart keeps
+    /// them, and only a fresh model start
+    /// (`PpmdModel::new`, via `reinit_tables`) resets
+    /// them.
     fn restart(&mut self) {
+        self.alloc_lo = self.units_start();
+        self.alloc_hi = self.mem_cap;
+        self.free_blocks.clear();
+        self.alloc_failed = false;
+        // Root context downward from the end, its 256
+        // states as 128 units upward from units_start.
+        let _root_ctx_addr = self.alloc_context();
+        let root_stats = self.alloc_units(128).map(|addr| (addr, 128));
         let stats = (0..=255u8)
             .map(|symbol| PpmdState {
                 symbol,
@@ -2098,6 +2376,7 @@ impl PpmdModel {
             stats,
             summ: 257,
             suffix: None,
+            stats_alloc: root_stats,
         }];
         self.root = 0;
         self.min_ctx = 0;
@@ -2111,7 +2390,6 @@ impl PpmdModel {
         self.init_esc = 0;
         self.hi_bits = 0;
         self.text.clear();
-        self.approx_used = 12 + 128 * 12;
     }
 
     fn found_pos(&self) -> usize {
@@ -2247,6 +2525,9 @@ impl PpmdModel {
         };
         while let Some((ctx, symbol)) = ps.pop() {
             let child = self.contexts.len();
+            // One-state context: the state lives inside
+            // the 12-byte context, no state block yet.
+            let _child_addr = self.alloc_context();
             self.contexts.push(PpmdContext {
                 stats: vec![PpmdState {
                     symbol: up_symbol,
@@ -2255,8 +2536,8 @@ impl PpmdModel {
                 }],
                 summ: up_freq as u32,
                 suffix: Some(c),
+                stats_alloc: None,
             });
-            self.approx_used += 12;
             if let Some(pos) = self.contexts[ctx].find(symbol) {
                 self.contexts[ctx].stats[pos].successor =
                     Some(PpmdSucc::Ctx(child));
@@ -2366,12 +2647,12 @@ impl PpmdModel {
                 self.contexts[c].summ += cf_freq as u32;
                 cf_freq
             };
+            self.note_state_added(c, ns1);
             self.contexts[c].stats.push(PpmdState {
                 symbol: self.found_symbol,
                 freq: cf_freq,
                 successor: Some(successor),
             });
-            self.approx_used += 6;
             match self.contexts[c].suffix {
                 Some(suffix) => c = suffix,
                 None => break,
@@ -2383,11 +2664,16 @@ impl PpmdModel {
     }
 
     fn check_memory(&mut self) {
-        if self.approx_used + self.text.len() > self.mem_cap {
-            // Declared model memory exhausted: restart
-            // rather than grow without bound. Accounting
-            // is approximate (see section comment).
-            self.reinit_tables();
+        if self.alloc_failed
+            || self.text.len() >= self.units_start()
+            || self.alloc_lo > self.alloc_hi
+        {
+            // Declared model memory exhausted: an
+            // allocation in this update could not be
+            // satisfied, or the text area filled. Restart
+            // for the next symbol, keeping the
+            // probability tables (see `restart`).
+            self.restarts += 1;
             self.restart();
         }
     }
@@ -2437,6 +2723,27 @@ impl PpmdModel {
             esc += z as u32;
             let keep = self.contexts[ctx].num() - z;
             self.contexts[ctx].stats.truncate(keep);
+            // Shrink/free the state block to the kept
+            // count: one kept state lives inside the
+            // context again, so its block is freed
+            // whole; otherwise the tail units are freed.
+            if let Some((addr, old_units)) =
+                self.contexts[ctx].stats_alloc.take()
+            {
+                if keep <= 1 {
+                    self.free_units(addr, old_units);
+                } else {
+                    let new_units = keep.div_ceil(2);
+                    if new_units < old_units {
+                        self.free_units(
+                            addr + new_units * 12,
+                            old_units - new_units,
+                        );
+                    }
+                    self.contexts[ctx].stats_alloc =
+                        Some((addr, new_units));
+                }
+            }
             if self.contexts[ctx].num() == 1 {
                 while esc > 1 {
                     let freq = self.contexts[ctx].stats[0].freq;
@@ -2872,7 +3179,14 @@ fn parse_vm_filter(
     let end = start
         .checked_add(block_len)
         .ok_or_else(|| corrupt("VM filter end overflow"))?;
-    Ok(VmFilterInstance { start, end, program, program_index, regs })
+    Ok(VmFilterInstance {
+        start,
+        end,
+        program,
+        program_index,
+        regs,
+        global_explicit: flags & 0x08 != 0,
+    })
 }
 
 /// Parse `name.part<digits>.rar` (case-insensitive):
@@ -4430,6 +4744,7 @@ impl Archive {
                             def.push(model.decode_symbol(br, &mut rc)?);
                         }
                         let def_len_bytes = def.len() as u64;
+                        self.fold_global_updates(sink);
                         let mut cursor = io::Cursor::new(def);
                         let mut def_stream =
                             BitStream::new(&mut cursor, def_len_bytes);
@@ -4523,6 +4838,7 @@ impl Archive {
                 }
                 257 => {
                     self.flush_literals(literals, sink)?;
+                    self.fold_global_updates(sink);
                     let instance =
                         parse_vm_filter(br, &mut self.state, sink.produced)?;
                     if instance.end > quota {
@@ -4672,6 +4988,20 @@ impl Archive {
         }
     }
 
+    /// Fold executed filters' global updates back into
+    /// the stored programs, so a definition parsed next
+    /// snapshots the current global block rather than
+    /// the one from before those executions. (Queued
+    /// instances defined earlier are handled in
+    /// `Sink::process`.)
+    fn fold_global_updates(&mut self, sink: &mut Sink) {
+        for (index, global) in std::mem::take(&mut sink.global_updates) {
+            if let Some(program) = self.state.vm_programs.get_mut(index) {
+                program.global = global;
+            }
+        }
+    }
+
     fn flush_literals(&mut self, literals: &mut Vec<u8>, sink: &mut Sink) -> io::Result<()> {
         if literals.is_empty() {
             return Ok(());
@@ -4806,7 +5136,28 @@ impl Sink<'_> {
         loop {
             match self.pending.front() {
                 Some(front) if front.end <= self.produced => {
-                    let instance = self.pending.pop_front().unwrap();
+                    let mut instance = self.pending.pop_front().unwrap();
+                    // A program's global block persists
+                    // across its executions in stream
+                    // order. This instance may have been
+                    // defined (and its global snapshot
+                    // taken) before an earlier queued
+                    // segment of the same program ran, so
+                    // inherit that execution's updated
+                    // global unless the definition carried
+                    // fresh global data of its own.
+                    if !instance.global_explicit {
+                        if let Some(index) = instance.program_index {
+                            if let Some((_, global)) = self
+                                .global_updates
+                                .iter()
+                                .rev()
+                                .find(|(i, _)| *i == index)
+                            {
+                                instance.program.global = global.clone();
+                            }
+                        }
+                    }
                     // Flush unfiltered prefix before segment.
                     let prefix = (instance.start - self.buffer_start) as usize;
                     if prefix > 0 {
@@ -5737,12 +6088,22 @@ mod tests {
     /// original-created PPMd fixtures.
     struct PpmdTestEncoder {
         model: PpmdModel,
+        mem_cap: usize,
     }
 
     impl PpmdTestEncoder {
         fn new(order: usize, escape_char: u8) -> PpmdTestEncoder {
+            Self::new_with_mem(order, escape_char, 16 << 20)
+        }
+
+        fn new_with_mem(
+            order: usize,
+            escape_char: u8,
+            mem_cap: usize,
+        ) -> PpmdTestEncoder {
             PpmdTestEncoder {
-                model: PpmdModel::new(order, 16 << 20, escape_char),
+                model: PpmdModel::new(order, mem_cap, escape_char),
+                mem_cap,
             }
         }
 
@@ -5767,7 +6128,7 @@ mod tests {
                 // tables, matching the decoder's reset.
                 self.model = PpmdModel::new(
                     self.model.max_order,
-                    16 << 20,
+                    self.mem_cap,
                     self.model.escape_char,
                 );
             }
@@ -5823,7 +6184,8 @@ mod tests {
                 | if reset { 0x20 } else { 0 };
             bw.write(flags, 7);
             if reset {
-                bw.write(15, 8); // memory byte: 16 MiB cap
+                // Memory byte: cap is (byte + 1) MiB.
+                bw.write((self.mem_cap / (1 << 20) - 1) as u32, 8);
             }
             bw.write(escape_char as u32, 8);
             let mut packed = bw.finish();
@@ -6040,10 +6402,51 @@ mod tests {
         } else if value < 256 {
             bw.write(1, 2);
             bw.write(value, 8);
-        } else {
+        } else if value < 65_536 {
             bw.write(2, 2);
             bw.write(value, 16);
+        } else {
+            bw.write(3, 2);
+            bw.write(value, 32);
         }
+    }
+
+    // Minimal VM assembler for the custom-program
+    // fixtures: opcode + optional byte-mode bit, then
+    // operands in the decoder's prefix forms.
+    fn vm_instr(bw: &mut BitWriter, opcode: u32, byte_mode: Option<bool>) {
+        bw.write(opcode, 6);
+        if let Some(byte_mode) = byte_mode {
+            bw.write(byte_mode as u32, 1);
+        }
+    }
+    fn vm_reg(bw: &mut BitWriter, reg: u32) {
+        bw.write(1, 1);
+        bw.write(reg, 3);
+    }
+    fn vm_imm(bw: &mut BitWriter, value: u32) {
+        bw.write(0b01, 2);
+        write_vm_data(bw, value);
+    }
+    fn vm_imm_signed(bw: &mut BitWriter, value: i32) {
+        bw.write(0b01, 2);
+        if (-128..0).contains(&value) {
+            // 8-bit width, zero middle bits, signed byte.
+            bw.write(1, 2);
+            bw.write(0, 6);
+            bw.write(value as u8 as u32, 8);
+        } else {
+            write_vm_data(bw, value as u32);
+        }
+    }
+    fn vm_direct(bw: &mut BitWriter, addr: u32) {
+        bw.write(0b000, 3);
+        write_vm_data(bw, addr);
+    }
+    fn vm_regmem(bw: &mut BitWriter, reg: u32, offset: u32) {
+        bw.write(0b001, 3);
+        bw.write(reg, 3);
+        write_vm_data(bw, offset);
     }
 
     fn vm_code(bits: BitWriter) -> Vec<u8> {
@@ -6067,10 +6470,11 @@ mod tests {
         data[1..5].copy_from_slice(&101u32.to_le_bytes());
         let out = e8_decode(&data, 0, false);
         assert_eq!(u32::from_le_bytes(out[1..5].try_into().unwrap()), 100);
-        // Itanium: branch slot target 100 at bundle
-        // offset 1 (r6 = 16) becomes relative 99.
+        // Itanium: BBB template (20), branch slot 0
+        // target 100 at bundle offset 1 (r6 = 16)
+        // becomes relative 99.
         let instr: u64 = (5u64 << 37) | (100u64 << 13);
-        let bundle: u128 = (instr as u128) << 5;
+        let bundle: u128 = 20 | ((instr as u128) << 5);
         let mut data = bundle.to_le_bytes().to_vec();
         data.extend_from_slice(&[0u8; 16]);
         let out = itanium_decode(&data, 16, 0);
@@ -6188,6 +6592,520 @@ mod tests {
         let packed = bw.finish();
         let plain = [2u8, 2, 3, 4];
         let path = lz_entry_archive(&dir, "vmseg.rar", &packed, &plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm_custom_program_semantics() {
+        let run = |bw: BitWriter, segment: &[u8]| -> Vec<u8> {
+            let program = VmProgram {
+                code: vm_code(bw),
+                standard: None,
+                global: Vec::new(),
+            };
+            assert_eq!(identify_standard_filter(&program.code), None);
+            let regs =
+                [0, 0, 0, VM_GLOBAL_ADDR as u32, segment.len() as u32, 0, 0];
+            vm_execute(&program, &regs, segment).unwrap().0
+        };
+
+        // pusha/popa round-trips r0/r1 and the stack
+        // pointer itself.
+        let mut bw = BitWriter::new();
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 0x1234);
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 1);
+        vm_imm(&mut bw, 7);
+        vm_instr(&mut bw, 28, None); // pusha
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 0);
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 1);
+        vm_imm(&mut bw, 0);
+        vm_instr(&mut bw, 29, None); // popa
+        vm_instr(&mut bw, 0, Some(false));
+        vm_direct(&mut bw, 0);
+        vm_reg(&mut bw, 0);
+        vm_instr(&mut bw, 0, Some(false));
+        vm_direct(&mut bw, 4);
+        vm_reg(&mut bw, 1);
+        vm_instr(&mut bw, 0, Some(false));
+        vm_direct(&mut bw, 8);
+        vm_reg(&mut bw, 7);
+        assert_eq!(
+            run(bw, &[0u8; 12]),
+            vec![0x34, 0x12, 0, 0, 7, 0, 0, 0, 0, 0, 4, 0]
+        );
+
+        // Byte sar sign-extends from bit 7; shl sets CF
+        // from the bit shifted out, and jb honours it.
+        let mut bw = BitWriter::new();
+        vm_instr(&mut bw, 0, Some(true));
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 0x80);
+        vm_instr(&mut bw, 26, Some(true)); // sarb r0, 1
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 1);
+        vm_instr(&mut bw, 0, Some(true));
+        vm_direct(&mut bw, 0);
+        vm_reg(&mut bw, 0);
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 1);
+        vm_imm(&mut bw, 0);
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 0x8000_0000);
+        vm_instr(&mut bw, 24, Some(false)); // shl r0, 1
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 1);
+        vm_instr(&mut bw, 15, None); // jb +1 (skip next)
+        vm_imm_signed(&mut bw, 1);
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 1);
+        vm_imm(&mut bw, 9);
+        vm_instr(&mut bw, 0, Some(true));
+        vm_direct(&mut bw, 1);
+        vm_reg(&mut bw, 1);
+        assert_eq!(run(bw, &[0u8; 2]), vec![0xC0, 0]);
+
+        // Dword access straddling the end of the
+        // address space wraps per byte.
+        let mut bw = BitWriter::new();
+        vm_instr(&mut bw, 0, Some(false));
+        vm_direct(&mut bw, 0x3_FFFE);
+        vm_imm(&mut bw, 0xAABB_CCDD);
+        assert_eq!(run(bw, &[0u8; 4]), vec![0xBB, 0xAA, 0, 0]);
+
+        // xchg resolves both addresses before writing:
+        // xchg r0, [r0] must not store through the new
+        // r0 value.
+        let mut bw = BitWriter::new();
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 4);
+        vm_instr(&mut bw, 34, Some(false)); // xchg r0, [r0]
+        vm_reg(&mut bw, 0);
+        vm_regmem(&mut bw, 0, 0);
+        assert_eq!(
+            run(bw, &[0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0]),
+            vec![0x44, 0x33, 0x22, 0x11, 4, 0, 0, 0]
+        );
+
+        // Division by zero is a corrupt-stream error,
+        // never a panic.
+        let mut bw = BitWriter::new();
+        vm_instr(&mut bw, 0, Some(false));
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 1);
+        vm_instr(&mut bw, 36, Some(false)); // div r0, 0
+        vm_reg(&mut bw, 0);
+        vm_imm(&mut bw, 0);
+        let program = VmProgram {
+            code: vm_code(bw),
+            standard: None,
+            global: Vec::new(),
+        };
+        let regs = [0, 0, 0, VM_GLOBAL_ADDR as u32, 4, 0, 0];
+        let err = vm_execute(&program, &regs, &[0u8; 4]).unwrap_err();
+        assert!(err.to_string().contains("division by zero"), "{err}");
+    }
+
+    #[test]
+    fn vm_custom_filter_global_across_segments_archive() {
+        // Full-archive custom bytecode fixture (the
+        // original emits only standard programs, so this
+        // is self-constructed): a loop XORs each segment
+        // byte with a global key byte, then increments
+        // the key. The second segment reuses the program
+        // with no code and no fresh global data, so it
+        // only decodes if the first execution's updated
+        // global block carries over within the entry.
+        let dir = temp_dir("vmglobal");
+        let mut prog = BitWriter::new();
+        vm_instr(&mut prog, 0, Some(false)); // mov r0, 0
+        vm_reg(&mut prog, 0);
+        vm_imm(&mut prog, 0);
+        vm_instr(&mut prog, 0, Some(true)); // loop: movb r1, [r0]
+        vm_reg(&mut prog, 1);
+        vm_regmem(&mut prog, 0, 0);
+        vm_instr(&mut prog, 9, Some(true)); // xorb r1, [r3]
+        vm_reg(&mut prog, 1);
+        vm_regmem(&mut prog, 3, 0);
+        vm_instr(&mut prog, 0, Some(true)); // movb [r0], r1
+        vm_regmem(&mut prog, 0, 0);
+        vm_reg(&mut prog, 1);
+        vm_instr(&mut prog, 6, Some(false)); // inc r0
+        vm_reg(&mut prog, 0);
+        vm_instr(&mut prog, 1, Some(false)); // cmp r0, r4
+        vm_reg(&mut prog, 0);
+        vm_reg(&mut prog, 4);
+        vm_instr(&mut prog, 5, None); // jnz loop
+        vm_imm_signed(&mut prog, -6);
+        vm_instr(&mut prog, 6, Some(true)); // incb [r3]
+        vm_regmem(&mut prog, 3, 0);
+        let code = vm_code(prog);
+        assert_eq!(identify_standard_filter(&code), None);
+
+        // Definition 1: new program (index 0), start 0,
+        // block 4, code, global data [0x5A].
+        let mut def = BitWriter::new();
+        write_vm_data(&mut def, 0);
+        write_vm_data(&mut def, 0);
+        write_vm_data(&mut def, 4);
+        write_vm_data(&mut def, code.len() as u32);
+        for &b in &code {
+            def.write(b as u32, 8);
+        }
+        write_vm_data(&mut def, 1);
+        def.write(0x5A, 8);
+        let def1 = def.finish();
+        // Definition 2: reuse most recent program,
+        // start delta 0, block 2, no code/global.
+        let mut def = BitWriter::new();
+        write_vm_data(&mut def, 0);
+        write_vm_data(&mut def, 2);
+        let def2 = def.finish();
+
+        let seg1 = [0x10u8, 0x20, 0x30, 0x40];
+        let seg2 = [0x11u8, 0x22];
+        let mut lengths = [0u8; TABLE_SIZE];
+        for sym in [0x10usize, 0x20, 0x30, 0x40, 0x11, 0x22, 257] {
+            lengths[sym] = 3;
+        }
+        let main_codes = canonical_codes(&lengths[..MAIN_SYMBOLS]);
+        let mut bw = BitWriter::new();
+        bw.write(0, 1); // LZ block
+        write_tables(&mut bw, &lengths, true);
+        let mut emit_filter = |bw: &mut BitWriter, flags: u32, def: &[u8]| {
+            let (c, l) = main_codes[257];
+            bw.write(c, l as u32);
+            if def.len() <= 6 {
+                bw.write(flags | (def.len() as u32 - 1), 8);
+            } else {
+                bw.write(flags | 6, 8);
+                bw.write(def.len() as u32 - 7, 8);
+            }
+            for &b in def {
+                bw.write(b as u32, 8);
+            }
+        };
+        emit_filter(&mut bw, 0x80 | 0x20 | 0x08, &def1);
+        for sym in seg1 {
+            let (c, l) = main_codes[sym as usize];
+            bw.write(c, l as u32);
+        }
+        emit_filter(&mut bw, 0x20, &def2);
+        for sym in seg2 {
+            let (c, l) = main_codes[sym as usize];
+            bw.write(c, l as u32);
+        }
+        let packed = bw.finish();
+        // Segment 1 XOR 0x5A; key increments to 0x5B
+        // for segment 2.
+        let plain = [0x4Au8, 0x7A, 0x6A, 0x1A, 0x4A, 0x79];
+        let path = lz_entry_archive(&dir, "vmglobal.rar", &packed, &plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ia64_branch(target21: u32) -> u64 {
+        (5u64 << 37)
+            | (((target21 & 0xF_FFFF) as u64) << 13)
+            | ((((target21 >> 20) & 1) as u64) << 36)
+    }
+
+    fn ia64_bundle(template: u128, slots: [u64; 3]) -> Vec<u8> {
+        let mut bundle = template;
+        for (slot, instr) in slots.iter().enumerate() {
+            bundle |= (*instr as u128) << (5 + slot * 41);
+        }
+        bundle.to_le_bytes().to_vec()
+    }
+
+    fn ia64_slot(data: &[u8], bundle_idx: usize, slot: usize) -> u64 {
+        let bundle = u128::from_le_bytes(
+            data[bundle_idx * 16..bundle_idx * 16 + 16]
+                .try_into()
+                .unwrap(),
+        );
+        ((bundle >> (5 + slot * 41)) & ((1u128 << 41) - 1)) as u64
+    }
+
+    fn ia64_target21(instr: u64) -> u32 {
+        (((instr >> 13) & 0xF_FFFF) as u32)
+            | ((((instr >> 36) & 1) as u32) << 20)
+    }
+
+    #[test]
+    fn itanium_transform_templates_and_sign() {
+        let branch = ia64_branch(10);
+        // MIB (16): only slot 2 is a branch slot; the
+        // opcode-5 patterns in slots 0/1 (load/store
+        // encodings there) pass through untouched.
+        let mut data = ia64_bundle(16, [branch, branch, branch]);
+        data.extend_from_slice(&[0u8; 16]);
+        let out = itanium_decode(&data, 16, 0);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 0)), 10);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 1)), 10);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 2)), 9);
+        // MBB (18): slots 1 and 2 convert, slot 0 not.
+        let mut data = ia64_bundle(18, [branch, branch, branch]);
+        data.extend_from_slice(&[0u8; 16]);
+        let out = itanium_decode(&data, 16, 0);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 0)), 10);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 1)), 9);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 2)), 9);
+        // MII (0): no branch slots at all.
+        let mut data = ia64_bundle(0, [branch, branch, branch]);
+        data.extend_from_slice(&[0u8; 16]);
+        assert_eq!(itanium_decode(&data, 16, 0), data);
+        // BBB (20): sign bit at bit 36 is part of the
+        // target. Absolute -1 at bundle offset 2
+        // becomes relative -3; a branch-slot opcode 5
+        // with bits 9..12 set is not the immediate
+        // form and passes through.
+        let not_imm = ia64_branch(77) | (1u64 << 9);
+        let mut data =
+            ia64_bundle(20, [branch, ia64_branch(0x1F_FFFF), not_imm]);
+        data.extend_from_slice(&[0u8; 16]);
+        let out = itanium_decode(&data, 32, 0);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 0)), 8);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 1)), 0x1F_FFFD);
+        assert_eq!(ia64_slot(&out, 0, 2), not_imm);
+        // Bundle offset increments per bundle.
+        let mut data = ia64_bundle(20, [branch, 0, 0]);
+        data.extend_from_slice(&ia64_bundle(20, [branch, 0, 0]));
+        let out = itanium_decode(&data, 0, 0);
+        assert_eq!(ia64_target21(ia64_slot(&out, 0, 0)), 10);
+        assert_eq!(ia64_target21(ia64_slot(&out, 1, 0)), 9);
+        // Trailing partial bundle and sub-21-byte
+        // segments pass through untouched.
+        let mut data = ia64_bundle(20, [branch, 0, 0]);
+        data.extend_from_slice(&[0xABu8; 8]);
+        let out = itanium_decode(&data, 16, 0);
+        assert_eq!(&out[16..], &[0xABu8; 8]);
+        let short = ia64_bundle(20, [branch, 0, 0]);
+        assert_eq!(itanium_decode(&short, 16, 0), short);
+    }
+
+    #[test]
+    fn itanium_filter_archive_fixture() {
+        // Full-archive Itanium fixture. No
+        // original-created Itanium archive exists in
+        // the corpus, so the program bytes are
+        // synthetic: crafted only to the standard
+        // program's length + CRC32 + XOR fingerprint
+        // (they are never interpreted; identification
+        // routes to the native transform). The segment
+        // is two IA-64 bundles and the expected output
+        // is constructed independently below.
+        let dir = temp_dir("itanium");
+        let code_hex = "8d42557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aaef6ba81c";
+        let code: Vec<u8> = (0..code_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&code_hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(code.len(), 120);
+        assert_eq!(
+            identify_standard_filter(&code),
+            Some(StandardFilter::Itanium)
+        );
+        // Segment: BBB bundle (branch, negative branch,
+        // non-immediate opcode 5) + MII bundle whose
+        // opcode-5 slots are loads, not branches.
+        let not_imm = ia64_branch(77) | (1u64 << 9);
+        let mut segment =
+            ia64_bundle(20, [ia64_branch(10), ia64_branch(0x1F_FFFF), not_imm]);
+        segment.extend_from_slice(&ia64_bundle(
+            0,
+            [ia64_branch(10), ia64_branch(10), ia64_branch(10)],
+        ));
+        // r6 = 32 puts the segment at bundle offset 2.
+        let mut plain =
+            ia64_bundle(20, [ia64_branch(8), ia64_branch(0x1F_FFFD), not_imm]);
+        plain.extend_from_slice(&segment[16..]);
+
+        // Definition: new program, start 0, block 32,
+        // register mask r6 = 32, then code.
+        let mut def = BitWriter::new();
+        write_vm_data(&mut def, 0);
+        write_vm_data(&mut def, 0);
+        write_vm_data(&mut def, 32);
+        def.write(1 << 6, 7);
+        write_vm_data(&mut def, 32);
+        write_vm_data(&mut def, code.len() as u32);
+        for &b in &code {
+            def.write(b as u32, 8);
+        }
+        let def_bytes = def.finish();
+
+        let mut lengths = [0u8; TABLE_SIZE];
+        lengths[257] = 5;
+        for &b in &segment {
+            lengths[b as usize] = 5;
+        }
+        let main_codes = canonical_codes(&lengths[..MAIN_SYMBOLS]);
+        let mut bw = BitWriter::new();
+        bw.write(0, 1); // LZ block
+        write_tables(&mut bw, &lengths, true);
+        let (c, l) = main_codes[257];
+        bw.write(c, l as u32);
+        bw.write(0x80 | 0x20 | 0x10 | 6, 8);
+        bw.write(def_bytes.len() as u32 - 7, 8);
+        for &b in &def_bytes {
+            bw.write(b as u32, 8);
+        }
+        for &b in &segment {
+            let (c, l) = main_codes[b as usize];
+            bw.write(c, l as u32);
+        }
+        let packed = bw.finish();
+        let path = lz_entry_archive(&dir, "itanium.rar", &packed, &plain);
+        let files = extract_all(&path, None).unwrap();
+        assert_eq!(files[0].1, plain);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ppmd_allocator_accounting_exact() {
+        // Layout for a 1 MiB declared model: text below
+        // 128 KiB, root states (128 units) upward from
+        // there, root context downward from the end.
+        let mut m = PpmdModel::new(8, 1 << 20, 2);
+        assert_eq!(m.units_start(), 131_072);
+        assert_eq!(m.alloc_lo, 131_072 + 128 * 12);
+        assert_eq!(m.alloc_hi, (1 << 20) - 12);
+        assert_eq!(m.contexts[0].stats_alloc, Some((131_072, 128)));
+        assert_eq!(m.restarts, 0);
+
+        // Free-block split and context reuse of a freed
+        // one-unit block (alloc_hi untouched).
+        let a = m.alloc_units(2).unwrap();
+        assert_eq!(a, 132_608);
+        assert_eq!(m.alloc_lo, 132_632);
+        m.free_units(a, 2);
+        let b = m.alloc_units(1).unwrap();
+        assert_eq!(b, a);
+        assert_eq!(m.free_blocks, vec![(a + 12, 1)]);
+        let hi_before = m.alloc_hi;
+        let c = m.alloc_context().unwrap();
+        assert_eq!(c, a + 12);
+        assert_eq!(m.alloc_hi, hi_before);
+
+        // Expansion in place at the top of the units
+        // area, then expansion of a non-top block
+        // allocates fresh and frees the old block.
+        let d = m.alloc_units(1).unwrap();
+        assert_eq!(d, 132_632);
+        assert_eq!(m.expand_units(d, 1, 3), Some(d));
+        assert_eq!(m.alloc_lo, 132_632 + 36);
+        let new_b = m.expand_units(b, 1, 2).unwrap();
+        assert_eq!(new_b, 132_668);
+        assert_eq!(m.alloc_lo, 132_668 + 24);
+        assert_eq!(m.free_blocks, vec![(b, 1)]);
+        // Freeing the neighbour coalesces.
+        m.free_units(c, 1);
+        assert_eq!(m.free_blocks, vec![(b, 2)]);
+
+        // State-growth accounting on a fresh model:
+        // 1->2 allocates a unit, 2->3 expands it,
+        // 3->4 fits the spare half unit, 4->5 expands.
+        let mut m = PpmdModel::new(8, 1 << 20, 2);
+        let lo0 = m.alloc_lo;
+        m.contexts.push(PpmdContext {
+            stats: vec![PpmdState {
+                symbol: 65,
+                freq: 1,
+                successor: None,
+            }],
+            summ: 1,
+            suffix: Some(0),
+            stats_alloc: None,
+        });
+        let child = m.contexts.len() - 1;
+        m.note_state_added(child, 1);
+        assert_eq!(m.contexts[child].stats_alloc, Some((lo0, 1)));
+        assert_eq!(m.alloc_lo, lo0 + 12);
+        m.note_state_added(child, 2);
+        assert_eq!(m.contexts[child].stats_alloc, Some((lo0, 2)));
+        assert_eq!(m.alloc_lo, lo0 + 24);
+        m.note_state_added(child, 3);
+        assert_eq!(m.contexts[child].stats_alloc, Some((lo0, 2)));
+        assert_eq!(m.alloc_lo, lo0 + 24);
+        m.note_state_added(child, 4);
+        assert_eq!(m.contexts[child].stats_alloc, Some((lo0, 3)));
+        assert_eq!(m.alloc_lo, lo0 + 36);
+        // Root growth 256->257 expands its 128-unit
+        // block; it is not at the top, so a fresh
+        // 129-unit block is allocated and the old one
+        // freed.
+        m.note_state_added(0, 256);
+        assert_eq!(
+            m.contexts[0].stats_alloc,
+            Some((lo0 + 36, 129))
+        );
+        assert_eq!(m.free_blocks, vec![(131_072, 128)]);
+
+        // Text-area exhaustion restarts exactly at
+        // cap/8 learned bytes and keeps the probability
+        // tables.
+        m.bin_summ[3][5] = 12_345;
+        m.see2[2][3].summ = 777;
+        m.text = vec![0u8; m.units_start() - 1];
+        m.check_memory();
+        assert_eq!(m.restarts, 0);
+        m.text.push(0);
+        m.check_memory();
+        assert_eq!(m.restarts, 1);
+        assert!(m.text.is_empty());
+        assert_eq!(m.bin_summ[3][5], 12_345);
+        assert_eq!(m.see2[2][3].summ, 777);
+        assert_eq!(m.contexts.len(), 1);
+        assert_eq!(m.alloc_lo, 132_608);
+        assert_eq!(m.alloc_hi, (1 << 20) - 12);
+
+        // Allocation failure also restarts, at the end
+        // of the update that hit it.
+        m.alloc_lo = m.alloc_hi;
+        m.free_blocks.clear();
+        assert_eq!(m.alloc_units(1), None);
+        assert!(m.alloc_failed);
+        m.check_memory();
+        assert_eq!(m.restarts, 2);
+        assert!(!m.alloc_failed);
+        assert_eq!(m.alloc_lo, 132_608);
+    }
+
+    #[test]
+    fn ppmd_memory_exhaustion_restart_archive() {
+        // Full-archive restart fixture (self-constructed;
+        // encoder and decoder share the model, so this
+        // proves the restart path stays in sync through
+        // a real entry, not that the restart symbol
+        // matches the original's): a 1 MiB declared
+        // model over incompressible data exhausts its
+        // units area and restarts mid-entry.
+        let dir = temp_dir("ppmd-restart");
+        let mut plain = Vec::with_capacity(96_000);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..96_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            plain.push((x >> 24) as u8);
+        }
+        let mut encoder = PpmdTestEncoder::new_with_mem(8, 2, 1 << 20);
+        let packed = encoder.encode_entry(&plain, true);
+        assert!(
+            encoder.model.restarts > 0,
+            "expected memory-exhaustion restarts, got {}",
+            encoder.model.restarts
+        );
+        let path = lz_entry_archive(&dir, "ppmd-restart.rar", &packed, &plain);
         let files = extract_all(&path, None).unwrap();
         assert_eq!(files[0].1, plain);
         let _ = fs::remove_dir_all(&dir);

@@ -40,6 +40,21 @@
 //!   (reflected 0xC96C5795D7870F42); the record CRC is the usual
 //!   init-ones/invert form, sector CRCs start from zero and are
 //!   not inverted.
+//! - Volumes and header encryption: QO/RR are per-volume
+//!   service blocks. `rebuild` on one plain-header volume part
+//!   regenerates them for that part only, with locator offsets
+//!   measured inside that part and the volume/end-header flags
+//!   preserved; it never invents offsets into other volumes
+//!   (a QO block built for a pre-split single archive would
+//!   carry stale positions, so creation refuses `-qo` with
+//!   `-v` instead of carrying such a block into the set).
+//!   Header-encrypted archives cannot be scanned or rebuilt
+//!   here at all (no password/crypto in this module): creation
+//!   encrypts the QO service data with the headers and drops
+//!   the locator (absent/0 is the format's "not stored" form,
+//!   readers scan), and `rebuild` refuses with that reason
+//!   rather than writing plain service data or a guessed
+//!   locator offset into encrypted headers.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -1086,7 +1101,11 @@ fn decode_cached_header(header: &[u8]) -> Option<Option<QoEntry>> {
 /// listing and extraction cannot disagree about names.
 pub fn qo_entries(path: &Path) -> Option<Vec<QoEntry>> {
     let s = scan(path).ok()?;
-    if s.info.qo_offset == 0 {
+    // A volume part's QO caches only that part's headers, so
+    // listing from it would silently truncate the set listing
+    // to one part. Fall back to the header walk, which follows
+    // the set across volumes.
+    if s.info.volume || s.info.qo_offset == 0 {
         return None;
     }
     let qo_pos = s.main.start + s.info.qo_offset;
@@ -1238,12 +1257,44 @@ fn main_header(
 /// bytes after the end header (e.g. a signature trailer) are
 /// copied verbatim; callers that cannot tolerate that check
 /// before calling.
+///
+/// A single volume part of a set is rebuilt as that part only:
+/// QO caches this part's headers (split-portion headers as they
+/// stand in this part), RR protects this part's bytes, locator
+/// offsets are measured from this part's main header, and the
+/// volume flags, volume number and end-header next-volume flag
+/// are preserved, so the set stays a set. The part grows by the
+/// service blocks added; no other part is touched, and recovery
+/// volumes (.rev) covering the old part bytes no longer match
+/// it, exactly as after any other edit of a part. Header-
+/// encrypted archives are refused by `scan` (see module docs).
 pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
     let s = scan(path)?;
-    if s.info.volume {
+    if s.info.volume && s.end.is_none() {
+        // Without the end header the next-volume flag is unknown;
+        // writing a fresh end header would falsely terminate
+        // the set at this part.
         return Err(bad(
-            "native quick-open/recovery service blocks are per-volume in a volume set; this rebuild handles single-volume RAR5 archives (use rv for recovery volumes)",
+            "volume part has no end header (truncated volume?); cannot rebuild service blocks without knowing whether the set continues",
         ));
+    }
+    // QO/RR blocks are always dropped and regenerated here, and
+    // a replaced comment likewise. If such a service block's
+    // data is split across volumes, dropping this part's
+    // portion would orphan the continuation portion standing
+    // in the neighbouring part, so refuse instead.
+    for b in &s.blocks {
+        let name = b.name.as_deref();
+        let regenerated = b.htype == 3
+            && (name == Some("QO")
+                || name == Some("RR")
+                || (plan.comment.is_some() && name == Some("CMT")));
+        if regenerated && b.hflags & 0x0018 != 0 {
+            return Err(bad(&format!(
+                "service block {} is split across volumes; cannot rebuild it from one volume part",
+                name.unwrap_or("?")
+            )));
+        }
     }
     let want_qo = plan.qo.unwrap_or(s.info.qo_present);
     let want_rr: Option<u32> = match &plan.rr {
@@ -1429,9 +1480,14 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
             write_rr_data(&mut written, &layout, archive_id, &mut out)?;
             outcome.rr_data_len = layout.data_len();
         }
-        // End header (next-volume flag clear: single volume).
-        let mut end_body = Vec::new();
-        crate::write_vint(&mut end_body, 0);
+        // End header, body verbatim: its next-volume flag is
+        // what keeps a rebuilt volume part part of its set
+        // (clearing it would silently truncate the set here).
+        // A single archive with no end header gets a plain one.
+        let end_body = match &s.end {
+            Some(end) if !end.body.is_empty() => end.body.clone(),
+            _ => vec![0],
+        };
         out.write_all(&crate::rar5_block(5, 0, None, None, &end_body))?;
         // Trailing bytes after the old end header, verbatim.
         if s.trailing_start < file_len {
@@ -2663,6 +2719,207 @@ mod tests {
         let orig_layout = RrLayout::new(rr_start as u64, 5).unwrap();
         assert_eq!(layout.np, orig_layout.np);
         crate::test(&repaired).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One plain-header volume part (second volume, file data
+    /// continuing into the next volume, end header saying the
+    /// set continues), as the native volume writer emits it.
+    fn synthetic_volume_part(dir: &Path, name: &str, payload: &[u8]) -> std::path::PathBuf {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        let mut main_body = Vec::new();
+        crate::write_vint(&mut main_body, 0x0001 | 0x0002); // volume + number present
+        crate::write_vint(&mut main_body, 1); // second volume
+        bytes.extend_from_slice(&crate::rar5_block(1, 0, None, None, &main_body));
+        let mut body = Vec::new();
+        crate::write_vint(&mut body, 0x0004); // CRC present
+        crate::write_vint(&mut body, (payload.len() * 2) as u64); // full unpacked size
+        crate::write_vint(&mut body, 0o100644);
+        body.extend_from_slice(&crc32(payload).to_le_bytes());
+        crate::write_vint(&mut body, 0); // store
+        crate::write_vint(&mut body, 1);
+        crate::write_vint(&mut body, 8);
+        body.extend_from_slice(b"data.bin");
+        // Data area present + continuing in next volume.
+        bytes.extend_from_slice(&crate::rar5_block(
+            2,
+            0x0002 | 0x0010,
+            None,
+            Some(payload.len() as u64),
+            &body,
+        ));
+        bytes.extend_from_slice(payload);
+        let mut end_body = Vec::new();
+        crate::write_vint(&mut end_body, 1); // next volume follows
+        bytes.extend_from_slice(&crate::rar5_block(5, 0, None, None, &end_body));
+        let path = dir.join(name);
+        fs::write(&path, &bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn qo_rr_rebuild_on_volume_part_keeps_set_and_offsets() {
+        let dir = crate::unique_temp_dir("rustrar-rar5-volume-qo-test").unwrap();
+        let payload: Vec<u8> = (0..5_000u32).map(|i| ((i * 13 + i / 5) % 251) as u8).collect();
+        let path = synthetic_volume_part(&dir, "set.part2.rar", &payload);
+        let outcome = rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(true),
+                rr: Some(Some(10)),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        assert!(outcome.qo);
+        assert_eq!(outcome.rr_percent, Some(10));
+        let s = scan(&path).unwrap();
+        // Still the second volume of a continuing set.
+        assert!(s.info.volume, "{:?}", s.info);
+        assert_eq!(s.info.main_flags & 0x0003, 0x0003);
+        let mut bp = 0usize;
+        vint(&s.main.body, &mut bp);
+        assert_eq!(vint(&s.main.body, &mut bp), Some(1), "volume number kept");
+        let end = s.end.as_ref().expect("end header");
+        let mut ep = 0usize;
+        assert_eq!(vint(&end.body, &mut ep), Some(1), "next-volume flag kept");
+        // Locator offsets land exactly on the service headers
+        // inside this part (main header starts at offset 8).
+        let qo = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("QO"))
+            .expect("QO block");
+        assert_eq!(8 + s.info.qo_offset, qo.start, "qo locator");
+        let rr = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
+            .expect("RR block");
+        assert_eq!(8 + s.info.rr_offset, rr.start, "rr locator");
+        // Cached-header offsets are positions in this part and
+        // the cached bytes are the headers standing there.
+        let raw = fs::read(&path).unwrap();
+        let qo_data = &raw[qo.header_end as usize..qo.data_end as usize];
+        let cached = parse_qo_data(qo_data, qo.start).expect("qo data parses");
+        assert_eq!(cached.len(), 1);
+        let (pos, header) = &cached[0];
+        let file_block = s.blocks.iter().find(|b| b.htype == 2).unwrap();
+        assert_eq!(*pos, file_block.start);
+        assert_eq!(
+            header.as_slice(),
+            &raw[file_block.start as usize..file_block.header_end as usize]
+        );
+        // Listing must not short-circuit to this part's QO: it
+        // would truncate the set listing to one part.
+        assert!(qo_entries(&path).is_none());
+        // Removing QO/RR keeps the set flags and drops locators.
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(false),
+                rr: Some(None),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        let s = scan(&path).unwrap();
+        assert!(s.info.volume && !s.info.qo_present);
+        assert_eq!(s.info.qo_offset, 0);
+        assert_eq!(s.info.rr_percent, None);
+        let end = s.end.as_ref().expect("end header");
+        let mut ep = 0usize;
+        assert_eq!(vint(&end.body, &mut ep), Some(1), "next-volume flag kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_service_block_rebuild_refused_untouched() {
+        // A QO block whose data continues into the next volume
+        // cannot be dropped/regenerated from this part alone:
+        // the continuation portion in the next part would be
+        // orphaned.
+        let dir = crate::unique_temp_dir("rustrar-rar5-split-qo-test").unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        let mut main_body = Vec::new();
+        crate::write_vint(&mut main_body, 0x0001); // volume, first part
+        bytes.extend_from_slice(&crate::rar5_block(1, 0, None, None, &main_body));
+        let mut body = Vec::new();
+        crate::write_vint(&mut body, 0); // file flags
+        crate::write_vint(&mut body, 4); // unpacked size
+        crate::write_vint(&mut body, 0); // attributes
+        crate::write_vint(&mut body, 0); // compression: store
+        crate::write_vint(&mut body, 1); // host OS
+        crate::write_vint(&mut body, 2);
+        body.extend_from_slice(b"QO");
+        bytes.extend_from_slice(&crate::rar5_block(
+            3,
+            0x0002 | 0x0004 | 0x0010, // data, skip-if-unknown, continues next volume
+            None,
+            Some(4),
+            &body,
+        ));
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        let mut end_body = Vec::new();
+        crate::write_vint(&mut end_body, 1);
+        bytes.extend_from_slice(&crate::rar5_block(5, 0, None, None, &end_body));
+        let path = dir.join("set.part1.rar");
+        fs::write(&path, &bytes).unwrap();
+        let err = rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(true),
+                rr: None,
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("split across volumes"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "archive untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_encrypted_rebuild_refused_untouched() {
+        let dir = crate::unique_temp_dir("rustrar-rar5-henc-qo-test").unwrap();
+        // Signature + archive encryption header (type 4); the
+        // encrypted headers after it are opaque without the
+        // password, which this module never has.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        let mut body = Vec::new();
+        crate::write_vint(&mut body, 0); // encryption version
+        crate::write_vint(&mut body, 1); // flags: password check present
+        body.push(15); // KDF count
+        body.extend_from_slice(&[7u8; 16]); // salt
+        body.extend_from_slice(&[9u8; 12]); // password check value
+        bytes.extend_from_slice(&crate::rar5_block(4, 0, None, None, &body));
+        bytes.extend_from_slice(&[0xabu8; 64]); // encrypted main header area
+        let path = dir.join("enc.rar");
+        fs::write(&path, &bytes).unwrap();
+        let info = service_info(&path);
+        assert!(info.is_rar5 && info.header_encrypted, "{info:?}");
+        assert!(qo_entries(&path).is_none());
+        let err = rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(true),
+                rr: None,
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("header-encrypted"),
+            "honest refusal reason: {err}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes, "archive untouched");
         let _ = fs::remove_dir_all(&dir);
     }
 

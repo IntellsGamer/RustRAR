@@ -8998,8 +8998,24 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         if !is_rar {
             return Err(bad("-qo quick-open information is only supported for RAR archives"));
         }
-        if volume_size().is_some() && !native_rar_volumes(archive) {
-            return Err(bad("-qo quick-open cannot be combined with volumes (-v)"));
+        // Quick-open is per-volume and its locator/cached-header
+        // offsets are positions inside one volume part, which
+        // are only known once packing has placed every header.
+        // Carrying a QO block built for the pre-split archive
+        // into the set (the old native-volume path) left stale
+        // offsets and no locator, so refuse before creating
+        // anything instead of silently writing a false record.
+        // The honest route is ch -qo on each finished part,
+        // which regenerates QO with that part's true offsets.
+        // Updating an existing set without -v is the same case:
+        // post_create would skip QO for the set silently.
+        let existing_volume_set = (archive.is_file()
+            && rar5_service::service_info(archive).volume)
+            || (!archive.is_file() && first_volume_path(archive).is_file());
+        if volume_size().is_some() || existing_volume_set {
+            return Err(bad(
+                "-qo quick-open cannot be combined with volumes (-v) while creating or updating a set (per-volume offsets are known only after packing); create the set first, then run ch -qo on each volume part",
+            ));
         }
     }
     if env::var("RUSTAR_MS").is_ok_and(|v| !v.is_empty()) {
@@ -24326,6 +24342,34 @@ mod tests {
         let info = rar5_service::service_info(&archive);
         assert_eq!(info.rr_percent, None);
         assert!(info.qo_present);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qo_with_volumes_refused_before_creation() {
+        // -qo + -v used to carry a pre-split QO block into the
+        // set with stale offsets and no locator. Creation must
+        // refuse it up front; ch -qo per finished part is the
+        // supported route (rar5_service volume rebuild test).
+        let dir = unique_temp_dir("rustrar-qo-volume-refuse-test").unwrap();
+        let prev_qo = env::var("RUSTAR_QO").ok();
+        let prev_vol = env::var("RUSTAR_VOLUME").ok();
+        env::set_var("RUSTAR_QO", "1");
+        env::set_var("RUSTAR_VOLUME", "100000");
+        let refused = validate_create_switches(&dir.join("v.rar"));
+        env::remove_var("RUSTAR_VOLUME");
+        let allowed = validate_create_switches(&dir.join("v.rar"));
+        match prev_qo {
+            Some(v) => env::set_var("RUSTAR_QO", v),
+            None => env::remove_var("RUSTAR_QO"),
+        }
+        match prev_vol {
+            Some(v) => env::set_var("RUSTAR_VOLUME", v),
+            None => env::remove_var("RUSTAR_VOLUME"),
+        }
+        let err = refused.unwrap_err();
+        assert!(err.to_string().contains("ch -qo"), "{err}");
+        allowed.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
