@@ -165,6 +165,8 @@ jobs:
           Copy-Item target\release\RustRARExt32.dll portable\
           Copy-Item README.md portable\
           Copy-Item LICENSE portable\
+          Copy-Item assets\rarnew.dat portable\
+          Copy-Item assets\zipnew.dat portable\
           Compress-Archive portable\* RustRAR-Portable.zip
       - name: Install NSIS
         run: choco install nsis -y --no-progress
@@ -343,7 +345,10 @@ jobs:
           }
       # GUI evidence: reinstall, launch the real GUI on the runner
       # desktop, screenshot it, dump context-menu registration.
-      - name: GUI screenshot and hostile checks
+      # Context-menu behavior itself is checked natively in the
+      # next step (tests/ShellInvokeTest.cs), not by driving
+      # Explorer through UI Automation.
+      - name: GUI screenshot checks
         continue-on-error: true
         shell: pwsh
         run: |
@@ -363,14 +368,6 @@ jobs:
           public static class WinMsg {
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
-            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-            [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
-            public static void Click(int x, int y, bool right) {
-              SetCursorPos(x, y);
-              mouse_event(right ? 0x0008u : 0x0002u, 0, 0, 0, IntPtr.Zero);
-              mouse_event(right ? 0x0010u : 0x0004u, 0, 0, 0, IntPtr.Zero);
-            }
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
             [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr param);
             [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -401,14 +398,6 @@ jobs:
                 return true;
               }, IntPtr.Zero);
               if (found == IntPtr.Zero) found = FindWindow("RustRARDialogWindow", title);
-              return found;
-            }
-            public static IntPtr FindClass(string cls) {
-              IntPtr found = IntPtr.Zero;
-              EnumWindows((h, p) => {
-                if (IsWindowVisible(h) && Cls(h) == cls) { found = h; return false; }
-                return true;
-              }, IntPtr.Zero);
               return found;
             }
             public static string Dump(int pid) {
@@ -541,208 +530,48 @@ jobs:
           }
           $alive = Get-Process rustrar -ErrorAction SilentlyContinue
           if (-not $alive) { throw "dark GUI exited early: $($proc.ExitCode)" }
-          Get-ChildItem 'HKLM:\Software\Classes\SystemFileAssociations\.zip\shell' |
-            Select-Object -ExpandProperty PSChildName |
-            Out-File gui-evidence\context-menu-verbs.txt
+          # Registration dump for the artifact; the hard
+          # assertions live in ShellInvokeTest (next step).
+          # -LiteralPath: '*' is a literal key name here, not
+          # a PowerShell wildcard.
+          @('*', 'Folder', 'lnkfile') | ForEach-Object {
+            $k = "HKLM:\Software\Classes\$_\shellex\ContextMenuHandlers\RustRAR"
+            $v = if (Test-Path -LiteralPath $k) {
+              (Get-ItemProperty -LiteralPath $k).'(default)'
+            } else { '<missing>' }
+            "$_ ContextMenuHandlers\RustRAR = $v"
+          } | Out-File gui-evidence\context-menu-handlers.txt
           $alive | Stop-Process -Force
-          # Real Explorer context-menu repro. Blind Shift+F10
-          # captured the folder-background menu (Properties)
-          # whenever /select did not leave keyboard focus on
-          # the file, and the 'r' mnemonic is ambiguous
-          # (Rename). Instead: foreground Explorer, select
-          # test.rar through UI Automation and click it so it
-          # really has focus, then Shift+F10 -- which on
-          # Windows 11 opens the classic menu directly, where
-          # the RustRAR cascade lives, skipping the compact
-          # menu entirely. Verify via UIA that the RustRAR
-          # item and its submenu really opened before
-          # screenshotting. A wrong menu now fails the step
-          # visibly instead of passing as evidence.
-          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-          # Open a clean folder holding only test.rar, not
-          # gui-evidence itself: that folder has ~49 items and
-          # Explorer's virtualized list only exposes the visible
-          # gui-*.png rows to UIA, so test.rar (sorted last)
-          # never appears in the tree. /select did not help.
-          $ctxDir = Join-Path $PWD 'context-evidence'
-          New-Item -ItemType Directory -Force $ctxDir | Out-Null
-          Copy-Item (Join-Path $PWD 'gui-evidence\test.rar') `
-            (Join-Path $ctxDir 'test.rar') -Force
-          Start-Process explorer.exe -ArgumentList "`"$ctxDir`""
-          $AE = [System.Windows.Automation.AutomationElement]
-          # Explorer may hide known extensions, so the item's UIA
-          # Name can be 'test' instead of 'test.rar'. Match those
-          # exact names only -- never a test* prefix, which can
-          # grab the wrong element -- across every Explorer
-          # window, preferring a file-item control type. Dump
-          # every name seen so a miss is diagnosable from the log.
-          $item = $null
-          $seenNames = @()
-          foreach ($i in 1..40) {
-            $seenNames = @()
-            $exactFallback = $null
-            $wins = $AE::RootElement.FindAll(
-              [System.Windows.Automation.TreeScope]::Children,
-              [System.Windows.Automation.Condition]::TrueCondition)
-            foreach ($win in $wins) {
-              try {
-                if ($win.Current.ClassName -ne 'CabinetWClass') { continue }
-              } catch { continue }
-              $all = $win.FindAll(
-                [System.Windows.Automation.TreeScope]::Descendants,
-                [System.Windows.Automation.Condition]::TrueCondition)
-              foreach ($el in $all) {
-                try { $n = $el.Current.Name } catch { continue }
-                if ($n) { $seenNames += $n }
-                if ($n -ne 'test.rar' -and $n -ne 'test') { continue }
-                try {
-                  $rect = $el.Current.BoundingRectangle
-                  $ct = $el.Current.ControlType
-                } catch { continue }
-                if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
-                $isFileItem = $ct -eq [System.Windows.Automation.ControlType]::ListItem -or
-                  $ct -eq [System.Windows.Automation.ControlType]::DataItem -or
-                  $ct -eq [System.Windows.Automation.ControlType]::TreeItem
-                if ($isFileItem) { $item = $el; break }
-                if (-not $exactFallback) { $exactFallback = $el }
-              }
-              if ($item) { break }
-            }
-            if (-not $item) { $item = $exactFallback }
-            if ($item) {
-              $explorer = [IntPtr]$item.Current.NativeWindowHandle
-              if ($explorer -eq [IntPtr]::Zero) {
-                # Item elements usually have no own HWND; use the
-                # top-level Explorer window for maximize/foreground.
-                $explorer = [WinMsg]::FindClass('CabinetWClass')
-              }
-              [WinMsg]::ShowWindow($explorer, 3) | Out-Null # SW_MAXIMIZE
-              [WinMsg]::SetForegroundWindow($explorer) | Out-Null
-              Start-Sleep -Milliseconds 500
-              break
-            }
-            Start-Sleep -Milliseconds 500
-          }
-          if (-not $item) {
-            $dump = ($seenNames | Select-Object -Unique) -join ' | '
-            throw "test.rar item not found in Explorer; names seen: $dump"
-          }
-          Write-Host "Explorer item matched: '$($item.Current.Name)'"
-          try {
-            $selPat = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
-            $selPat.Select()
-          } catch { Write-Host "SelectionItem unavailable: $_" }
-          $item.SetFocus()
-          Start-Sleep -Milliseconds 500
-          $r = $item.Current.BoundingRectangle
-          $cx = [int]($r.X + $r.Width / 2); $cy = [int]($r.Y + $r.Height / 2)
-          Write-Host "test.rar bounds $r click $cx,$cy"
-          [WinMsg]::Click($cx, $cy, $false)
-          Start-Sleep -Milliseconds 500
-          # Shift+F10 on the focused, selected file opens the
-          # classic menu directly on Windows 11. A plain
-          # right-click opens the compact menu instead, and
-          # clicking its 'Show more options' entry via UIA
-          # InvokePattern was observed to dismiss the menu
-          # without the classic menu ever appearing.
-          [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
-          function Find-MenuItem($name) {
-            $nameCond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name)
-            $typeCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
-            $cond = New-Object System.Windows.Automation.AndCondition($nameCond, $typeCond)
-            return $AE::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-          }
-          function Find-ElementByName($name) {
-            $nameCond = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name)
-            return $AE::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCond)
-          }
-          # Shift+F10 should already be the classic menu. If a
-          # build still shows the compact menu (no RustRAR, but
-          # 'Show more options'), click that entry with a real
-          # mouse click at its bounds -- InvokePattern on the
-          # XAML entry dismissed the menu without opening the
-          # classic one. If the menu vanishes entirely (neither
-          # RustRAR nor 'Show more options' for ~4s), refocus
-          # the file and Shift+F10 again instead of waiting out
-          # the full timeout on a closed menu.
-          $cascade = $null
-          $showMoreClicked = $false
-          $reopens = 0
-          $emptyWaits = 0
-          foreach ($i in 1..60) {
-            $cascade = Find-MenuItem 'RustRAR'
-            if ($cascade) { break }
-            # Compact-menu items are XAML; the entry may not be
-            # a MenuItem control type, so fall back to any
-            # element with that exact name.
-            $showMore = Find-MenuItem 'Show more options'
-            if (-not $showMore) { $showMore = Find-ElementByName 'Show more options' }
-            if ($showMore -and -not $showMoreClicked) {
-              Write-Host 'Win11 compact menu: clicking Show more options'
-              $sr = $showMore.Current.BoundingRectangle
-              [WinMsg]::Click([int]($sr.X + $sr.Width / 2), [int]($sr.Y + $sr.Height / 2), $false)
-              $showMoreClicked = $true
-              $emptyWaits = 0
-            } else {
-              $emptyWaits++
-              if ($emptyWaits -ge 8 -and $reopens -lt 2) {
-                $reopens++
-                $emptyWaits = 0
-                $showMoreClicked = $false
-                Write-Host "Context menu vanished; reopening with Shift+F10 (attempt $reopens)"
-                try { $item.SetFocus() } catch { Write-Host "Refocus failed: $_" }
-                Start-Sleep -Milliseconds 300
-                [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
-              }
-            }
-            Start-Sleep -Milliseconds 500
-          }
-          if (-not $cascade) {
-            Save-Shot 'explorer-context-menu-WRONG'
-            throw "RustRAR cascade item not in context menu (wrong menu captured; showMoreClicked=$showMoreClicked reopens=$reopens)"
-          }
-          Save-Shot 'explorer-context-menu'
-          if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
-            throw 'Explorer died opening the context menu'
-          }
-          # Expand the cascade by hovering its real bounds;
-          # fall back to ExpandCollapse / Right arrow.
-          $cr = $cascade.Current.BoundingRectangle
-          [WinMsg]::SetCursorPos([int]($cr.X + $cr.Width / 2), [int]($cr.Y + $cr.Height / 2)) | Out-Null
-          $sub = $null
-          foreach ($i in 1..20) {
-            $sub = Find-MenuItem 'Open with RustRAR'
-            if ($sub) { break }
-            Start-Sleep -Milliseconds 500
-          }
-          if (-not $sub) {
-            try {
-              $exp = $cascade.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-              $exp.Expand()
-            } catch {
-              $cascade.SetFocus()
-              [System.Windows.Forms.SendKeys]::SendWait('{RIGHT}')
-            }
-            foreach ($i in 1..20) {
-              $sub = Find-MenuItem 'Open with RustRAR'
-              if ($sub) { break }
-              Start-Sleep -Milliseconds 500
-            }
-          }
-          if (-not $sub) {
-            Save-Shot 'explorer-context-menu-rustrar-WRONG'
-            throw 'RustRAR submenu did not expand'
-          }
-          Save-Shot 'explorer-context-menu-rustrar'
-          if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
-            throw 'Explorer died expanding the RustRAR cascade'
-          }
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          Start-Sleep -Milliseconds 500
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          Start-Sleep -Seconds 1
-          Write-Host 'explorer context menu: cascade verified alive'
           Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
+      # Native shell-extension invoke checks (hard step, no
+      # UI Automation, no PowerShell COM casts): silent
+      # install, compile tests/ShellInvokeTest.cs with the
+      # in-box csc.exe and run it against the installed
+      # handler exactly like Explorer: CoCreateInstance the
+      # one CLSID, IShellExtInit + IContextMenu
+      # QueryContextMenu/InvokeCommand (direct Add creates
+      # the archive), IExplorerCommand GetTitle/GetState/
+      # EnumSubCommands/Invoke (Add dialog appears), plus
+      # registry shape (no *\shell\RustRAR* verbs,
+      # ContextMenuHandlers on *, Folder, lnkfile, .zip
+      # default RustRAR.ZIP). A dead context menu must fail
+      # CI here, not pass as screenshot evidence above.
+      - name: Shell extension native invoke checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Process .\RustRAR-Setup.exe -ArgumentList '/S' -Wait
+          $dir = (Get-ItemProperty 'HKLM:\Software\RustRAR').InstallDir
+          try {
+            $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+            if (-not (Test-Path $csc)) { throw "csc.exe not found: $csc" }
+            & $csc /nologo /platform:x64 /out:ShellInvokeTest.exe tests\ShellInvokeTest.cs
+            if ($LASTEXITCODE -ne 0) { throw "csc failed: $LASTEXITCODE" }
+            & .\ShellInvokeTest.exe
+            if ($LASTEXITCODE -ne 0) { throw "ShellInvokeTest failed: $LASTEXITCODE" }
+          } finally {
+            Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait
+          }
       # Hard GUI drive (not evidence): context "Add to
       # archive..." on a multi-selection incl. an .exe must
       # show only the Add dialog, OK must create the archive

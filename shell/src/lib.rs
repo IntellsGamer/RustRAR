@@ -1,18 +1,18 @@
 //! RustRARExt: Explorer shell extension for RustRAR.
 //!
-//! Three COM classes share the Kind/SUBCOMMANDS menu model:
-//! - IExplorerCommand cascade (Windows 11 command model), verb
-//!   keys on archive extensions, all files and folders.
-//! - Legacy IShellExtInit + IContextMenu cascade for
-//!   ContextMenuHandlers and right-drag DragDropHandlers,
-//!   gated by the LegacyContextMenus / DragAdd / DragExtract
-//!   Settings DWORDs (legacy default off, drag defaults on).
-//! - IDropTarget + IPersistFile drop handler: files dropped on
-//!   an archive icon are added to it (`add-to` hidden command),
-//!   gated by DragAdd.
-//! - IShellExtInit + IShellPropSheetExt property pages
-//!   (Archive / Comment tabs in Explorer Properties), parsed
-//!   with a small bounded header reader in this DLL.
+//! One registered CLSID answers every shell role, matching
+//! the original installer's registration shape: no registry
+//! shell verbs anywhere.
+//! - IExplorerCommand cascade, reached only through the
+//!   sparse MSIX first-level verb (* + Directory).
+//! - IShellExtInit + IContextMenu for the classic menu
+//!   (ContextMenuHandlers on *, Folder, lnkfile, archive
+//!   ProgIds) and right-drag DragDropHandlers (Folder/Drive).
+//!   CascadedMenus picks submenu vs flat items.
+//! - IDropTarget + IPersistFile drop handler on the ProgIds:
+//!   files dropped on an archive icon are added to it.
+//! - IShellPropSheetExt property pages (Archive / Comment)
+//!   on the ProgIds and exefile (SFX).
 //! Registration is done by the NSIS installer or
 //! DllRegisterServer; both must write/delete the same keys.
 //!
@@ -928,7 +928,12 @@ mod imp {
 
     // ---- legacy IContextMenu (ContextMenuHandlers + right-drag) ----
 
-    #[implement(IShellExtInit, IContextMenu)]
+    // One class for every shell role, like the original: the
+    // same object answers IContextMenu (classic menu + right
+    // drag) and IShellPropSheetExt (Properties pages), so a
+    // host that creates IShellExtInit and then QIs either
+    // interface works.
+    #[implement(IShellExtInit, IContextMenu, IShellPropSheetExt)]
     struct LegacyMenu {
         paths: RefCell<Vec<PathBuf>>,
         /// Kinds inserted by the last QueryContextMenu, in ID
@@ -1023,9 +1028,10 @@ mod imp {
                 return Ok(0);
             }
             let drag = self.drag.get();
-            if !drag && !shell_setting_default("LegacyContextMenus", false) {
-                return Ok(0);
-            }
+            // The classic menu handler is the only classic-menu
+            // registration (no registry verbs), so it always
+            // answers; CascadedMenus only picks submenu vs flat
+            // items inserted directly, like the original.
             let paths = self.paths.borrow().clone();
             if paths.is_empty() || idcmdlast < idcmdfirst {
                 return Ok(0);
@@ -1049,9 +1055,17 @@ mod imp {
             if kinds.is_empty() {
                 return Ok(0);
             }
+            let cascaded = drag || shell_setting("CascadedMenus");
             unsafe {
-                let popup = CreatePopupMenu()?;
-                let mut pos = 0u32;
+                // Cascaded: items go in a RustRAR submenu. Flat:
+                // items insert straight into the shell menu at
+                // indexmenu (original cascaded-off behavior).
+                let popup = if cascaded {
+                    CreatePopupMenu()?
+                } else {
+                    hmenu
+                };
+                let mut pos = if cascaded { 0u32 } else { indexmenu };
                 let mut prev_group: Option<u32> = None;
                 for (i, kind) in kinds.iter().enumerate() {
                     if prev_group.is_some_and(|g| g != kind.group()) {
@@ -1078,25 +1092,29 @@ mod imp {
                     )
                     .is_err()
                     {
-                        let _ = DestroyMenu(popup);
+                        if cascaded {
+                            let _ = DestroyMenu(popup);
+                        }
                         return Err(Error::from_hresult(HRESULT(0x8000_4005u32 as i32)));
                     }
                     pos += 1;
                 }
-                let root: Vec<u16> = "RustRAR".encode_utf16().chain([0]).collect();
-                // On success the shell owns the popup through the
-                // root item; on failure we still own it.
-                if InsertMenuW(
-                    hmenu,
-                    indexmenu,
-                    MF_BYPOSITION | MF_POPUP | MF_STRING,
-                    popup.0 as usize,
-                    PCWSTR(root.as_ptr()),
-                )
-                .is_err()
-                {
-                    let _ = DestroyMenu(popup);
-                    return Err(Error::from_hresult(HRESULT(0x8000_4005u32 as i32)));
+                if cascaded {
+                    let root: Vec<u16> = "RustRAR".encode_utf16().chain([0]).collect();
+                    // On success the shell owns the popup through
+                    // the root item; on failure we still own it.
+                    if InsertMenuW(
+                        hmenu,
+                        indexmenu,
+                        MF_BYPOSITION | MF_POPUP | MF_STRING,
+                        popup.0 as usize,
+                        PCWSTR(root.as_ptr()),
+                    )
+                    .is_err()
+                    {
+                        let _ = DestroyMenu(popup);
+                        return Err(Error::from_hresult(HRESULT(0x8000_4005u32 as i32)));
+                    }
                 }
             }
             let count = kinds.len() as u32;
@@ -2294,13 +2312,17 @@ mod imp {
         }
     }
 
-    impl IShellPropSheetExt_Impl for PropSheetExt_Impl {
-        fn AddPages(&self, pfnaddpage: LPFNSVADDPROPSHEETPAGE, lparam: LPARAM) -> Result<()> {
-            guard(|| unsafe {
+    fn add_prop_pages(
+        path: Option<PathBuf>,
+        pfnaddpage: LPFNSVADDPROPSHEETPAGE,
+        lparam: LPARAM,
+    ) -> Result<()> {
+        guard(|| unsafe {
+            {
                 let Some(add_page) = pfnaddpage else {
                     return Err(Error::from_hresult(E_POINTER));
                 };
-                let Some(path) = self.path.borrow().clone() else {
+                let Some(path) = path else {
                     return Ok(());
                 };
                 let info = archive_info(&path);
@@ -2347,7 +2369,27 @@ mod imp {
                     }
                 }
                 Ok(())
-            })
+            }
+        })
+    }
+
+    impl IShellPropSheetExt_Impl for PropSheetExt_Impl {
+        fn AddPages(&self, pfnaddpage: LPFNSVADDPROPSHEETPAGE, lparam: LPARAM) -> Result<()> {
+            add_prop_pages(self.path.borrow().clone(), pfnaddpage, lparam)
+        }
+        fn ReplacePage(
+            &self,
+            _upageid: u32,
+            _pfnreplacewith: LPFNSVADDPROPSHEETPAGE,
+            _lparam: LPARAM,
+        ) -> Result<()> {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+    }
+
+    impl IShellPropSheetExt_Impl for LegacyMenu_Impl {
+        fn AddPages(&self, pfnaddpage: LPFNSVADDPROPSHEETPAGE, lparam: LPARAM) -> Result<()> {
+            add_prop_pages(self.paths.borrow().first().cloned(), pfnaddpage, lparam)
         }
         fn ReplacePage(
             &self,
@@ -2394,11 +2436,35 @@ mod imp {
             if punkouter.is_some() {
                 return Err(Error::from_hresult(HRESULT(0x80040110u32 as i32))); // CLASS_E_NOAGGREGATION
             }
+            // One registered CLSID for every role (original
+            // shape): dispatch on the requested interface.
+            // Legacy per-role CLSIDs still resolve for stale
+            // registrations from older installs.
             unsafe {
+                let iid = if riid.is_null() {
+                    IUnknown::IID
+                } else {
+                    *riid
+                };
                 match self.class {
-                    ClassKind::Explorer => {
+                    ClassKind::Explorer if iid == IExplorerCommand::IID => {
                         let cmd: IExplorerCommand = Command::new(Kind::Root).into();
                         cmd.query(riid, ppvobject).ok()
+                    }
+                    ClassKind::Explorer
+                        if iid == IDropTarget::IID
+                            || iid == IPersistFile::IID
+                            || iid == IPersist::IID =>
+                    {
+                        let target: IDropTarget = DropTarget::new().into();
+                        target.query(riid, ppvobject).ok()
+                    }
+                    ClassKind::Explorer => {
+                        // IContextMenu / IShellExtInit /
+                        // IShellPropSheetExt / IUnknown: one
+                        // object answers all three.
+                        let menu: IContextMenu = LegacyMenu::new().into();
+                        menu.query(riid, ppvobject).ok()
                     }
                     ClassKind::Legacy => {
                         let menu: IContextMenu = LegacyMenu::new().into();
@@ -2477,12 +2543,19 @@ mod imp {
 
     const APPROVED_KEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved";
-    const CLASSES: [(&str, &str); 4] = [
-        (CLSID_STR, "RustRAR Explorer Command"),
-        (LEGACY_CLSID_STR, "RustRAR Legacy Context Menu"),
-        (DROP_CLSID_STR, "RustRAR Drop Handler"),
-        (PROPS_CLSID_STR, "RustRAR Property Pages"),
-    ];
+    // Registration shape mirrors the original installer
+    // exactly: ONE CLSID, no registry shell verbs at all.
+    // Classic menu = shellex\ContextMenuHandlers on *, Folder,
+    // lnkfile and the archive ProgIds; right-drag =
+    // DragDropHandlers on Folder/Drive; drop-onto-archive and
+    // property pages hang off the ProgIds (plus exefile pages
+    // for SFX). The Windows 11 first-level menu comes only
+    // from the sparse MSIX verb (* + Directory).
+    const CLASSES: [(&str, &str); 1] = [(CLSID_STR, "RustRAR")];
+    /// Per-role CLSIDs older installs registered; only deleted
+    /// now, never written.
+    const OLD_CLASSES: [&str; 3] = [LEGACY_CLSID_STR, DROP_CLSID_STR, PROPS_CLSID_STR];
+    const PROGIDS: [&str; 4] = ["RustRAR", "RustRAR.ZIP", "RustRAR.REV", "RustRAR.Archive"];
 
     fn delete_approved_value(clsid: &str) {
         unsafe {
@@ -2503,79 +2576,73 @@ mod imp {
         String::from_utf16_lossy(&buf[..len as usize])
     }
 
-    /// Verb keys that get the cascading menu: every archive extension
-    /// the installer registers (same set as its flat verbs,
-    /// OpenWithProgids and Capabilities), any file, and folders
-    /// (Add to ZIP). Keep in sync with installer.nsi.
     const EXTS: [&str; 22] = [
         "zip", "7z", "rar", "tar", "tgz", "gz", "bz2", "xz", "zst", "iso", "cab", "arj", "lzh",
         "jar", "zipx", "z", "uue", "lz", "001", "tbz2", "txz", "tzst",
     ];
-    fn verb_keys() -> Vec<String> {
-        let mut v: Vec<String> = EXTS
-            .iter()
-            .map(|e| format!(r"SystemFileAssociations\.{e}\shell\RustRAR"))
-            .collect();
-        v.extend([
-            r"*\shell\RustRAR".into(),
-            r"Directory\shell\RustRAR".into(),
-            r"Directory\Background\shell\RustRAR".into(),
-            r"Drive\shell\RustRAR".into(),
-        ]);
-        v
-    }
-    /// Legacy shellex ContextMenuHandlers keys: default value is
-    /// the legacy CLSID. The handler itself gates on the
-    /// LegacyContextMenus DWORD (default off), so registering
-    /// unconditionally is safe.
-    fn legacy_keys() -> Vec<String> {
-        let mut v: Vec<String> = EXTS
-            .iter()
-            .map(|e| format!(r"SystemFileAssociations\.{e}\shellex\ContextMenuHandlers\RustRAR"))
-            .collect();
-        v.extend([
-            r"*\shellex\ContextMenuHandlers\RustRAR".into(),
-            r"Directory\shellex\ContextMenuHandlers\RustRAR".into(),
-        ]);
-        v
-    }
-    /// Right-drag handlers: same legacy class, DragAdd /
-    /// DragExtract group gates apply in drag mode.
-    fn drag_keys() -> Vec<String> {
-        vec![
+    /// Handler keys written by register(): (key, is DropHandler
+    /// style where the key itself is the handler).
+    fn handler_keys() -> Vec<String> {
+        let mut v = vec![
+            r"*\shellex\ContextMenuHandlers\RustRAR".to_string(),
+            r"Folder\shellex\ContextMenuHandlers\RustRAR".into(),
+            r"lnkfile\shellex\ContextMenuHandlers\RustRAR".into(),
             r"Folder\shellex\DragDropHandlers\RustRAR".into(),
             r"Drive\shellex\DragDropHandlers\RustRAR".into(),
-        ]
-    }
-    /// Drop-onto-archive handlers: default value is the drop
-    /// CLSID, on the archive ProgIds and per-extension
-    /// SystemFileAssociations (covers archives whose default
-    /// ProgId is another app).
-    fn drop_keys() -> Vec<String> {
-        let mut v = vec![r"RustRAR.Archive\shellex\DropHandler".to_string()];
-        for e in EXTS {
-            v.push(format!(r"RustRAR.{e}\shellex\DropHandler"));
-            v.push(format!(r"SystemFileAssociations\.{e}\shellex\DropHandler"));
+            r"exefile\shellex\PropertySheetHandlers\RustRAR".into(),
+        ];
+        for prog in PROGIDS {
+            v.push(format!(r"{prog}\shellex\ContextMenuHandlers\RustRAR"));
+            v.push(format!(r"{prog}\shellex\DropHandler"));
+            v.push(format!(r"{prog}\shellex\PropertySheetHandlers\RustRAR"));
         }
         v
     }
-
-    /// Property-sheet handler keys: default value is the props
-    /// CLSID, per archive extension plus the archive ProgId
-    /// (original registers under its ProgIds; per-extension
-    /// SystemFileAssociations also covers archives whose default
-    /// ProgId belongs to another app).
-    fn props_keys() -> Vec<String> {
-        let mut v = vec![r"RustRAR.Archive\shellex\PropertySheetHandlers\RustRAR".to_string()];
+    /// Keys older installs wrote (registry verbs, per-extension
+    /// shellex): register() deletes them so an upgrade cannot
+    /// leave duplicate flat verbs beside the handler menu.
+    fn stale_keys() -> Vec<String> {
+        let mut v = Vec::new();
         for e in EXTS {
+            for verb in [
+                "RustRAR",
+                "RustRAR.Open",
+                "RustRAR.ExtractHere",
+                "RustRAR.ExtractTo",
+                "RustRAR.ExtractFiles",
+                "RustRAR.Test",
+                "RustRAR.Convert",
+            ] {
+                v.push(format!(r"SystemFileAssociations\.{e}\shell\{verb}"));
+            }
+            v.push(format!(
+                r"SystemFileAssociations\.{e}\shellex\ContextMenuHandlers\RustRAR"
+            ));
+            v.push(format!(r"SystemFileAssociations\.{e}\shellex\DropHandler"));
             v.push(format!(
                 r"SystemFileAssociations\.{e}\shellex\PropertySheetHandlers\RustRAR"
             ));
+            v.push(format!(r"RustRAR.{e}\shellex\DropHandler"));
         }
+        for base in ["*", "Directory"] {
+            for verb in ["RustRAR", "RustRAR.AddToZip", "RustRAR.AddDialog"] {
+                v.push(format!(r"{base}\shell\{verb}"));
+            }
+        }
+        v.push(r"Directory\Background\shell\RustRAR".into());
+        v.push(r"Drive\shell\RustRAR".into());
+        v.push(r"Directory\shellex\ContextMenuHandlers\RustRAR".into());
         v
     }
 
     pub fn register() -> Result<()> {
+        for key in stale_keys() {
+            delete_reg_tree(&key);
+        }
+        for clsid in OLD_CLASSES {
+            delete_reg_tree(&format!(r"CLSID\{clsid}"));
+            delete_approved_value(clsid);
+        }
         for (clsid, name) in CLASSES {
             let clsid_key = format!(r"CLSID\{clsid}");
             set_reg_string(&clsid_key, None, name)?;
@@ -2589,38 +2656,23 @@ mod imp {
                 Some("ThreadingModel"),
                 "Apartment",
             )?;
-            // Approved list is HKLM; best effort (needs admin,
-            // and only matters with shell-extension restrictions).
             let _ = set_reg_string_root(HKEY_LOCAL_MACHINE, APPROVED_KEY, Some(clsid), name);
         }
-        for key in verb_keys() {
-            set_reg_string(&key, Some("MUIVerb"), "RustRAR")?;
-            set_reg_string(&key, Some("ExplorerCommandHandler"), CLSID_STR)?;
-            set_reg_string(&key, Some("Icon"), &format!("{},0", exe_path().display()))?;
-        }
-        for key in legacy_keys().iter().chain(drag_keys().iter()) {
-            set_reg_string(key, None, LEGACY_CLSID_STR)?;
-        }
-        for key in drop_keys() {
-            set_reg_string(&key, None, DROP_CLSID_STR)?;
-        }
-        for key in props_keys() {
-            set_reg_string(&key, None, PROPS_CLSID_STR)?;
+        for key in handler_keys() {
+            set_reg_string(&key, None, CLSID_STR)?;
         }
         Ok(())
     }
 
     pub fn unregister() {
-        for key in verb_keys()
-            .iter()
-            .chain(legacy_keys().iter())
-            .chain(drag_keys().iter())
-            .chain(drop_keys().iter())
-            .chain(props_keys().iter())
-        {
+        for key in handler_keys().iter().chain(stale_keys().iter()) {
             delete_reg_tree(key);
         }
         for (clsid, _) in CLASSES {
+            delete_reg_tree(&format!(r"CLSID\{clsid}"));
+            delete_approved_value(clsid);
+        }
+        for clsid in OLD_CLASSES {
             delete_reg_tree(&format!(r"CLSID\{clsid}"));
             delete_approved_value(clsid);
         }

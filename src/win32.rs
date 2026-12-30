@@ -1945,58 +1945,30 @@ fn write_shell_registry_values() -> Result<(), String> {
     if !status.success() {
         return Err("reg.exe failed writing AlwaysArchivingFor".into());
     }
-    // Cascaded menus are either/or, like the original: cascaded on
-    // means one RustRAR submenu and no flattened items; off means
-    // the flat verbs and no cascade (the DLL hides its root when
-    // CascadedMenus=0). The installer registers flat verbs in HKCR,
-    // so hide them per-user with ProgrammaticAccessOnly under
-    // HKCU\Software\Classes, which overrides HKCR. When cascaded is
-    // off, remove the hide value and (re)write the full flat verbs
-    // per-user so they exist even if HKCR registration is absent.
-    let cascaded = flag("cascaded_menus") == "1";
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string().replace('\\', "\\\\"))
-        .unwrap_or_else(|_| "rustrar.exe".into());
+    // No registry shell verbs, like the original: the classic
+    // menu is the COM ContextMenuHandler and CascadedMenus
+    // only picks submenu vs flat items inside it. Delete any
+    // flat-verb keys older builds wrote per-user so they
+    // cannot duplicate the handler menu.
     const EXTS: [&str; 22] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
         "iso","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","txz","tzst"];
-    const VERBS: [(&str, &str, &str); 6] = [
-        ("RustRAR.Open", "Open with RustRAR", ""),
-        ("RustRAR.ExtractHere", "Extract Here", "gui-extract-here "),
-        ("RustRAR.ExtractTo", "Extract to folder", "gui-extract-to "),
-        ("RustRAR.ExtractFiles", "Extract files...", "gui-extract "),
-        ("RustRAR.Test", "Test archive", "gui-test "),
-        ("RustRAR.Convert", "Convert archive...", "gui-convert "),
-    ];
-    let mut reg = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
-    let mut verb_key = |reg: &mut String, base: &str, verb: &str, title: &str, cmd: &str| {
-        if cascaded {
-            reg.push_str(&format!(
-                "[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\{verb}]\r\n\"ProgrammaticAccessOnly\"=\"\"\r\n\r\n"));
-        } else {
-            reg.push_str(&format!(
-                "[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\{verb}]\r\n@=\"{title}\"\r\n\"Icon\"=\"{exe},0\"\r\n\"ProgrammaticAccessOnly\"=-\r\n\r\n\
-                 [HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\{verb}\\command]\r\n@=\"\\\"{exe}\\\" {cmd}\\\"%1\\\"\"\r\n\r\n"));
-        }
-    };
+    let mut stale: Vec<String> = Vec::new();
     for ext in EXTS {
-        for (verb, title, cmd) in VERBS {
-            verb_key(&mut reg, &format!("SystemFileAssociations\\.{ext}"), verb, title, cmd);
+        for verb in ["RustRAR","RustRAR.Open","RustRAR.ExtractHere","RustRAR.ExtractTo",
+                     "RustRAR.ExtractFiles","RustRAR.Test","RustRAR.Convert"] {
+            stale.push(format!(r"HKCU\Software\Classes\SystemFileAssociations\.{ext}\shell\{verb}"));
         }
     }
     for base in ["*", "Directory"] {
-        verb_key(&mut reg, base, "RustRAR.AddToZip", "Add to ZIP archive", "add-to-zip ");
-        verb_key(&mut reg, base, "RustRAR.AddDialog", "Add to archive...", "gui-add ");
+        for verb in ["RustRAR", "RustRAR.AddToZip", "RustRAR.AddDialog"] {
+            stale.push(format!(r"HKCU\Software\Classes\{base}\shell\{verb}"));
+        }
     }
-    let tmp = std::env::temp_dir().join("rustrar-shell-verbs.reg");
-    std::fs::write(&tmp, reg).map_err(|e| format!("shell verbs reg write: {e}"))?;
-    let status = std::process::Command::new("reg.exe")
-        .args(["import", &tmp.display().to_string()])
-        .env_remove("RUSTAR_PASSWORD")
-        .status()
-        .map_err(|e| format!("reg.exe import failed: {e}"))?;
-    let _ = std::fs::remove_file(&tmp);
-    if !status.success() {
-        return Err("reg.exe import failed writing shell verbs".into());
+    for key in stale {
+        let _ = std::process::Command::new("reg.exe")
+            .args(["delete", &key, "/f"])
+            .env_remove("RUSTAR_PASSWORD")
+            .output();
     }
     Ok(())
 }
@@ -16450,7 +16422,13 @@ fn integrate_shell(app: *mut App, assoc_checked: &[bool; 18], user_extensions: &
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err("Cancelled.".to_string());
                 }
-                let prog = format!("RustRAR.{ext}");
+                // Original ProgId shape: one main ProgId, a ZIP
+                // ProgId, a recovery-volume ProgId.
+                let prog = match ext.as_str() {
+                    "zip" | "jar" | "zipx" => "RustRAR.ZIP".to_string(),
+                    "rev" => "RustRAR.REV".to_string(),
+                    _ => "RustRAR".to_string(),
+                };
                 if !enabled {
                     // Unregister: drop our ProgId; clear .ext default
                     // only if it still points at us.
@@ -16459,10 +16437,18 @@ fn integrate_shell(app: *mut App, assoc_checked: &[bool; 18], user_extensions: &
                         .env_remove("RUSTAR_PASSWORD")
                         .output();
                     let ours = q
-                        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&prog))
+                        .map(|o| {
+                            let out = String::from_utf8_lossy(&o.stdout);
+                            out.contains(&prog) || out.contains(&format!("RustRAR.{ext}"))
+                        })
                         .unwrap_or(false);
-                    let mut cmds: Vec<Vec<String>> =
-                        vec![vec!["delete".into(), format!(r"HKCU\Software\Classes\{prog}"), "/f".into()]];
+                    // ProgIds are shared across extensions: only
+                    // the old per-extension ProgId is deleted.
+                    let mut cmds: Vec<Vec<String>> = vec![vec![
+                        "delete".into(),
+                        format!(r"HKCU\Software\Classes\RustRAR.{ext}"),
+                        "/f".into(),
+                    ]];
                     if ours {
                         cmds.push(vec![
                             "delete".into(),
@@ -16494,6 +16480,14 @@ fn integrate_shell(app: *mut App, assoc_checked: &[bool; 18], user_extensions: &
                         "/ve".into(),
                         "/d".into(),
                         format!("\"{exe}\" \"%1\""),
+                        "/f".into(),
+                    ],
+                    vec![
+                        "add".into(),
+                        format!(r"HKCU\Software\Classes\{prog}\DefaultIcon"),
+                        "/ve".into(),
+                        "/d".into(),
+                        format!("{exe},0"),
                         "/f".into(),
                     ],
                 ];

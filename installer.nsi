@@ -6,12 +6,22 @@
 ; Publisher, ProgId, shortcuts, context menu) says RustRAR, matching
 ; the app's in-window name and artwork.
 ;
+; Shell registration is the exact original shape: ONE CLSID
+; {B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D} ("RustRAR") serving the
+; context menu, drag-drop and property pages through handler keys
+; whose default value is that CLSID. No registry shell verbs are
+; registered anywhere; the only shell\open entries are the ProgId
+; (and Applications) open commands. Old installs wrote flat/cascaded
+; verbs, per-extension shellex keys, per-user hide keys and three
+; extra CLSIDs; install and uninstall both delete those stale keys
+; so an upgrade or a removal leaves nothing of them behind.
+;
 ; Version: CI passes /DVERSION=<version from Cargo.toml>; the fallback
 ; below is only for building the installer by hand. Keep it in sync
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "10.8.21"
+  !define VERSION "10.8.22"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"
@@ -85,11 +95,53 @@ Var PrevDefault
   ClearErrors
 !macroend
 
+; Stale per-extension keys from old installs: flat/cascaded verbs and
+; shellex handlers under SystemFileAssociations, plus the per-user
+; hide keys (the HKCU copies of those verb keys). HKCR is the union
+; of HKLM\Software\Classes and HKCU\Software\Classes, so deleting
+; both hives explicitly is what actually clears a key that exists
+; in both (DeleteRegKey HKCR alone removes only one copy).
+!macro DeleteStaleExtKeys EXT
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Open"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Test"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Convert"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Open"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Test"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Convert"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shellex\DropHandler"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shellex\DropHandler"
+  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shellex\PropertySheetHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shellex\PropertySheetHandlers\RustRAR"
+  ; Old per-extension ProgId RustRAR.<ext>. Skipped for zip/rev:
+  ; registry names are case-insensitive, so RustRAR.zip/RustRAR.rev
+  ; ARE the current RustRAR.ZIP/RustRAR.REV ProgIds.
+  !if "${EXT}" != "zip"
+  !if "${EXT}" != "rev"
+  DeleteRegKey HKLM "Software\Classes\RustRAR.${EXT}"
+  DeleteRegKey HKCU "Software\Classes\RustRAR.${EXT}"
+  !endif
+  !endif
+  ClearErrors
+!macroend
+
 ; One archive extension, registered the same way everywhere it
-; appears: flat verbs (fallback if the DLL cannot load), the cascading
-; ExplorerCommandHandler verb, OpenWithProgids, Default Apps
-; Capabilities and Applications SupportedTypes. This extension set
-; must match shell/src/lib.rs (VERB_KEYS and is_archive).
+; appears: PerceivedType, OpenWithProgids, Default Apps Capabilities
+; and Applications SupportedTypes, all pointing at PROGID (one of
+; RustRAR / RustRAR.ZIP / RustRAR.REV; see the call sites). No verbs
+; and no per-extension shellex keys: Explorer reaches the context
+; menu, drop handler and property pages through the handler keys on
+; *, Folder, lnkfile and the ProgIds. This extension set must match
+; shell/src/lib.rs (is_archive).
 ;
 ; Double-click: the File associations component is the user's
 ; consent, so the HKCR default ProgId is claimed outright (like
@@ -98,100 +150,75 @@ Var PrevDefault
 ; on double-click. A per-user UserChoice is never overridden
 ; (Windows protects it anyway); Capabilities registration lets
 ; the user re-pick in Settings > Default apps / Open with.
-!macro RegisterExt EXT
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open" "" "Open with RustRAR"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere" "" "Extract Here"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere\command" "" '"$INSTDIR\rustrar.exe" gui-extract-here "%1"'
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo" "" "Extract to folder"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo\command" "" '"$INSTDIR\rustrar.exe" gui-extract-to "%1"'
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles" "" "Extract files..."
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles\command" "" '"$INSTDIR\rustrar.exe" gui-extract "%1"'
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Test" "" "Test archive"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Test\command" "" '"$INSTDIR\rustrar.exe" gui-test "%1"'
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Convert" "" "Convert archive..."
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Convert\command" "" '"$INSTDIR\rustrar.exe" gui-convert "%1"'
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Test" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Convert" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open" "MultiSelectModel" "Single"
-  ; Cascaded menus are the default (like the original): hide the
-  ; flat verbs per-user so only the RustRAR submenu shows. Settings
-  ; "Cascaded context menus" off removes these hide values.
-  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Open" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Test" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Convert" "ProgrammaticAccessOnly" ""
+!macro RegisterExt EXT PROGID
+  !insertmacro DeleteStaleExtKeys "${EXT}"
+  ; Stale OpenWithProgids entries (old installs pointed every
+  ; extension at RustRAR.Archive); the current PROGID is written
+  ; back below, so deleting all of ours first is safe.
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.ZIP"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.REV"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.${EXT}"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR.ZIP"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR.REV"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR.${EXT}"
   WriteRegStr HKCR ".${EXT}" "PerceivedType" "compressed"
-  WriteRegStr HKCR "RustRAR.${EXT}" "" "${EXT} archive"
-  WriteRegStr HKCR "RustRAR.${EXT}" "FriendlyTypeName" "${EXT} archive"
-  WriteRegStr HKCR "RustRAR.${EXT}\DefaultIcon" "" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "RustRAR.${EXT}\shell\open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR" "MUIVerb" "RustRAR"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR ".${EXT}\OpenWithProgids" "RustRAR.Archive" ""
-  WriteRegStr HKLM "Software\RustRAR\Capabilities\FileAssociations" ".${EXT}" "RustRAR.Archive"
+  WriteRegStr HKCR ".${EXT}\OpenWithProgids" "${PROGID}" ""
+  WriteRegStr HKLM "Software\RustRAR\Capabilities\FileAssociations" ".${EXT}" "${PROGID}"
   WriteRegStr HKCR "Applications\rustrar.exe\SupportedTypes" ".${EXT}" ""
-  ; Legacy IContextMenu (gated by LegacyContextMenus setting,
-  ; default off) + drop-onto-archive handler.
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
-  WriteRegStr HKCR "RustRAR.${EXT}\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
-  WriteRegStr HKCR "SystemFileAssociations\.${EXT}\shellex\PropertySheetHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
-  WriteRegStr HKCR ".${EXT}" "" "RustRAR.Archive"
+  WriteRegStr HKCR ".${EXT}" "" "${PROGID}"
   ClearErrors
 !macroend
 
-; Exact inverse of RegisterExt, plus clearing the extension default
-; if (and only if) it still points at our ProgId. Without this,
-; uninstall deleted RustRAR.Archive but left .zip/.rar/.7z defaults
-; dangling at it, breaking double-click after uninstall.
-!macro UnregisterExt EXT
-  ; Delete HKLM explicitly: DeleteRegKey HKCR removes the HKCU copy
-  ; first when the per-user hide key exists, leaving HKLM behind.
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Open"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Test"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Convert"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Open"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Test"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR.Convert"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shell\RustRAR"
-  DeleteRegKey HKCR "RustRAR.${EXT}"
-  ; Settings-created per-user ProgId/default (HKCU classes), plus
-  ; per-user flat-verb hide/full keys (cascaded-menus toggle).
-  DeleteRegKey HKCU "Software\Classes\RustRAR.${EXT}"
-  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Open"
-  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractHere"
-  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractTo"
-  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.ExtractFiles"
-  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Test"
-  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\.${EXT}\shell\RustRAR.Convert"
-  ReadRegStr $PrevDefault HKCU "Software\Classes\.${EXT}" ""
-  StrCmp $PrevDefault "RustRAR.${EXT}" 0 +2
-  DeleteRegValue HKCU "Software\Classes\.${EXT}" ""
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shellex\ContextMenuHandlers\RustRAR"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shellex\DropHandler"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shellex\DropHandler"
-  DeleteRegKey HKCR "SystemFileAssociations\.${EXT}\shellex\PropertySheetHandlers\RustRAR"
-  DeleteRegKey HKLM "Software\Classes\SystemFileAssociations\.${EXT}\shellex\PropertySheetHandlers\RustRAR"
+; Exact inverse of RegisterExt, plus the stale-key cleanup and
+; clearing the extension default if (and only if) it still points
+; at one of our ProgIds. Without the default clearing, uninstall
+; deleted the ProgIds but left .zip/.rar/.7z defaults dangling at
+; them, breaking double-click after uninstall.
+!macro UnregisterExt EXT PROGID
+  !insertmacro DeleteStaleExtKeys "${EXT}"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "${PROGID}"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.ZIP"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.REV"
   DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCR ".${EXT}\OpenWithProgids" "RustRAR.${EXT}"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "${PROGID}"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR.ZIP"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR.REV"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR.Archive"
+  DeleteRegValue HKCU "Software\Classes\.${EXT}\OpenWithProgids" "RustRAR.${EXT}"
+  DeleteRegValue HKLM "Software\RustRAR\Capabilities\FileAssociations" ".${EXT}"
+  DeleteRegValue HKCR "Applications\rustrar.exe\SupportedTypes" ".${EXT}"
+  ReadRegStr $PrevDefault HKCR ".${EXT}" "PerceivedType"
+  StrCmp $PrevDefault "compressed" 0 +2
+  DeleteRegValue HKCR ".${EXT}" "PerceivedType"
+  ; Per-user default first, then the machine default HKCR falls
+  ; back to once the per-user one is gone.
+  ReadRegStr $PrevDefault HKCU "Software\Classes\.${EXT}" ""
+  StrCmp $PrevDefault "RustRAR" clear_hkcu_default_${EXT}
+  StrCmp $PrevDefault "RustRAR.ZIP" clear_hkcu_default_${EXT}
+  StrCmp $PrevDefault "RustRAR.REV" clear_hkcu_default_${EXT}
+  StrCmp $PrevDefault "RustRAR.Archive" clear_hkcu_default_${EXT}
+  StrCmp $PrevDefault "RustRAR.${EXT}" clear_hkcu_default_${EXT}
+  Goto keep_hkcu_default_${EXT}
+  clear_hkcu_default_${EXT}:
+  DeleteRegValue HKCU "Software\Classes\.${EXT}" ""
+  keep_hkcu_default_${EXT}:
   ReadRegStr $PrevDefault HKCR ".${EXT}" ""
-  StrCmp $PrevDefault "RustRAR.Archive" 0 +2
+  StrCmp $PrevDefault "RustRAR" clear_hkcr_default_${EXT}
+  StrCmp $PrevDefault "RustRAR.ZIP" clear_hkcr_default_${EXT}
+  StrCmp $PrevDefault "RustRAR.REV" clear_hkcr_default_${EXT}
+  StrCmp $PrevDefault "RustRAR.Archive" clear_hkcr_default_${EXT}
+  StrCmp $PrevDefault "RustRAR.${EXT}" clear_hkcr_default_${EXT}
+  Goto keep_hkcr_default_${EXT}
+  clear_hkcr_default_${EXT}:
   DeleteRegValue HKCR ".${EXT}" ""
+  keep_hkcr_default_${EXT}:
   ClearErrors
 !macroend
 
@@ -233,6 +260,10 @@ Section "RustRAR" SecMain
   File "target\release\RustRARExt.dll"
   IfErrors install_file_failed
   File "target\release\RustRARExt32.dll"
+  IfErrors install_file_failed
+  File "assets\rarnew.dat"
+  IfErrors install_file_failed
+  File "assets\zipnew.dat"
   IfErrors install_file_failed
   Delete "$INSTDIR\opengl32.dll"
   Delete "$INSTDIR\libgallium_wgl.dll"
@@ -288,120 +319,174 @@ Section "RustRAR" SecMain
   CreateShortcut "$APPDATA\Microsoft\Windows\SendTo\RustRAR.lnk" "$INSTDIR\rustrar.exe" "" "$INSTDIR\rustrar.exe" 0 SW_SHOWNORMAL "" "Add to archive with RustRAR"
   skip_sendto:
 
-  ; Cascading Explorer menu (IExplorerCommand in RustRARExt.dll).
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "" "RustRAR Explorer Command"
+  ; Stale shell registration from old installs: the three extra
+  ; CLSIDs and their Approved entries, the flat/cascaded verbs on
+  ; * / Directory / Directory\Background / Drive, the per-user hide
+  ; keys for those verbs, and the Directory context-menu handler
+  ; (superseded by Folder below). Deleted unconditionally so an
+  ; upgrade cannot leave the old verbs next to the handler keys.
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR.AddToZip"
+  DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR.AddDialog"
+  DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\*\shell\RustRAR.AddToZip"
+  DeleteRegKey HKCU "Software\Classes\*\shell\RustRAR.AddDialog"
+  DeleteRegKey HKCU "Software\Classes\*\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR.AddToZip"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR.AddDialog"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\RustRAR.AddToZip"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\RustRAR.AddDialog"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Directory\Background\shell\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Drive\shell\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Drive\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Directory\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Directory\shellex\ContextMenuHandlers\RustRAR"
+  ClearErrors
+
+  ; The one shell-extension CLSID: context menu, drag-drop and
+  ; property pages are all served by this single class.
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "" "RustRAR"
   WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}\InprocServer32" "" "$INSTDIR\RustRARExt.dll"
   WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}\InprocServer32" "ThreadingModel" "Apartment"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}" "" "RustRAR Legacy Context Menu"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}\InprocServer32" "" "$INSTDIR\RustRARExt.dll"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}\InprocServer32" "ThreadingModel" "Apartment"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}" "" "RustRAR Drop Handler"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}\InprocServer32" "" "$INSTDIR\RustRARExt.dll"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}\InprocServer32" "ThreadingModel" "Apartment"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "RustRAR Explorer Command"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}" "RustRAR Legacy Context Menu"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}" "RustRAR Drop Handler"
-  WriteRegStr HKCR "RustRAR.Archive\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}" "" "RustRAR Property Pages"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}\InprocServer32" "" "$INSTDIR\RustRARExt.dll"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}\InprocServer32" "ThreadingModel" "Apartment"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}" "RustRAR Property Pages"
-  WriteRegStr HKCR "RustRAR.Archive\shellex\PropertySheetHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "RustRAR"
 
-  ; ProgId + Open with / Default apps registration.
+  ; ProgIds: FriendlyTypeName, DefaultIcon, the open command, and
+  ; the three handler keys (default value = the one CLSID). The
+  ; shell\open default value is deleted so no stale verb label
+  ; from an old install survives next to the command.
+  WriteRegStr HKCR "RustRAR" "" "Archive"
+  WriteRegStr HKCR "RustRAR" "FriendlyTypeName" "Archive"
+  WriteRegStr HKCR "RustRAR\DefaultIcon" "" "$INSTDIR\rustrar.exe,0"
+  DeleteRegValue HKCR "RustRAR\shell\open" ""
+  WriteRegStr HKCR "RustRAR\shell\open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
+  WriteRegStr HKCR "RustRAR\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR\shellex\PropertySheetHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR.ZIP" "" "ZIP archive"
+  WriteRegStr HKCR "RustRAR.ZIP" "FriendlyTypeName" "ZIP archive"
+  WriteRegStr HKCR "RustRAR.ZIP\DefaultIcon" "" "$INSTDIR\rustrar.exe,0"
+  DeleteRegValue HKCR "RustRAR.ZIP\shell\open" ""
+  WriteRegStr HKCR "RustRAR.ZIP\shell\open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
+  WriteRegStr HKCR "RustRAR.ZIP\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR.ZIP\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR.ZIP\shellex\PropertySheetHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR.REV" "" "Recovery volume"
+  WriteRegStr HKCR "RustRAR.REV" "FriendlyTypeName" "Recovery volume"
+  WriteRegStr HKCR "RustRAR.REV\DefaultIcon" "" "$INSTDIR\rustrar.exe,0"
+  DeleteRegValue HKCR "RustRAR.REV\shell\open" ""
+  WriteRegStr HKCR "RustRAR.REV\shell\open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
+  WriteRegStr HKCR "RustRAR.REV\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR.REV\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR.REV\shellex\PropertySheetHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
   WriteRegStr HKCR "RustRAR.Archive" "" "Archive"
   WriteRegStr HKCR "RustRAR.Archive" "FriendlyTypeName" "Archive"
   WriteRegStr HKCR "RustRAR.Archive\DefaultIcon" "" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "RustRAR.Archive\shell\open" "" "Open with RustRAR"
+  DeleteRegValue HKCR "RustRAR.Archive\shell\open" ""
   WriteRegStr HKCR "RustRAR.Archive\shell\open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
+  WriteRegStr HKCR "RustRAR.Archive\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR.Archive\shellex\DropHandler" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "RustRAR.Archive\shellex\PropertySheetHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  ClearErrors
+
+  ; Open with / Default apps registration.
   WriteRegStr HKCR "Applications\rustrar.exe" "FriendlyAppName" "RustRAR"
   WriteRegStr HKCR "Applications\rustrar.exe\DefaultIcon" "" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "Applications\rustrar.exe\shell\open" "" "Open with RustRAR"
+  DeleteRegValue HKCR "Applications\rustrar.exe\shell\open" ""
   WriteRegStr HKCR "Applications\rustrar.exe\shell\open\command" "" '"$INSTDIR\rustrar.exe" "%1"'
   WriteRegStr HKLM "Software\RustRAR\Capabilities" "ApplicationName" "RustRAR"
   WriteRegStr HKLM "Software\RustRAR\Capabilities" "ApplicationDescription" "RustRAR archive manager"
   WriteRegStr HKLM "Software\RustRAR\Capabilities" "ApplicationIcon" "$INSTDIR\rustrar.exe,0"
   WriteRegStr HKLM "Software\RegisteredApplications" "RustRAR" "Software\RustRAR\Capabilities"
+  ClearErrors
 
   SectionGetFlags ${SecAssoc} $0
   IntOp $0 $0 & 1
   StrCmp $0 0 skip_assoc
-  ; Archive extensions: flat verbs + cascade + OpenWith + Capabilities
-  ; + default-if-none, all from the one macro.
-  !insertmacro RegisterExt "zip"
-  !insertmacro RegisterExt "7z"
-  !insertmacro RegisterExt "rar"
-  !insertmacro RegisterExt "tar"
-  !insertmacro RegisterExt "tgz"
-  !insertmacro RegisterExt "gz"
-  !insertmacro RegisterExt "bz2"
-  !insertmacro RegisterExt "xz"
-  !insertmacro RegisterExt "zst"
-  !insertmacro RegisterExt "iso"
-  !insertmacro RegisterExt "cab"
-  !insertmacro RegisterExt "arj"
-  !insertmacro RegisterExt "lzh"
-  !insertmacro RegisterExt "jar"
-  !insertmacro RegisterExt "zipx"
-  !insertmacro RegisterExt "z"
-  !insertmacro RegisterExt "uue"
-  !insertmacro RegisterExt "lz"
-  !insertmacro RegisterExt "001"
-  !insertmacro RegisterExt "tbz2"
-  !insertmacro RegisterExt "txz"
-  !insertmacro RegisterExt "tzst"
+  ; Archive extensions: PerceivedType + OpenWithProgids +
+  ; Capabilities + SupportedTypes + default ProgId, all from the
+  ; one macro. zip/jar/zipx are ZIP-format (RustRAR.ZIP), rev is
+  ; the recovery volume (RustRAR.REV), everything else RustRAR.
+  !insertmacro RegisterExt "zip" "RustRAR.ZIP"
+  !insertmacro RegisterExt "7z" "RustRAR"
+  !insertmacro RegisterExt "rar" "RustRAR"
+  !insertmacro RegisterExt "rev" "RustRAR.REV"
+  !insertmacro RegisterExt "tar" "RustRAR"
+  !insertmacro RegisterExt "tgz" "RustRAR"
+  !insertmacro RegisterExt "gz" "RustRAR"
+  !insertmacro RegisterExt "bz2" "RustRAR"
+  !insertmacro RegisterExt "xz" "RustRAR"
+  !insertmacro RegisterExt "zst" "RustRAR"
+  !insertmacro RegisterExt "iso" "RustRAR"
+  !insertmacro RegisterExt "cab" "RustRAR"
+  !insertmacro RegisterExt "arj" "RustRAR"
+  !insertmacro RegisterExt "lzh" "RustRAR"
+  !insertmacro RegisterExt "jar" "RustRAR.ZIP"
+  !insertmacro RegisterExt "zipx" "RustRAR.ZIP"
+  !insertmacro RegisterExt "z" "RustRAR"
+  !insertmacro RegisterExt "uue" "RustRAR"
+  !insertmacro RegisterExt "lz" "RustRAR"
+  !insertmacro RegisterExt "001" "RustRAR"
+  !insertmacro RegisterExt "tbz2" "RustRAR"
+  !insertmacro RegisterExt "txz" "RustRAR"
+  !insertmacro RegisterExt "tzst" "RustRAR"
   skip_assoc:
   SectionGetFlags ${SecShell} $0
   IntOp $0 $0 & 1
   StrCmp $0 0 skip_shell
-  ; Any file / folder -> Add to archive (flat verbs + cascade).
-  WriteRegStr HKCR "*\shell\RustRAR.AddToZip" "" "Add to ZIP archive"
-  WriteRegStr HKCR "*\shell\RustRAR.AddToZip\command" "" '"$INSTDIR\rustrar.exe" add-to-zip "%1"'
-  WriteRegStr HKCR "*\shell\RustRAR" "MUIVerb" "RustRAR"
-  WriteRegStr HKCR "*\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
-  WriteRegStr HKCR "*\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "Directory\shell\RustRAR.AddToZip" "" "Add to ZIP archive"
-  WriteRegStr HKCR "Directory\shell\RustRAR.AddToZip\command" "" '"$INSTDIR\rustrar.exe" add-to-zip "%1"'
-  WriteRegStr HKCR "Directory\shell\RustRAR" "MUIVerb" "RustRAR"
-  WriteRegStr HKCR "Directory\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
-  WriteRegStr HKCR "Directory\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
-  ; Legacy shellex handlers from <=1.1.1 (see RegisterExt).
-  WriteRegStr HKCR "*\shell\RustRAR.AddDialog" "" "Add to archive..."
-  WriteRegStr HKCR "*\shell\RustRAR.AddDialog\command" "" '"$INSTDIR\rustrar.exe" gui-add "%1"'
-  WriteRegStr HKCR "*\shell\RustRAR.AddDialog" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCU "Software\Classes\*\shell\RustRAR.AddToZip" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCU "Software\Classes\*\shell\RustRAR.AddDialog" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCU "Software\Classes\Directory\shell\RustRAR.AddToZip" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCU "Software\Classes\Directory\shell\RustRAR.AddDialog" "ProgrammaticAccessOnly" ""
-  WriteRegStr HKCR "Directory\Background\shell\RustRAR" "MUIVerb" "RustRAR"
-  WriteRegStr HKCR "Directory\Background\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
-  WriteRegStr HKCR "Directory\Background\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
-  WriteRegStr HKCR "Drive\shell\RustRAR" "MUIVerb" "RustRAR"
-  WriteRegStr HKCR "Drive\shell\RustRAR" "ExplorerCommandHandler" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
-  WriteRegStr HKCR "Drive\shell\RustRAR" "Icon" "$INSTDIR\rustrar.exe,0"
-  ; ShellNew: New > RustRAR archive / ZIP archive (empty file)
-  WriteRegStr HKCR ".rar\ShellNew" "NullFile" ""
-  WriteRegStr HKCR ".zip\ShellNew" "NullFile" ""
-  WriteRegStr HKCR "*\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
-  WriteRegStr HKCR "Directory\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
-  WriteRegStr HKCR "Folder\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
-  WriteRegStr HKCR "Drive\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  ; Handler keys, default value = the one CLSID: context menu on
+  ; any file / folder / shortcut, drag-drop onto folder / drive,
+  ; property pages on executables.
+  WriteRegStr HKCR "*\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "Folder\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "lnkfile\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "Folder\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "Drive\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "exefile\shellex\PropertySheetHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  ; ShellNew: New > RAR archive / ZIP archive, created from the
+  ; template files shipped next to the exe (not an empty NullFile).
+  DeleteRegValue HKCR ".rar\ShellNew" "NullFile"
+  DeleteRegValue HKCU "Software\Classes\.rar\ShellNew" "NullFile"
+  WriteRegStr HKCR ".rar\ShellNew" "FileName" "$INSTDIR\rarnew.dat"
+  DeleteRegValue HKCR ".zip\ShellNew" "NullFile"
+  DeleteRegValue HKCU "Software\Classes\.zip\ShellNew" "NullFile"
+  WriteRegStr HKCR ".zip\ShellNew" "FileName" "$INSTDIR\zipnew.dat"
+  ClearErrors
   skip_shell:
-  ; 32-bit shell extension for 32-bit hosts (WOW64 registry view).
+  ; 32-bit shell extension for 32-bit hosts (WOW64 registry view):
+  ; the same single CLSID, pointing at RustRARExt32.dll, with the
+  ; context-menu and drag-drop handler keys.
   SetRegView 32
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}" "" "RustRAR Legacy Context Menu"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}\InprocServer32" "" "$INSTDIR\RustRARExt32.dll"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}\InprocServer32" "ThreadingModel" "Apartment"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}" "" "RustRAR Drop Handler"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}\InprocServer32" "" "$INSTDIR\RustRARExt32.dll"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}\InprocServer32" "ThreadingModel" "Apartment"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}" "" "RustRAR Property Pages"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}\InprocServer32" "" "$INSTDIR\RustRARExt32.dll"
-  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}\InprocServer32" "ThreadingModel" "Apartment"
-  WriteRegStr HKCR "*\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
-  WriteRegStr HKCR "Directory\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
-  WriteRegStr HKCR "Folder\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
-  WriteRegStr HKCR "Drive\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  DeleteRegKey HKLM "Software\Classes\Directory\shellex\ContextMenuHandlers\RustRAR"
+  ClearErrors
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" "" "RustRAR"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}\InprocServer32" "" "$INSTDIR\RustRARExt32.dll"
+  WriteRegStr HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}\InprocServer32" "ThreadingModel" "Apartment"
+  SectionGetFlags ${SecShell} $0
+  IntOp $0 $0 & 1
+  StrCmp $0 0 skip_shell32
+  WriteRegStr HKCR "*\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "Folder\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "lnkfile\shellex\ContextMenuHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "Folder\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  WriteRegStr HKCR "Drive\shellex\DragDropHandlers\RustRAR" "" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  skip_shell32:
   SetRegView 64
   ; App Paths: Win+R rustrar
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\App Paths\rustrar.exe" "" "$INSTDIR\rustrar.exe"
@@ -434,6 +519,8 @@ Section "Uninstall"
   Delete "$INSTDIR\mesa\libglapi.dll"
   RMDir "$INSTDIR\mesa"
   Delete "$INSTDIR\rustrar-sfx.exe"
+  Delete "$INSTDIR\rarnew.dat"
+  Delete "$INSTDIR\zipnew.dat"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"
@@ -446,87 +533,118 @@ Section "Uninstall"
   Delete "$APPDATA\Microsoft\Windows\SendTo\RustRAR.lnk"
 
   ; Archive extensions: exact inverse of install, including clearing
-  ; a default ProgId that points at RustRAR.Archive and removing the
+  ; a default ProgId that points at one of ours and removing the
   ; OpenWithProgids entries. Per-user UserChoice/OpenWithList entries
   ; under HKCU belong to each user and are not touched here; Windows
   ; falls back cleanly once the ProgId is gone.
-  !insertmacro UnregisterExt "zip"
-  !insertmacro UnregisterExt "7z"
-  !insertmacro UnregisterExt "rar"
-  !insertmacro UnregisterExt "tar"
-  !insertmacro UnregisterExt "tgz"
-  !insertmacro UnregisterExt "gz"
-  !insertmacro UnregisterExt "bz2"
-  !insertmacro UnregisterExt "xz"
-  !insertmacro UnregisterExt "zst"
-  !insertmacro UnregisterExt "iso"
-  !insertmacro UnregisterExt "cab"
-  !insertmacro UnregisterExt "arj"
-  !insertmacro UnregisterExt "lzh"
-  !insertmacro UnregisterExt "jar"
-  !insertmacro UnregisterExt "zipx"
-  !insertmacro UnregisterExt "z"
-  !insertmacro UnregisterExt "uue"
-  !insertmacro UnregisterExt "lz"
-  !insertmacro UnregisterExt "001"
-  !insertmacro UnregisterExt "tbz2"
-  !insertmacro UnregisterExt "txz"
-  !insertmacro UnregisterExt "tzst"
+  !insertmacro UnregisterExt "zip" "RustRAR.ZIP"
+  !insertmacro UnregisterExt "7z" "RustRAR"
+  !insertmacro UnregisterExt "rar" "RustRAR"
+  !insertmacro UnregisterExt "rev" "RustRAR.REV"
+  !insertmacro UnregisterExt "tar" "RustRAR"
+  !insertmacro UnregisterExt "tgz" "RustRAR"
+  !insertmacro UnregisterExt "gz" "RustRAR"
+  !insertmacro UnregisterExt "bz2" "RustRAR"
+  !insertmacro UnregisterExt "xz" "RustRAR"
+  !insertmacro UnregisterExt "zst" "RustRAR"
+  !insertmacro UnregisterExt "iso" "RustRAR"
+  !insertmacro UnregisterExt "cab" "RustRAR"
+  !insertmacro UnregisterExt "arj" "RustRAR"
+  !insertmacro UnregisterExt "lzh" "RustRAR"
+  !insertmacro UnregisterExt "jar" "RustRAR.ZIP"
+  !insertmacro UnregisterExt "zipx" "RustRAR.ZIP"
+  !insertmacro UnregisterExt "z" "RustRAR"
+  !insertmacro UnregisterExt "uue" "RustRAR"
+  !insertmacro UnregisterExt "lz" "RustRAR"
+  !insertmacro UnregisterExt "001" "RustRAR"
+  !insertmacro UnregisterExt "tbz2" "RustRAR"
+  !insertmacro UnregisterExt "txz" "RustRAR"
+  !insertmacro UnregisterExt "tzst" "RustRAR"
 
+  ; Handler keys (exact inverse), plus stale old verb keys, per-user
+  ; hide keys and the superseded Directory handler.
+  DeleteRegKey HKLM "Software\Classes\*\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\*\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Folder\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Folder\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\lnkfile\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\lnkfile\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Folder\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Folder\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Drive\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Drive\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\exefile\shellex\PropertySheetHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\exefile\shellex\PropertySheetHandlers\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Directory\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Directory\shellex\ContextMenuHandlers\RustRAR"
   DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR.AddToZip"
   DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR.AddDialog"
   DeleteRegKey HKLM "Software\Classes\*\shell\RustRAR"
-  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR.AddToZip"
-  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR"
-  DeleteRegKey HKCR "*\shell\RustRAR.AddToZip"
-  DeleteRegKey HKCR "*\shell\RustRAR.AddDialog"
-  DeleteRegKey HKCR "*\shell\RustRAR"
-  DeleteRegKey HKCR "*\shellex\ContextMenuHandlers\RustRAR"
-  DeleteRegKey HKCR "Directory\shell\RustRAR.AddToZip"
   DeleteRegKey HKCU "Software\Classes\*\shell\RustRAR.AddToZip"
   DeleteRegKey HKCU "Software\Classes\*\shell\RustRAR.AddDialog"
+  DeleteRegKey HKCU "Software\Classes\*\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR.AddToZip"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR.AddDialog"
+  DeleteRegKey HKLM "Software\Classes\Directory\shell\RustRAR"
   DeleteRegKey HKCU "Software\Classes\Directory\shell\RustRAR.AddToZip"
   DeleteRegKey HKCU "Software\Classes\Directory\shell\RustRAR.AddDialog"
-  DeleteRegKey HKCR "Directory\shell\RustRAR"
-  DeleteRegKey HKCR "Directory\Background\shell\RustRAR"
-  DeleteRegKey HKCR "Drive\shell\RustRAR"
-  DeleteRegKey HKCR "Directory\shellex\ContextMenuHandlers\RustRAR"
-  DeleteRegKey HKCR ".rar\ShellNew"
-  DeleteRegKey HKCR ".zip\ShellNew"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Directory\Background\shell\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\Drive\shell\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\Drive\shell\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\.rar\ShellNew"
+  DeleteRegKey HKCU "Software\Classes\.rar\ShellNew"
+  DeleteRegKey HKLM "Software\Classes\.zip\ShellNew"
+  DeleteRegKey HKCU "Software\Classes\.zip\ShellNew"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\App Paths\rustrar.exe"
   DeleteRegKey HKCU "Software\RustRAR\Shell"
-  DeleteRegKey HKCR "Folder\shellex\DragDropHandlers\RustRAR"
-  DeleteRegKey HKCR "Drive\shellex\DragDropHandlers\RustRAR"
-  DeleteRegKey HKLM "Software\Classes\Folder\shellex\DragDropHandlers\RustRAR"
-  DeleteRegKey HKLM "Software\Classes\Drive\shellex\DragDropHandlers\RustRAR"
-  DeleteRegKey HKLM "Software\Classes\*\shellex\ContextMenuHandlers\RustRAR"
-  DeleteRegKey HKLM "Software\Classes\Directory\shellex\ContextMenuHandlers\RustRAR"
+  ; The one CLSID and the three stale old CLSIDs, with their
+  ; Approved entries.
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
   DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
   DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
   DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
-  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved" "{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
-  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
   DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  ; 32-bit view: same CLSIDs and handler keys.
   SetRegView 32
+  DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
   DeleteRegKey HKCR "CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6E}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6F}"
+  DeleteRegKey HKLM "Software\Classes\CLSID\{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6A}"
   DeleteRegKey HKCR "*\shellex\ContextMenuHandlers\RustRAR"
-  DeleteRegKey HKCR "Directory\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCR "Folder\shellex\ContextMenuHandlers\RustRAR"
+  DeleteRegKey HKCR "lnkfile\shellex\ContextMenuHandlers\RustRAR"
   DeleteRegKey HKCR "Folder\shellex\DragDropHandlers\RustRAR"
   DeleteRegKey HKCR "Drive\shellex\DragDropHandlers\RustRAR"
+  DeleteRegKey HKCR "Directory\shellex\ContextMenuHandlers\RustRAR"
   SetRegView 64
-  DeleteRegKey HKCR "RustRAR.Archive"
+  ; ProgIds (machine and any settings-created per-user copies),
+  ; Applications, Capabilities/RegisteredApplications, ARP entry.
+  DeleteRegKey HKLM "Software\Classes\RustRAR"
+  DeleteRegKey HKCU "Software\Classes\RustRAR"
+  DeleteRegKey HKLM "Software\Classes\RustRAR.ZIP"
+  DeleteRegKey HKCU "Software\Classes\RustRAR.ZIP"
+  DeleteRegKey HKLM "Software\Classes\RustRAR.REV"
+  DeleteRegKey HKCU "Software\Classes\RustRAR.REV"
+  DeleteRegKey HKLM "Software\Classes\RustRAR.Archive"
+  DeleteRegKey HKCU "Software\Classes\RustRAR.Archive"
   DeleteRegKey HKCR "Applications\rustrar.exe"
   DeleteRegValue HKLM "Software\RegisteredApplications" "RustRAR"
   DeleteRegKey HKLM "Software\RustRAR"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustRAR"
+  ClearErrors
 
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 SectionEnd

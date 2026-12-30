@@ -1,59 +1,60 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Sparse package: gives RustRARExt IExplorerCommand first-level
-     Windows 11 context menu presence. Build/sign/install:
-     msix/README.md. Identity Publisher must match signing cert. -->
+<!-- Sparse package: Windows 11 first-level context menu.
+     Shape mirrors the original shell package: one verb on
+     * and Directory, one COM class (STA surrogate), external
+     content, virtualization disabled. Build/sign/install:
+     msix/README.md. Identity Publisher must match cert. -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
   xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap3 uap10 desktop desktop4 desktop5 com rescap">
-  <Identity Name="RustRAR.Shell" Publisher="CN=RustRAR" Version="10.8.21.0" ProcessorArchitecture="x64"/>
+  IgnorableNamespaces="uap desktop desktop4 desktop5 desktop6 uap10 com rescap">
+  <Identity Name="RustRAR.ShellExtension" Publisher="CN=RustRAR" Version="10.8.22.0" ProcessorArchitecture="neutral"/>
   <Properties>
     <DisplayName>RustRAR</DisplayName>
     <PublisherDisplayName>RustRAR</PublisherDisplayName>
     <Logo>Assets\logo.png</Logo>
+    <desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>
+    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
   </Properties>
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0"/>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.18362.0" MaxVersionTested="10.0.26100.0"/>
   </Dependencies>
   <Resources><Resource Language="en-us"/></Resources>
-  <Applications>
-    <Application Id="RustRAR" Executable="rustrar.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="RustRAR" Description="RustRAR archive manager"
-        BackgroundColor="transparent" Square150x150Logo="Assets\logo.png" Square44x44Logo="Assets\logo.png"/>
-      <Extensions>
-        <desktop4:Extension Category="windows.fileExplorerContextMenus">
-          <desktop4:FileExplorerContextMenus>
-            <desktop5:ItemType Type="*">
-              <desktop5:Verb Id="RustRAR" Clsid="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D"/>
-            </desktop5:ItemType>
-            <desktop5:ItemType Type="Directory">
-              <desktop5:Verb Id="RustRAR" Clsid="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D"/>
-            </desktop5:ItemType>
-          </desktop4:FileExplorerContextMenus>
-        </desktop4:Extension>
-        <uap3:Extension Category="windows.appExecutionAlias">
-          <uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="rustrar.exe"/></uap3:AppExecutionAlias>
-        </uap3:Extension>
-        <com:Extension Category="windows.comServer">
-          <com:ComServer>
-            <com:SurrogateServer DisplayName="RustRAR Explorer Command">
-              <com:Class Id="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D" Path="RustRARExt.dll" ThreadingModel="STA"/>
-            </com:SurrogateServer>
-          </com:ComServer>
-        </com:Extension>
-      </Extensions>
-    </Application>
-  </Applications>
   <Capabilities>
     <rescap:Capability Name="runFullTrust"/>
     <rescap:Capability Name="unvirtualizedResources"/>
   </Capabilities>
+  <Applications>
+    <Application Id="RustRAR.ShellExtension" Executable="rustrar.exe" uap10:TrustLevel="mediumIL" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements AppListEntry="none" DisplayName="RustRAR" Description="RustRAR archive manager"
+        BackgroundColor="transparent" Square150x150Logo="Assets\logo.png" Square44x44Logo="Assets\logo.png"/>
+      <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="RustRAR">
+              <com:Class Id="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D" Path="RustRARExt.dll" ThreadingModel="STA"/>
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="ATopItemRustRAR" Clsid="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D"/>
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="ATopItemRustRAR" Clsid="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D"/>
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
 </Package>
