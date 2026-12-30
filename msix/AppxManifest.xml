@@ -31,10 +31,10 @@
         <desktop4:Extension Category="windows.fileExplorerContextMenus">
           <desktop4:FileExplorerContextMenus>
             <desktop5:ItemType Type="*">
-              <desktop5:Verb Id="RustRAR" Clsid="{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"/>
+              <desktop5:Verb Id="RustRAR" Clsid="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D"/>
             </desktop5:ItemType>
             <desktop5:ItemType Type="Directory">
-              <desktop5:Verb Id="RustRAR" Clsid="{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}"/>
+              <desktop5:Verb Id="RustRAR" Clsid="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D"/>
             </desktop5:ItemType>
           </desktop4:FileExplorerContextMenus>
         </desktop4:Extension>
@@ -48,7 +48,7 @@
     <desktop:Extension Category="windows.comServer">
       <desktop:ComServer>
         <desktop:SurrogateServer DisplayName="RustRAR Explorer Command">
-          <desktop:Class Id="{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}" Path="RustRARExt.dll" ThreadingModel="STA"/>
+          <desktop:Class Id="B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D" Path="RustRARExt.dll" ThreadingModel="STA"/>
         </desktop:SurrogateServer>
       </desktop:ComServer>
     </desktop:Extension>
