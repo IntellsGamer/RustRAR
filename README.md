@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.16-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.17-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.16 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.17 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.16-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.16/RustRAR-10.8.16-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.16-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.16/RustRAR-10.8.16-Portable.zip) |
-| **Source** | [RustRAR-10.8.16-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.16/RustRAR-10.8.16-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.17-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.17/RustRAR-10.8.17-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.17-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.17/RustRAR-10.8.17-Portable.zip) |
+| **Source** | [RustRAR-10.8.17-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.17/RustRAR-10.8.17-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,18 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.17
+
+- **Legacy decoders completed.** CAB Quantum (adaptive
+  arithmetic coding, all window sizes) and the old LZH methods
+  -lh1- (dynamic Huffman), -lh2- (dynamic Huffman with a
+  growing position tree) and -lh3- (early static-Huffman
+  blocks) now extract instead of refusing. That closes the
+  last unpack-only decoder gaps; CAB now covers stored,
+  MSZIP, Quantum and LZX, and LZH covers -lh0- to -lh7-.
+- **Folder launch browses.** Launching RustRAR with a folder
+  path opens the main window browsing that folder.
 
 ## What's new in 10.8.16
 
@@ -361,9 +373,10 @@ TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
 Unpack-only legacy formats: CAB, ARJ, LZH, UUE, compress (.Z) and
 ISO 9660 (Joliet / Rock Ridge) are dispatched by format detection
 for list/extract/test/info/hash in CLI and GUI; update/delete/
-rename refuse clearly. Methods without a decoder (CAB Quantum,
-LZH dynamic-Huffman -lh1-/-lh2-/-lh3-) are clear errors, never
-silent empty success. Deflate64 (ZIP method 9) is also supported.
+rename refuse clearly. CAB covers stored, MSZIP, Quantum and
+LZX folders; LZH covers -lh0- to -lh7-. A method without a
+decoder is a clear error, never silent empty success.
+Deflate64 (ZIP method 9) is also supported.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
 tokens, dictionary declared up to 64 MiB via `-md` (128 KiB–64 MiB
 benchmarked; Best mode searches an 8 MiB effective history,
@@ -574,4 +587,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.16.
+Version 10.8.17.

@@ -2,9 +2,11 @@
 //! compress (.Z) and ISO 9660 (Joliet / Rock Ridge).
 //!
 //! These formats are read-only here, matching the original's
-//! unpack-only support. Every parser is a real decoder; a
-//! compression method we cannot decode (CAB Quantum, LZH
-//! dynamic-Huffman -lh1-/-lh2-/-lh3-, ...) is a clear error,
+//! unpack-only support. Every parser is a real decoder,
+//! including CAB Quantum and the old LZH methods -lh1-
+//! (dynamic Huffman), -lh2- (dynamic Huffman + dynamic
+//! position tree) and -lh3- (early static Huffman blocks);
+//! a compression method we cannot decode is a clear error,
 //! never a silent empty success. Also hosts the Deflate64
 //! decoder (ZIP method 9), which is not a legacy container but
 //! shares the Huffman machinery.
@@ -217,17 +219,17 @@ impl Write for SkipTake<'_> {
 
 /// Canonical Huffman decoder (MSB-first codes), puff-style.
 struct Huffman {
-    counts: [u16; 16],
+    counts: [u16; 17],
     symbols: Vec<u16>,
     single: Option<u16>,
 }
 
 impl Huffman {
     fn from_lengths(lengths: &[u8]) -> io::Result<Self> {
-        let mut counts = [0u16; 16];
+        let mut counts = [0u16; 17];
         for &l in lengths {
-            if l > 15 {
-                return Err(bad("Huffman code length over 15"));
+            if l > 16 {
+                return Err(bad("Huffman code length over 16"));
             }
             counts[l as usize] += 1;
         }
@@ -235,15 +237,15 @@ impl Huffman {
         // Over-subscription check (incomplete trees are tolerated:
         // LZH/LZX encoders emit them).
         let mut left: i32 = 1;
-        for len in 1..16 {
+        for len in 1..17 {
             left <<= 1;
             left -= counts[len] as i32;
             if left < 0 {
                 return Err(bad("over-subscribed Huffman tree"));
             }
         }
-        let mut offsets = [0u16; 16];
-        for len in 1..15 {
+        let mut offsets = [0u16; 17];
+        for len in 1..16 {
             offsets[len + 1] = offsets[len] + counts[len];
         }
         let mut symbols = vec![0u16; lengths.iter().filter(|&&l| l != 0).count()];
@@ -258,7 +260,7 @@ impl Huffman {
 
     /// LZH "n == 0" tree: one symbol, decoded consuming no bits.
     fn single(sym: u16) -> Self {
-        Self { counts: [0; 16], symbols: Vec::new(), single: Some(sym) }
+        Self { counts: [0; 17], symbols: Vec::new(), single: Some(sym) }
     }
 
     fn decode(&self, next_bit: &mut dyn FnMut() -> io::Result<u32>) -> io::Result<u16> {
@@ -268,7 +270,7 @@ impl Huffman {
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: i32 = 0;
-        for len in 1..16 {
+        for len in 1..17 {
             code = (code << 1) | next_bit()? as i32;
             let count = self.counts[len] as i32;
             if code - first < count {
@@ -1421,9 +1423,21 @@ fn cab_copy(
             lzx_decompress(&stream, window_bits, total_uncomp, &mut sink)?;
         }
         2 => {
-            return Err(bad(
-                "CAB Quantum compression is not supported (stored, MSZIP and LZX are)",
-            ))
+            // Quantum: window exponent in bits 8-12, level in
+            // bits 4-7 (level does not affect decoding). The
+            // arithmetic coder restarts per CFDATA block; the
+            // adaptive models and dictionary persist.
+            let window_bits = ((compression >> 8) & 0x1f) as u32;
+            if !(10..=21).contains(&window_bits) {
+                return Err(corrupt(
+                    Kind::Cab,
+                    &format!("invalid Quantum window size {window_bits}"),
+                ));
+            }
+            let mut decoder = QuantumDecoder::new(window_bits);
+            for (payload, cb_uncomp) in &blocks {
+                decoder.decode_frame(payload, *cb_uncomp as u64, &mut sink)?;
+            }
         }
         other => {
             return Err(bad(format!("unknown CAB compression type {other}")));
@@ -1433,6 +1447,313 @@ fn cab_copy(
         return Err(corrupt(Kind::Cab, "folder decoded size mismatch"));
     }
     Ok(sink.written)
+}
+
+// ---- Quantum (CAB) ----
+//
+// LZ77 matches coded with a 16-bit adaptive arithmetic coder.
+// Seven selectors: 0-3 pick one of four 64-symbol literal
+// models, 4/5 are matches of length 3/4, 6 is a match of
+// length 5-259 with its own length model. Position and length
+// slots carry raw extra bits read directly from the stream
+// (after the arithmetic coder's 16-bit lookahead, which is
+// where the encoder interleaves them). Each CFDATA block is
+// one frame: the arithmetic interval restarts, while the
+// adaptive models and the dictionary carry over the folder.
+
+const QUANTUM_POS_BASE: [u32; 42] = [
+    0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
+    1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304,
+    131072, 196608, 262144, 393216, 524288, 786432, 1048576, 1572864,
+];
+const QUANTUM_POS_EXTRA: [u32; 42] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
+    12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19,
+];
+const QUANTUM_LEN_BASE: [u32; 27] = [
+    0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 18, 22, 26, 30, 38, 46, 54, 62, 78, 94, 110, 126,
+    158, 190, 222, 254,
+];
+const QUANTUM_LEN_EXTRA: [u32; 27] = [
+    0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+
+/// Adaptive arithmetic model: symbols with cumulative
+/// frequencies (each entry's cumulative frequency counts the
+/// symbols below it in the table; a sentinel entry with
+/// cumulative frequency 0 ends the table).
+struct QuantumModel {
+    syms: Vec<(u16, u32)>,
+    reorder_in: u8,
+}
+
+impl QuantumModel {
+    fn new(start: u16, count: u16) -> Self {
+        let syms = (0..=count)
+            .map(|i| (start + i, (count - i) as u32))
+            .collect();
+        Self { syms, reorder_in: 4 }
+    }
+
+    fn update(&mut self, index: usize) {
+        for entry in &mut self.syms[..=index] {
+            entry.1 += 8;
+        }
+        if self.syms[0].1 <= 3800 {
+            return;
+        }
+        self.reorder_in -= 1;
+        if self.reorder_in != 0 {
+            // Halve every cumulative frequency, keeping each
+            // entry strictly above the next.
+            for i in (0..self.syms.len() - 1).rev() {
+                self.syms[i].1 /= 2;
+                if self.syms[i].1 <= self.syms[i + 1].1 {
+                    self.syms[i].1 = self.syms[i + 1].1 + 1;
+                }
+            }
+        } else {
+            // Halve each symbol frequency (rounding up), sort
+            // most frequent first with an exchange sort (the
+            // exact tie order matters), rebuild cumulative
+            // frequencies.
+            let n = self.syms.len() - 1;
+            let mut freqs: Vec<(u16, u32)> = (0..n)
+                .map(|i| (self.syms[i].0, (self.syms[i].1 - self.syms[i + 1].1 + 1) >> 1))
+                .collect();
+            for i in 0..n.saturating_sub(1) {
+                for j in i + 1..n {
+                    if freqs[i].1 < freqs[j].1 {
+                        freqs.swap(i, j);
+                    }
+                }
+            }
+            let mut cum = 0u32;
+            for i in (0..n).rev() {
+                cum += freqs[i].1;
+                self.syms[i] = (freqs[i].0, cum);
+            }
+            self.reorder_in = 50;
+        }
+    }
+}
+
+/// MSB-first bit reader over one Quantum frame payload. Bits
+/// past the end read as zero (some encoders omit the final
+/// lookahead bytes); the caller bounds the overrun.
+struct QuantumBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl QuantumBits<'_> {
+    fn bit(&mut self) -> u32 {
+        let byte = self.data.get(self.pos / 8).copied().unwrap_or(0);
+        let bit = (byte >> (7 - (self.pos % 8))) & 1;
+        self.pos += 1;
+        bit as u32
+    }
+    fn bits(&mut self, n: u32) -> u32 {
+        let mut value = 0u32;
+        for _ in 0..n {
+            value = (value << 1) | self.bit();
+        }
+        value
+    }
+}
+
+struct QuantumDecoder {
+    literal: [QuantumModel; 4],
+    pos_len3: QuantumModel,
+    pos_len4: QuantumModel,
+    pos_long: QuantumModel,
+    length: QuantumModel,
+    selector: QuantumModel,
+    window: Vec<u8>,
+    wpos: usize,
+}
+
+impl QuantumDecoder {
+    fn new(window_bits: u32) -> Self {
+        // Position slots grow with the window; short matches
+        // use fewer slots than long ones.
+        let slots = (20 + 2 * (window_bits - 10)) as u16;
+        Self {
+            literal: [
+                QuantumModel::new(0, 64),
+                QuantumModel::new(64, 64),
+                QuantumModel::new(128, 64),
+                QuantumModel::new(192, 64),
+            ],
+            pos_len3: QuantumModel::new(0, slots.min(24)),
+            pos_len4: QuantumModel::new(0, slots.min(36)),
+            pos_long: QuantumModel::new(0, slots.min(42)),
+            length: QuantumModel::new(0, 27),
+            selector: QuantumModel::new(0, 7),
+            window: vec![0u8; 1usize << window_bits],
+            wpos: 0,
+        }
+    }
+
+    fn decode_frame(
+        &mut self,
+        payload: &[u8],
+        out_size: u64,
+        sink: &mut SkipTake,
+    ) -> io::Result<()> {
+        if out_size == 0 {
+            return Ok(());
+        }
+        let mut bits = QuantumBits { data: payload, pos: 0 };
+        let mut low: u32 = 0;
+        let mut high: u32 = 0xffff;
+        let mut code: u32 = bits.bits(16);
+        let mask = self.window.len() - 1;
+        let mut produced = 0u64;
+        let mut out: Vec<u8> = Vec::with_capacity(32768);
+        while produced < out_size {
+            let selector = quantum_symbol(
+                &mut self.selector,
+                &mut bits,
+                &mut low,
+                &mut high,
+                &mut code,
+            )?;
+            if selector < 4 {
+                let byte = quantum_symbol(
+                    &mut self.literal[selector as usize],
+                    &mut bits,
+                    &mut low,
+                    &mut high,
+                    &mut code,
+                )? as u8;
+                out.push(byte);
+                self.window[self.wpos] = byte;
+                self.wpos = (self.wpos + 1) & mask;
+                produced += 1;
+            } else {
+                let (length, slot) = match selector {
+                    4 => (
+                        3u32,
+                        quantum_symbol(
+                            &mut self.pos_len3,
+                            &mut bits,
+                            &mut low,
+                            &mut high,
+                            &mut code,
+                        )?,
+                    ),
+                    5 => (
+                        4u32,
+                        quantum_symbol(
+                            &mut self.pos_len4,
+                            &mut bits,
+                            &mut low,
+                            &mut high,
+                            &mut code,
+                        )?,
+                    ),
+                    _ => {
+                        let len_slot = quantum_symbol(
+                            &mut self.length,
+                            &mut bits,
+                            &mut low,
+                            &mut high,
+                            &mut code,
+                        )? as usize;
+                        let length = QUANTUM_LEN_BASE[len_slot]
+                            + bits.bits(QUANTUM_LEN_EXTRA[len_slot])
+                            + 5;
+                        let slot = quantum_symbol(
+                            &mut self.pos_long,
+                            &mut bits,
+                            &mut low,
+                            &mut high,
+                            &mut code,
+                        )?;
+                        (length, slot)
+                    }
+                };
+                let slot = slot as usize;
+                let offset =
+                    QUANTUM_POS_BASE[slot] + bits.bits(QUANTUM_POS_EXTRA[slot]) + 1;
+                if offset as usize > self.window.len() {
+                    return Err(corrupt(Kind::Cab, "Quantum match offset out of range"));
+                }
+                if produced + length as u64 > out_size {
+                    return Err(corrupt(
+                        Kind::Cab,
+                        "Quantum match crosses frame boundary",
+                    ));
+                }
+                for _ in 0..length {
+                    let byte = self.window[(self.wpos + self.window.len() - offset as usize) & mask];
+                    out.push(byte);
+                    self.window[self.wpos] = byte;
+                    self.wpos = (self.wpos + 1) & mask;
+                }
+                produced += length as u64;
+            }
+            if out.len() >= 32768 {
+                sink.write_all(&out)?;
+                out.clear();
+            }
+        }
+        if !out.is_empty() {
+            sink.write_all(&out)?;
+        }
+        // The frame holds every bit read, lookahead included;
+        // tolerate a missing final lookahead (16 bits) but not
+        // a truncated stream.
+        if bits.pos > payload.len() * 8 + 16 {
+            return Err(corrupt(Kind::Cab, "truncated Quantum frame"));
+        }
+        Ok(())
+    }
+}
+
+/// Decode one symbol from `model`, narrowing the arithmetic
+/// interval and renormalizing (bit-plus-follow underflow
+/// handling included).
+fn quantum_symbol(
+    model: &mut QuantumModel,
+    bits: &mut QuantumBits,
+    low: &mut u32,
+    high: &mut u32,
+    code: &mut u32,
+) -> io::Result<u16> {
+    let total = model.syms[0].1 as i64;
+    let range = ((*high as i64 - *low as i64) & 0xffff) + 1;
+    let freq = ((*code as i64 - *low as i64 + 1) * total - 1) / range;
+    if freq < 0 || freq >= total {
+        return Err(corrupt(Kind::Cab, "Quantum arithmetic code out of range"));
+    }
+    let mut i = 1usize;
+    while (model.syms[i].1 as i64) > freq {
+        i += 1;
+    }
+    let symbol = model.syms[i - 1].0;
+    let cum_above = model.syms[i - 1].1 as u32;
+    let cum_below = model.syms[i].1 as u32;
+    let range = (*high - *low) + 1;
+    *high = *low + (cum_above * range) / total as u32 - 1;
+    *low += (cum_below * range) / total as u32;
+    model.update(i - 1);
+    for _ in 0..32 {
+        if (*low & 0x8000) != (*high & 0x8000) {
+            if (*low & 0x4000) != 0 && (*high & 0x4000) == 0 {
+                *code ^= 0x4000;
+                *low &= 0x3fff;
+                *high |= 0x4000;
+            } else {
+                return Ok(symbol);
+            }
+        }
+        *low = (*low << 1) & 0xffff;
+        *high = ((*high << 1) | 1) & 0xffff;
+        *code = ((*code << 1) | bits.bit()) & 0xffff;
+    }
+    Err(corrupt(Kind::Cab, "Quantum renormalization did not converge"))
 }
 
 // ---- LZX (CAB) ----
@@ -2160,10 +2481,15 @@ fn lzh_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64>
                 write_chunk(chunk, out)
             })?;
         }
+        b"-lh1-" | b"-lh2-" | b"-lh3-" => {
+            old_lzh_decode(reader, &method, entry.info.size, &mut |chunk| {
+                write_chunk(chunk, out)
+            })?;
+        }
         b"-lhd-" => return Ok(0),
         _ => {
             return Err(bad(format!(
-                "LZH method {method_str} for {} is not supported (stored -lh0- and static-Huffman -lh4- to -lh7- are)",
+                "LZH method {method_str} for {} is not supported (stored -lh0-, -lh1- to -lh3- and static-Huffman -lh4- to -lh7- are)",
                 entry.info.name
             )))
         }
@@ -2318,6 +2644,561 @@ fn static_huffman_decode<R: Read>(
         emit(&out_buf)?;
     }
     Ok(())
+}
+
+/// Fixed position-code lengths of the old LZH methods.
+/// `method` 0 is -lh1- (64 position slots), 1 is the -lh3-
+/// default table (128 slots). Each table entry lists the
+/// first slot whose code length grows by one.
+fn lzh_fixed_position_lengths(method: usize, slots: usize) -> Vec<u8> {
+    let table: &[usize] = if method == 0 {
+        &[3, 1, 4, 12, 24, 48, 0]
+    } else {
+        &[2, 1, 1, 3, 6, 13, 31, 78, 0]
+    };
+    let mut length = table[0];
+    let mut thresholds = &table[1..];
+    let mut lengths = Vec::with_capacity(slots);
+    for slot in 0..slots {
+        while thresholds.first() == Some(&slot) {
+            length += 1;
+            thresholds = &thresholds[1..];
+        }
+        lengths.push(length as u8);
+    }
+    lengths
+}
+
+/// Ring-window output shared by the old LZH decoders. Unlike
+/// -lh4- to -lh7- (space-filled, write position near the end),
+/// these methods start at position 0 over a zero-filled
+/// window; match offsets are distances minus one.
+struct LzhRing {
+    window: Vec<u8>,
+    loc: usize,
+    produced: u64,
+    expected: u64,
+    out: Vec<u8>,
+}
+
+impl LzhRing {
+    fn new(dicbit: u32, expected: u64) -> Self {
+        Self {
+            window: vec![0u8; 1usize << dicbit],
+            loc: 0,
+            produced: 0,
+            expected,
+            out: Vec::with_capacity(65536),
+        }
+    }
+    fn literal(
+        &mut self,
+        byte: u8,
+        emit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.window[self.loc] = byte;
+        self.loc = (self.loc + 1) & (self.window.len() - 1);
+        self.out.push(byte);
+        self.produced += 1;
+        self.flush(emit)
+    }
+    fn copy_match(
+        &mut self,
+        length: usize,
+        offset: usize,
+        emit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if offset >= self.window.len() {
+            return Err(corrupt(Kind::Lzh, "match position out of range"));
+        }
+        if self.produced + length as u64 > self.expected {
+            return Err(corrupt(Kind::Lzh, "match overflows declared size"));
+        }
+        let mask = self.window.len() - 1;
+        let mut src = (self.loc + self.window.len() - offset - 1) & mask;
+        for _ in 0..length {
+            let byte = self.window[src];
+            self.window[self.loc] = byte;
+            self.loc = (self.loc + 1) & mask;
+            src = (src + 1) & mask;
+            self.out.push(byte);
+            self.produced += 1;
+        }
+        self.flush(emit)
+    }
+    fn flush(&mut self, emit: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        if self.out.len() >= 65536 {
+            emit(&self.out)?;
+            self.out.clear();
+        }
+        Ok(())
+    }
+    fn finish(&mut self, emit: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        if !self.out.is_empty() {
+            emit(&self.out)?;
+            self.out.clear();
+        }
+        Ok(())
+    }
+}
+
+// Dynamic (adaptive) Huffman tree of -lh1-/-lh2-. Nodes are
+// kept in frequency order (the sibling property): leaves and
+// internal nodes share one array per tree, `child[node]` is
+// the index of the 0-bit child (the 1-bit child is one less)
+// or `!symbol` for a leaf. Equal-frequency nodes form blocks;
+// `edge[block]` is the block leader a node swaps with before
+// its frequency grows. The character tree occupies the first
+// 2*314 slots, the -lh2- position tree (which grows one
+// symbol per 64 output bytes) the rest.
+const LZH_N_CHAR: usize = 314;
+const LZH_TREE_C: usize = LZH_N_CHAR * 2;
+const LZH_TREE_SIZE: usize = LZH_TREE_C + 128 * 2;
+const LZH_ROOT_P: usize = LZH_TREE_C;
+
+struct LzhDynamicTree {
+    n_max: usize,
+    /// Escape symbol: decoding it reads 8 extra bits added to
+    /// it (long lengths). 512 for -lh1-, where it never fires.
+    escape: usize,
+    child: [i32; LZH_TREE_SIZE],
+    parent: [i32; LZH_TREE_SIZE],
+    block: [i32; LZH_TREE_SIZE],
+    edge: [i32; LZH_TREE_SIZE],
+    stock: [i32; LZH_TREE_SIZE],
+    node: [i32; LZH_TREE_SIZE / 2],
+    freq: [i32; LZH_TREE_SIZE],
+    avail: usize,
+    most_p: usize,
+    total_p: i32,
+    nn: u64,
+    nextcount: u64,
+}
+
+impl LzhDynamicTree {
+    fn new(n_max: usize, maxmatch: usize) -> Self {
+        let mut tree = Self {
+            n_max,
+            escape: if n_max >= 256 + maxmatch - 3 + 1 {
+                512
+            } else {
+                n_max - 1
+            },
+            child: [0; LZH_TREE_SIZE],
+            parent: [0; LZH_TREE_SIZE],
+            block: [0; LZH_TREE_SIZE],
+            edge: [0; LZH_TREE_SIZE],
+            stock: [0; LZH_TREE_SIZE],
+            node: [0; LZH_TREE_SIZE / 2],
+            freq: [0; LZH_TREE_SIZE],
+            total_p: 0,
+            avail: 0,
+            most_p: 0,
+            nn: 0,
+            nextcount: 0,
+        };
+        tree.start_c();
+        tree
+    }
+
+    fn start_c(&mut self) {
+        for i in 0..LZH_TREE_C {
+            self.stock[i] = i as i32;
+            self.block[i] = 0;
+        }
+        // Leaves, symbol 0 at the highest index, all freq 1.
+        let mut j = self.n_max * 2 - 2;
+        for i in 0..self.n_max {
+            self.freq[j] = 1;
+            self.child[j] = !(i as i32);
+            self.node[i] = j as i32;
+            self.block[j] = 1;
+            j -= 1;
+        }
+        self.avail = 2;
+        self.edge[1] = (self.n_max - 1) as i32;
+        // Internal nodes pair adjacent children bottom-up.
+        let mut i = self.n_max * 2 - 2;
+        loop {
+            let f = self.freq[i] + self.freq[i - 1];
+            self.freq[j] = f;
+            self.child[j] = i as i32;
+            self.parent[i] = j as i32;
+            self.parent[i - 1] = j as i32;
+            if f == self.freq[j + 1] {
+                self.block[j] = self.block[j + 1];
+                let b = self.block[j] as usize;
+                self.edge[b] = j as i32;
+            } else {
+                let b = self.stock[self.avail];
+                self.avail += 1;
+                self.block[j] = b;
+                self.edge[b as usize] = j as i32;
+            }
+            if j == 0 {
+                break;
+            }
+            i -= 2;
+            j -= 1;
+        }
+    }
+
+    fn start_p(&mut self, dicbit: u32) {
+        self.freq[LZH_ROOT_P] = 1;
+        self.child[LZH_ROOT_P] = !(LZH_N_CHAR as i32);
+        self.node[LZH_N_CHAR] = LZH_ROOT_P as i32;
+        let b = self.stock[self.avail];
+        self.avail += 1;
+        self.block[LZH_ROOT_P] = b;
+        self.edge[b as usize] = LZH_ROOT_P as i32;
+        self.most_p = LZH_ROOT_P;
+        self.total_p = 0;
+        self.nn = 1u64 << dicbit;
+        self.nextcount = 64;
+    }
+
+    /// Halve all leaf frequencies in [start, end) and rebuild
+    /// the tree in frequency order.
+    fn reconst(&mut self, start: usize, end: usize) {
+        let mut b = 0i32;
+        let mut j = start;
+        for i in start..end {
+            let k = self.child[i];
+            if k < 0 {
+                self.freq[j] = (self.freq[i] + 1) / 2;
+                self.child[j] = k;
+                j += 1;
+            }
+            if self.edge[self.block[i] as usize] == i as i32 {
+                self.avail -= 1;
+                self.stock[self.avail] = self.block[i];
+            }
+        }
+        // Signed indices: the merge walks below end by
+        // stepping one past `start`.
+        let start_i = start as i32;
+        let mut j = j as i32 - 1;
+        let mut i = end as i32 - 1;
+        let mut l = end as i32 - 2;
+        while i >= start_i {
+            while i >= l {
+                self.freq[i as usize] = self.freq[j as usize];
+                self.child[i as usize] = self.child[j as usize];
+                i -= 1;
+                j -= 1;
+            }
+            let f = self.freq[l as usize] + self.freq[l as usize + 1];
+            let mut k = start_i;
+            while f < self.freq[k as usize] {
+                k += 1;
+            }
+            while j >= k {
+                self.freq[i as usize] = self.freq[j as usize];
+                self.child[i as usize] = self.child[j as usize];
+                i -= 1;
+                j -= 1;
+            }
+            self.freq[i as usize] = f;
+            self.child[i as usize] = l + 1;
+            i -= 1;
+            l -= 2;
+        }
+        let mut f = 0;
+        for i in start..end {
+            let c = self.child[i];
+            if c < 0 {
+                self.node[(!c) as usize] = i as i32;
+            } else {
+                self.parent[c as usize] = i as i32;
+                self.parent[c as usize - 1] = i as i32;
+            }
+            let g = self.freq[i];
+            if g == f {
+                self.block[i] = b;
+            } else {
+                b = self.stock[self.avail];
+                self.avail += 1;
+                self.block[i] = b;
+                self.edge[b as usize] = i as i32;
+                f = g;
+            }
+        }
+    }
+
+    /// Grow node `p`'s frequency by one, swapping it with its
+    /// block leader first when needed. Returns the parent.
+    fn swap_inc(&mut self, mut p: usize) -> usize {
+        let b = self.block[p];
+        let q = self.edge[b as usize];
+        if q != p as i32 {
+            let q = q as usize;
+            let r = self.child[p];
+            let s = self.child[q];
+            self.child[p] = s;
+            self.child[q] = r;
+            if r >= 0 {
+                self.parent[r as usize] = q as i32;
+                self.parent[r as usize - 1] = q as i32;
+            } else {
+                self.node[(!r) as usize] = q as i32;
+            }
+            if s >= 0 {
+                self.parent[s as usize] = p as i32;
+                self.parent[s as usize - 1] = p as i32;
+            } else {
+                self.node[(!s) as usize] = p as i32;
+            }
+            p = q;
+            self.edge[b as usize] += 1;
+            self.freq[p] += 1;
+            if self.freq[p] == self.freq[p - 1] {
+                self.block[p] = self.block[p - 1];
+            } else {
+                let nb = self.stock[self.avail];
+                self.avail += 1;
+                self.block[p] = nb;
+                self.edge[nb as usize] = p as i32;
+            }
+        } else if b == self.block[p + 1] {
+            self.edge[b as usize] += 1;
+            self.freq[p] += 1;
+            if self.freq[p] == self.freq[p - 1] {
+                self.block[p] = self.block[p - 1];
+            } else {
+                let nb = self.stock[self.avail];
+                self.avail += 1;
+                self.block[p] = nb;
+                self.edge[nb as usize] = p as i32;
+            }
+        } else {
+            self.freq[p] += 1;
+            if self.freq[p] == self.freq[p - 1] {
+                self.avail -= 1;
+                self.stock[self.avail] = b;
+                self.block[p] = self.block[p - 1];
+            }
+        }
+        self.parent[p] as usize
+    }
+
+    fn update_c(&mut self, symbol: usize) {
+        if self.freq[0] == 0x8000 {
+            self.reconst(0, self.n_max * 2 - 1);
+        }
+        self.freq[0] += 1;
+        let mut q = self.node[symbol] as usize;
+        loop {
+            q = self.swap_inc(q);
+            if q == 0 {
+                break;
+            }
+        }
+    }
+
+    fn update_p(&mut self, symbol: usize) {
+        if self.total_p == 0x8000 {
+            self.reconst(LZH_ROOT_P, self.most_p + 1);
+            self.total_p = self.freq[LZH_ROOT_P];
+            self.freq[LZH_ROOT_P] = 0xffff;
+        }
+        let mut q = self.node[symbol + LZH_N_CHAR] as usize;
+        while q != LZH_ROOT_P {
+            q = self.swap_inc(q);
+        }
+        self.total_p += 1;
+    }
+
+    /// Add position symbol `p` to the growing position tree.
+    fn make_new_node(&mut self, p: usize) {
+        let r = self.most_p + 1;
+        let q = r + 1;
+        self.child[r] = self.child[self.most_p];
+        let moved = self.child[r];
+        self.node[(!moved) as usize] = r as i32;
+        self.child[q] = !((p + LZH_N_CHAR) as i32);
+        self.child[self.most_p] = q as i32;
+        self.freq[r] = self.freq[self.most_p];
+        self.freq[q] = 0;
+        self.block[r] = self.block[self.most_p];
+        if self.most_p == LZH_ROOT_P {
+            self.freq[LZH_ROOT_P] = 0xffff;
+            let b = self.block[LZH_ROOT_P] as usize;
+            self.edge[b] += 1;
+        }
+        self.parent[r] = self.most_p as i32;
+        self.parent[q] = self.most_p as i32;
+        let b = self.stock[self.avail];
+        self.avail += 1;
+        self.block[q] = b;
+        self.edge[b as usize] = q as i32;
+        self.node[p + LZH_N_CHAR] = q as i32;
+        self.most_p = q;
+        self.update_p(p);
+    }
+
+    fn decode_c<R: Read>(&mut self, br: &mut BitReaderMsb<R>) -> io::Result<usize> {
+        let mut c = self.child[0];
+        for _ in 0..1024 {
+            c = self.child[(c - br.getbit()? as i32) as usize];
+            if c <= 0 {
+                let symbol = (!c) as usize;
+                self.update_c(symbol);
+                if symbol == self.escape {
+                    return Ok(symbol + br.getbits(8)? as usize);
+                }
+                return Ok(symbol);
+            }
+        }
+        Err(corrupt(Kind::Lzh, "dynamic Huffman tree does not terminate"))
+    }
+
+    fn decode_p<R: Read>(
+        &mut self,
+        br: &mut BitReaderMsb<R>,
+        count: u64,
+    ) -> io::Result<usize> {
+        while count > self.nextcount {
+            self.make_new_node((self.nextcount / 64) as usize);
+            self.nextcount += 64;
+            if self.nextcount >= self.nn {
+                self.nextcount = u64::MAX;
+            }
+        }
+        let mut c = self.child[LZH_ROOT_P];
+        let mut steps = 0;
+        while c > 0 {
+            c = self.child[(c - br.getbit()? as i32) as usize];
+            steps += 1;
+            if steps > 1024 {
+                return Err(corrupt(Kind::Lzh, "dynamic position tree does not terminate"));
+            }
+        }
+        let symbol = ((!c) as usize) - LZH_N_CHAR;
+        self.update_p(symbol);
+        Ok((symbol << 6) + br.getbits(6)? as usize)
+    }
+}
+
+/// -lh1-/-lh2-/-lh3- decoder. Symbols below 256 are literals;
+/// above, length = symbol - 253 followed by a position whose
+/// upper bits are Huffman-coded and low 6 bits are raw.
+fn old_lzh_decode<R: Read>(
+    reader: R,
+    method: &[u8; 5],
+    expected: u64,
+    emit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut br = BitReaderMsb::new(reader);
+    match method {
+        b"-lh1-" | b"-lh2-" => {
+            let (dicbit, n_max, maxmatch) = if method == b"-lh1-" {
+                (12, 314, 60)
+            } else {
+                (13, 286, 256)
+            };
+            let mut tree = LzhDynamicTree::new(n_max, maxmatch);
+            if method == b"-lh2-" {
+                tree.start_p(dicbit);
+            }
+            let fixed_p = if method == b"-lh1-" {
+                Some(Huffman::from_lengths(&lzh_fixed_position_lengths(0, 64))?)
+            } else {
+                None
+            };
+            let mut ring = LzhRing::new(dicbit, expected);
+            while ring.produced < expected {
+                let c = tree.decode_c(&mut br)?;
+                if c <= 255 {
+                    ring.literal(c as u8, emit)?;
+                } else {
+                    let length = c - 253;
+                    if length > maxmatch {
+                        return Err(corrupt(Kind::Lzh, "match length out of range"));
+                    }
+                    let offset = match &fixed_p {
+                        Some(p_tree) => {
+                            let upper = p_tree.decode(&mut || br.getbit())? as usize;
+                            (upper << 6) + br.getbits(6)? as usize
+                        }
+                        None => tree.decode_p(&mut br, ring.produced)?,
+                    };
+                    ring.copy_match(length, offset, emit)?;
+                }
+            }
+            ring.finish(emit)
+        }
+        _ => {
+            // -lh3-: static blocks. Block header is a 16-bit
+            // symbol count, the character tree as 286 lengths
+            // (1 flag bit + 4 bits of length-1, or 0), then a
+            // flag choosing a stored position tree (128 raw
+            // 4-bit lengths) or the fixed default table. Three
+            // leading lengths of 1 mark a single-symbol tree,
+            // whose symbol follows (9 bits).
+            let mut ring = LzhRing::new(13, expected);
+            let mut block_remaining = 0u32;
+            let mut c_tree = Huffman::single(0);
+            let mut p_tree = Huffman::single(0);
+            while ring.produced < expected {
+                if block_remaining == 0 {
+                    block_remaining = br.getbits(16)?;
+                    if block_remaining == 0 {
+                        return Err(corrupt(Kind::Lzh, "empty -lh3- block"));
+                    }
+                    c_tree = read_lh3_tree(&mut br, 286, true)?;
+                    p_tree = if br.getbit()? != 0 {
+                        read_lh3_tree(&mut br, 128, false)?
+                    } else {
+                        Huffman::from_lengths(&lzh_fixed_position_lengths(1, 128))?
+                    };
+                }
+                block_remaining -= 1;
+                let mut c = c_tree.decode(&mut || br.getbit())? as usize;
+                if c == 285 {
+                    c += br.getbits(8)? as usize;
+                }
+                if c <= 255 {
+                    ring.literal(c as u8, emit)?;
+                } else {
+                    let length = c - 253;
+                    if length > 256 {
+                        return Err(corrupt(Kind::Lzh, "match length out of range"));
+                    }
+                    let upper = p_tree.decode(&mut || br.getbit())? as usize;
+                    if upper >= 128 {
+                        return Err(corrupt(Kind::Lzh, "match position out of range"));
+                    }
+                    let offset = (upper << 6) + br.getbits(6)? as usize;
+                    ring.copy_match(length, offset, emit)?;
+                }
+            }
+            ring.finish(emit)
+        }
+    }
+}
+
+fn read_lh3_tree<R: Read>(
+    br: &mut BitReaderMsb<R>,
+    count: usize,
+    flagged: bool,
+) -> io::Result<Huffman> {
+    let mut lengths = Vec::with_capacity(count);
+    for i in 0..count {
+        let length = if flagged {
+            if br.getbit()? != 0 {
+                (br.getbits(4)? + 1) as u8
+            } else {
+                0
+            }
+        } else {
+            br.getbits(4)? as u8
+        };
+        lengths.push(length);
+        if i == 2 && lengths == [1, 1, 1] {
+            return Ok(Huffman::single(br.getbits(9)? as u16));
+        }
+    }
+    Huffman::from_lengths(&lengths)
 }
 
 // ---- UUE ----
@@ -3201,17 +4082,64 @@ mod tests {
         assert_eq!(test_all(&path, Kind::Cab).unwrap(), 1);
     }
 
+    /// Plaintext shared by the -lh1-/-lh2-/-lh3- and Quantum
+    /// fixtures below (compressed bytes generated from the
+    /// format descriptions, then verified byte-exact).
+    fn legacy_plain() -> Vec<u8> {
+        let mut plain = Vec::new();
+        for _ in 0..30 {
+            plain.extend_from_slice(b"RustRAR legacy lh1 lh2 lh3 quantum cabinet test. ");
+        }
+        plain.extend(0u8..=255);
+        for _ in 0..10 {
+            plain.extend_from_slice(b"RustRAR legacy lh1 lh2 lh3 quantum cabinet test. ");
+        }
+        plain.extend_from_slice(b"tail!");
+        plain
+    }
+
     #[test]
-    fn cab_quantum_and_continued_are_clear_errors() {
+    fn cab_quantum_two_frames_and_continued_error() {
+        // Two Quantum frames (18-bit window, level 2): the
+        // second frame only decodes if the adaptive models
+        // and dictionary persist across the block boundary
+        // while the arithmetic coder restarts.
+        const Q_FRAME1: &[u8] = &[208,206,238,117,3,167,18,223,97,152,10,28,208,154,150,6,66,96,82,196,201,230,127,192,46,139,205,245,238,237,85,112,39,46,167,132,10,5,14,29,194,1,252,3,7,128,32,137,46,12,49,201,189,48,253,152,73,91,13,10,150,5,164,181,140,29,36,236,83,69,252,128,113,20,199,173,96,100,31,22,183,100,226,87,209,199,46,159,24,50,86,99,67,251,244,49,86,151,111,10,122,119,9,87,255,245,204,213,202,152,1,0,91,231,253,192,65,219,168,64,45,132,189,151,249,71,143,23,238,10,130,106,43,41,159,254,25,48,233,184,152,185,225,231,165,226,162,176,180,237,137,171,30,196,32,247,41,156,55,254,223,27,13,46,32,9,174,135,23,209,69,247,101,15,156,139,87,71,75,51,244,24,167,8,100,108,78,101,64,14,213,65,181,55,129,83,215,235,238,71,36,14,234,125,188,65,0,220,152,143,7,250,121,248,131,201,230,195,220,237,173,95,130,142,69,200,254,109,61,226,84,177,196,98,142,19,3,25,114,114,122,220,243,82,98,179,46,72,165,114,59,60,214,72,159,174,201,55,147,112,5,180,173,52,126,107,73,24,153,2,30,45,110,230,11,117,203,133,32,10,238,155,143,52,31,2,245,66,165,85,244,191,120,133,174,49,24,95,240,173,244,42,254,105,188,247,226,157,110,64,60,68,145,229,124,233,173,234,239,142,89,27,113,237,189,164,148,76,112,14,27,114,141,92,170,197,197,76,241,149,80,223,129,87,239,183,196,69,219,212,110,207,65,119,248,53,115,186,218,116,18,204,127,135,158,50,244,0,198,176,214,121,249,199,47,39,50,110,158,236,81,210,18,153,218,75,137,136,13,64,90,0,0];
+        const Q_FRAME2: &[u8] = &[131,217,27,214,27,77,155,80,138,169,109,147,47,19,209,231,165,72,98,247,121,94,216,71,62,164,172,144,96,162,188,190,120,153,127,214,2,171,141,184,253,109,193,170,54,78,153,138,101,47,1,175,27,140,102,29,213,77,128,171,65,109,152,130,88,237,94,186,206,250,51,95,252,234,78,82,163,197,22,0,19,36,233,22,208,28,5,28,99,109,113,15,90,147,154,232,255,232,230,167,143,222,12,218,185,51,127,132,218,197,22,229,104,8,132,92,9,73,51,38,19,131,96,125,143,240,54,3,225,235,248,69,231,115,179,36,251,16,70,8,24,205,103,129,164,149,13,36,64,139,53,240,72,45,56,43,13,18,211,167,47,94,45,41,230,159,202,213,125,5,3,184,20,140,12,53,240,37,230,68,236,126,180,209,148,205,72,217,198,56,80,152,174,0,10,241,109,206,164,96,187,117,219,163,165,42,170,121,166,119,84,139,97,24,116,232,66,63,75,196,97,43,183,141,139,26,42,168,82,254,18,234,237,16,4,104,63,253,69,175,230,23,99,135,95,68,200,226,235,43,150,154,68,235,109,38,69,214,198,226,115,225,228,32,34,0,3,171,102,59,184,26,55,200,70,192,100,35,1,143,209,140,228,37,66,169,210,21,146,203,157,93,24,205,42,231,121,182,19,36,255,29,101,142,25,170,34,117,76,142,171,131,216,245,255,62,255,79,159,155,191,220,238,249,61,224,0,0];
+        let first = legacy_plain();
+        let mut second = Vec::new();
+        for _ in 0..20 {
+            second.extend_from_slice(b"second quantum frame, models persist across blocks. ");
+        }
+        second.extend((0u8..=255).rev());
+        let compression = 2 | (2 << 4) | (18 << 8);
         let cab = build_cab(
-            &[(2 | (21 << 8), vec![cab_block(b"xxxx", 4)])],
-            &[("q.bin", 4, 0, 0), ("cont.bin", 4, 0xFFFD, 0)],
+            &[(
+                compression,
+                vec![
+                    cab_block(Q_FRAME1, first.len() as u16),
+                    cab_block(Q_FRAME2, second.len() as u16),
+                ],
+            )],
+            &[
+                ("q1.txt", first.len() as u32, 0, 0),
+                ("q2.txt", second.len() as u32, 0, first.len() as u32),
+                ("cont.bin", 4, 0xFFFD, 0),
+            ],
         );
         let path = temp_file("quantum.cab", &cab);
-        let err = copy_bytes(&path, Kind::Cab, 0).unwrap_err().to_string();
-        assert!(err.contains("Quantum"), "{err}");
-        let err = copy_bytes(&path, Kind::Cab, 1).unwrap_err().to_string();
+        assert_eq!(copy_bytes(&path, Kind::Cab, 0).unwrap(), first);
+        assert_eq!(copy_bytes(&path, Kind::Cab, 1).unwrap(), second);
+        let err = copy_bytes(&path, Kind::Cab, 2).unwrap_err().to_string();
         assert!(err.contains("continued"), "{err}");
+        // Invalid window exponent is a clear error.
+        let cab = build_cab(
+            &[(2 | (9 << 8), vec![cab_block(b"xxxx", 4)])],
+            &[("q.bin", 4, 0, 0)],
+        );
+        let path = temp_file("quantum-bad-window.cab", &cab);
+        let err = copy_bytes(&path, Kind::Cab, 0).unwrap_err().to_string();
+        assert!(err.contains("Quantum window"), "{err}");
     }
 
     // -- Deflate64 --
@@ -3751,7 +4679,7 @@ mod tests {
             10,
             crc16_lha_update(0, &spaces),
         ));
-        lzh.extend_from_slice(&lzh_level0(b"-lh1-", "old.txt", b"junk", 100, 0));
+        lzh.extend_from_slice(&lzh_level0(b"-lh8-", "old.txt", b"junk", 100, 0));
         lzh.push(0);
         let path = temp_file("test.lzh", &lzh);
         let entries = list(&path, Kind::Lzh).unwrap();
@@ -3760,7 +4688,42 @@ mod tests {
         assert_eq!(copy_bytes(&path, Kind::Lzh, 1).unwrap(), expected);
         assert_eq!(copy_bytes(&path, Kind::Lzh, 2).unwrap(), spaces);
         let err = copy_bytes(&path, Kind::Lzh, 3).unwrap_err().to_string();
-        assert!(err.contains("-lh1-"), "{err}");
+        assert!(err.contains("-lh8-"), "{err}");
+    }
+
+    #[test]
+    fn lzh_lh1_lh2_lh3_fixtures() {
+        // Compressed bytes generated from the format
+        // descriptions for legacy_plain(); each entry also
+        // carries the member CRC-16, so a wrong tree update,
+        // position table or escape handling fails loudly.
+        const LH1: &[u8] = &[239,0,255,192,49,121,184,53,159,143,143,207,219,239,5,190,189,250,111,99,0,123,235,80,30,254,207,247,18,235,245,133,87,243,102,230,167,187,235,91,121,74,106,115,176,229,221,77,222,24,79,12,35,140,40,12,34,24,70,48,152,97,56,194,3,8,12,32,48,136,194,67,9,12,36,48,152,193,198,14,48,113,131,140,28,96,227,7,24,126,70,24,204,110,59,31,144,200,228,178,121,76,174,91,47,152,204,230,179,121,204,238,123,63,160,208,232,180,122,77,46,155,79,168,212,234,181,110,107,117,218,253,134,199,101,179,218,109,118,219,125,198,230,143,119,188,182,180,177,224,112,120,92,62,39,23,141,199,228,114,121,92,190,101,255,59,159,208,232,244,186,125,78,175,91,175,216,236,246,187,125,206,238,14,255,131,195,226,241,249,60,190,111,63,163,211,234,245,251,42,212,141,248,82,153,93,219,212,77,166,227,107,3,206,231,150,18,224,196,87,175,87,234,151,21,106,189,146,203,102,179,208,40,52,42,29,178,219,68,162,209,168,246,171,93,194,227,134,195,222,47,54,11,13,106,183,88,172,223,175,245,10,143,10,255,208,172,239,171,124,203,14,234,243,200,195,237,174,60,75,94,202,143,192,162,235,173,187,203,78,170,199,184,189,233,177,59,75,174,139,21,133,194,84,175,151,122,141,66,177,90,188,97,240,215,27,133,174,213,71,163,81,104,150,219,101,166,199,98,189,222,167,51,139,173,210,119,58,154,221,38,115,42,157,74,121,55,155,91,237,213,26,132,254,125,89,172,86,235,82,138,125,134,193,59,157,81,232,212,90,36,246,121,57,156,97,112,224,97,129,134,70,25,24,100,97,145,134,70,20,177,134,43,120,5,219,128];
+        const LH2: &[u8] = &[22,57,55,56,225,5,221,228,48,41,43,37,39,61,218,217,44,250,226,7,246,209,15,239,156,215,131,88,203,123,25,142,125,92,68,197,185,59,24,45,195,115,126,207,149,162,220,24,93,112,88,85,224,176,189,192,97,79,1,133,77,174,28,78,47,27,143,200,228,242,185,124,206,111,59,159,208,232,244,186,125,78,175,91,175,216,236,246,187,125,206,239,123,191,224,240,248,188,115,121,124,222,127,71,167,213,235,246,123,125,222,255,135,198,255,231,244,210,208,205,252,126,127,95,191,231,247,253,255,0,1,2,3,4,219,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,220,46,48,50,52,54,56,58,60,62,64,66,68,70,73,143,21,57,70,2,173,125,60,76,54,29,62,66,28,30,115,51,60,125,44,185,44,158,99,83,105,181,200,100,118,219,124,70,39,77,167,215,107,245,90,188,86,47,121,189,225,112,248,98,155,208,44,88,134,175,253,175,12,211,254,177,33,27,127,182,68,19,107,242,204,100,242,90,141,246,142,251,124,208,102,184,26,221,103,15,133,189,222,98,241,90,189,86,191,93,167,196,226,54,251,108,142,67,107,180,204,230,50,121,45,142,195,83,168,223,104,244,87,251,245,246,249,165,210,104,116,25,188,214,3,91,131,193,97,112,152,188,86,175,85,175,215,105,244,216,155,221,235,35,144,188,222,51,57,140,158,75,27,140,206,231,49,120,172,62,26,255,126,190,223,48,56,12,46,19,143,6,37,227,149,176,225,163,109,92,184];
+        const LH3: &[u8] = &[1,58,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,241,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,96,164,234,230,232,164,130,164,64,216,202,206,194,198,242,64,216,208,99,226,3,50,241,1,153,144,56,186,176,183,58,58,182,144,49,176,177,52,183,50,186,16,58,50,185,186,23,16,127,248,12,63,252,6,31,254,3,15,255,1,135,255,128,195,254,218,96,0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,66,68,70,72,74,76,78,80,82,84,86,88,90,92,94,96,98,100,102,104,106,108,110,112,114,116,118,120,122,124,126,128,130,132,134,136,138,140,142,144,146,148,150,152,154,156,158,160,162,164,166,168,170,172,174,176,178,180,182,184,186,188,190,192,194,196,198,200,202,204,206,208,210,212,214,216,218,220,222,224,226,228,230,232,234,236,238,240,242,244,246,248,250,252,255,1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,43,45,47,49,51,53,55,57,59,61,63,65,67,69,71,73,75,77,79,81,83,85,87,89,91,93,95,97,99,101,103,105,107,109,111,113,115,117,119,121,123,125,127,129,131,133,135,137,139,141,143,145,147,149,151,153,155,157,159,161,163,165,167,169,171,173,175,177,179,181,183,185,187,189,191,193,195,196,226,241,184,252,142,79,43,151,204,230,243,185,253,14,143,75,167,212,234,245,186,253,142,207,107,183,220,238,247,187,254,15,15,255,130,9,127,249,70,14,140,45,45,132,32];
+        const LH3_P: &[u8] = &[1,58,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,239,123,222,247,189,241,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,99,24,198,49,140,98,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,164,234,230,232,164,130,164,64,216,202,206,194,198,242,64,216,208,99,226,0,25,151,136,0,102,100,14,46,172,45,206,142,173,164,12,108,44,77,45,204,174,132,14,140,174,110,133,196,31,254,0,24,127,248,0,97,255,224,1,135,255,128,6,31,254,0,24,127,219,64,96,0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,66,68,70,72,74,76,78,80,82,84,86,88,90,92,94,96,98,100,102,104,106,108,110,112,114,116,118,120,122,124,126,128,130,132,134,136,138,140,142,144,146,148,150,152,154,156,158,160,162,164,166,168,170,172,174,176,178,180,182,184,186,188,190,192,194,196,198,200,202,204,206,208,210,212,214,216,218,220,222,224,226,228,230,232,234,236,238,240,242,244,246,248,250,252,255,1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35,37,39,41,43,45,47,49,51,53,55,57,59,61,63,65,67,69,71,73,75,77,79,81,83,85,87,89,91,93,95,97,99,101,103,105,107,109,111,113,115,117,119,121,123,125,127,129,131,133,135,137,139,141,143,145,147,149,151,153,155,157,159,161,163,165,167,169,171,173,175,177,179,181,183,185,187,189,191,193,195,196,226,241,184,252,142,79,43,151,204,230,243,185,253,14,143,75,167,212,234,245,186,253,142,207,107,183,220,238,247,187,254,15,15,255,128,68,191,252,160,24,58,48,180,182,16,128];
+        let plain = legacy_plain();
+        let crc = crc16_lha_update(0, &plain);
+        let mut lzh = Vec::new();
+        for (method, name, comp) in [
+            (b"-lh1-", "lh1.txt", LH1),
+            (b"-lh2-", "lh2.txt", LH2),
+            (b"-lh3-", "lh3.txt", LH3),
+            (b"-lh3-", "lh3p.txt", LH3_P),
+        ] {
+            lzh.extend_from_slice(&lzh_level0(
+                method,
+                name,
+                comp,
+                plain.len() as u32,
+                crc,
+            ));
+        }
+        lzh.push(0);
+        let path = temp_file("old-methods.lzh", &lzh);
+        for index in 0..4 {
+            assert_eq!(copy_bytes(&path, Kind::Lzh, index).unwrap(), plain, "entry {index}");
+        }
+        assert_eq!(test_all(&path, Kind::Lzh).unwrap(), 4);
     }
 
     #[test]

@@ -92,8 +92,8 @@ the product.
   import/export) are present with exact captions and report status;
   they do not fake success.
 - Legacy unpack-only formats (CAB, ARJ, LZH, UUE, .Z, ISO) open
-  for list/extract/test; mutation is refused. Remaining decoder
-  gaps: CAB Quantum, LZH -lh1-/-lh2-/-lh3- (clear errors).
+  for list/extract/test; mutation is refused. CAB Quantum and
+  LZH -lh1-/-lh2-/-lh3- decode as of 10.8.17.
 - Visual verification: CI screenshots (light + dark, every dialog,
   Explorer context menu) on every build, plus manual review of the
   captures before release.
