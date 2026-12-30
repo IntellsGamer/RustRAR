@@ -1302,14 +1302,15 @@ impl Drop for PasswordGuard {
     }
 }
 
-const DICTIONARY_LABELS: [&str; 15] = [
+const DICTIONARY_LABELS: [&str; 21] = [
     "64 KB", "128 KB", "256 KB", "512 KB", "1 MB", "2 MB", "4 MB", "8 MB",
     "16 MB", "32 MB", "64 MB", "128 MB", "256 MB", "512 MB", "1 GB",
+    "2 GB", "4 GB", "8 GB", "16 GB", "32 GB", "64 GB",
 ];
-const DICTIONARY_BYTES: [u64; 15] = [
+const DICTIONARY_BYTES: [u64; 21] = [
     64 << 10, 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20,
     8 << 20, 16 << 20, 32 << 20, 64 << 20, 128 << 20, 256 << 20, 512 << 20,
-    1 << 30,
+    1 << 30, 2 << 30, 4 << 30, 8 << 30, 16 << 30, 32 << 30, 64 << 30,
 ];
 fn dictionary_level(index: usize) -> i64 {
     match index {
@@ -16584,7 +16585,7 @@ fn define_dictionary_dialog(owner: HWND) {
     let mut initial = DlgResult::default();
     initial.combo.insert(101, dictionary_index());
     if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
-        let dict = result.combo_sel(101).min(14);
+        let dict = result.combo_sel(101).min(20);
         extra_set(&[
             ("dictionary", &dict.to_string()),
             ("dictionary_bytes", &DICTIONARY_BYTES[dict].to_string()),

@@ -104,7 +104,7 @@ pub(crate) const HELP_TOPICS: &[(&str, &str, &str)] = &[
     ("Converting archives", "convert format sfx self extracting exe", "Convert archives (Alt+Q) changes format or options. Convert to SFX (Alt+X) makes a self-extracting archive."),
     ("Volumes", "split volumes parts size multivolume part rar zip", "Split to volumes by size in the Add dialog. Extraction asks for the next volume when needed; -v sets the size on the command line."),
     ("Solid archives", "solid stream smaller similar random access", "Solid archiving treats files as one stream: smaller archives, slower random access. Best for many similar files."),
-    ("Dictionary size", "dictionary window md memory match distance", "Larger dictionaries find matches further back. -md sets the size (128 KB to 1 GB used; larger requests declare the cap). Extraction can refuse oversized dictionaries with -mdx."),
+    ("Dictionary size", "dictionary window md memory match distance", "Larger dictionaries find matches further back. -md sets the size (128 KB to 64 GB declared). Extraction can refuse oversized dictionaries with -mdx."),
     ("Compression levels", "store fastest fast normal good best level method ratio", "Store, Fastest, Fast, Normal, Good, Best. Normal is the default. Higher levels search harder for matches."),
     ("Profiles", "profile preset save settings context menu default", "Compression profiles remember Add dialog settings. A profile can also appear in the Explorer context menu."),
     ("Context menus", "explorer right click cascade shell integration menu", "Settings > Integration chooses cascaded or flat Explorer menus and which items appear. Test and Convert are off by default. Single archives show extraction items; groups also show archiving items."),
@@ -752,7 +752,7 @@ fn usage() {
         ("oc", "Set NTFS Compressed attribute"),
         ("oh", "Save hard links as links instead of files (TAR/RAR)"),
         ("os", "Save NTFS alternate data streams (Windows, ZIP/RAR)"),
-        ("ow", "Save/restore file owner and group (Unix uid/gid, ZIP/TAR)"),
+        ("ow", "Save/restore file owner and group (Unix uid/gid, ZIP/TAR/RAR)"),
         ("ol[a|-]", "Process symbolic links as links [absolute paths|skip links]"),
         ("op<path>", "Set output path for extracted files"),
         ("or", "Rename files automatically"),
@@ -2262,11 +2262,19 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
                 && e.path()
                     .file_stem()
                     .is_some_and(|s| s.to_string_lossy().to_lowercase() == stem_lower);
-            let recovery = native
-                && lower.strip_prefix(&stem_lower).is_some_and(|rest| {
-                    rest.strip_suffix(".rev")
-                        .is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()))
-                });
+            // Recovery volumes in every naming this writer emits:
+            // RAR5 `stem.partN.rev`, generic `stem[N].rev`. The
+            // partN form was missed, so recreating a set left
+            // stale .rev files that no longer matched the new
+            // volumes (and rc could rebuild from wrong parity).
+            let recovery = lower.strip_prefix(&stem_lower).is_some_and(|rest| {
+                rest.strip_suffix(".rev").is_some_and(|d| {
+                    d.bytes().all(|b| b.is_ascii_digit())
+                        || d.strip_prefix(".part").is_some_and(|n| {
+                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+            });
             if byte_split || native_part || old_part || recovery {
                 out.push(e.path());
             }
@@ -9077,8 +9085,8 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         #[cfg(not(unix))]
         return Err(bad("-ow saves the Unix owner/group (uid/gid) and is not available on this platform"));
         #[cfg(unix)]
-        if !is_zip && !is_tar_name(&name) {
-            return Err(bad("-ow owner/group is only supported for ZIP and TAR archives (7z/RAR have no uid/gid field in this writer)"));
+        if !is_zip && !is_tar_name(&name) && !is_rar {
+            return Err(bad("-ow owner/group is only supported for ZIP, TAR and RAR archives (7z has no uid/gid field in this writer)"));
         }
     }
     if env::var("RUSTAR_TK").is_ok_and(|v| v == "1")
@@ -12153,8 +12161,8 @@ fn list_entry_infos_inner(
                         mtime: e.mtime,
                         ctime: e.ctime,
                         atime: e.atime,
-                        uid: None,
-                        gid: None,
+                        uid: e.uid,
+                        gid: e.gid,
                     });
                 }
             } else {
@@ -12475,6 +12483,10 @@ trait NativeEntry: Clone + Send {
     fn blake2sp(&self) -> Option<[u8; 32]> {
         None
     }
+    /// Stored Unix owner/group (-ow), when the format carries it.
+    fn owner(&self) -> (Option<u32>, Option<u32>) {
+        (None, None)
+    }
 }
 
 trait NativeArchive {
@@ -12500,6 +12512,7 @@ impl NativeEntry for rar5_decode::Entry {
     fn packed_size(&self) -> u64 { self.packed_size }
     fn data_crc32(&self) -> Option<u32> { self.data_crc32 }
     fn blake2sp(&self) -> Option<[u8; 32]> { self.blake2sp }
+    fn owner(&self) -> (Option<u32>, Option<u32>) { (self.uid, self.gid) }
 }
 
 impl NativeArchive for rar5_decode::Archive {
@@ -12593,8 +12606,8 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
             mtime,
             ctime,
             atime,
-            uid: None,
-            gid: None,
+            uid: e.owner().0,
+            gid: e.owner().1,
         });
     }
     Ok(out)
@@ -20323,6 +20336,168 @@ fn rar_get_comment(path: &Path) -> io::Result<Option<String>> {
     Ok(None)
 }
 
+fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    use aes::cipher::{BlockDecrypt, KeyInit};
+    let cipher = aes::Aes256::new_from_slice(key).unwrap();
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for chunk in data.chunks_exact(16) {
+        let mut ga = aes::cipher::generic_array::GenericArray::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut ga);
+        for i in 0..16 {
+            out.push(ga[i] ^ prev[i]);
+        }
+        prev.copy_from_slice(chunk);
+    }
+    out
+}
+
+/// Decrypt the headers of a header-encrypted (-hp) RAR5 archive
+/// into `out_file`, producing the plain-header form. CMT/QO
+/// service blocks are dropped (their data is encrypted; the
+/// comment is replaced by the caller and quick-open locators do
+/// not survive re-encryption). File data areas are copied as-is.
+/// Inverse of `encrypt_rar5_headers`.
+fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<()> {
+    let pw = password().ok_or_else(|| {
+        bad_password("headers are encrypted; setting a comment needs the password (-p<password>)")
+    })?;
+    let mut src = File::open(path)?;
+    let file_len = src.metadata()?.len();
+    let mut sig = [0u8; 8];
+    src.read_exact(&mut sig)?;
+    if &sig != b"Rar!\x1a\x07\x01\x00" {
+        return Err(bad("not a RAR5 archive"));
+    }
+    // Encryption header (type 4) is stored plain.
+    let mut prefix = [0u8; 14];
+    read_exact_at(&mut src, 8, &mut prefix)?;
+    let mut p = 4usize;
+    let hsize = read_vint(&prefix, &mut p)
+        .ok_or_else(|| bad("corrupt RAR5 encryption header"))? as usize;
+    if hsize > 1024 {
+        return Err(bad("corrupt RAR5 encryption header"));
+    }
+    let mut header = vec![0u8; hsize];
+    read_exact_at(&mut src, 8 + p as u64, &mut header)?;
+    let mut hp = 0usize;
+    let htype = read_vint(&header, &mut hp).unwrap_or(0);
+    let hflags = read_vint(&header, &mut hp).unwrap_or(0);
+    if hflags & 0x0001 != 0 {
+        read_vint(&header, &mut hp);
+    }
+    if hflags & 0x0002 != 0 {
+        read_vint(&header, &mut hp);
+    }
+    if htype != 4 {
+        return Err(bad("archive headers are not encrypted"));
+    }
+    let body = &header[hp..];
+    let mut bp = 0usize;
+    let _version = read_vint(body, &mut bp)
+        .ok_or_else(|| bad("corrupt RAR5 encryption header"))?;
+    let flags = read_vint(body, &mut bp)
+        .ok_or_else(|| bad("corrupt RAR5 encryption header"))?;
+    let kdf = *body.get(bp).ok_or_else(|| bad("corrupt RAR5 encryption header"))?;
+    bp += 1;
+    let salt: [u8; 16] = body
+        .get(bp..bp + 16)
+        .ok_or_else(|| bad("corrupt RAR5 encryption header"))?
+        .try_into()
+        .unwrap();
+    bp += 16;
+    let (key, _hash_key, check) = rar5_keys(&pw, &salt, kdf);
+    if flags & 0x0001 != 0 {
+        let stored: [u8; 12] = body
+            .get(bp..bp + 12)
+            .ok_or_else(|| bad("corrupt RAR5 encryption header"))?
+            .try_into()
+            .unwrap();
+        if stored != check {
+            return Err(bad_password("wrong password for header-encrypted archive"));
+        }
+    }
+    let mut out = io::BufWriter::new(out_file);
+    out.write_all(&sig)?;
+    let mut pos = 8 + p as u64 + hsize as u64;
+    loop {
+        if pos + 32 > file_len {
+            return Err(bad("truncated header-encrypted archive"));
+        }
+        let mut iv = [0u8; 16];
+        read_exact_at(&mut src, pos, &mut iv)?;
+        let mut first_cipher = [0u8; 16];
+        read_exact_at(&mut src, pos + 16, &mut first_cipher)?;
+        let first = aes256_cbc_decrypt(&key, &iv, &first_cipher);
+        let mut vp = 4usize;
+        let hsize = read_vint(&first, &mut vp)
+            .ok_or_else(|| bad("corrupt encrypted header (wrong password?)"))?;
+        if hsize > 2 * 1024 * 1024 {
+            return Err(bad("corrupt encrypted header (wrong password?)"));
+        }
+        let plain_len = vp as u64 + hsize;
+        let cipher_len = plain_len.div_ceil(16) * 16;
+        if pos + 16 + cipher_len > file_len {
+            return Err(bad("truncated header-encrypted archive"));
+        }
+        let mut cipher = vec![0u8; cipher_len as usize];
+        read_exact_at(&mut src, pos + 16, &mut cipher)?;
+        let plain = aes256_cbc_decrypt(&key, &iv, &cipher);
+        let plain = &plain[..plain_len as usize];
+        let stored_crc = u32::from_le_bytes(plain[..4].try_into().unwrap());
+        if crc32(&plain[4..]) != stored_crc {
+            return Err(bad_password("wrong password for header-encrypted archive"));
+        }
+        let header = &plain[vp..];
+        let mut hp = 0usize;
+        let htype = read_vint(header, &mut hp).unwrap_or(0);
+        let hflags = read_vint(header, &mut hp).unwrap_or(0);
+        let extra_size = if hflags & 0x0001 != 0 {
+            read_vint(header, &mut hp).unwrap_or(0) as usize
+        } else {
+            0
+        };
+        let data_size = if hflags & 0x0002 != 0 {
+            read_vint(header, &mut hp).unwrap_or(0)
+        } else {
+            0
+        };
+        let data_off = pos + 16 + cipher_len;
+        if data_off + data_size > file_len {
+            return Err(bad("truncated header-encrypted archive"));
+        }
+        let body_end = header.len().saturating_sub(extra_size);
+        let block = RarBlockInfo {
+            htype,
+            hflags,
+            extra: header[body_end..].to_vec(),
+            data_size,
+            body: header[hp..body_end].to_vec(),
+            data_off,
+        };
+        let name = if htype == 3 { rar_block_name(&block) } else { None };
+        let drop_service = matches!(name.as_deref(), Some("CMT") | Some("QO"));
+        if htype == 5 {
+            let mut ep = 0usize;
+            let end_flags = read_vint(&block.body, &mut ep).unwrap_or(0);
+            if end_flags & 0x0001 != 0 {
+                return Err(bad(
+                    "setting a comment on a header-encrypted volume set is not supported",
+                ));
+            }
+            out.write_all(plain)?;
+            copy_range(&mut src, data_off, file_len - data_off, &mut out)?;
+            break;
+        }
+        if !drop_service {
+            out.write_all(plain)?;
+            copy_range(&mut src, data_off, data_size, &mut out)?;
+        }
+        pos = data_off + data_size;
+    }
+    out.flush()
+}
+
 /// Insert/replace the CMT service header before the end header.
 /// Any trailing recovery trailer after the end header is preserved.
 fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
@@ -20336,7 +20511,31 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
     // splice would shift blocks and invalidate both; rebuild so
     // they are regenerated over the new bytes.
     let service = rar5_service::service_info(path);
-    if service.is_rar5 && (service.qo_present || service.rr_percent.is_some()) {
+    if service.is_rar5 && service.header_encrypted {
+        // Plain CMT splice into encrypted headers would corrupt
+        // the archive and leak the comment. Decrypt headers to a
+        // private temp, set the comment there, re-encrypt.
+        let (tmp, tmp_file) = sibling_temp_file(path)?;
+        let result = (|| -> io::Result<()> {
+            decrypt_rar5_headers(path, tmp_file)?;
+            rar_set_comment(&tmp, text)?;
+            let prev_hp = env::var("RUSTAR_HP").ok();
+            env::set_var("RUSTAR_HP", "1");
+            let encrypted = encrypt_rar5_headers(&tmp);
+            match prev_hp {
+                Some(v) => env::set_var("RUSTAR_HP", v),
+                None => env::remove_var("RUSTAR_HP"),
+            }
+            encrypted
+        })();
+        return match result {
+            Ok(()) => fs::rename(&tmp, path).map_err(io::Error::from),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        };
+    } else if service.is_rar5 && (service.qo_present || service.rr_percent.is_some()) {
         rar5_service::rebuild(
             path,
             &rar5_service::ServicePlan {
@@ -21370,6 +21569,17 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
                 redir.extend_from_slice(target.as_bytes());
                 write_vint(&mut extra, redir.len() as u64);
                 extra.extend_from_slice(&redir);
+            }
+            // -ow: owner record (type 6) with uid/gid, matching
+            // ZIP 0x7875 / TAR header parity for RAR.
+            if ow_active() {
+                let mut owner = Vec::new();
+                write_vint(&mut owner, 6); // record type: owner
+                write_vint(&mut owner, 0x04 | 0x08); // uid + gid present
+                write_vint(&mut owner, entry.uid as u64);
+                write_vint(&mut owner, entry.gid as u64);
+                write_vint(&mut extra, owner.len() as u64);
+                extra.extend_from_slice(&owner);
             }
 
             if entry.link_target.is_some() || entry.hard_link.is_some() {
@@ -24154,6 +24364,10 @@ mod tests {
             create_archive(&ow_tar, &[ow_file.to_string_lossy().into_owned()]).unwrap();
             let infos = list_entry_infos(&ow_tar).unwrap();
             assert_eq!((infos[0].uid, infos[0].gid), (Some(my_uid), Some(my_gid)));
+            let ow_rar = dir.join("ow.rar");
+            create_archive(&ow_rar, &[ow_file.to_string_lossy().into_owned()]).unwrap();
+            let infos = list_entry_infos(&ow_rar).unwrap();
+            assert_eq!((infos[0].uid, infos[0].gid), (Some(my_uid), Some(my_gid)), "RAR owner record");
             let ow_out = dir.join("ow-out");
             finish_extract(&ow_zip, ow_out.clone(), true, &[]).unwrap();
             assert!(ow_out.join("مالک.txt").is_file());
@@ -24194,6 +24408,62 @@ mod tests {
         assert!(rv_count("500%", 100).is_err()); // 500 > 100 cap
         assert!(rv_count("%", 3).is_err());
         assert!(rv_count("x", 3).is_err());
+    }
+
+    #[test]
+    fn hp_comment_stale_rev_and_big_dictionary() {
+        let dir = unique_temp_dir("rustrar-hp-comment-test").unwrap();
+        let file = dir.join("a.txt");
+        fs::write(&file, "hello header encryption\n".repeat(50)).unwrap();
+        let input = vec![file.to_string_lossy().into_owned()];
+        // Stale recovery volumes in every naming are part of the set.
+        for name in ["vol.part1.rar", "vol.part1.rev", "vol.part2.rev", "vol.rev", "vol1.rev"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found: Vec<String> = existing_volume_files(&dir.join("vol.rar"))
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        for name in ["vol.part1.rev", "vol.part2.rev", "vol.rev", "vol1.rev"] {
+            assert!(found.iter().any(|f| f == name), "stale {name} not in {found:?}");
+        }
+        // Dictionary past 4 GiB declares itself (code 16 = 8 GiB).
+        env::set_var("RUSTAR_DICT", (8u64 << 30).to_string());
+        let arc = dir.join("bigdict.rar");
+        create_archive(&arc, &input).unwrap();
+        env::remove_var("RUSTAR_DICT");
+        let infos = list_entry_infos(&arc).unwrap();
+        assert_eq!(infos.len(), 1);
+        let archive = rar5_decode::Archive::open(&arc).unwrap();
+        let mut archive = archive;
+        let entry = archive.next_entry().unwrap().unwrap();
+        assert_eq!(entry.dictionary_size, 8u64 << 30);
+        // Comment on a header-encrypted archive: decrypt, set,
+        // re-encrypt; comment must not leak in plain bytes and
+        // must read back with the password.
+        set_password(Some("hp-comment-pw".to_string()));
+        env::set_var("RUSTAR_HP", "1");
+        let hp = dir.join("hp.rar");
+        create_archive(&hp, &input).unwrap();
+        env::remove_var("RUSTAR_HP");
+        assert!(rar5_service::service_info(&hp).header_encrypted);
+        rar_set_comment(&hp, "secret comment text").unwrap();
+        assert!(rar5_service::service_info(&hp).header_encrypted);
+        let raw = fs::read(&hp).unwrap();
+        assert!(
+            !raw.windows(6).any(|w| w == b"secret"),
+            "comment leaked into header-encrypted archive bytes"
+        );
+        assert_eq!(rar_get_comment(&hp).unwrap().as_deref(), Some("secret comment text"));
+        let infos = list_entry_infos(&hp).unwrap();
+        assert_eq!(infos.len(), 1);
+        // Wrong password refuses and leaves the archive untouched.
+        let before = fs::read(&hp).unwrap();
+        set_password(Some("wrong".to_string()));
+        assert!(rar_set_comment(&hp, "nope").is_err());
+        assert_eq!(fs::read(&hp).unwrap(), before);
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

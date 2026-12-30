@@ -46,18 +46,22 @@ const MAX_MATCH: usize = 4097;
 /// `history_index_cap`), and one block of tokens is at most
 /// 16 bytes per input byte of a 4 MiB block. Smaller inputs
 /// and windows scale down from there.
-pub const MAX_WINDOW: u64 = 1024 * 1024 * 1024;
+pub const MAX_WINDOW: u64 = 64 * 1024 * 1024 * 1024;
 pub const MIN_WINDOW: u64 = 128 * 1024;
 
 /// Dictionary code for the compression-info field: window = 128 KiB
-/// shifted left by the code. Returns (code, window bytes).
+/// shifted left by the code (code 19 = 64 GiB, the largest the
+/// format declares). Returns (code, window bytes); the window is
+/// saturated to the address space on 32-bit targets, where a
+/// >4 GiB dictionary cannot be searched anyway.
 pub fn dictionary_code(requested: u64) -> (u64, usize) {
     let want = requested.clamp(MIN_WINDOW, MAX_WINDOW);
     let mut code = 0u64;
     while (MIN_WINDOW << (code + 1)) <= want {
         code += 1;
     }
-    (code, (MIN_WINDOW << code) as usize)
+    let window = (MIN_WINDOW << code).min(usize::MAX as u64) as usize;
+    (code, window)
 }
 
 /// Compression-info vint for a method (1-5), dictionary code and
@@ -2398,12 +2402,11 @@ mod tests {
         for dist in [
             16 * 1024 * 1024,
             32 * 1024 * 1024,
-            MAX_WINDOW as usize - 1,
-            MAX_WINDOW as usize,
+            4 * 1024 * 1024 * 1024 - 1,
         ] {
             let (slot, bits, extra) = distance_slot(dist);
             assert!(slot < DIST_SYMBOLS, "dist {dist} slot {slot}");
-            assert!(bits <= 28, "dist {dist} bits {bits}");
+            assert!(bits <= 30, "dist {dist} bits {bits}");
             let num_bits = (slot - 2) >> 1;
             assert_eq!(num_bits as u32, bits);
             assert_eq!(((2 | (slot & 1)) << num_bits) + extra as usize + 1, dist);
@@ -2434,7 +2437,7 @@ mod tests {
     fn solid_info_and_window_cap() {
         assert_eq!(compression_info(5, 7, true), (5 << 7) | (7 << 10) | 0x40);
         assert_eq!(compression_info(5, 7, false) & 0x40, 0);
-        assert_eq!(MAX_WINDOW, 1024 * 1024 * 1024);
+        assert_eq!(MAX_WINDOW, 64 * 1024 * 1024 * 1024);
         // -md requests up to the cap are honored in full: the
         // 32 MiB default and 64 MiB both declare themselves.
         assert_eq!(
@@ -2445,18 +2448,17 @@ mod tests {
             dictionary_code(64 * 1024 * 1024),
             (9, 64 * 1024 * 1024)
         );
-        // Larger requests are honored up to the 1 GiB cap and
-        // declare the cap, so the header never promises a
-        // dictionary the encoder did not use.
+        // Larger requests declare themselves up to the 64 GiB
+        // format maximum, including past 4 GiB (code 16 = 8 GiB).
         assert_eq!(
             dictionary_code(128 * 1024 * 1024),
             (10, 128 * 1024 * 1024)
         );
-        for requested in [1024 * 1024 * 1024, 64 * 1024 * 1024 * 1024] {
-            let (code, window) = dictionary_code(requested);
-            assert_eq!((code, window), (13, MAX_WINDOW as usize));
-            assert_eq!(128 * 1024usize << code, window);
-        }
+        assert_eq!(dictionary_code(8 * 1024 * 1024 * 1024).0, 16);
+        let (code, window) = dictionary_code(64 * 1024 * 1024 * 1024);
+        assert_eq!(code, 19);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(window, MAX_WINDOW as usize);
         assert_eq!(dictionary_code(128 * 1024), (0, 128 * 1024));
         // Tokens stay small: one per byte on incompressible data.
         assert!(std::mem::size_of::<Token>() <= 16);

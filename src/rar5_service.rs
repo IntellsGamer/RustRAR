@@ -971,6 +971,8 @@ pub struct QoEntry {
     pub hard_link: bool,
     pub ctime: i64,
     pub atime: i64,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
 }
 
 /// Decode one cached file header block into a listing entry.
@@ -1027,6 +1029,8 @@ fn decode_cached_header(header: &[u8]) -> Option<Option<QoEntry>> {
         hard_link: false,
         ctime: 0,
         atime: 0,
+        uid: None,
+        gid: None,
     };
     for (rec_type, rec_body) in extra_records(extra) {
         let mut rp = 0usize;
@@ -1086,6 +1090,30 @@ fn decode_cached_header(header: &[u8]) -> Option<Option<QoEntry>> {
                     if let Some(bytes) = rec_body.get(rp..rp + len as usize) {
                         entry.link_target = Some(crate::decode_raw_name(bytes));
                         entry.hard_link = redir_type == 4;
+                    }
+                }
+            }
+            6 => {
+                // Owner record: flags, optional names, uid/gid.
+                if let Some(flags) = vint(rec_body, &mut rp) {
+                    let mut ok = true;
+                    for bit in [0x01u64, 0x02] {
+                        if flags & bit != 0 {
+                            match vint(rec_body, &mut rp) {
+                                Some(len) if rp + len as usize <= rec_body.len() => {
+                                    rp += len as usize;
+                                }
+                                _ => ok = false,
+                            }
+                        }
+                    }
+                    if ok && flags & 0x04 != 0 {
+                        entry.uid = vint(rec_body, &mut rp)
+                            .and_then(|v| u32::try_from(v).ok());
+                    }
+                    if ok && flags & 0x08 != 0 {
+                        entry.gid = vint(rec_body, &mut rp)
+                            .and_then(|v| u32::try_from(v).ok());
                     }
                 }
             }

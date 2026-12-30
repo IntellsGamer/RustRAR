@@ -732,6 +732,9 @@ pub struct Entry {
     /// Redirection extra record (type 5), when present: the
     /// entry is a link or file copy, not stored data.
     pub redirection: Option<Redirection>,
+    /// Owner record (type 6) Unix uid/gid, when present (-ow).
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
     /// Compression method 0 (store) .. 5.
     pub method: u64,
     pub solid: bool,
@@ -1998,7 +2001,8 @@ impl Archive {
         // Declared dictionary bounds the retained window; the
         // window itself only grows with bytes actually decoded,
         // so a forged 1 GiB dictionary allocates nothing upfront.
-        self.state.window_cap = (entry.dictionary_size as usize).max(128 * 1024);
+        self.state.window_cap =
+            (entry.dictionary_size.min(usize::MAX as u64) as usize).max(128 * 1024);
         // Resolve encryption before producing any plaintext: a
         // wrong password fails on the check value here, so no
         // partial plaintext is ever written for it.
@@ -3381,7 +3385,11 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
         return Err(corrupt(&format!("unknown compression method {method}")));
     }
     let dict_code = comp_info >> 10;
-    if dict_code > 13 {
+    // Code 19 declares 64 GiB (128 KiB << 19), the largest
+    // dictionary current archives carry; codes past that are
+    // corrupt. The retained window grows only with decoded
+    // output, so a huge declared dictionary allocates nothing.
+    if dict_code > 19 {
         return Err(corrupt("dictionary size code too large"));
     }
 
@@ -3392,6 +3400,8 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
     let mut extra_mtime: Option<u32> = None;
     let mut ctime: i64 = 0;
     let mut atime: i64 = 0;
+    let mut uid: Option<u32> = None;
+    let mut gid: Option<u32> = None;
     let extra = &block.extra;
     let mut ep = 0usize;
     while ep < extra.len() {
@@ -3529,6 +3539,41 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
                     target: String::from_utf8_lossy(bytes).into_owned(),
                 });
             }
+            // Owner record: flags vint (bit0 user name, bit1
+            // group name, bit2 uid, bit3 gid), then each present
+            // field in that order; names are length vint + bytes,
+            // ids are vints. Names are not needed for restore.
+            6 => {
+                let flags = read_vint(extra, &mut rp)
+                    .ok_or_else(|| corrupt("owner record flags"))?;
+                for bit in [0x01u64, 0x02] {
+                    if flags & bit != 0 {
+                        let len = read_vint(extra, &mut rp)
+                            .ok_or_else(|| corrupt("owner record name length"))?
+                            as usize;
+                        rp = rp
+                            .checked_add(len)
+                            .filter(|&e| e <= rec_end)
+                            .ok_or_else(|| corrupt("owner record name overruns"))?;
+                    }
+                }
+                if flags & 0x04 != 0 {
+                    uid = Some(
+                        read_vint(extra, &mut rp)
+                            .ok_or_else(|| corrupt("owner record uid"))?
+                            .try_into()
+                            .map_err(|_| corrupt("owner record uid too large"))?,
+                    );
+                }
+                if flags & 0x08 != 0 {
+                    gid = Some(
+                        read_vint(extra, &mut rp)
+                            .ok_or_else(|| corrupt("owner record gid"))?
+                            .try_into()
+                            .map_err(|_| corrupt("owner record gid too large"))?,
+                    );
+                }
+            }
             _ => {}
         }
         ep = rec_end;
@@ -3548,6 +3593,8 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
         data_crc32,
         blake2sp,
         redirection,
+        uid,
+        gid,
         method,
         solid: comp_info & 0x40 != 0,
         dictionary_size: 128 * 1024u64 << dict_code,

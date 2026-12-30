@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.26-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.27-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.26 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.27 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.26-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.26/RustRAR-10.8.26-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.26-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.26/RustRAR-10.8.26-Portable.zip) |
-| **Source** | [RustRAR-10.8.26-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.26/RustRAR-10.8.26-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.27-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.27/RustRAR-10.8.27-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.27-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.27/RustRAR-10.8.27-Portable.zip) |
+| **Source** | [RustRAR-10.8.27-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.27/RustRAR-10.8.27-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,28 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.27
+
+- **Stale recovery volumes are cleaned up with the set.**
+  Recreating or shrinking a volume set now also removes old
+  `.rev` recovery volumes in every naming (`stem.partN.rev`
+  and `stem[N].rev`), so repair can never rebuild from parity
+  that belongs to a previous set.
+- **Comments work on header-encrypted archives.** Setting a
+  comment on an `-hp` archive decrypts the headers, applies
+  the comment and re-encrypts, instead of splicing a plain
+  comment block into encrypted headers. A wrong password
+  refuses and leaves the archive untouched.
+- **Owner/group parity for RAR.** `-ow` now saves and
+  restores Unix uid/gid in RAR archives (owner extra record),
+  matching ZIP and TAR; listing and quick-open report the
+  stored ids.
+- **Dictionaries past 4 GiB.** `-md` sizes up to 64 GiB are
+  declared in the archive header and the Add dialog offers
+  them; archives declaring dictionaries up to 64 GiB open and
+  extract, with the retained window growing only with decoded
+  output.
 
 ## What's new in 10.8.26
 
@@ -755,4 +777,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.26.
+Version 10.8.27.

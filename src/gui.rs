@@ -105,14 +105,15 @@ const DARK_TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(0xC8, 0xC8, 0xC8);
 /// does not read RUSTAR_DICTIONARY yet, so the GUI persists the choice,
 /// exports it in the operation environment, and maps it to a level
 /// preset (larger dictionary = slower, stronger compression).
-const DICTIONARY_LABELS: [&str; 15] = [
+const DICTIONARY_LABELS: [&str; 21] = [
     "64 KB", "128 KB", "256 KB", "512 KB", "1 MB", "2 MB", "4 MB", "8 MB",
     "16 MB", "32 MB", "64 MB", "128 MB", "256 MB", "512 MB", "1 GB",
+    "2 GB", "4 GB", "8 GB", "16 GB", "32 GB", "64 GB",
 ];
-const DICTIONARY_BYTES: [u64; 15] = [
+const DICTIONARY_BYTES: [u64; 21] = [
     64 << 10, 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20,
     8 << 20, 16 << 20, 32 << 20, 64 << 20, 128 << 20, 256 << 20, 512 << 20,
-    1 << 30,
+    1 << 30, 2 << 30, 4 << 30, 8 << 30, 16 << 30, 32 << 30, 64 << 30,
 ];
 fn dictionary_level(index: usize) -> i64 {
     match index {
@@ -1266,7 +1267,7 @@ impl Default for App {
             wizard_confirm_overwrite: false,
             add_confirm_overwrite: false,
             reuse_password: flag("reuse_password"),
-            dictionary: get("dictionary").parse().unwrap_or(9usize).min(14),
+            dictionary: get("dictionary").parse().unwrap_or(9usize).min(20),
             estimate_first: flag("estimate_first"),
             reuse_viewer: flag("reuse_viewer"),
             cascaded_menus: get("cascaded_menus") != "0",
@@ -1359,7 +1360,7 @@ impl App {
             ("dictionary", &self.dictionary.to_string()),
             (
                 "dictionary_bytes",
-                &DICTIONARY_BYTES[self.dictionary.min(14)].to_string(),
+                &DICTIONARY_BYTES[self.dictionary.min(20)].to_string(),
             ),
             ("estimate_first", flag(self.estimate_first)),
             ("reuse_viewer", flag(self.reuse_viewer)),
@@ -1432,7 +1433,7 @@ impl App {
             ("RUSTAR_OVERWRITE", Some(self.overwrite_mode.clone())),
             (
                 "RUSTAR_DICTIONARY",
-                Some(DICTIONARY_BYTES[self.dictionary.min(14)].to_string()),
+                Some(DICTIONARY_BYTES[self.dictionary.min(20)].to_string()),
             ),
             ("RUSTAR_NAME_ENCODING", Some(self.encoding.clone())),
             ("RUSTAR_FORCE", None),
@@ -2467,7 +2468,7 @@ impl App {
             has_password: !self.password.is_empty(),
             default_profile: stored.default_profile,
             default_format: crate::ADD_FORMATS[self.default_format.min(7)].2.to_string(),
-            dictionary: DICTIONARY_BYTES[self.dictionary.min(14)],
+            dictionary: DICTIONARY_BYTES[self.dictionary.min(20)],
             threads: stored.threads,
             update_mode: self.add_update_mode.min(3),
         }
