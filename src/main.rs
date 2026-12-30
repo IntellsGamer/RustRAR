@@ -16766,8 +16766,8 @@ fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<(usize, usi
             }
             s += rr.rec_sectors;
         }
-        let bad = &bad_by_group[group as usize];
-        if bad.is_empty() {
+        let bad_sectors = &bad_by_group[group as usize];
+        if bad_sectors.is_empty() {
             if residual != [0u8; 512] {
                 // Parity damaged, data intact: regenerate it.
                 let mut fresh = [0u8; 512];
@@ -16787,7 +16787,7 @@ fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<(usize, usi
         if residual == [0u8; 512] {
             // Parity is consistent with the data as it stands;
             // the CRC table entries are the damaged part.
-            for &s in bad {
+            for &s in bad_sectors {
                 let sector = read_sector(&mut f, s)?;
                 patches.push((
                     rr.data_start + 2 * s,
@@ -16797,13 +16797,13 @@ fn repair_rar4_rr_file(path: &Path, out: &Path) -> io::Result<Option<(usize, usi
             }
             continue;
         }
-        if bad.len() > 1 {
+        if bad_sectors.len() > 1 {
             return Err(bad(&format!(
                 "recovery record cannot repair {}: more than one damaged sector in a parity group",
                 path.display()
             )));
         }
-        let s = bad[0];
+        let s = bad_sectors[0];
         let mut sector = parity;
         let mut other = group;
         while other < rr.total_blocks {
