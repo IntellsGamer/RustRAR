@@ -14,7 +14,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    bad, check_cancel, crc32, crc32_update, file_crc32, force, prepare_output_file,
+    bad, check_cancel, crc32, crc32_update, file_crc32, force,
     read_exact_at, rename_preserving_mode, sibling_temp_file,
 };
 
@@ -104,6 +104,10 @@ pub fn create(
     let (tmp_path, tmp_file) = sibling_temp_file(&anchor)?;
     drop(tmp_file);
     let mut tmp = OpenOptions::new().read(true).write(true).open(&tmp_path)?;
+    // Stage every recovery volume, rename the set into place
+    // only when all are complete (no half-written set on
+    // failure, previous set untouched).
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     let result = (|| -> io::Result<()> {
         let mut vol_files: Vec<File> =
             volumes.iter().map(File::open).collect::<io::Result<Vec<_>>>()?;
@@ -165,20 +169,37 @@ pub fn create(
             crc_input.extend_from_slice(&(header_size as u32).to_le_bytes());
             crc_input.extend_from_slice(&header);
             let out = rev_name(dir, stem, r);
-            let mut f = prepare_output_file(&out)?;
-            f.write_all(MARK)?;
-            f.write_all(&crc32(&crc_input).to_le_bytes())?;
-            f.write_all(&(header_size as u32).to_le_bytes())?;
-            f.write_all(&header)?;
-            tmp.seek(SeekFrom::Start(0))?;
-            crate::copy_cancel(&mut Read::by_ref(&mut tmp).take(area), &mut f)?;
-            f.flush()?;
-            println!("created recovery volume {}", out.display());
+            let (stage, stage_file) = sibling_temp_file(&out)?;
+            let write_result = (|| -> io::Result<()> {
+                let mut f = io::BufWriter::new(stage_file);
+                f.write_all(MARK)?;
+                f.write_all(&crc32(&crc_input).to_le_bytes())?;
+                f.write_all(&(header_size as u32).to_le_bytes())?;
+                f.write_all(&header)?;
+                tmp.seek(SeekFrom::Start(0))?;
+                crate::copy_cancel(&mut Read::by_ref(&mut tmp).take(area), &mut f)?;
+                f.flush()?;
+                f.get_ref().sync_all()
+            })();
+            if let Err(e) = write_result {
+                let _ = fs::remove_file(&stage);
+                return Err(e);
+            }
+            staged.push((stage, out));
         }
         Ok(())
     })();
     let _ = fs::remove_file(&tmp_path);
-    result?;
+    if let Err(e) = result {
+        for (stage, _) in &staged {
+            let _ = fs::remove_file(stage);
+        }
+        return Err(e);
+    }
+    for (stage, out) in &staged {
+        rename_preserving_mode(stage, out)?;
+        println!("created recovery volume {}", out.display());
+    }
     println!(
         "{count} recovery volume(s) for {data_count} volume(s); rc can rebuild up to {count} missing volume(s)"
     );

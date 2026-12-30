@@ -257,6 +257,15 @@ mod imp {
         shell_setting_default(name, true)
     }
 
+    /// Master gate: when shell integration is off, every entry
+    /// point refuses, not only menu visibility. A cached menu,
+    /// a direct COM invoke, enumeration, drag-drop, or a
+    /// property page must not keep working after the user
+    /// turned integration off.
+    fn shell_enabled() -> bool {
+        shell_setting("ShellIntegration")
+    }
+
     fn shell_setting_default(name: &str, default: bool) -> bool {
         // HKCU\Software\RustRAR\Shell DWORDs written by Settings.
         unsafe {
@@ -824,6 +833,9 @@ mod imp {
             Ok(ECS_ENABLED.0 as u32)
         }
         fn Invoke(&self, array: Option<&IShellItemArray>, _pbc: Option<&IBindCtx>) -> Result<()> {
+            if !shell_enabled() {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
             // Guarded like legacy InvokeCommand: a panic here
             // (selection_paths, is_sfx scan, spawn) must never
             // unwind across the COM boundary into Explorer.
@@ -840,7 +852,7 @@ mod imp {
             }
         }
         fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
-            if self.kind != Kind::Root {
+            if self.kind != Kind::Root || !shell_enabled() {
                 return Err(Error::from_hresult(E_NOTIMPL));
             }
             let enumerator: IEnumExplorerCommand = Enumerator::new(0).into();
@@ -876,6 +888,19 @@ mod imp {
         ) -> HRESULT {
             if pelt.is_null() {
                 return E_POINTER;
+            }
+            if !shell_enabled() {
+                for j in 0..celt {
+                    unsafe {
+                        std::ptr::write(pelt.add(j as usize), None);
+                    }
+                }
+                if !pceltfetched.is_null() {
+                    unsafe {
+                        *pceltfetched = 0;
+                    }
+                }
+                return S_FALSE;
             }
             let mut fetched = 0u32;
             while fetched < celt {
@@ -1003,6 +1028,9 @@ mod imp {
             }
         }
         fn InvokeCommand(&self, pici: *const CMINVOKECOMMANDINFO) -> Result<()> {
+            if !shell_enabled() {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
             guard(|| self.invoke_command(pici))
         }
         fn GetCommandString(
@@ -1220,7 +1248,8 @@ mod imp {
             }
         }
         fn allowed(&self, data: Option<&IDataObject>) -> bool {
-            shell_setting("DragAdd")
+            shell_enabled()
+                && shell_setting("DragAdd")
                 && self.archive.borrow().is_some()
                 && data.is_some_and(data_has_hdrop)
         }
@@ -1264,7 +1293,8 @@ mod imp {
             pdweffect: *mut DROPEFFECT,
         ) -> Result<()> {
             guard(|| {
-                let accept = self.accept.get() && shell_setting("DragAdd");
+                let accept =
+                    self.accept.get() && shell_enabled() && shell_setting("DragAdd");
                 self.set_effect(pdweffect, accept);
                 Ok(())
             })
@@ -1284,11 +1314,15 @@ mod imp {
                 self.accept.set(false);
                 let archive = self.archive.borrow().clone();
                 let files: Vec<String> = match (archive.as_ref(), pdataobj) {
-                    (Some(archive), Some(data)) if shell_setting("DragAdd") => hdrop_paths(data)
+                    (Some(archive), Some(data))
+                        if shell_enabled() && shell_setting("DragAdd") =>
+                    {
+                        hdrop_paths(data)
                         .into_iter()
                         .filter(|p| p != archive)
-                        .map(|p| p.display().to_string())
-                        .collect(),
+                            .map(|p| p.display().to_string())
+                            .collect()
+                    }
                     _ => Vec::new(),
                 };
                 if let (Some(archive), false) = (archive, files.is_empty()) {
@@ -2381,6 +2415,9 @@ mod imp {
 
     impl IShellPropSheetExt_Impl for PropSheetExt_Impl {
         fn AddPages(&self, pfnaddpage: LPFNSVADDPROPSHEETPAGE, lparam: LPARAM) -> Result<()> {
+            if !shell_enabled() {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
             add_prop_pages(self.path.borrow().clone(), pfnaddpage, lparam)
         }
         fn ReplacePage(
@@ -2420,6 +2457,9 @@ mod imp {
             Ok(ECS_ENABLED.0 as u32)
         }
         fn Invoke(&self, array: Option<&IShellItemArray>, _pbc: Option<&IBindCtx>) -> Result<()> {
+            if !shell_enabled() {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
             guard(|| {
                 invoke_kind(Kind::Root, &selection_paths(array));
                 Ok(())
@@ -2429,6 +2469,9 @@ mod imp {
             Ok(ECF_HASSUBCOMMANDS.0 as u32)
         }
         fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
+            if !shell_enabled() {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
             let enumerator: IEnumExplorerCommand = Enumerator::new(0).into();
             Ok(enumerator)
         }
@@ -2436,6 +2479,9 @@ mod imp {
 
     impl IShellPropSheetExt_Impl for LegacyMenu_Impl {
         fn AddPages(&self, pfnaddpage: LPFNSVADDPROPSHEETPAGE, lparam: LPARAM) -> Result<()> {
+            if !shell_enabled() {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
             add_prop_pages(self.paths.borrow().first().cloned(), pfnaddpage, lparam)
         }
         fn ReplacePage(

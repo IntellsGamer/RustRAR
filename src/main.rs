@@ -1690,7 +1690,11 @@ struct ElevationSnapshot {
     truncated: bool,
 }
 
-fn snapshot_state(path: &Path, hash_content: bool) -> Option<SnapshotState> {
+fn snapshot_state(
+    path: &Path,
+    hash_content: bool,
+    hash_budget: &mut u64,
+) -> Option<SnapshotState> {
     let meta = fs::symlink_metadata(long_path(path)).ok()?;
     let ft = meta.file_type();
     let kind = if ft.is_dir() {
@@ -1701,19 +1705,48 @@ fn snapshot_state(path: &Path, hash_content: bool) -> Option<SnapshotState> {
         2
     };
     // Content hash catches same-size/same-mtime modification of
-    // a pre-existing predicted output; directory children use
-    // metadata only so a huge destination tree is not hashed.
-    // Streamed, never whole-file.
-    let hash = if hash_content && kind == 0 && meta.len() <= 64 * 1024 * 1024 {
+    // a pre-existing predicted output. A single global budget
+    // bounds the total bytes hashed across the whole snapshot
+    // (many predicted outputs must not each hash 64 MiB), and
+    // files past the budget are sampled (length plus first and
+    // last MiB) instead of skipped, so a large pre-existing
+    // output changed in place is still detected. Streamed,
+    // never whole-file.
+    let hash = if hash_content && kind == 0 && *hash_budget > 0 {
         use sha2::Digest;
+        let len = meta.len();
+        let full = len <= *hash_budget;
+        let cost = if full { len } else { 2 * 1024 * 1024 };
+        *hash_budget = hash_budget.saturating_sub(cost);
         File::open(long_path(path)).ok().and_then(|mut f| {
             let mut hasher = sha2::Sha256::new();
+            hasher.update(len.to_le_bytes());
             let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                match f.read(&mut buf) {
+            let mut take = if full { len } else { 1024 * 1024 };
+            while take > 0 {
+                let want = take.min(buf.len() as u64) as usize;
+                match f.read(&mut buf[..want]) {
                     Ok(0) => break,
-                    Ok(n) => hasher.update(&buf[..n]),
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        take -= n as u64;
+                    }
                     Err(_) => return None,
+                }
+            }
+            if !full && len > 1024 * 1024 {
+                f.seek(SeekFrom::Start(len - 1024 * 1024)).ok()?;
+                let mut take = 1024 * 1024u64;
+                while take > 0 {
+                    let want = take.min(buf.len() as u64) as usize;
+                    match f.read(&mut buf[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            hasher.update(&buf[..n]);
+                            take -= n as u64;
+                        }
+                        Err(_) => return None,
+                    }
                 }
             }
             Some(hasher.finalize().into())
@@ -1733,8 +1766,10 @@ fn snapshot_path(
     entries: &mut Vec<(PathBuf, Option<SnapshotState>)>,
     seen: &mut HashSet<PathBuf>,
     truncated: &mut bool,
+    hash_budget: &mut u64,
     path: &Path,
     depth: usize,
+    recurse: bool,
 ) {
     if entries.len() >= 50_000 {
         *truncated = true;
@@ -1743,12 +1778,12 @@ fn snapshot_path(
     if !seen.insert(path.to_path_buf()) {
         return;
     }
-    let state = snapshot_state(path, depth == 0);
+    let state = snapshot_state(path, true, hash_budget);
     // Recurse only into real directories: following a symlinked
     // directory would snapshot files outside the destination.
     let is_dir = state.as_ref().is_some_and(|s| s.kind == 1);
     entries.push((path.to_path_buf(), state));
-    if is_dir {
+    if is_dir && recurse {
         if depth >= 32 {
             *truncated = true;
             return;
@@ -1756,7 +1791,15 @@ fn snapshot_path(
         match fs::read_dir(long_path(path)) {
             Ok(rd) => {
                 for entry in rd.flatten() {
-                    snapshot_path(entries, seen, truncated, &entry.path(), depth + 1);
+                    snapshot_path(
+                        entries,
+                        seen,
+                        truncated,
+                        hash_budget,
+                        &entry.path(),
+                        depth + 1,
+                        true,
+                    );
                 }
             }
             Err(_) => *truncated = true,
@@ -1768,24 +1811,58 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut truncated = false;
-    let mut outputs = elevation_outputs(args);
+    // One hash budget for the whole snapshot, not per file.
+    let mut hash_budget: u64 = 64 * 1024 * 1024;
+    // Parent directory listings are cached: many outputs in one
+    // folder must not each rescan it (quadratic on big folders).
+    let mut listings: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
+    let outputs = elevation_outputs(args);
+    // Log files are outputs; the -w work directory is not: only
+    // its own state is recorded, never a recursive walk of a
+    // possibly huge temp tree.
     for name in ["-ilog", "-log", "-w"] {
         if let Some(value) = switch_value(args, name) {
-            outputs.push(PathBuf::from(value));
+            snapshot_path(
+                &mut entries,
+                &mut seen,
+                &mut truncated,
+                &mut hash_budget,
+                &PathBuf::from(value),
+                0,
+                false,
+            );
         }
     }
     for output in outputs {
-        snapshot_path(&mut entries, &mut seen, &mut truncated, &output, 0);
+        snapshot_path(
+            &mut entries,
+            &mut seen,
+            &mut truncated,
+            &mut hash_budget,
+            &output,
+            0,
+            true,
+        );
         // Volume and recovery siblings of an archive output.
         for part in existing_volume_files(&output) {
-            snapshot_path(&mut entries, &mut seen, &mut truncated, &part, 0);
+            snapshot_path(
+                &mut entries,
+                &mut seen,
+                &mut truncated,
+                &mut hash_budget,
+                &part,
+                0,
+                false,
+            );
         }
         snapshot_path(
             &mut entries,
             &mut seen,
             &mut truncated,
+            &mut hash_budget,
             &output.with_extension("exe"),
             0,
+            false,
         );
         if let Some(parent) = output
             .parent()
@@ -1800,10 +1877,21 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
                 .into_owned();
             if !stem.is_empty() {
                 let stem_lower = stem.to_lowercase();
-                if let Ok(rd) = fs::read_dir(long_path(&parent)) {
-                    for entry in rd.flatten() {
-                        let name =
-                            entry.file_name().to_string_lossy().to_lowercase();
+                let listing = listings.entry(parent.clone()).or_insert_with(|| {
+                    let mut v = Vec::new();
+                    if let Ok(rd) = fs::read_dir(long_path(&parent)) {
+                        for entry in rd.flatten() {
+                            v.push((
+                                entry.file_name().to_string_lossy().to_lowercase(),
+                                entry.path(),
+                            ));
+                        }
+                    }
+                    v
+                });
+                {
+                    for (name, entry_path) in listing.clone() {
+                        let name = &name;
                         // Exact stem boundary: archive2.part1 and
                         // archive-backup.rev are unrelated.
                         let rest = name.strip_prefix(&stem_lower);
@@ -1825,8 +1913,10 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
                                 &mut entries,
                                 &mut seen,
                                 &mut truncated,
-                                &entry.path(),
+                                &mut hash_budget,
+                                &entry_path,
                                 0,
+                                false,
                             );
                         }
                     }
@@ -2226,7 +2316,19 @@ fn main() -> ExitCode {
     // work, so declining truly writes nothing and no partial
     // output exists to clean up. A read-only output never
     // prompts: elevation cannot clear the attribute.
+    // Dialog GUI actions are exempt: the destination is not
+    // chosen until the dialog closes, so probing the selected
+    // files' folder would prompt (or block on read-only)
+    // before the user can pick a writable destination or
+    // cancel. Post-error elevation still applies to them.
+    let gui_dialog_action = parsed_command(&elev_args).is_some_and(|(_, cmd)| {
+        matches!(
+            cmd.to_ascii_lowercase().as_str(),
+            "gui-add" | "gui-extract" | "gui-convert"
+        )
+    });
     if elevation_applies(&elev_args)
+        && !gui_dialog_action
         && !elev_guard
         && (!is_elevated() || dry)
         && !elevation_source_missing(&elev_args)
@@ -2879,20 +2981,12 @@ pub fn force() -> bool {
         || env::var("RUSTAR_OVERWRITE").map(|v| v == "overwrite").unwrap_or(false)
 }
 
-/// Rename tmp over dest, replacing an existing dest. Plain
-/// fs::rename refuses to overwrite on Windows.
+/// Rename tmp over dest, replacing an existing dest. Goes
+/// through the preserving rename: delete-then-rename would
+/// lose the destination entirely if the rename then failed,
+/// and leaves a window where dest does not exist.
 fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
-    match fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if dest.exists() {
-                fs::remove_file(dest)?;
-                fs::rename(tmp, dest)
-            } else {
-                Err(e)
-            }
-        }
-    }
+    rename_preserving_mode(tmp, dest)
 }
 
 /// Compression method choice: store|deflate|bzip2|xz|zstd|lzma2 (None = format default).
@@ -3935,7 +4029,9 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
     let fname = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let stem = archive_stem(&fname);
-    let native = native_rar_volumes(archive);
+    // An SFX first volume (`stem.part1.exe`) heads a native set
+    // whose remaining parts are `.rar`; they are siblings too.
+    let native = native_rar_volumes(archive) || is_rar_volume_name(&fname);
     let split_prefix = format!("{}.", fname.to_lowercase());
     let part_prefix = format!("{}.part", stem.to_lowercase());
     let stem_lower = stem.to_lowercase();
@@ -5167,7 +5263,7 @@ pub fn profile_rename(old: &str, new: &str) -> io::Result<()> {
     if !src.is_file() {
         return Err(bad(&format!("no such profile {old:?}")));
     }
-    if dst.exists() {
+    if fs::symlink_metadata(&dst).is_ok() {
         return Err(bad(&format!("profile {new:?} already exists")));
     }
     fs::rename(&src, &dst)?;
@@ -6828,9 +6924,24 @@ fn create_dir_all_long(path: &Path) -> io::Result<()> {
 /// (repack staging lives in %TEMP% on C:, archives may be on
 /// another drive; plain rename fails there, interop rename rc2).
 fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
+    // Replacing an existing destination goes through the
+    // preserving rename (mode/DACL/xattrs, hardlink refusal,
+    // cross-volume staging); a raw rename would silently
+    // overwrite and split hard links on Unix.
+    if fs::symlink_metadata(dst).is_ok() {
+        return rename_preserving_mode(src, dst);
+    }
+    // Cross-device only (EXDEV 18 on Unix; 17 there is EEXIST,
+    // ERROR_NOT_SAME_DEVICE on Windows).
+    #[cfg(unix)]
+    let cross_device = |e: &io::Error| e.raw_os_error() == Some(18);
+    #[cfg(windows)]
+    let cross_device = |e: &io::Error| e.raw_os_error() == Some(17);
+    #[cfg(not(any(unix, windows)))]
+    let cross_device = |_e: &io::Error| false;
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(18) || e.raw_os_error() == Some(17) => {
+        Err(e) if cross_device(&e) => {
             // Cross-volume: stage beside the destination and rename
             // there, never truncate the destination in place.
             let (tmp, mut tmp_file) = sibling_temp_file(dst)?;
@@ -7982,7 +8093,15 @@ fn parse_volume_name(name: &str) -> Option<(String, u32, usize, String, String)>
 }
 
 fn is_rar_volume_name(name: &str) -> bool {
-    ends_with_ci(name, ".rar") && ascii_ci_find(name, ".part").is_some()
+    // Native volume naming: `stem.partN.rar`, with the first
+    // volume of an SFX set named `stem.part1.exe`. Both forms
+    // belong to the same set; treating only `.rar` as a volume
+    // left the `.rar` siblings of an `.exe` first part outside
+    // every set guard (repair could overwrite part 2).
+    (ends_with_ci(name, ".rar") || ends_with_ci(name, ".exe"))
+        && parse_volume_name(name).is_some_and(|(_, _, _, suffix, _)| {
+            suffix.eq_ignore_ascii_case(".rar") || suffix.eq_ignore_ascii_case(".exe")
+        })
 }
 
 /// All volume numbers present beside `path` for its parsed pattern,
@@ -11007,16 +11126,33 @@ fn comment_text_from_env() -> io::Result<Option<String>> {
     if let Ok(text) = env::var("RUSTAR_COMMENT_TEXT") {
         return Ok(Some(text));
     }
+    // Bounded read: an unbounded comment file/stdin must fail
+    // with a clear error, not exhaust memory before any format
+    // limit is checked.
+    const COMMENT_LIMIT: u64 = 16 * 1024 * 1024;
+    let read_bounded = |mut src: Box<dyn Read>, what: &str| -> io::Result<Vec<u8>> {
+        let mut raw = Vec::new();
+        src.by_ref()
+            .take(COMMENT_LIMIT + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| bad_read(format!("cannot read {what}: {e}")))?;
+        if raw.len() as u64 > COMMENT_LIMIT {
+            return Err(bad(&format!(
+                "{what} is larger than the {COMMENT_LIMIT}-byte comment limit"
+            )));
+        }
+        Ok(raw)
+    };
     let text = if let Ok(file) = env::var("RUSTAR_COMMENT_FILE") {
         if file.is_empty() {
             return Ok(None);
         }
-        let raw = fs::read(&file)
+        let src = File::open(&file)
             .map_err(|e| bad_read(format!("cannot read comment file {file}: {e}")))?;
+        let raw = read_bounded(Box::new(src), &format!("comment file {file}"))?;
         decode_sc(&raw, 'C', &format!("comment file {file}"))?
     } else if env::var("RUSTAR_COMMENT_STDIN").is_ok_and(|v| v == "1") {
-        let mut raw = Vec::new();
-        io::stdin().read_to_end(&mut raw)?;
+        let raw = read_bounded(Box::new(io::stdin()), "comment from stdin")?;
         decode_sc(&raw, 'C', "comment from stdin")?
     } else {
         return Ok(None);
@@ -16830,6 +16966,19 @@ pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
     protect_inner(path, percent, false)
 }
 
+/// Recovery-record percent currently protecting `path`, from the
+/// native RAR5 block or the parity trailer, whichever is
+/// present. Header-encryption round-trips (comment, quick-open
+/// removal) drop both forms, so callers capture this first and
+/// re-protect afterwards instead of silently losing recovery.
+fn archive_rr_percent(path: &Path) -> Option<u32> {
+    if let Some(pct) = rar5_service::service_info(path).rr_percent.filter(|&p| p > 0) {
+        return Some(pct);
+    }
+    let len = fs::metadata(path).ok()?.len();
+    recovery_info_at(path, len).map(|i| i.percent).filter(|&p| p > 0)
+}
+
 fn protect_inner(path: &Path, percent: u32, allow_locked: bool) -> io::Result<()> {
     if !(1..=1000).contains(&percent) {
         return Err(bad("percent must be 1-1000"));
@@ -18336,10 +18485,16 @@ fn repair_rar5_sfx_rr(path: &Path, out: &Path) -> io::Result<bool> {
         let (repaired_tmp, repaired_file) = sibling_temp_file(out)?;
         drop(repaired_file);
         let _ = fs::remove_file(&repaired_tmp);
-        match rar5_service::repair_rr(&payload_tmp, &repaired_tmp) {
-            Ok(Some(_)) => {}
+        let outcome = match rar5_service::repair_rr(&payload_tmp, &repaired_tmp) {
+            Ok(Some(outcome)) => outcome,
             Ok(None) => return Ok(false),
             Err(e) => return Err(e),
+        };
+        if outcome.unverified_ranges > 0 {
+            eprintln!(
+                "warning: {} recovery-record range(s) did not survive, so those sectors could not be verified",
+                outcome.unverified_ranges
+            );
         }
         let (tmp_out, tmp_file) = sibling_temp_file(out)?;
         let write = (|| -> io::Result<()> {
@@ -18350,6 +18505,10 @@ fn repair_rar5_sfx_rr(path: &Path, out: &Path) -> io::Result<bool> {
             writer.flush()
         })();
         let _ = fs::remove_file(&repaired_tmp);
+        // Test the reassembled SFX before it replaces anything:
+        // a stub/payload splice mistake must not ship as a
+        // successful repair.
+        let write = write.and_then(|()| test(&tmp_out));
         match write {
             Ok(()) => rename_preserving_mode(&tmp_out, out)?,
             Err(e) => {
@@ -18369,6 +18528,18 @@ fn repair_rar5_sfx_rr(path: &Path, out: &Path) -> io::Result<bool> {
 }
 
 pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
+    // A FIFO/device input would block forever on open; repair
+    // only works on regular files.
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Err(bad(&format!(
+                "{} is not a regular file; repair needs an archive file",
+                path.display()
+            )))
+        }
+        Err(e) => return Err(e),
+    }
     // Repair output must never be the input itself: several
     // repair paths replace the output before knowing whether
     // recovery succeeded, so in-place repair could delete or
@@ -20236,10 +20407,10 @@ pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if dst.is_dir() {
-                let _ = fs::remove_dir_all(&dst);
-            } else {
-                let _ = fs::remove_file(&dst);
+            // Never delete an existing entry to make room:
+            // renaming onto another entry is a collision.
+            if fs::symlink_metadata(&dst).is_ok() {
+                return Err(bad(&format!("entry {new_c} already exists")));
             }
             fs::rename(&src, &dst)?;
             Ok(1)
@@ -22647,6 +22818,15 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
             return Err(e);
         }
         rename_preserving_mode(&tmp, path)?;
+        if service.header_encrypted {
+            // Only the trailer was reachable; a native record
+            // may still sit inside the encrypted headers, so
+            // do not claim the archive is unprotected.
+            eprintln!(
+                "warning: parity trailer removed from {}; a native recovery record inside the encrypted headers, if present, remains",
+                path.display()
+            );
+        }
         println!("recovery record removed from {}", path.display());
         return Ok(());
     }
@@ -22778,7 +22958,9 @@ pub fn hard_link_count(path: &Path) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).map(|m| m.nlink()).unwrap_or(1)
+        // symlink_metadata: replacing a symlink must not be
+        // refused because its target is hard-linked.
+        fs::symlink_metadata(path).map(|m| m.nlink()).unwrap_or(1)
     }
     #[cfg(windows)]
     {
@@ -22861,34 +23043,56 @@ fn rename_preserving_mode_inner(tmp: &Path, target: &Path, cleanup: bool) -> io:
         .filter(|m| !m.file_type().is_symlink())
         .map(|m| m.permissions());
     #[cfg(unix)]
-    if existing.is_some() {
-        copy_xattrs(target, tmp);
+    {
+        if existing.is_some() && !existing.as_ref().unwrap().file_type().is_symlink() {
+            copy_xattrs(target, tmp);
+        }
+        // Mode is set on the staging file before the rename:
+        // chmod after rename leaves a window where the target
+        // carries staging permissions, and a fixed 0644 for a
+        // new target ignores the process umask (widening under
+        // a restrictive umask, e.g. replacing a symlink).
+        use std::os::unix::fs::PermissionsExt;
+        let want = match &mode {
+            Some(m) => m.clone(),
+            None => fs::Permissions::from_mode(default_file_mode()),
+        };
+        let _ = fs::set_permissions(tmp, want);
     }
     #[cfg(windows)]
     {
-        // Existing target: keep its DACL. New target: inherit
-        // the destination folder's DACL instead of keeping the
-        // staging file's owner-only ACL.
-        let source = if existing.is_some() {
-            Some(target.to_path_buf())
+        // Existing target: keep its DACL. New target (or a
+        // symlink, whose DACL lookup would follow the link):
+        // reset to inherited ACLs; copying the parent folder's
+        // DACL verbatim would apply directory ACEs to the file
+        // and can silently widen access.
+        if existing
+            .as_ref()
+            .is_some_and(|m| !m.file_type().is_symlink())
+        {
+            copy_dacl(target, tmp);
         } else {
-            target
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.to_path_buf())
-        };
-        if let Some(source) = source {
-            copy_dacl(&source, tmp);
+            reset_dacl_inherit(tmp);
         }
     }
     if let Ok(f) = OpenOptions::new().write(true).open(tmp) {
         let _ = f.sync_all();
     }
+    // Cross-device only: EXDEV (18) on Unix, where 17 is
+    // EEXIST and must not be conflated; ERROR_NOT_SAME_DEVICE
+    // (17) on Windows.
+    #[cfg(unix)]
+    let cross_device = |e: &io::Error| e.raw_os_error() == Some(18);
+    #[cfg(windows)]
+    let cross_device = |e: &io::Error| e.raw_os_error() == Some(17);
+    #[cfg(not(any(unix, windows)))]
+    let cross_device = |_e: &io::Error| false;
     let renamed = match fs::rename(tmp, target) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(18) || e.raw_os_error() == Some(17) => {
+        Err(e) if cross_device(&e) => {
             // EXDEV / ERROR_NOT_SAME_DEVICE: stage beside target.
-            let (stage, mut stage_file) = sibling_temp_file(target)?;
+            let (stage, mut stage_file) =
+                sibling_temp_file(target).map_err(&fail)?;
             let copied = File::open(tmp)
                 .and_then(|mut f| copy_cancel(&mut f, &mut stage_file))
                 .and_then(|_| stage_file.sync_all());
@@ -22898,21 +23102,28 @@ fn rename_preserving_mode_inner(tmp: &Path, target: &Path, cleanup: bool) -> io:
                 return Err(fail(err));
             }
             #[cfg(unix)]
-            if existing.is_some() {
-                copy_xattrs(target, &stage);
+            {
+                if existing.is_some()
+                    && !existing.as_ref().unwrap().file_type().is_symlink()
+                {
+                    copy_xattrs(target, &stage);
+                }
+                use std::os::unix::fs::PermissionsExt;
+                let want = match &mode {
+                    Some(m) => m.clone(),
+                    None => fs::Permissions::from_mode(default_file_mode()),
+                };
+                let _ = fs::set_permissions(&stage, want);
             }
             #[cfg(windows)]
             {
-                let source = if existing.is_some() {
-                    Some(target.to_path_buf())
+                if existing
+                    .as_ref()
+                    .is_some_and(|m| !m.file_type().is_symlink())
+                {
+                    copy_dacl(target, &stage);
                 } else {
-                    target
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(|p| p.to_path_buf())
-                };
-                if let Some(source) = source {
-                    copy_dacl(&source, &stage);
+                    reset_dacl_inherit(&stage);
                 }
             }
             match fs::rename(&stage, target) {
@@ -22930,22 +23141,15 @@ fn rename_preserving_mode_inner(tmp: &Path, target: &Path, cleanup: bool) -> io:
     };
     match renamed {
         Ok(()) => {
-            match mode {
-                Some(mode) => {
-                    let _ = fs::set_permissions(target, mode);
-                }
-                None => {
-                    // New output must not keep staging 0600.
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(
-                            target,
-                            fs::Permissions::from_mode(0o644),
-                        );
-                    }
-                }
+            // Unix mode was applied to the staging file before
+            // the rename; only the Windows readonly attribute
+            // is restored here.
+            #[cfg(windows)]
+            if let Some(mode) = mode {
+                let _ = fs::set_permissions(target, mode);
             }
+            #[cfg(not(windows))]
+            let _ = &mode;
             #[cfg(unix)]
             if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
                 if let Ok(dir) = File::open(parent) {
@@ -23016,6 +23220,61 @@ fn copy_xattrs(from: &Path, to: &Path) {
                 );
             }
         }
+    }
+}
+
+/// Default mode for a brand-new output file: 0666 masked by
+/// the process umask, like a plain create. The umask is read
+/// from /proc on Linux (calling umask() would race other
+/// threads); elsewhere the conventional 022 is assumed.
+#[cfg(unix)]
+fn default_file_mode() -> u32 {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Umask:") {
+                if let Ok(umask) = u32::from_str_radix(rest.trim(), 8) {
+                    return 0o666 & !umask;
+                }
+            }
+        }
+    }
+    0o644
+}
+
+/// Reset a staged file to inherited ACLs, as a file newly
+/// created in its folder would have (best effort).
+#[cfg(windows)]
+fn reset_dacl_inherit(to: &Path) {
+    extern "system" {
+        fn SetNamedSecurityInfoW(
+            name: *const u16,
+            object_type: u32,
+            info: u32,
+            owner: *mut u8,
+            group: *mut u8,
+            dacl: *mut u8,
+            sacl: *mut u8,
+        ) -> u32;
+    }
+    let wide: Vec<u16> = to
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        // SE_FILE_OBJECT = 1; DACL_SECURITY_INFORMATION (4)
+        // with UNPROTECTED_DACL_SECURITY_INFORMATION
+        // (0x20000000) and a null DACL re-enables inheritance
+        // from the parent folder.
+        let _ = SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            1,
+            4 | 0x2000_0000,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
     }
 }
 
@@ -23163,8 +23422,35 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             ));
         }
     }
+    // -rr0 with -qo- on a header-encrypted archive: removing
+    // quick-open re-protects at the native percent found inside
+    // the encrypted headers, resurrecting the record -rr0 just
+    // removed. Refuse the combination instead of reporting a
+    // success that leaves recovery in place.
+    if want_rr.as_deref() == Some("0") && want_qo.is_some() {
+        let service = rar5_service::service_info(archive);
+        if service.is_rar5 && service.header_encrypted {
+            return Err(bad(
+                "-rr0 cannot be combined with -qo- on a header-encrypted archive; remove header encryption first, or run the changes separately",
+            ));
+        }
+    }
     if comment_text.is_some() || want_rr.is_some() || want_qo.is_some() || want_sfx {
         ensure_unlocked(archive)?;
+    }
+    // The snapshot/restore below replaces the archive file:
+    // through a symlink that would destroy the link, and on a
+    // hard-linked archive it would split the link. Refuse
+    // both instead of silently changing file identity.
+    if fs::symlink_metadata(archive).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(bad(
+            "ch does not modify an archive through a symlink; run it on the real file",
+        ));
+    }
+    if hard_link_count(archive) > 1 {
+        return Err(bad(
+            "archive is hard-linked; ch would split the link, refusing",
+        ));
     }
     // Atomicity: snapshot the archive before the first
     // mutation and restore it if any later change fails, so a
@@ -23172,9 +23458,12 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
     let (backup, backup_file) = sibling_temp_file(archive)?;
     {
         let mut writer = io::BufWriter::new(backup_file);
+        // Synced before the first mutation: a crash mid-change
+        // must not leave a torn backup as the only original.
         let copied = File::open(archive)
             .and_then(|mut src| copy_cancel(&mut src, &mut writer))
-            .and_then(|_| writer.flush());
+            .and_then(|_| writer.flush())
+            .and_then(|_| writer.get_ref().sync_all());
         if let Err(e) = copied {
             let _ = fs::remove_file(&backup);
             return Err(e);
@@ -23232,10 +23521,19 @@ fn ch_apply(
                 ));
             }
             let comment = get_comment_bytes(archive)?;
+            // A parity trailer (including one just written by an
+            // earlier -rr in this same ch) is dropped by the
+            // round-trip too; capture it so the requested
+            // percent survives instead of the old native one.
+            let trailer_percent = archive_rr_percent(archive);
             let (tmp, tmp_file) = sibling_temp_file(archive)?;
             let result = (|| -> io::Result<Option<u32>> {
                 decrypt_rar5_headers(archive, tmp_file)?;
-                let rr_percent = rar5_service::service_info(&tmp).rr_percent;
+                let rr_percent = trailer_percent.or_else(|| {
+                    rar5_service::service_info(&tmp)
+                        .rr_percent
+                        .filter(|&p| p > 0)
+                });
                 if let Some(bytes) = &comment {
                     splice_rar_comment_bytes(&tmp, bytes)?;
                 }
@@ -24133,9 +24431,18 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
         // Plain CMT splice into encrypted headers would corrupt
         // the archive and leak the comment. Decrypt headers to a
         // private temp, set the comment there, re-encrypt.
+        // The decrypt/re-encrypt round-trip drops the native
+        // recovery block and any parity trailer. Capture the
+        // protecting percent (trailer here, native from the
+        // decrypted temp) and re-protect after the rename:
+        // setting a comment must never silently strip recovery.
+        let trailer_percent = archive_rr_percent(path);
         let (tmp, tmp_file) = sibling_temp_file(path)?;
-        let result = (|| -> io::Result<()> {
+        let result = (|| -> io::Result<Option<u32>> {
             let qo_present = decrypt_rar5_headers(path, tmp_file)?;
+            let native_percent = rar5_service::service_info(&tmp)
+                .rr_percent
+                .filter(|&p| p > 0);
             rar_set_comment(&tmp, text)?;
             if qo_present {
                 // Decryption dropped the QO block; regenerate it
@@ -24158,10 +24465,17 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
                 Some(v) => env::set_var("RUSTAR_HP", v),
                 None => env::remove_var("RUSTAR_HP"),
             }
-            encrypted
+            encrypted?;
+            Ok(native_percent.or(trailer_percent))
         })();
         return match result {
-            Ok(()) => rename_preserving_mode(&tmp, path),
+            Ok(rr_percent) => {
+                rename_preserving_mode(&tmp, path)?;
+                if let Some(pct) = rr_percent {
+                    protect(path, pct)?;
+                }
+                Ok(())
+            }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
                 Err(e)
@@ -24474,6 +24788,14 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         return Err(bad("SFX conversion failed verification; source kept"));
     }
     rename_preserving_mode(&tmp, &out)?;
+    // The rename helper gives a brand-new target the default
+    // file mode, which would undo the executable bit set on
+    // the staging file: an SFX must stay executable on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
+    }
     fs::remove_file(archive)?;
     println!("converted {} -> {}", archive.display(), out.display());
     Ok(out)
@@ -25778,7 +26100,10 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
                     let lower = fname.to_lowercase();
                     let prefix = format!("{}.part", stem.to_lowercase());
                     if let Some(rest) = lower.strip_prefix(&prefix) {
-                        if let Some(digits) = rest.strip_suffix(".rar") {
+                        if let Some(digits) = rest
+                            .strip_suffix(".rar")
+                            .or_else(|| rest.strip_suffix(".exe"))
+                        {
                             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                                 if let Ok(n) = digits.parse::<u32>() {
                                     numbered.push((n, dir.join(&fname)));
@@ -25868,6 +26193,11 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
         .read(true)
         .write(true)
         .open(&parity_tmp_path)?;
+    // Every recovery volume is staged to a temp first and the
+    // set is renamed into place only when all are complete: a
+    // failure midway must not leave a half-written set beside
+    // (or replacing) the previous one.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     let rv_result = (|| -> io::Result<()> {
         let mut vol_files: Vec<File> = volumes
             .iter()
@@ -25910,17 +26240,34 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
             }
             header.push('\n');
             let out = rev_path(&dir, &stem, r);
-            let mut f = prepare_output_file(&out)?;
-            f.write_all(header.as_bytes())?;
-            parity_tmp.seek(SeekFrom::Start(0))?;
-            copy_cancel(&mut Read::by_ref(&mut parity_tmp).take(padded), &mut f)?;
-            f.flush()?;
-            println!("created recovery volume {}", out.display());
+            let (tmp, tmp_file) = sibling_temp_file(&out)?;
+            let write_result = (|| -> io::Result<()> {
+                let mut f = io::BufWriter::new(tmp_file);
+                f.write_all(header.as_bytes())?;
+                parity_tmp.seek(SeekFrom::Start(0))?;
+                copy_cancel(&mut Read::by_ref(&mut parity_tmp).take(padded), &mut f)?;
+                f.flush()?;
+                f.get_ref().sync_all()
+            })();
+            if let Err(e) = write_result {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            staged.push((tmp, out));
         }
         Ok(())
     })();
     let _ = fs::remove_file(&parity_tmp_path);
-    rv_result?;
+    if let Err(e) = rv_result {
+        for (tmp, _) in &staged {
+            let _ = fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
+    for (tmp, out) in &staged {
+        rename_preserving_mode(tmp, out)?;
+        println!("created recovery volume {}", out.display());
+    }
     println!(
         "{} recovery volume(s) for {} volume(s); rc can rebuild up to {} missing volume(s)",
         count,
@@ -28401,6 +28748,52 @@ mod tests {
         assert_eq!(read_vint(&cleared, &mut p), Some(1));
         assert_eq!(read_vint(&cleared, &mut p), Some(0));
         assert_eq!(read_vint(&cleared, &mut p), Some(1));
+    }
+
+    #[test]
+    fn sfx_first_volume_siblings_are_set_parts() {
+        // `set.part1.exe` heads a native set: part 2 (`.rar`)
+        // must be recognised as a sibling so repair refuses it
+        // as an output instead of destroying it.
+        assert!(is_rar_volume_name("set.part1.exe"));
+        assert!(is_rar_volume_name("set.part2.rar"));
+        assert!(!is_rar_volume_name("setup.exe"));
+        let dir = unique_temp_dir("rustrar-sfx-vol-test").unwrap();
+        for name in ["set.part1.exe", "set.part2.rar", "set.part3.rar"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let siblings = existing_volume_files(&dir.join("set.part1.exe"));
+        assert!(siblings.iter().any(|p| p.ends_with("set.part2.rar")));
+        assert!(siblings.iter().any(|p| p.ends_with("set.part3.rar")));
+        let err = repair(&dir.join("set.part1.exe"), Some(&dir.join("set.part2.rar")))
+            .unwrap_err();
+        assert!(err.to_string().contains("must differ"));
+        assert_eq!(fs::read(dir.join("set.part2.rar")).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_replacing_symlink_uses_default_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("rustrar-rename-mode-test").unwrap();
+        let target = dir.join("out.rar");
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &target).unwrap();
+        let tmp = dir.join("stage.tmp");
+        fs::write(&tmp, b"data").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
+        rename_preserving_mode(&tmp, &target).unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, default_file_mode());
+        assert_eq!(fs::read(&target).unwrap(), b"data");
+        // Existing regular target keeps its own mode.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let tmp2 = dir.join("stage2.tmp");
+        fs::write(&tmp2, b"data2").unwrap();
+        rename_preserving_mode(&tmp2, &target).unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

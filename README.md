@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.33-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.34-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.33 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.34 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.33-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.33/RustRAR-10.8.33-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.33-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.33/RustRAR-10.8.33-Portable.zip) |
-| **Source** | [RustRAR-10.8.33-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.33/RustRAR-10.8.33-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.34-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.34/RustRAR-10.8.34-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.34-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.34/RustRAR-10.8.34-Portable.zip) |
+| **Source** | [RustRAR-10.8.34-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.34/RustRAR-10.8.34-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,25 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.34
+
+- **Repair safety.** Repairing an SFX volume set refuses any
+  sibling part as the output, recovery-volume sets are staged
+  and renamed into place only when complete, and a damaged
+  recovery-record or end header is regenerated instead of
+  being reported intact.
+- **Header-encrypted archives.** Setting a comment or
+  removing quick-open keeps the recovery protection (at the
+  percent you asked for), and `-rr0` combinations that would
+  silently resurrect a record are refused.
+- **Elevation, shell, and metadata.** Dialog actions no
+  longer prompt for administrator rights before you choose a
+  destination, turning shell integration off gates invoke,
+  enumeration, drag-drop, and property pages too, partial
+  output detection is budget-bounded, archive replacement
+  respects the umask and inherited ACLs, and SFX files stay
+  executable on Unix.
 
 ## What's new in 10.8.33
 
@@ -91,26 +110,6 @@ the file-associations component. Windows 11 may still show its one-time
   permissions, ACLs, and extended attributes across
   volumes, and shell-integration settings actually gate
   the Explorer menu.
-
-## What's new in 10.8.32
-
-- **Elevation safety.** Declining the administrator prompt
-  never deletes files by guesswork, partial output is
-  reported instead of silently rerun over, and the elevated
-  retry works when a different administrator account
-  approves it: settings, profiles, password, working
-  directory, mapped drives, and console output are carried
-  across, and a lost context fails loudly instead of
-  reporting success.
-- **Repair safety.** Repair refuses an output that is any
-  part of the input volume set, stages and tests the
-  repaired set before replacing existing outputs, and
-  reports truncated-tail salvage as incomplete.
-- **Archive metadata.** Quick-open listings must match the
-  archive exactly, combined `ch` changes restore the
-  original on failure, large and empty comments round-trip,
-  and archive replacement preserves permissions, ACLs, and
-  extended attributes.
 
 ## Screenshots
 
@@ -572,4 +571,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.33.
+Version 10.8.34.
