@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.34-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.35-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.34 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.35 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.34-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.34/RustRAR-10.8.34-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.34-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.34/RustRAR-10.8.34-Portable.zip) |
-| **Source** | [RustRAR-10.8.34-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.34/RustRAR-10.8.34-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.35-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.35/RustRAR-10.8.35-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.35-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.35/RustRAR-10.8.35-Portable.zip) |
+| **Source** | [RustRAR-10.8.35-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.35/RustRAR-10.8.35-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,26 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.35
+
+- **No silent data loss.** ZIP comments over the 65535-byte
+  format limit are refused instead of truncated, renaming
+  onto an existing entry (including case variants) is a
+  collision, and header-encrypted comment/quick-open edits
+  keep the strongest recovery protection and refuse to drop
+  a signature trailer. `-rr0` now removes a native recovery
+  record inside header-encrypted archives too.
+- **Repair and volumes.** A damaged recovery-record locator
+  or end header is recovered from the parity records
+  themselves, SFX volume sets are handled as sets (recovery
+  volumes included), recovery-volume sets install
+  all-or-nothing, and `ch` refuses in-place edits of SFX
+  payloads instead of corrupting offsets.
+- **GUI and switches.** GUI operations clear every leaked
+  session option before running, partial switch spellings
+  are rejected, and mapped-drive paths in more switch values
+  survive an administrator retry.
 
 ## What's new in 10.8.34
 
@@ -89,27 +109,6 @@ the file-associations component. Windows 11 may still show its one-time
   output detection is budget-bounded, archive replacement
   respects the umask and inherited ACLs, and SFX files stay
   executable on Unix.
-
-## What's new in 10.8.33
-
-- **Repair safety.** Salvage always writes ZIP and refuses
-  an executable/archive-named output instead of replacing
-  it with ZIP bytes; incomplete ZIP repair leaves a
-  pre-existing output untouched; ZIP64 sentinel sizes and
-  data descriptors are parsed exactly; hardlink aliases of
-  the input are refused as outputs.
-- **Recovery records.** The locator-designated record wins
-  over earlier lookalikes, inconsistent parity records are
-  dropped, repaired archives are tested before replacing
-  the original, and header-encrypted archives keep their
-  recovery protection through comment/quick-open changes.
-- **Elevation and metadata.** Read-only targets never
-  prompt, partial-output detection is exact and streamed,
-  mapped/SUBST drives and carried settings survive the
-  administrator retry, archive replacement preserves
-  permissions, ACLs, and extended attributes across
-  volumes, and shell-integration settings actually gate
-  the Explorer menu.
 
 ## Screenshots
 
@@ -571,4 +570,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.34.
+Version 10.8.35.

@@ -782,9 +782,12 @@ fn unc_rewrite_arg(arg: &str) -> String {
         "@",
         "-x@",
         "-n@",
+        "-pm",
         "--sfx-path=",
         "--sfx-icon=",
         "--sfx-image=",
+        "--sfx-license=",
+        "--sfx-setup=",
     ] {
         if let Some(rest) = arg.strip_prefix(prefix) {
             let rewritten = unc_rewrite(rest);
@@ -12621,6 +12624,7 @@ fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
         );
     }
     let preserved_extra = rar5_main_preserved_extra(path);
+    let volume_number = rar5_service::service_info(path).volume_number;
     let crypto = volume_header_crypto()?
         .ok_or_else(|| bad("header encryption requested without a password"))?;
     let mut src = File::open(path)?;
@@ -12635,6 +12639,9 @@ fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
         out.write_all(&rar5_encryption_header(&crypto))?;
         let mut main_body = Vec::new();
         write_vint(&mut main_body, main_flags);
+        if main_flags & 0x0002 != 0 {
+            write_vint(&mut main_body, volume_number.unwrap_or(0));
+        }
         let main = if preserved_extra.is_empty() {
             rar5_block(1, 0, None, None, &main_body)
         } else {
@@ -18478,6 +18485,11 @@ fn repair_rar5_sfx_rr(path: &Path, out: &Path) -> io::Result<bool> {
         copy_range(&mut src, offset, file_len - offset, &mut writer)?;
         writer.flush()?;
         drop(writer);
+        if rar5_service::service_info(&payload_tmp).volume || is_volume_set(path) {
+            // One part of a set cannot be repaired as a lone
+            // SFX; recovery volumes handle the set.
+            return Ok(false);
+        }
         if !rar5_service::has_native_rr(&payload_tmp) {
             return Ok(false);
         }
@@ -19460,6 +19472,14 @@ fn write_zip_eocd(
     cd_size: u64,
     comment: &[u8],
 ) -> io::Result<()> {
+    // The EOCD comment length is a u16: refuse instead of
+    // silently truncating a longer comment to 65535 bytes.
+    if comment.len() > 0xFFFF {
+        return Err(bad(&format!(
+            "ZIP archive comment is {} bytes; the format limit is 65535 bytes",
+            comment.len()
+        )));
+    }
     let zip64 = total >= 0xFFFF || cd_off >= 0xFFFF_FFFF || cd_size >= 0xFFFF_FFFF;
     if zip64 {
         let rec_off = cd_off + cd_size;
@@ -19490,9 +19510,9 @@ fn write_zip_eocd(
     eocd.extend_from_slice(&(total.min(0xFFFF) as u16).to_le_bytes());
     eocd.extend_from_slice(&(cd_size.min(0xFFFF_FFFF) as u32).to_le_bytes());
     eocd.extend_from_slice(&(cd_off.min(0xFFFF_FFFF) as u32).to_le_bytes());
-    eocd.extend_from_slice(&(comment.len().min(0xFFFF) as u16).to_le_bytes());
+    eocd.extend_from_slice(&(comment.len() as u16).to_le_bytes());
     out.write_all(&eocd)?;
-    out.write_all(&comment[..comment.len().min(0xFFFF)])?;
+    out.write_all(comment)?;
     Ok(())
 }
 
@@ -20392,6 +20412,24 @@ pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
     if !found {
         // No rewrite on a missing entry.
         return Err(bad(&format!("entry {old} not found in {}", path.display())));
+    }
+    // Collision precheck for every format, before any rewrite:
+    // exact target, target subtree, a file standing where a
+    // target parent directory must go, and case-insensitive
+    // variants (Windows filesystems fold case, so a staging
+    // rename onto a case-variant would delete that entry).
+    let new_lower = new.to_lowercase();
+    let new_prefix_lower = format!("{new_lower}/");
+    if infos.iter().any(|e| {
+        let name = e.name.trim_end_matches('/');
+        let lower = name.to_lowercase();
+        let in_old = name == old || e.name.starts_with(&old_prefix);
+        !in_old
+            && (lower == new_lower
+                || lower.starts_with(&new_prefix_lower)
+                || (!e.is_dir && new_lower.starts_with(&format!("{lower}/"))))
+    }) {
+        return Err(bad(&format!("entry {new} already exists")));
     }
     if matches!(detect(path), Ok(Format::Rar)) {
         // Rename onto an existing name replaces it, like the
@@ -22758,12 +22796,61 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
         // Native RAR5 RR block first (quick-open is preserved and
         // regenerated so its offsets stay true).
         let service = rar5_service::service_info(path);
-        if service.header_encrypted
-            && recovery_info_at(path, fs::metadata(path)?.len()).is_none()
-        {
-            return Err(bad(
-                "a native recovery record inside header-encrypted headers cannot be removed directly; remove header encryption first",
-            ));
+        if service.header_encrypted {
+            // Remove both forms: decrypt to a private temp,
+            // drop the native block there (comment/quick-open
+            // preserved), re-encrypt. Removing only the parity
+            // trailer left a native record inside the encrypted
+            // headers while reporting success.
+            if sign_orig_len_at(path, fs::metadata(path)?.len()).is_some() {
+                return Err(bad(
+                    "archive carries a signature trailer; removing the recovery record would invalidate it (remove the signature first)",
+                ));
+            }
+            let comment = get_comment_bytes(path)?;
+            let (tmp, tmp_file) = sibling_temp_file(path)?;
+            let result = (|| -> io::Result<bool> {
+                let qo_present = decrypt_rar5_headers(path, tmp_file)?;
+                let had_native = rar5_service::service_info(&tmp).rr_percent.is_some();
+                if let Some(bytes) = &comment {
+                    splice_rar_comment_bytes(&tmp, bytes)?;
+                }
+                rar5_service::rebuild(
+                    &tmp,
+                    &rar5_service::ServicePlan {
+                        qo: Some(qo_present),
+                        rr: Some(None),
+                        comment: None,
+                        lock: None,
+                    },
+                )?;
+                let prev_hp = env::var("RUSTAR_HP").ok();
+                env::set_var("RUSTAR_HP", "1");
+                let encrypted = encrypt_rar5_headers(&tmp);
+                match prev_hp {
+                    Some(v) => env::set_var("RUSTAR_HP", v),
+                    None => env::remove_var("RUSTAR_HP"),
+                }
+                encrypted?;
+                Ok(had_native)
+            })();
+            return match result {
+                Ok(had_native) => {
+                    let had_trailer =
+                        recovery_info_at(path, fs::metadata(path)?.len()).is_some();
+                    rename_preserving_mode(&tmp, path)?;
+                    if had_native || had_trailer {
+                        println!("recovery record removed from {}", path.display());
+                    } else {
+                        println!("{} has no recovery record", path.display());
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    Err(e)
+                }
+            };
         }
         let mut removed_native = false;
         if service.is_rar5 && service.rr_percent.is_some() {
@@ -23006,6 +23093,47 @@ pub fn hard_link_count(path: &Path) -> u64 {
         let _ = path;
         1
     }
+}
+
+/// Install a staged file set all-or-nothing: existing targets
+/// are moved aside first and restored if any rename fails, so
+/// a failure midway never leaves a half-new set in place.
+pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let rollback = |backups: &[(PathBuf, Option<PathBuf>)]| {
+        for (out, backup) in backups.iter().rev() {
+            let _ = fs::remove_file(out);
+            if let Some(backup) = backup {
+                let _ = fs::rename(backup, out);
+            }
+        }
+    };
+    for (_, out) in staged {
+        if fs::symlink_metadata(out).is_ok() {
+            let (backup, backup_file) = sibling_temp_file(out)?;
+            drop(backup_file);
+            let _ = fs::remove_file(&backup);
+            if let Err(e) = fs::rename(out, &backup) {
+                rollback(&backups);
+                return Err(e);
+            }
+            backups.push((out.clone(), Some(backup)));
+        } else {
+            backups.push((out.clone(), None));
+        }
+    }
+    for (stage, out) in staged {
+        if let Err(e) = rename_preserving_mode(stage, out) {
+            rollback(&backups);
+            return Err(e);
+        }
+    }
+    for (_, backup) in &backups {
+        if let Some(backup) = backup {
+            let _ = fs::remove_file(backup);
+        }
+    }
+    Ok(())
 }
 
 /// Rename a temp over its target, preserving the target's
@@ -23357,7 +23485,7 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             } else {
                 env::set_var("RUSTAR_COMMENT_FILE", file);
             }
-        } else if a.starts_with("-sfx") {
+        } else if a == "-sfx" {
             env::set_var("RUSTAR_SFX", "1");
         } else {
             return Err(bad(&format!("unknown ch switch {a} (use -rr[N], -qo[-], -k, -z[file], -sfx)")));
@@ -23386,6 +23514,19 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
         }
     }
     let format = detect(archive)?;
+    // SFX payloads sit at an offset: in-place service edits
+    // would corrupt stub/payload offsets. Refuse clearly
+    // instead of half-applying; convert with s- first.
+    let sfx_offset = match format {
+        Format::Zip => zip_offset(archive).unwrap_or(0),
+        Format::Rar => rar_offset(archive).unwrap_or(0),
+        _ => 0,
+    };
+    if sfx_offset > 0 && (comment_text.is_some() || want_rr.is_some() || want_qo.is_some() || want_lock) {
+        return Err(bad(
+            "ch cannot modify an SFX archive in place; remove the stub with s- first",
+        ));
+    }
     if comment_text.is_some() && !matches!(format, Format::Zip | Format::Rar) {
         return Err(bad("-z archive comment is only supported for ZIP and RAR archives"));
     }
@@ -23419,19 +23560,6 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
         if service.is_rar5 && service.header_encrypted {
             return Err(bad(
                 "locking a header-encrypted archive is not supported",
-            ));
-        }
-    }
-    // -rr0 with -qo- on a header-encrypted archive: removing
-    // quick-open re-protects at the native percent found inside
-    // the encrypted headers, resurrecting the record -rr0 just
-    // removed. Refuse the combination instead of reporting a
-    // success that leaves recovery in place.
-    if want_rr.as_deref() == Some("0") && want_qo.is_some() {
-        let service = rar5_service::service_info(archive);
-        if service.is_rar5 && service.header_encrypted {
-            return Err(bad(
-                "-rr0 cannot be combined with -qo- on a header-encrypted archive; remove header encryption first, or run the changes separately",
             ));
         }
     }
@@ -23520,6 +23648,11 @@ fn ch_apply(
                     "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names; remove header encryption first, or use -qo- to remove quick-open",
                 ));
             }
+            if sign_orig_len_at(archive, fs::metadata(archive)?.len()).is_some() {
+                return Err(bad(
+                    "archive carries a signature trailer; removing quick-open would invalidate it (remove the signature first)",
+                ));
+            }
             let comment = get_comment_bytes(archive)?;
             // A parity trailer (including one just written by an
             // earlier -rr in this same ch) is dropped by the
@@ -23529,10 +23662,18 @@ fn ch_apply(
             let (tmp, tmp_file) = sibling_temp_file(archive)?;
             let result = (|| -> io::Result<Option<u32>> {
                 decrypt_rar5_headers(archive, tmp_file)?;
-                let rr_percent = trailer_percent.or_else(|| {
-                    rar5_service::service_info(&tmp)
-                        .rr_percent
-                        .filter(|&p| p > 0)
+                let native_percent = rar5_service::service_info(&tmp)
+                    .rr_percent
+                    .filter(|&p| p > 0);
+                // An explicit -rr in this same ch wins; otherwise
+                // keep the stronger of native/trailer protection.
+                let requested = want_rr
+                    .as_deref()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&p| p > 0);
+                let rr_percent = requested.or(match (native_percent, trailer_percent) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
                 });
                 if let Some(bytes) = &comment {
                     splice_rar_comment_bytes(&tmp, bytes)?;
@@ -23644,8 +23785,12 @@ fn set_comment_dispatch(path: &Path, text: &str) -> io::Result<()> {
     match detect(path)? {
         Format::Zip => {
             ensure_unlocked(path)?;
-            // Preserve the lock marker if present (ensure_unlocked above
-            // already refused locked archives, so this is just the text).
+            if text.len() > 0xFFFF {
+                return Err(bad(&format!(
+                    "ZIP archive comment is {} bytes; the format limit is 65535 bytes",
+                    text.len()
+                )));
+            }
             set_zip_comment(path, text)
         }
         Format::Rar => {
@@ -24436,6 +24581,11 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
         // protecting percent (trailer here, native from the
         // decrypted temp) and re-protect after the rename:
         // setting a comment must never silently strip recovery.
+        if sign_orig_len_at(path, fs::metadata(path)?.len()).is_some() {
+            return Err(bad(
+                "archive carries a signature trailer; setting a comment would invalidate it (remove the signature first)",
+            ));
+        }
         let trailer_percent = archive_rr_percent(path);
         let (tmp, tmp_file) = sibling_temp_file(path)?;
         let result = (|| -> io::Result<Option<u32>> {
@@ -24466,7 +24616,12 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
                 None => env::remove_var("RUSTAR_HP"),
             }
             encrypted?;
-            Ok(native_percent.or(trailer_percent))
+            // Both forms may protect the archive at different
+            // percents; keep the stronger protection.
+            Ok(match (native_percent, trailer_percent) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            })
         })();
         return match result {
             Ok(rr_percent) => {
@@ -24723,7 +24878,7 @@ fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
 /// Script options land in the payload comment (ZIP comment or
 /// RAR5 CMT header; a RAR4 payload converts without a script).
 fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
-    if volume_parts(archive).is_some() {
+    if volume_parts(archive).is_some() || is_volume_set(archive) {
         return Err(bad("s conversion does not support volumes"));
     }
     let format = detect(archive)?;
@@ -24803,6 +24958,9 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
 
 /// s-: remove the SFX stub, leaving the plain ZIP or RAR archive.
 fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
+    if is_volume_set(path) {
+        return Err(bad("s- conversion does not support volumes"));
+    }
     let (offset, format) = match zip_offset(path).filter(|&o| o > 0) {
         Some(o) => (o, Format::Zip),
         None => match rar_offset(path).filter(|&o| o > 0) {
@@ -26264,8 +26422,8 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
         }
         return Err(e);
     }
-    for (tmp, out) in &staged {
-        rename_preserving_mode(tmp, out)?;
+    install_staged_set(&staged)?;
+    for (_, out) in &staged {
         println!("created recovery volume {}", out.display());
     }
     println!(
@@ -29441,6 +29599,39 @@ mod tests {
         let fixed = dir.join("fixed.rar");
         repair(&arc, Some(&fixed)).unwrap();
         test(&fixed).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_comment_limit_and_rename_collision() {
+        let dir = unique_temp_dir("rustrar-comment-rename").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("B.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"beta").unwrap();
+        let arc = dir.join("arc.zip");
+        create_archive(
+            &arc,
+            &[
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        // Over-limit ZIP comment is refused, never truncated.
+        let long = "x".repeat(65536);
+        assert!(set_comment_dispatch(&arc, &long).is_err());
+        set_comment_dispatch(&arc, &"x".repeat(65535)).unwrap();
+        assert_eq!(get_comment(&arc).unwrap().unwrap().len(), 65535);
+        // Case-variant rename target is a collision, and the
+        // existing entry survives the refused rename.
+        assert!(rename_entry(&arc, "a.txt", "b.txt").is_err());
+        let names: Vec<String> = list_entry_infos(&arc)
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("B.txt")), "{names:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

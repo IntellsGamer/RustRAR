@@ -602,6 +602,7 @@ pub struct ServiceInfo {
     pub header_encrypted: bool,
     pub main_flags: u64,
     pub volume: bool,
+    pub volume_number: Option<u64>,
     pub qo_present: bool,
     pub qo_offset: u64, // locator value, 0 = not stored
     pub rr_percent: Option<u32>,
@@ -756,6 +757,9 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
                 info.main_flags = vint(&block.body, &mut bp)
                     .ok_or_else(|| bad("corrupt RAR5 main header"))?;
                 info.volume = info.main_flags & 0x0001 != 0;
+                if info.main_flags & 0x0002 != 0 {
+                    info.volume_number = vint(&block.body, &mut bp);
+                }
                 for (rec_type, rec_body) in extra_records(&block.extra) {
                     if rec_type == 1 {
                         let mut rp = 0usize;
@@ -2312,6 +2316,43 @@ fn gf16_invert(matrix: &mut [Vec<u16>]) -> Option<Vec<Vec<u16>>> {
 /// not parse cleanly is not fatal: the parity records right
 /// after it are found by their mark and the header is treated
 /// as untrusted, to be regenerated rather than copied.
+/// Fallback when the main-header locator itself is damaged
+/// (dead locator): scan for parity records whose geometry is
+/// self-consistent. Each record names the protected length,
+/// which is exactly the RR block start, so the block is
+/// recovered from the records instead of the locator.
+fn locate_rr_by_records(f: &mut File, file_len: u64) -> Option<RrLocation> {
+    let mut from = 8u64;
+    loop {
+        let at = find_record_mark(f, from, file_len)?;
+        let mut head = [0u8; 72];
+        if read_exact_at(f, at, &mut head).is_ok() {
+            let protected = u64::from_le_bytes(head[34..42].try_into().unwrap());
+            if protected >= 8
+                && protected < at
+                && at - protected <= 256
+                && record_plausible(f, at, protected)
+            {
+                return Some(RrLocation {
+                    block: Block {
+                        start: protected,
+                        header_end: at,
+                        data_end: file_len,
+                        htype: 3,
+                        hflags: 0,
+                        name: Some("RR".to_string()),
+                        extra: Vec::new(),
+                        body: Vec::new(),
+                    },
+                    percent: 0,
+                    header_trusted: false,
+                });
+            }
+        }
+        from = at + 1;
+    }
+}
+
 fn locate_rr(path: &Path) -> Option<RrLocation> {
     if let Ok(s) = scan(path) {
         // Prefer the locator-designated RR block: an extra/fake
@@ -2363,9 +2404,11 @@ fn locate_rr(path: &Path) -> Option<RrLocation> {
     if &sig != b"Rar!\x1a\x07\x01\x00" {
         return None;
     }
-    let main = read_block_at(&mut f, 8, file_len)?;
+    let Some(main) = read_block_at(&mut f, 8, file_len) else {
+        return locate_rr_by_records(&mut f, file_len);
+    };
     if main.htype != 1 {
-        return None;
+        return locate_rr_by_records(&mut f, file_len);
     }
     let mut rr_offset = 0u64;
     for (rec_type, rec_body) in extra_records(&main.extra) {
@@ -2382,11 +2425,11 @@ fn locate_rr(path: &Path) -> Option<RrLocation> {
         }
     }
     if rr_offset == 0 {
-        return None;
+        return locate_rr_by_records(&mut f, file_len);
     }
     let rr_start = 8 + rr_offset;
     if rr_start >= file_len {
-        return None;
+        return locate_rr_by_records(&mut f, file_len);
     }
     let parsed = read_block_at(&mut f, rr_start, file_len);
     let (percent, header_trusted, parsed_header_end, parsed_data_end) = match &parsed {
@@ -2422,19 +2465,17 @@ fn locate_rr(path: &Path) -> Option<RrLocation> {
     } else {
         let bound = (rr_start + 256).min(file_len);
         let mut search_from = rr_start;
-        let mut first_mark = None;
         loop {
             match find_record_mark(&mut f, search_from, bound) {
                 Some(at) => {
-                    if first_mark.is_none() {
-                        first_mark = Some(at);
-                    }
                     if record_plausible(&mut f, at, rr_start) {
                         break at;
                     }
                     search_from = at + 1;
                 }
-                None => break first_mark?,
+                // Locator points nowhere usable (dead locator):
+                // recover the block from the records themselves.
+                None => return locate_rr_by_records(&mut f, file_len),
             }
         }
     };

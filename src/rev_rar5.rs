@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     bad, check_cancel, crc32, crc32_update, file_crc32, force,
-    read_exact_at, rename_preserving_mode, sibling_temp_file,
+    install_staged_set, read_exact_at, sibling_temp_file,
 };
 
 const MARK: &[u8; 8] = b"Rar!\x1aRev";
@@ -58,13 +58,15 @@ fn coeff(rec_num: usize, j: usize) -> u16 {
 }
 
 pub fn is_rar_set(volumes: &[PathBuf]) -> bool {
-    // stem.partN.rar, stem.rar, and RustRAR split naming stem.rar.001.
+    // stem.partN.rar, stem.rar, RustRAR split naming
+    // stem.rar.001, and an SFX first part stem.part1.exe.
     !volumes.is_empty()
-        && volumes.iter().all(|v| {
+        && volumes.iter().enumerate().all(|(i, v)| {
             v.file_name()
                 .map(|n| {
                     let n = n.to_string_lossy().to_lowercase();
                     n.ends_with(".rar")
+                        || (i == 0 && n.ends_with(".part1.exe"))
                         || n.rsplit_once(".rar.").is_some_and(|(_, d)| {
                             !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
                         })
@@ -196,8 +198,8 @@ pub fn create(
         }
         return Err(e);
     }
-    for (stage, out) in &staged {
-        rename_preserving_mode(stage, out)?;
+    install_staged_set(&staged)?;
+    for (_, out) in &staged {
         println!("created recovery volume {}", out.display());
     }
     println!(
@@ -349,8 +351,15 @@ fn volume_names(dir: &Path, stem: &str, data_count: usize) -> Vec<String> {
     if unpadded {
         width = 1;
     }
+    let sfx_first = dir.join(format!("{stem}.part1.exe")).exists();
     (1..=data_count)
-        .map(|n| format!("{stem}.part{n:0width$}.rar"))
+        .map(|n| {
+            if n == 1 && sfx_first {
+                format!("{stem}.part1.exe")
+            } else {
+                format!("{stem}.part{n:0width$}.rar")
+            }
+        })
         .collect()
 }
 

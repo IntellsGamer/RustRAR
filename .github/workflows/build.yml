@@ -23,6 +23,8 @@ jobs:
         # RUSTAR_* env vars, so parallel tests leak switches
         # (e.g. -rr) into each other and fail nondeterministically.
         run: cargo test --release -- --test-threads=1
+      - name: Shell crate tests
+        run: cargo test --release -p rustrar-shell -- --test-threads=1
       - name: Second-reader cross-check
         run: bash tests/crosscheck.sh ./target/release/rustrar
   windows:
