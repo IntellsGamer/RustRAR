@@ -303,12 +303,52 @@ pub fn bad_nomatch(msg: impl Into<String>) -> io::Error { typed(10, msg) }
 pub fn bad_checksum(msg: impl Into<String>) -> io::Error { typed(3, msg) }
 pub fn bad_archive(msg: impl Into<String>) -> io::Error { typed(13, msg) }
 pub fn bad_usage(msg: impl Into<String>) -> io::Error { typed(7, msg) }
+pub fn bad_open(msg: impl Into<String>) -> io::Error { typed(6, msg) }
+pub fn bad_create(msg: impl Into<String>) -> io::Error { typed(9, msg) }
+pub fn bad_write(msg: impl Into<String>) -> io::Error { typed(5, msg) }
+pub fn bad_read(msg: impl Into<String>) -> io::Error { typed(12, msg) }
+pub fn bad_delete(msg: impl Into<String>) -> io::Error { typed(14, msg) }
 
 fn exit_code_for(e: &io::Error) -> u8 {
     if let Some(t) = e.get_ref().and_then(|r| r.downcast_ref::<ExitError>()) {
         return t.code;
     }
-    let m = e.to_string().to_ascii_lowercase();
+    // Real OS errors carry a trustworthy kind; a filename inside
+    // the message must never outvote it (missing
+    // fixed.rec-corrupt.rar is rc6, not rc13).
+    if e.raw_os_error().is_some() {
+        match e.kind() {
+            io::ErrorKind::NotFound => return 6,
+            io::ErrorKind::AlreadyExists => return 9,
+            io::ErrorKind::InvalidData => return 13,
+            io::ErrorKind::InvalidInput => return 7,
+            io::ErrorKind::StorageFull => return 5,
+            io::ErrorKind::OutOfMemory => return 8,
+            io::ErrorKind::Interrupted => return 255,
+            _ => {}
+        }
+    }
+    // Substring fallback only, and only over the static wording:
+    // quoted spans and path-like tokens (containing /, \ or .)
+    // are stripped first so an entry/archive name such as
+    // overwrite-already-exists.rar or password-required.zip
+    // cannot inject an exit class.
+    let raw = e.to_string().to_ascii_lowercase();
+    let mut unquoted = String::with_capacity(raw.len());
+    let mut quote: Option<char> = None;
+    for c in raw.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None => unquoted.push(c),
+        }
+    }
+    let m = unquoted
+        .split_whitespace()
+        .filter(|t| !t.contains(['/', '\\', '.']))
+        .collect::<Vec<_>>()
+        .join(" ");
     let has = |p: &[&str]| p.iter().any(|x| m.contains(x));
     if has(&["cancel", "stopped", "interrupted", "user abort"]) { 255 }
     else if has(&["wrong password", "bad password", "password required", "password is incorrect", "password incorrect", "incorrect password", "provided password", "authentication failed", "encrypted entry", "headers are encrypted", "header encryption requested without", "decrypt"]) { 11 }
@@ -5696,7 +5736,7 @@ fn open_zip(path: &Path) -> io::Result<zip::ZipArchive<OffsetFile>> {
 
 fn detect(path: &Path) -> io::Result<Format> {
     let meta = fs::metadata(path)
-        .map_err(|e| bad(&format!("cannot open {}: {e}", path.display())))?;
+        .map_err(|e| bad_open(format!("cannot open {}: {e}", path.display())))?;
     if meta.is_dir() {
         return Err(bad(&format!("{} is a directory, not an archive", path.display())));
     }
@@ -7832,7 +7872,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
     }
     let format = detect(path)?;
     fs::create_dir_all(&dest)
-        .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
+        .map_err(|e| bad_create(format!("cannot create destination {}: {e}", dest.display())))?;
     let mut stats = Stats::default();
     let mut dir_modes: Vec<(PathBuf, u32, i64, i64, i64)> = Vec::new();
     let mut seen_targets: HashSet<u64> = HashSet::new();
@@ -9075,7 +9115,7 @@ fn comment_text_from_env() -> io::Result<Option<String>> {
             return Ok(None);
         }
         let raw = fs::read(&file)
-            .map_err(|e| bad(&format!("cannot read comment file {file}: {e}")))?;
+            .map_err(|e| bad_read(format!("cannot read comment file {file}: {e}")))?;
         decode_sc(&raw, 'C', &format!("comment file {file}"))?
     } else if env::var("RUSTAR_COMMENT_STDIN").is_ok_and(|v| v == "1") {
         let mut raw = Vec::new();
@@ -14501,7 +14541,7 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
 fn split(path: &Path, size: u64) -> io::Result<()> {
     if size == 0 { return Err(bad("split size must be > 0")); }
     if size > 16 * 1024 * 1024 * 1024 { return Err(bad("split size too large (max 16 GiB)")); }
-    let meta = fs::metadata(path).map_err(|e| bad(&format!("cannot open {}: {e}", path.display())))?;
+    let meta = fs::metadata(path).map_err(|e| bad_open(format!("cannot open {}: {e}", path.display())))?;
     if meta.len() == 0 { return Err(bad("cannot split an empty file")); }
     // Any existing part (including stale higher parts) blocks
     // without force; with force the whole old set is removed after
@@ -17974,7 +18014,7 @@ pub fn open_with_system(path: &Path) -> io::Result<()> {
     cmd.env_remove("RUSTAR_PASSWORD");
     cmd.spawn()
         .map(|_| ())
-        .map_err(|e| bad(&format!("cannot open {}: {e}", path.display())))
+        .map_err(|e| bad_open(format!("cannot open {}: {e}", path.display())))
 }
 
 pub fn view_entry(path: &Path, entry_name: &str, open: bool) -> io::Result<PathBuf> {
@@ -18178,7 +18218,7 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
                 if matched.is_empty() { out.push(input.clone()); } else { out.extend(matched); }
             } else if let Some(file) = input.strip_prefix('@').filter(|f| !f.is_empty()) {
                 let raw = fs::read(file)
-                    .map_err(|e| bad(&format!("cannot read list file @{file}: {e}")))?;
+                    .map_err(|e| bad_read(format!("cannot read list file @{file}: {e}")))?;
                 if raw.len() > 16 * 1024 * 1024 {
                     return Err(bad(&format!("list file @{file} too large (>16 MiB)")));
                 }
@@ -18498,7 +18538,7 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
         )));
     }
     fs::create_dir_all(&dest)
-        .map_err(|e| bad(&format!("cannot create destination {}: {e}", dest.display())))?;
+        .map_err(|e| bad_create(format!("cannot create destination {}: {e}", dest.display())))?;
     let mut stats = Stats::default();
     let mut seen_targets: HashSet<u64> = HashSet::new();
     let mut deferred_hard_links: Vec<(String, String)> = Vec::new();
@@ -21818,7 +21858,7 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
         return Ok(parts);
     }
     if !path.is_file() {
-        return Err(bad(&format!("cannot open {}: no such file", path.display())));
+        return Err(bad_open(format!("cannot open {}: no such file", path.display())));
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     if is_rar_volume_name(&name) {
@@ -22969,6 +23009,18 @@ mod tests {
         assert_eq!(exit_code_for(&bad_nomatch("nope")), 10);
         assert_eq!(exit_code_for(&bad_checksum("nope")), 3);
         assert_eq!(exit_code_for(&bad_archive("nope")), 13);
+        // Filename substring traps: names must not inject a class.
+        for (msg, code) in [
+            ("cannot open fixed.rec-corrupt.rar: no such file", 6),
+            ("cannot open password-required.zip: no such file", 6),
+            ("cannot create overwrite-already-exists.rar: permission denied", 9),
+            ("cannot read checksum-mismatch.bin: read error", 12),
+            ("cannot delete locked-archive.rar: delete error", 14),
+            ("entry 'wrong password.txt' not found in a.rar", 10),
+        ] {
+            assert_eq!(exit_code_for(&bad(msg)), code, "{msg}");
+        }
+        assert_eq!(exit_code_for(&bad_open("cannot open corrupt.rar")), 6);
         for (msg, code) in [
             ("no entries match xyz", 10),
             ("no file entries match xyz", 10),

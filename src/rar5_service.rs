@@ -1556,17 +1556,22 @@ fn record_plausible(f: &mut File, at: u64, rr_start: u64) -> bool {
 
 /// Percent that reproduces this layout's parity count. A parsed
 /// percent that already matches the geometry is kept (the flip
-/// was elsewhere in the header); otherwise the smallest matching
-/// percent is derived from nd/np. When nd is 100 or 200 the match
-/// is unique, so a flipped percent byte is recovered exactly.
+/// was elsewhere in the header); otherwise the centre of the
+/// matching interval is derived from nd/np (minimax error: the
+/// original percent is information-theoretically ambiguous when
+/// several percents give the same np, e.g. small archives).
+/// When nd is 100 or 200 the match is unique, so a flipped
+/// percent byte is recovered exactly.
 fn percent_for_layout(layout: &RrLayout, parsed: u32) -> u32 {
     let matches = |p: u32| ((layout.nd as u64 * p as u64) / 100).max(1) as usize == layout.np;
     if (1..=1000).contains(&parsed) && matches(parsed) {
         return parsed;
     }
-    (1..=1000).find(|&p| matches(p)).unwrap_or_else(|| {
-        ((layout.np as u64 * 100) / layout.nd.max(1) as u64).max(1) as u32
-    })
+    let matching: Vec<u32> = (1..=1000).filter(|&p| matches(p)).collect();
+    match (matching.first(), matching.last()) {
+        (Some(&lo), Some(&hi)) => (lo + hi) / 2,
+        _ => ((layout.np as u64 * 100) / layout.nd.max(1) as u64).max(1) as u32,
+    }
 }
 
 fn random_archive_id() -> u64 {
@@ -2636,6 +2641,28 @@ mod tests {
             );
             crate::test(&repaired).unwrap();
         }
+        // Percent-byte flip on a small archive: nd is small, so
+        // several percents reproduce np and the original percent
+        // is ambiguous. Everything else must recover exactly:
+        // protected bytes, parity records and archive id are
+        // byte-identical; only the RR header CRC + percent vint
+        // may differ, and the chosen percent reproduces np.
+        let mut damaged = intact.clone();
+        damaged[records_start - 1] ^= 0xff;
+        fs::write(&path, &damaged).unwrap();
+        let repaired = dir.join("small-percent-fixed.rar");
+        let outcome = repair_rr(&path, &repaired)
+            .unwrap()
+            .expect("no RR repair for percent flip");
+        assert_eq!(outcome.damaged_sectors, 0);
+        let fixed = fs::read(&repaired).unwrap();
+        assert_eq!(fixed.len(), intact.len());
+        assert_eq!(&fixed[..rr_start], &intact[..rr_start]);
+        assert_eq!(&fixed[records_start..], &intact[records_start..]);
+        let layout = RrLayout::new(rr_start as u64, outcome.percent).unwrap();
+        let orig_layout = RrLayout::new(rr_start as u64, 5).unwrap();
+        assert_eq!(layout.np, orig_layout.np);
+        crate::test(&repaired).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

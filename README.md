@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.22-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.23-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.22 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.23 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.22-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.22/RustRAR-10.8.22-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.22-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.22/RustRAR-10.8.22-Portable.zip) |
-| **Source** | [RustRAR-10.8.22-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.22/RustRAR-10.8.22-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.23-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.23/RustRAR-10.8.23-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.23-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.23/RustRAR-10.8.23-Portable.zip) |
+| **Source** | [RustRAR-10.8.23-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.23/RustRAR-10.8.23-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,21 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.23
+
+- **Exit codes cannot be injected by filenames.** Typed error
+  classes now cover open/create/read/delete producers, real OS
+  errors classify by kind, and the message-wording fallback
+  strips quoted and path-like tokens first, so a missing
+  `fixed.rec-corrupt.rar` exits 6 (open), not 13 (bad archive),
+  and `overwrite-already-exists.rar` cannot fake rc9 wording.
+- **Recovery percent flip.** When the recovery-record percent
+  byte itself is damaged on a small archive, several percents
+  reproduce the same parity count; repair now picks the centre
+  of that interval and recovers protected bytes, parity records
+  and archive id byte-identically (exact percent recovery when
+  the geometry makes it unique, as before).
 
 ## What's new in 10.8.22
 
@@ -686,4 +701,4 @@ volumes by itself (the cross-check feeds it the concatenated
 volume stream, which it extracts byte-identical; 7-Zip, unar,
 rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.22.
+Version 10.8.23.
