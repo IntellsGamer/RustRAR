@@ -2206,7 +2206,7 @@ fn ibck_position(args: &[String]) -> Option<usize> {
             i += 2;
             continue;
         }
-        if a == "-ibck" && (i < cmd_idx || !literal_cmd) {
+        if a == "-ibck" && (i < cmd_idx || (!literal_cmd && operands <= 1)) {
             return Some(i);
         }
         if i > cmd_idx && !a.starts_with('-') {
@@ -6022,6 +6022,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 if let Some(s) = min { env::set_var("RUSTAR_OI_MIN", parse_size(s)?.to_string()); }
             }
         } else if a == "-ibck" {
+            // Reaching the parser means it was not in background
+            // switch position (or this is the background child).
+            if env::var("RUSTAR_IBCK_CHILD").is_err() {
+                return Err(bad("-ibck must come before the archive operands"));
+            }
         } else if a == "-ierr" {
             env::set_var("RUSTAR_IERR_STDERR", "1");
         } else if a == "-se" {
