@@ -661,7 +661,8 @@ jobs:
                 if ($part) { $openPath = $part.FullName }
               }
             }
-            if ($created.Rc -ne 0 -or -not (Test-Path $openPath)) {
+            # rc1 = nonfatal warning (archive created), like the original.
+            if (($created.Rc -ne 0 -and $created.Rc -ne 1) -or -not (Test-Path $openPath)) {
               $results += [pscustomobject]@{ Fixture = $name; Status = 'CREATE-FAIL'
                 OrigRc = $created.Rc; NativeRc = ''; Detail = 'oracle could not create fixture' }
               Write-Host "CREATE-FAIL $name rc=$($created.Rc)"
@@ -840,7 +841,8 @@ jobs:
               }
               if ($part) { $openPath = $part.FullName }
             }
-            if ($created.Rc -ne 0 -or -not (Test-Path $openPath)) {
+            # rc1 = nonfatal warning (archive created), like the original.
+            if (($created.Rc -ne 0 -and $created.Rc -ne 1) -or -not (Test-Path $openPath)) {
               $results += [pscustomobject]@{ Fixture = $name; Status = 'FAIL'
                 OrigRc = ''; NativeRc = $created.Rc
                 Detail = 'RustRAR could not create fixture' }
