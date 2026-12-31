@@ -1380,61 +1380,13 @@ fn set_env(pairs: &[(&str, Option<&str>)]) {
     }
 }
 
-/// Every operation variable the core reads, cleared before each
-/// GUI operation and restored afterwards. A leaked session value
-/// (an -ep4 prefix, large-memory-pages, rar-filters opt-out, a
-/// stale limit, ...) must never resurrect
-/// into a GUI operation. Persisted settings are re-applied on
-/// top of the cleared state (so the large-memory-pages setting
-/// still works, from the settings file rather than ambient
-/// env), then the dialog's own values. Keep in sync with the
-/// identical list in gui.rs. Process-role markers (config
-/// location, elevation/ibck guards) are not operation options
-/// and are not cleared.
-const CANONICAL_OP_ENV: &[&str] = &[
-    "RUSTAR_LEVEL", "RUSTAR_METHOD", "RUSTAR_SOLID", "RUSTAR_OVERWRITE",
-    "RUSTAR_DICTIONARY", "RUSTAR_NAME_ENCODING", "RUSTAR_FORCE", "RUSTAR_SFX",
-    "RUSTAR_KB", "RUSTAR_HP", "RUSTAR_VOLUME", "RUSTAR_THREADS",
-    "RUSTAR_EP", "RUSTAR_AG", "RUSTAR_RECURSE", "RUSTAR_WILDCARD_INPUTS",
-    "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL", "RUSTAR_SM",
-    "RUSTAR_TA", "RUSTAR_TB", "RUSTAR_AP", "RUSTAR_ED",
-    "RUSTAR_TL", "RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK",
-    "RUSTAR_MS", "RUSTAR_CFG_OFF", "RUSTAR_QUIET", "RUSTAR_INUL",
-    "RUSTAR_IDC", "RUSTAR_ILOG", "RUSTAR_WORKDIR", "RUSTAR_RI",
-    "RUSTAR_RI_SLEEP", "RUSTAR_SI", "RUSTAR_SO", "RUSTAR_C_OFF",
-    "RUSTAR_OL", "RUSTAR_OP", "RUSTAR_OH", "RUSTAR_AD",
-    "RUSTAR_AS", "RUSTAR_AI", "RUSTAR_DS", "RUSTAR_VER",
-    "RUSTAR_TS", "RUSTAR_DELETE_MODE", "RUSTAR_SC_G", "RUSTAR_SC_L",
-    "RUSTAR_SC_C", "RUSTAR_EN", "RUSTAR_RV", "RUSTAR_RR",
-    "RUSTAR_HT", "RUSTAR_QO", "RUSTAR_SOLID_PAR", "RUSTAR_VP",
-    "RUSTAR_VN", "RUSTAR_ISND", "RUSTAR_AC", "RUSTAR_AO",
-    "RUSTAR_DH", "RUSTAR_OC", "RUSTAR_IEML", "RUSTAR_SE",
-    "RUSTAR_IERR", "RUSTAR_OI", "RUSTAR_OS", "RUSTAR_OW",
-    "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_PATH", "RUSTAR_SFX_SETUP",
-    "RUSTAR_SFX_SILENT", "RUSTAR_SFX_OVERWRITE", "RUSTAR_SFX_LICENSE", "RUSTAR_SFX_LICENSE_TITLE",
-    "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON", "RUSTAR_SFX_TEMPMODE", "RUSTAR_SFX_TEMP_QUESTION",
-    "RUSTAR_SFX_TEMP_TITLE", "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_CLEAR", "RUSTAR_AF",
-    "RUSTAR_COMMENT_TEXT", "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN",
-    "RUSTAR_COMMENT_BYTES_FILE", "RUSTAR_LOCK",
-    "RUSTAR_TEST_AFTER", "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_EXTRACT_GATE",
-    "RUSTAR_AG_BEFORE", "RUSTAR_AM", "RUSTAR_CLI_ADD", "RUSTAR_CP",
-    "RUSTAR_DA", "RUSTAR_DICT", "RUSTAR_DICT_X", "RUSTAR_DICT_X_LIMIT",
-    "RUSTAR_EATTR", "RUSTAR_FILES_ONLY", "RUSTAR_FORCE_ADD", "RUSTAR_FRESHEN_ADD",
-    "RUSTAR_HENC_ENCRYPT_AFTER_POST", "RUSTAR_HENC_PLAIN_TMP", "RUSTAR_IADM", "RUSTAR_IDN",
-    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG",
-    "RUSTAR_IOFF", "RUSTAR_IVER", "RUSTAR_LIM", "RUSTAR_LIM_DEADLINE",
-    "RUSTAR_LIM_DISK", "RUSTAR_LIM_MEM", "RUSTAR_LISTFILES", "RUSTAR_LOG",
-    "RUSTAR_MA", "RUSTAR_MAX_DICT_EXTRACT_GB", "RUSTAR_MAX_TOTAL_BYTES", "RUSTAR_MC",
-    "RUSTAR_ME", "RUSTAR_MES", "RUSTAR_MLP", "RUSTAR_MOTW_MODE",
-    "RUSTAR_MOTW_TYPES", "RUSTAR_MOTW_ZONE_ONLY", "RUSTAR_NOPE_X", "RUSTAR_OI_MIN",
-    "RUSTAR_OI_MODE", "RUSTAR_OM", "RUSTAR_ONI", "RUSTAR_OPEN",
-    "RUSTAR_POST_ACTIVE", "RUSTAR_POST_DONE", "RUSTAR_PRESERVE_QO", "RUSTAR_PRESERVE_RR",
-    "RUSTAR_PROHIBITED_ENABLED", "RUSTAR_PROHIBITED_TYPES", "RUSTAR_SFX_ADMIN", "RUSTAR_SFX_MODULE",
-    "RUSTAR_SV", "RUSTAR_TIME_SEL", "RUSTAR_TK_DATE", "RUSTAR_TL_MTIME",
-    "RUSTAR_VD", "RUSTAR_VD_ACTIVE", "RUSTAR_VOLUME_ACTIVE", "RUSTAR_VOLUME_AUTO",
-    "RUSTAR_VOLUME_LIST", "RUSTAR_VOLUME_TMP_POST", "RUSTAR_EP4", "RUSTAR_LARGE_MEMORY_PAGES",
-    "RUSTAR_RAR_FILTERS",
-];
+/// The cleared operation set is defined once in the core
+/// (crate::CANONICAL_OP_ENV) and shared by both front ends.
+/// Persisted settings are re-applied on top of the cleared
+/// state (so the large-memory-pages setting still works, from
+/// the settings file rather than ambient env), then the
+/// dialog's own values.
+use crate::CANONICAL_OP_ENV;
 
 /// Process-global env is shared by every worker: one operation
 /// at a time may hold it. A backgrounded operation keeps the
@@ -1477,6 +1429,19 @@ struct EnvGuard {
 }
 impl EnvGuard {
     fn new() -> Self {
+        Self::with_settings(true)
+    }
+    /// Guard for operations that must not read dialog
+    /// operation options (rename, archive information): the
+    /// canonical set is cleared and persisted settings are
+    /// not layered back on, so the core falls back to the
+    /// saved settings file exactly as in the other front end.
+    /// Values the caller sets explicitly through `set` still
+    /// apply. Like `new`, only the outermost guard clears.
+    fn neutral() -> Self {
+        Self::with_settings(false)
+    }
+    fn with_settings(apply_settings: bool) -> Self {
         let outermost = env_guard_depth() == 0;
         let lock = if outermost {
             Some(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1494,7 +1459,9 @@ impl EnvGuard {
             let clear: Vec<(&str, Option<&str>)> =
                 CANONICAL_OP_ENV.iter().map(|k| (*k, None)).collect();
             guard.set(&clear);
-            apply_settings_env(&crate::load_settings());
+            if apply_settings {
+                apply_settings_env(&crate::load_settings());
+            }
         }
         guard
     }
@@ -11831,20 +11798,14 @@ fn do_rename(app: *mut App) {
             let old_name = row.info.name.clone();
             let new_worker = new_name.clone();
             let outcome = run_worker(owner, "Renaming entry", move |_cancel| {
-                let mut guard = EnvGuard::new();
                 // A rename repacks the archive; the Add dialog's
                 // compression choices (and any carried elevated
-                // options) must not silently recompress it at a
-                // different level, method, dictionary, or name
-                // encoding. Cleared values fall back to the
-                // saved settings in the core.
-                guard.set(&[
-                    ("RUSTAR_LEVEL", None),
-                    ("RUSTAR_METHOD", None),
-                    ("RUSTAR_DICTIONARY", None),
-                    ("RUSTAR_DICT", None),
-                    ("RUSTAR_NAME_ENCODING", None),
-                ]);
+                // options, solid/overwrite/threads included)
+                // must not silently recompress it. The neutral
+                // guard clears the whole canonical set and
+                // layers nothing back on; cleared values fall
+                // back to the saved settings in the core.
+                let _guard = EnvGuard::neutral();
                 crate::rename_entry(&archive_worker, &old_name, &new_worker)
                     .map(|()| format!("Renamed {old_name} -> {new_worker}"))
                     .map_err(|e| format!("Rename failed: {e}"))
@@ -12798,6 +12759,16 @@ fn cluster_size(path: &Path) -> u64 {
     }
 }
 
+/// File identity for snapshot revalidation: size plus both
+/// timestamps, so a same-size replacement is still a change.
+fn archive_identity(
+    path: &Path,
+) -> (u64, Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
+    std::fs::metadata(path)
+        .map(|m| (m.len(), m.modified().ok(), m.created().ok()))
+        .unwrap_or((0, None, None))
+}
+
 /// Advanced SFX options (INFOSFX button): the script fields the
 /// built-in stub honors, persisted and applied on SFX conversion.
 /// Archive information: the five original 225x227 pages
@@ -12825,8 +12796,21 @@ fn info_dialog(app: *mut App) {
         }
         let entries = (*app).entries.clone();
         let selected = (*app).selected_entries();
+        // Pending-snapshot identity: the dialog edits are
+        // computed against this snapshot (comment, recovery
+        // percent, lock, SFX size), so applying them after
+        // the archive changed underneath the open dialog
+        // would overwrite the newer state with stale
+        // decisions. The identity brackets the snapshot reads
+        // on both sides: a change during the reads would pair
+        // values from one version with the identity of
+        // another, so it refuses instead of opening. The
+        // worker revalidates the same way before applying.
+        // The neutral guard keeps dialog/carried operation
+        // options out of the reads.
+        let snapshot_identity = archive_identity(&archive);
         let (meta, comment) = {
-            let _guard = EnvGuard::new();
+            let _guard = EnvGuard::neutral();
             (
                 crate::archive_meta(&archive),
                 crate::get_comment(&archive)
@@ -12835,15 +12819,13 @@ fn info_dialog(app: *mut App) {
                     .unwrap_or_default(),
             )
         };
-        // Pending-snapshot identity: the dialog edits are
-        // computed against this snapshot (comment, recovery
-        // percent, lock, SFX size), so applying them after
-        // the archive changed underneath the open dialog
-        // would overwrite the newer state with stale
-        // decisions. The worker revalidates before applying.
-        let snapshot_identity = std::fs::metadata(&archive)
-            .map(|m| (m.len(), m.modified().ok()))
-            .unwrap_or((0, None));
+        if archive_identity(&archive) != snapshot_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed while its information was being read; nothing was shown. Try again.",
+            );
+            return;
+        }
         let snapshot_comment = comment.clone();
         let snapshot_locked = meta.locked;
         let snapshot_sfx_size = meta.sfx_size;
@@ -12899,9 +12881,8 @@ fn info_dialog(app: *mut App) {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let archive_time = std::fs::metadata(&archive)
-            .and_then(|m| m.modified())
-            .ok()
+        let archive_time = snapshot_identity
+            .1
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| crate::fmt_unix_time(d.as_secs()))
             .unwrap_or_default();
@@ -13338,7 +13319,11 @@ fn info_dialog(app: *mut App) {
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
         let slot_worker = slot.clone();
         let outcome = run_worker(owner, "Applying archive options", move |_cancel| {
-            let mut guard = EnvGuard::new();
+            // Neutral guard: only the SFX options chosen in
+            // this dialog layer over the cleared set; dialog
+            // or carried operation options never reach the
+            // comment/lock/protect steps.
+            let mut guard = EnvGuard::neutral();
             let refs: Vec<(&str, Option<&str>)> =
                 sfx_env.iter().map(|(k, v)| (*k, v.as_deref())).collect();
             guard.set(&refs);
@@ -13346,17 +13331,18 @@ fn info_dialog(app: *mut App) {
             // changed while the dialog was open (another
             // operation, an external edit), the decisions
             // computed from the stale snapshot must not be
-            // applied over the newer state.
+            // applied over the newer state. The identity
+            // brackets the fresh reads on both sides, so a
+            // change during them cannot slip through either.
             {
-                let identity = std::fs::metadata(&archive_worker)
-                    .map(|m| (m.len(), m.modified().ok()))
-                    .unwrap_or((0, None));
+                let identity = archive_identity(&archive_worker);
                 let fresh_meta = crate::archive_meta(&archive_worker);
                 let fresh_comment = crate::get_comment(&archive_worker)
                     .ok()
                     .flatten()
                     .unwrap_or_default();
                 if identity != snapshot_identity
+                    || archive_identity(&archive_worker) != snapshot_identity
                     || fresh_comment != snapshot_comment
                     || fresh_meta.recovery_percent.unwrap_or(0) != current_recovery
                     || fresh_meta.locked != snapshot_locked

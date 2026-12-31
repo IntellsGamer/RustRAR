@@ -453,59 +453,9 @@ fn neutral_op_env(password: Option<String>, keep_password: bool) -> OpEnv {
     }
 }
 
-/// Every operation variable the core reads, cleared before each
-/// GUI operation and restored afterwards. A leaked session value
-/// (an -ep4 prefix, large-memory-pages, rar-filters opt-out, a
-/// stale limit, ...) must never resurrect
-/// into a GUI operation; the operation's own snapshot is layered
-/// on top of the cleared state. Keep in sync with the identical
-/// list in win32.rs. Process-role markers (config location,
-/// elevation/ibck guards) are deliberately not operation options
-/// and are not cleared.
-const CANONICAL_OP_ENV: &[&str] = &[
-    "RUSTAR_LEVEL", "RUSTAR_METHOD", "RUSTAR_SOLID", "RUSTAR_OVERWRITE",
-    "RUSTAR_DICTIONARY", "RUSTAR_NAME_ENCODING", "RUSTAR_FORCE", "RUSTAR_SFX",
-    "RUSTAR_KB", "RUSTAR_HP", "RUSTAR_VOLUME", "RUSTAR_THREADS",
-    "RUSTAR_EP", "RUSTAR_AG", "RUSTAR_RECURSE", "RUSTAR_WILDCARD_INPUTS",
-    "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL", "RUSTAR_SM",
-    "RUSTAR_TA", "RUSTAR_TB", "RUSTAR_AP", "RUSTAR_ED",
-    "RUSTAR_TL", "RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK",
-    "RUSTAR_MS", "RUSTAR_CFG_OFF", "RUSTAR_QUIET", "RUSTAR_INUL",
-    "RUSTAR_IDC", "RUSTAR_ILOG", "RUSTAR_WORKDIR", "RUSTAR_RI",
-    "RUSTAR_RI_SLEEP", "RUSTAR_SI", "RUSTAR_SO", "RUSTAR_C_OFF",
-    "RUSTAR_OL", "RUSTAR_OP", "RUSTAR_OH", "RUSTAR_AD",
-    "RUSTAR_AS", "RUSTAR_AI", "RUSTAR_DS", "RUSTAR_VER",
-    "RUSTAR_TS", "RUSTAR_DELETE_MODE", "RUSTAR_SC_G", "RUSTAR_SC_L",
-    "RUSTAR_SC_C", "RUSTAR_EN", "RUSTAR_RV", "RUSTAR_RR",
-    "RUSTAR_HT", "RUSTAR_QO", "RUSTAR_SOLID_PAR", "RUSTAR_VP",
-    "RUSTAR_VN", "RUSTAR_ISND", "RUSTAR_AC", "RUSTAR_AO",
-    "RUSTAR_DH", "RUSTAR_OC", "RUSTAR_IEML", "RUSTAR_SE",
-    "RUSTAR_IERR", "RUSTAR_OI", "RUSTAR_OS", "RUSTAR_OW",
-    "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_PATH", "RUSTAR_SFX_SETUP",
-    "RUSTAR_SFX_SILENT", "RUSTAR_SFX_OVERWRITE", "RUSTAR_SFX_LICENSE", "RUSTAR_SFX_LICENSE_TITLE",
-    "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON", "RUSTAR_SFX_TEMPMODE", "RUSTAR_SFX_TEMP_QUESTION",
-    "RUSTAR_SFX_TEMP_TITLE", "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_CLEAR", "RUSTAR_AF",
-    "RUSTAR_COMMENT_TEXT", "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN",
-    "RUSTAR_COMMENT_BYTES_FILE", "RUSTAR_LOCK",
-    "RUSTAR_TEST_AFTER", "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_EXTRACT_GATE",
-    "RUSTAR_AG_BEFORE", "RUSTAR_AM", "RUSTAR_CLI_ADD", "RUSTAR_CP",
-    "RUSTAR_DA", "RUSTAR_DICT", "RUSTAR_DICT_X", "RUSTAR_DICT_X_LIMIT",
-    "RUSTAR_EATTR", "RUSTAR_FILES_ONLY", "RUSTAR_FORCE_ADD", "RUSTAR_FRESHEN_ADD",
-    "RUSTAR_HENC_ENCRYPT_AFTER_POST", "RUSTAR_HENC_PLAIN_TMP", "RUSTAR_IADM", "RUSTAR_IDN",
-    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG",
-    "RUSTAR_IOFF", "RUSTAR_IVER", "RUSTAR_LIM", "RUSTAR_LIM_DEADLINE",
-    "RUSTAR_LIM_DISK", "RUSTAR_LIM_MEM", "RUSTAR_LISTFILES", "RUSTAR_LOG",
-    "RUSTAR_MA", "RUSTAR_MAX_DICT_EXTRACT_GB", "RUSTAR_MAX_TOTAL_BYTES", "RUSTAR_MC",
-    "RUSTAR_ME", "RUSTAR_MES", "RUSTAR_MLP", "RUSTAR_MOTW_MODE",
-    "RUSTAR_MOTW_TYPES", "RUSTAR_MOTW_ZONE_ONLY", "RUSTAR_NOPE_X", "RUSTAR_OI_MIN",
-    "RUSTAR_OI_MODE", "RUSTAR_OM", "RUSTAR_ONI", "RUSTAR_OPEN",
-    "RUSTAR_POST_ACTIVE", "RUSTAR_POST_DONE", "RUSTAR_PRESERVE_QO", "RUSTAR_PRESERVE_RR",
-    "RUSTAR_PROHIBITED_ENABLED", "RUSTAR_PROHIBITED_TYPES", "RUSTAR_SFX_ADMIN", "RUSTAR_SFX_MODULE",
-    "RUSTAR_SV", "RUSTAR_TIME_SEL", "RUSTAR_TK_DATE", "RUSTAR_TL_MTIME",
-    "RUSTAR_VD", "RUSTAR_VD_ACTIVE", "RUSTAR_VOLUME_ACTIVE", "RUSTAR_VOLUME_AUTO",
-    "RUSTAR_VOLUME_LIST", "RUSTAR_VOLUME_TMP_POST", "RUSTAR_EP4", "RUSTAR_LARGE_MEMORY_PAGES",
-    "RUSTAR_RAR_FILTERS",
-];
+/// The cleared operation set is defined once in the core
+/// (crate::CANONICAL_OP_ENV) and shared by both front ends.
+use crate::CANONICAL_OP_ENV;
 
 fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2438,6 +2388,14 @@ impl App {
     }
 
     fn show_info(&mut self) {
+        // Cached entries plus a fresh file size would mix two
+        // versions of the archive while a worker rewrites it.
+        if self.job.is_some() {
+            self.status =
+                "An operation is running; wait for it to finish before showing archive information."
+                    .into();
+            return;
+        }
         if let Some(p) = self.archive.clone() {
             let total: u64 = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
             let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
@@ -5902,8 +5860,16 @@ impl App {
                                         ),
                                         (
                                             "RUSTAR_VOLUME",
+                                            // The core reads a byte
+                                            // count; the dialog text
+                                            // may carry a suffix
+                                            // (10M), which must be
+                                            // converted, not passed
+                                            // through to be dropped.
                                             if volume {
-                                                Some(self.add_volume.trim().to_string())
+                                                crate::parse_size(self.add_volume.trim())
+                                                    .ok()
+                                                    .map(|n| n.to_string())
                                             } else {
                                                 None
                                             },
