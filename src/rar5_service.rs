@@ -50,9 +50,9 @@
 //!   `-v` instead of carrying such a block into the set).
 //!   Header-encrypted archives cannot be scanned or rebuilt
 //!   here at all (no password/crypto in this module): creation
-//!   encrypts the QO service data with the headers and drops
-//!   the locator (absent/0 is the format's "not stored" form,
-//!   readers scan), and `rebuild` refuses with that reason
+//!   encrypts the QO service data with the headers, remaps its
+//!   cached offsets to the encrypted layout and rewrites the
+//!   locator to match, and `rebuild` refuses with that reason
 //!   rather than writing plain service data or a guessed
 //!   locator offset into encrypted headers.
 
@@ -643,6 +643,20 @@ fn extra_records(extra: &[u8]) -> Vec<(u64, &[u8])> {
     out
 }
 
+/// Recovery percent from an RR header's extra area: the first
+/// service-data record (type 7) is authoritative, so scan,
+/// rebuild and repair all report the same percent even when a
+/// header carries duplicate records.
+fn rr_percent_of(extra: &[u8]) -> Option<u32> {
+    for (rec_type, rec_body) in extra_records(extra) {
+        if rec_type == 7 {
+            let mut rp = 0usize;
+            return vint(rec_body, &mut rp).map(|pct| pct as u32);
+        }
+    }
+    None
+}
+
 fn block_name(body: &[u8]) -> Option<String> {
     let mut fp = 0usize;
     let file_flags = vint(body, &mut fp)?;
@@ -673,6 +687,12 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
         return Err(bad("not a RAR5 archive"));
     }
     let mut info = ServiceInfo { is_rar5: true, ..Default::default() };
+    // Every RR service block as (start, percent from its first
+    // service-data record). The reported percent is resolved
+    // after the walk from the locator-designated block (or the
+    // last one), matching repair: an earlier lookalike block
+    // must not shadow the real record's percent.
+    let mut rr_blocks: Vec<(u64, Option<u32>)> = Vec::new();
     let mut blocks = Vec::new();
     let mut main: Option<Block> = None;
     let mut end: Option<Block> = None;
@@ -804,19 +824,7 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
                     info.qo_present = true;
                 }
                 if block.htype == 3 && block.name.as_deref() == Some("RR") {
-                    for (rec_type, rec_body) in extra_records(&block.extra) {
-                        if rec_type == 7 {
-                            let mut rp = 0usize;
-                            if let Some(pct) = vint(rec_body, &mut rp) {
-                                if info.rr_percent.is_none() {
-                                    info.rr_percent = Some(pct as u32);
-                                }
-                            }
-                        }
-                    }
-                    if info.rr_percent.is_none() {
-                        info.rr_percent = Some(0);
-                    }
+                    rr_blocks.push((block.start, rr_percent_of(&block.extra)));
                 }
                 if block.htype == 2
                     && extra_records(&block.extra).iter().any(|(t, _)| *t == 2)
@@ -843,6 +851,17 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
         pos = data_end;
     }
     let main = main.ok_or_else(|| bad("corrupt RAR5 archive (no main header)"))?;
+    if !rr_blocks.is_empty() {
+        let chosen = if info.rr_offset > 0 {
+            rr_blocks
+                .iter()
+                .find(|(start, _)| *start == main.start + info.rr_offset)
+                .or_else(|| rr_blocks.last())
+        } else {
+            rr_blocks.last()
+        };
+        info.rr_percent = Some(chosen.and_then(|(_, pct)| *pct).unwrap_or(0));
+    }
     Ok(Scan { blocks, main, end, trailing_start: pos, info })
 }
 
@@ -1334,13 +1353,136 @@ fn main_header(
     crate::rar5_block(1, hflags, Some(&extra), None, &body)
 }
 
+/// True when the bytes after the end header end with a RustRAR
+/// signature/recovery trailer stack. Such a trailer covers the
+/// exact pre-rebuild bytes, so copying it verbatim after a
+/// rebuild that shifted blocks would ship a stale signature or
+/// parity record under a success verdict.
+fn has_trailing_trailer(path: &Path, trailing_start: u64, file_len: u64) -> bool {
+    let Ok(mut f) = File::open(path) else { return false };
+    let mut len = file_len;
+    let mut found = false;
+    for _ in 0..8 {
+        if len <= trailing_start {
+            break;
+        }
+        let mut stripped = false;
+        if len >= 56 {
+            let mut footer = [0u8; 56];
+            if read_exact_at(&mut f, len - 56, &mut footer).is_ok()
+                && &footer[..16] == b"RUSTAR-SIGN-001!"
+            {
+                let orig = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+                if orig >= trailing_start && orig + 56 == len {
+                    len = orig;
+                    stripped = true;
+                    found = true;
+                }
+            }
+        }
+        if !stripped && len >= 64 {
+            let mut footer = [0u8; 64];
+            if read_exact_at(&mut f, len - 64, &mut footer).is_ok()
+                && &footer[..16] == b"RUSTAR-RECOVERY!"
+                && u32::from_le_bytes(footer[16..20].try_into().unwrap()) == 1
+            {
+                let orig = u64::from_le_bytes(footer[24..32].try_into().unwrap());
+                let block_size =
+                    u32::from_le_bytes(footer[32..36].try_into().unwrap()) as u64;
+                let num_blocks =
+                    u32::from_le_bytes(footer[36..40].try_into().unwrap()) as u64;
+                let num_parity =
+                    u32::from_le_bytes(footer[40..44].try_into().unwrap()) as u64;
+                let trailer_len = num_parity
+                    .saturating_mul(block_size)
+                    .saturating_add(num_blocks.saturating_mul(4))
+                    .saturating_add(64);
+                if orig >= trailing_start && orig.saturating_add(trailer_len) == len {
+                    len = orig;
+                    stripped = true;
+                    found = true;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    found
+}
+
+/// True when `[start, file_len)` is exactly a signature/recovery
+/// trailer stack (one or more layers, nothing else).
+fn trailer_stack_ends_at(f: &mut File, start: u64, file_len: u64) -> bool {
+    trailer_stack_inner_len(f, start, file_len) == Some(start)
+}
+
+/// Length under a trailer stack ending at `file_len`, when the
+/// stack's innermost layer starts at or after `min_start`.
+fn trailer_stack_inner_len(
+    f: &mut File,
+    min_start: u64,
+    file_len: u64,
+) -> Option<u64> {
+    let start = min_start;
+    let mut len = file_len;
+    let mut layers = 0usize;
+    while len > start && layers < 8 {
+        let mut stripped = false;
+        if len >= 56 {
+            let mut footer = [0u8; 56];
+            if read_exact_at(f, len - 56, &mut footer).is_ok()
+                && &footer[..16] == b"RUSTAR-SIGN-001!"
+            {
+                let orig = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+                if orig >= start && orig + 56 == len {
+                    len = orig;
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped && len >= 64 {
+            let mut footer = [0u8; 64];
+            if read_exact_at(f, len - 64, &mut footer).is_ok()
+                && &footer[..16] == b"RUSTAR-RECOVERY!"
+                && u32::from_le_bytes(footer[16..20].try_into().unwrap()) == 1
+            {
+                let orig = u64::from_le_bytes(footer[24..32].try_into().unwrap());
+                let trailer_len = (u32::from_le_bytes(footer[40..44].try_into().unwrap())
+                    as u64)
+                    .saturating_mul(
+                        u32::from_le_bytes(footer[32..36].try_into().unwrap()) as u64,
+                    )
+                    .saturating_add(
+                        (u32::from_le_bytes(footer[36..40].try_into().unwrap()) as u64)
+                            .saturating_mul(4),
+                    )
+                    .saturating_add(64);
+                if orig >= start && orig.saturating_add(trailer_len) == len {
+                    len = orig;
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+        layers += 1;
+    }
+    if layers > 0 {
+        Some(len)
+    } else {
+        None
+    }
+}
+
 /// Rebuild a plain-header RAR5 archive applying `plan`, streaming
 /// block data (never loading the archive). Existing QO/RR blocks
 /// are dropped and regenerated as the plan dictates, so offsets
-/// and parity always match the bytes actually written. Trailing
-/// bytes after the end header (e.g. a signature trailer) are
-/// copied verbatim; callers that cannot tolerate that check
-/// before calling.
+/// and parity always match the bytes actually written. A
+/// signature/recovery trailer after the end header is refused:
+/// it covers the pre-rebuild bytes and would go stale. Other
+/// trailing bytes are copied verbatim.
 ///
 /// A single volume part of a set is rebuilt as that part only:
 /// QO caches this part's headers (split-portion headers as they
@@ -1360,6 +1502,39 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
         // the set at this part.
         return Err(bad(
             "volume part has no end header (truncated volume?); cannot rebuild service blocks without knowing whether the set continues",
+        ));
+    }
+    if s.info.volume
+        && s.end
+            .as_ref()
+            .is_some_and(|end| !valid_end_body(&end.body))
+    {
+        // An empty or malformed end body carries no trustworthy
+        // next-volume flag; normalizing it to a plain end header
+        // would silently truncate the set at this part.
+        return Err(bad(
+            "volume part has a corrupt end header; cannot rebuild service blocks without knowing whether the set continues",
+        ));
+    }
+    {
+        // The main body is exactly archive flags plus the
+        // optional volume number. Trailing body bytes are
+        // corrupt or from a newer format revision; rebuilding
+        // would silently drop them.
+        let mut bp = 0usize;
+        let _ = vint(&s.main.body, &mut bp);
+        if s.info.main_flags & 0x0002 != 0 {
+            let _ = vint(&s.main.body, &mut bp);
+        }
+        if bp != s.main.body.len() {
+            return Err(bad(
+                "corrupt RAR5 main header (trailing body bytes); cannot rebuild service blocks",
+            ));
+        }
+    }
+    if has_trailing_trailer(path, s.trailing_start, fs::metadata(path)?.len()) {
+        return Err(bad(
+            "archive carries a signature/recovery trailer; rebuilding would invalidate it (remove the trailer first)",
         ));
     }
     // QO/RR blocks are always dropped and regenerated here, and
@@ -1446,10 +1621,16 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
         let mut ep = 0usize;
         while ep < s.main.extra.len() {
             let rec_start = ep;
-            let Some(rec_size) = vint(&s.main.extra, &mut ep) else { break };
+            let Some(rec_size) = vint(&s.main.extra, &mut ep) else {
+                return Err(bad(
+                    "corrupt RAR5 main header extra area; cannot rebuild service blocks",
+                ));
+            };
             let rec_end = ep.saturating_add(rec_size as usize);
-            if rec_end > s.main.extra.len() {
-                break;
+            if rec_size == 0 || rec_end > s.main.extra.len() {
+                return Err(bad(
+                    "corrupt RAR5 main header extra area; cannot rebuild service blocks",
+                ));
             }
             let mut rp = ep;
             if vint(&s.main.extra, &mut rp) != Some(1) {
@@ -1785,6 +1966,7 @@ fn append_regenerated_rr(
     percent: u32,
     archive_id: u64,
     suffix_start: u64,
+    drop_trailer: bool,
 ) -> io::Result<()> {
     let src_len = fs::metadata(src_path)?.len();
     // Suffix handling: a valid end header (plus any trailing
@@ -1831,27 +2013,57 @@ fn append_regenerated_rr(
     // Parity over the protected bytes just verified in `tmp`.
     let mut written = File::open(tmp)?;
     write_rr_data(&mut written, layout, archive_id, &mut out)?;
+    // Changed bytes invalidate a trailer after the end
+    // header; a fresh end header changes bytes too.
+    let copy_end = if drop_trailer || matches!(suffix, Suffix::FreshEnd(..)) {
+        File::open(src_path)
+            .ok()
+            .and_then(|mut f| {
+                trailer_stack_inner_len(&mut f, suffix_start, src_len)
+            })
+            .unwrap_or(src_len)
+    } else {
+        src_len
+    };
     match suffix {
         Suffix::Verbatim => {
             let mut src = File::open(src_path)?;
             src.seek(SeekFrom::Start(suffix_start))?;
             crate::copy_cancel(
-                &mut Read::by_ref(&mut src).take(src_len - suffix_start),
+                &mut Read::by_ref(&mut src)
+                    .take(copy_end.saturating_sub(suffix_start)),
                 &mut out,
             )?;
         }
         Suffix::FreshEnd(end_body, trailing_start) => {
             out.write_all(&crate::rar5_block(5, 0, None, None, &end_body))?;
-            if trailing_start < src_len {
+            if trailing_start < copy_end {
                 let mut src = File::open(src_path)?;
                 src.seek(SeekFrom::Start(trailing_start))?;
                 crate::copy_cancel(
-                    &mut Read::by_ref(&mut src).take(src_len - trailing_start),
+                    &mut Read::by_ref(&mut src).take(copy_end - trailing_start),
                     &mut out,
                 )?;
             }
         }
         Suffix::PlainEnd => {
+            // A volume part whose end header is beyond parsing
+            // has an unknown next-volume flag; a plain end
+            // header would silently truncate the set here.
+            let volume = File::open(src_path)
+                .ok()
+                .and_then(|mut f| read_block_at(&mut f, 8, src_len))
+                .is_some_and(|main| {
+                    let mut bp = 0usize;
+                    main.htype == 1
+                        && vint(&main.body, &mut bp)
+                            .is_some_and(|flags| flags & 0x0001 != 0)
+                });
+            if volume {
+                return Err(bad(
+                    "volume part end header is corrupt; repair cannot tell whether the set continues",
+                ));
+            }
             let mut end_body = Vec::new();
             crate::write_vint(&mut end_body, 0);
             out.write_all(&crate::rar5_block(5, 0, None, None, &end_body))?;
@@ -2110,6 +2322,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             percent,
             archive_id,
             records_start + layout.data_len(),
+            false,
         );
         if let Err(e) = append {
             let _ = fs::remove_file(&tmp);
@@ -2338,9 +2551,17 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             // repaired archive keeps its exact recovery record.
             let mut out = fs::OpenOptions::new().append(true).open(&tmp)?;
             let mut src = File::open(path)?;
+            // Repaired protected bytes invalidate a trailer
+            // after the end header; do not carry it stale.
+            let copy_end = if damaged_sectors > 0 || unverified_ranges > 0 {
+                trailer_stack_inner_len(&mut src, suffix_start, file_len)
+                    .unwrap_or(file_len)
+            } else {
+                file_len
+            };
             src.seek(SeekFrom::Start(rr_block.start))?;
             crate::copy_cancel(
-                &mut Read::by_ref(&mut src).take(file_len - rr_block.start),
+                &mut Read::by_ref(&mut src).take(copy_end - rr_block.start),
                 &mut out,
             )?;
             out.flush()?;
@@ -2360,6 +2581,9 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
                 percent,
                 archive_id,
                 suffix_start,
+                damaged_sectors > 0
+                    || dropped_records > 0
+                    || unverified_ranges > 0,
             )?;
         }
         Ok(RepairOutcome {
@@ -2542,17 +2766,23 @@ fn validate_rr_record(f: &mut File, at: u64, file_len: u64) -> Option<RrCandidat
         return None;
     }
     let data_end = records_start.checked_add((np as u64).checked_mul(sector_span)?)?;
+    // The anchor must be a genuine end header: correct type,
+    // valid body, valid header CRC, and nothing after it but
+    // EOF or a trailer stack. An end-shaped block with a bad
+    // CRC embedded in file data (followed by more data) is a
+    // fake anchor and must not make an embedded record look
+    // like the recovery record.
     let anchored = data_end <= file_len
         && (data_end == file_len
             || read_block_at(f, data_end, file_len).is_some_and(|b| {
-                valid_end_body(&b.body)
+                b.htype == 5
+                    && valid_end_body(&b.body)
                     && b.extra.is_empty()
                     && b.data_end == b.header_end
                     && b.header_end - data_end <= 64
-                    // Type 5, or a type byte flip (which also
-                    // breaks the header CRC) on an end-shaped
-                    // block.
-                    && (b.htype == 5 || !header_crc_ok(f, &b))
+                    && header_crc_ok(f, &b)
+                    && (b.data_end == file_len
+                        || trailer_stack_ends_at(f, b.data_end, file_len))
             }));
     // Truncated tail: the record area runs past EOF, but every
     // record position from here to EOF must be record-shaped
@@ -2606,9 +2836,34 @@ fn validate_rr_record(f: &mut File, at: u64, file_len: u64) -> Option<RrCandidat
 /// real recovery record standing in service-block position,
 /// and with no anchored (or truncated-sequence) candidate
 /// there is no native RR at all.
+/// True when walking block headers from the main header lands
+/// exactly on `target`: the block stands in service position
+/// in this archive, not embedded in file data or trailing
+/// bytes. Header CRCs are not required (the locator damage
+/// that brought us here may have flipped one), only sizes
+/// that advance through the file.
+fn walk_reaches(f: &mut File, file_len: u64, target: u64) -> bool {
+    let mut pos = 8u64;
+    for _ in 0..1_000_000 {
+        if pos == target {
+            return true;
+        }
+        if pos > target || pos >= file_len {
+            return false;
+        }
+        let Some(block) = read_block_at(f, pos, file_len) else {
+            return false;
+        };
+        if block.htype == 5 || block.data_end <= pos || block.data_end > file_len {
+            return false;
+        }
+        pos = block.data_end;
+    }
+    false
+}
+
 fn locate_rr_by_records(f: &mut File, file_len: u64) -> Option<RrLocation> {
-    let mut best_anchored: Option<RrCandidate> = None;
-    let mut best_truncated: Option<RrCandidate> = None;
+    let mut candidates: Vec<RrCandidate> = Vec::new();
     let mut pos = 8u64;
     let mut carry: Vec<u8> = Vec::new();
     let mut carry_start = pos;
@@ -2630,19 +2885,15 @@ fn locate_rr_by_records(f: &mut File, file_len: u64) -> Option<RrLocation> {
             if &window[i..i + 4] == b"{RB}" {
                 let at = carry_start + i as u64;
                 if let Some(candidate) = validate_rr_record(f, at, file_len) {
-                    let slot = if candidate.anchored {
-                        &mut best_anchored
-                    } else if candidate.truncated_sequence {
-                        &mut best_truncated
-                    } else {
-                        i += 1;
-                        continue;
-                    };
-                    if slot
-                        .as_ref()
-                        .is_none_or(|best| candidate.records_start >= best.records_start)
-                    {
-                        *slot = Some(candidate);
+                    if candidate.anchored || candidate.truncated_sequence {
+                        // One entry per record area: later records
+                        // of the same area validate identically.
+                        if !candidates
+                            .iter()
+                            .any(|c| c.records_start == candidate.records_start)
+                        {
+                            candidates.push(candidate);
+                        }
                     }
                 }
             }
@@ -2653,7 +2904,24 @@ fn locate_rr_by_records(f: &mut File, file_len: u64) -> Option<RrLocation> {
         carry_start = pos + want as u64 - keep as u64;
         pos += want as u64;
     }
-    let candidate = best_anchored.or(best_truncated)?;
+    // Prefer a candidate the block walk actually reaches (the
+    // real service position) over a merely anchored one, and
+    // anchored over truncated; within a class the last record
+    // area wins.
+    let rank = |c: &RrCandidate, reachable: bool| {
+        (reachable, c.anchored, c.records_start)
+    };
+    let mut best: Option<(bool, RrCandidate)> = None;
+    for candidate in candidates {
+        let reachable = walk_reaches(f, file_len, candidate.protected);
+        let replace = best.as_ref().is_none_or(|(best_reachable, best_candidate)| {
+            rank(&candidate, reachable) >= rank(best_candidate, *best_reachable)
+        });
+        if replace {
+            best = Some((reachable, candidate));
+        }
+    }
+    let candidate = best.map(|(_, candidate)| candidate)?;
     Some(RrLocation {
         block: Block {
             start: candidate.protected,
@@ -2703,13 +2971,7 @@ fn locate_rr(path: &Path) -> Option<RrLocation> {
         let Some(block) = blocks.into_iter().nth(chosen) else {
             return None;
         };
-        let mut percent = 0u32;
-        for (rec_type, rec_body) in extra_records(&block.extra) {
-            if rec_type == 7 {
-                let mut rp = 0usize;
-                percent = vint(rec_body, &mut rp).unwrap_or(0) as u32;
-            }
-        }
+        let percent = rr_percent_of(&block.extra).unwrap_or(0);
         if !(1..=1000).contains(&percent) {
             // A scan-clean RR header with an impossible percent
             // is fake unless genuine records stand behind it;
@@ -2779,13 +3041,7 @@ fn locate_rr(path: &Path) -> Option<RrLocation> {
     let parsed = read_block_at(&mut f, rr_start, file_len);
     let (percent, header_trusted, parsed_header_end, parsed_data_end) = match &parsed {
         Some(b) => {
-            let mut percent = 0u32;
-            for (rec_type, rec_body) in extra_records(&b.extra) {
-                if rec_type == 7 {
-                    let mut rp = 0usize;
-                    percent = vint(rec_body, &mut rp).unwrap_or(0) as u32;
-                }
-            }
+            let percent = rr_percent_of(&b.extra).unwrap_or(0);
             let trusted = b.htype == 3
                 && b.name.as_deref() == Some("RR")
                 && header_crc_ok(&mut f, b);
@@ -3733,6 +3989,125 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         let err = scan(&path).err().expect("scan must refuse");
         assert!(err.to_string().contains("volume number"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuild_refuses_trailer_and_corrupt_volume_end() {
+        let dir = crate::unique_temp_dir("rustrar-rebuild-guard-test").unwrap();
+        let path = synthetic_archive(&dir, "a.rar", b"hello trailer");
+        // Signature trailer after the end header: a rebuild
+        // would shift bytes under it and ship it stale.
+        let mut bytes = fs::read(&path).unwrap();
+        let orig = bytes.len() as u64;
+        bytes.extend_from_slice(b"RUSTAR-SIGN-001!");
+        bytes.extend_from_slice(&orig.to_le_bytes());
+        bytes.extend_from_slice(&[7u8; 32]);
+        fs::write(&path, &bytes).unwrap();
+        let err = rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(true),
+                rr: None,
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("trailer"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "archive untouched");
+        // Volume part with an empty end body: the next-volume
+        // flag is unknown, normalizing would truncate the set.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        let mut main_body = Vec::new();
+        crate::write_vint(&mut main_body, 0x0001);
+        bytes.extend_from_slice(&crate::rar5_block(1, 0, None, None, &main_body));
+        bytes.extend_from_slice(&crate::rar5_block(5, 0, None, None, &[]));
+        let part = dir.join("set.part1.rar");
+        fs::write(&part, &bytes).unwrap();
+        let err = rebuild(
+            &part,
+            &ServicePlan {
+                qo: Some(true),
+                rr: None,
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("end header"), "{err}");
+        assert_eq!(fs::read(&part).unwrap(), bytes, "part untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_rr_percent_first_record_wins_everywhere() {
+        let dir = crate::unique_temp_dir("rustrar-rr-dup-percent-test").unwrap();
+        let payload: Vec<u8> =
+            (0..2_000u32).map(|i| ((i * 17 + i / 5) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "a.rar", &payload);
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(false),
+                rr: Some(Some(10)),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        let intact = fs::read(&path).unwrap();
+        let s = scan(&path).unwrap();
+        let rr = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
+            .unwrap();
+        // RR header carrying two service-data records: 10 then
+        // 99. Scan and repair must agree on the first.
+        let mut extra = Vec::new();
+        for pct in [10u64, 99] {
+            let mut record = Vec::new();
+            crate::write_vint(&mut record, 7);
+            crate::write_vint(&mut record, pct);
+            crate::write_vint(&mut extra, record.len() as u64);
+            extra.extend_from_slice(&record);
+        }
+        let header = service_header("RR", rr.data_end - rr.header_end, &extra, true);
+        let mut bytes = intact[..rr.start as usize].to_vec();
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&intact[rr.header_end as usize..]);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(service_info(&path).rr_percent, Some(10));
+        let repaired = dir.join("fixed.rar");
+        let outcome = repair_rr(&path, &repaired).unwrap().expect("rr repair");
+        assert_eq!(outcome.percent, 10, "{outcome:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_locator_fake_end_anchor_is_not_native_rr() {
+        let dir = crate::unique_temp_dir("rustrar-rr-fake-anchor-test").unwrap();
+        let probe = synthetic_archive(&dir, "probe.rar", &vec![0u8; 8_000]);
+        let start = payload_start(&probe);
+        let fake = fake_rr_record(start + 100, 10);
+        let mut payload = vec![0u8; 8_000];
+        payload[100..100 + fake.len()].copy_from_slice(&fake);
+        // End-shaped block right after the fake record area,
+        // with a bad header CRC and more file data after it.
+        let mut end_body = Vec::new();
+        crate::write_vint(&mut end_body, 0);
+        let mut fake_end = crate::rar5_block(5, 0, None, None, &end_body);
+        fake_end[0] ^= 0xff;
+        let at = 100 + fake.len();
+        payload[at..at + fake_end.len()].copy_from_slice(&fake_end);
+        let path = synthetic_archive(&dir, "fake.rar", &payload);
+        let mut damaged = fs::read(&path).unwrap();
+        damaged[8] ^= 0xff; // main header CRC: dead locator path
+        fs::write(&path, &damaged).unwrap();
+        assert!(!has_native_rr(&path));
+        assert!(repair_rr(&path, &dir.join("fixed.rar")).unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

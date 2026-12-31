@@ -11024,6 +11024,8 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
             .to_lowercase()
             .ends_with(".rar")
         && (comment_requested()
+            || env::var("RUSTAR_COMMENT_BYTES_FILE")
+                .is_ok_and(|v| !v.is_empty())
             || env::var("RUSTAR_QO").is_ok_and(|v| v == "1")
             || env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1"));
     if henc_service {
@@ -11141,6 +11143,18 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         }
         if !is_zip && !is_rar {
             return Err(bad("-rr recovery record is only supported for ZIP and RAR archives"));
+        }
+        // ZIP recovery is a trailer after the payload, which
+        // SFX conversion cannot carry; refuse the combination
+        // instead of dropping the record. RAR native RR sits
+        // inside the payload and converts with it.
+        if is_zip
+            && env::var("RUSTAR_RR").is_ok_and(|v| v != "0")
+            && env::var("RUSTAR_SFX").is_ok_and(|v| v == "1")
+        {
+            return Err(bad(
+                "-rr recovery record cannot be combined with -sfx for ZIP archives (the trailer cannot survive conversion); use a RAR payload",
+            ));
         }
     }
     if blake2_active() && !is_rar {
@@ -11354,6 +11368,16 @@ fn post_create(archive: &Path) -> io::Result<()> {
             set_comment_dispatch(archive, &text)?;
             println!("comment set on {}", archive.display());
         }
+        // Byte-exact comment restore (non-UTF8 comments cannot
+        // ride the text env): spliced here, while headers are
+        // still plain and before any volume split, so HP and
+        // volume repacks keep the comment too.
+        if let Ok(file) = env::var("RUSTAR_COMMENT_BYTES_FILE") {
+            if !file.is_empty() {
+                let bytes = fs::read(&file)?;
+                splice_rar_comment_bytes(archive, &bytes)?;
+            }
+        }
     }
     // -qo / -rr on a fresh RAR5 archive go through one native
     // service-block rebuild (QO first, RR protecting it too, as
@@ -11389,6 +11413,11 @@ fn post_create(archive: &Path) -> io::Result<()> {
         && (qo == Some(true) || (preserve_rr.is_some() && rr_env.is_none()))
     {
         ensure_unlocked(archive)?;
+        // An updated archive may still carry a trailer over
+        // its pre-update bytes; strip it for the rebuild and
+        // restore it below when no native record replaces it.
+        let trailer_percent =
+            strip_trailers_for_edit(archive, "adding quick-open/recovery")?;
         let outcome = rar5_service::rebuild(
             archive,
             &rar5_service::ServicePlan {
@@ -11415,6 +11444,11 @@ fn post_create(archive: &Path) -> io::Result<()> {
                 outcome.rr_data_len
             );
         }
+        if outcome.rr_percent.is_none() && rr_pct.is_none() {
+            if let Some(pct) = trailer_percent {
+                protect_trailer(archive, pct)?;
+            }
+        }
     } else if !volume_set && !encrypt_after {
         if let Some(pct) = rr_pct {
             protect(archive, pct)?;
@@ -11439,7 +11473,7 @@ fn post_create(archive: &Path) -> io::Result<()> {
     if encrypt_after {
         encrypt_rar5_headers(archive)?;
         if let Some(pct) = rr_pct {
-            protect_inner(archive, pct, true)?;
+            protect_inner(archive, pct, true, false)?;
         }
     }
     if !tmp_post && !volume_set && env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
@@ -11949,6 +11983,7 @@ struct RarBlockInfo {
     data_size: u64,
     body: Vec<u8>,
     data_off: u64,
+    start: u64,
 }
 
 /// Parse the block headers of a built single RAR5 archive,
@@ -12044,6 +12079,7 @@ fn parse_rar5_blocks(path: &Path) -> io::Result<(u64, Vec<RarBlockInfo>)> {
                     data_size,
                     body,
                     data_off,
+                    start: pos,
                 });
             }
             5 => {
@@ -12695,11 +12731,12 @@ fn encrypt_service_block(
 /// encryption header prepended, every header AES-CBC encrypted,
 /// CMT/QO service data encrypted. Used after comment/QO
 /// post-steps that need plain headers to parse (interop
-/// comment-henc / qo-henc). Main-header locator offsets are
-/// dropped; readers scan service blocks when no locator exists.
-/// Non-locator main-header extra records (metadata), preserved
-/// verbatim across header encryption. Locator records are
-/// dropped: their offsets do not survive encryption.
+/// comment-henc / qo-henc). QO cached offsets are regenerated
+/// for the encrypted layout and the main-header locator is
+/// rewritten to the QO block's new position; carrying the
+/// plain offsets over would point into the wrong headers.
+/// Non-locator main-header extra records (metadata) are
+/// preserved verbatim across header encryption.
 fn rar5_main_preserved_extra(path: &Path) -> Vec<u8> {
     let Ok(mut f) = File::open(path) else { return Vec::new() };
     let mut prefix = [0u8; 14];
@@ -12751,6 +12788,21 @@ fn rar5_main_preserved_extra(path: &Path) -> Vec<u8> {
 }
 
 fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
+    // A trailer covers the plain bytes and would also break
+    // the block parse (trailing data after the end header):
+    // strip it, encrypt, re-protect at the same percent. A
+    // signature refuses instead of going stale.
+    let percent = strip_trailers_for_edit(path, "header encryption")?;
+    let result = encrypt_rar5_headers_inner(path);
+    if result.is_ok() {
+        if let Some(pct) = percent {
+            protect_trailer(path, pct)?;
+        }
+    }
+    result
+}
+
+fn encrypt_rar5_headers_inner(path: &Path) -> io::Result<()> {
     let (mut main_flags, mut blocks) = parse_rar5_blocks(path)?;
     if main_flags & 0x0001 != 0 {
         return Err(bad(
@@ -12777,28 +12829,172 @@ fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
     let crypto = volume_header_crypto()?
         .ok_or_else(|| bad("header encryption requested without a password"))?;
     let mut src = File::open(path)?;
+    // Capture the QO cache before its data is encrypted: the
+    // cached positions are plain-layout offsets and must be
+    // remapped to the encrypted layout below. An unparseable
+    // QO block is dropped rather than carried stale.
+    let qo_cached: Option<Vec<u64>> = {
+        let qo = blocks
+            .iter()
+            .find(|b| b.htype == 3 && rar_block_name(b).as_deref() == Some("QO"));
+        match qo {
+            Some(block) if block.data_size <= 512 * 1024 * 1024 => {
+                let mut data = vec![0u8; block.data_size as usize];
+                read_exact_at(&mut src, block.data_off, &mut data)?;
+                rar5_service::parse_qo_data(&data, block.start)
+                    .map(|cached| cached.into_iter().map(|(pos, _)| pos).collect())
+            }
+            _ => None,
+        }
+    };
+    if qo_cached.is_none()
+        && blocks
+            .iter()
+            .any(|b| b.htype == 3 && rar_block_name(b).as_deref() == Some("QO"))
+    {
+        blocks.retain(|b| {
+            !(b.htype == 3 && rar_block_name(b).as_deref() == Some("QO"))
+        });
+        eprintln!(
+            "warning: quick-open record removed: it could not be remapped for header encryption"
+        );
+    }
     let mut service_data: Vec<Option<Vec<u8>>> = Vec::new();
     for block in &mut blocks {
         service_data.push(encrypt_service_block(block, &mut src, &crypto)?);
     }
+    // Encrypted layout fixed point: the main header length
+    // depends on the locator offset width, block positions on
+    // encrypted header lengths, and the QO data length on the
+    // remapped cached offsets. Iterate until all three agree.
+    let enc_header = rar5_encryption_header(&crypto);
+    let main_start = 8 + enc_header.len() as u64;
+    let mut main_body = Vec::new();
+    write_vint(&mut main_body, main_flags);
+    if main_flags & 0x0002 != 0 {
+        let n = volume_number.ok_or_else(|| {
+            bad("corrupt RAR5 main header: volume-number flag set but no number present")
+        })?;
+        write_vint(&mut main_body, n);
+    }
+    let qo_index = blocks
+        .iter()
+        .position(|b| b.htype == 3 && rar_block_name(b).as_deref() == Some("QO"));
+    let mut locator_offset = 0u64;
+    let mut layout_rounds = 0usize;
+    let main = loop {
+        layout_rounds += 1;
+        if layout_rounds > 16 {
+            return Err(bad(
+                "quick-open layout did not converge for header encryption",
+            ));
+        }
+        let mut main_extra = Vec::new();
+        if qo_index.is_some() && qo_cached.is_some() {
+            let mut record = Vec::new();
+            write_vint(&mut record, 1); // locator
+            write_vint(&mut record, 0x0001); // quick-open offset present
+            write_vint(&mut record, locator_offset);
+            write_vint(&mut main_extra, record.len() as u64);
+            main_extra.extend_from_slice(&record);
+        }
+        main_extra.extend_from_slice(&preserved_extra);
+        let main = if main_extra.is_empty() {
+            rar5_block(1, 0, None, None, &main_body)
+        } else {
+            rar5_block(1, 0x0001, Some(&main_extra), None, &main_body)
+        };
+        let crypto_some = Some(crypto.clone_keys());
+        let mut cursor =
+            main_start + volume_header_len(&crypto_some, main.len());
+        let mut new_starts = Vec::with_capacity(blocks.len());
+        for block in &blocks {
+            new_starts.push(cursor);
+            let header =
+                rar_portion_header(block, block.hflags, block.data_size, None)?;
+            cursor += volume_header_len(&crypto_some, header.len())
+                + block.data_size;
+        }
+        let Some(qo_at) = qo_index else { break main };
+        let Some(cached_positions) = &qo_cached else { break main };
+        let qo_pos = new_starts[qo_at];
+        // Remap each cached position to its block's encrypted
+        // position, with the header bytes as they will read
+        // decrypted (encryption extra record included).
+        let mut cached: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut mapped = true;
+        for old_pos in cached_positions {
+            match blocks.iter().position(|b| b.start == *old_pos) {
+                Some(at) => {
+                    let header = rar_portion_header(
+                        &blocks[at],
+                        blocks[at].hflags,
+                        blocks[at].data_size,
+                        None,
+                    )?;
+                    cached.push((new_starts[at], header));
+                }
+                None => {
+                    mapped = false;
+                    break;
+                }
+            }
+        }
+        if !mapped {
+            return Err(bad(
+                "quick-open record does not match this archive; cannot remap it for header encryption",
+            ));
+        }
+        let qo_data = rar5_service::build_qo_data(&cached, qo_pos);
+        let cipher_len = qo_data.len().div_ceil(16) * 16;
+        let new_locator = qo_pos - main_start;
+        if cipher_len as u64 == blocks[qo_at].data_size
+            && new_locator == locator_offset
+        {
+            // Encrypt the regenerated QO data in place of the
+            // stale-offset ciphertext prepared above.
+            let mut iv = [0u8; 16];
+            getrandom::fill(&mut iv).map_err(io::Error::other)?;
+            // The encryption extra record prepared earlier
+            // names a different IV; rewrite its IV field so
+            // the record describes this ciphertext.
+            let block = &mut blocks[qo_at];
+            let mut ep = 0usize;
+            while ep < block.extra.len() {
+                let rec_start = ep;
+                let Some(rec_size) = read_vint(&block.extra, &mut ep) else {
+                    break;
+                };
+                let rec_end = ep.saturating_add(rec_size as usize);
+                if rec_end > block.extra.len() {
+                    break;
+                }
+                let mut rp = ep;
+                if read_vint(&block.extra, &mut rp) == Some(1) {
+                    // type, version, flags, kdf byte, salt, IV, check
+                    let _ = read_vint(&block.extra, &mut rp);
+                    let _ = read_vint(&block.extra, &mut rp);
+                    let iv_at = rp + 1 + 16;
+                    if iv_at + 16 <= rec_end {
+                        block.extra[iv_at..iv_at + 16].copy_from_slice(&iv);
+                    }
+                    let _ = rec_start;
+                    break;
+                }
+                ep = rec_end;
+            }
+            service_data[qo_at] =
+                Some(aes256_cbc_encrypt(&crypto.key, &iv, &qo_data));
+            break main;
+        }
+        blocks[qo_at].data_size = cipher_len as u64;
+        locator_offset = new_locator;
+    };
     let (tmp, tmp_file) = sibling_temp_file(path)?;
     let result = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
         out.write_all(b"Rar!\x1a\x07\x01\x00")?;
-        out.write_all(&rar5_encryption_header(&crypto))?;
-        let mut main_body = Vec::new();
-        write_vint(&mut main_body, main_flags);
-        if main_flags & 0x0002 != 0 {
-            let n = volume_number.ok_or_else(|| {
-                bad("corrupt RAR5 main header: volume-number flag set but no number present")
-            })?;
-            write_vint(&mut main_body, n);
-        }
-        let main = if preserved_extra.is_empty() {
-            rar5_block(1, 0, None, None, &main_body)
-        } else {
-            rar5_block(1, 0x0001, Some(&preserved_extra), None, &main_body)
-        };
+        out.write_all(&enc_header)?;
         write_volume_header(&mut out, &Some(crypto.clone_keys()), &main)?;
         for (block, data) in blocks.iter().zip(&service_data) {
             let header =
@@ -15906,14 +16102,10 @@ fn info(path: &Path) -> io::Result<()> {
     if zip_is_locked(path) || rar_is_locked(path) {
         println!("Locked: yes");
     }
-    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let service = rar5_service::service_info(path);
     if let Some(pct) = service.rr_percent {
         println!("Recovery record: yes (native RAR5 RR, {pct}%)");
-    } else if recovery_info_at(path, file_len).is_some()
-        || sign_orig_len_at(path, file_len)
-            .is_some_and(|n| recovery_info_at(path, n).is_some())
-    {
+    } else if trailer_recovery_percent(path).is_some() {
         println!("Recovery record: yes (rr)");
     }
     if service.qo_present {
@@ -16616,6 +16808,74 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
     }
 }
 
+/// Verify an SFX payload's recovery record before extraction:
+/// a flipped payload byte must stop the stub (and especially
+/// its Setup program), not extract and execute damaged bytes
+/// under a record that was never checked. No record = nothing
+/// to verify; entry checksums still guard extraction itself.
+fn verify_sfx_recovery(exe: &Path) -> io::Result<()> {
+    // Trailer parity over the whole executable, any layer.
+    let file_len = fs::metadata(exe)?.len();
+    let mut len = file_len;
+    for layer in trailer_layers(exe) {
+        if let TrailerLayer::Recovery(_) = layer {
+            match recovery_reconstruct_stream(exe, len, exe)? {
+                Some((tmp, bad_blocks)) => {
+                    let _ = fs::remove_file(&tmp);
+                    if bad_blocks > 0 {
+                        return Err(bad(
+                            "SFX archive is damaged (recovery record check failed); refusing to extract",
+                        ));
+                    }
+                }
+                None => {
+                    return Err(bad(
+                        "SFX recovery record cannot verify this archive; refusing to extract",
+                    ));
+                }
+            }
+        }
+        len = layer.orig_len();
+    }
+    // Native RR inside a RAR payload: verify the payload at
+    // its stub offset through a private temp copy.
+    if matches!(detect(exe), Ok(Format::Rar)) {
+        if let Some(offset) = rar_offset(exe).filter(|&o| o > 0) {
+            let (payload_tmp, payload_file) = sibling_temp_file(exe)?;
+            let result = (|| -> io::Result<()> {
+                let mut writer = io::BufWriter::new(payload_file);
+                let mut src = File::open(exe)?;
+                copy_range(&mut src, offset, file_len - offset, &mut writer)?;
+                writer.flush()?;
+                drop(writer);
+                if !rar5_service::has_native_rr(&payload_tmp) {
+                    return Ok(());
+                }
+                let (repaired_tmp, repaired_file) = sibling_temp_file(exe)?;
+                drop(repaired_file);
+                let _ = fs::remove_file(&repaired_tmp);
+                let outcome = rar5_service::repair_rr(&payload_tmp, &repaired_tmp);
+                let _ = fs::remove_file(&repaired_tmp);
+                match outcome {
+                    Ok(Some(outcome))
+                        if outcome.damaged_sectors == 0
+                            && outcome.dropped_records == 0
+                            && outcome.unverified_ranges == 0 =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(bad(
+                        "SFX archive is damaged (recovery record check failed); refusing to extract",
+                    )),
+                }
+            })();
+            let _ = fs::remove_file(&payload_tmp);
+            result?;
+        }
+    }
+    Ok(())
+}
+
 /// Run this executable as an SFX stub: read the script from the
 /// payload comment (ZIP or RAR), show the license/dialog (GUI on
 /// Windows, console elsewhere; Silent= skips all prompts),
@@ -16629,6 +16889,7 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
             .unwrap_or_default(),
     };
     let opts = SfxOptions::parse(&comment);
+    verify_sfx_recovery(exe)?;
     let default_dest = match &opts.path {
         Some(p) => {
             let p = PathBuf::from(expand_sfx_vars(p));
@@ -17122,7 +17383,15 @@ fn copy_file_prefix(path: &Path, len: u64, out: &mut dyn Write) -> io::Result<u6
 /// either order there (native RAR RR refuses to silently
 /// invalidate a signature). Fully streamed.
 pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
-    protect_inner(path, percent, false)
+    protect_inner(path, percent, false, false)
+}
+
+/// Re-apply the parity-trailer form specifically, restoring a
+/// trailer an edit stripped. The native-block form would
+/// change the protection form (and percent) of an archive
+/// that deliberately carries the trailer.
+fn protect_trailer(path: &Path, percent: u32) -> io::Result<()> {
+    protect_inner(path, percent, true, true)
 }
 
 /// Recovery-record percent currently protecting `path`, from the
@@ -17134,11 +17403,15 @@ fn archive_rr_percent(path: &Path) -> Option<u32> {
     if let Some(pct) = rar5_service::service_info(path).rr_percent.filter(|&p| p > 0) {
         return Some(pct);
     }
-    let len = fs::metadata(path).ok()?.len();
-    recovery_info_at(path, len).map(|i| i.percent).filter(|&p| p > 0)
+    trailer_recovery_percent(path)
 }
 
-fn protect_inner(path: &Path, percent: u32, allow_locked: bool) -> io::Result<()> {
+fn protect_inner(
+    path: &Path,
+    percent: u32,
+    allow_locked: bool,
+    force_trailer: bool,
+) -> io::Result<()> {
     if !(1..=1000).contains(&percent) {
         return Err(bad("percent must be 1-1000"));
     }
@@ -17154,30 +17427,24 @@ fn protect_inner(path: &Path, percent: u32, allow_locked: bool) -> io::Result<()
             "protect (rr) does not support volume sets; use recovery volumes (rv) for the set",
         ));
     }
-    if format == Format::Rar {
+    // An SFX payload's native record sits at the stub offset:
+    // protect cannot see it there and would stack a parity
+    // trailer over the executable instead of replacing it.
+    ensure_not_sfx(path, "protect (rr)")?;
+    if format == Format::Rar && !force_trailer {
         let info = rar5_service::service_info(path);
         if info.is_rar5 && !info.header_encrypted && !info.volume {
-            let file_len = fs::metadata(path)?.len();
-            if sign_orig_len_at(path, file_len).is_some() {
+            if has_sign_trailer(path) {
                 return Err(bad(
                     "archive carries a signature trailer; adding a native recovery record would invalidate it (remove the signature first)",
                 ));
             }
-            // Drop a legacy RustRAR trailer record first so the
-            // native block replaces it instead of stacking.
-            if let Some(trailer) = recovery_info_at(path, file_len) {
+            // Drop trailer recovery layers first so the native
+            // block replaces them instead of stacking.
+            let layers = trailer_layers(path);
+            if let Some(inner) = layers.last() {
                 eprintln!("warning: existing recovery record replaced");
-                let (tmp, tmp_file) = sibling_temp_file(path)?;
-                let result = (|| -> io::Result<()> {
-                    let mut out = io::BufWriter::new(tmp_file);
-                    copy_file_prefix(path, trailer.orig_len, &mut out)?;
-                    out.flush()
-                })();
-                if let Err(e) = result {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                rename_preserving_mode(&tmp, path)?;
+                truncate_file_to(path, inner.orig_len())?;
             }
             let outcome = rar5_service::rebuild(
                 path,
@@ -17196,15 +17463,38 @@ fn protect_inner(path: &Path, percent: u32, allow_locked: bool) -> io::Result<()
             );
             return Ok(());
         }
-        eprintln!(
-            "warning: {} is not plain-header single-volume RAR5; using the RustRAR parity trailer instead of a native RR block",
-            path.display()
-        );
+        if !force_trailer {
+            eprintln!(
+                "warning: {} is not plain-header single-volume RAR5; using the RustRAR parity trailer instead of a native RR block",
+                path.display()
+            );
+        }
+    }
+    // A recovery record under a signature cannot be replaced
+    // from outside: stacking a second record over the
+    // signature would leave duplicate copies, the inner one
+    // unreachable by rr0. A signature alone (parity covers
+    // it, verify strips this layer) and a signature under an
+    // outermost recovery record (replaced here) both stack
+    // in one consistent order.
+    {
+        let layers = trailer_layers(path);
+        let sign_at = layers
+            .iter()
+            .position(|layer| matches!(layer, TrailerLayer::Sign(_)));
+        let recovery_under_sign = sign_at.is_some_and(|at| {
+            layers[at + 1..]
+                .iter()
+                .any(|layer| matches!(layer, TrailerLayer::Recovery(_)))
+        });
+        if recovery_under_sign {
+            return Err(bad(
+                "recovery record is under a signature trailer; adding another would stack duplicate records (remove the signature first)",
+            ));
+        }
     }
     let file_len = fs::metadata(path)?.len();
-    // Replace only an outermost recovery record. A signature (with
-    // or without recovery under it) stays: parity covers it, and
-    // verify strips this recovery layer to find the signature.
+    // Replace only an outermost recovery record.
     let n = recovery_info_at(path, file_len).map_or(file_len, |i| i.orig_len);
     if n < file_len {
         eprintln!("warning: existing recovery record replaced");
@@ -17358,6 +17648,109 @@ fn sign_orig_len_at(path: &Path, len: u64) -> Option<u64> {
         return None;
     }
     Some(orig_len)
+}
+
+/// One layer of the trailer stack at the end of a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TrailerLayer {
+    /// Signature covering the first `orig_len` bytes.
+    Sign(u64),
+    Recovery(RecoveryInfo),
+}
+
+impl TrailerLayer {
+    fn orig_len(&self) -> u64 {
+        match self {
+            TrailerLayer::Sign(orig) => *orig,
+            TrailerLayer::Recovery(info) => info.orig_len,
+        }
+    }
+}
+
+/// Trailer stack, outermost layer first. Checking only the
+/// outermost footer misses a signature under a recovery record
+/// (and vice versa), which let edits invalidate or silently
+/// drop the hidden layer.
+fn trailer_layers(path: &Path) -> Vec<TrailerLayer> {
+    let mut layers = Vec::new();
+    let Ok(mut len) = fs::metadata(path).map(|m| m.len()) else {
+        return layers;
+    };
+    for _ in 0..8 {
+        if let Some(orig) = sign_orig_len_at(path, len) {
+            layers.push(TrailerLayer::Sign(orig));
+            len = orig;
+        } else if let Some(info) = recovery_info_at(path, len) {
+            layers.push(TrailerLayer::Recovery(info));
+            len = info.orig_len;
+        } else {
+            break;
+        }
+    }
+    layers
+}
+
+fn has_sign_trailer(path: &Path) -> bool {
+    trailer_layers(path)
+        .iter()
+        .any(|layer| matches!(layer, TrailerLayer::Sign(_)))
+}
+
+/// Strongest recovery percent in the trailer stack, any layer.
+fn trailer_recovery_percent(path: &Path) -> Option<u32> {
+    trailer_layers(path)
+        .iter()
+        .filter_map(|layer| match layer {
+            TrailerLayer::Recovery(info) => Some(info.percent),
+            TrailerLayer::Sign(_) => None,
+        })
+        .max()
+        .filter(|&pct| pct > 0)
+}
+
+/// Truncate `path` to its first `len` bytes through a sibling
+/// temp, never writing through a symlink.
+fn truncate_file_to(path: &Path, len: u64) -> io::Result<()> {
+    let (tmp, tmp_file) = sibling_temp_file(path)?;
+    let result = (|| -> io::Result<()> {
+        let mut out = io::BufWriter::new(tmp_file);
+        copy_file_prefix(path, len, &mut out)?;
+        out.flush()
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    rename_preserving_mode(&tmp, path)
+}
+
+/// Prepare an in-place edit that shifts archive bytes: a
+/// signature anywhere in the trailer stack refuses (the edit
+/// would invalidate it), recovery layers are stripped and
+/// their percent returned so the caller re-protects the edited
+/// bytes instead of shipping stale parity.
+fn strip_trailers_for_edit(path: &Path, what: &str) -> io::Result<Option<u32>> {
+    let layers = trailer_layers(path);
+    if layers
+        .iter()
+        .any(|layer| matches!(layer, TrailerLayer::Sign(_)))
+    {
+        return Err(bad(&format!(
+            "archive carries a signature trailer; {what} would invalidate it (remove the signature first)"
+        )));
+    }
+    let percent = layers
+        .iter()
+        .filter_map(|layer| match layer {
+            TrailerLayer::Recovery(info) => Some(info.percent),
+            TrailerLayer::Sign(_) => None,
+        })
+        .max()
+        .filter(|&pct| pct > 0);
+    if let Some(inner) = layers.last() {
+        truncate_file_to(path, inner.orig_len())?;
+    }
+    Ok(percent)
 }
 
 /// If the first `effective_len` bytes of `src` carry a recovery
@@ -18741,7 +19134,15 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     // sanity checks in the footer parsers.
     let file_len = fs::metadata(path)?.len();
     // Sign-after-protect stacking: strip the signature trailer so the
-    // recovery record underneath is reachable.
+    // recovery record underneath is reachable. The repaired
+    // copy cannot carry the signature (its bytes change), and
+    // that loss is said out loud, never silent.
+    if has_sign_trailer(path) {
+        eprintln!(
+            "warning: repaired copy of {} will not carry its signature trailer",
+            path.display()
+        );
+    }
     let effective_len = sign_orig_len_at(path, file_len).unwrap_or(file_len);
     let explicit_out = out.is_some();
     let mut out_path: PathBuf = match out {
@@ -18851,11 +19252,18 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
         }
     }
     // Parity recovery first: exact reconstruction beats header scanning.
-    if recovery_info_at(path, effective_len).is_some() {
+    if let Some(info) = recovery_info_at(path, effective_len) {
         check_create_target(&out_path)?;
         if let Some((tmp, bad_blocks)) =
             recovery_reconstruct_stream(path, effective_len, &out_path)?
         {
+            // Rebuilt blocks invalidate a signature under the
+            // recovery record; drop it rather than ship it stale.
+            if bad_blocks > 0 {
+                if let Some(sign_orig) = sign_orig_len_at(path, info.orig_len) {
+                    truncate_file_to(&tmp, sign_orig)?;
+                }
+            }
             rename_preserving_mode(&tmp, &out_path)?;
             if bad_blocks == 0 {
                 println!("recovery record: all blocks intact, wrote clean copy {} -> {}",
@@ -19406,9 +19814,33 @@ fn ensure_unlocked(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Lock/unlock, preserving a recovery trailer at its percent
+/// and refusing a signature trailer the edit would invalidate.
+pub fn lock_archive(path: &Path, lock: bool) -> io::Result<()> {
+    if volume_parts(path).is_some() {
+        return Err(bad("lock supports a single archive file, not volumes"));
+    }
+    match detect(path)? {
+        Format::Zip | Format::Rar => {}
+        _ => return Err(bad("lock only supports ZIP and RAR archives")),
+    }
+    ensure_not_sfx(path, "lock")?;
+    let percent = strip_trailers_for_edit(
+        path,
+        if lock { "locking" } else { "unlocking" },
+    )?;
+    let result = lock_archive_inner(path, lock);
+    if result.is_ok() {
+        if let Some(pct) = percent {
+            protect_trailer(path, pct)?;
+        }
+    }
+    result
+}
+
 /// Lock/unlock a ZIP: marker line in the archive comment; delete, rename,
 /// update and comment changes refuse locked archives.
-pub fn lock_archive(path: &Path, lock: bool) -> io::Result<()> {
+fn lock_archive_inner(path: &Path, lock: bool) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return Err(bad("lock supports a single archive file, not volumes"));
     }
@@ -20032,12 +20464,16 @@ fn rewrite_rar_entries(
     // loudly so the run exits 1 instead of pretending rc0.
     // Deleting from a protected/signed RAR used to lose all of
     // these silently with rc0 (stale delete-trailer).
-    let orig_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let has_trailer = effective_zip_len(path, orig_len) < orig_len;
-    let sign_len = sign_orig_len_at(path, orig_len);
-    let trailer_recovery_pct = recovery_info_at(path, orig_len)
-        .or_else(|| sign_len.and_then(|n| recovery_info_at(path, n)))
-        .map(|i| i.percent);
+    let layers = trailer_layers(path);
+    let has_trailer = !layers.is_empty();
+    let has_sign = layers
+        .iter()
+        .any(|layer| matches!(layer, TrailerLayer::Sign(_)));
+    let trailer_recovery_pct = trailer_recovery_percent(path);
+    // Header encryption requested for this update (-hp on a
+    // plain archive) must apply to the repack, not only
+    // encryption the archive already had.
+    let hp_requested = header_encrypt();
     // An explicit -v size (u/f/a update of a set, or splitting a
     // single archive on update) wins over the old part size;
     // otherwise a volume set repacks at its first part's size.
@@ -20048,8 +20484,25 @@ fn rewrite_rar_entries(
     };
     // Archive comment survives the repack (byte-exact where
     // possible); dropping it on rename/delete was silent loss.
-    let saved_comment = get_comment_bytes(path).ok().flatten();
+    // A read failure propagates instead of masquerading as
+    // "no comment".
+    let saved_comment = get_comment_bytes(path)?;
     let volume = is_volume_set(path) || info.volume || requested_volume.is_some();
+    // Native QO/RR inside encrypted headers are invisible to
+    // service_info; learn them from a decrypted temp so the
+    // repack regenerates them instead of dropping both.
+    let (hp_qo, hp_rr) = if info.header_encrypted && !volume {
+        let (tmp, tmp_file) = sibling_temp_file(path)?;
+        let captured = (|| -> io::Result<(bool, Option<u32>)> {
+            let qo = decrypt_rar5_headers(path, tmp_file)?;
+            let native = rar5_service::service_info(&tmp);
+            Ok((qo, native.rr_percent.filter(|&pct| pct > 0)))
+        })();
+        let _ = fs::remove_file(&tmp);
+        captured?
+    } else {
+        (false, None)
+    };
     let solid = info.main_flags & 0x0004 != 0;
     let part_size = requested_volume
         .unwrap_or_else(|| fs::metadata(path).map(|m| m.len()).unwrap_or(0).max(10240));
@@ -20091,6 +20544,7 @@ fn rewrite_rar_entries(
             "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_OVERWRITE", "RUSTAR_SFX",
             "RUSTAR_POST_ACTIVE", "RUSTAR_VN", "RUSTAR_COMMENT_TEXT",
             "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN",
+            "RUSTAR_COMMENT_BYTES_FILE", "RUSTAR_QO", "RUSTAR_RR",
         ]
         .iter()
         .map(|k| (*k, env::var(k).ok()))
@@ -20102,10 +20556,22 @@ fn rewrite_rar_entries(
             env::remove_var("RUSTAR_VOLUME");
         }
         env::remove_var("RUSTAR_VOLUME_LIST");
-        if info.header_encrypted {
+        if info.header_encrypted || hp_requested {
             env::set_var("RUSTAR_HP", "1");
         } else {
             env::remove_var("RUSTAR_HP");
+        }
+        // Regenerate HP native service state through the post
+        // step (plain build, QO rebuild, encrypt, parity over
+        // the encrypted bytes) unless the user set -qo/-rr
+        // explicitly for this update.
+        if hp_qo && env::var("RUSTAR_QO").is_err() {
+            env::set_var("RUSTAR_QO", "1");
+        }
+        if let Some(pct) = hp_rr {
+            if env::var("RUSTAR_RR").is_err() {
+                env::set_var("RUSTAR_RR", pct.to_string());
+            }
         }
         env::set_var("RUSTAR_FORCE", "1");
         env::set_var("RUSTAR_OVERWRITE", "overwrite");
@@ -20113,8 +20579,27 @@ fn rewrite_rar_entries(
             env::remove_var(k);
         }
         match saved_comment.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
-            Some(text) => env::set_var("RUSTAR_COMMENT_TEXT", text),
-            None => env::remove_var("RUSTAR_COMMENT_TEXT"),
+            Some(text) => {
+                env::set_var("RUSTAR_COMMENT_TEXT", text);
+                env::remove_var("RUSTAR_COMMENT_BYTES_FILE");
+            }
+            None => {
+                env::remove_var("RUSTAR_COMMENT_TEXT");
+                // Non-UTF8 comment: hand the raw bytes to the
+                // post step through a private file beside the
+                // build (deleted before the set is installed).
+                match &saved_comment {
+                    Some(bytes) => {
+                        let bytes_file = build_dir.join(".comment-bytes");
+                        fs::write(&bytes_file, bytes)?;
+                        env::set_var(
+                            "RUSTAR_COMMENT_BYTES_FILE",
+                            bytes_file.to_string_lossy().into_owned(),
+                        );
+                    }
+                    None => env::remove_var("RUSTAR_COMMENT_BYTES_FILE"),
+                }
+            }
         }
         let prev_cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let _ = env::set_current_dir(&staging);
@@ -20126,6 +20611,7 @@ fn rewrite_rar_entries(
                 None => env::remove_var(k),
             }
         }
+        let _ = fs::remove_file(build_dir.join(".comment-bytes"));
         if let Err(e) = built {
             let _ = fs::remove_dir_all(&build_dir);
             return Err(e);
@@ -20142,12 +20628,17 @@ fn rewrite_rar_entries(
                 }
                 return Ok(());
             }
-            if let Some(bytes) = &saved_comment {
-                if std::str::from_utf8(bytes).is_err() && !info.header_encrypted {
-                    splice_rar_comment_bytes(&build_arc, bytes)?;
-                }
+            // Native blocks and a parity trailer can protect
+            // the same archive at once; regenerate both, at
+            // their own percents, instead of dropping the
+            // trailer silently when a native block exists.
+            if volume && (info.qo_present || info.rr_percent.is_some()) {
+                eprintln!(
+                    "warning: modifying {} drops its quick-open/recovery record (volume sets use recovery volumes)",
+                    path.display()
+                );
             }
-            if info.qo_present || info.rr_percent.is_some() {
+            if !volume && (info.qo_present || info.rr_percent.is_some()) {
                 rar5_service::rebuild(
                     &build_arc,
                     &rar5_service::ServicePlan {
@@ -20157,12 +20648,22 @@ fn rewrite_rar_entries(
                         lock: None,
                     },
                 )?;
-            } else if let Some(pct) = trailer_recovery_pct {
-                if sign_len.is_none() {
-                    protect(&build_arc, pct)?;
+            }
+            if let Some(pct) = trailer_recovery_pct {
+                if volume {
+                    eprintln!(
+                        "warning: modifying {} drops its recovery trailer (volume sets use recovery volumes)",
+                        path.display()
+                    );
+                } else if hp_rr.is_none_or(|native| pct > native) {
+                    // An HP native percent was already
+                    // re-protected as a trailer by the post
+                    // step; only a stronger trailer percent
+                    // replaces that layer.
+                    protect_trailer(&build_arc, pct)?;
                 }
             }
-            if sign_len.is_some() {
+            if has_sign {
                 eprintln!(
                     "warning: modifying {} removes its signature trailer (it would no longer be valid)",
                     path.display()
@@ -21040,9 +21541,26 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     }
     ensure_unlocked(path)?;
     let file_len = fs::metadata(path)?.len();
-    // Re-signing replaces only an outermost signature. A recovery
-    // record stays and is covered by the signature, so protect+sign
-    // stack in either order.
+    // Re-signing replaces only an outermost signature. A
+    // signature under a recovery record cannot be replaced
+    // from outside: signing over the record would leave a
+    // second, stale signature copy underneath. A recovery
+    // record alone stays and is covered by the signature.
+    let layers = trailer_layers(path);
+    if layers
+        .iter()
+        .skip(1)
+        .any(|layer| matches!(layer, TrailerLayer::Sign(_)))
+        || (layers.len() > 1
+            && matches!(layers.first(), Some(TrailerLayer::Recovery(_)))
+            && layers
+                .iter()
+                .any(|layer| matches!(layer, TrailerLayer::Sign(_))))
+    {
+        return Err(bad(
+            "signature is under a recovery trailer; remove the recovery record first, then re-sign",
+        ));
+    }
     let orig_len = sign_orig_len_at(path, file_len).unwrap_or(file_len);
     if orig_len < file_len {
         eprintln!("warning: existing signature replaced");
@@ -22995,6 +23513,10 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
             ));
         }
         ensure_unlocked(path)?;
+        // A native record inside an SFX payload is invisible at
+        // offset 0; reporting "no recovery record" would be
+        // false. Refuse clearly instead.
+        ensure_not_sfx(path, "rr0")?;
         // Native RAR5 RR block first (quick-open is preserved and
         // regenerated so its offsets stay true).
         let service = rar5_service::service_info(path);
@@ -23004,7 +23526,7 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
             // preserved), re-encrypt. Removing only the parity
             // trailer left a native record inside the encrypted
             // headers while reporting success.
-            if sign_orig_len_at(path, fs::metadata(path)?.len()).is_some() {
+            if has_sign_trailer(path) {
                 return Err(bad(
                     "archive carries a signature trailer; removing the recovery record would invalidate it (remove the signature first)",
                 ));
@@ -23038,8 +23560,7 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
             })();
             return match result {
                 Ok(had_native) => {
-                    let had_trailer =
-                        recovery_info_at(path, fs::metadata(path)?.len()).is_some();
+                    let had_trailer = trailer_recovery_percent(path).is_some();
                     rename_preserving_mode(&tmp, path)?;
                     if had_native || had_trailer {
                         println!("recovery record removed from {}", path.display());
@@ -23056,11 +23577,18 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
         }
         let mut removed_native = false;
         if service.is_rar5 && service.rr_percent.is_some() {
-            let file_len = fs::metadata(path)?.len();
-            if sign_orig_len_at(path, file_len).is_some() {
+            if has_sign_trailer(path) {
                 return Err(bad(
                     "archive carries a signature trailer; removing the recovery record would invalidate it (remove the signature first)",
                 ));
+            }
+            // Strip trailer recovery layers before the rebuild:
+            // rr0 removes both forms, and rebuilding first
+            // would shift the trailer to a stale offset whose
+            // footer then truncates the archive.
+            let layers = trailer_layers(path);
+            if let Some(inner) = layers.last() {
+                truncate_file_to(path, inner.orig_len())?;
             }
             rar5_service::rebuild(
                 path,
@@ -23072,16 +23600,25 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
                 },
             )?;
             removed_native = true;
+            println!("recovery record removed from {}", path.display());
+            return Ok(());
         }
         let file_len = fs::metadata(path)?.len();
         // Remove only an outermost trailer recovery record. A
         // signature over a recovery record covers it, so removing
         // the record would silently invalidate/drop the
-        // signature: refuse clearly.
+        // signature: refuse clearly. A signature under the
+        // record stays valid once the record is gone.
         let Some(info) = recovery_info_at(path, file_len) else {
-            if sign_orig_len_at(path, file_len)
-                .is_some_and(|n| recovery_info_at(path, n).is_some())
-            {
+            let layers = trailer_layers(path);
+            let sign_at = layers
+                .iter()
+                .position(|layer| matches!(layer, TrailerLayer::Sign(_)));
+            if sign_at.is_some_and(|at| {
+                layers[at + 1..]
+                    .iter()
+                    .any(|layer| matches!(layer, TrailerLayer::Recovery(_)))
+            }) {
                 return Err(bad(
                     "recovery record is under a signature trailer; re-sign after removing it is not possible without dropping the signature",
                 ));
@@ -23093,20 +23630,7 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
             }
             return Ok(());
         };
-        let bare = info.orig_len;
-        // Removing the record: stream the prefix to a unique
-        // sibling temp and rename (never write through a symlink).
-        let (tmp, tmp_file) = sibling_temp_file(path)?;
-        let result = (|| -> io::Result<()> {
-            let mut out = io::BufWriter::new(tmp_file);
-            copy_file_prefix(path, bare, &mut out)?;
-            out.flush()
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        rename_preserving_mode(&tmp, path)?;
+        truncate_file_to(path, info.orig_len)?;
         if service.header_encrypted {
             // Only the trailer was reachable; a native record
             // may still sit inside the encrypted headers, so
@@ -23788,6 +24312,14 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
     if want_sfx && !matches!(detect(archive)?, Format::Zip | Format::Rar) {
         return Err(bad("s conversion is only supported for ZIP and RAR archives (the built-in stub extracts a ZIP or RAR payload)"));
     }
+    if want_sfx
+        && format == Format::Zip
+        && want_rr.as_deref().is_some_and(|pct| pct != "0")
+    {
+        return Err(bad(
+            "-rr recovery record cannot be combined with -sfx for ZIP archives (the trailer cannot survive conversion); use a RAR payload",
+        ));
+    }
     if want_lock {
         let service = rar5_service::service_info(archive);
         if service.is_rar5 && service.header_encrypted {
@@ -23881,7 +24413,7 @@ fn ch_apply(
                     "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names; remove header encryption first, or use -qo- to remove quick-open",
                 ));
             }
-            if sign_orig_len_at(archive, fs::metadata(archive)?.len()).is_some() {
+            if has_sign_trailer(archive) {
                 return Err(bad(
                     "archive carries a signature trailer; removing quick-open would invalidate it (remove the signature first)",
                 ));
@@ -23934,6 +24466,8 @@ fn ch_apply(
                 }
             }
         } else {
+            let percent =
+                strip_trailers_for_edit(archive, "changing quick-open")?;
             rar5_service::rebuild(
                 archive,
                 &rar5_service::ServicePlan {
@@ -23943,6 +24477,9 @@ fn ch_apply(
                     lock: None,
                 },
             )?;
+            if let Some(pct) = percent {
+                protect_trailer(archive, pct)?;
+            }
         }
         println!(
             "quick-open information {} {}",
@@ -24030,9 +24567,17 @@ fn set_comment_dispatch(path: &Path, text: &str) -> io::Result<()> {
                     text.len()
                 )));
             }
-            set_zip_comment(path, text)
+            let percent = strip_trailers_for_edit(path, "setting a comment")?;
+            let result = set_zip_comment(path, text);
+            if result.is_ok() {
+                if let Some(pct) = percent {
+                    protect_trailer(path, pct)?;
+                }
+            }
+            result
         }
         Format::Rar => {
+            ensure_not_sfx(path, "comment")?;
             ensure_unlocked(path)?;
             rar_set_comment(path, text)
         }
@@ -24641,11 +25186,14 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
     })?;
     let mut src = File::open(path)?;
     let raw_len = src.metadata()?.len();
-    // A plain parity trailer after the end header is not part
-    // of the encrypted archive: callers capture its percent
-    // and re-protect after editing. Carrying it into the
-    // decrypted temp made re-encryption reject the archive.
-    let file_len = recovery_info_at(path, raw_len).map_or(raw_len, |i| i.orig_len);
+    // Trailers after the end header are not part of the
+    // encrypted archive: callers capture the recovery percent
+    // and re-protect after editing, and refuse signatures
+    // before calling. Carrying any layer into the decrypted
+    // temp made re-encryption reject the archive.
+    let file_len = trailer_layers(path)
+        .last()
+        .map_or(raw_len, |layer| layer.orig_len());
     let mut sig = [0u8; 8];
     src.read_exact(&mut sig)?;
     if &sig != b"Rar!\x1a\x07\x01\x00" {
@@ -24757,6 +25305,7 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
             data_size,
             body: header[hp..body_end].to_vec(),
             data_off,
+            start: pos,
         };
         // Any volume part is refused, including the last one:
         // re-encryption cannot yet preserve volume number and
@@ -24803,9 +25352,29 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
     Ok(qo_present)
 }
 
-/// Insert/replace the CMT service header before the end header.
-/// Any trailing recovery trailer after the end header is preserved.
+/// Insert/replace the CMT service header before the end header,
+/// preserving a recovery trailer at its percent and refusing a
+/// signature trailer the shifted bytes would invalidate.
 fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
+    let mut sig = [0u8; 8];
+    if File::open(path).and_then(|mut f| f.read_exact(&mut sig)).is_ok()
+        && &sig[..7] == b"Rar!\x1a\x07\x00"
+    {
+        return Err(bad(
+            "setting a comment on a RAR4 archive is not supported (only RAR5)",
+        ));
+    }
+    let percent = strip_trailers_for_edit(path, "setting a comment")?;
+    let result = rar_set_comment_inner(path, text);
+    if result.is_ok() {
+        if let Some(pct) = percent {
+            protect_trailer(path, pct)?;
+        }
+    }
+    result
+}
+
+fn rar_set_comment_inner(path: &Path, text: &str) -> io::Result<()> {
     let mut sig = [0u8; 8];
     if File::open(path).and_then(|mut f| f.read_exact(&mut sig)).is_ok()
         && &sig[..7] == b"Rar!\x1a\x07\x00"
@@ -24825,7 +25394,7 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
         // protecting percent (trailer here, native from the
         // decrypted temp) and re-protect after the rename:
         // setting a comment must never silently strip recovery.
-        if sign_orig_len_at(path, fs::metadata(path)?.len()).is_some() {
+        if has_sign_trailer(path) {
             return Err(bad(
                 "archive carries a signature trailer; setting a comment would invalidate it (remove the signature first)",
             ));
@@ -25135,6 +25704,15 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     };
     if offset > 0 {
         return Err(bad(&format!("{} is already an SFX archive", archive.display())));
+    }
+    // A trailer covers the plain archive bytes: prepending a
+    // stub would drop it (ZIP) or strand it at a stale offset
+    // (RAR). A native RR/QO block inside the payload converts
+    // fine and stays verifiable at the payload offset.
+    if !trailer_layers(archive).is_empty() {
+        return Err(bad(
+            "archive carries a signature/recovery trailer; remove it before SFX conversion",
+        ));
     }
     let out = archive.with_extension("exe");
     if out == archive {
@@ -27215,14 +27793,8 @@ pub fn archive_meta(path: &Path) -> ArchiveMeta {
         has_comment: matches!(get_comment(path), Ok(Some(_))),
         ..Default::default()
     };
-    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    // Recovery record may sit under a signature trailer.
-    meta.recovery_percent = recovery_info_at(path, file_len)
-        .or_else(|| {
-            sign_orig_len_at(path, file_len)
-                .and_then(|orig| recovery_info_at(path, orig))
-        })
-        .map(|i| i.percent);
+    // Recovery record may sit in any trailer layer.
+    meta.recovery_percent = trailer_recovery_percent(path);
     match detect(path) {
         Ok(Format::Zip) => {
             meta.sfx_size = zip_offset(path).unwrap_or(0);
@@ -30767,6 +31339,113 @@ mod tests {
         let out_dir = dir.join("out");
         extract_user(&fixed1, out_dir.clone(), true).unwrap();
         assert_eq!(fs::read(out_dir.join("data.bin")).unwrap(), content);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trailer_stack_edits_and_sfx_rr_verification() {
+        let dir = unique_temp_dir("rustrar-trailer-stack").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 4000]).unwrap();
+        fs::write(&b, vec![b'B'; 4000]).unwrap();
+        // Sign under a recovery trailer: edits refuse, re-sign
+        // refuses, rr0 removes only the record and the
+        // signature still verifies.
+        let zip = dir.join("arc.zip");
+        create_archive(&zip, &[a.to_string_lossy().into_owned()]).unwrap();
+        set_password(Some("signpw".to_string()));
+        sign_archive(&zip).unwrap();
+        protect(&zip, 10).unwrap();
+        verify_archive(&zip).unwrap();
+        assert!(sign_archive(&zip).is_err(), "re-sign under recovery");
+        assert!(
+            set_comment_dispatch(&zip, "nope").is_err(),
+            "comment would invalidate the hidden signature"
+        );
+        rr_cmd(&zip, 0).unwrap();
+        verify_archive(&zip).unwrap();
+        // Recovery under a signature: stacking a second record
+        // and rr0 both refuse; nothing duplicates.
+        let zip2 = dir.join("arc2.zip");
+        create_archive(&zip2, &[a.to_string_lossy().into_owned()]).unwrap();
+        protect(&zip2, 10).unwrap();
+        sign_archive(&zip2).unwrap();
+        assert!(protect(&zip2, 5).is_err(), "duplicate recovery copy");
+        assert!(rr_cmd(&zip2, 0).is_err(), "recovery under signature");
+        verify_archive(&zip2).unwrap();
+        set_password(None);
+        // Plain RAR trailer survives comment and lock edits at
+        // its percent, with parity over the edited bytes.
+        let rar = dir.join("arc.rar");
+        create_archive(
+            &rar,
+            &[
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        protect_trailer(&rar, 10).unwrap();
+        set_comment_dispatch(&rar, "hello").unwrap();
+        assert_eq!(trailer_recovery_percent(&rar), Some(10));
+        lock_archive(&rar, true).unwrap();
+        assert_eq!(trailer_recovery_percent(&rar), Some(10));
+        lock_archive(&rar, false).unwrap();
+        let len = fs::metadata(&rar).unwrap().len();
+        let (tmp, bad_blocks) =
+            recovery_reconstruct_stream(&rar, len, &rar).unwrap().unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(bad_blocks, 0, "trailer parity matches edited bytes");
+        // Non-UTF8 comment survives a delete repack byte-exact.
+        splice_rar_comment_bytes(&rar, &[0xff, 0xfe, b'x']).unwrap();
+        delete_entries(&rar, &["b.txt".into()]).unwrap();
+        assert_eq!(
+            get_comment_bytes(&rar).unwrap(),
+            Some(vec![0xff, 0xfe, b'x'])
+        );
+        // SFX payload native RR is verified before extraction,
+        // and rr/protect refuse the SFX instead of stacking.
+        let sfx_rar = dir.join("sfx.rar");
+        create_archive(&sfx_rar, &[a.to_string_lossy().into_owned()]).unwrap();
+        protect(&sfx_rar, 10).unwrap();
+        let exe = dir.join("sfx.exe");
+        let mut exe_bytes = b"MZ-stub-padding".to_vec();
+        let offset = exe_bytes.len() as u64;
+        exe_bytes.extend_from_slice(&fs::read(&sfx_rar).unwrap());
+        fs::write(&exe, &exe_bytes).unwrap();
+        verify_sfx_recovery(&exe).unwrap();
+        assert!(rr_cmd(&exe, 0).is_err(), "rr0 on SFX");
+        assert!(protect(&exe, 5).is_err(), "protect on SFX");
+        let mut damaged = exe_bytes.clone();
+        damaged[(offset + 120) as usize] ^= 0xff;
+        fs::write(&exe, &damaged).unwrap();
+        assert!(
+            verify_sfx_recovery(&exe).is_err(),
+            "flipped SFX payload must not extract or run Setup"
+        );
+        // HP + QO creation keeps a locator for the remapped
+        // QO block in the encrypted main header.
+        let hp = dir.join("hp.rar");
+        env::set_var("RUSTAR_HP", "1");
+        env::set_var("RUSTAR_QO", "1");
+        set_password(Some("hppw".to_string()));
+        let created = create_archive(&hp, &[a.to_string_lossy().into_owned()]);
+        env::remove_var("RUSTAR_HP");
+        env::remove_var("RUSTAR_QO");
+        created.unwrap();
+        assert!(rar5_service::service_info(&hp).header_encrypted);
+        test(&hp).unwrap();
+        let (tmp, tmp_file) = sibling_temp_file(&hp).unwrap();
+        let qo_present = decrypt_rar5_headers(&hp, tmp_file).unwrap();
+        assert!(qo_present, "QO block present in HP archive");
+        let decrypted = rar5_service::scan(&tmp).unwrap();
+        assert!(
+            decrypted.info.qo_offset > 0,
+            "locator preserved across header encryption"
+        );
+        let _ = fs::remove_file(&tmp);
+        set_password(None);
         let _ = fs::remove_dir_all(&dir);
     }
 
