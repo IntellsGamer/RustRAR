@@ -2009,6 +2009,11 @@ struct SnapshotState {
     len: u64,
     mtime: std::time::SystemTime,
     hash: Option<[u8; 32]>,
+    /// Symlink target, per entry: a retargeted link with the
+    /// same length and mtime is still a change, and the
+    /// target hash in `hash` covers it even where the raw
+    /// target cannot be compared directly.
+    link_target: Option<PathBuf>,
 }
 
 struct ElevationSnapshot {
@@ -2048,7 +2053,34 @@ fn snapshot_state(
     if hash_content && kind == 0 && *hash_budget == 0 {
         *hash_incomplete = true;
     }
-    let hash = if hash_content && kind == 0 && *hash_budget > 0 {
+    // Per-entry link target: read for every symlink in the
+    // snapshot (predicted outputs and directory contents
+    // alike), so retargeting one link is a detected change
+    // even at the same length and mtime. The target is also
+    // hashed below, independent of the file-content budget:
+    // targets are short, so hashing them cannot starve it.
+    let link_target = if ft.is_symlink() {
+        match fs::read_link(long_path(path)) {
+            Ok(target) => Some(target),
+            Err(_) => {
+                if hash_content {
+                    *hash_incomplete = true;
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let hash = if kind == 2 {
+        link_target.as_ref().map(|target| {
+            use sha2::Digest;
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(b"link-target\0");
+            hasher.update(os_bytes(target.as_os_str()));
+            hasher.finalize().into()
+        })
+    } else if hash_content && kind == 0 && *hash_budget > 0 {
         use sha2::Digest;
         let len = meta.len();
         let full = len <= *hash_budget;
@@ -2108,6 +2140,7 @@ fn snapshot_state(
         len: meta.len(),
         mtime: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
         hash,
+        link_target,
     })
 }
 
@@ -3551,11 +3584,32 @@ pub fn parse_additional_switches(text: &str) -> io::Result<Vec<(String, String)>
                 push(&mut out, "RUSTAR_DICTIONARY", parse_dict_size(&t[3..])?.to_string());
             }
             "-mlp" => one(&mut out, "RUSTAR_MLP"),
+            // -mes is extract-only; it must not be captured
+            // by the -me prefix below as multimedia settings.
+            "-mes" => {
+                return Err(bad(
+                    "-mes (skip encrypted files) only applies when extracting, not in Add switches",
+                ));
+            }
+            // Bare -mc/-me record the same sentinel as the
+            // CLI parser, so the core unsupported-switch check
+            // refuses them instead of an empty value slipping
+            // through as "not set".
             _ if t.starts_with("-mc") => {
-                push(&mut out, "RUSTAR_MC", t[3..].to_string());
+                let v = &t[3..];
+                push(
+                    &mut out,
+                    "RUSTAR_MC",
+                    if v.is_empty() { "<bare>".to_string() } else { v.to_string() },
+                );
             }
             _ if t.starts_with("-me") => {
-                push(&mut out, "RUSTAR_ME", t[3..].to_string());
+                let v = &t[3..];
+                push(
+                    &mut out,
+                    "RUSTAR_ME",
+                    if v.is_empty() { "<bare>".to_string() } else { v.to_string() },
+                );
             }
             _ if t.starts_with("-v") && t.len() > 2 => {
                 push(&mut out, "RUSTAR_VOLUME", parse_volume_size(&t[2..])?.to_string());
@@ -6018,12 +6072,35 @@ fn config_cmd(args: &[String]) -> io::Result<()> {
 /// a.part1.rar -> a) for Extract-to-<stem> / Add-to-<name>.
 pub fn shell_stem(p: &Path) -> String {
     let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let lower = name.to_lowercase();
+    // ASCII suffix checks on the name itself: lowercasing
+    // can change byte lengths, so an index taken from a
+    // lowercased copy must never slice the original.
+    let ends_ci = |suf: &str| {
+        name.len() > suf.len()
+            && name.as_bytes()[name.len() - suf.len()..]
+                .eq_ignore_ascii_case(suf.as_bytes())
+    };
     for suf in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"] {
-        if lower.ends_with(suf) { return name[..name.len() - suf.len()].to_string(); }
+        if ends_ci(suf) { return name[..name.len() - suf.len()].to_string(); }
     }
-    if let Some(i) = lower.find(".part") {
-        if lower[i..].ends_with(".rar") { return name[..i].to_string(); }
+    for ext in [".rar", ".rev"] {
+        if ends_ci(ext) {
+            let base = &name[..name.len() - ext.len()];
+            // Only a trailing .part<digits> is a volume
+            // marker: "my.partial.rar", "a.part1x.rar" and
+            // "a.part1.backup.rar" keep their full stem.
+            if let Some(i) = base.rfind('.') {
+                let marker = &base[i..];
+                if i > 0
+                    && marker.len() > 5
+                    && marker.as_bytes()[..5].eq_ignore_ascii_case(b".part")
+                    && marker.as_bytes()[5..].iter().all(|b| b.is_ascii_digit())
+                {
+                    return base[..i].to_string();
+                }
+            }
+            return base.to_string();
+        }
     }
     p.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
@@ -7083,7 +7160,16 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         "add-to-zip" => {
             let first = Path::new(req(args, 1)?);
-            let out = unique_out(first.with_extension("zip"));
+            // Same naming as add-to-rar and the shell title:
+            // a directory keeps its full name, a file drops
+            // its archive suffixes. with_extension would turn
+            // "my.dir" into my.zip and "a.part1.rar" into
+            // a.part1.zip, neither matching the menu title.
+            let stem = if first.is_dir() {
+                first.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            } else { shell_stem(first) };
+            let parent = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let out = unique_out(parent.join(format!("{stem}.zip")));
             create_zip(&out, &args[1..])
         }
         "add-to-rar" => {
@@ -11059,28 +11145,114 @@ fn canonical_or_abs(p: &Path) -> PathBuf {
 /// component by component: lowercasing can change byte length
 /// (the Kelvin sign folds to a one-byte k), so an index taken
 /// from the prefix must never slice the name.
+///
+/// Both sides are normalized for Windows path spellings
+/// before comparing: a verbatim prefix (`\\?\C:\Users`,
+/// `\\?\UNC\server\share`) names the same components as the
+/// stored forms (`C_/Users`, `__server/share`, or the
+/// drive-less `Users` an -ep2 name carries), and a verbatim
+/// or drive-letter stored name matches a plain prefix. The
+/// remainder always comes from the stored name's own
+/// components, never from the prefix spelling.
 fn ep4_strip(name: &str, prefix: &str) -> String {
-    let prefix = prefix.replace('\\', "/");
-    let prefix = prefix.trim_matches('/');
-    if prefix.is_empty() {
+    fn components(path: &str) -> Vec<String> {
+        let path = path.replace('\\', "/");
+        let mut parts: Vec<String> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(str::to_string)
+            .collect();
+        // Verbatim \\?\C:\... and \\?\UNC\server\share\...
+        if parts.first().is_some_and(|part| part == "?") {
+            parts.remove(0);
+            if parts
+                .first()
+                .is_some_and(|part| part.eq_ignore_ascii_case("UNC"))
+            {
+                parts.remove(0);
+                if let Some(server) = parts.first_mut() {
+                    *server = format!("__{server}");
+                }
+            }
+        } else if path.starts_with("//") && !parts.is_empty() {
+            // Plain UNC \\server\share\... stored as
+            // __server/share/... by -ep3.
+            parts[0] = format!("__{}", parts[0]);
+        }
+        // Drive letter C: and its stored form C_ compare equal.
+        if let Some(first) = parts.first_mut() {
+            let bytes = first.as_bytes();
+            if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                *first = format!("{}_", bytes[0] as char);
+            }
+        }
+        parts
+    }
+    fn is_drive(part: &str) -> bool {
+        let bytes = part.as_bytes();
+        bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b'_'
+    }
+    let prefix_parts = components(prefix);
+    if prefix_parts.is_empty() {
         return name.to_string();
     }
     let trailing_slash = name.ends_with('/');
     let body = name.trim_end_matches('/');
     let name_parts: Vec<&str> = body.split('/').collect();
-    let prefix_parts: Vec<&str> = prefix.split('/').collect();
-    let matches = name_parts.len() >= prefix_parts.len()
-        && name_parts[..prefix_parts.len()]
-            .iter()
-            .zip(&prefix_parts)
-            .all(|(part, want)| part.to_lowercase() == want.to_lowercase());
-    if !matches {
-        return name.to_string();
+    let stored_parts = components(body);
+    // The stored name's own components may carry a drive the
+    // prefix omits, or omit a drive the prefix carries
+    // (-ep2 drops it): try the alignments that differ only
+    // by that one leading drive component.
+    let alignments: [(usize, usize); 3] = [(0, 0), (1, 0), (0, 1)];
+    let mut matched: Option<usize> = None;
+    for (name_skip, prefix_skip) in alignments {
+        if name_skip == 1
+            && !stored_parts.first().is_some_and(|part| is_drive(part))
+        {
+            continue;
+        }
+        if prefix_skip == 1
+            && !prefix_parts.first().is_some_and(|part| is_drive(part))
+        {
+            continue;
+        }
+        let stored = &stored_parts[name_skip.min(stored_parts.len())..];
+        let want = &prefix_parts[prefix_skip.min(prefix_parts.len())..];
+        if want.is_empty() || stored.len() < want.len() {
+            continue;
+        }
+        if stored[..want.len()].iter().zip(want).enumerate().all(
+            |(i, (part, want))| {
+                // The UNC server component is stored with a
+                // __ prefix by -ep3 and without by -ep2.
+                let part = if i == 0 {
+                    part.strip_prefix("__").unwrap_or(part)
+                } else {
+                    part
+                };
+                let want = if i == 0 {
+                    want.strip_prefix("__").unwrap_or(want)
+                } else {
+                    want
+                };
+                part.to_lowercase() == want.to_lowercase()
+            },
+        ) {
+            matched = Some(name_skip + want.len());
+            break;
+        }
     }
-    let rest = if name_parts.len() == prefix_parts.len() {
+    let Some(consumed) = matched else {
+        return name.to_string();
+    };
+    // The remainder is the stored name's remaining
+    // components; normalization only rewrites the leading
+    // drive/UNC spelling, which the match consumed.
+    let rest = if consumed >= stored_parts.len() {
         name_parts.last().copied().unwrap_or(body).to_string()
     } else {
-        name_parts[prefix_parts.len()..].join("/")
+        stored_parts[consumed..].join("/")
     };
     if trailing_slash && !rest.ends_with('/') {
         format!("{rest}/")
@@ -11577,8 +11749,10 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     } else {
         archive
     };
-    validate_create_switches(archive)?;
+    // Capture first: validation refuses an invalid preserved
+    // recovery percent before anything is recreated.
     capture_preserve_service(archive);
+    validate_create_switches(archive)?;
     // -tk: remember the existing archive's time, restore it after.
     let tk_mtime = if env::var("RUSTAR_TK").is_ok_and(|v| v == "1") && archive.is_file() {
         Some(disk_mtime_unix(archive))
@@ -11638,9 +11812,49 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Unsupported switches refuse in the core create path, not
+/// only in CLI parsing: GUI additional switches reach creation
+/// through the environment and must not be silently ignored.
+/// -mes is extract-only for the same reason.
+fn validate_unsupported_create() -> io::Result<()> {
+    if let Some(e) = batch2::unsupported_switch(&|k| env::var(k).ok()) {
+        return Err(bad(&e));
+    }
+    if mes_active() {
+        return Err(bad(
+            "-mes (skip encrypted files) only applies when extracting; refusing instead of ignoring it while creating",
+        ));
+    }
+    Ok(())
+}
+
+/// An existing native recovery percent read from an untrusted
+/// header: valid values pass, an invalid one refuses the
+/// mutation instead of being dropped or replaced by a guess.
+fn checked_rr_percent(pct: Option<u32>) -> io::Result<Option<u32>> {
+    match pct {
+        Some(p) if !(1..=1000).contains(&p) => Err(bad(
+            "existing recovery record percent is invalid (must be 1-1000); refusing to modify and silently drop or invent protection (remove it with rr0 or replace it with rr<percent> first)",
+        )),
+        other => Ok(other),
+    }
+}
+
 /// Refuse switch/format combinations we cannot honor, before creating
 /// anything, so a guarantee is never silently false.
 fn validate_create_switches(archive: &Path) -> io::Result<()> {
+    validate_unsupported_create()?;
+    // An update preserving an invalid existing recovery
+    // percent refuses before recreating anything, unless the
+    // user explicitly replaces/removes it with -rr.
+    if env::var("RUSTAR_RR").is_err() {
+        if let Ok(v) = env::var("RUSTAR_PRESERVE_RR") {
+            checked_rr_percent(v.parse::<u32>().ok())?;
+            if v.parse::<u32>().is_err() {
+                return Err(bad("existing recovery record percent is invalid"));
+            }
+        }
+    }
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // -af<format> overrides the extension's format.
     let af = env::var("RUSTAR_AF").unwrap_or_default();
@@ -11968,10 +12182,16 @@ fn capture_preserve_service(archive: &Path) {
         return;
     }
     let info = rar5_service::service_info(archive);
-    if info.qo_present {
+    if info.qo_present || info.qo_hybrid {
+        // A hybrid canonicalizes to one QO block on rebuild
+        // instead of being silently dropped by the update.
         env::set_var("RUSTAR_PRESERVE_QO", "1");
     }
-    if let Some(pct) = info.rr_percent.filter(|&p| p > 0) {
+    if let Some(pct) = info.rr_percent {
+        // Even an invalid percent is captured:
+        // validate_create_switches refuses the update before
+        // anything is recreated, instead of the protection
+        // being silently dropped.
         env::set_var("RUSTAR_PRESERVE_RR", pct.to_string());
     }
 }
@@ -13488,6 +13708,31 @@ fn encrypt_rar5_headers_inner(path: &Path) -> io::Result<()> {
             "warning: quick-open record removed: it could not be remapped for header encryption"
         );
     }
+    // Duplicate QO blocks canonicalize to the first (the one
+    // whose cache was captured and the locator will name);
+    // carrying the extras over would ship a hybrid whose
+    // stale offsets point into the wrong headers. Duplicate
+    // locator records are already dropped by
+    // rar5_main_preserved_extra, which keeps only non-locator
+    // records before the single locator written below.
+    {
+        let mut seen_qo = false;
+        let before = blocks.len();
+        blocks.retain(|b| {
+            if b.htype == 3 && rar_block_name(b).as_deref() == Some("QO") {
+                if seen_qo {
+                    return false;
+                }
+                seen_qo = true;
+            }
+            true
+        });
+        if blocks.len() != before {
+            eprintln!(
+                "warning: duplicate quick-open records removed: kept exactly one for header encryption"
+            );
+        }
+    }
     let mut service_data: Vec<Option<Vec<u8>>> = Vec::new();
     for block in &mut blocks {
         service_data.push(encrypt_service_block(block, &mut src, &crypto)?);
@@ -13650,6 +13895,7 @@ fn encrypt_rar5_headers_inner(path: &Path) -> io::Result<()> {
 }
 
 pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
+    validate_unsupported_create()?;
     if volume_size().is_some() {
         return create_archive(archive, inputs);
     }
@@ -16732,7 +16978,7 @@ fn info(path: &Path) -> io::Result<()> {
         println!("Locked: yes");
     }
     let service = rar5_service::service_info(path);
-    if let Some(pct) = service.rr_percent {
+    if let Some(pct) = service.rr_percent.filter(|p| (1..=1000).contains(p)) {
         println!("Recovery record: yes (native RAR5 RR, {pct}%)");
     } else if trailer_recovery_percent(path).is_some() {
         println!("Recovery record: yes (rr)");
@@ -18029,7 +18275,10 @@ fn protect_trailer(path: &Path, percent: u32) -> io::Result<()> {
 /// removal) drop both forms, so callers capture this first and
 /// re-protect afterwards instead of silently losing recovery.
 fn archive_rr_percent(path: &Path) -> Option<u32> {
-    if let Some(pct) = rar5_service::service_info(path).rr_percent.filter(|&p| p > 0) {
+    if let Some(pct) = rar5_service::service_info(path)
+        .rr_percent
+        .filter(|p| (1..=1000).contains(p))
+    {
         return Some(pct);
     }
     trailer_recovery_percent(path)
@@ -21299,7 +21548,7 @@ fn rewrite_rar_entries(
         let captured = (|| -> io::Result<(bool, Option<u32>)> {
             let qo = decrypt_rar5_headers(path, tmp_file)?;
             let native = rar5_service::service_info(&tmp);
-            Ok((qo, native.rr_percent.filter(|&pct| pct > 0)))
+            Ok((qo, checked_rr_percent(native.rr_percent)?))
         })();
         let _ = fs::remove_file(&tmp);
         captured?
@@ -21441,11 +21690,17 @@ fn rewrite_rar_entries(
                     path.display()
                 );
             }
-            if !volume && (info.qo_present || info.rr_percent.is_some()) {
+            if !volume
+                && (info.qo_present || info.qo_hybrid || info.rr_percent.is_some())
+            {
                 rar5_service::rebuild(
                     &build_arc,
                     &rar5_service::ServicePlan {
-                        qo: Some(info.qo_present),
+                        // A hybrid canonicalizes to one QO
+                        // block; an invalid RR percent refuses
+                        // in rebuild, leaving the original
+                        // archive untouched.
+                        qo: Some(info.qo_present || info.qo_hybrid),
                         rr: Some(info.rr_percent),
                         comment: None,
                         lock: None,
@@ -21876,11 +22131,16 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
 
 /// Case-folding key for rename collision checks, following
 /// NTFS name equivalence rather than full Unicode folding:
-/// each character folds by its single-character lowercase
-/// mapping (so a ligature or dotted capital that NTFS keeps
-/// distinct does not collide, while the Kelvin sign folds
-/// to k), and trailing dots/spaces in a component are
-/// insignificant unless incompatible names are allowed.
+/// each character folds by its single-character uppercase
+/// mapping, matching the NTFS upcase table. Lowercase
+/// folding would miss equivalences NTFS does make: long s
+/// (ſ) upcases to S, final sigma (ς) to Σ, micro sign (µ)
+/// to Μ, and the Kelvin sign to K, while none of those
+/// lowercase to the plain letter. A character whose
+/// uppercase mapping is multi-character (ß, ligatures)
+/// stays itself, as NTFS keeps it distinct. Trailing
+/// dots/spaces in a component are insignificant unless
+/// incompatible names are allowed.
 fn rename_fold_key(name: &str, allow_incompatible: bool) -> String {
     name.trim_end_matches('/')
         .split('/')
@@ -21892,8 +22152,8 @@ fn rename_fold_key(name: &str, allow_incompatible: bool) -> String {
             };
             part.chars()
                 .map(|c| {
-                    let mut lower = c.to_lowercase();
-                    match (lower.next(), lower.next()) {
+                    let mut upper = c.to_uppercase();
+                    match (upper.next(), upper.next()) {
                         (Some(single), None) => single,
                         _ => c,
                     }
@@ -23988,8 +24248,8 @@ fn move_cmd(archive: &Path, inputs: &[String], mf: bool) -> io::Result<()> {
 /// u/f dispatch with post switches (-z/-rr/-t/-sfx) honored once.
 fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Result<()> {
     env::remove_var("RUSTAR_POST_DONE");
-    validate_create_switches(archive)?;
     capture_preserve_service(archive);
+    validate_create_switches(archive)?;
     // -tk: keep the original archive time across the update.
     let tk_mtime = if env::var("RUSTAR_TK").is_ok_and(|v| v == "1") && archive.is_file() {
         Some(disk_mtime_unix(archive))
@@ -25565,9 +25825,8 @@ fn ch_apply(
             let (tmp, tmp_file) = sibling_temp_file(archive)?;
             let result = (|| -> io::Result<Option<u32>> {
                 decrypt_rar5_headers(archive, tmp_file)?;
-                let native_percent = rar5_service::service_info(&tmp)
-                    .rr_percent
-                    .filter(|&p| p > 0);
+                let native_percent =
+                    checked_rr_percent(rar5_service::service_info(&tmp).rr_percent)?;
                 // An explicit -rr in this same ch wins; otherwise
                 // keep the stronger of native/trailer protection.
                 let requested = want_rr
@@ -26542,9 +26801,8 @@ fn rar_set_comment_inner(path: &Path, text: &str) -> io::Result<()> {
         let (tmp, tmp_file) = sibling_temp_file(path)?;
         let result = (|| -> io::Result<Option<u32>> {
             let qo_present = decrypt_rar5_headers(path, tmp_file)?;
-            let native_percent = rar5_service::service_info(&tmp)
-                .rr_percent
-                .filter(|&p| p > 0);
+            let native_percent =
+                checked_rr_percent(rar5_service::service_info(&tmp).rr_percent)?;
             rar_set_comment(&tmp, text)?;
             if qo_present {
                 // Decryption dropped the QO block; regenerate it
@@ -26588,7 +26846,9 @@ fn rar_set_comment_inner(path: &Path, text: &str) -> io::Result<()> {
                 Err(e)
             }
         };
-    } else if service.is_rar5 && (service.qo_present || service.rr_percent.is_some()) {
+    } else if service.is_rar5
+        && (service.qo_present || service.qo_hybrid || service.rr_percent.is_some())
+    {
         rar5_service::rebuild(
             path,
             &rar5_service::ServicePlan {
@@ -26761,7 +27021,7 @@ fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
     // bytes the recovery record protects; rebuild instead so
     // QO/RR are regenerated with the new flag.
     let service = rar5_service::service_info(path);
-    if service.qo_present || service.rr_percent.is_some() {
+    if service.qo_present || service.qo_hybrid || service.rr_percent.is_some() {
         rar5_service::rebuild(
             path,
             &rar5_service::ServicePlan {
@@ -31750,6 +32010,29 @@ mod tests {
         assert!(parse_additional_switches("-bogus").is_err());
         assert!(parse_additional_switches("-m9").is_err());
         assert!(parse_additional_switches("").unwrap().is_empty());
+        // Bare -mc/-me record the sentinel and the core
+        // create check refuses them (GUI switches reach
+        // creation through the environment); -mes is
+        // extract-only and must not parse as -me settings.
+        for (tok, key) in [("-mc", "RUSTAR_MC"), ("-me", "RUSTAR_ME")] {
+            let pairs = parse_additional_switches(tok).unwrap();
+            assert_eq!(pairs, vec![(key.to_string(), "<bare>".to_string())]);
+            env::set_var(key, "<bare>");
+            let refused = validate_unsupported_create();
+            env::remove_var(key);
+            assert!(refused.is_err(), "{tok} must refuse in core create");
+        }
+        let pairs = parse_additional_switches("-mlp").unwrap();
+        assert_eq!(pairs, vec![("RUSTAR_MLP".to_string(), "1".to_string())]);
+        env::set_var("RUSTAR_MLP", "1");
+        let refused = validate_unsupported_create();
+        env::remove_var("RUSTAR_MLP");
+        assert!(refused.is_err(), "-mlp must refuse in core create");
+        assert!(parse_additional_switches("-mes").is_err());
+        env::set_var("RUSTAR_MES", "1");
+        let refused = validate_unsupported_create();
+        env::remove_var("RUSTAR_MES");
+        assert!(refused.is_err(), "-mes must refuse in core create");
     }
 
     #[test]
@@ -31767,6 +32050,70 @@ mod tests {
             separate_archive_name(Path::new("/a/folder"), dir, false, "zip"),
             dir.join("folder.zip")
         );
+    }
+
+    #[test]
+    fn shell_stem_part_digits_only() {
+        // Only a trailing .part<digits> volume marker strips;
+        // lookalike names keep their full stem, matching the
+        // shell extension title.
+        assert_eq!(shell_stem(Path::new("a.part1.rar")), "a");
+        assert_eq!(shell_stem(Path::new("a.part10.rev")), "a");
+        assert_eq!(shell_stem(Path::new("my.partial.rar")), "my.partial");
+        assert_eq!(shell_stem(Path::new("a.part1x.rar")), "a.part1x");
+        assert_eq!(shell_stem(Path::new("a.part.rar")), "a.part");
+        assert_eq!(
+            shell_stem(Path::new("a.part1.backup.rar")),
+            "a.part1.backup"
+        );
+        assert_eq!(shell_stem(Path::new("archive.tar.gz")), "archive");
+        assert_eq!(shell_stem(Path::new("file.txt")), "file");
+    }
+
+    #[test]
+    fn elevation_snapshot_link_target_per_entry() {
+        // A retargeted symlink at the same length is a
+        // detected change, per entry inside a directory
+        // output as well as at the top level.
+        let dir = unique_temp_dir("rustrar-snapshot-link").unwrap();
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dir.join("one.txt"), b"1").unwrap();
+        fs::write(dir.join("two.txt"), b"2").unwrap();
+        let link = dest.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("one.txt"), &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(dir.join("one.txt"), &link).is_err() {
+            // Creating links needs a privilege some Windows
+            // setups withhold; the Unix leg covers this.
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let args = vec![
+            "x".to_string(),
+            "a.rar".to_string(),
+            dest.display().to_string(),
+        ];
+        let snapshot = elevation_snapshot(&args);
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|(p, _)| p == &link)
+            .and_then(|(_, s)| s.as_ref())
+            .expect("link entry snapshotted");
+        assert_eq!(entry.link_target.as_deref(), Some(dir.join("one.txt").as_path()));
+        assert!(entry.hash.is_some(), "target hash recorded");
+        let (appeared, modified) = elevation_partial_state(&snapshot, &args);
+        assert!(!appeared && !modified);
+        fs::remove_file(&link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("two.txt"), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(dir.join("two.txt"), &link).unwrap();
+        let (_, modified) = elevation_partial_state(&snapshot, &args);
+        assert!(modified, "retargeted link must read as modified");
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn native_parallel_workers_caps() {
@@ -32180,6 +32527,20 @@ mod tests {
         assert_eq!(
             rename_fold_key("\u{212a}.txt", false),
             rename_fold_key("k.txt", false)
+        );
+        // Uppercase (NTFS upcase) equivalences lowercase
+        // folding misses: long s, final sigma, micro sign.
+        assert_eq!(
+            rename_fold_key("\u{17f}.txt", false),
+            rename_fold_key("s.txt", false)
+        );
+        assert_eq!(
+            rename_fold_key("\u{3c2}.txt", false),
+            rename_fold_key("\u{3c3}.txt", false)
+        );
+        assert_eq!(
+            rename_fold_key("\u{b5}.txt", false),
+            rename_fold_key("\u{3bc}.txt", false)
         );
         assert_ne!(
             rename_fold_key("ß.txt", false),
@@ -33306,6 +33667,34 @@ mod tests {
         assert_eq!(ep4_strip("docs/", "docs"), "docs/");
         assert_eq!(ep4_strip("kelvin/file.txt", "k"), "kelvin/file.txt");
         assert_eq!(ep4_strip("other/file.txt", "docs"), "other/file.txt");
+        // Verbatim Windows prefixes name the same components
+        // as the stored drive/UNC spellings, in both
+        // directions and with or without the drive (-ep2).
+        assert_eq!(
+            ep4_strip("C_/Users/file.txt", r"\\?\C:\Users"),
+            "file.txt"
+        );
+        assert_eq!(ep4_strip("Users/file.txt", r"\\?\C:\Users"), "file.txt");
+        assert_eq!(
+            ep4_strip("//?/C:/Users/file.txt", "C:/Users"),
+            "file.txt"
+        );
+        assert_eq!(
+            ep4_strip("__server/share/dir/file.txt", r"\\?\UNC\server\share\dir"),
+            "file.txt"
+        );
+        assert_eq!(
+            ep4_strip("server/share/dir/file.txt", r"\\server\share\dir"),
+            "file.txt"
+        );
+        assert_eq!(
+            ep4_strip("C_/Users/file.txt", "Users"),
+            "file.txt"
+        );
+        assert_eq!(
+            ep4_strip("C_/Other/file.txt", r"\\?\C:\Users"),
+            "C_/Other/file.txt"
+        );
         // Literal operands, entry names, and separate switch
         // values are never switches; ini switches always are.
         assert!(switch_token_indices(&v(&["d", "a.rar", "-ilogx", "-ibck", "-si"])).is_empty());

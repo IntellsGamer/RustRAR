@@ -1097,7 +1097,29 @@ fn elevation_args_choice(
 ) -> Vec<String> {
     if let Some(current) = current_archive {
         if let Some(recorded) = recorded {
-            if recorded.iter().skip(1).any(|a| a == current) {
+            // Archive-opening actions name their archive as
+            // the first file: replay only when that exact
+            // slot still is the archive on screen. The
+            // current archive appearing later in the list
+            // (a second selected archive) does not make the
+            // recorded action about it.
+            let archive_opening = matches!(
+                recorded.first().map(String::as_str),
+                Some(
+                    "gui-extract"
+                        | "gui-extract-here"
+                        | "gui-extract-to"
+                        | "gui-extract-each"
+                        | "gui-convert"
+                        | "gui-test"
+                )
+            );
+            let still_current = if archive_opening {
+                recorded.get(1).is_some_and(|a| a == current)
+            } else {
+                recorded.iter().skip(1).any(|a| a == current)
+            };
+            if still_current {
                 return recorded;
             }
         }
@@ -12828,6 +12850,18 @@ fn info_dialog(app: *mut App) {
                     .unwrap_or_default(),
             )
         };
+        // Pending-snapshot identity: the dialog edits are
+        // computed against this snapshot (comment, recovery
+        // percent, lock, SFX size), so applying them after
+        // the archive changed underneath the open dialog
+        // would overwrite the newer state with stale
+        // decisions. The worker revalidates before applying.
+        let snapshot_identity = std::fs::metadata(&archive)
+            .map(|m| (m.len(), m.modified().ok()))
+            .unwrap_or((0, None));
+        let snapshot_comment = comment.clone();
+        let snapshot_locked = meta.locked;
+        let snapshot_sfx_size = meta.sfx_size;
         let (files, total, packed) = (*app).totals();
         let folders = entries.iter().filter(|e| e.is_dir).count();
         let ratio = if total > 0 {
@@ -13323,6 +13357,32 @@ fn info_dialog(app: *mut App) {
             let refs: Vec<(&str, Option<&str>)> =
                 sfx_env.iter().map(|(k, v)| (*k, v.as_deref())).collect();
             guard.set(&refs);
+            // Revalidate the pending snapshot: if the archive
+            // changed while the dialog was open (another
+            // operation, an external edit), the decisions
+            // computed from the stale snapshot must not be
+            // applied over the newer state.
+            {
+                let identity = std::fs::metadata(&archive_worker)
+                    .map(|m| (m.len(), m.modified().ok()))
+                    .unwrap_or((0, None));
+                let fresh_meta = crate::archive_meta(&archive_worker);
+                let fresh_comment = crate::get_comment(&archive_worker)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if identity != snapshot_identity
+                    || fresh_comment != snapshot_comment
+                    || fresh_meta.recovery_percent.unwrap_or(0) != current_recovery
+                    || fresh_meta.locked != snapshot_locked
+                    || fresh_meta.sfx_size != snapshot_sfx_size
+                {
+                    return Err(
+                        "The archive changed while Archive information was open; nothing was applied. Reopen Archive information to review the current state."
+                            .to_string(),
+                    );
+                }
+            }
             let mut current = archive_worker.clone();
             let mut done: Vec<String> = Vec::new();
             let step = |name: &str, r: io::Result<()>| -> Result<(), String> {
@@ -19245,6 +19305,28 @@ mod tests {
             elevation_args_choice(Some(recorded), Some("new.rar"), vec![]),
             vec!["new.rar".to_string()]
         );
+        // Archive-opening actions replay only when the first
+        // recorded file is the current archive; the current
+        // archive appearing later in the selection does not
+        // make the recorded action about it.
+        let recorded = vec![
+            "gui-extract".to_string(),
+            "old.rar".to_string(),
+            "new.rar".to_string(),
+        ];
+        assert_eq!(
+            elevation_args_choice(Some(recorded), Some("new.rar"), vec![]),
+            vec!["new.rar".to_string()]
+        );
+        let recorded = vec![
+            "gui-test".to_string(),
+            "new.rar".to_string(),
+            "old.rar".to_string(),
+        ];
+        assert_eq!(
+            elevation_args_choice(Some(recorded.clone()), Some("new.rar"), vec![]),
+            recorded
+        );
     }
 
     #[test]
@@ -19273,5 +19355,17 @@ mod tests {
         assert_eq!(get("RUSTAR_MLP"), Some("1"));
         assert_eq!(get("RUSTAR_MC"), Some("10"));
         assert_eq!(get("RUSTAR_ME"), Some("5"));
+        // Bare forms record the sentinel the core refuses,
+        // and -mes is extract-only, never -me settings.
+        let pairs = crate::parse_additional_switches("-mc -me").unwrap();
+        let get = |k: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("RUSTAR_MC"), Some("<bare>"));
+        assert_eq!(get("RUSTAR_ME"), Some("<bare>"));
+        assert!(crate::parse_additional_switches("-mes").is_err());
     }
 }

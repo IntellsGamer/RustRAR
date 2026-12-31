@@ -26,8 +26,10 @@ pub fn unsupported_switch(env: &dyn Fn(&str) -> Option<String>) -> Option<String
     if has("RUSTAR_IOFF") { return Some("-ioff (power off after operation) is not supported; refusing instead of ignoring it".into()); }
     if has("RUSTAR_MLP") { return Some("-mlp (large memory pages) is not supported on this platform; refusing instead of ignoring it".into()); }
     if let Some(v) = env("RUSTAR_OM") { if !v.is_empty() { return Some(format!("-om{v} (set owner/group) is not supported; refusing instead of ignoring it")); } }
-    if let Some(v) = env("RUSTAR_MC") { if !v.is_empty() { return Some(format!("-mc{v} (compression parameters) is not supported; use -m/-md/-ms instead")); } }
-    if let Some(v) = env("RUSTAR_ME") { if !v.is_empty() { return Some(format!("-me{v} (multimedia compression) is not supported; refusing instead of ignoring it")); } }
+    // Presence is the request, even with an empty/bare value:
+    // a bare -mc/-me must refuse, never read as "not set".
+    if let Some(v) = env("RUSTAR_MC") { let v = if v == "<bare>" { "" } else { &v }; return Some(format!("-mc{v} (compression parameters) is not supported; use -m/-md/-ms instead")); }
+    if let Some(v) = env("RUSTAR_ME") { let v = if v == "<bare>" { "" } else { &v }; return Some(format!("-me{v} (multimedia compression) is not supported; refusing instead of ignoring it")); }
     if env("RUSTAR_MA").as_deref() == Some("4") { return Some("-ma4 (RAR4 archive creation) is not supported; RustRAR creates RAR5 (-ma5)".into()); }
     if let Some(m) = env("RUSTAR_SFX_MODULE") { if !m.is_empty() && m != "default" { return Some(format!("-sfx{m}: custom SFX module '{m}' not found/supported; use bare -sfx for the built-in stub")); } }
     None
@@ -277,6 +279,18 @@ mod tests {
     #[test] fn unsupported_never_silent() {
         let e = |k: &str| if k=="RUSTAR_MA" { Some("4".into()) } else { None };
         assert!(unsupported_switch(&e).unwrap().contains("-ma4"));
+        // Bare/empty -mc/-me presence refuses, never "not set".
+        for (key, want) in [("RUSTAR_MC", "-mc"), ("RUSTAR_ME", "-me")] {
+            for value in ["", "<bare>", "10"] {
+                let e = |k: &str| if k == key { Some(value.into()) } else { None };
+                assert!(
+                    unsupported_switch(&e).unwrap().contains(want),
+                    "{key}={value:?}"
+                );
+            }
+        }
+        let e = |k: &str| if k=="RUSTAR_MLP" { Some("1".into()) } else { None };
+        assert!(unsupported_switch(&e).unwrap().contains("-mlp"));
     }
     #[test] fn favorites() { let mut f = vec!["a".into(),"b".into()]; favorite_rename(&mut f,0,"c").unwrap(); assert_eq!(favorite_move(&mut f,0,1).unwrap(),1); assert_eq!(f, vec!["b","c"]); }
     #[test] fn bundle_roundtrip() {

@@ -24,6 +24,10 @@ jobs:
         # (e.g. -rr) into each other and fail nondeterministically.
         run: cargo test --release -- --test-threads=1
       - name: Shell crate tests
+        # On Linux the shell crate is an empty stub, so this
+        # only proves the stub compiles; the real shell tests
+        # run in the windows job below, where the
+        # implementation is cfg(windows).
         run: cargo test --release -p rustrar-shell -- --test-threads=1
       - name: Second-reader cross-check
         run: bash tests/crosscheck.sh ./target/release/rustrar
@@ -64,6 +68,11 @@ jobs:
         run: cargo build --release
       - name: Build shell extension DLL
         run: cargo build --release -p rustrar-shell
+      - name: Shell crate tests (Windows implementation)
+        # The shell implementation is cfg(windows): only this
+        # job actually compiles and runs its unit tests. The
+        # Linux step of the same name exercises the stub.
+        run: cargo test --release -p rustrar-shell -- --test-threads=1
       - name: Build 32-bit shell extension DLL
         shell: pwsh
         run: |

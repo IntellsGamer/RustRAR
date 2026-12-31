@@ -660,12 +660,28 @@ mod imp {
             title.push(suffix);
             title
         };
+        // Archiving a directory names the archive after the
+        // directory's full name ("my.dir" -> my.dir.rar,
+        // "set.part1" -> set.part1.zip): the stem rules are
+        // for files/archives, and a title built from them
+        // would promise a different archive name than the
+        // one actually created.
+        let titled_add = |prefix: &str, p: &PathBuf, suffix: &str| {
+            if p.is_dir() {
+                let mut title = OsString::from(prefix);
+                title.push(p.file_name().unwrap_or_default());
+                title.push(suffix);
+                title
+            } else {
+                titled(prefix, p, suffix)
+            }
+        };
         match (kind, paths.first()) {
             (Kind::ExtractTo, Some(p)) => titled("Extract to ", p, "\\"),
-            (Kind::AddToRar, Some(p)) => titled("Add to ", p, ".rar"),
-            (Kind::AddToZip, Some(p)) => titled("Add to ", p, ".zip"),
+            (Kind::AddToRar, Some(p)) => titled_add("Add to ", p, ".rar"),
+            (Kind::AddToZip, Some(p)) => titled_add("Add to ", p, ".zip"),
             (Kind::CompressRarEmail, Some(p)) => {
-                titled("Compress to ", p, ".rar and email")
+                titled_add("Compress to ", p, ".rar and email")
             }
             _ => OsString::from(kind.title()),
         }
@@ -3015,6 +3031,44 @@ mod imp {
             // reported class must be the registered root one.
             assert!(drop_target_class_id() == CLSID_RUSTRAR);
             assert!(drop_target_class_id() != CLSID_DROP);
+        }
+
+        #[test]
+        fn archive_stem_part_digits_only() {
+            let stem = |name: &str| {
+                archive_stem(std::path::Path::new(name))
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            assert_eq!(stem("a.part1.rar"), "a");
+            assert_eq!(stem("a.part10.rev"), "a");
+            assert_eq!(stem("my.partial.rar"), "my.partial");
+            assert_eq!(stem("a.part1x.rar"), "a.part1x");
+            assert_eq!(stem("a.part1.backup.rar"), "a.part1.backup");
+            assert_eq!(stem("archive.tar.gz"), "archive");
+        }
+
+        #[test]
+        fn add_title_directory_keeps_full_name() {
+            // A directory selection archives under its full
+            // name; the title must promise that name, not a
+            // stem-stripped one.
+            let dir = std::env::temp_dir().join(format!(
+                "rustrar-shell-title-{}.part1",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            for (kind, suffix) in
+                [(Kind::AddToRar, ".rar"), (Kind::AddToZip, ".zip")]
+            {
+                let title = kind_title(kind, std::slice::from_ref(&dir))
+                    .to_string_lossy()
+                    .into_owned();
+                assert_eq!(title, format!("Add to {name}{suffix}"));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
