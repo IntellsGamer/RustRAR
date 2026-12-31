@@ -456,7 +456,7 @@ fn neutral_op_env(password: Option<String>, keep_password: bool) -> OpEnv {
 /// Every operation variable the core reads, cleared before each
 /// GUI operation and restored afterwards. A leaked session value
 /// (an -ep4 prefix, large-memory-pages, rar-filters opt-out, a
-/// stale limit, carried ini switches, ...) must never resurrect
+/// stale limit, ...) must never resurrect
 /// into a GUI operation; the operation's own snapshot is layered
 /// on top of the cleared state. Keep in sync with the identical
 /// list in win32.rs. Process-role markers (config location,
@@ -492,8 +492,7 @@ const CANONICAL_OP_ENV: &[&str] = &[
     "RUSTAR_DA", "RUSTAR_DICT", "RUSTAR_DICT_X", "RUSTAR_DICT_X_LIMIT",
     "RUSTAR_EATTR", "RUSTAR_FILES_ONLY", "RUSTAR_FORCE_ADD", "RUSTAR_FRESHEN_ADD",
     "RUSTAR_HENC_ENCRYPT_AFTER_POST", "RUSTAR_HENC_PLAIN_TMP", "RUSTAR_IADM", "RUSTAR_IDN",
-    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG", "RUSTAR_INI_CARRIED",
-    "RUSTAR_INI_SWITCHES_CARRIED",
+    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG",
     "RUSTAR_IOFF", "RUSTAR_IVER", "RUSTAR_LIM", "RUSTAR_LIM_DEADLINE",
     "RUSTAR_LIM_DISK", "RUSTAR_LIM_MEM", "RUSTAR_LISTFILES", "RUSTAR_LOG",
     "RUSTAR_MA", "RUSTAR_MAX_DICT_EXTRACT_GB", "RUSTAR_MAX_TOTAL_BYTES", "RUSTAR_MC",
@@ -1636,8 +1635,6 @@ impl App {
             ("RUSTAR_IERR_STDERR", None),
             ("RUSTAR_IICON", None),
             ("RUSTAR_IIMG", None),
-            ("RUSTAR_INI_CARRIED", None),
-            ("RUSTAR_INI_SWITCHES_CARRIED", None),
             ("RUSTAR_IOFF", None),
             ("RUSTAR_IVER", None),
             ("RUSTAR_LIM", None),
@@ -2525,6 +2522,22 @@ impl App {
                 r.threads
             )))
         });
+    }
+    fn request_admin_access(&mut self) {
+        if crate::is_elevated() {
+            self.status = "Already running with administrator rights".into();
+            return;
+        }
+        let args: Vec<String> = self
+            .archive
+            .as_ref()
+            .map(|p| vec![p.to_string_lossy().into_owned()])
+            .unwrap_or_default();
+        match crate::relaunch_elevated(&args, false) {
+            Ok(_) => std::process::exit(0),
+            Err(e) if crate::elevation_was_declined(&e) => {}
+            Err(e) => self.status = e.to_string(),
+        }
     }
     fn convert_to_sfx(&mut self) {
         if self.busy() {
@@ -3580,6 +3593,8 @@ impl eframe::App for App {
                         if ui.add_enabled(has_archive, egui::Button::new("Show information\tAlt+I")).clicked() { ui.close_menu(); self.show_info(); }
                         if ui.add_enabled(has_archive, egui::Button::new("Generate report\tAlt+G")).clicked() { ui.close_menu(); self.generate_report(); }
                         if ui.button("Benchmark\tAlt+B").clicked() { ui.close_menu(); self.benchmark(); }
+                        ui.separator();
+                        if ui.button("Request administrative access").clicked() { ui.close_menu(); self.request_admin_access(); }
                     });
                     ui.menu_button("Favorites", |ui| {
                         if ui.add_enabled(has_archive, egui::Button::new("Add to favorites...\tCtrl+F")).clicked() { ui.close_menu(); self.add_favorite(); }

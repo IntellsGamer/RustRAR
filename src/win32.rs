@@ -547,6 +547,7 @@ mod cmd {
     pub const INFO: i32 = 1046;
     pub const REPORT: i32 = 1047;
     pub const BENCHMARK: i32 = 1048;
+    pub const REQUEST_ADMIN: i32 = 1049;
     pub const FAV_ADD: i32 = 1060;
     pub const FAV_ORGANIZE: i32 = 1061;
     pub const SETTINGS: i32 = 1070;
@@ -1165,15 +1166,7 @@ fn err_box(owner: HWND, text: &str) {
                 current_archive.as_deref(),
                 argv,
             );
-            if args.first().is_some_and(|a| a == crate::ELEVATED_RETRY_ARG) {
-                args.remove(0);
-                if args
-                    .first()
-                    .is_some_and(|a| a.starts_with(crate::ELEVATED_CONTEXT_PREFIX))
-                {
-                    args.remove(0);
-                }
-            }
+            crate::take_elevation_guard(&mut args);
             // Wait for the elevated copy (hidden meanwhile) so
             // its failure is reported here instead of exiting 0
             // and masking it; its exit code becomes ours.
@@ -1196,6 +1189,44 @@ fn err_box(owner: HWND, text: &str) {
         }
     }
     msg_box(owner, text, "RustRAR", MB_OK | MB_ICONERROR);
+}
+/// Manual "Request administrative access": relaunch the same
+/// archive/action elevated and close this copy. Declining the
+/// consent prompt is quiet; the window simply stays as it is.
+fn request_admin_access(app: *mut App) {
+    unsafe {
+        if crate::is_elevated() {
+            info_box(
+                (*app).hwnd,
+                "RustRAR is already running with administrator rights.",
+            );
+            return;
+        }
+        let recorded = crate::LAST_GUI_ACTION
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let current_archive = (*app)
+            .archive
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let argv: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|a| crate::decode_raw_name(&crate::os_bytes(&a)))
+            .collect();
+        let mut args =
+            elevation_args_choice(recorded, current_archive.as_deref(), argv);
+        crate::take_elevation_guard(&mut args);
+        match crate::relaunch_elevated(&args, false) {
+            Ok(_) => {
+                let _ = DestroyWindow((*app).hwnd);
+            }
+            Err(e) if crate::elevation_was_declined(&e) => {}
+            Err(e) => {
+                msg_box((*app).hwnd, &e.to_string(), "RustRAR", MB_OK | MB_ICONERROR)
+            }
+        }
+    }
 }
 fn info_box(owner: HWND, text: &str) {
     msg_box(owner, text, "RustRAR", MB_OK | MB_ICONINFORMATION);
@@ -1341,7 +1372,6 @@ fn extra_set(pairs: &[(&str, &str)]) {
 /// removes the variable so a stale value from an earlier operation can
 /// never leak into the next one.
 fn set_env(pairs: &[(&str, Option<&str>)]) {
-    crate::record_operation_env(pairs);
     for (k, v) in pairs {
         match v {
             Some(v) => std::env::set_var(k, v),
@@ -1353,7 +1383,7 @@ fn set_env(pairs: &[(&str, Option<&str>)]) {
 /// Every operation variable the core reads, cleared before each
 /// GUI operation and restored afterwards. A leaked session value
 /// (an -ep4 prefix, large-memory-pages, rar-filters opt-out, a
-/// stale limit, carried ini switches, ...) must never resurrect
+/// stale limit, ...) must never resurrect
 /// into a GUI operation. Persisted settings are re-applied on
 /// top of the cleared state (so the large-memory-pages setting
 /// still works, from the settings file rather than ambient
@@ -1391,8 +1421,7 @@ const CANONICAL_OP_ENV: &[&str] = &[
     "RUSTAR_DA", "RUSTAR_DICT", "RUSTAR_DICT_X", "RUSTAR_DICT_X_LIMIT",
     "RUSTAR_EATTR", "RUSTAR_FILES_ONLY", "RUSTAR_FORCE_ADD", "RUSTAR_FRESHEN_ADD",
     "RUSTAR_HENC_ENCRYPT_AFTER_POST", "RUSTAR_HENC_PLAIN_TMP", "RUSTAR_IADM", "RUSTAR_IDN",
-    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG", "RUSTAR_INI_CARRIED",
-    "RUSTAR_INI_SWITCHES_CARRIED",
+    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG",
     "RUSTAR_IOFF", "RUSTAR_IVER", "RUSTAR_LIM", "RUSTAR_LIM_DEADLINE",
     "RUSTAR_LIM_DISK", "RUSTAR_LIM_MEM", "RUSTAR_LISTFILES", "RUSTAR_LOG",
     "RUSTAR_MA", "RUSTAR_MAX_DICT_EXTRACT_GB", "RUSTAR_MAX_TOTAL_BYTES", "RUSTAR_MC",
@@ -1462,38 +1491,14 @@ impl EnvGuard {
             _lock: lock,
         };
         if outermost {
-            // An elevated retry carries the failed operation's
-            // core options in env; capture them before clearing
-            // so settings re-application cannot overwrite them.
-            let carried: Vec<(&str, Option<String>)> =
-                if std::env::var("RUSTAR_ELEVATED_RETRY").is_ok() {
-                    [
-                        "RUSTAR_LEVEL",
-                        "RUSTAR_METHOD",
-                        "RUSTAR_SOLID",
-                        "RUSTAR_OVERWRITE",
-                        "RUSTAR_THREADS",
-                        "RUSTAR_DICTIONARY",
-                    ]
-                    .iter()
-                    .map(|k| (*k, std::env::var(k).ok()))
-                    .collect()
-                } else {
-                    Vec::new()
-                };
-            crate::begin_operation();
             let clear: Vec<(&str, Option<&str>)> =
                 CANONICAL_OP_ENV.iter().map(|k| (*k, None)).collect();
             guard.set(&clear);
             apply_settings_env(&crate::load_settings());
-            for (key, value) in &carried {
-                guard.set(&[(*key, value.as_deref())]);
-            }
         }
         guard
     }
     fn set(&mut self, pairs: &[(&str, Option<&str>)]) {
-        crate::record_operation_env(pairs);
         for (k, v) in pairs {
             if !self.saved.iter().any(|(key, _)| key == k) {
                 self.saved.push((k.to_string(), std::env::var_os(k)));
@@ -1541,7 +1546,6 @@ struct PasswordGuard {
 impl PasswordGuard {
     fn new(password: Option<String>) -> Self {
         let previous = crate::password();
-        crate::record_operation_password(password.as_deref());
         crate::set_password(password);
         // Scrub any inherited env password so children/core fallback
         // cannot resurrect it; the store is authoritative.
@@ -4264,6 +4268,8 @@ fn build_main_menu(app: &mut App) -> HMENU {
         Item(BENCHMARK, "&Benchmark\tAlt+B"),
         Sep,
         Item(PROFILES, "P&rofiles..."),
+        Sep,
+        Item(REQUEST_ADMIN, "Request &administrative access"),
     ];
     let favorites = vec![
         Item(FAV_ADD, "&Add to favorites...\tCtrl+F"),
@@ -6171,6 +6177,7 @@ unsafe fn main_wndproc_inner(
                                 }
                                 cmd::VIEW_LOG => "View log",
                                 cmd::ABOUT => "About RustRAR",
+                                cmd::REQUEST_ADMIN => "Request administrative access",
                                 _ => return None,
                             };
                             Some(hint.to_string())
@@ -10561,6 +10568,7 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             }
             cmd::ABOUT => about_dialog(app),
             cmd::PROFILES => profiles_dialog(app, (*app).hwnd),
+            cmd::REQUEST_ADMIN => request_admin_access(app),
             cmd::UP => go_up(app),
             _ => {}
         }
@@ -12584,25 +12592,7 @@ fn apply_settings_env(s: &crate::Settings) {
 fn apply_settings_env_locked(s: &crate::Settings) {
     // Session defaults from persisted settings. Operation-specific
     // values (dialog password, force, volume, ...) are layered with
-    // EnvGuard and restored to these afterwards. An elevated
-    // retry carries the failed operation's options in env;
-    // settings must not overwrite them.
-    let carried: Vec<(&str, Option<String>)> =
-        if std::env::var("RUSTAR_ELEVATED_RETRY").is_ok() {
-            [
-                "RUSTAR_LEVEL",
-                "RUSTAR_METHOD",
-                "RUSTAR_SOLID",
-                "RUSTAR_OVERWRITE",
-                "RUSTAR_THREADS",
-                "RUSTAR_DICTIONARY",
-            ]
-            .iter()
-            .map(|k| (*k, std::env::var(k).ok()))
-            .collect()
-        } else {
-            Vec::new()
-        };
+    // EnvGuard and restored to these afterwards.
     let threads = if s.threads > 0 {
         Some(s.threads.to_string())
     } else {
@@ -12662,17 +12652,9 @@ fn apply_settings_env_locked(s: &crate::Settings) {
         ("write_log","RUSTAR_WRITE_LOG"),("details_view","RUSTAR_DETAILS_VIEW"),
     ] {
         let value = extra_get(key);
-        crate::record_operation_env(&[(env_key, value.as_deref())]);
         match value {
             Some(v) => std::env::set_var(env_key, v),
             None => std::env::remove_var(env_key),
-        }
-    }
-    for (key, value) in carried {
-        crate::record_operation_env(&[(key, value.as_deref())]);
-        match value {
-            Some(v) => std::env::set_var(key, v),
-            None => std::env::remove_var(key),
         }
     }
 }

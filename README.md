@@ -88,7 +88,8 @@ the file-associations component. Windows 11 may still show its one-time
   rebuilding the wrong files.
 - **ZIP, switches, GUI.** Unlock removes every lock marker,
   comment limits are checked before mutation, `-ibck` and
-  mapped ini paths survive elevation exactly, ZIP64 records
+  a privileged destination prompts once for elevation and
+  relaunches with the same arguments, ZIP64 records
   are canonicalised, duplicate quick-open/locator state
   cannot hybridise, and GUI additional switches that are
   unsupported refuse instead of being ignored.

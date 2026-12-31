@@ -208,27 +208,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Elevated-relaunch output capture: when the elevated copy
-/// cannot inherit this process's stdout/stderr (runas drops
-/// redirection), its output goes to capture files the parent
-/// replays, so pipes and redirected logs keep working.
-pub static CAPTURE_OUT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-pub static CAPTURE_ERR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-fn capture_write(slot: &std::sync::Mutex<Option<PathBuf>>, msg: &str) -> bool {
-    let Ok(guard) = slot.lock() else { return false };
-    let Some(path) = guard.as_ref() else { return false };
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(msg.as_bytes());
-        let _ = f.write_all(b"\n");
-    }
-    true
-}
-
 fn stdout_line(msg: &str) {
-    if capture_write(&CAPTURE_OUT, msg) {
-        return;
-    }
     use io::IsTerminal;
     if io::stdout().is_terminal() {
         std::println!("{msg}");
@@ -281,9 +261,7 @@ macro_rules! eprintln {
             || (quiet_level() == 1
                 && (msg.starts_with("error") || msg.starts_with("rustrar:")))
         {
-            if !capture_write(&CAPTURE_ERR, &msg) {
-                std::eprintln!("{msg}");
-            }
+            std::eprintln!("{msg}");
         }
     }};
 }
@@ -414,17 +392,57 @@ const MAX_VOLUME_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 
 // ---- Elevation on access denied ----
 //
-// Creating or extracting into a privileged folder asks for
-// elevation instead of failing: when a write target returns
-// access denied and this process is not elevated, the same
-// command is relaunched elevated (ShellExecuteEx "runas") with
-// a guard flag so the elevated copy never prompts again, and
-// its exit code becomes ours. Declining the prompt is a clear
-// error, and a target archive that did not exist before the
-// attempt is removed so no partial archive is left behind.
+// The executable runs asInvoker. Creating or extracting into a
+// privileged folder asks for elevation instead of failing: when
+// the write destination is denied and this process is not
+// elevated, the same command is relaunched elevated
+// (ShellExecuteEx "runas") with the same arguments and working
+// directory, plus a guard flag so the elevated copy never
+// prompts again. The elevated copy's exit code becomes ours.
+// Declining the prompt is one clear error line and nothing is
+// deleted or retried by guesswork. The GUI also offers a manual
+// "Request administrative access" menu item.
 
 /// Guard flag carried by the elevated relaunch.
 pub const ELEVATED_RETRY_ARG: &str = "--rustrar-elevated-retry";
+
+/// Remove the leading loop-guard flag an elevated relaunch
+/// prepends. Only the first argument counts: an operand that
+/// happens to share the name stays an operand.
+pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
+    if args.first().is_some_and(|a| a == ELEVATED_RETRY_ARG) {
+        args.remove(0);
+        true
+    } else {
+        false
+    }
+}
+
+/// True while a silent SFX stub is running, so an elevation
+/// failure stays quiet instead of printing a message.
+static SFX_SILENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn sfx_silent() -> bool {
+    SFX_SILENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True when an elevation launch error means the consent
+/// prompt was declined, so callers can stay quiet.
+pub fn elevation_was_declined(e: &io::Error) -> bool {
+    e.to_string().starts_with("elevation was declined")
+}
+
+fn elevation_launch_error(code: u32) -> io::Error {
+    if code == 1223 {
+        // ERROR_CANCELLED: the consent prompt was declined.
+        bad_write("elevation was declined; the target needs administrator rights")
+    } else {
+        bad_write(format!(
+            "could not start elevated process (Windows error {code}); the target needs administrator rights"
+        ))
+    }
+}
 
 /// True when this process already runs with administrator
 /// rights (Windows token elevation; root on Unix).
@@ -518,8 +536,6 @@ fn should_elevate(denied: bool, elevated: bool, already_retried: bool) -> bool {
 /// this process is not elevated, and it is not itself the
 /// elevated retry.
 pub fn gui_should_offer_elevation(msg: &str) -> bool {
-    // The dry seam still offers: it stands in for the consent
-    // prompt in automated checks, it must not suppress the offer.
     // A read-only destination never offers: administrator rights
     // do not clear the read-only attribute, so prompting would
     // only fail again elevated.
@@ -750,84 +766,6 @@ fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
-/// Context carried into the elevated copy. A runas relaunch
-/// does not inherit this process's environment, working
-/// directory guarantees, mapped drives, config/profile
-/// location, in-memory password, or redirected stdout/stderr,
-/// so all of it is written to a private temp file the elevated
-/// copy reads once and deletes. Only leading guard/context
-/// arguments are honoured, so an operand that happens to share
-/// the guard name is never stripped.
-pub const ELEVATED_CONTEXT_PREFIX: &str = "--rustrar-elevated-context=";
-
-/// Last GUI operation's environment options and password,
-/// recorded before the GUI guards restore them, so an
-/// elevation offer after a failed operation relaunches with
-/// the operation's options instead of the initial state.
-pub static LAST_OPERATION_ENV: std::sync::Mutex<Vec<(String, Option<String>)>> =
-    std::sync::Mutex::new(Vec::new());
-pub static LAST_OPERATION_PASSWORD: std::sync::Mutex<Option<String>> =
-    std::sync::Mutex::new(None);
-/// True once a GUI operation has begun: its password state
-/// (including "no password") is authoritative over any session
-/// password for elevation relaunch.
-pub static OPERATION_RECORDED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Clear recorded operation state at the start of a new GUI
-/// operation so a previous operation's options/password can
-/// never resurrect into a later elevation relaunch.
-pub fn begin_operation() {
-    OPERATION_RECORDED.store(true, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(mut slot) = LAST_OPERATION_ENV.lock() {
-        slot.clear();
-    }
-    if let Ok(mut slot) = LAST_OPERATION_PASSWORD.lock() {
-        // Session password is the default; a dialog password
-        // guard overwrites it for the operation.
-        *slot = password();
-    }
-}
-
-pub fn record_operation_env(pairs: &[(&str, Option<&str>)]) {
-    if let Ok(mut slot) = LAST_OPERATION_ENV.lock() {
-        for (key, value) in pairs {
-            if key.starts_with("RUSTAR_") && *key != "RUSTAR_PASSWORD" {
-                slot.retain(|(k, _)| k != key);
-                slot.push((key.to_string(), value.map(str::to_string)));
-            }
-        }
-    }
-}
-
-pub fn record_operation_password(password: Option<&str>) {
-    if let Ok(mut slot) = LAST_OPERATION_PASSWORD.lock() {
-        *slot = password.map(str::to_string);
-    }
-}
-
-fn context_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
-}
-
-fn context_unescape(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn is_drive_path(arg: &str) -> bool {
     let bytes = arg.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -839,39 +777,6 @@ fn is_drive_path(arg: &str) -> bool {
 fn is_drive_relative(arg: &str) -> bool {
     is_drive_path(arg)
         && (arg.len() == 2 || !matches!(arg.as_bytes()[2], b'\\' | b'/'))
-}
-
-/// Resolve a drive-relative path against the per-drive current
-/// directory (or the process directory when it is on the same
-/// drive, else the drive root, which is the default when no
-/// per-drive directory was ever set).
-#[allow(dead_code)]
-fn drive_relative_resolved(
-    arg: &str,
-    per_drive_cwd: Option<&str>,
-    cwd: Option<&str>,
-) -> Option<String> {
-    if !is_drive_relative(arg) {
-        return None;
-    }
-    let drive = arg.as_bytes()[0].to_ascii_uppercase();
-    let base = [per_drive_cwd, cwd]
-        .into_iter()
-        .flatten()
-        .find(|base| {
-            is_drive_path(base)
-                && base.as_bytes()[0].to_ascii_uppercase() == drive
-                && base.len() > 2
-                && matches!(base.as_bytes()[2], b'\\' | b'/')
-        })
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{}:\\", drive as char));
-    let rest = &arg[2..];
-    if rest.is_empty() {
-        Some(base)
-    } else {
-        Some(format!("{}\\{}", base.trim_end_matches(['\\', '/']), rest))
-    }
 }
 
 /// Rewrite a mapped-drive path (Z:\...) to its UNC form so the
@@ -1005,163 +910,16 @@ fn unc_rewrite_arg(arg: &str) -> String {
     unc_rewrite(arg)
 }
 
-/// Environment values carried into the elevated copy: path-valued
-/// entries get the mapped-drive rewrite, including drive-relative
-/// forms (`Z:foo`) that contain no `:\` to spot. Text values that
-/// merely look like a drive path travel verbatim.
-fn carried_env_value(key: &str, value: &str) -> String {
-    if matches!(
-        key,
-        "RUSTAR_COMMENT_TEXT"
-            | "RUSTAR_SFX_TEXT"
-            | "RUSTAR_SFX_TITLE"
-            | "RUSTAR_SFX_LICENSE"
-            | "RUSTAR_SFX_LICENSE_TITLE"
-            | "RUSTAR_SFX_SETUP"
-            | "RUSTAR_SFX_PATH"
-            | "RUSTAR_AP"
-            | "RUSTAR_SI"
-            | "RUSTAR_CP"
-            | "RUSTAR_AG"
-            | "RUSTAR_MS"
-    ) {
-        return value.to_string();
-    }
-    if matches!(
-        key,
-        "RUSTAR_OP"
-            | "RUSTAR_WORKDIR"
-            | "RUSTAR_ILOG"
-            | "RUSTAR_LOG"
-            | "RUSTAR_COMMENT_FILE"
-            | "RUSTAR_SFX_ICON"
-            | "RUSTAR_IICON"
-            | "RUSTAR_IIMG"
-            | "RUSTAR_EP4"
-            | "RUSTAR_CONFIG"
-    ) {
-        return unc_rewrite(value);
-    }
-    if matches!(key, "RUSTAR_XCL" | "RUSTAR_INCL") {
-        // Mask lines: only an @listfile path is a filesystem
-        // path; the masks themselves match stored names.
-        return value
-            .split('\n')
-            .map(|line| match line.strip_prefix('@') {
-                Some(rest) if is_drive_path(rest) => format!("@{}", unc_rewrite(rest)),
-                _ => line.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    if is_drive_path(value) {
-        return unc_rewrite(value);
-    }
-    value.to_string()
-}
-
-/// Ini switches carried into a child process (elevated copy
-/// or background child) as exact tokens. Joining them with
-/// spaces into RARINISWITCHES split any token containing a
-/// space (a mapped path, a separate switch value) into two
-/// switches, so the elevated context carries one ini_arg=
-/// line per token and the background child one escaped token
-/// per line in this variable.
-const CARRIED_INI_SWITCHES_ENV: &str = "RUSTAR_INI_SWITCHES_CARRIED";
-
-static CARRIED_INI_SWITCHES: std::sync::Mutex<Option<Vec<String>>> =
-    std::sync::Mutex::new(None);
-
-fn encode_carried_ini_switches(switches: &[String]) -> String {
-    switches
-        .iter()
-        .map(|s| context_escape(s))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn decode_carried_ini_switches(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    text.split('\n').map(context_unescape).collect()
-}
-
-/// The carried ini switches, when a parent process supplied
-/// them: the elevated context's ini_arg= lines (held in
-/// memory, never re-split) or the background child's
-/// one-token-per-line environment value.
-fn carried_ini_switches() -> Option<Vec<String>> {
-    if let Ok(slot) = CARRIED_INI_SWITCHES.lock() {
-        if let Some(switches) = &*slot {
-            return Some(switches.clone());
-        }
-    }
-    env::var(CARRIED_INI_SWITCHES_ENV)
-        .ok()
-        .map(|text| decode_carried_ini_switches(&text))
-}
-
-fn ini_arg_context_lines(switches: &[String]) -> String {
-    switches
-        .iter()
-        .map(|s| format!("ini_arg={}\n", context_escape(s)))
-        .collect()
-}
-
-/// ini default switches carried into the elevated copy, with
-/// mapped drives in switch values rewritten like argv switches.
-/// Separate switch values and anything after the literal
-/// separator travel verbatim.
-fn mapped_ini_switches(switches: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(switches.len());
-    let mut literal = false;
-    let mut separate_value = false;
-    for token in switches {
-        if literal || separate_value {
-            separate_value = false;
-            out.push(token.clone());
-            continue;
-        }
-        if token == "--" || token == "-" {
-            literal = true;
-            out.push(token.clone());
-            continue;
-        }
-        separate_value = matches!(token.as_str(), "--method" | "--threads" | "--volume");
-        out.push(unc_rewrite_arg(token));
-    }
-    out
-}
-
-struct ElevatedContext {
-    path: PathBuf,
-    capture_out: Option<PathBuf>,
-    capture_err: Option<PathBuf>,
-}
-
-fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedContext> {
-    let dir = env::temp_dir();
-    let stamp = unique_suffix();
-    let path = dir.join(format!(".rustrar-elevated-{stamp}.ctx"));
-    let (capture_out, capture_err) = if wait {
-        (
-            Some(dir.join(format!(".rustrar-elevated-{stamp}.out"))),
-            Some(dir.join(format!(".rustrar-elevated-{stamp}.err"))),
-        )
-    } else {
-        (None, None)
-    };
-    let mut text = String::new();
-    // Arguments travel in the context file, not the command
-    // line: ShellExecuteEx parameters cap near 32k characters,
-    // which many-file selections exceed.
-    // Literal-operand commands (rename entry names, comment
-    // text, find patterns): only the archive operand and
-    // switches are paths; the rest must travel verbatim.
-    let literal_cmd = parsed_command(args).is_some_and(|(_, cmd)| literal_command(cmd));
+/// Arguments for the elevated copy: the loop guard plus the
+/// same arguments, with mapped-drive paths rewritten to UNC
+/// form (an elevated token has no drive mappings). Literal
+/// operands (entry names, comment text) travel verbatim.
+fn elevation_params(args: &[String]) -> Vec<String> {
+    let literal_cmd =
+        parsed_command(args).is_some_and(|(_, cmd)| literal_command(cmd));
     let roles = arg_roles(args);
     let mut operands_seen = 0usize;
+    let mut out = vec![ELEVATED_RETRY_ARG.to_string()];
     for (arg, role) in args.iter().zip(&roles) {
         let carried = match role {
             ArgRole::Switch => unc_rewrite_arg(arg),
@@ -1184,402 +942,20 @@ fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedCon
             }
             ArgRole::SwitchValue | ArgRole::Separator => arg.clone(),
         };
-        text.push_str(&format!("arg={}\n", context_escape(&carried)));
+        out.push(carried);
     }
-    if let Ok(cwd) = env::current_dir() {
-        text.push_str(&format!("cwd={}\n", context_escape(&unc_rewrite(&cwd.to_string_lossy()))));
-    }
-    // Absolute config path keeps settings and profiles (which
-    // live beside it) pointing at this user's copies even when
-    // elevation switches to a different administrator account.
-    let config = config_path();
-    let config = if config.is_absolute() {
-        config
-    } else {
-        env::current_dir().unwrap_or_default().join(config)
-    };
-    text.push_str(&format!(
-        "env:RUSTAR_CONFIG={}\n",
-        context_escape(&unc_rewrite(&config.to_string_lossy()))
-    ));
-    // The same ini switches the parser applied (a switch-position
-    // -cfg- in the arguments suppresses them here too), with
-    // mapped drives rewritten like argv switch values. One
-    // ini_arg= line per token, never a space-joined value a
-    // token containing a space would not survive. The carried
-    // marker is written even when the list is empty, so the
-    // elevated copy never substitutes its own ini switches
-    // for the (possibly suppressed) list decided here.
-    let ini_switches = mapped_ini_switches(&ini_default_switches(args));
-    text.push_str(&ini_arg_context_lines(&ini_switches));
-    text.push_str("env:RUSTAR_INI_CARRIED=1\n");
-    for (key, value) in env::vars_os() {
-        let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
-            continue;
-        };
-        if (key.starts_with("RUSTAR_") || key.starts_with("RAR"))
-            && key != "RUSTAR_ELEVATE_DRY"
-            && key != "RUSTAR_ELEVATED_RETRY"
-            && key != "RUSTAR_PASSWORD"
-            && key != "RUSTAR_MASTER_PASSWORD"
-            && !key.contains("PASSWORD")
-            && !key.contains("SECRET")
-            && !key.contains("TOKEN")
-            && key != "RUSTAR_CONFIG"
-            && key != "RARINISWITCHES"
-            && key != "RUSTAR_INI_CARRIED"
-            && key != CARRIED_INI_SWITCHES_ENV
-            // Internal byte-exact comment restore file: an
-            // ambient value must never splice a comment into
-            // the elevated copy's archive.
-            && key != "RUSTAR_COMMENT_BYTES_FILE"
-        {
-            let carried_value = carried_env_value(&key, &value);
-            text.push_str(&format!(
-                "env:{key}={}\n",
-                context_escape(&carried_value)
-            ));
-        }
-    }
-    if let Ok(slot) = LAST_OPERATION_ENV.lock() {
-        for (key, value) in slot.iter() {
-            match value {
-                Some(value) => {
-                    text.push_str(&format!(
-                        "env:{key}={}\n",
-                        context_escape(&carried_env_value(key, value))
-                    ));
-                }
-                // An option the operation cleared must stay
-                // cleared: without an explicit unset, a stale
-                // ambient value resurrects in the elevated copy.
-                None => text.push_str(&format!("unset:{key}\n")),
-            }
-        }
-    }
-    // Carry config and profile contents, not just the path: a
-    // different administrator may not read this user's profile
-    // directory at all. Capped; oversized config falls back to
-    // the path form above.
-    let mut carried = 0u64;
-    let mut carry = |text: &mut String, key: &str, file: &Path| {
-        // Cap by metadata before reading: a huge file must not
-        // be loaded, and an omitted oversized file must not
-        // consume the budget for later small profiles.
-        let Ok(meta) = fs::metadata(file) else { return };
-        if carried + meta.len() > 4 * 1024 * 1024 {
-            eprintln!(
-                "warning: {} is too large to carry into the elevated copy; it may use defaults",
-                file.display()
-            );
-            return;
-        }
-        if let Ok(bytes) = fs::read(file) {
-            carried += bytes.len() as u64;
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            text.push_str(&format!("{key}={hex}\n"));
-        }
-    };
-    carry(&mut text, "config_hex", &config);
-    if let Some(dir) = config.parent() {
-        let profiles = dir.join("profiles");
-        if let Ok(rd) = fs::read_dir(&profiles) {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".toml") || name == "order.txt" {
-                    let name_hex: String =
-                        name.bytes().map(|b| format!("{b:02x}")).collect();
-                    carry(
-                        &mut text,
-                        &format!("profile_hex:{name_hex}"),
-                        &entry.path(),
-                    );
-                }
-            }
-        }
-    }
-    let pw = if OPERATION_RECORDED.load(std::sync::atomic::Ordering::SeqCst) {
-        LAST_OPERATION_PASSWORD
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
-    } else {
-        password()
-    };
-    if let Some(pw) = pw {
-        text.push_str(&format!("password={}\n", context_escape(&pw)));
-    }
-    if let Some(p) = &capture_out {
-        text.push_str(&format!("capture_out={}\n", context_escape(&p.to_string_lossy())));
-    }
-    if let Some(p) = &capture_err {
-        text.push_str(&format!("capture_err={}\n", context_escape(&p.to_string_lossy())));
-    }
-    // Pre-create capture files with the same administrators-
-    // readable DACL: a different administrator cannot create
-    // files in this user's TEMP, and a failed capture open
-    // must not silently drop the elevated copy's output.
-    let write = (|| -> io::Result<()> {
-        for capture in [&capture_out, &capture_err].into_iter().flatten() {
-            drop(create_elevated_file(capture)?);
-        }
-        let mut file = create_elevated_file(&path)?;
-        file.write_all(text.as_bytes())?;
-        file.flush()
-    })();
-    if let Err(e) = write {
-        let _ = fs::remove_file(&path);
-        for capture in [&capture_out, &capture_err].into_iter().flatten() {
-            let _ = fs::remove_file(capture);
-        }
-        return Err(e);
-    }
-    Ok(ElevatedContext { path, capture_out, capture_err })
-}
-
-impl ElevatedContext {
-    fn cleanup(&self) {
-        let _ = fs::remove_file(&self.path);
-        if let Some(p) = &self.capture_out {
-            let _ = fs::remove_file(p);
-        }
-        if let Some(p) = &self.capture_err {
-            let _ = fs::remove_file(p);
-        }
-    }
-    /// Replay captured output to this process's stdout/stderr.
-    /// False when a capture file is missing/unreadable: the
-    /// elevated copy's real output was lost and its exit code
-    /// must not be trusted as success.
-    fn replay(&self) -> bool {
-        let mut ok = true;
-        // Streamed replay: captured output can be arbitrarily
-        // large (binary extraction to stdout).
-        if let Some(p) = &self.capture_out {
-            match File::open(p) {
-                Ok(mut f) => {
-                    if io::copy(&mut f, &mut io::stdout()).is_err()
-                        || io::stdout().flush().is_err()
-                    {
-                        ok = false;
-                    }
-                }
-                Err(_) => ok = false,
-            }
-        }
-        if let Some(p) = &self.capture_err {
-            match File::open(p) {
-                Ok(mut f) => {
-                    if io::copy(&mut f, &mut io::stderr()).is_err()
-                        || io::stderr().flush().is_err()
-                    {
-                        ok = false;
-                    }
-                }
-                Err(_) => ok = false,
-            }
-        }
-        ok
-    }
-}
-
-/// Apply and delete an elevated-context file at startup.
-/// Failure is loud: silently continuing without cwd, password,
-/// config, or capture would run the wrong operation and can
-/// mask it as exit 0.
-fn apply_elevated_context(path: &Path) -> io::Result<Vec<String>> {
-    let text = fs::read_to_string(path).map_err(|e| {
-        bad_write(format!(
-            "cannot read elevated relaunch context {}: {e}",
-            path.display()
-        ))
-    })?;
-    let _ = fs::remove_file(path);
-    let mut carried_args: Vec<String> = Vec::new();
-    let mut carried_ini: Vec<String> = Vec::new();
-    let mut ini_carried = false;
-    let mut materialized: Option<PathBuf> = None;
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else { continue };
-        if key == "config_hex" || key.starts_with("profile_hex:") {
-            if value.len() % 2 != 0 {
-                return Err(bad_write("corrupt elevated relaunch context (odd hex)"));
-            }
-            let mut bytes = Vec::with_capacity(value.len() / 2);
-            for i in (0..value.len()).step_by(2) {
-                let byte = u8::from_str_radix(&value[i..i + 2], 16).map_err(|_| {
-                    bad_write("corrupt elevated relaunch context (bad hex)")
-                })?;
-                bytes.push(byte);
-            }
-            let dir = match &materialized {
-                Some(d) => d.clone(),
-                None => {
-                    // Unique create_dir, never create_dir_all on
-                    // a predictable path a planted symlink could
-                    // redirect.
-                    let mut created = None;
-                    for _ in 0..100 {
-                        let d = env::temp_dir().join(format!(
-                            ".rustrar-elevated-config-{}",
-                            unique_suffix()
-                        ));
-                        match fs::create_dir(&d) {
-                            Ok(()) => {
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    let _ = fs::set_permissions(
-                                        &d,
-                                        fs::Permissions::from_mode(0o700),
-                                    );
-                                }
-                                fs::create_dir(d.join("profiles"))?;
-                                created = Some(d);
-                                break;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    let d = created.ok_or_else(|| {
-                        bad_write("cannot create elevated config directory")
-                    })?;
-                    // Redirect config even for profiles-only
-                    // carry, so materialized profiles are found.
-                    env::set_var("RUSTAR_CONFIG", d.join("config.toml"));
-                    materialized = Some(d.clone());
-                    d
-                }
-            };
-            if key == "config_hex" {
-                let cfg = dir.join("config.toml");
-                fs::write(&cfg, &bytes)?;
-                env::set_var("RUSTAR_CONFIG", &cfg);
-            } else if let Some(name_hex) = key.strip_prefix("profile_hex:") {
-                let mut name_bytes = Vec::new();
-                if name_hex.len() % 2 == 0 {
-                    for i in (0..name_hex.len()).step_by(2) {
-                        if let Ok(b) = u8::from_str_radix(&name_hex[i..i + 2], 16) {
-                            name_bytes.push(b);
-                        }
-                    }
-                }
-                let name = String::from_utf8_lossy(&name_bytes).into_owned();
-                if !name.is_empty() && !name.contains(['/', '\\']) {
-                    fs::write(dir.join("profiles").join(name), &bytes)?;
-                }
-            }
-            continue;
-        }
-        let value = context_unescape(value);
-        match key {
-            "arg" => carried_args.push(value),
-            "ini_arg" => {
-                ini_carried = true;
-                carried_ini.push(value);
-            }
-            "cwd" => {
-                env::set_current_dir(&value).map_err(|e| {
-                    bad_write(format!(
-                        "cannot enter original working directory {value}: {e}"
-                    ))
-                })?;
-            }
-            "password" => set_password(Some(value)),
-            "capture_out" => {
-                if let Ok(mut slot) = CAPTURE_OUT.lock() {
-                    *slot = Some(PathBuf::from(&value));
-                }
-                redirect_std_handle(&value, true)?;
-            }
-            "capture_err" => {
-                if let Ok(mut slot) = CAPTURE_ERR.lock() {
-                    *slot = Some(PathBuf::from(&value));
-                }
-                redirect_std_handle(&value, false)?;
-            }
-            _ => {
-                if let Some(name) = key.strip_prefix("env:") {
-                    if name == "RUSTAR_INI_CARRIED" && value == "1" {
-                        ini_carried = true;
-                    }
-                    if (name.starts_with("RUSTAR_") || name.starts_with("RAR"))
-                        && materialized.is_none()
-                    {
-                        env::set_var(name, value);
-                    } else if name != "RUSTAR_CONFIG"
-                        && (name.starts_with("RUSTAR_") || name.starts_with("RAR"))
-                    {
-                        env::set_var(name, value);
-                    }
-                } else if let Some(name) = key.strip_prefix("unset:") {
-                    if name.starts_with("RUSTAR_") || name.starts_with("RAR") {
-                        env::remove_var(name);
-                    }
-                }
-            }
-        }
-    }
-    if ini_carried {
-        // The ini_arg= tokens are authoritative, including an
-        // empty list: no space-split RARINISWITCHES value and
-        // no ini file of the elevated account may add to them.
-        if let Ok(mut slot) = CARRIED_INI_SWITCHES.lock() {
-            *slot = Some(carried_ini);
-        }
-        env::remove_var("RARINISWITCHES");
-        env::remove_var(CARRIED_INI_SWITCHES_ENV);
-        env::set_var("RUSTAR_INI_CARRIED", "1");
-    }
-    Ok(carried_args)
-}
-
-/// Point the OS stdout/stderr handle at a capture file so
-/// direct writes (binary extraction to stdout) are captured
-/// too, not only line output.
-fn redirect_std_handle(path: &str, stdout: bool) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| bad_write(format!("cannot open elevated output capture {path}: {e}")))?;
-    #[cfg(windows)]
-    unsafe {
-        use std::os::windows::io::IntoRawHandle;
-        extern "system" {
-            fn SetStdHandle(which: u32, handle: isize) -> i32;
-        }
-        let handle = file.into_raw_handle() as isize;
-        if SetStdHandle(if stdout { 0xFFFF_FFF5 } else { 0xFFFF_FFF4 }, handle) == 0 {
-            return Err(bad_write("cannot redirect elevated output capture"));
-        }
-    }
-    #[cfg(unix)]
-    unsafe {
-        use std::os::unix::io::IntoRawFd;
-        extern "C" {
-            fn dup2(old: i32, new: i32) -> i32;
-        }
-        if dup2(file.into_raw_fd(), if stdout { 1 } else { 2 }) < 0 {
-            return Err(bad_write("cannot redirect elevated output capture"));
-        }
-    }
-    #[cfg(not(any(windows, unix)))]
-    let _ = stdout;
-    Ok(())
+    out
 }
 
 /// Relaunch this executable elevated with the same arguments
-/// plus the guard flag. With `wait`, returns the elevated
-/// process exit code; without, returns once it has started
-/// (GUI relaunch). Declining the elevation prompt, or any
-/// launch failure, is a typed write error naming the cause.
-/// RUSTAR_ELEVATE_DRY=1 is a test seam: it reports that the
-/// elevation path was taken instead of prompting, so automated
-/// checks never wait on a consent dialog.
+/// plus the guard flag, in the same working directory. With
+/// `wait`, returns the elevated process exit code; without,
+/// returns once it has started (GUI relaunch). Declining the
+/// elevation prompt, or any launch failure, is a typed write
+/// error naming the cause. RUSTAR_ELEVATE_DRY=1 is a test seam:
+/// it reports that the elevation path was taken instead of
+/// prompting, so automated checks never wait on a consent
+/// dialog.
 pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
     if env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1") {
         return Err(bad_write(
@@ -1615,14 +991,7 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
         }
         let exe = env::current_exe()
             .map_err(|e| bad_write(format!("cannot locate own executable to elevate: {e}")))?;
-        let context = write_elevated_context(wait, args)
-            .map_err(|e| bad_write(format!("cannot prepare elevated relaunch: {e}")))?;
-        // Arguments ride in the context file (32k limit).
-        let params: Vec<String> = vec![
-            ELEVATED_RETRY_ARG.to_string(),
-            format!("{ELEVATED_CONTEXT_PREFIX}{}", context.path.display()),
-        ];
-        let params = params
+        let params = elevation_params(args)
             .iter()
             .map(|a| quote_windows_arg(a))
             .collect::<Vec<_>>()
@@ -1650,34 +1019,16 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
             icon_or_monitor: std::ptr::null_mut(),
             process: std::ptr::null_mut(),
         };
-        let ok = unsafe { ShellExecuteExW(&mut info) } != 0;
-        if !ok {
-            let err = unsafe { GetLastError() };
-            context.cleanup();
-            if err == 1223 {
-                // ERROR_CANCELLED: the consent prompt was declined.
-                // The caller reports what partial output, if any,
-                // was removed; never claim nothing was written
-                // when the attempt may already have written some.
-                return Err(bad_write(
-                    "elevation was declined; the target folder needs administrator rights",
-                ));
-            }
-            return Err(bad_write(format!(
-                "could not start elevated process (Windows error {err}); the target folder needs administrator rights"
-            )));
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            return Err(elevation_launch_error(unsafe { GetLastError() }));
         }
         if !wait {
             if !info.process.is_null() {
                 unsafe { CloseHandle(info.process) };
             }
-            // The elevated copy deletes the context file itself.
             return Ok(0);
         }
         if info.process.is_null() {
-            // The elevated copy may have started; deleting its
-            // context under it would break the run. Report the
-            // outcome as unknown instead of a clean failure.
             return Err(bad_write(
                 "elevated process may have started but returned no handle; outcome unknown",
             ));
@@ -1691,16 +1042,9 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
             CloseHandle(info.process);
             // Exit codes are a byte here; a larger value
             // (including STILL_ACTIVE) is a fatal error, never
-            // a wrapped small code or a fake "stopped" 255.
+            // a wrapped small code.
             if code > 255 { 2 } else { code as u8 }
         };
-        let replayed = context.replay();
-        context.cleanup();
-        if !replayed && code == 0 {
-            return Err(bad_write(
-                "elevated process output could not be captured; treating the run as failed",
-            ));
-        }
         Ok(code)
     }
     #[cfg(not(windows))]
@@ -1772,167 +1116,95 @@ fn switch_value_or_default(args: &[String], name: &str, default: &str) -> Option
     found
 }
 
-/// Files/directories a command writes to, for the elevation
-/// preflight and for partial-output cleanup when elevation is
-/// declined. This is the output side only: a denied source
-/// read must never prompt, and a source operand must never be
-/// mistaken for partial output and deleted.
-fn elevation_outputs(args: &[String]) -> Vec<PathBuf> {
-    let Some((_, cmd_raw)) = parsed_command(args) else {
-        return Vec::new();
-    };
+/// The one obvious write destination of a command, used only
+/// to decide whether to prompt for elevation before running.
+/// Commands without a single obvious destination return None
+/// and rely on the post-error prompt instead. This is the
+/// output side only: a denied source read must never prompt.
+fn elevation_target(args: &[String]) -> Option<PathBuf> {
+    let (_, cmd_raw) = parsed_command(args)?;
     let cmd_owned = cmd_raw.to_ascii_lowercase();
     let cmd = cmd_owned.as_str();
     let operands = command_operands(args);
     let first = operands.first().cloned();
-    // -ag generates the archive name from a date pattern: the
-    // output is a sibling of the named archive in its folder,
-    // so probe that folder.
-    let ag_folder = |p: &PathBuf| -> PathBuf {
+    let parent_of = |p: &PathBuf| -> PathBuf {
         p.parent()
             .filter(|d| !d.as_os_str().is_empty())
             .map(|d| d.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."))
     };
     match cmd {
-        // Archive is the first operand and is written in place
-        // or created there.
-        "a" | "add" | "f" | "freshen" | "u" | "update" | "m" | "mf" | "move" | "d" | "delete"
-        | "rn" | "rename" | "ch" | "c" | "comment" | "k" | "lock" | "unlock" | "rr" | "rv"
-        | "protect" | "sign" | "unsign" | "add-to" | "sfx" => {
-            if has_switch_token(args, |a| a.starts_with("-ag")) {
-                first.map(|p| ag_folder(&p)).into_iter().collect()
-            } else {
-                first.into_iter().collect()
-            }
-        }
-        // rc reconstructs missing volumes beside the set; split
-        // writes parts beside the source; join writes the joined
-        // file beside the first part. The source itself is an
-        // input and must never be probed as the output.
-        "rc" | "split" | "join" => first.map(|p| ag_folder(&p)).into_iter().collect(),
-        "extract-here" | "extract-here-batch" | "gui-extract-here" => operands
-            .iter()
-            .map(|p| ag_folder(p))
-            .collect(),
-        "extract-to" | "extract-each" | "gui-extract-to" | "gui-extract-each" => operands
-            .iter()
-            .map(|p| {
-                let stem = shell_stem(p);
-                p.parent()
-                    .map(|d| d.join(&stem))
-                    .unwrap_or_else(|| PathBuf::from(&stem))
-            })
-            .collect(),
-        "add-to-zip" | "gui-add-to-zip" => first
-            .map(|p| unique_out(p.with_extension("zip")))
-            .into_iter()
-            .collect(),
-        "add-to-rar" | "gui-add-to-rar" | "compress-rar-email" | "gui-compress-rar-email" => {
-            first
-                .map(|p| {
-                    let stem = if p.is_dir() {
-                        p.file_name().unwrap_or_default().to_string_lossy().into_owned()
-                    } else {
-                        shell_stem(&p)
-                    };
-                    unique_out(ag_folder(&p).join(format!("{stem}.rar")))
-                })
-                .into_iter()
-                .collect()
-        }
-        "compress-email" | "gui-compress-email" => first
-            .map(|p| {
-                let stem = if p.is_dir() {
-                    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
-                } else {
-                    shell_stem(&p)
-                };
-                unique_out(ag_folder(&p).join(format!("{stem}.zip")))
-            })
-            .into_iter()
-            .collect(),
-        // GUI actions write wherever the dialog points; the
-        // known side is the folder holding the selected files.
-        "gui-add" | "gui-extract" | "gui-convert" => {
-            first.map(|p| ag_folder(&p)).into_iter().collect()
-        }
         // Extraction destination is the second operand, else the
         // current directory. Stdout extraction writes no files.
-        // -op<path> overrides the destination directory and -ad
-        // appends the archive name as a subdirectory.
+        // -op<path> overrides the destination directory.
         "x" | "e" | "extract" => {
             if has_switch_token(args, |a| a == "-so") {
-                Vec::new()
-            } else {
-                // A lone second operand may be an entry filter
-                // (dest = cwd) rather than a destination; only
-                // claim it as dest when it is an existing
-                // directory, ends in a separator, or more
-                // operands follow it.
-                let claimed = operands.get(1).filter(|p| {
-                    operands.len() >= 3
-                        || p.is_dir()
-                        || p.to_string_lossy().ends_with(['/', '\\'])
-                        || p.to_string_lossy().starts_with('@') == false
-                            && p.extension().is_none()
-                            && !p.exists()
-                });
-                let mut dest = switch_value(args, "-op")
-                    .map(PathBuf::from)
-                    .or_else(|| claimed.cloned())
-                    .unwrap_or_else(|| PathBuf::from("."));
-                if has_switch_token(args, |a| a == "-ad" || a == "-ad1") {
-                    if let Some(archive) = &first {
-                        dest = dest.join(archive_dest_name(archive));
-                    }
-                }
-                vec![dest]
+                return None;
             }
+            if let Some(dest) = switch_value(args, "-op") {
+                return Some(PathBuf::from(dest));
+            }
+            // A lone second operand may be an entry filter
+            // (destination = current directory) rather than a
+            // destination; only claim it when it is an existing
+            // directory, ends in a separator, or more operands
+            // follow it.
+            let claimed = operands.get(1).filter(|p| {
+                operands.len() >= 3
+                    || p.is_dir()
+                    || p.to_string_lossy().ends_with(['/', '\\'])
+                    || !p.to_string_lossy().starts_with('@')
+                        && p.extension().is_none()
+                        && !p.exists()
+            });
+            Some(claimed.cloned().unwrap_or_else(|| PathBuf::from(".")))
         }
-        // Convert/repair write their second operand; repair
-        // without one writes a fixed./-repaired sibling.
-        "convert" | "cv" => operands.get(1).cloned().into_iter().collect(),
-        "r" | "repair" => match operands.get(1) {
-            Some(out) => vec![out.clone()],
-            None => match first {
-                Some(input) => {
-                    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
-                    vec![
-                        input.with_file_name(format!("{stem}-repaired.rar")),
-                        input.with_file_name(format!("{stem}-repaired.zip")),
-                        input.with_file_name(format!(
-                            "fixed.{}",
-                            input.file_name().unwrap_or_default().to_string_lossy()
-                        )),
-                    ]
-                }
-                None => Vec::new(),
-            },
-        },
+        // Convert and comment-file write their second operand.
+        "convert" | "cv" | "cw" => operands.get(1).cloned(),
+        // Repair without an output operand writes beside the
+        // source; probe that folder.
+        "r" | "repair" => operands
+            .get(1)
+            .cloned()
+            .or_else(|| first.as_ref().map(&parent_of)),
+        "extract-here" | "extract-here-batch" | "gui-extract-here" => {
+            first.as_ref().map(&parent_of)
+        }
+        "extract-to" | "extract-each" | "gui-extract-to" | "gui-extract-each" => {
+            first.as_ref().map(|p| parent_of(p).join(shell_stem(p)))
+        }
+        // Shell add actions create the archive beside the first
+        // selected file; dialog actions choose later and are
+        // exempt from the pre-run probe in main().
+        "add-to" | "add-to-zip" | "add-to-rar" | "compress-email"
+        | "compress-rar-email" | "gui-add-to-zip" | "gui-add-to-rar"
+        | "gui-compress-email" | "gui-compress-rar-email" | "rc" | "split"
+        | "join" => first.as_ref().map(&parent_of),
         // SFX conversion writes the .exe sibling; the legacy
         // s <output> <files...> form writes the first operand.
         "s" => {
             if operands.len() >= 2 {
-                first.into_iter().collect()
+                first
             } else {
-                first.map(|p| p.with_extension("exe")).into_iter().collect()
+                first.map(|p| p.with_extension("exe"))
             }
         }
-        "s-" => first
-            .map(|p| p.with_extension("rar"))
-            .into_iter()
-            .collect(),
-        // cw writes the comment file (second operand or stdout).
-        "cw" => operands.get(1).cloned().into_iter().collect(),
+        "s-" => first.map(|p| p.with_extension("rar")),
+        // The archive is the first operand and is written in
+        // place or created there.
+        "a" | "add" | "f" | "freshen" | "u" | "update" | "m" | "mf" | "move"
+        | "d" | "delete" | "rn" | "rename" | "ch" | "c" | "comment" | "k"
+        | "lock" | "unlock" | "rr" | "rv" | "protect" | "sign" | "unsign"
+        | "sfx" => first,
         _ => {
+            // Attached-parameter forms: rr5, rv5.
             if (cmd.starts_with("rr") || cmd.starts_with("rv"))
                 && cmd.len() > 2
                 && cmd[2..].chars().all(|c| c.is_ascii_digit())
             {
-                first.into_iter().collect()
+                first
             } else {
-                Vec::new()
+                None
             }
         }
     }
@@ -1949,9 +1221,10 @@ fn elevation_source_missing(args: &[String]) -> bool {
     if !matches!(
         cmd.as_str(),
         "x" | "e" | "extract" | "extract-here" | "extract-to" | "extract-each"
-            | "extract-here-batch" | "convert" | "cv" | "r" | "repair" | "ch" | "c" | "comment"
-            | "d" | "delete" | "rn" | "rename" | "k" | "lock" | "unlock" | "rr" | "rv"
-            | "protect" | "sign" | "unsign" | "verify" | "rc" | "s" | "s-" | "split" | "join" | "add-to"
+            | "extract-here-batch" | "convert" | "cv" | "r" | "repair" | "ch"
+            | "c" | "comment" | "d" | "delete" | "rn" | "rename" | "k" | "lock"
+            | "unlock" | "rr" | "rv" | "protect" | "sign" | "unsign" | "verify"
+            | "rc" | "s" | "s-" | "split" | "join" | "add-to"
     ) {
         return false;
     }
@@ -1966,103 +1239,66 @@ fn elevation_source_missing(args: &[String]) -> bool {
     }
 }
 
-enum ElevationPreflight {
+enum ElevationProbe {
     Writable,
     Denied,
     ReadOnly(PathBuf),
 }
 
-/// Probe whether the write destinations are writable without
-/// modifying anything that matters: a read-only existing
-/// output fails even elevated (administrator rights do not
-/// clear the attribute), and a destination directory that
-/// refuses a probe file is the privileged-folder case that
-/// should prompt before any partial output exists.
-fn elevation_preflight(args: &[String]) -> ElevationPreflight {
-    for output in elevation_outputs(args) {
-        for part in existing_volume_files(&output) {
-            if fs::metadata(long_path(&part))
-                .is_ok_and(|m| m.is_file() && m.permissions().readonly())
-            {
-                return ElevationPreflight::ReadOnly(part);
+/// Probe the one obvious destination without modifying
+/// anything that matters: a read-only existing output fails
+/// even elevated (administrator rights do not clear the
+/// attribute), and a destination that refuses a probe file is
+/// the privileged-folder case that should prompt before any
+/// partial output exists.
+fn elevation_probe(args: &[String]) -> ElevationProbe {
+    let Some(target) = elevation_target(args) else {
+        return ElevationProbe::Writable;
+    };
+    if let Ok(meta) = fs::metadata(long_path(&target)) {
+        if meta.is_file() {
+            if meta.permissions().readonly() {
+                return ElevationProbe::ReadOnly(target);
             }
+            // Opening for write without truncating tests the
+            // file itself; the parent is probed below too,
+            // since staged replacement needs create/rename
+            // rights there.
+            match OpenOptions::new().write(true).open(long_path(&target)) {
+                Ok(_) => {}
+                Err(e) if is_access_denied(&e) => return ElevationProbe::Denied,
+                Err(_) => return ElevationProbe::Writable,
+            }
+        } else if meta.is_dir() {
+            return match probe_dir_writable(&target) {
+                Ok(()) => ElevationProbe::Writable,
+                Err(e) if is_access_denied(&e) => ElevationProbe::Denied,
+                Err(_) => ElevationProbe::Writable,
+            };
         }
-        if let Ok(meta) = fs::metadata(long_path(&output)) {
-            if meta.is_file() && meta.permissions().readonly() {
-                return ElevationPreflight::ReadOnly(output);
-            }
-            if meta.is_file() {
-                // A file-level ACL denial never showed in the
-                // directory probe. Opening for write without
-                // truncating tests the file DACL itself. The
-                // parent is probed too: staged replacement
-                // needs create/rename rights there.
-                match OpenOptions::new().write(true).open(long_path(&output)) {
-                    Ok(_) => {}
-                    Err(e) if is_access_denied(&e) => return ElevationPreflight::Denied,
-                    Err(_) => {}
-                }
-                if let Some(parent) = output
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                {
-                    match probe_dir_writable(parent) {
-                        Ok(()) => {}
-                        Err(e) if is_access_denied(&e) => {
-                            return ElevationPreflight::Denied;
-                        }
-                        Err(_) => {}
-                    }
-                }
-                continue;
-            }
-            if meta.is_dir() {
-                match probe_dir_writable(&output) {
-                    Ok(()) => {}
-                    Err(e) if is_access_denied(&e) => return ElevationPreflight::Denied,
-                    Err(_) => {}
-                }
-                // Read-only children block extraction overwrite
-                // even when the folder itself is writable.
-                if let Ok(rd) = fs::read_dir(long_path(&output)) {
-                    for entry in rd.flatten().take(10_000) {
-                        if entry
-                            .metadata()
-                            .is_ok_and(|m| m.is_file() && m.permissions().readonly())
-                        {
-                            return ElevationPreflight::ReadOnly(entry.path());
-                        }
-                    }
-                }
-                continue;
-            }
-        }
-        // Nearest existing ancestor: a destination inside a
-        // not-yet-created folder under a privileged parent is
-        // still a privileged destination.
-        let mut parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        while !parent.is_dir() {
-            match parent.parent().filter(|p| !p.as_os_str().is_empty()) {
-                Some(up) => parent = up.to_path_buf(),
-                None => {
-                    parent = PathBuf::from(".");
-                    break;
-                }
-            }
-        }
-        if parent.is_dir() {
-            match probe_dir_writable(&parent) {
-                Ok(()) => {}
-                Err(e) if is_access_denied(&e) => return ElevationPreflight::Denied,
-                Err(_) => {}
+    }
+    // Nearest existing ancestor: a destination inside a
+    // not-yet-created folder under a privileged parent is
+    // still a privileged destination.
+    let mut dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    while !dir.is_dir() {
+        match dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(up) => dir = up.to_path_buf(),
+            None => {
+                dir = PathBuf::from(".");
+                break;
             }
         }
     }
-    ElevationPreflight::Writable
+    match probe_dir_writable(&dir) {
+        Ok(()) => ElevationProbe::Writable,
+        Err(e) if is_access_denied(&e) => ElevationProbe::Denied,
+        Err(_) => ElevationProbe::Writable,
+    }
 }
 
 fn probe_dir_writable(dir: &Path) -> io::Result<()> {
@@ -2072,384 +1308,27 @@ fn probe_dir_writable(dir: &Path) -> io::Result<()> {
     fs::remove_file(long_path(&probe))
 }
 
-/// Snapshot of candidate outputs before the attempt: path plus
-/// (size, mtime) when it already existed. Archive outputs also
-/// snapshot their volume/recovery siblings, and directory
-/// outputs snapshot their contents, so declined-elevation
-/// cleanup removes exactly what this attempt created.
-#[derive(Clone, PartialEq)]
-struct SnapshotState {
-    kind: u8, // 0 file, 1 dir, 2 symlink/other
-    len: u64,
-    mtime: std::time::SystemTime,
-    hash: Option<[u8; 32]>,
-    /// Symlink target, per entry: a retargeted link with the
-    /// same length and mtime is still a change, and the
-    /// target hash in `hash` covers it even where the raw
-    /// target cannot be compared directly.
-    link_target: Option<PathBuf>,
-}
-
-struct ElevationSnapshot {
-    entries: Vec<(PathBuf, Option<SnapshotState>)>,
-    truncated: bool,
-    /// A predicted output file was not hashed in full (budget
-    /// exhausted, sampled, or unreadable), so a same-size,
-    /// same-mtime change to it cannot be ruled out.
-    hash_incomplete: bool,
-}
-
-fn snapshot_state(
-    path: &Path,
-    hash_content: bool,
-    hash_budget: &mut u64,
-    hash_incomplete: &mut bool,
-) -> Option<SnapshotState> {
-    let meta = fs::symlink_metadata(long_path(path)).ok()?;
-    let ft = meta.file_type();
-    let kind = if ft.is_dir() {
-        1
-    } else if ft.is_file() {
-        0
-    } else {
-        2
-    };
-    // Content hash catches same-size/same-mtime modification of
-    // a pre-existing predicted output. A single global budget
-    // bounds the total bytes hashed across the whole snapshot
-    // (many predicted outputs must not each hash 64 MiB), and
-    // files past the budget are sampled (length plus first and
-    // last MiB) instead of skipped, so a large pre-existing
-    // output changed in place is still detected. Streamed,
-    // never whole-file. Anything short of a full hash marks the
-    // snapshot incomplete: the comparison then reports the
-    // state as unverified instead of unchanged.
-    if hash_content && kind == 0 && *hash_budget == 0 {
-        *hash_incomplete = true;
-    }
-    // Per-entry link target: read for every symlink in the
-    // snapshot (predicted outputs and directory contents
-    // alike), so retargeting one link is a detected change
-    // even at the same length and mtime. The target is also
-    // hashed below, independent of the file-content budget:
-    // targets are short, so hashing them cannot starve it.
-    let link_target = if ft.is_symlink() {
-        match fs::read_link(long_path(path)) {
-            Ok(target) => Some(target),
-            Err(_) => {
-                if hash_content {
-                    *hash_incomplete = true;
-                }
-                None
-            }
+/// Post-error elevation decision: prompt only when the
+/// destination itself is denied, or when the command has no
+/// single obvious destination to probe (SFX stub, GUI). A
+/// denied source read with a writable destination, a read-only
+/// destination, stdin-fed input, an already-elevated process,
+/// and the elevated retry itself never prompt.
+fn post_error_elevation(
+    args: &[String],
+    denied: bool,
+    elevated: bool,
+    already_retried: bool,
+    stdin_fed: bool,
+) -> bool {
+    elevation_applies(args)
+        && !stdin_fed
+        && should_elevate(denied, elevated, already_retried)
+        && match elevation_probe(args) {
+            ElevationProbe::Denied => true,
+            ElevationProbe::ReadOnly(_) => false,
+            ElevationProbe::Writable => elevation_target(args).is_none(),
         }
-    } else {
-        None
-    };
-    let hash = if kind == 2 {
-        link_target.as_ref().map(|target| {
-            use sha2::Digest;
-            let mut hasher = sha2::Sha256::new();
-            hasher.update(b"link-target\0");
-            hasher.update(os_bytes(target.as_os_str()));
-            hasher.finalize().into()
-        })
-    } else if hash_content && kind == 0 && *hash_budget > 0 {
-        use sha2::Digest;
-        let len = meta.len();
-        let full = len <= *hash_budget;
-        if !full {
-            *hash_incomplete = true;
-        }
-        let cost = if full { len } else { 2 * 1024 * 1024 };
-        *hash_budget = hash_budget.saturating_sub(cost);
-        let hashed = File::open(long_path(path)).ok().and_then(|mut f| {
-            let mut hasher = sha2::Sha256::new();
-            hasher.update(len.to_le_bytes());
-            let mut buf = vec![0u8; 256 * 1024];
-            let mut take = if full { len } else { 1024 * 1024 };
-            while take > 0 {
-                let want = take.min(buf.len() as u64) as usize;
-                match f.read(&mut buf[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        hasher.update(&buf[..n]);
-                        take -= n as u64;
-                    }
-                    Err(_) => return None,
-                }
-            }
-            if take > 0 {
-                return None;
-            }
-            if !full && len > 1024 * 1024 {
-                f.seek(SeekFrom::Start(len - 1024 * 1024)).ok()?;
-                let mut take = 1024 * 1024u64;
-                while take > 0 {
-                    let want = take.min(buf.len() as u64) as usize;
-                    match f.read(&mut buf[..want]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            hasher.update(&buf[..n]);
-                            take -= n as u64;
-                        }
-                        Err(_) => return None,
-                    }
-                }
-                if take > 0 {
-                    return None;
-                }
-            }
-            Some(hasher.finalize().into())
-        });
-        if hashed.is_none() {
-            *hash_incomplete = true;
-        }
-        hashed
-    } else {
-        None
-    };
-    Some(SnapshotState {
-        kind,
-        len: meta.len(),
-        mtime: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
-        hash,
-        link_target,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn snapshot_path(
-    entries: &mut Vec<(PathBuf, Option<SnapshotState>)>,
-    seen: &mut HashSet<PathBuf>,
-    truncated: &mut bool,
-    hash_budget: &mut u64,
-    hash_incomplete: &mut bool,
-    path: &Path,
-    depth: usize,
-    recurse: bool,
-    hash_content: bool,
-) {
-    if entries.len() >= 50_000 {
-        *truncated = true;
-        return;
-    }
-    if !seen.insert(path.to_path_buf()) {
-        return;
-    }
-    let state = snapshot_state(path, hash_content, hash_budget, hash_incomplete);
-    // Recurse only into real directories: following a symlinked
-    // directory would snapshot files outside the destination.
-    let is_dir = state.as_ref().is_some_and(|s| s.kind == 1);
-    entries.push((path.to_path_buf(), state));
-    if is_dir && recurse {
-        if depth >= 32 {
-            *truncated = true;
-            return;
-        }
-        match fs::read_dir(long_path(path)) {
-            Ok(rd) => {
-                for entry in rd.flatten() {
-                    snapshot_path(
-                        entries,
-                        seen,
-                        truncated,
-                        hash_budget,
-                        hash_incomplete,
-                        &entry.path(),
-                        depth + 1,
-                        true,
-                        hash_content,
-                    );
-                }
-            }
-            Err(_) => *truncated = true,
-        }
-    }
-}
-
-fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    let mut truncated = false;
-    let mut hash_incomplete = false;
-    // One hash budget for the whole snapshot, not per file.
-    // Predicted outputs are hashed first: switch-derived paths
-    // (log files, the work directory) must not spend the budget
-    // before the outputs the comparison exists to verify.
-    let mut hash_budget: u64 = 64 * 1024 * 1024;
-    // Parent directory listings are cached: many outputs in one
-    // folder must not each rescan it (quadratic on big folders).
-    let mut listings: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
-    let outputs = elevation_outputs(args);
-    for output in outputs {
-        snapshot_path(
-            &mut entries,
-            &mut seen,
-            &mut truncated,
-            &mut hash_budget,
-            &mut hash_incomplete,
-            &output,
-            0,
-            true,
-            true,
-        );
-        // Volume and recovery siblings of an archive output.
-        for part in existing_volume_files(&output) {
-            snapshot_path(
-                &mut entries,
-                &mut seen,
-                &mut truncated,
-                &mut hash_budget,
-                &mut hash_incomplete,
-                &part,
-                0,
-                false,
-                true,
-            );
-        }
-        snapshot_path(
-            &mut entries,
-            &mut seen,
-            &mut truncated,
-            &mut hash_budget,
-            &mut hash_incomplete,
-            &output.with_extension("exe"),
-            0,
-            false,
-            true,
-        );
-        if let Some(parent) = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .or_else(|| Some(PathBuf::from(".")))
-        {
-            let stem = output
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            if !stem.is_empty() {
-                let stem_lower = stem.to_lowercase();
-                let listing = listings.entry(parent.clone()).or_insert_with(|| {
-                    let mut v = Vec::new();
-                    if let Ok(rd) = fs::read_dir(long_path(&parent)) {
-                        for entry in rd.flatten() {
-                            v.push((
-                                entry.file_name().to_string_lossy().to_lowercase(),
-                                entry.path(),
-                            ));
-                        }
-                    }
-                    v
-                });
-                {
-                    for (name, entry_path) in listing.clone() {
-                        let name = &name;
-                        // Exact stem boundary: archive2.part1 and
-                        // archive-backup.rev are unrelated.
-                        let rest = name.strip_prefix(&stem_lower);
-                        let sibling = rest.is_some_and(|rest| {
-                            rest.starts_with(".part")
-                                || rest == ".rev"
-                                || rest.starts_with(".rev")
-                                || rest.starts_with(".z")
-                                    && rest[2..].chars().all(|c| c.is_ascii_digit())
-                                || rest.len() == 4
-                                    && rest.starts_with('.')
-                                    && rest[1..].chars().all(|c| c.is_ascii_digit())
-                                || rest.len() == 4
-                                    && rest.starts_with(".r")
-                                    && rest[2..].chars().all(|c| c.is_ascii_digit())
-                        });
-                        if sibling {
-                            snapshot_path(
-                                &mut entries,
-                                &mut seen,
-                                &mut truncated,
-                                &mut hash_budget,
-                                &mut hash_incomplete,
-                                &entry_path,
-                                0,
-                                false,
-                                true,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // Log files are outputs; the -w work directory is not: only
-    // its own state is recorded, never a recursive walk of a
-    // possibly huge temp tree. Switch-derived paths are recorded
-    // without a content hash and after the predicted outputs, so
-    // a large log cannot starve the output hash budget, and a
-    // switch-shaped literal operand never becomes a path here.
-    for (name, default) in [("-ilog", "rar.log"), ("-log", "rustrar.log"), ("-w", "")] {
-        if let Some(value) = switch_value_or_default(args, name, default)
-            .filter(|v| !v.is_empty())
-        {
-            snapshot_path(
-                &mut entries,
-                &mut seen,
-                &mut truncated,
-                &mut hash_budget,
-                &mut hash_incomplete,
-                &PathBuf::from(value),
-                0,
-                false,
-                false,
-            );
-        }
-    }
-    ElevationSnapshot { entries, truncated, hash_incomplete }
-}
-
-/// Compare the snapshot with the current candidate set.
-/// Returns (new paths appeared, pre-existing path changed or
-/// vanished). Nothing is ever deleted here: a path that was
-/// absent before and present now may belong to another
-/// process that wrote into a shared destination (a busy
-/// current directory, a download folder) while this attempt
-/// ran, and no mtime heuristic can prove ownership. Partial
-/// output is reported, never removed by guesswork.
-fn elevation_partial_state(snapshot: &ElevationSnapshot, args: &[String]) -> (bool, bool) {
-    let after = elevation_snapshot(args);
-    // A truncated walk or an incomplete hash cannot prove the
-    // destination is unchanged, so it reports as modified: the
-    // elevated rerun is blocked with an honest message instead
-    // of running over unverified partial output.
-    let mut appeared = false;
-    let mut modified = snapshot.truncated
-        || after.truncated
-        || snapshot.hash_incomplete
-        || after.hash_incomplete;
-    let before_map: HashMap<&PathBuf, &Option<SnapshotState>> =
-        snapshot.entries.iter().map(|(p, s)| (p, s)).collect();
-    let after_paths: HashSet<&PathBuf> =
-        after.entries.iter().map(|(p, _)| p).collect();
-    for (path, now) in &after.entries {
-        match before_map.get(path) {
-            Some(Some(before)) => {
-                if now.as_ref() != Some(before) {
-                    modified = true;
-                }
-            }
-            Some(None) | None => {
-                if now.is_some() {
-                    appeared = true;
-                }
-            }
-        }
-    }
-    for (path, before) in &snapshot.entries {
-        if before.is_some() && !after_paths.contains(path) {
-            modified = true;
-        }
-    }
-    (appeared, modified)
 }
 
 /// RAR -v size: no unit=1000s, K=1000s,k=KiB,M=millions,m=MiB,
@@ -2735,33 +1614,14 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|a| decode_raw_name(&os_bytes(&a)))
         .collect();
-    // Elevated relaunch guard: only the leading arguments the
-    // relaunch itself prepends are honoured. An operand that
+    // Elevated relaunch guard: only the leading flag the
+    // relaunch itself prepends is honoured. An operand that
     // shares the guard name stays an operand, and an ambient
     // guard variable in the environment never suppresses a
     // prompt on its own.
     env::remove_var("RUSTAR_ELEVATED_RETRY");
-    if args.first().is_some_and(|a| a == ELEVATED_RETRY_ARG) {
-        args.remove(0);
+    if take_elevation_guard(&mut args) {
         env::set_var("RUSTAR_ELEVATED_RETRY", "1");
-        if let Some(context) = args
-            .first()
-            .and_then(|a| a.strip_prefix(ELEVATED_CONTEXT_PREFIX))
-            .map(|p| p.to_string())
-        {
-            args.remove(0);
-            match apply_elevated_context(Path::new(&context)) {
-                Ok(carried) => {
-                    if !carried.is_empty() {
-                        args = carried;
-                    }
-                }
-                Err(e) => {
-                    eprintln!("rustrar: {e}");
-                    return ExitCode::from(5);
-                }
-            }
-        }
     }
     init_quiet_level(&args);
     // Effective switches (ini defaults plus argv) for every
@@ -2802,16 +1662,6 @@ fn main() -> ExitCode {
             std::process::Command::new(exe)
                 .args(&child_args)
                 .env("RUSTAR_IBCK_CHILD", "1")
-                // The exact ini switches this decision used,
-                // one escaped token per line: the child must
-                // not re-read a possibly different ini (or lose
-                // switches carried into an elevated copy, whose
-                // tokens may contain spaces).
-                .env(
-                    CARRIED_INI_SWITCHES_ENV,
-                    encode_carried_ini_switches(&ini_switches),
-                )
-                .env("RUSTAR_INI_CARRIED", "1")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -2832,21 +1682,20 @@ fn main() -> ExitCode {
     let dry = env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1");
     let elev_guard = env::var("RUSTAR_ELEVATED_RETRY").is_ok();
     let stdin_fed = stdin_switch(&elev_args);
-    // -ilog (argv or ini) must be known before preflight
-    // returns, or declined/readonly runs log nothing.
+    // -ilog (argv or ini) must be known before the probe
+    // returns, or declined/read-only runs log nothing.
     // Last -ilog wins, bare or with file, matching the parser.
     if let Some(file) = switch_value_or_default(&elev_args, "-ilog", "rar.log") {
         env::set_var("RUSTAR_ILOG", file);
     }
-    // Preflight: a privileged destination prompts before any
-    // work, so declining truly writes nothing and no partial
-    // output exists to clean up. A read-only output never
-    // prompts: elevation cannot clear the attribute.
+    // Probe first: a privileged destination prompts before any
+    // work, so declining writes nothing. A read-only output
+    // never prompts: elevation cannot clear the attribute.
     // Dialog GUI actions are exempt: the destination is not
     // chosen until the dialog closes, so probing the selected
-    // files' folder would prompt (or block on read-only)
-    // before the user can pick a writable destination or
-    // cancel. Post-error elevation still applies to them.
+    // files' folder would prompt before the user can pick a
+    // writable destination or cancel. The post-error prompt
+    // still applies to them.
     let gui_dialog_action = parsed_command(&elev_args).is_some_and(|(_, cmd)| {
         matches!(
             cmd.to_ascii_lowercase().as_str(),
@@ -2859,16 +1708,16 @@ fn main() -> ExitCode {
         && (!is_elevated() || dry)
         && !elevation_source_missing(&elev_args)
     {
-        match elevation_preflight(&elev_args) {
-            ElevationPreflight::Denied => {
+        match elevation_probe(&elev_args) {
+            ElevationProbe::Denied => {
                 if stdin_fed {
                     eprintln!(
-                        "rustrar: access denied: the target needs administrator rights, and stdin-fed input cannot be carried into an elevated relaunch; re-run elevated or pass the input as a file"
+                        "rustrar: access denied: the target needs administrator rights, and stdin-fed input cannot be replayed into an elevated relaunch; re-run elevated or pass the input as a file"
                     );
                     write_ilog(
                         &args,
                         &Err(bad_write(
-                            "access denied: stdin-fed input cannot be carried into an elevated relaunch",
+                            "access denied: stdin-fed input cannot be replayed into an elevated relaunch",
                         )),
                     );
                     return ExitCode::from(5);
@@ -2877,13 +1726,15 @@ fn main() -> ExitCode {
                 match relaunch_elevated(&args, true) {
                     Ok(code) => return ExitCode::from(code),
                     Err(declined) => {
-                        eprintln!("rustrar: {declined}");
+                        if !sfx_silent() {
+                            eprintln!("rustrar: {declined}");
+                        }
                         write_ilog(&args, &Err(declined));
                         return ExitCode::from(5);
                     }
                 }
             }
-            ElevationPreflight::ReadOnly(path) => {
+            ElevationProbe::ReadOnly(path) => {
                 let msg = format!(
                     "{} is read-only; clear the read-only attribute first (administrator rights do not clear it)",
                     path.display()
@@ -2892,55 +1743,25 @@ fn main() -> ExitCode {
                 write_ilog(&args, &Err(bad_write(msg)));
                 return ExitCode::from(5);
             }
-            ElevationPreflight::Writable => {}
+            ElevationProbe::Writable => {}
         }
     }
-    // Snapshot after preflight probing, so probe files and
-    // directory mtime changes are not mistaken for partial
-    // output from the attempt itself.
-    let elev_snapshot =
-        if elevation_applies(&elev_args) && !elev_guard && (!is_elevated() || dry) {
-            Some(elevation_snapshot(&elev_args))
-        } else {
-            None
-        };
     let result = run(&args);
     if let Err(e) = &result {
-        // Post-error elevation only when the destination is
-        // actually denied now: a denied source read with a
-        // writable destination must not prompt.
-        let dest_denied =
-            is_access_denied(e) && matches!(elevation_preflight(&elev_args), ElevationPreflight::Denied);
-        if elevation_applies(&elev_args) && !stdin_fed
-            && dest_denied
-            && should_elevate(
-                is_access_denied(e),
-                is_elevated() && !dry,
-                elev_guard,
-            )
-        {
-            // A rerun over partial output can silently skip or
-            // truncate (convert refuses an existing output,
-            // extract -o- skips it), so partial state blocks the
-            // elevated rerun with an honest message instead of a
-            // fake success. Nothing is deleted by guesswork.
-            let (appeared, modified) = elev_snapshot
-                .as_ref()
-                .map(|s| elevation_partial_state(s, &elev_args))
-                .unwrap_or((false, false));
-            if appeared || modified {
-                eprintln!("rustrar: {e}");
-                eprintln!(
-                    "rustrar: partial output from the unelevated attempt may remain and was not removed; remove or rename it, then re-run elevated"
-                );
-                write_ilog(&args, &Err(bad_write(e.to_string())));
-                return ExitCode::from(exit_code_for(e));
-            }
+        if post_error_elevation(
+            &elev_args,
+            is_access_denied(e),
+            is_elevated() && !dry,
+            elev_guard,
+            stdin_fed,
+        ) {
             flush_stdout();
             match relaunch_elevated(&args, true) {
                 Ok(code) => return ExitCode::from(code),
                 Err(declined) => {
-                    eprintln!("rustrar: {declined}");
+                    if !sfx_silent() {
+                        eprintln!("rustrar: {declined}");
+                    }
                     write_ilog(&args, &Err(declined));
                     return ExitCode::from(5);
                 }
@@ -6211,9 +5032,6 @@ pub fn unique_out(mut out: PathBuf) -> PathBuf {
 }
 
 /// rar.ini switches= / RARINISWITCHES defaults (unless -cfg-).
-/// Elevation decisions use the same effective switches, and
-/// the elevated copy receives them through the context so a
-/// different administrator does not need to read the ini file.
 fn ini_default_switches(raw_args: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     // Only a switch-position -cfg- suppresses the defaults; a
@@ -6224,18 +5042,8 @@ fn ini_default_switches(raw_args: &[String]) -> Vec<String> {
     {
         return out;
     }
-    // Exact tokens carried from the parent process win over
-    // every re-read source: they already reflect the ini file,
-    // RARINISWITCHES, mapped-drive rewriting, and -cfg-
-    // suppression the parent decided on.
-    if let Some(carried) = carried_ini_switches() {
-        return carried;
-    }
     if let Ok(s) = env::var("RARINISWITCHES") {
         out.extend(s.split_whitespace().map(str::to_string));
-    }
-    if env::var("RUSTAR_INI_CARRIED").is_ok_and(|v| v == "1") {
-        return out;
     }
     for ini in ["rar.ini", "rustrar.ini"] {
         if let Ok(text) = fs::read_to_string(ini) {
@@ -7574,16 +6382,6 @@ fn create_private_file(path: &Path) -> io::Result<File> {
     // the owner, and same-process readback of a staging file
     // must not fail with a sharing violation.
     create_file_sddl(path, "D:P(A;;FA;;;OW)", 0x7)
-}
-
-/// Like create_private_file with an explicit DACL and share
-/// mode. The elevated-relaunch context must be readable by a
-/// different administrator account, so it grants the
-/// Administrators group and SYSTEM in addition to the owner;
-/// capture files additionally share read/write/delete so the
-/// parent can replay and remove them.
-fn create_elevated_file(path: &Path) -> io::Result<File> {
-    create_file_sddl(path, "D:P(A;;FA;;;OW)(A;;FA;;;BA)(A;;FA;;;SY)", 0x7)
 }
 
 fn create_file_sddl(path: &Path, sddl_text: &str, share: u32) -> io::Result<File> {
@@ -18850,6 +17648,9 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
             .unwrap_or_default(),
     };
     let opts = SfxOptions::parse(&comment);
+    if opts.silent {
+        SFX_SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     verify_sfx_recovery(exe)?;
     let default_dest = match &opts.path {
         Some(p) => {
@@ -34280,51 +33081,6 @@ mod tests {
     }
 
     #[test]
-    fn elevation_snapshot_link_target_per_entry() {
-        // A retargeted symlink at the same length is a
-        // detected change, per entry inside a directory
-        // output as well as at the top level.
-        let dir = unique_temp_dir("rustrar-snapshot-link").unwrap();
-        let dest = dir.join("dest");
-        fs::create_dir_all(&dest).unwrap();
-        fs::write(dir.join("one.txt"), b"1").unwrap();
-        fs::write(dir.join("two.txt"), b"2").unwrap();
-        let link = dest.join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.join("one.txt"), &link).unwrap();
-        #[cfg(windows)]
-        if std::os::windows::fs::symlink_file(dir.join("one.txt"), &link).is_err() {
-            // Creating links needs a privilege some Windows
-            // setups withhold; the Unix leg covers this.
-            let _ = fs::remove_dir_all(&dir);
-            return;
-        }
-        let args = vec![
-            "x".to_string(),
-            "a.rar".to_string(),
-            dest.display().to_string(),
-        ];
-        let snapshot = elevation_snapshot(&args);
-        let entry = snapshot
-            .entries
-            .iter()
-            .find(|(p, _)| p == &link)
-            .and_then(|(_, s)| s.as_ref())
-            .expect("link entry snapshotted");
-        assert_eq!(entry.link_target.as_deref(), Some(dir.join("one.txt").as_path()));
-        assert!(entry.hash.is_some(), "target hash recorded");
-        let (appeared, modified) = elevation_partial_state(&snapshot, &args);
-        assert!(!appeared && !modified);
-        fs::remove_file(&link).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.join("two.txt"), &link).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_file(dir.join("two.txt"), &link).unwrap();
-        let (_, modified) = elevation_partial_state(&snapshot, &args);
-        assert!(modified, "retargeted link must read as modified");
-        let _ = fs::remove_dir_all(&dir);
-    }
-    #[test]
     fn native_parallel_workers_caps() {
         // -mt honored, capped by jobs and dictionary memory.
         assert_eq!(native_parallel_workers(4, 200, 32 * 1024 * 1024), 4);
@@ -36105,6 +34861,16 @@ mod tests {
         assert!(elevation_applies(&["a".into(), "a.rar".into()]));
         assert!(elevation_applies(&["x".into(), "a.rar".into()]));
         assert!(elevation_applies(&["gui-add".into(), "f.txt".into()]));
+        assert!(elevation_applies(&["A".into(), "a.rar".into()]));
+        assert!(elevation_applies(&[
+            "--method".into(),
+            "zip".into(),
+            "a".into(),
+            "a.rar".into()
+        ]));
+        assert!(elevation_applies(&["rr5".into(), "a.rar".into()]));
+        assert!(!elevation_applies(&["c".into(), "a.rar".into()]));
+        assert!(elevation_applies(&["config".into()]));
         // Windows argument quoting round-trips spaces/quotes.
         assert_eq!(quote_windows_arg("plain"), "plain");
         assert_eq!(quote_windows_arg("a b"), "\"a b\"");
@@ -36115,59 +34881,67 @@ mod tests {
         let dry = relaunch_elevated(&["a".into(), "x.rar".into()], true);
         env::remove_var("RUSTAR_ELEVATE_DRY");
         assert!(dry.unwrap_err().to_string().contains("elevation required"));
-        // Outputs are the write side only: extract destination,
-        // convert/repair output, never the source operand.
-        assert_eq!(
-            elevation_outputs(&["x".into(), "a.rar".into(), "dest".into()]),
-            vec![PathBuf::from("dest")]
-        );
-        assert_eq!(
-            elevation_outputs(&["convert".into(), "a.rar".into(), "b.zip".into()]),
-            vec![PathBuf::from("b.zip")]
-        );
-        assert_eq!(
-            elevation_outputs(&["r".into(), "a.rar".into(), "fixed.rar".into()]),
-            vec![PathBuf::from("fixed.rar")]
-        );
-        assert!(elevation_outputs(&[
-            "x".into(),
-            "-so".into(),
-            "a.rar".into()
-        ])
-        .is_empty());
-        // Parse variants: -op destination, uppercase command,
-        // separate-value switch before the command, rr5,
-        // extract-to per-archive folder, filter operand.
-        assert_eq!(
-            elevation_outputs(&[
-                "x".into(),
-                "-opdest".into(),
-                "a.rar".into(),
-                "filter.txt".into()
-            ]),
-            vec![PathBuf::from("dest")]
-        );
-        assert!(elevation_applies(&["A".into(), "a.rar".into()]));
-        assert!(elevation_applies(&[
-            "--method".into(),
-            "zip".into(),
+        // Loop guard: only a leading flag is stripped, the rest
+        // of the arguments are preserved exactly.
+        let mut args = vec![
+            ELEVATED_RETRY_ARG.to_string(),
             "a".into(),
-            "a.rar".into()
-        ]));
-        assert!(elevation_applies(&["rr5".into(), "a.rar".into()]));
+            "my archive.rar".into(),
+        ];
+        assert!(take_elevation_guard(&mut args));
+        assert_eq!(args, vec!["a".to_string(), "my archive.rar".into()]);
+        let mut operand = vec![
+            "d".to_string(),
+            "a.rar".into(),
+            ELEVATED_RETRY_ARG.to_string(),
+        ];
+        assert!(!take_elevation_guard(&mut operand));
+        assert_eq!(operand.len(), 3);
+        // Relaunch parameters: guard first, then the same
+        // arguments; literal entry names travel verbatim.
+        let args: Vec<String> = ["rn", "a.rar", "old name.txt", "new name.txt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let params = elevation_params(&args);
+        assert_eq!(params[0], ELEVATED_RETRY_ARG);
+        assert_eq!(&params[1..], &args[..]);
+        // Declined consent is classified apart from other
+        // launch failures, so callers can stay quiet.
+        assert!(elevation_was_declined(&elevation_launch_error(1223)));
+        assert!(!elevation_was_declined(&elevation_launch_error(5)));
+        // The probed destination is the write side only:
+        // extract destination, convert output, the archive
+        // itself for add, never the source operand.
         assert_eq!(
-            elevation_outputs(&["extract-to".into(), "dir/a.rar".into()]),
-            vec![PathBuf::from("dir/a")]
+            elevation_target(&["x".into(), "a.rar".into(), "dest".into()]),
+            Some(PathBuf::from("dest"))
         );
         assert_eq!(
-            elevation_outputs(&["x".into(), "a.rar".into(), "docs/file.txt".into()]),
-            vec![PathBuf::from(".")]
+            elevation_target(&["convert".into(), "a.rar".into(), "b.zip".into()]),
+            Some(PathBuf::from("b.zip"))
         );
-        // Context escaping round-trips separators and newlines.
-        let raw = "a\\b\nc\rd=e";
-        assert_eq!(context_unescape(&context_escape(raw)), raw);
-        // Read-only output is its own preflight outcome, never
-        // an elevation prompt.
+        assert_eq!(
+            elevation_target(&["a".into(), "-wtemp".into(), "out.rar".into(), "f.txt".into()]),
+            Some(PathBuf::from("out.rar"))
+        );
+        assert_eq!(
+            elevation_target(&["x".into(), "-opdest".into(), "a.rar".into(), "filter.txt".into()]),
+            Some(PathBuf::from("dest"))
+        );
+        assert_eq!(
+            elevation_target(&["x".into(), "a.rar".into(), "docs/file.txt".into()]),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(
+            elevation_target(&["extract-to".into(), "dir/a.rar".into()]),
+            Some(PathBuf::from("dir/a"))
+        );
+        assert!(elevation_target(&["x".into(), "-so".into(), "a.rar".into()]).is_none());
+        assert!(elevation_target(&["l".into(), "a.rar".into()]).is_none());
+        assert!(elevation_target(&[]).is_none());
+        // Read-only output is its own probe outcome, never an
+        // elevation prompt; a writable destination probes clean.
         let dir = std::env::temp_dir().join(format!("rustrar-elev-test-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("arc.rar");
@@ -36181,33 +34955,32 @@ mod tests {
             "f.txt".into(),
         ];
         assert!(matches!(
-            elevation_preflight(&args),
-            ElevationPreflight::ReadOnly(_)
+            elevation_probe(&args),
+            ElevationProbe::ReadOnly(_)
         ));
-        // Partial-state detection reports new and modified
-        // paths and deletes nothing: a new path may belong to
-        // another process writing into the same destination.
         let mut perms = fs::metadata(&target).unwrap().permissions();
         perms.set_readonly(false);
         fs::set_permissions(&target, perms).unwrap();
-        let dest = dir.join("out");
-        fs::create_dir_all(&dest).unwrap();
-        fs::write(dest.join("keep.txt"), b"keep").unwrap();
         let xargs = vec![
             "x".to_string(),
             "a.rar".into(),
-            dest.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
         ];
-        let snapshot = elevation_snapshot(&xargs);
-        fs::write(dest.join("partial.txt"), b"partial").unwrap();
-        // Same size, different bytes: hash must catch it.
-        fs::write(dest.join("keep.txt"), b"KEEP").unwrap();
-        let (appeared, modified) = elevation_partial_state(&snapshot, &xargs);
-        assert!(appeared);
-        assert!(modified);
-        assert!(dest.join("keep.txt").exists());
-        assert!(dest.join("partial.txt").exists());
+        assert!(matches!(elevation_probe(&xargs), ElevationProbe::Writable));
+        // Post-error: a denied source read with a writable
+        // destination never prompts; no obvious destination
+        // (SFX stub) prompts once; guard and stdin block it.
+        assert!(!post_error_elevation(&xargs, true, false, false, false));
+        assert!(post_error_elevation(&[], true, false, false, false));
+        assert!(!post_error_elevation(&[], true, false, true, false));
+        assert!(!post_error_elevation(&[], true, true, false, false));
+        assert!(!post_error_elevation(&[], true, false, false, true));
+        assert!(!post_error_elevation(&[], false, false, false, false));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_output_guards() {
         // Repair output equal to input is refused untouched.
         let dir = std::env::temp_dir().join(format!("rustrar-repair-test-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
@@ -36236,21 +35009,8 @@ mod tests {
             assert!(repair(&arc, Some(&alias)).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
-        // Attached-value switches do not consume operands;
-        // ibck only triggers in switch position.
-        assert_eq!(
-            elevation_outputs(&[
-                "a".into(),
-                "-wtemp".into(),
-                "out.rar".into(),
-                "f.txt".into()
-            ]),
-            vec![PathBuf::from("out.rar")]
-        );
         assert!(ibck_position(&["-ibck".into(), "a".into(), "x.rar".into()]).is_some());
         assert!(ibck_position(&["a".into(), "x.rar".into(), "f.txt".into(), "-ibck".into()]).is_none());
-        assert!(!elevation_applies(&["c".into(), "a.rar".into()]));
-        assert!(elevation_applies(&["config".into()]));
     }
 
     #[test]
@@ -36339,36 +35099,10 @@ mod tests {
         assert!(unsupported_m_switch("-mes").is_none());
         assert!(unsupported_m_switch("-m5").is_none());
         assert!(is_after_archive_switch("-mlp"));
-        // Drive-relative paths resolve against the per-drive
-        // directory, not the drive root.
+        // Drive-relative form is distinct from drive-absolute.
         assert!(is_drive_relative("Z:foo"));
         assert!(is_drive_relative("Z:"));
         assert!(!is_drive_relative("Z:\\foo"));
-        assert_eq!(
-            drive_relative_resolved("Z:foo", Some("Z:\\work"), None).as_deref(),
-            Some("Z:\\work\\foo")
-        );
-        assert_eq!(
-            drive_relative_resolved("Z:", None, Some("z:\\here")).as_deref(),
-            Some("z:\\here")
-        );
-        assert_eq!(
-            drive_relative_resolved("Z:foo", None, Some("C:\\here")).as_deref(),
-            Some("Z:\\foo")
-        );
-        assert_eq!(drive_relative_resolved("Z:\\foo", None, None), None);
-        // Separate values and literal tokens travel verbatim;
-        // only the switch-position value is rewritten.
-        let mapped = mapped_ini_switches(&v(&[
-            "-opZ:dest",
-            "--method",
-            "Z:foo",
-            "--",
-            "-opZ:dest",
-        ]));
-        assert_eq!(mapped[2], "Z:foo");
-        assert_eq!(mapped[4], "-opZ:dest");
-        assert_eq!(carried_env_value("RUSTAR_COMMENT_TEXT", "Z:foo"), "Z:foo");
         // -ibck is decided on the effective ini-plus-argv
         // sequence, with removal mapped back to argv: an ini
         // separate-value switch consumes the argv token, an
@@ -36395,44 +35129,11 @@ mod tests {
             ibck_decision(1, &v(&["--", "-ibck", "a", "a.rar"])),
             None
         );
-        // Carried ini switches keep exact tokens: one ini_arg=
-        // context line per token (never space-joined), and the
-        // background-child encoding round-trips spaces and
-        // newlines inside a token.
-        let carried = v(&["-opC:\\My Dir\\dest", "--method", "a b\nc"]);
-        assert_eq!(
-            ini_arg_context_lines(&carried),
-            "ini_arg=-opC:\\\\My Dir\\\\dest\nini_arg=--method\nini_arg=a b\\nc\n"
-        );
-        assert_eq!(
-            decode_carried_ini_switches(&encode_carried_ini_switches(&carried)),
-            carried
-        );
-        assert_eq!(decode_carried_ini_switches(""), Vec::<String>::new());
         // An ambient comment-bytes file is scrubbed by the CLI
         // entry before any command runs.
         env::set_var("RUSTAR_COMMENT_BYTES_FILE", "ambient.bin");
         assert!(run(&v(&["definitely-unknown-command"])).is_err());
         assert!(env::var("RUSTAR_COMMENT_BYTES_FILE").is_err());
-        // Snapshot: bare -ilog records the default log, a
-        // literal -ilog entry name records nothing, and a
-        // truncated or hash-incomplete snapshot cannot prove
-        // the destination unchanged.
-        let snap = elevation_snapshot(&v(&["a", "-ilog", "out.rar", "f.txt"]));
-        assert!(snap.entries.iter().any(|(p, _)| p == &PathBuf::from("rar.log")));
-        let snap = elevation_snapshot(&v(&["d", "a.rar", "-ilogevil"]));
-        assert!(!snap.entries.iter().any(|(p, _)| p == &PathBuf::from("evil")));
-        let dir = std::env::temp_dir().join(format!("rustrar-snap-test-{}", unique_suffix()));
-        fs::create_dir_all(&dir).unwrap();
-        let xargs = v(&["x", "a.rar", dir.to_string_lossy().as_ref()]);
-        for snapshot in [
-            ElevationSnapshot { entries: Vec::new(), truncated: true, hash_incomplete: false },
-            ElevationSnapshot { entries: Vec::new(), truncated: false, hash_incomplete: true },
-        ] {
-            let (_, modified) = elevation_partial_state(&snapshot, &xargs);
-            assert!(modified);
-        }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Build one RAR4 volume file: signature, main header, one
