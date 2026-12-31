@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.38-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.39-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.38 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.39 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.38-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.38/RustRAR-10.8.38-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.38-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.38/RustRAR-10.8.38-Portable.zip) |
-| **Source** | [RustRAR-10.8.38-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.38/RustRAR-10.8.38-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.39-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.39/RustRAR-10.8.39-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.39-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.39/RustRAR-10.8.39-Portable.zip) |
+| **Source** | [RustRAR-10.8.39-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.39/RustRAR-10.8.39-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -70,6 +70,36 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.39
+
+- **Elevation, simplified.** A privileged destination prompts
+  once and relaunches with the same arguments; declining is a
+  quiet error (silent for silent SFX), and Tools gains
+  **Request administrative access**. No operation state is
+  carried across the prompt.
+- **Recovery shape.** Repair writes `fixed.<name>` for exact
+  reconstruction and `rebuilt.<stem>.zip` for salvage, never
+  in place; damaged volumes move aside to `<name>.bad` before
+  reconstruction; `s-` keeps the SFX original; ZIP edits
+  preserve a recovery trailer or refuse a signature; header-
+  encrypted service edits that cannot be done inside the
+  encrypted structure refuse clearly. Recovery percent is a
+  creation size hint; repair reports the stored geometry.
+- **SFX and script safety.** License/Text content that could
+  break out of its script block is refused, renamed cross-
+  format SFX archives refuse add/update instead of being
+  destroyed, duplicate or ambiguous recovery sets refuse, and
+  SFX payload recovery is verified before extraction or Setup.
+- **Staged installs.** Unremovable extended attributes no
+  longer fail an install or strand the payload; rollback is
+  identity-checked and never deletes a file that appeared
+  meanwhile; recovery-volume padding is consistent.
+- **GUI and ZIP64.** Both front ends share one cleared
+  operation-option set, rename and Info read no dialog
+  options, Info snapshots cannot mix archive versions,
+  duplicate or mismatched local ZIP64 records refuse, and
+  `-ep4` prefix stripping folds case properly.
 
 ## What's new in 10.8.38
 
@@ -93,34 +123,6 @@ the file-associations component. Windows 11 may still show its one-time
   are canonicalised, duplicate quick-open/locator state
   cannot hybridise, and GUI additional switches that are
   unsupported refuse instead of being ignored.
-
-## What's new in 10.8.37
-
-- **Trailers and signatures.** The full trailer stack is
-  inspected before any edit: a signature in any layer blocks
-  edits that would invalidate it, recovery layers are
-  re-applied at their original percent over edited bytes,
-  and SFX stubs verify recovery before extracting or running
-  Setup. Duplicate recovery records and fake end anchors no
-  longer shadow the real record.
-- **SFX, ZIP rename, comments.** Lock/unlock and comment
-  refuse SFX payloads instead of stripping the stub, ZIP
-  renames refuse names over the 65535-byte field limit,
-  multi-pair renames validate the whole final namespace
-  before touching the archive, and lock-marker spoofing in
-  user comments is refused.
-- **Staged installs and volumes.** Recovery-volume installs
-  preserve the original file mode and ACL, roll back fully
-  on any failure, and surface rollback errors. Renamed,
-  gapped, old-naming, and header-encrypted volume sets are
-  recognised by every mutator.
-- **GUI, shell, switches.** Info no longer races a running
-  operation, rename no longer inherits Add-dialog options,
-  elevation replays the archive on screen, the shell reports
-  its registered class and decodes legacy comments without
-  replacement characters, and `-ep4`, `-ilog`, `-ibck`,
-  `-mlp`, `-mc`, `-me`, and drive-relative paths behave as
-  documented.
 
 ## Screenshots
 
@@ -660,4 +662,4 @@ open sibling RAR volumes by itself (the cross-check feeds it the
 concatenated volume stream, which it extracts byte-identical;
 7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.38.
+Version 10.8.39.
