@@ -432,7 +432,8 @@ uncompressed contents plus a combined digest.
   snapshots stored beside the config file; GUI has a profile dropdown.
 - `rustrar -p<password> sign <archive.zip>` appends an HMAC-SHA256
   authenticity trailer (key derived by 100k iterated SHA-256);
-  `verify` detects any modification or wrong password. Signed ZIPs
+  `verify` detects any modification or wrong password, and
+  `unsign` removes the trailer after verifying it. Signed ZIPs
   still open normally in RustRAR, and signing stacks with the
   recovery record.
 - `rustrar estimate <files...>` predicts ZIP size by deflating

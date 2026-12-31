@@ -716,7 +716,7 @@ fn elevation_applies(args: &[String]) -> bool {
                 | "gui-compress-email" | "gui-compress-rar-email" | "gui-convert" | "ch" | "s"
                 | "sfx" | "s-" | "split" | "join" | "r" | "repair" | "protect" | "rr" | "rv"
                 | "convert" | "cv" | "c" | "comment" | "cw" | "d" | "delete" | "rn" | "rename"
-                | "k" | "lock" | "unlock" | "sign" | "rc"
+                | "k" | "lock" | "unlock" | "sign" | "unsign" | "verify" | "rc"
             ) || cmd.contains('.')
                 || cmd.contains('/')
                 || cmd.contains('\\')
@@ -1725,7 +1725,7 @@ fn elevation_outputs(args: &[String]) -> Vec<PathBuf> {
         // or created there.
         "a" | "add" | "f" | "freshen" | "u" | "update" | "m" | "mf" | "move" | "d" | "delete"
         | "rn" | "rename" | "ch" | "c" | "comment" | "k" | "lock" | "unlock" | "rr" | "rv"
-        | "protect" | "sign" | "add-to" | "sfx" => {
+        | "protect" | "sign" | "unsign" | "add-to" | "sfx" => {
             if has_switch_token(args, |a| a.starts_with("-ag")) {
                 first.map(|p| ag_folder(&p)).into_iter().collect()
             } else {
@@ -1877,7 +1877,7 @@ fn elevation_source_missing(args: &[String]) -> bool {
         "x" | "e" | "extract" | "extract-here" | "extract-to" | "extract-each"
             | "extract-here-batch" | "convert" | "cv" | "r" | "repair" | "ch" | "c" | "comment"
             | "d" | "delete" | "rn" | "rename" | "k" | "lock" | "unlock" | "rr" | "rv"
-            | "protect" | "sign" | "rc" | "s" | "s-" | "split" | "join" | "add-to"
+            | "protect" | "sign" | "unsign" | "verify" | "rc" | "s" | "s-" | "split" | "join" | "add-to"
     ) {
         return false;
     }
@@ -6544,46 +6544,46 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_SFX_SILENT", "1");
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-title=") {
-            env::set_var("RUSTAR_SFX_TITLE", v);
+            set_sfx_env_var("RUSTAR_SFX_TITLE", v)?;
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-text=") {
-            env::set_var("RUSTAR_SFX_TEXT", v.replace("\\n", "\n"));
+            set_sfx_env_var("RUSTAR_SFX_TEXT", &v.replace("\\n", "\n"))?;
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-path=") {
             if v.is_empty() { return Err(bad("--sfx-path needs a directory")); }
-            env::set_var("RUSTAR_SFX_PATH", v);
+            set_sfx_env_var("RUSTAR_SFX_PATH", v)?;
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-setup=") {
             if v.is_empty() { return Err(bad("--sfx-setup needs a command")); }
-            env::set_var("RUSTAR_SFX_SETUP", v);
+            set_sfx_env_var("RUSTAR_SFX_SETUP", v)?;
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-overwrite=") {
             if !matches!(v, "ask" | "overwrite" | "skip") {
                 return Err(bad("--sfx-overwrite must be ask, overwrite or skip"));
             }
-            env::set_var("RUSTAR_SFX_OVERWRITE", v);
+            set_sfx_env_var("RUSTAR_SFX_OVERWRITE", v)?;
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-license-title=") {
             if v.is_empty() { return Err(bad("--sfx-license-title needs a title")); }
-            env::set_var("RUSTAR_SFX_LICENSE_TITLE", v);
+            set_sfx_env_var("RUSTAR_SFX_LICENSE_TITLE", v)?;
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-license=") {
             if v.is_empty() { return Err(bad("--sfx-license needs license text")); }
-            env::set_var("RUSTAR_SFX_LICENSE", v.replace("\\n", "\n"));
+            set_sfx_env_var("RUSTAR_SFX_LICENSE", &v.replace("\\n", "\n"))?;
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-shortcut=") {
             if parse_sfx_shortcut(v).is_none() {
                 return Err(bad("--sfx-shortcut must be D|P|T|S,src[,folder,description,name,icon]"));
             }
             let prev = env::var("RUSTAR_SFX_SHORTCUTS").unwrap_or_default();
-            env::set_var(
+            set_sfx_env_var(
                 "RUSTAR_SFX_SHORTCUTS",
-                if prev.is_empty() { v.to_string() } else { format!("{prev}\n{v}") },
-            );
+                &if prev.is_empty() { v.to_string() } else { format!("{prev}\n{v}") },
+            )?;
             env::set_var("RUSTAR_SFX", "1");
         } else if let Some(v) = a.strip_prefix("--sfx-icon=") {
             if v.is_empty() { return Err(bad("--sfx-icon needs an .ico file")); }
-            env::set_var("RUSTAR_SFX_ICON", v);
+            set_sfx_env_var("RUSTAR_SFX_ICON", v)?;
             env::set_var("RUSTAR_SFX", "1");
         } else if a == "--sfx-tempmode" || a == "--sfx-temp-mode" {
             env::set_var("RUSTAR_SFX_TEMPMODE", "1");
@@ -6596,10 +6596,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             if !v.is_empty() {
                 match v.rsplit_once(',') {
                     Some((q, t)) if !q.trim().is_empty() && !t.trim().is_empty() => {
-                        env::set_var("RUSTAR_SFX_TEMP_QUESTION", q.trim());
-                        env::set_var("RUSTAR_SFX_TEMP_TITLE", t.trim());
+                        set_sfx_env_var("RUSTAR_SFX_TEMP_QUESTION", q.trim())?;
+                        set_sfx_env_var("RUSTAR_SFX_TEMP_TITLE", t.trim())?;
                     }
-                    _ => env::set_var("RUSTAR_SFX_TEMP_QUESTION", v),
+                    _ => set_sfx_env_var("RUSTAR_SFX_TEMP_QUESTION", v)?,
                 }
             }
             env::set_var("RUSTAR_SFX", "1");
@@ -7220,6 +7220,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "profile" => profile_cmd(args),
         "passwords" => passwords_cmd(args),
         "sign" => { exact(1)?; sign_archive(Path::new(req(args, 1)?)) }
+        "unsign" => { exact(1)?; unsign_archive(Path::new(req(args, 1)?)) }
         "verify" => { exact(1)?; verify_archive(Path::new(req(args, 1)?)) }
         "estimate" => {
             if args.len() < 2 { return Err(bad("estimate needs at least one file")); }
@@ -7795,57 +7796,13 @@ const SIGN_MAGIC: &[u8; 16] = b"RUSTAR-SIGN-001!";
 const SIGN_FOOTER: usize = 56;
 
 /// Effective ZIP length with any RustRAR trailers (recovery, signature)
-/// stripped. Trailers may stack: sign after protect, etc.
+/// stripped. Trailers may stack: sign after protect, etc. This is
+/// the shared uncapped trailer walk, so every reader agrees on
+/// where the archive ends however deep the stack is.
 fn effective_zip_len(path: &Path, file_len: u64) -> u64 {
-    let Ok(mut f) = File::open(path) else { return file_len };
-    let mut len = file_len;
-    // Strip stacked trailers (sign after protect, protect after sign...).
-    for _ in 0..4 {
-        let mut stripped = false;
-        if len >= SIGN_FOOTER as u64
-            && f.seek(SeekFrom::Start(len - SIGN_FOOTER as u64)).is_ok()
-        {
-            let mut footer = [0u8; SIGN_FOOTER];
-            if f.read_exact(&mut footer).is_ok() && &footer[..16] == SIGN_MAGIC {
-                let orig = u64::from_le_bytes(footer[16..24].try_into().unwrap());
-                if orig > 0 && orig + SIGN_FOOTER as u64 == len {
-                    len = orig;
-                    stripped = true;
-                }
-            }
-        }
-        if !stripped && len >= RECOVERY_FOOTER as u64
-            && f.seek(SeekFrom::Start(len - RECOVERY_FOOTER as u64)).is_ok()
-        {
-            let mut footer = [0u8; RECOVERY_FOOTER];
-            if f.read_exact(&mut footer).is_ok()
-                && &footer[..16] == RECOVERY_MAGIC
-                && u32le(&footer, 16) == 1
-            {
-                let info = RecoveryInfo {
-                    percent: u32le(&footer, 20),
-                    orig_len: u64::from_le_bytes(footer[24..32].try_into().unwrap()),
-                    block_size: u32le(&footer, 32),
-                    num_blocks: u32le(&footer, 36),
-                    num_parity: u32le(&footer, 40),
-                    trailer_crc: u32le(&footer, 44),
-                };
-                if info.block_size > 0
-                    && info.num_blocks > 0
-                    && info.num_parity > 0
-                    && info.orig_len > 0
-                    && info.orig_len + info.trailer_len() == len
-                {
-                    len = info.orig_len;
-                    stripped = true;
-                }
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
-    len
+    trailer_layers_at(path, file_len)
+        .last()
+        .map_or(file_len, |layer| layer.orig_len())
 }
 
 struct ZipEocd {
@@ -11717,17 +11674,38 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         if !is_zip && !is_rar {
             return Err(bad("-rr recovery record is only supported for ZIP and RAR archives"));
         }
-        // ZIP recovery is a trailer after the payload, which
-        // SFX conversion cannot carry; refuse the combination
-        // instead of dropping the record. RAR native RR sits
-        // inside the payload and converts with it.
-        if is_zip
-            && env::var("RUSTAR_RR").is_ok_and(|v| v != "0")
+        // Recovery that would land in a trailer after the
+        // payload cannot survive SFX conversion; refuse the
+        // combination before building instead of dropping the
+        // record or failing conversion with a finished payload
+        // left behind. Plain-header RAR5 native RR sits inside
+        // the payload and converts with it; ZIP, header
+        // encryption (new or already on the archive being
+        // updated), and RAR4 all force the trailer form.
+        if env::var("RUSTAR_RR").is_ok_and(|v| v != "0")
             && env::var("RUSTAR_SFX").is_ok_and(|v| v == "1")
         {
-            return Err(bad(
-                "-rr recovery record cannot be combined with -sfx for ZIP archives (the trailer cannot survive conversion); use a RAR payload",
-            ));
+            let existing = archive.is_file() && !force();
+            if is_zip || (existing && matches!(detect(archive), Ok(Format::Zip))) {
+                return Err(bad(
+                    "-rr recovery record cannot be combined with -sfx for ZIP archives (the trailer cannot survive conversion); use a RAR payload",
+                ));
+            }
+            if header_encrypt() {
+                return Err(bad(
+                    "-rr recovery record cannot be combined with -sfx and -hp header encryption (the record would be a trailer the conversion cannot carry); drop -hp or -rr",
+                ));
+            }
+            if existing && is_rar4_file(archive) {
+                return Err(bad(
+                    "-rr recovery record cannot be combined with -sfx for a RAR4 archive (the record would be a trailer the conversion cannot carry); convert to RAR5 first",
+                ));
+            }
+            if existing && rar5_service::service_info(archive).header_encrypted {
+                return Err(bad(
+                    "-rr recovery record cannot be combined with -sfx for a header-encrypted archive (the record would be a trailer the conversion cannot carry); remove header encryption first",
+                ));
+            }
         }
     }
     if blake2_active() && !is_rar {
@@ -11853,29 +11831,6 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
             if let Some(text) = &text {
                 let lock_after = env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1");
                 validate_zip_user_comment(text, lock_after)?;
-                // An SFX conversion merges its script into the
-                // same comment after the lock step; the merged
-                // comment must still fit, or conversion would
-                // fail with the payload archive already built.
-                if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
-                    let opts = SfxOptions::from_env();
-                    if opts.any() {
-                        let script_len = opts.script_lines().join("\n").len();
-                        let total = text.len()
-                            + script_len
-                            + 1
-                            + if lock_after {
-                                LOCK_MARKER.len() + 1
-                            } else {
-                                0
-                            };
-                        if total > 0xFFFF {
-                            return Err(bad(
-                                "ZIP archive comment plus SFX script exceeds the 65535-byte format limit",
-                            ));
-                        }
-                    }
-                }
             }
         }
     } else if is_zip
@@ -11899,6 +11854,51 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
                 )));
             }
         }
+    }
+    // SFX script merge preflight, before anything is built:
+    // merged ZIP comment length (existing comment and lock
+    // marker included), non-UTF-8 existing comment, license
+    // brace safety, lock-marker spoofing, environment length.
+    if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+        let lock_after = env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1");
+        let replacement = if comment_requested() {
+            comment_text_from_env()?
+        } else {
+            None
+        };
+        let existing_file = archive.is_file() && !force();
+        let effective_zip = is_zip
+            || (existing_file
+                && af.is_empty()
+                && matches!(detect(archive), Ok(Format::Zip)));
+        // The existing comment takes part in the merge when
+        // the update preserves it: always for ZIP; for RAR
+        // only on the repack routes (solid, encrypted, or a
+        // password update), which restore it byte-exact.
+        let existing = if replacement.is_none()
+            && existing_file
+            && sfx_script_merge_pending()
+        {
+            if effective_zip {
+                existing_comment_bytes(archive, Format::Zip)?
+            } else if is_rar
+                && (password().is_some()
+                    || rar5_service::service_info(archive).header_encrypted
+                    || rar5_service::service_info(archive).main_flags & 0x0004 != 0)
+            {
+                existing_comment_bytes(archive, Format::Rar)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        sfx_script_preflight(
+            effective_zip,
+            existing.as_deref(),
+            replacement.as_deref(),
+            lock_after,
+        )?;
     }
     Ok(())
 }
@@ -12043,24 +12043,36 @@ fn post_create(archive: &Path) -> io::Result<()> {
     {
         ensure_unlocked(archive)?;
         // An updated archive may still carry a trailer over
-        // its pre-update bytes; strip it for the rebuild and
-        // restore it below when no native record replaces it.
-        let trailer_percent =
-            strip_trailers_for_edit(archive, "adding quick-open/recovery")?;
-        let outcome = rar5_service::rebuild(
+        // its pre-update bytes; the staged edit strips it for
+        // the rebuild and restores it when no native record
+        // replaces it, and a failure leaves the archive as it
+        // was instead of trailer-less.
+        let outcome = staged_trailer_edit(
             archive,
-            &rar5_service::ServicePlan {
-                qo,
-                // Header encryption would drop a native RR built
-                // over pre-encryption bytes; apply parity over
-                // the final encrypted bytes below instead.
-                rr: if encrypt_after {
-                    None
-                } else {
-                    rr_pct.map(Some)
-                },
-                comment: None,
-                lock: None,
+            "adding quick-open/recovery",
+            |staged, trailer_percent| {
+                let outcome = rar5_service::rebuild(
+                    staged,
+                    &rar5_service::ServicePlan {
+                        qo,
+                        // Header encryption would drop a native RR built
+                        // over pre-encryption bytes; apply parity over
+                        // the final encrypted bytes below instead.
+                        rr: if encrypt_after {
+                            None
+                        } else {
+                            rr_pct.map(Some)
+                        },
+                        comment: None,
+                        lock: None,
+                    },
+                )?;
+                if outcome.rr_percent.is_none() && rr_pct.is_none() {
+                    if let Some(pct) = trailer_percent {
+                        protect_trailer_as(staged, pct, archive)?;
+                    }
+                }
+                Ok(outcome)
             },
         )?;
         if outcome.qo {
@@ -12072,11 +12084,6 @@ fn post_create(archive: &Path) -> io::Result<()> {
                 archive.display(),
                 outcome.rr_data_len
             );
-        }
-        if outcome.rr_percent.is_none() && rr_pct.is_none() {
-            if let Some(pct) = trailer_percent {
-                protect_trailer(archive, pct)?;
-            }
         }
     } else if !volume_set && !encrypt_after {
         if let Some(pct) = rr_pct {
@@ -12102,7 +12109,7 @@ fn post_create(archive: &Path) -> io::Result<()> {
     if encrypt_after {
         encrypt_rar5_headers(archive)?;
         if let Some(pct) = rr_pct {
-            protect_inner(archive, pct, true, false)?;
+            protect_inner(archive, pct, true, false, archive)?;
         }
     }
     if !tmp_post && !volume_set && env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
@@ -12360,6 +12367,19 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
         && (direct_create
             || (cli_add && (!af.is_empty() || detect_mismatch))
             || (!af.is_empty() && detect_mismatch));
+    // Add/update onto an SFX archive would rebuild the
+    // payload at offset 0 and silently strip the stub, for
+    // RAR as much as ZIP. A deliberate recreate stays
+    // allowed: direct create (force overwrites, without
+    // force the target check refuses), -af format recreate,
+    // and the format-mismatch fresh build above.
+    if archive.is_file()
+        && !format_mismatch
+        && af.is_empty()
+        && (update_mode || cli_add || as_active())
+    {
+        ensure_not_sfx(archive, "update")?;
+    }
     // Appending to a header-encrypted archive without the
     // password is refused by the original (interop wild append):
     // a plain entry bolted onto encrypted headers would leak
@@ -13421,14 +13441,9 @@ fn encrypt_rar5_headers(path: &Path) -> io::Result<()> {
     // the block parse (trailing data after the end header):
     // strip it, encrypt, re-protect at the same percent. A
     // signature refuses instead of going stale.
-    let percent = strip_trailers_for_edit(path, "header encryption")?;
-    let result = encrypt_rar5_headers_inner(path);
-    if result.is_ok() {
-        if let Some(pct) = percent {
-            protect_trailer(path, pct)?;
-        }
-    }
-    result
+    staged_trailer_preserved_edit(path, "header encryption", |staged| {
+        encrypt_rar5_headers_inner(staged)
+    })
 }
 
 fn encrypt_rar5_headers_inner(path: &Path) -> io::Result<()> {
@@ -17266,10 +17281,97 @@ fn strip_sfx_script(comment: &str) -> Vec<String> {
     kept
 }
 
-/// Merge the env SFX options into a payload's comment (ZIP or
-/// RAR5), preserving any existing comment text and lock marker.
-/// No options in env = comment untouched.
-fn apply_sfx_options(payload: &Path) -> io::Result<()> {
+/// SFX option environment keys. Windows caps one environment
+/// entry (name + '=' + value) at 32767 characters; a longer
+/// script value set through the environment would truncate
+/// silently there, so it is refused instead of carried.
+const SFX_ENV_KEYS: [&str; 13] = [
+    "RUSTAR_SFX_TITLE",
+    "RUSTAR_SFX_TEXT",
+    "RUSTAR_SFX_LICENSE",
+    "RUSTAR_SFX_LICENSE_TITLE",
+    "RUSTAR_SFX_PATH",
+    "RUSTAR_SFX_SETUP",
+    "RUSTAR_SFX_OVERWRITE",
+    "RUSTAR_SFX_SHORTCUTS",
+    "RUSTAR_SFX_ICON",
+    "RUSTAR_SFX_TEMP_QUESTION",
+    "RUSTAR_SFX_TEMP_TITLE",
+    "RUSTAR_SFX_FORMAT",
+    "RUSTAR_SFX_MODULE",
+];
+
+/// Set one SFX option environment value, refusing a value
+/// that would not fit the Windows environment limit instead
+/// of letting it truncate there.
+fn set_sfx_env_var(key: &str, value: &str) -> io::Result<()> {
+    if key.chars().count() + 1 + value.chars().count() > 32767 {
+        return Err(bad(&format!(
+            "SFX script value for {key} is too long to carry safely (over the 32767-character environment limit); shorten it"
+        )));
+    }
+    env::set_var(key, value);
+    Ok(())
+}
+
+fn validate_sfx_env_lengths() -> io::Result<()> {
+    for key in SFX_ENV_KEYS {
+        if let Ok(value) = env::var(key) {
+            if key.chars().count() + 1 + value.chars().count() > 32767 {
+                return Err(bad(&format!(
+                    "SFX script value in {key} is too long to carry safely (over the 32767-character environment limit); shorten it"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True for a plain (offset 0) RAR4 file.
+fn is_rar4_file(path: &Path) -> bool {
+    let mut sig = [0u8; 7];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut sig))
+        .is_ok()
+        && &sig == b"Rar!\x1a\x07\x00"
+}
+
+/// Raw existing archive comment bytes for SFX script merging:
+/// ZIP EOCD comment, or RAR5 CMT bytes. None when there is
+/// no comment (or a RAR4 payload, whose script is skipped).
+fn existing_comment_bytes(path: &Path, format: Format) -> io::Result<Option<Vec<u8>>> {
+    match format {
+        Format::Zip => Ok(parse_zip_eocd(path).map(|eocd| eocd.comment)),
+        Format::Rar => get_comment_bytes(path),
+        _ => Ok(None),
+    }
+}
+
+/// Whether an SFX script merge will actually touch the
+/// payload comment (options present, or clearing a stored
+/// script). Callers only read the existing comment then:
+/// reading a header-encrypted comment needs the password,
+/// and a plain conversion without a script must not.
+fn sfx_script_merge_pending() -> bool {
+    SfxOptions::from_env().any()
+        || env::var("RUSTAR_SFX_CLEAR").is_ok_and(|v| v == "1")
+}
+
+/// Preflight an SFX script merge before anything is built or
+/// mutated: environment length, license brace-block safety,
+/// lock-marker spoofing through the script, a non-UTF-8
+/// existing comment the merge would mangle, and the merged
+/// ZIP comment length including the existing comment and a
+/// following lock marker. `replacement_comment` is a comment
+/// that will replace the existing one before conversion, so
+/// the existing bytes then do not take part in the merge.
+fn sfx_script_preflight(
+    is_zip: bool,
+    existing_comment: Option<&[u8]>,
+    replacement_comment: Option<&str>,
+    lock_after: bool,
+) -> io::Result<()> {
+    validate_sfx_env_lengths()?;
     if let Ok(specs) = env::var("RUSTAR_SFX_SHORTCUTS") {
         for line in specs.lines().filter(|l| !l.trim().is_empty()) {
             if parse_sfx_shortcut(line.trim()).is_none() {
@@ -17280,19 +17382,86 @@ fn apply_sfx_options(payload: &Path) -> io::Result<()> {
         }
     }
     let opts = SfxOptions::from_env();
+    if let Some(license) = &opts.license {
+        // The brace block ends at the first line ending in
+        // '}': such a license line would truncate the
+        // license and leak the rest into the script.
+        if license
+            .replace('\r', "")
+            .lines()
+            .any(|line| line.trim_end().ends_with('}'))
+        {
+            return Err(bad(
+                "SFX license text contains a line ending in '}': the license brace block would end there and truncate the license; reword that line",
+            ));
+        }
+    }
+    if is_zip
+        && opts
+            .script_lines()
+            .iter()
+            .any(|line| line.trim() == LOCK_MARKER)
+    {
+        return Err(bad(
+            "SFX script cannot contain the ZIP lock marker line; use -k to lock the archive",
+        ));
+    }
+    let clear = env::var("RUSTAR_SFX_CLEAR").is_ok_and(|v| v == "1");
+    if !opts.any() && !clear {
+        return Ok(());
+    }
+    let base: String = match replacement_comment {
+        Some(text) => text.to_string(),
+        None => match existing_comment {
+            Some(bytes) => String::from_utf8(bytes.to_vec()).map_err(|_| {
+                bad(
+                    "existing archive comment is not valid UTF-8; merging an SFX script into it would mangle it, so the conversion is refused",
+                )
+            })?,
+            None => String::new(),
+        },
+    };
+    if is_zip {
+        let mut lines = strip_sfx_script(&base);
+        if opts.any() {
+            lines.extend(opts.script_lines());
+        }
+        let mut total = lines.join("\n").len();
+        if lock_after && !lines.iter().any(|line| line.trim() == LOCK_MARKER) {
+            total += LOCK_MARKER.len() + usize::from(total > 0);
+        }
+        if total > 0xFFFF {
+            return Err(bad(&format!(
+                "ZIP archive comment plus SFX script{} is {total} bytes; the format limit is 65535 bytes",
+                if lock_after { " and lock marker" } else { "" }
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Merge the env SFX options into a payload's comment (ZIP or
+/// RAR5), preserving any existing comment text and lock marker.
+/// No options in env = comment untouched.
+fn apply_sfx_options(payload: &Path) -> io::Result<()> {
+    validate_sfx_env_lengths()?;
+    let opts = SfxOptions::from_env();
     // RUSTAR_SFX_CLEAR: the GUI options dialog is authoritative,
     // so clearing every field strips a script already stored in
     // the payload instead of silently keeping it.
     let clear = env::var("RUSTAR_SFX_CLEAR").is_ok_and(|v| v == "1");
     if !opts.any() && !clear {
-        return Ok(());
+        // Still refuse a malformed shortcut spec or an
+        // over-long environment value, as before.
+        return sfx_script_preflight(false, None, None, false);
     }
     match detect(payload)? {
         Format::Zip => {
-            let current = {
-                let z = open_zip(payload)?;
-                String::from_utf8_lossy(z.comment()).into_owned()
-            };
+            let existing = existing_comment_bytes(payload, Format::Zip)?;
+            sfx_script_preflight(true, existing.as_deref(), None, false)?;
+            let current = existing
+                .map(|bytes| String::from_utf8(bytes).unwrap_or_default())
+                .unwrap_or_default();
             let mut lines = strip_sfx_script(&current);
             if opts.any() {
                 lines.extend(opts.script_lines());
@@ -17303,19 +17472,19 @@ fn apply_sfx_options(payload: &Path) -> io::Result<()> {
             // RAR4 has no CMT service header we can write: the
             // payload converts without a script, said out loud
             // instead of failing the whole conversion.
-            let mut sig = [0u8; 7];
-            if File::open(payload)
-                .and_then(|mut f| f.read_exact(&mut sig))
-                .is_ok()
-                && &sig == b"Rar!\x1a\x07\x00"
-            {
+            if is_rar4_file(payload) {
                 eprintln!(
                     "warning: SFX script options cannot be stored in a RAR4 payload; \
                      converting without them"
                 );
                 return Ok(());
             }
-            let current = rar_get_comment(payload)?.unwrap_or_default();
+            let existing = existing_comment_bytes(payload, Format::Rar)?;
+            sfx_script_preflight(false, existing.as_deref(), None, false)?;
+            let current = match existing {
+                Some(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+                None => rar_get_comment(payload)?.unwrap_or_default(),
+            };
             let mut lines = strip_sfx_script(&current);
             if opts.any() {
                 lines.extend(opts.script_lines());
@@ -17447,6 +17616,15 @@ fn verify_sfx_recovery(exe: &Path) -> io::Result<()> {
     let file_len = fs::metadata(exe)?.len();
     let mut len = file_len;
     for layer in trailer_layers(exe) {
+        // A signature layer fails closed: the stub has no
+        // password to verify the HMAC with, so extracting
+        // (and running Setup) would trust bytes the signature
+        // was meant to vouch for without ever checking it.
+        if let TrailerLayer::Sign(_) = layer {
+            return Err(bad(
+                "SFX archive carries a signature trailer the stub cannot verify; refusing to extract (verify and unsign it with RustRAR first)",
+            ));
+        }
         if let TrailerLayer::Recovery(_) = layer {
             match recovery_reconstruct_stream(exe, len, exe)? {
                 Some((tmp, bad_blocks)) => {
@@ -17662,6 +17840,13 @@ fn small_sfx_stub_eligible(format: Format, payload: Option<&Path>) -> bool {
     let Some(payload) = payload else {
         return false;
     };
+    // A sign/recovery trailer after the EOCD needs the full
+    // stub: the small stub locates the EOCD at the very end
+    // of file and cannot verify either trailer, so it would
+    // fail (or worse, extract unverified) on such a payload.
+    if !trailer_layers(payload).is_empty() {
+        return false;
+    }
     // An existing payload script with Shortcut=/Icon= needs
     // the full stub; the small stub ignores both.
     if let Some(eocd) = parse_zip_eocd(payload) {
@@ -17791,6 +17976,8 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     }
     let rar_payload = sfx_rar_payload();
     let format = if rar_payload { Format::Rar } else { Format::Zip };
+    // Script preflight before packing anything.
+    sfx_script_preflight(format == Format::Zip, None, None, false)?;
     let entries = collect_entries(out, inputs)?;
     let (tmp, tmp_file) =
         unique_temp_file("rustrar-sfx-payload", if rar_payload { ".rar" } else { ".zip" })?;
@@ -18012,7 +18199,12 @@ fn copy_file_prefix(path: &Path, len: u64, out: &mut dyn Write) -> io::Result<u6
 /// either order there (native RAR RR refuses to silently
 /// invalidate a signature). Fully streamed.
 pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
-    protect_inner(path, percent, false, false)
+    protect_inner(path, percent, false, false, path)
+}
+
+/// `protect` on a staged copy, reporting the real name.
+fn protect_as(path: &Path, percent: u32, display: &Path) -> io::Result<()> {
+    protect_inner(path, percent, false, false, display)
 }
 
 /// Re-apply the parity-trailer form specifically, restoring a
@@ -18020,7 +18212,13 @@ pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
 /// change the protection form (and percent) of an archive
 /// that deliberately carries the trailer.
 fn protect_trailer(path: &Path, percent: u32) -> io::Result<()> {
-    protect_inner(path, percent, true, true)
+    protect_inner(path, percent, true, true, path)
+}
+
+/// `protect_trailer` on a staged copy, reporting the real
+/// archive name the staged file will be renamed over.
+fn protect_trailer_as(path: &Path, percent: u32, display: &Path) -> io::Result<()> {
+    protect_inner(path, percent, true, true, display)
 }
 
 /// Recovery-record percent currently protecting `path`, from the
@@ -18040,6 +18238,7 @@ fn protect_inner(
     percent: u32,
     allow_locked: bool,
     force_trailer: bool,
+    display: &Path,
 ) -> io::Result<()> {
     if !(1..=1000).contains(&percent) {
         return Err(bad("percent must be 1-1000"));
@@ -18069,24 +18268,26 @@ fn protect_inner(
                 ));
             }
             // Drop trailer recovery layers first so the native
-            // block replaces them instead of stacking.
-            let layers = trailer_layers(path);
-            if let Some(inner) = layers.last() {
+            // block replaces them instead of stacking. Staged:
+            // a failed rebuild leaves the original (trailer
+            // included) byte-identical instead of truncated.
+            if !trailer_layers(path).is_empty() {
                 eprintln!("warning: existing recovery record replaced");
-                truncate_file_to(path, inner.orig_len())?;
             }
-            let outcome = rar5_service::rebuild(
-                path,
-                &rar5_service::ServicePlan {
-                    qo: None,
-                    rr: Some(Some(percent)),
-                    comment: None,
-                    lock: None,
-                },
-            )?;
+            let outcome = staged_trailer_edit(path, "adding a recovery record", |staged, _| {
+                rar5_service::rebuild(
+                    staged,
+                    &rar5_service::ServicePlan {
+                        qo: None,
+                        rr: Some(Some(percent)),
+                        comment: None,
+                        lock: None,
+                    },
+                )
+            })?;
             println!(
                 "recovery record added to {}: {percent}% (native RAR5 RR, {} bytes protecting {} bytes)",
-                path.display(),
+                display.display(),
                 outcome.rr_data_len,
                 outcome.protected_len
             );
@@ -18095,7 +18296,7 @@ fn protect_inner(
         if !force_trailer {
             eprintln!(
                 "warning: {} is not plain-header single-volume RAR5; using the RustRAR parity trailer instead of a native RR block",
-                path.display()
+                display.display()
             );
         }
     }
@@ -18210,7 +18411,7 @@ fn protect_inner(
     let overhead = result?;
     println!(
         "recovery record added to {}: {percent}% parity, {num_parity} parity blocks of {block_size} bytes, {overhead} bytes overhead",
-        path.display()
+        display.display()
     );
     Ok(())
 }
@@ -18273,7 +18474,7 @@ fn sign_orig_len_at(path: &Path, len: u64) -> Option<u64> {
         return None;
     }
     let orig_len = u64::from_le_bytes(footer[16..24].try_into().ok()?);
-    if orig_len == 0 || orig_len + SIGN_FOOTER as u64 != len {
+    if orig_len == 0 || orig_len.checked_add(SIGN_FOOTER as u64) != Some(len) {
         return None;
     }
     Some(orig_len)
@@ -18301,15 +18502,31 @@ impl TrailerLayer {
 /// (and vice versa), which let edits invalidate or silently
 /// drop the hidden layer.
 fn trailer_layers(path: &Path) -> Vec<TrailerLayer> {
+    match fs::metadata(path) {
+        Ok(meta) => trailer_layers_at(path, meta.len()),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Trailer stack ending at `len`, outermost first, with no
+/// depth cap: each accepted layer strictly shrinks `len`
+/// (a signature footer is 56 bytes, a recovery trailer is
+/// larger), so the walk terminates on its own. A cap here
+/// made deep stacks read as a shorter archive to one caller
+/// and as signed/protected to another.
+fn trailer_layers_at(path: &Path, mut len: u64) -> Vec<TrailerLayer> {
     let mut layers = Vec::new();
-    let Ok(mut len) = fs::metadata(path).map(|m| m.len()) else {
-        return layers;
-    };
-    for _ in 0..8 {
+    loop {
         if let Some(orig) = sign_orig_len_at(path, len) {
+            if orig >= len {
+                break;
+            }
             layers.push(TrailerLayer::Sign(orig));
             len = orig;
         } else if let Some(info) = recovery_info_at(path, len) {
+            if info.orig_len >= len {
+                break;
+            }
             layers.push(TrailerLayer::Recovery(info));
             len = info.orig_len;
         } else {
@@ -18353,12 +18570,47 @@ fn truncate_file_to(path: &Path, len: u64) -> io::Result<()> {
     rename_preserving_mode(&tmp, path)
 }
 
-/// Prepare an in-place edit that shifts archive bytes: a
-/// signature anywhere in the trailer stack refuses (the edit
-/// would invalidate it), recovery layers are stripped and
-/// their percent returned so the caller re-protects the edited
-/// bytes instead of shipping stale parity.
-fn strip_trailers_for_edit(path: &Path, what: &str) -> io::Result<Option<u32>> {
+/// Staged sibling for an in-place edit, keeping the archive
+/// extension so format dispatch by name behaves exactly as it
+/// does on the real file.
+fn staged_edit_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for _ in 0..100 {
+        let cand = parent.join(format!(".{stem}.rustrar-edit-{}{ext}", unique_suffix()));
+        match create_private_file(&cand) {
+            Ok(f) => return Ok((cand, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(bad("cannot create a unique temporary file"))
+}
+
+/// Run an edit that shifts archive bytes on a staged copy:
+/// a signature anywhere in the trailer stack refuses (the
+/// edit would invalidate it), recovery layers are stripped
+/// from the staged copy before the edit runs, and the edited
+/// staged bytes are renamed over `path` only after the whole
+/// edit (including any re-protection the closure performs)
+/// succeeds. A failure at any point leaves `path`
+/// byte-identical; stripping the trailer in place first used
+/// to lose it whenever the edit then failed. The closure
+/// receives the staged path and the strongest stripped
+/// recovery percent.
+fn staged_trailer_edit<T>(
+    path: &Path,
+    what: &str,
+    edit: impl FnOnce(&Path, Option<u32>) -> io::Result<T>,
+) -> io::Result<T> {
     let layers = trailer_layers(path);
     if layers
         .iter()
@@ -18376,10 +18628,42 @@ fn strip_trailers_for_edit(path: &Path, what: &str) -> io::Result<Option<u32>> {
         })
         .max()
         .filter(|&pct| pct > 0);
-    if let Some(inner) = layers.last() {
-        truncate_file_to(path, inner.orig_len())?;
+    let file_len = fs::metadata(path)?.len();
+    let inner_len = layers.last().map_or(file_len, |layer| layer.orig_len());
+    let (staged, staged_file) = staged_edit_file(path)?;
+    let result = (|| -> io::Result<T> {
+        {
+            let mut out = io::BufWriter::new(staged_file);
+            copy_file_prefix(path, inner_len, &mut out)?;
+            out.flush()?;
+        }
+        let value = edit(&staged, percent)?;
+        rename_preserving_mode(&staged, path)?;
+        Ok(value)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
     }
-    Ok(percent)
+    result
+}
+
+/// `staged_trailer_edit` for edits that keep the archive's
+/// recovery protection: the stripped percent is re-applied
+/// as a parity trailer over the edited staged bytes before
+/// the rename, so a re-protection failure also leaves the
+/// original byte-identical.
+fn staged_trailer_preserved_edit<T>(
+    path: &Path,
+    what: &str,
+    edit: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    staged_trailer_edit(path, what, |staged, percent| {
+        let value = edit(staged)?;
+        if let Some(pct) = percent {
+            protect_trailer_as(staged, pct, path)?;
+        }
+        Ok(value)
+    })
 }
 
 /// If the first `effective_len` bytes of `src` carry a recovery
@@ -20500,29 +20784,23 @@ pub fn lock_archive(path: &Path, lock: bool) -> io::Result<()> {
         _ => return Err(bad("lock only supports ZIP and RAR archives")),
     }
     ensure_not_sfx(path, "lock")?;
-    let percent = strip_trailers_for_edit(
+    staged_trailer_preserved_edit(
         path,
         if lock { "locking" } else { "unlocking" },
-    )?;
-    let result = lock_archive_inner(path, lock);
-    if result.is_ok() {
-        if let Some(pct) = percent {
-            protect_trailer(path, pct)?;
-        }
-    }
-    result
+        |staged| lock_archive_inner(staged, lock, path),
+    )
 }
 
 /// Lock/unlock a ZIP: marker line in the archive comment; delete, rename,
 /// update and comment changes refuse locked archives.
-fn lock_archive_inner(path: &Path, lock: bool) -> io::Result<()> {
+fn lock_archive_inner(path: &Path, lock: bool, display: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return Err(bad("lock supports a single archive file, not volumes"));
     }
     ensure_not_sfx(path, if lock { "lock" } else { "unlock" })?;
     match detect(path)? {
         Format::Zip => {}
-        Format::Rar => return rar_set_locked(path, lock),
+        Format::Rar => return rar_set_locked(path, lock, display),
         _ => return Err(bad("lock only supports ZIP and RAR archives")),
     }
     // Work on the raw comment bytes so a non-UTF-8 comment
@@ -20534,11 +20812,11 @@ fn lock_archive_inner(path: &Path, lock: bool) -> io::Result<()> {
         .lines()
         .any(|l| l.trim() == LOCK_MARKER);
     if lock && already {
-        println!("{} is already locked", path.display());
+        println!("{} is already locked", display.display());
         return Ok(());
     }
     if !lock && !already {
-        println!("{} is not locked", path.display());
+        println!("{} is not locked", display.display());
         return Ok(());
     }
     let new_comment: Vec<u8> = if lock {
@@ -20579,7 +20857,7 @@ fn lock_archive_inner(path: &Path, lock: bool) -> io::Result<()> {
         out
     };
     set_zip_comment_bytes(path, &new_comment)?;
-    println!("{} {}", if lock { "locked" } else { "unlocked" }, path.display());
+    println!("{} {}", if lock { "locked" } else { "unlocked" }, display.display());
     Ok(())
 }
 
@@ -21524,6 +21802,10 @@ fn append_rar_repack_gated(
     inputs: &[String],
     gate: Option<bool>,
 ) -> io::Result<()> {
+    // Repacking an SFX payload rebuilds it at offset 0 and
+    // silently strips the stub (solid/encrypted/volume RAR
+    // appends all route here).
+    ensure_not_sfx(archive, "update")?;
     let mut entries = collect_entries(archive, inputs)?;
     let mut stale: Vec<String> = Vec::new();
     if let Some(freshen_only) = gate {
@@ -22478,6 +22760,9 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     if detect(path)? != Format::Zip {
         return Err(bad("sign supports ZIP archives"));
     }
+    // Signing an SFX would append a trailer the stub cannot
+    // verify (it has no password) and then refuse to run.
+    ensure_not_sfx(path, "sign")?;
     ensure_unlocked(path)?;
     let file_len = fs::metadata(path)?.len();
     // Re-signing replaces only an outermost signature. A
@@ -22527,50 +22812,68 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn verify_archive(path: &Path) -> io::Result<()> {
-    let pw = password().ok_or_else(|| bad("verify needs a password: -p<password>"))?;
-    // Locate the signature in a possible trailer stack (either
-    // order), reading only footers; HMAC itself is streamed.
-    let file_len = fs::metadata(path)?.len();
-    let mut len = file_len;
-    let mut found: Option<(u64, [u8; 32])> = None;
-    for _ in 0..4 {
-        if len >= SIGN_FOOTER as u64 {
+/// Outermost signature layer in the trailer stack, however
+/// deep: (covered length, stored MAC, layer index). The
+/// shared uncapped walk keeps this in agreement with the
+/// effective-length readers.
+fn sign_layer(path: &Path) -> io::Result<Option<(u64, [u8; 32], usize)>> {
+    for (index, layer) in trailer_layers(path).iter().enumerate() {
+        if let TrailerLayer::Sign(orig) = layer {
+            let mut mac = [0u8; 32];
             let mut f = File::open(path)?;
-            f.seek(SeekFrom::Start(len - SIGN_FOOTER as u64))?;
-            let mut footer = vec![0u8; SIGN_FOOTER];
-            f.read_exact(&mut footer)?;
-            // Check the footer manually against the stack position.
-            if &footer[..16] == SIGN_MAGIC {
-                let orig = u64::from_le_bytes(footer[16..24].try_into().unwrap());
-                if orig > 0 && orig + SIGN_FOOTER as u64 == len {
-                    let mut mac = [0u8; 32];
-                    mac.copy_from_slice(&footer[24..56]);
-                    found = Some((orig, mac));
-                    break;
-                }
-            }
+            read_exact_at(&mut f, orig + 24, &mut mac)?;
+            return Ok(Some((*orig, mac, index)));
         }
-        // Strip one recovery trailer (only that layer) and look again.
-        let Some(info) = recovery_info_at(path, len) else {
-            break;
-        };
-        len = info.orig_len;
     }
-    let (orig_len, expected) = found
+    Ok(None)
+}
+
+/// Verify the outermost signature against `pw`; returns the
+/// covered length and layer index.
+fn check_signature(path: &Path, pw: &str) -> io::Result<(u64, usize)> {
+    let (orig_len, expected, index) = sign_layer(path)?
         .ok_or_else(|| bad("no RustRAR signature trailer found (not signed, or truncated)"))?;
-    let actual = hmac_sha256_file(&derive_sign_key(&pw), path, orig_len)?;
+    let actual = hmac_sha256_file(&derive_sign_key(pw), path, orig_len)?;
     // constant-time compare
     let mut diff = 0u8;
     for i in 0..32 {
         diff |= actual[i] ^ expected[i];
     }
     if diff != 0 {
-        return Err(bad(
+        return Err(bad_password(
             "SIGNATURE MISMATCH: archive was modified after signing, or wrong password",
         ));
     }
+    Ok((orig_len, index))
+}
+
+pub fn verify_archive(path: &Path) -> io::Result<()> {
+    let pw = password().ok_or_else(|| bad("verify needs a password: -p<password>"))?;
+    check_signature(path, &pw)?;
     println!("{}: signature OK (authentic, unmodified)", path.display());
+    Ok(())
+}
+
+/// Remove the signature trailer. The password must verify
+/// first, so a signature cannot be stripped by someone who
+/// could not have made it; only an outermost signature can
+/// be removed (a signature under a recovery record needs
+/// the record removed first, like re-signing).
+pub fn unsign_archive(path: &Path) -> io::Result<()> {
+    let pw = password().ok_or_else(|| bad("unsign needs a password: -p<password>"))?;
+    if detect(path)? != Format::Zip {
+        return Err(bad("unsign supports ZIP archives"));
+    }
+    ensure_not_sfx(path, "unsign")?;
+    ensure_unlocked(path)?;
+    let (orig_len, index) = check_signature(path, &pw)?;
+    if index != 0 {
+        return Err(bad(
+            "signature is under a recovery trailer; remove the recovery record first, then unsign",
+        ));
+    }
+    truncate_file_to(path, orig_len)?;
+    println!("signature removed from {}", path.display());
     Ok(())
 }
 
@@ -24112,6 +24415,13 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
         }
         return create_archive(archive, inputs);
     }
+    // Updating an SFX payload in place would rebuild it at
+    // offset 0 and silently strip the stub. An explicit
+    // -af<format> recreate below is the deliberate exception:
+    // it replaces the whole file with a fresh archive.
+    if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+        ensure_not_sfx(archive, "update")?;
+    }
     ensure_unlocked(archive)?;
     if is_volume_set(archive) {
         return Err(bad("cannot update a volume set in place; reassemble it first"));
@@ -24524,20 +24834,20 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
             // Strip trailer recovery layers before the rebuild:
             // rr0 removes both forms, and rebuilding first
             // would shift the trailer to a stale offset whose
-            // footer then truncates the archive.
-            let layers = trailer_layers(path);
-            if let Some(inner) = layers.last() {
-                truncate_file_to(path, inner.orig_len())?;
-            }
-            rar5_service::rebuild(
-                path,
-                &rar5_service::ServicePlan {
-                    qo: None,
-                    rr: Some(None),
-                    comment: None,
-                    lock: None,
-                },
-            )?;
+            // footer then truncates the archive. Staged, so a
+            // failed rebuild keeps both records.
+            staged_trailer_edit(path, "removing the recovery record", |staged, _| {
+                rar5_service::rebuild(
+                    staged,
+                    &rar5_service::ServicePlan {
+                        qo: None,
+                        rr: Some(None),
+                        comment: None,
+                        lock: None,
+                    },
+                )?;
+                Ok(())
+            })?;
             removed_native = true;
             println!("recovery record removed from {}", path.display());
             return Ok(());
@@ -25450,13 +25760,44 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
     if want_sfx && !matches!(detect(archive)?, Format::Zip | Format::Rar) {
         return Err(bad("s conversion is only supported for ZIP and RAR archives (the built-in stub extracts a ZIP or RAR payload)"));
     }
-    if want_sfx
-        && format == Format::Zip
-        && want_rr.as_deref().is_some_and(|pct| pct != "0")
-    {
-        return Err(bad(
-            "-rr recovery record cannot be combined with -sfx for ZIP archives (the trailer cannot survive conversion); use a RAR payload",
-        ));
+    if want_sfx && want_rr.as_deref().is_some_and(|pct| pct != "0") {
+        // Trailer-form recovery (ZIP, RAR4, header-encrypted)
+        // cannot survive the conversion; refuse before the
+        // snapshot/mutation sequence instead of half-applying
+        // and restoring. Plain-header RAR5 native RR converts.
+        if format == Format::Zip {
+            return Err(bad(
+                "-rr recovery record cannot be combined with -sfx for ZIP archives (the trailer cannot survive conversion); use a RAR payload",
+            ));
+        }
+        if header_encrypt()
+            || rar5_service::service_info(archive).header_encrypted
+        {
+            return Err(bad(
+                "-rr recovery record cannot be combined with -sfx for a header-encrypted archive (the record would be a trailer the conversion cannot carry); remove header encryption first",
+            ));
+        }
+        if is_rar4_file(archive) {
+            return Err(bad(
+                "-rr recovery record cannot be combined with -sfx for a RAR4 archive (the record would be a trailer the conversion cannot carry); convert to RAR5 first",
+            ));
+        }
+    }
+    if want_sfx && !is_rar4_file(archive) {
+        // Script merge preflight against the comment the
+        // conversion will actually see (replacement comment
+        // and lock marker included), before any mutation.
+        let existing = if comment_text.is_none() && sfx_script_merge_pending() {
+            existing_comment_bytes(archive, format)?
+        } else {
+            None
+        };
+        sfx_script_preflight(
+            format == Format::Zip,
+            existing.as_deref(),
+            comment_text.as_deref(),
+            want_lock,
+        )?;
     }
     if want_lock {
         let service = rar5_service::service_info(archive);
@@ -25604,20 +25945,18 @@ fn ch_apply(
                 }
             }
         } else {
-            let percent =
-                strip_trailers_for_edit(archive, "changing quick-open")?;
-            rar5_service::rebuild(
-                archive,
-                &rar5_service::ServicePlan {
-                    qo: Some(qo == "1"),
-                    rr: None,
-                    comment: None,
-                    lock: None,
-                },
-            )?;
-            if let Some(pct) = percent {
-                protect_trailer(archive, pct)?;
-            }
+            staged_trailer_preserved_edit(archive, "changing quick-open", |staged| {
+                rar5_service::rebuild(
+                    staged,
+                    &rar5_service::ServicePlan {
+                        qo: Some(qo == "1"),
+                        rr: None,
+                        comment: None,
+                        lock: None,
+                    },
+                )?;
+                Ok(())
+            })?;
         }
         println!(
             "quick-open information {} {}",
@@ -25700,14 +26039,9 @@ fn set_comment_dispatch(path: &Path, text: &str) -> io::Result<()> {
             }
             ensure_unlocked(path)?;
             validate_zip_user_comment(text, false)?;
-            let percent = strip_trailers_for_edit(path, "setting a comment")?;
-            let result = set_zip_comment(path, text);
-            if result.is_ok() {
-                if let Some(pct) = percent {
-                    protect_trailer(path, pct)?;
-                }
-            }
-            result
+            staged_trailer_preserved_edit(path, "setting a comment", |staged| {
+                set_zip_comment(staged, text)
+            })
         }
         Format::Rar => {
             // The comment of an SFX payload is its script, and
@@ -26503,17 +26837,12 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
             "setting a comment on a RAR4 archive is not supported (only RAR5)",
         ));
     }
-    let percent = strip_trailers_for_edit(path, "setting a comment")?;
-    let result = rar_set_comment_inner(path, text);
-    if result.is_ok() {
-        if let Some(pct) = percent {
-            protect_trailer(path, pct)?;
-        }
-    }
-    result
+    staged_trailer_preserved_edit(path, "setting a comment", |staged| {
+        rar_set_comment_inner(staged, text, path)
+    })
 }
 
-fn rar_set_comment_inner(path: &Path, text: &str) -> io::Result<()> {
+fn rar_set_comment_inner(path: &Path, text: &str, display: &Path) -> io::Result<()> {
     let mut sig = [0u8; 8];
     if File::open(path).and_then(|mut f| f.read_exact(&mut sig)).is_ok()
         && &sig[..7] == b"Rar!\x1a\x07\x00"
@@ -26579,7 +26908,7 @@ fn rar_set_comment_inner(path: &Path, text: &str) -> io::Result<()> {
             Ok(rr_percent) => {
                 rename_preserving_mode(&tmp, path)?;
                 if let Some(pct) = rr_percent {
-                    protect(path, pct)?;
+                    protect_as(path, pct, display)?;
                 }
                 Ok(())
             }
@@ -26741,7 +27070,7 @@ fn rar_is_locked(path: &Path) -> bool {
 /// Lock/unlock RAR5 by toggling the main-header archive-flags bit and
 /// recomputing that header's CRC. The flags vint is rewritten in place
 /// when its encoded length does not change (the common case).
-fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
+fn rar_set_locked(path: &Path, lock: bool, display: &Path) -> io::Result<()> {
     // Read only the main-header prefix; the rest is streamed.
     let file_len = fs::metadata(path)?.len();
     let mut data = vec![0u8; 65536usize.min(file_len as usize)];
@@ -26754,7 +27083,7 @@ fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
     }
     let already = rar_is_locked(path);
     if lock == already {
-        println!("{} is {}locked", path.display(), if already { "already " } else { "not " });
+        println!("{} is {}locked", display.display(), if already { "already " } else { "not " });
         return Ok(());
     }
     // Toggling the main-header lock bit in place would change
@@ -26771,7 +27100,7 @@ fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
                 lock: Some(lock),
             },
         )?;
-        println!("{} {}", if lock { "locked" } else { "unlocked" }, path.display());
+        println!("{} {}", if lock { "locked" } else { "unlocked" }, display.display());
         return Ok(());
     }
     let mut p = 8 + 4;
@@ -26821,7 +27150,7 @@ fn rar_set_locked(path: &Path, lock: bool) -> io::Result<()> {
         return Err(e);
     }
     rename_preserving_mode(&tmp, path)?;
-    println!("{} {}", if lock { "locked" } else { "unlocked" }, path.display());
+    println!("{} {}", if lock { "locked" } else { "unlocked" }, display.display());
     Ok(())
 }
 
@@ -26865,6 +27194,21 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         && fs::canonicalize(&out).ok() == fs::canonicalize(&exe).ok()
     {
         return Err(bad("refusing to overwrite the running executable"));
+    }
+    // Script merge preflight before the source comment is
+    // touched (RAR4 payloads convert without a script).
+    if !is_rar4_file(archive) {
+        let existing = if sfx_script_merge_pending() {
+            existing_comment_bytes(archive, format)?
+        } else {
+            None
+        };
+        sfx_script_preflight(
+            format == Format::Zip,
+            existing.as_deref(),
+            None,
+            false,
+        )?;
     }
     // Stub (and its icon replacement) first: if that fails, the
     // source archive's comment has not been touched yet.
@@ -26923,11 +27267,8 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
         return Err(bad("s- conversion does not support volumes"));
     }
     // Stripping must not silently drop a signature/recovery
-    // trailer appended after the payload.
-    let raw_len = fs::metadata(path)?.len();
-    if sign_orig_len_at(path, raw_len).is_some()
-        || recovery_info_at(path, raw_len).is_some()
-    {
+    // trailer appended after the payload, at any stack depth.
+    if !trailer_layers(path).is_empty() {
         return Err(bad(
             "SFX archive carries a signature or recovery trailer; remove it before s- conversion",
         ));
@@ -33665,6 +34006,252 @@ mod tests {
         assert!(rar5_service::service_info(&arc).header_encrypted);
         test(&arc).unwrap();
         set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfx_trailer_sign_script_safety_batch() {
+        let dir = unique_temp_dir("rustrar-sfx-trailer-batch").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        fs::write(&b, vec![b'B'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        let b_in = b.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_RR", "RUSTAR_SFX", "RUSTAR_HP", "RUSTAR_LOCK", "RUSTAR_QO",
+            "RUSTAR_AF", "RUSTAR_FORCE", "RUSTAR_CLI_ADD", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_AS", "RUSTAR_SFX_TITLE", "RUSTAR_SFX_LICENSE",
+            "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON", "RUSTAR_SFX_CLEAR",
+            "RUSTAR_COMMENT_TEXT", "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+
+        // rr+sfx refuses before building for ZIP, new HP,
+        // existing HP, and RAR4, in validate and in ch.
+        env::set_var("RUSTAR_RR", "5");
+        env::set_var("RUSTAR_SFX", "1");
+        assert!(validate_create_switches(&dir.join("new.zip")).is_err());
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("pw".to_string()));
+        let err = validate_create_switches(&dir.join("new.rar")).unwrap_err();
+        env::remove_var("RUSTAR_HP");
+        assert!(err.to_string().contains("-hp"), "{err}");
+        let hp = dir.join("hp.rar");
+        env::set_var("RUSTAR_HP", "1");
+        env::remove_var("RUSTAR_RR");
+        env::remove_var("RUSTAR_SFX");
+        create_archive(&hp, &[a_in.clone()]).unwrap();
+        env::remove_var("RUSTAR_HP");
+        let hp_bytes = fs::read(&hp).unwrap();
+        env::set_var("RUSTAR_RR", "5");
+        env::set_var("RUSTAR_SFX", "1");
+        let err = validate_create_switches(&hp).unwrap_err();
+        assert!(err.to_string().contains("header-encrypted"), "{err}");
+        let err = ch_cmd(&[
+            "ch".into(),
+            hp.to_string_lossy().into_owned(),
+            "-rr5".into(),
+            "-sfx".into(),
+        ])
+        .unwrap_err();
+        env::remove_var("RUSTAR_RR");
+        env::remove_var("RUSTAR_SFX");
+        assert!(err.to_string().contains("header-encrypted"), "{err}");
+        assert_eq!(fs::read(&hp).unwrap(), hp_bytes);
+        let rar4 = dir.join("old.rar");
+        let mut rar4_bytes = b"Rar!\x1a\x07\x00".to_vec();
+        rar4_bytes.extend_from_slice(&[0u8; 64]);
+        fs::write(&rar4, &rar4_bytes).unwrap();
+        env::set_var("RUSTAR_RR", "5");
+        env::set_var("RUSTAR_SFX", "1");
+        let err = validate_create_switches(&rar4).unwrap_err();
+        assert!(err.to_string().contains("RAR4"), "{err}");
+        let err = ch_cmd(&[
+            "ch".into(),
+            rar4.to_string_lossy().into_owned(),
+            "-rr5".into(),
+            "-sfx".into(),
+        ])
+        .unwrap_err();
+        env::remove_var("RUSTAR_RR");
+        env::remove_var("RUSTAR_SFX");
+        assert!(err.to_string().contains("RAR4"), "{err}");
+        assert_eq!(fs::read(&rar4).unwrap(), rar4_bytes);
+        set_password(None);
+
+        // Add/update onto an SFX RAR refuses on every route;
+        // a force recreate replaces it deliberately.
+        let plain_rar = dir.join("plain.rar");
+        create_archive(&plain_rar, &[a_in.clone()]).unwrap();
+        let sfx_rar = dir.join("sfx.rar");
+        let mut sfx_bytes = b"MZ-stub-padding".to_vec();
+        sfx_bytes.extend_from_slice(&fs::read(&plain_rar).unwrap());
+        fs::write(&sfx_rar, &sfx_bytes).unwrap();
+        assert!(update_archive(&sfx_rar, &[b_in.clone()], false).is_err());
+        assert_eq!(fs::read(&sfx_rar).unwrap(), sfx_bytes);
+        assert!(append_rar_repack_gated(&sfx_rar, &[b_in.clone()], None).is_err());
+        assert_eq!(fs::read(&sfx_rar).unwrap(), sfx_bytes);
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&sfx_rar, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&sfx_rar).unwrap(), sfx_bytes);
+        env::set_var("RUSTAR_FORCE", "1");
+        let recreated = create_archive_inner(&sfx_rar, &[b_in.clone()]);
+        env::remove_var("RUSTAR_FORCE");
+        recreated.unwrap();
+        assert_eq!(rar_offset(&sfx_rar), Some(0));
+
+        // Staged trailer edits: failure is byte-identical,
+        // trailer included (lock overflow, HP encrypt with
+        // no password, and the helper itself).
+        let zip = dir.join("arc.zip");
+        create_archive(&zip, &[a_in.clone()]).unwrap();
+        set_zip_comment(&zip, &"x".repeat(65530)).unwrap();
+        protect(&zip, 10).unwrap();
+        let zip_bytes = fs::read(&zip).unwrap();
+        assert!(lock_archive(&zip, true).is_err());
+        assert_eq!(fs::read(&zip).unwrap(), zip_bytes);
+        let rar = dir.join("arc.rar");
+        create_archive(&rar, &[a_in.clone()]).unwrap();
+        protect_trailer(&rar, 10).unwrap();
+        let rar_bytes = fs::read(&rar).unwrap();
+        env::set_var("RUSTAR_HP", "1");
+        let refused = encrypt_rar5_headers(&rar);
+        env::remove_var("RUSTAR_HP");
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&rar).unwrap(), rar_bytes);
+        assert!(
+            staged_trailer_preserved_edit(&rar, "test edit", |_| {
+                Err::<(), _>(bad("boom"))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&rar).unwrap(), rar_bytes);
+
+        // Deep trailer stacks: one uncapped walk for the
+        // effective length, verify, s- conversion, decrypt.
+        let deep = dir.join("deep.zip");
+        create_archive(&deep, &[a_in.clone()]).unwrap();
+        let deep_orig = fs::read(&deep).unwrap();
+        let mut deep_bytes = deep_orig.clone();
+        for _ in 0..12 {
+            let orig = deep_bytes.len() as u64;
+            deep_bytes.extend_from_slice(SIGN_MAGIC);
+            deep_bytes.extend_from_slice(&orig.to_le_bytes());
+            deep_bytes.extend_from_slice(&[0u8; 32]);
+        }
+        fs::write(&deep, &deep_bytes).unwrap();
+        assert_eq!(trailer_layers(&deep).len(), 12);
+        assert_eq!(
+            effective_zip_len(&deep, deep_bytes.len() as u64),
+            deep_orig.len() as u64
+        );
+        assert!(parse_zip_eocd(&deep).is_some());
+        set_password(Some("pw".to_string()));
+        let err = verify_archive(&deep).unwrap_err();
+        assert!(err.to_string().contains("SIGNATURE MISMATCH"), "{err}");
+        let hp_deep = dir.join("hpdeep.rar");
+        let mut hp_deep_bytes = hp_bytes.clone();
+        for _ in 0..10 {
+            let orig = hp_deep_bytes.len() as u64;
+            hp_deep_bytes.extend_from_slice(SIGN_MAGIC);
+            hp_deep_bytes.extend_from_slice(&orig.to_le_bytes());
+            hp_deep_bytes.extend_from_slice(&[0u8; 32]);
+        }
+        fs::write(&hp_deep, &hp_deep_bytes).unwrap();
+        let (tmp, tmp_file) = sibling_temp_file(&hp_deep).unwrap();
+        let decrypted = decrypt_rar5_headers(&hp_deep, tmp_file);
+        let _ = fs::remove_file(&tmp);
+        assert!(matches!(decrypted, Ok(_)), "{decrypted:?}");
+
+        // Sign refuses SFX; unsign verifies first and only
+        // removes an outermost signature; the stub fails
+        // closed on a sign layer; a trailer payload is not
+        // small-stub eligible.
+        let zip2 = dir.join("arc2.zip");
+        create_archive(&zip2, &[a_in.clone()]).unwrap();
+        let zip2_orig = fs::read(&zip2).unwrap();
+        assert!(small_sfx_stub_eligible(Format::Zip, Some(&zip2)));
+        let sfx_zip = dir.join("sfxzip.zip");
+        let mut sfx_zip_bytes = b"MZ-stub-padding".to_vec();
+        sfx_zip_bytes.extend_from_slice(&zip2_orig);
+        fs::write(&sfx_zip, &sfx_zip_bytes).unwrap();
+        assert!(sign_archive(&sfx_zip).is_err());
+        assert_eq!(fs::read(&sfx_zip).unwrap(), sfx_zip_bytes);
+        sign_archive(&zip2).unwrap();
+        assert!(!small_sfx_stub_eligible(Format::Zip, Some(&zip2)));
+        let signed_bytes = fs::read(&zip2).unwrap();
+        set_password(Some("wrong".to_string()));
+        let err = unsign_archive(&zip2).unwrap_err();
+        assert_eq!(exit_code_for(&err), 11);
+        assert_eq!(fs::read(&zip2).unwrap(), signed_bytes);
+        set_password(Some("pw".to_string()));
+        unsign_archive(&zip2).unwrap();
+        assert_eq!(fs::read(&zip2).unwrap(), zip2_orig);
+        assert!(unsign_archive(&zip2).is_err());
+        let exe = dir.join("signed.exe");
+        let mut exe_bytes = b"MZ-stub-padding".to_vec();
+        exe_bytes.extend_from_slice(&signed_bytes);
+        fs::write(&exe, &exe_bytes).unwrap();
+        let err = verify_sfx_recovery(&exe).unwrap_err();
+        assert!(err.to_string().contains("signature"), "{err}");
+        assert!(convert_from_sfx(&exe).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
+        set_password(None);
+
+        // SFX script preflight: license brace line, lock
+        // marker line, non-UTF-8 existing comment, merged
+        // length with existing comment + lock, env length.
+        env::set_var("RUSTAR_SFX_LICENSE", "ok\n}\nmore");
+        let err = sfx_script_preflight(true, None, None, false).unwrap_err();
+        env::remove_var("RUSTAR_SFX_LICENSE");
+        assert!(err.to_string().contains("license"), "{err}");
+        env::set_var("RUSTAR_SFX_LICENSE", LOCK_MARKER);
+        let refused = sfx_script_preflight(true, None, None, false);
+        let allowed_rar = sfx_script_preflight(false, None, None, false);
+        env::remove_var("RUSTAR_SFX_LICENSE");
+        assert!(refused.is_err());
+        assert!(allowed_rar.is_ok());
+        env::set_var("RUSTAR_SFX_TITLE", "App");
+        let err = sfx_script_preflight(true, Some(&[0xff, 0xfe]), None, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+        let existing = vec![b'x'; 65500];
+        assert!(sfx_script_preflight(true, Some(&existing), None, false).is_ok());
+        assert!(sfx_script_preflight(true, Some(&existing), None, true).is_err());
+        env::remove_var("RUSTAR_SFX_TITLE");
+        env::set_var("RUSTAR_SFX_LICENSE", "x".repeat(33000));
+        let refused = sfx_script_preflight(false, None, None, false);
+        env::remove_var("RUSTAR_SFX_LICENSE");
+        assert!(refused.is_err());
+        assert!(set_sfx_env_var("RUSTAR_SFX_LICENSE", &"x".repeat(33000)).is_err());
+        env::remove_var("RUSTAR_SFX_LICENSE");
+        // Merged length refuses in validate, before building,
+        // counting the existing comment and the lock marker.
+        let zip3 = dir.join("arc3.zip");
+        create_archive(&zip3, &[a_in.clone()]).unwrap();
+        set_zip_comment(&zip3, &"x".repeat(65500)).unwrap();
+        env::set_var("RUSTAR_SFX", "1");
+        env::set_var("RUSTAR_LOCK", "1");
+        env::set_var("RUSTAR_SFX_TITLE", "App");
+        let refused = validate_create_switches(&zip3);
+        env::remove_var("RUSTAR_SFX");
+        env::remove_var("RUSTAR_LOCK");
+        env::remove_var("RUSTAR_SFX_TITLE");
+        assert!(refused.is_err());
+        // Non-UTF-8 comment survives a refused script merge.
+        set_zip_comment_bytes(&zip3, &[0xff, 0xfe]).unwrap();
+        let zip3_bytes = fs::read(&zip3).unwrap();
+        env::set_var("RUSTAR_SFX_TITLE", "App");
+        let refused = apply_sfx_options(&zip3);
+        env::remove_var("RUSTAR_SFX_TITLE");
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&zip3).unwrap(), zip3_bytes);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
