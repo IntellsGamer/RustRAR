@@ -425,7 +425,7 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
             return Err(bad(
                 "SFX payload with non-UTF-8 names needs the full RustRAR to extract",
             ));
-        }
+        };
         // The entry data must sit inside the payload, before
         // the central directory, never overlapping the footer.
         if local_off >= cd_off && !(total == 0) {
