@@ -30920,12 +30920,17 @@ fn existing_rev_files(
             // with the current volumes, or a resized set leaves
             // its sequential tail behind to mix with new parity.
             let _ = &mut actual_crcs;
+            // The other format's recovery files for the same
+            // stem belong to a different set and neither block
+            // nor get cleaned up here.
             let relevant = if rar_rev {
-                rev_rar5::rev_file_info(&e.path())
-                    .is_some_and(|(rev_sizes, _)| rev_sizes.len() == sizes.len())
+                rar_format
+                    && rev_rar5::rev_file_info(&e.path())
+                        .is_some_and(|(rev_sizes, _)| rev_sizes.len() == sizes.len())
             } else {
-                parse_rev_file(&e.path())
-                    .is_some_and(|info| info.names == volume_names)
+                !rar_format
+                    && parse_rev_file(&e.path())
+                        .is_some_and(|info| info.names == volume_names)
             };
             if relevant {
                 out.push(e.path());
