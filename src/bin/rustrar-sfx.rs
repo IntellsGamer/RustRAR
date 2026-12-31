@@ -1271,7 +1271,19 @@ fn run() -> io::Result<()> {
             };
             SETUP_ATTEMPTED
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            let status = std::process::Command::new(&program_path)
+            // Setup is another program: it inherits no
+            // credential environment.
+            let mut setup_cmd = std::process::Command::new(&program_path);
+            for key in [
+                "RUSTAR_PASSWORD",
+                "RUSTAR_MASTER_PASSWORD",
+                "RUSTAR_NEW_MASTER_PASSWORD",
+                "RUSTAR_SAVED_PASSWORD",
+                "RARINISWITCHES",
+            ] {
+                setup_cmd.env_remove(key);
+            }
+            let status = setup_cmd
                 .args(args)
                 .current_dir(&dest)
                 .status()
