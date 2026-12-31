@@ -512,11 +512,16 @@ fn validate_volume_naming(
             if digits.len() < 2 {
                 return Err(format!("invalid volume name {name}"));
             }
-            let number = digits
+            let parsed = digits
                 .parse::<u32>()
-                .map_err(|_| format!("invalid volume name {name}"))?
-                + 2;
-            push("old naming", digits, number, markers);
+                .map_err(|_| format!("invalid volume name {name}"))?;
+            // Old naming pads to two digits and widens
+            // naturally past .r99; .r000 is a padding
+            // variant of .r00, not another volume name.
+            if digits.len() != format!("{parsed:02}").len() {
+                return Err(format!("invalid volume name {name}"));
+            }
+            push("old naming", digits, parsed + 2, markers);
         }
         Ok(())
     };
@@ -595,6 +600,23 @@ fn validate_volume_naming(
     let plain_exe = first_forms
         .iter()
         .any(|(f, present)| *present && *f == format!("{stem_l}.exe"));
+    // Two present plain files are two candidates for the
+    // first volume, whether they differ by extension
+    // (stem.rar beside stem.exe, single-volume sets
+    // included) or only by case (stem.rar beside
+    // STEM.RAR). A missing plain name in the hint is an
+    // alias for the present form, not a second candidate.
+    let present_plain: Vec<&String> = first_forms
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(f, _)| f)
+        .collect();
+    if present_plain.len() > 1 {
+        return Err(format!(
+            "duplicate first volume for {stem} ({} plain first-volume files present)",
+            present_plain.len()
+        ));
+    }
     let first_marker = markers.iter().any(|(_, n, _, _, _)| *n == 1);
     match schemes.first().copied() {
         // A plain first volume beside part2+ is the renamed
@@ -645,7 +667,41 @@ fn volume_names(
     hint: Option<&str>,
 ) -> Result<Vec<String>, String> {
     validate_volume_naming(dir, stem, data_count, hint)?;
-    let names = volume_names_inner(dir, stem, data_count, hint);
+    let generated = volume_names_inner(dir, stem, data_count, hint);
+    // Generated names carry the invoked stem's case, which
+    // may differ from the set on disk (a bare stem typed in
+    // another case). A present volume is its actual sibling
+    // name, never a case variant treated as missing and
+    // rebuilt beside the original. Two siblings matching
+    // one generated name are a duplicate volume.
+    let scan_dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let mut siblings: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(scan_dir) {
+        for e in rd.flatten() {
+            siblings.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    for name in generated {
+        let matches: Vec<&String> = siblings
+            .iter()
+            .filter(|s| s.eq_ignore_ascii_case(&name))
+            .collect();
+        match matches.len() {
+            0 => names.push(name),
+            1 => names.push(matches[0].clone()),
+            _ => {
+                return Err(format!(
+                    "duplicate volume for {stem} ({} present)",
+                    matches
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ));
+            }
+        }
+    }
     // A volume-like hint must name a volume of this set.
     if let Some(h) = hint {
         let lower = h.to_lowercase();
@@ -786,8 +842,37 @@ fn volume_names_inner(
             .collect();
     }
     if data_count == 1 {
-        // The invoked name wins when it names this stem: a
-        // missing SFX volume is rebuilt as .exe, not .rar.
+        let single = format!("{stem}.rar");
+        let part = format!("{stem}.part1.rar");
+        let exe = format!("{stem}.exe");
+        // A present form is the volume; a missing hinted
+        // form is only an alias for it, never a second
+        // volume to rebuild beside it. With nothing
+        // present, the invoked name wins: a missing SFX
+        // volume is rebuilt as .exe, not .rar.
+        if has(&single) {
+            return vec![single];
+        }
+        if has(&exe) {
+            return vec![exe];
+        }
+        if has(&part) {
+            return vec![part];
+        }
+        // A padded part1 (stem.part01.rar) is the present
+        // form under its own width.
+        for name in &siblings {
+            let lower = name.to_lowercase();
+            if let Some(digits) = lower
+                .strip_prefix(&format!("{stem_l}.part"))
+                .and_then(|rest| rest.strip_suffix(".rar").or_else(|| rest.strip_suffix(".exe")))
+                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            {
+                if digits.parse::<u32>() == Ok(1) {
+                    return vec![name.clone()];
+                }
+            }
+        }
         if let Some(h) = hint {
             let hl = h.to_lowercase();
             if hl == format!("{stem_l}.exe")
@@ -798,16 +883,7 @@ fn volume_names_inner(
                 return vec![h.to_string()];
             }
         }
-        let single = format!("{stem}.rar");
-        let part = format!("{stem}.part1.rar");
-        let exe = format!("{stem}.exe");
-        if has(&exe) && !has(&single) && !has(&part) {
-            return vec![exe];
-        }
-        if has(&single) || !has(&part) {
-            return vec![single];
-        }
-        return vec![part];
+        return vec![single];
     }
     // Width under the shared rule: part1/part10 is
     // unpadded, part01/part10 is width two. A canonical
@@ -849,25 +925,26 @@ fn volume_names_inner(
     // First-volume form: part1.exe (padded form included),
     // a renamed stem.exe / stem.rar heading partN siblings,
     // or the hinted name when the first volume is missing.
-    let first = if first_exe_present
-        || hint_l.as_deref().is_some_and(|h| {
-            h.strip_prefix(&format!("{stem_l}.part"))
-                .and_then(|rest| rest.strip_suffix(".exe"))
-                .is_some_and(|d| d.parse::<usize>() == Ok(1))
-        }) {
+    // A present plain form wins over a missing hinted
+    // plain form: the hint aliases the present first
+    // volume instead of naming a second one to rebuild.
+    let first = if first_exe_present {
         format!("{stem}.part{:0width$}.exe", 1)
-    } else if has(&format!("{stem}.exe"))
-        || hint_l.as_deref() == Some(format!("{stem_l}.exe").as_str())
-    {
+    } else if has(&format!("{stem}.exe")) {
         format!("{stem}.exe")
-    } else if (has(&format!("{stem}.rar"))
-        || hint_l.as_deref() == Some(format!("{stem_l}.rar").as_str()))
+    } else if has(&format!("{stem}.rar"))
         && (part_survivor || hint_l.is_some())
         && !first_rar_present
     {
         // Renamed first volume. With no part survivor and no
         // hint this would be ambiguous with old naming, which
         // the survivor check above already claimed.
+        format!("{stem}.rar")
+    } else if hint_l.as_deref() == Some(format!("{stem_l}.exe").as_str()) {
+        format!("{stem}.exe")
+    } else if hint_l.as_deref() == Some(format!("{stem_l}.rar").as_str())
+        && !first_rar_present
+    {
         format!("{stem}.rar")
     } else {
         format!("{stem}.part{:0width$}.rar", 1)
@@ -881,6 +958,67 @@ fn volume_names_inner(
             }
         })
         .collect()
+}
+
+/// Best survivor match among the RAR recovery sets for a
+/// stem: (volumes matching a set's recorded size and CRC,
+/// that set's volume count). None when no readable recovery
+/// volume exists or the naming cannot be validated, so a
+/// bare-stem caller can tell a set its survivors support
+/// from a stale set they do not.
+pub fn best_survivor_match(
+    dir: &Path,
+    stem: &str,
+    hint: Option<&str>,
+) -> Option<(usize, usize)> {
+    let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
+    let mut revs: Vec<RarRev> = Vec::new();
+    for entry in fs::read_dir(&scan).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        if lower.starts_with(&format!("{}.part", stem.to_lowercase()))
+            && lower.ends_with(".rev")
+        {
+            revs.push(parse_strict(&entry.path()).ok()?);
+        }
+    }
+    if revs.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<Vec<RarRev>> = Vec::new();
+    for rev in revs {
+        match groups.iter_mut().find(|g| {
+            g[0].data_count == rev.data_count
+                && g[0].rec_count == rev.rec_count
+                && g[0].sizes == rev.sizes
+                && g[0].vol_crcs == rev.vol_crcs
+                && g[0].area == rev.area
+        }) {
+            Some(group) => group.push(rev),
+            None => groups.push(vec![rev]),
+        }
+    }
+    let mut best: Option<(usize, bool, usize)> = None;
+    for group in groups {
+        let names = volume_names(dir, stem, group[0].data_count, hint).ok()?;
+        let matching = names
+            .iter()
+            .enumerate()
+            .filter(|(i, name)| {
+                let p = dir.join(name);
+                fs::metadata(&p).is_ok_and(|m| m.len() == group[0].sizes[*i])
+                    && file_crc32(&p).is_ok_and(|crc| crc == group[0].vol_crcs[*i])
+            })
+            .count();
+        let complete = (group[0].data_count..group[0].data_count + group[0].rec_count)
+            .all(|n| group.iter().any(|r| r.rec_num == n));
+        let candidate = (matching, complete, group[0].data_count);
+        if best.is_none_or(|b| candidate > b) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(matching, _, total)| (matching, total))
 }
 
 /// rc for RAR5 .rev files. Returns None when no RAR5 recovery volume
@@ -1040,7 +1178,21 @@ pub fn try_rc(dir: &Path, stem: &str, hint: Option<&str>) -> Option<io::Result<(
         }
     }
     group.dedup_by_key(|r| r.rec_num);
-    Some(reconstruct(dir, stem, group, hint))
+    // The recovery file's own stem case is the set's case;
+    // a bare stem typed in another case must not generate
+    // case-variant volume names beside the set.
+    let set_stem = group[0]
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .and_then(|name| {
+            let lower = name.to_lowercase();
+            lower
+                .rfind(".part")
+                .map(|idx| name[..idx].to_string())
+        })
+        .unwrap_or_else(|| stem.to_string());
+    Some(reconstruct(dir, &set_stem, group, hint))
 }
 
 fn reconstruct(
