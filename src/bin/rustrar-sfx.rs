@@ -816,15 +816,77 @@ impl Crc32 {
 }
 
 fn safe_join(dest: &Path, name: &str) -> Option<PathBuf> {
+    // The same component rules the full stub extracts by:
+    // a colon is a drive/ADS separator, Windows-illegal
+    // characters and reserved device names refuse, and a
+    // trailing dot or space would land on a different
+    // file than the entry names. The creator never picks
+    // this stub for such names, but a payload appended to
+    // it by hand must not extract them either.
     let mut out = dest.to_path_buf();
+    let mut any = false;
     for part in Path::new(name).components() {
         match part {
-            Component::Normal(p) => out.push(p),
+            Component::Normal(p) => {
+                let text = p.to_string_lossy();
+                if text
+                    .chars()
+                    .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+                    || text.ends_with(['.', ' '])
+                {
+                    return None;
+                }
+                let stem = text
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(['.', ' '])
+                    .to_ascii_uppercase();
+                if matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                        | "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+                        | "COM6" | "COM7" | "COM8" | "COM9" | "LPT0" | "LPT1"
+                        | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7"
+                        | "LPT8" | "LPT9"
+                ) {
+                    return None;
+                }
+                out.push(p);
+                any = true;
+            }
             Component::CurDir => {}
             _ => return None,
         }
     }
-    Some(out)
+    any.then_some(out)
+}
+
+/// True when an existing component of `target` under
+/// `dest` is a symlink resolving outside the destination
+/// (or nowhere): writing through it would extract outside
+/// the folder the user chose.
+fn symlink_escape(dest: &Path, target: &Path) -> bool {
+    let Ok(dest_canon) = fs::canonicalize(dest) else {
+        return false;
+    };
+    let Ok(rel) = target.strip_prefix(dest) else {
+        return true;
+    };
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                match fs::canonicalize(&cur) {
+                    Ok(resolved) if resolved.starts_with(&dest_canon) => {}
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
 }
 
 fn extract(
@@ -857,6 +919,14 @@ fn extract(
         }
         if safe_join(dest, &entry.name).is_none() {
             return Err(bad(&format!("unsafe path in payload: {}", entry.name)));
+        }
+        if let Some(target) = safe_join(dest, &entry.name) {
+            if symlink_escape(dest, &target) {
+                return Err(bad(&format!(
+                    "refusing to extract {} through a symlink outside the destination",
+                    entry.name
+                )));
+            }
         }
         // An entry landing on the running SFX file itself
         // is never extracted over it, whatever the
@@ -1711,17 +1781,16 @@ fn run() -> io::Result<()> {
             SETUP_ATTEMPTED
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             // Setup is another program: it inherits no
-            // credential environment.
+            // credential or operation environment. Every
+            // RUSTAR_* variable is operation state for this
+            // stub, not configuration for the child.
             let mut setup_cmd = std::process::Command::new(&program_path);
-            for key in [
-                "RUSTAR_PASSWORD",
-                "RUSTAR_MASTER_PASSWORD",
-                "RUSTAR_NEW_MASTER_PASSWORD",
-                "RUSTAR_SAVED_PASSWORD",
-                "RARINISWITCHES",
-            ] {
-                setup_cmd.env_remove(key);
+            for (key, _) in env::vars_os() {
+                if key.to_string_lossy().starts_with("RUSTAR_") {
+                    setup_cmd.env_remove(&key);
+                }
             }
+            setup_cmd.env_remove("RARINISWITCHES");
             let status = setup_cmd
                 .args(args)
                 .current_dir(&dest)
@@ -2096,5 +2165,32 @@ mod tests {
         );
         assert_eq!(safe_join(dest, "../evil"), None);
         assert_eq!(safe_join(dest, "/etc/passwd"), None);
+        // ADS colons, reserved device names and trailing
+        // dots/spaces refuse like the full stub.
+        assert_eq!(safe_join(dest, "a:b"), None);
+        assert_eq!(safe_join(dest, "CON"), None);
+        assert_eq!(safe_join(dest, "nul.txt"), None);
+        assert_eq!(safe_join(dest, "a./b.txt"), None);
+        assert_eq!(safe_join(dest, "a /b.txt"), None);
+        assert_eq!(safe_join(dest, ""), None);
+        assert!(safe_join(dest, "console.txt").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_detected() {
+        let dir = env::temp_dir().join(format!(
+            "rustrar-sfx-symlink-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let dest = dir.join("out");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("link")).unwrap();
+        assert!(symlink_escape(&dest, &dest.join("link/evil.txt")));
+        assert!(!symlink_escape(&dest, &dest.join("plain.txt")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
