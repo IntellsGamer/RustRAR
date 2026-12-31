@@ -1436,9 +1436,17 @@ mod imp {
         }
     }
 
+    /// Class identity reported by the drop handler. Only the
+    /// root CLSID is registered; the per-role CLSIDs are
+    /// deleted on registration, so reporting one of those
+    /// would hand the shell a class that no longer resolves.
+    fn drop_target_class_id() -> GUID {
+        CLSID_RUSTRAR
+    }
+
     impl IPersist_Impl for DropTarget_Impl {
         fn GetClassID(&self) -> Result<GUID> {
-            Ok(CLSID_DROP)
+            Ok(drop_target_class_id())
         }
     }
 
@@ -1654,10 +1662,61 @@ mod imp {
     }
 
     fn comment_text(raw: &[u8]) -> String {
-        // Comments are UTF-8 in RAR5/ZIP; RAR4 may be ANSI. Lossy
-        // UTF-8 keeps Explorer safe either way; cap the length.
-        let text = String::from_utf8_lossy(raw);
+        // Comments are UTF-8 in RAR5 and in ZIP entries with
+        // the UTF-8 flag; legacy RAR4/ZIP comments are in the
+        // system ANSI code page. Decoding those as lossy UTF-8
+        // turns every non-ASCII byte into a replacement
+        // character, so fall back to the ANSI code page when
+        // the bytes are not valid UTF-8. Cap the length.
+        let text = match std::str::from_utf8(raw) {
+            Ok(text) => text.to_string(),
+            Err(_) => decode_ansi(raw),
+        };
         text.chars().take(64 * 1024).collect()
+    }
+
+    /// Decode bytes in the system ANSI code page (CP_ACP),
+    /// the encoding legacy archive comments were written in.
+    fn decode_ansi(raw: &[u8]) -> String {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MultiByteToWideChar(
+                code_page: u32,
+                flags: u32,
+                src: *const u8,
+                src_len: i32,
+                dst: *mut u16,
+                dst_len: i32,
+            ) -> i32;
+        }
+        if raw.is_empty() || raw.len() > i32::MAX as usize {
+            return String::new();
+        }
+        // CP_ACP = 0. A null destination returns the wide
+        // length needed; DBCS code pages can shrink, never
+        // grow past the byte count, but ask anyway.
+        let needed = unsafe {
+            MultiByteToWideChar(0, 0, raw.as_ptr(), raw.len() as i32, std::ptr::null_mut(), 0)
+        };
+        if needed <= 0 {
+            return String::from_utf8_lossy(raw).into_owned();
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                0,
+                0,
+                raw.as_ptr(),
+                raw.len() as i32,
+                wide.as_mut_ptr(),
+                needed,
+            )
+        };
+        if written <= 0 {
+            return String::from_utf8_lossy(raw).into_owned();
+        }
+        wide.truncate(written as usize);
+        String::from_utf16_lossy(&wide)
     }
 
     fn unix_time_text(secs: u64) -> String {
@@ -2948,6 +3007,26 @@ mod imp {
         #[test]
         fn exe_path_never_empty() {
             assert!(!exe_path().as_os_str().is_empty());
+        }
+
+        #[test]
+        fn drop_target_reports_registered_class() {
+            // Registration deletes the per-role CLSIDs, so the
+            // reported class must be the registered root one.
+            assert!(drop_target_class_id() == CLSID_RUSTRAR);
+            assert!(drop_target_class_id() != CLSID_DROP);
+        }
+
+        #[test]
+        fn legacy_comment_decodes_without_replacement_chars() {
+            // Valid UTF-8 passes through unchanged.
+            assert_eq!(comment_text("caf\u{e9}".as_bytes()), "caf\u{e9}");
+            // A lone ANSI byte is not valid UTF-8; it must
+            // decode through the system code page instead of
+            // becoming U+FFFD.
+            let decoded = comment_text(&[b'c', b'a', b'f', 0xe9]);
+            assert_eq!(decoded.chars().count(), 4);
+            assert!(!decoded.contains('\u{fffd}'));
         }
     }
 }

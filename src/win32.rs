@@ -1083,6 +1083,28 @@ fn dark_msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> Option<i3
     }
     Some(choice.get())
 }
+/// Arguments for an elevation relaunch. The recorded shell
+/// action is only replayed while it still names the archive
+/// on screen; once the user has moved to a different archive,
+/// replaying the launch action would reopen (and redo) the
+/// old one elevated, so the current archive wins. With no
+/// archive open (add-style actions) the recorded action is
+/// the only description of the work and is kept.
+fn elevation_args_choice(
+    recorded: Option<Vec<String>>,
+    current_archive: Option<&str>,
+    argv: Vec<String>,
+) -> Vec<String> {
+    if let Some(current) = current_archive {
+        if let Some(recorded) = recorded {
+            if recorded.iter().skip(1).any(|a| a == current) {
+                return recorded;
+            }
+        }
+        return vec![current.to_string()];
+    }
+    recorded.unwrap_or(argv)
+}
 fn err_box(owner: HWND, text: &str) {
     log_line(&format!("Error: {text}"));
     // A privileged target folder asks for elevation instead of
@@ -1101,16 +1123,26 @@ fn err_box(owner: HWND, text: &str) {
             // Declining is remembered for this process: a batch
             // must not re-prompt for every remaining archive.
         } else {
-            let mut args: Vec<String> = crate::LAST_GUI_ACTION
+            let recorded = crate::LAST_GUI_ACTION
                 .lock()
                 .ok()
-                .and_then(|slot| slot.clone())
-                .unwrap_or_else(|| {
-                    std::env::args_os()
-                        .skip(1)
-                        .map(|a| crate::decode_raw_name(&crate::os_bytes(&a)))
-                        .collect()
-                });
+                .and_then(|slot| slot.clone());
+            let app = main_app();
+            let current_archive = if app.is_null() {
+                None
+            } else {
+                unsafe { (*app).archive.as_ref() }
+                    .map(|p| p.to_string_lossy().into_owned())
+            };
+            let argv: Vec<String> = std::env::args_os()
+                .skip(1)
+                .map(|a| crate::decode_raw_name(&crate::os_bytes(&a)))
+                .collect();
+            let mut args = elevation_args_choice(
+                recorded,
+                current_archive.as_deref(),
+                argv,
+            );
             if args.first().is_some_and(|a| a == crate::ELEVATED_RETRY_ARG) {
                 args.remove(0);
                 if args
@@ -11767,7 +11799,20 @@ fn do_rename(app: *mut App) {
             let old_name = row.info.name.clone();
             let new_worker = new_name.clone();
             let outcome = run_worker(owner, "Renaming entry", move |_cancel| {
-                let _guard = EnvGuard::new();
+                let mut guard = EnvGuard::new();
+                // A rename repacks the archive; the Add dialog's
+                // compression choices (and any carried elevated
+                // options) must not silently recompress it at a
+                // different level, method, dictionary, or name
+                // encoding. Cleared values fall back to the
+                // saved settings in the core.
+                guard.set(&[
+                    ("RUSTAR_LEVEL", None),
+                    ("RUSTAR_METHOD", None),
+                    ("RUSTAR_DICTIONARY", None),
+                    ("RUSTAR_DICT", None),
+                    ("RUSTAR_NAME_ENCODING", None),
+                ]);
                 crate::rename_entry(&archive_worker, &old_name, &new_worker)
                     .map(|()| format!("Renamed {old_name} -> {new_worker}"))
                     .map_err(|e| format!("Rename failed: {e}"))
@@ -12759,9 +12804,30 @@ fn cluster_size(path: &Path) -> u64 {
 fn info_dialog(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
+        // The prefill reads the archive through the core, whose
+        // env and password store a backgrounded operation may
+        // hold while it rewrites this archive. Refuse rather
+        // than race it or freeze the UI on the env lock, and
+        // read under the guard so the values are one snapshot.
+        if env_op_active() {
+            err_box(
+                (*app).hwnd,
+                "An operation is running; wait for it to finish before showing archive information.",
+            );
+            return;
+        }
         let entries = (*app).entries.clone();
         let selected = (*app).selected_entries();
-        let meta = crate::archive_meta(&archive);
+        let (meta, comment) = {
+            let _guard = EnvGuard::new();
+            (
+                crate::archive_meta(&archive),
+                crate::get_comment(&archive)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+            )
+        };
         let (files, total, packed) = (*app).totals();
         let folders = entries.iter().filter(|e| e.is_dir).count();
         let ratio = if total > 0 {
@@ -12774,10 +12840,6 @@ fn info_dialog(app: *mut App) {
             Some(false) => "No".to_string(),
             None => String::new(),
         };
-        let comment = crate::get_comment(&archive)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
         // INFOFILE basis: the selection, or every entry.
         let basis: Vec<crate::EntryInfo> = if selected.is_empty() {
             entries.clone()
@@ -19161,4 +19223,55 @@ pub fn replace_exe_icon(exe: &Path, ico: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elevation_args_choice;
+
+    #[test]
+    fn elevation_replays_recorded_action_for_same_archive() {
+        let recorded = vec!["gui-extract".to_string(), "a.rar".to_string()];
+        assert_eq!(
+            elevation_args_choice(Some(recorded.clone()), Some("a.rar"), vec![]),
+            recorded
+        );
+    }
+
+    #[test]
+    fn elevation_uses_current_archive_over_stale_action() {
+        let recorded = vec!["gui-extract".to_string(), "old.rar".to_string()];
+        assert_eq!(
+            elevation_args_choice(Some(recorded), Some("new.rar"), vec![]),
+            vec!["new.rar".to_string()]
+        );
+    }
+
+    #[test]
+    fn elevation_keeps_recorded_add_action_without_archive() {
+        let recorded = vec!["gui-add".to_string(), "file.txt".to_string()];
+        assert_eq!(
+            elevation_args_choice(Some(recorded.clone()), None, vec![]),
+            recorded
+        );
+        assert_eq!(
+            elevation_args_choice(None, None, vec!["x.rar".to_string()]),
+            vec!["x.rar".to_string()]
+        );
+    }
+
+    #[test]
+    fn additional_switches_accept_mlp_mc_me() {
+        let pairs =
+            crate::parse_additional_switches("-mlp -mc10 -me5").unwrap();
+        let get = |k: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("RUSTAR_MLP"), Some("1"));
+        assert_eq!(get("RUSTAR_MC"), Some("10"));
+        assert_eq!(get("RUSTAR_ME"), Some("5"));
+    }
 }

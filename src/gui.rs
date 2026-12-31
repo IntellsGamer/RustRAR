@@ -440,6 +440,19 @@ struct OpEnv {
     keep_password: bool,
 }
 
+/// Environment for an operation that must not inherit the Add
+/// dialog's compression choices: no variables are layered over
+/// the cleared canonical set, so the core falls back to the
+/// saved settings. The password still travels, or an encrypted
+/// archive could not be touched at all.
+fn neutral_op_env(password: Option<String>, keep_password: bool) -> OpEnv {
+    OpEnv {
+        vars: Vec::new(),
+        password,
+        keep_password,
+    }
+}
+
 /// Every operation variable the core reads, cleared before each
 /// GUI operation and restored afterwards. A leaked session value
 /// (an -ep4 prefix, large-memory-pages, rar-filters opt-out, a
@@ -1683,6 +1696,21 @@ impl App {
             },
             keep_password: self.reuse_password && !self.password.is_empty(),
         }
+    }
+
+    /// Snapshot without the Add dialog's compression choices,
+    /// for operations that repack an existing archive (rename):
+    /// injecting the current level/method/dictionary/encoding
+    /// would silently recompress it.
+    fn neutral_snapshot(&self) -> OpEnv {
+        neutral_op_env(
+            if self.password.is_empty() {
+                None
+            } else {
+                Some(self.password.clone())
+            },
+            self.reuse_password && !self.password.is_empty(),
+        )
     }
 
     fn busy(&mut self) -> bool {
@@ -4712,7 +4740,7 @@ impl App {
                         if let Some(p) = self.archive.clone() {
                             let old = self.rename_old.clone();
                             let new = self.rename_new.trim().to_string();
-                            let snapshot = self.env_snapshot(&[]);
+                            let snapshot = self.neutral_snapshot();
                             self.spawn_job("Renaming", snapshot, move || {
                                 crate::rename_entry(&p, &old, &new)
                                     .map(|()| {
@@ -6530,6 +6558,14 @@ fn run_with(renderer: eframe::Renderer, archive: Option<PathBuf>) -> std::io::Re
 
 #[cfg(test)]
 mod decode_tests {
+    #[test]
+    fn neutral_op_env_injects_no_compression_choices() {
+        let env = super::neutral_op_env(Some("secret".into()), true);
+        assert!(env.vars.is_empty());
+        assert_eq!(env.password.as_deref(), Some("secret"));
+        assert!(env.keep_password);
+    }
+
     #[test]
     fn toolbar_corner_is_soft_white() {
         let img = super::decode_png(super::toolbar_png(100)).unwrap();

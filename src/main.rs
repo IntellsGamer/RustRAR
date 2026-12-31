@@ -3191,6 +3191,13 @@ pub fn parse_additional_switches(text: &str) -> io::Result<Vec<(String, String)>
             _ if t.starts_with("-md") && t.len() > 3 => {
                 push(&mut out, "RUSTAR_DICTIONARY", parse_dict_size(&t[3..])?.to_string());
             }
+            "-mlp" => one(&mut out, "RUSTAR_MLP"),
+            _ if t.starts_with("-mc") => {
+                push(&mut out, "RUSTAR_MC", t[3..].to_string());
+            }
+            _ if t.starts_with("-me") => {
+                push(&mut out, "RUSTAR_ME", t[3..].to_string());
+            }
             _ if t.starts_with("-v") && t.len() > 2 => {
                 push(&mut out, "RUSTAR_VOLUME", parse_volume_size(&t[2..])?.to_string());
             }
@@ -3259,7 +3266,7 @@ pub fn parse_additional_switches(text: &str) -> io::Result<Vec<(String, String)>
             }
             _ => {
                 return Err(bad(&format!(
-                    "additional switch {t} is not supported here (supported: -m0..-m5 -md -v -s -ep -x -n -ms -oi -os -ow -ol -oh -ao -ac -dh -dr -dw -df -qo -ht -en -ed -tl -tk -ts -rr -rv -vp -vn -k -t -mt -ieml)"
+                    "additional switch {t} is not supported here (supported: -m0..-m5 -md -mlp -mc -me -v -s -ep -x -n -ms -oi -os -ow -ol -oh -ao -ac -dh -dr -dw -df -qo -ht -en -ed -tl -tk -ts -rr -rv -vp -vn -k -t -mt -ieml)"
                 )));
             }
         }
