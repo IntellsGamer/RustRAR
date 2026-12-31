@@ -1391,12 +1391,14 @@ fn set_env(pairs: &[(&str, Option<&str>)]) {
 }
 
 /// The cleared operation set is defined once in the core
-/// (crate::CANONICAL_OP_ENV) and shared by both front ends.
+/// (crate::CANONICAL_OP_ENV, with the shared exclusions and
+/// settings projection) and shared by both front ends.
 /// Persisted settings are re-applied on top of the cleared
 /// state (so the large-memory-pages setting still works, from
 /// the settings file rather than ambient env), then the
-/// dialog's own values.
-use crate::CANONICAL_OP_ENV;
+/// dialog's own values. A neutral guard clears the settings
+/// projection without reapplying it.
+use crate::{CANONICAL_OP_ENV, SETTINGS_ENV_PROJECTION};
 
 /// Process-global env is shared by every worker: one operation
 /// at a time may hold it. A backgrounded operation keeps the
@@ -1466,8 +1468,13 @@ impl EnvGuard {
             _lock: lock,
         };
         if outermost {
-            let clear: Vec<(&str, Option<&str>)> =
+            let mut clear: Vec<(&str, Option<&str>)> =
                 CANONICAL_OP_ENV.iter().map(|k| (*k, None)).collect();
+            clear.extend(
+                SETTINGS_ENV_PROJECTION
+                    .iter()
+                    .map(|(_, env_key)| (*env_key, None)),
+            );
             guard.set(&clear);
             if apply_settings {
                 apply_settings_env(&crate::load_settings());
@@ -3425,6 +3432,8 @@ struct App {
     font: HFONT,
     dpi: u32,
     archive: Option<PathBuf>,
+    /// Identity of the archive version `entries` came from.
+    archive_identity: Option<crate::ArchiveIdentity>,
     entries: Vec<crate::EntryInfo>,
     rows: Vec<Row>,
     current_dir: String, // "" or "a/b/" (forward slashes, trailing slash)
@@ -3509,6 +3518,7 @@ impl App {
             font: HFONT::default(),
             dpi: 96,
             archive: None,
+            archive_identity: None,
             entries: Vec::new(),
             rows: Vec::new(),
             current_dir: String::new(),
@@ -10654,14 +10664,14 @@ fn open_archive(app: *mut App, path: PathBuf) {
         // Listing can block on a large/slow archive: worker thread,
         // UI state applied afterwards on this thread.
         let slot = std::sync::Arc::new(std::sync::Mutex::new(
-            None::<Result<Vec<crate::EntryInfo>, String>>,
+            None::<Result<(Vec<crate::EntryInfo>, crate::ArchiveIdentity), String>>,
         ));
         let slot_worker = slot.clone();
         let path_worker = path.clone();
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Opening archive", move |_cancel| {
             let _guard = EnvGuard::new();
-            let result = crate::list_entry_infos_verified(&path_worker)
+            let result = crate::list_entry_infos_snapshot(&path_worker)
                 .map_err(|e| e.to_string());
             if let Ok(mut s) = slot_worker.lock() {
                 *s = Some(result);
@@ -10673,13 +10683,14 @@ fn open_archive(app: *mut App, path: PathBuf) {
         }
         let listed = slot.lock().ok().and_then(|mut s| s.take());
         match listed {
-            Some(Ok(entries)) => {
+            Some(Ok((entries, identity))) => {
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
                         (*app).last_dir = parent.to_path_buf();
                     }
                 }
                 (*app).entries = entries;
+                (*app).archive_identity = Some(identity);
                 if crate::password().is_some() && (*app).password_bound.is_none() {
                     (*app).password_bound = Some(path.clone());
                 }
@@ -10719,6 +10730,7 @@ fn open_archive(app: *mut App, path: PathBuf) {
                 // Never keep the previous archive loaded on failure:
                 // Extract/Test would silently act on the old archive.
                 (*app).archive = None;
+                (*app).archive_identity = None;
                 (*app).entries.clear();
                 (*app).current_dir.clear();
                 (*app).refresh_rows();
@@ -10739,6 +10751,7 @@ fn close_archive(app: *mut App) {
             (*app).password_bound = None;
         }
         (*app).archive = None;
+        (*app).archive_identity = None;
         ARCHIVE_ON_REMOVABLE.store(false, std::sync::atomic::Ordering::Relaxed);
         (*app).entries.clear();
         (*app).current_dir.clear();
@@ -11867,36 +11880,16 @@ fn do_print(app: *mut App) {
     }
 }
 
-fn zip_comment_text(path: &Path) -> String {
-    // Read only the tail (EOCD + max comment), never the whole archive.
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return String::new();
-    };
-    let tail = len.min(22 + 65536);
-    if file.seek(SeekFrom::Start(len - tail)).is_err() {
-        return String::new();
-    }
-    let mut data = Vec::with_capacity(tail as usize);
-    if file.take(tail).read_to_end(&mut data).is_err() {
-        return String::new();
-    }
-    if data.len() < 22 {
-        return String::new();
-    }
-    let start = data.len().saturating_sub(22 + 65536);
-    for i in (start..=data.len() - 22).rev() {
-        if &data[i..i + 4] == b"PK\x05\x06" {
-            let len = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
-            if i + 22 + len <= data.len() {
-                return String::from_utf8_lossy(&data[i + 22..i + 22 + len]).into_owned();
-            }
-        }
-    }
-    String::new()
+/// Archive comment through the core, which dispatches on
+/// the detected format and hides the ZIP lock marker. A raw
+/// tail scan for an end record would forge a comment for
+/// other formats from appended or inner ZIP data, and saving
+/// that prefill would write the forged text into the archive.
+fn archive_comment_text(path: &Path) -> String {
+    crate::get_comment(path)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 /// Settings > Interface "Show archive comment": present a
 /// non-empty archive comment read-only on open. Word wrap follows
@@ -11913,7 +11906,7 @@ fn show_archive_comment(app: *mut App, archive: &Path) {
             .ok()
             .flatten()
             .filter(|c| !c.trim().is_empty())
-            .unwrap_or_else(|| zip_comment_text(archive));
+            .unwrap_or_default();
         if comment.trim().is_empty() {
             return;
         }
@@ -11971,7 +11964,7 @@ fn comment_dialog(app: *mut App) {
             edit.no_wrap = !setting_flag("comment_word_wrap");
         }
         let mut initial = DlgResult::default();
-        initial.text.insert(101, zip_comment_text(&archive));
+        initial.text.insert(101, archive_comment_text(&archive));
         let find_from = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             // Nested dialogs/boxes are owned by this dialog, so it is
@@ -12602,41 +12595,10 @@ fn apply_settings_env_locked(s: &crate::Settings) {
         ("RUSTAR_OVERWRITE", Some(&s.overwrite_mode)),
         ("RUSTAR_THREADS", threads.as_deref()),
     ]);
-    // P1 settings consumers: paths/compression/filelist/viewer/
-    // integration/interface/security/system -> env for core ops.
-    for (key, env_key) in [
-        ("temp_folder","RUSTAR_TEMP_FOLDER"),("default_archive_folder","RUSTAR_DEFAULT_ARCHIVE_FOLDER"),
-        ("default_extract_folder","RUSTAR_DEFAULT_EXTRACT_FOLDER"),("startup_folder","RUSTAR_STARTUP_FOLDER"),
-        ("max_dict_extract_gb","RUSTAR_MAX_DICT_EXTRACT_GB"),("archive_first_types","RUSTAR_ARCHIVE_FIRST_TYPES"),
-        ("prohibited_types","RUSTAR_PROHIBITED_TYPES"),("prohibited_types_enabled","RUSTAR_PROHIBITED_ENABLED"),
-        ("motw_mode","RUSTAR_MOTW_MODE"),("motw_types","RUSTAR_MOTW_TYPES"),
-        ("viewer_type","RUSTAR_VIEWER_TYPE"),("viewer_program","RUSTAR_VIEWER_PROGRAM"),
-        ("unpack_everything_for","RUSTAR_UNPACK_EVERYTHING_FOR"),("ignore_modifications_for","RUSTAR_IGNORE_MODIFICATIONS_FOR"),
-        ("large_memory_pages","RUSTAR_LARGE_MEMORY_PAGES"),("limit_log_size","RUSTAR_LIMIT_LOG_SIZE"),
-        ("log_limit_kb","RUSTAR_LOG_LIMIT_KB"),("grid_lines","RUSTAR_GRID_LINES"),
-        ("full_row_select","RUSTAR_FULL_ROW_SELECT"),("list_checkboxes","RUSTAR_LIST_CHECKBOXES"),
-        ("archives_first","RUSTAR_ARCHIVES_FIRST"),("merge_volumes","RUSTAR_MERGE_VOLUMES"),
-        ("show_seconds","RUSTAR_SHOW_SECONDS"),("exact_sizes","RUSTAR_EXACT_SIZES"),
-        ("desktop_shortcut","RUSTAR_DESKTOP_SHORTCUT"),("start_menu_shortcut","RUSTAR_START_MENU_SHORTCUT"),
-        ("cascaded_menus","RUSTAR_CASCADED_MENUS"),("menu_icons","RUSTAR_MENU_ICONS"),
-        ("legacy_context_menus","RUSTAR_LEGACY_CONTEXT_MENUS"),("keep_history","RUSTAR_KEEP_HISTORY"),
-        ("history_in_dialogs","RUSTAR_HISTORY_IN_DIALOGS"),("toolbar_labels","RUSTAR_TOOLBAR_LABELS"),
-        ("lock_toolbars","RUSTAR_LOCK_TOOLBARS"),("always_on_top","RUSTAR_ALWAYS_ON_TOP"),
-        ("full_paths_title","RUSTAR_FULL_PATHS_TITLE"),("taskbar_progress_bar","RUSTAR_TASKBAR_PROGRESS"),
-        ("wipe_mode","RUSTAR_WIPE_MODE"),("propose_virus_scanner","RUSTAR_PROPOSE_VIRUS_SCANNER"),
-        ("temp_removable_only","RUSTAR_TEMP_REMOVABLE_ONLY"),("restore_last_folder","RUSTAR_RESTORE_LAST_FOLDER"),
-        ("append_archive_name","RUSTAR_APPEND_ARCHIVE_NAME"),("remove_redundant_folders","RUSTAR_REMOVE_REDUNDANT_FOLDERS"),
-        ("viewer_word_wrap","RUSTAR_VIEWER_WORD_WRAP"),("viewer_tab_size","RUSTAR_VIEWER_TAB_SIZE"),
-        ("reuse_viewer","RUSTAR_REUSE_VIEWER"),("viewer_autodetect_encoding","RUSTAR_VIEWER_AUTODETECT"),
-        ("motw_zone_only","RUSTAR_MOTW_ZONE_ONLY"),("single_click","RUSTAR_SINGLE_CLICK"),
-        ("underline_names","RUSTAR_UNDERLINE_NAMES"),("ntfs_color","RUSTAR_NTFS_COLOR"),
-        ("folders_first","RUSTAR_FOLDERS_FIRST"),("program_group","RUSTAR_PROGRAM_GROUP"),
-        ("shell_integration","RUSTAR_SHELL_INTEGRATION"),("user_extensions","RUSTAR_USER_EXTENSIONS"),
-        ("wizard_on_start","RUSTAR_WIZARD_ON_START"),("enable_sound","RUSTAR_ENABLE_SOUND"),
-        ("show_comment","RUSTAR_SHOW_COMMENT"),("comment_word_wrap","RUSTAR_COMMENT_WORD_WRAP"),
-        ("reuse_window","RUSTAR_REUSE_WINDOW"),("windows_progress_bars","RUSTAR_WINDOWS_PROGRESS_BARS"),
-        ("write_log","RUSTAR_WRITE_LOG"),("details_view","RUSTAR_DETAILS_VIEW"),
-    ] {
+    // Settings consumers: paths/compression/filelist/viewer/
+    // integration/interface/security/system -> env for core
+    // ops, through the shared core projection table.
+    for &(key, env_key) in SETTINGS_ENV_PROJECTION {
         let value = extra_get(key);
         match value {
             Some(v) => std::env::set_var(env_key, v),
@@ -12724,6 +12686,11 @@ fn view_log(app: *mut App) {
 fn archive_info_text(app: *mut App) -> Option<String> {
     unsafe {
         let archive = (*app).archive.clone()?;
+        // Cached totals pair only with the archive version
+        // they were listed from.
+        if crate::archive_identity(&archive).ok() != (*app).archive_identity {
+            return None;
+        }
         let (files, total, packed) = (*app).totals();
         let disk = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
         let ratio = if total > 0 {
@@ -12731,7 +12698,7 @@ fn archive_info_text(app: *mut App) -> Option<String> {
         } else {
             "-".to_string()
         };
-        let comment = zip_comment_text(&archive);
+        let comment = archive_comment_text(&archive);
         Some(format!(
             "Archive: {}\r\nSize on disk: {} bytes ({})\r\nFiles: {}\r\nFolders: {}\r\nUnpacked size: {} bytes ({})\r\nPacked size: {} bytes ({})\r\nCompression ratio: {}\r\nLocked: {}\r\nComment: {}",
             archive.display(),
@@ -12744,7 +12711,7 @@ fn archive_info_text(app: *mut App) -> Option<String> {
             thousands(packed),
             human_size(packed),
             ratio,
-            if crate::zip_is_locked(&archive) { "yes" } else { "no" },
+            if crate::archive_locked(&archive) { "yes" } else { "no" },
             if comment.is_empty() { "(none)".to_string() } else { comment },
         ))
     }
@@ -12784,14 +12751,12 @@ fn cluster_size(path: &Path) -> u64 {
     }
 }
 
-/// File identity for snapshot revalidation: size plus both
-/// timestamps, so a same-size replacement is still a change.
-fn archive_identity(
-    path: &Path,
-) -> (u64, Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
-    std::fs::metadata(path)
-        .map(|m| (m.len(), m.modified().ok(), m.created().ok()))
-        .unwrap_or((0, None, None))
+/// File identity for snapshot revalidation, from the core:
+/// stable file identity, size, and modification/change
+/// times, so a same-size replacement with restored
+/// timestamps is still a change.
+fn archive_identity(path: &Path) -> Option<crate::ArchiveIdentity> {
+    crate::archive_identity(path).ok()
 }
 
 /// Advanced SFX options (INFOSFX button): the script fields the
@@ -12851,6 +12816,17 @@ fn info_dialog(app: *mut App) {
             );
             return;
         }
+        // The cached entries and totals pair only with the
+        // archive version they were listed from; an external
+        // replacement since opening must not mix its fresh
+        // metadata with the old listing.
+        if snapshot_identity != (*app).archive_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed since it was opened; reopen it before showing archive information.",
+            );
+            return;
+        }
         let snapshot_comment = comment.clone();
         let snapshot_locked = meta.locked;
         let snapshot_sfx_size = meta.sfx_size;
@@ -12907,9 +12883,9 @@ fn info_dialog(app: *mut App) {
             .to_string_lossy()
             .into_owned();
         let archive_time = snapshot_identity
-            .1
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| crate::fmt_unix_time(d.as_secs()))
+            .and_then(|identity| identity.modified)
+            .filter(|(secs, _)| *secs >= 0)
+            .map(|(secs, _)| crate::fmt_unix_time(secs as u64))
             .unwrap_or_default();
         let original_items = vec![archive_name.clone(), archive_time];
         let sfx_module = std::env::current_exe()
@@ -13446,6 +13422,13 @@ fn info_dialog(app: *mut App) {
 fn generate_report(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
+        if archive_identity(&archive) != (*app).archive_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed since it was opened; reopen it before generating a report.",
+            );
+            return;
+        }
         let stem = archive
             .file_stem()
             .unwrap_or_default()
@@ -13886,7 +13869,7 @@ fn protect_dialog(app: *mut App) {
 fn lock_dialog(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
-        let locked = crate::zip_is_locked(&archive);
+        let locked = crate::archive_locked(&archive);
         let question = if locked {
             format!(
                 "{} is locked. Unlock it so it can be modified again?",

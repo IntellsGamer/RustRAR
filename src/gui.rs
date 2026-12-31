@@ -272,6 +272,8 @@ fn transcode_display(name: &str, encoding: &str) -> String {
 
 pub struct App {
     archive: Option<PathBuf>,
+    /// Identity of the archive version `entries` came from.
+    archive_identity: Option<crate::ArchiveIdentity>,
     entries: Vec<EntryInfo>,
     status: String,
     password: String,
@@ -436,34 +438,47 @@ type EnvSnapshot = Vec<(&'static str, Option<String>)>;
 #[derive(Default)]
 struct OpEnv {
     vars: EnvSnapshot,
+    /// Persisted settings projection for a normal operation;
+    /// empty for a neutral operation, which clears the
+    /// projection keys without reapplying them.
+    settings: EnvSnapshot,
     password: Option<String>,
     keep_password: bool,
 }
 
 /// Environment for an operation that must not inherit the Add
 /// dialog's compression choices: no variables are layered over
-/// the cleared canonical set, so the core falls back to the
-/// saved settings. The password still travels, or an encrypted
-/// archive could not be touched at all.
+/// the cleared canonical set and the settings projection is
+/// cleared without reapplying, exactly as in the other front
+/// end. The password still travels, or an encrypted archive
+/// could not be touched at all.
 fn neutral_op_env(password: Option<String>, keep_password: bool) -> OpEnv {
     OpEnv {
         vars: Vec::new(),
+        settings: Vec::new(),
         password,
         keep_password,
     }
 }
 
 /// The cleared operation set is defined once in the core
-/// (crate::CANONICAL_OP_ENV) and shared by both front ends.
-use crate::CANONICAL_OP_ENV;
+/// (crate::CANONICAL_OP_ENV, with the shared exclusions and
+/// settings projection) and shared by both front ends.
+use crate::{CANONICAL_OP_ENV, SETTINGS_ENV_PROJECTION};
 
 fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Save the canonical set plus anything the snapshot adds, so
-    // even a default OpEnv (profile use) runs on cleared state
-    // and every prior value is restored afterwards.
+    // Save the canonical set, the settings projection keys,
+    // and anything the snapshot adds, so even a default OpEnv
+    // (profile use) runs on cleared state and every prior
+    // value is restored afterwards.
     let mut keys: Vec<&'static str> = CANONICAL_OP_ENV.to_vec();
-    for (k, _) in &env.vars {
+    for (_, env_key) in SETTINGS_ENV_PROJECTION {
+        if !keys.contains(env_key) {
+            keys.push(env_key);
+        }
+    }
+    for (k, _) in env.vars.iter().chain(env.settings.iter()) {
         if !keys.contains(k) {
             keys.push(k);
         }
@@ -473,6 +488,17 @@ fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
         keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
     for k in CANONICAL_OP_ENV {
         std::env::remove_var(k);
+    }
+    for (_, env_key) in SETTINGS_ENV_PROJECTION {
+        std::env::remove_var(env_key);
+    }
+    // Persisted settings first, then the operation's own
+    // values layer over them.
+    for (k, v) in &env.settings {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
     }
     for (k, v) in &env.vars {
         match v {
@@ -998,31 +1024,15 @@ fn set_archive_mtime_latest(out: &Path, files: &[PathBuf]) -> Result<(), String>
     }
 }
 
-fn zip_comment_text(path: &Path) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return String::new();
-    };
-    let tail = len.min(22 + 65536);
-    if file.seek(SeekFrom::Start(len - tail)).is_err() {
-        return String::new();
-    }
-    let mut data = Vec::with_capacity(tail as usize);
-    if file.take(tail).read_to_end(&mut data).is_err() || data.len() < 22 {
-        return String::new();
-    }
-    for i in (0..=data.len() - 22).rev() {
-        if &data[i..i + 4] == b"PK\x05\x06" {
-            let clen = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
-            if i + 22 + clen <= data.len() {
-                return String::from_utf8_lossy(&data[i + 22..i + 22 + clen]).into_owned();
-            }
-        }
-    }
-    String::new()
+/// Archive comment through the core, which dispatches on
+/// the detected format and hides the ZIP lock marker. A raw
+/// tail scan for an end record would forge a comment for
+/// other formats from appended or inner ZIP data.
+fn archive_comment_text(path: &Path) -> String {
+    crate::get_comment(path)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Move a file, falling back to copy+remove across filesystems. The
@@ -1224,6 +1234,7 @@ impl Default for App {
         // snapshot (see env_snapshot) and restores the previous values.
         Self {
             archive: None,
+            archive_identity: None,
             entries: Vec::new(),
             status: "Ready".into(),
             // Inherited password (scrubbed from the environment into
@@ -1638,8 +1649,23 @@ impl App {
                 snap.push((k, v.clone()));
             }
         }
+        // The explicit None entries above duplicate the
+        // canonical cleared set; keeping them would override
+        // the settings projection layered underneath. Only
+        // values and caller-named extras travel as vars.
+        snap.retain(|(k, v)| {
+            v.is_some() || extra.iter().any(|(extra_key, _)| extra_key == k)
+        });
+        // Persisted settings projection, from the shared core
+        // table, as in the other front end.
+        let extra_map = load_extra();
+        let settings: EnvSnapshot = SETTINGS_ENV_PROJECTION
+            .iter()
+            .map(|(key, env_key)| (*env_key, extra_map.get(*key).cloned()))
+            .collect();
         OpEnv {
             vars: snap,
+            settings,
             password: if self.password.is_empty() {
                 None
             } else {
@@ -1801,11 +1827,12 @@ impl App {
             self.cleanup_view_temps();
         }
         let snapshot = self.env_snapshot(&[]);
-        let listed = with_env(&snapshot, || crate::list_entry_infos_verified(&path));
+        let listed = with_env(&snapshot, || crate::list_entry_infos_snapshot(&path));
         match listed {
-            Ok(entries) => {
+            Ok((entries, identity)) => {
                 self.status = format!("{} entries", entries.len());
                 self.entries = entries;
+                self.archive_identity = Some(identity);
                 self.address = path.display().to_string();
                 if !self.password.is_empty() && self.password_bound.is_none() {
                     self.password_bound = Some(path.clone());
@@ -1825,6 +1852,7 @@ impl App {
                 // Never leave the previous archive loaded on failure:
                 // Extract/Test would silently act on the old archive.
                 self.archive = None;
+                self.archive_identity = None;
                 self.entries.clear();
                 self.selected.clear();
                 self.current_dir.clear();
@@ -1845,6 +1873,7 @@ impl App {
             crate::set_password(None);
         }
         self.archive = None;
+        self.archive_identity = None;
         self.entries.clear();
         self.selected.clear();
         self.current_dir.clear();
@@ -2228,7 +2257,7 @@ impl App {
     }
     fn comment_selected(&mut self) {
         let Some(p) = self.archive.clone() else { return };
-        self.comment_text = zip_comment_text(&p);
+        self.comment_text = archive_comment_text(&p);
         self.show_comment = true;
     }
     fn copy_files_clipboard(&mut self) {
@@ -2397,6 +2426,14 @@ impl App {
             return;
         }
         if let Some(p) = self.archive.clone() {
+            // Cached entries pair only with the archive version
+            // they were listed from.
+            if crate::archive_identity(&p).ok() != self.archive_identity {
+                self.status =
+                    "The archive changed since it was opened; reopen it before showing archive information."
+                        .into();
+                return;
+            }
             let total: u64 = self.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
             let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
             let text = format!(
@@ -2438,6 +2475,12 @@ impl App {
     }
     fn generate_report(&mut self) {
         let Some(p) = self.archive.clone() else { return };
+        if crate::archive_identity(&p).ok() != self.archive_identity {
+            self.status =
+                "The archive changed since it was opened; reopen it before generating a report."
+                    .into();
+            return;
+        }
         let Some(out) = rfd::FileDialog::new()
             .add_filter("Text", &["txt"])
             .set_file_name("report.txt")

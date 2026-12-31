@@ -898,6 +898,92 @@ pub(crate) const CANONICAL_OP_ENV: &[&str] = &[
     "RUSTAR_RAR_FILTERS",
 ];
 
+/// Variables deliberately excluded from the cleared set,
+/// shared by both front ends so the exclusions cannot drift
+/// either: process-role markers (config location, elevation
+/// and background-child guards) and credential carriers
+/// (handled by the password store / vault, scrubbed from
+/// the environment separately) are not operation options.
+pub(crate) const OP_ENV_EXCLUSIONS: &[&str] = &[
+    "RUSTAR_CONFIG", "RUSTAR_ELEVATED_RETRY", "RUSTAR_ELEVATE_DRY",
+    "RUSTAR_IBCK_CHILD", "RUSTAR_PASSWORD", "RUSTAR_MASTER_PASSWORD",
+    "RUSTAR_NEW_MASTER_PASSWORD", "RUSTAR_SAVED_PASSWORD", "RUSTAR_VAULT",
+];
+
+/// Persisted settings projected into the environment for
+/// core operations, as (settings key, env key) pairs. One
+/// table for both front ends: a normal operation clears
+/// these env keys and reapplies the persisted values, a
+/// neutral operation clears them without reapplying, so a
+/// value projected by an earlier operation or leaked from
+/// the session never reaches a neutral operation in either
+/// front end. A few env keys are also canonical operation
+/// options (settings-backed); clearing covers both sets.
+pub(crate) const SETTINGS_ENV_PROJECTION: &[(&str, &str)] = &[
+    ("temp_folder", "RUSTAR_TEMP_FOLDER"),
+    ("default_archive_folder", "RUSTAR_DEFAULT_ARCHIVE_FOLDER"),
+    ("default_extract_folder", "RUSTAR_DEFAULT_EXTRACT_FOLDER"),
+    ("startup_folder", "RUSTAR_STARTUP_FOLDER"),
+    ("max_dict_extract_gb", "RUSTAR_MAX_DICT_EXTRACT_GB"),
+    ("archive_first_types", "RUSTAR_ARCHIVE_FIRST_TYPES"),
+    ("prohibited_types", "RUSTAR_PROHIBITED_TYPES"),
+    ("prohibited_types_enabled", "RUSTAR_PROHIBITED_ENABLED"),
+    ("motw_mode", "RUSTAR_MOTW_MODE"),
+    ("motw_types", "RUSTAR_MOTW_TYPES"),
+    ("viewer_type", "RUSTAR_VIEWER_TYPE"),
+    ("viewer_program", "RUSTAR_VIEWER_PROGRAM"),
+    ("unpack_everything_for", "RUSTAR_UNPACK_EVERYTHING_FOR"),
+    ("ignore_modifications_for", "RUSTAR_IGNORE_MODIFICATIONS_FOR"),
+    ("large_memory_pages", "RUSTAR_LARGE_MEMORY_PAGES"),
+    ("limit_log_size", "RUSTAR_LIMIT_LOG_SIZE"),
+    ("log_limit_kb", "RUSTAR_LOG_LIMIT_KB"),
+    ("grid_lines", "RUSTAR_GRID_LINES"),
+    ("full_row_select", "RUSTAR_FULL_ROW_SELECT"),
+    ("list_checkboxes", "RUSTAR_LIST_CHECKBOXES"),
+    ("archives_first", "RUSTAR_ARCHIVES_FIRST"),
+    ("merge_volumes", "RUSTAR_MERGE_VOLUMES"),
+    ("show_seconds", "RUSTAR_SHOW_SECONDS"),
+    ("exact_sizes", "RUSTAR_EXACT_SIZES"),
+    ("desktop_shortcut", "RUSTAR_DESKTOP_SHORTCUT"),
+    ("start_menu_shortcut", "RUSTAR_START_MENU_SHORTCUT"),
+    ("cascaded_menus", "RUSTAR_CASCADED_MENUS"),
+    ("menu_icons", "RUSTAR_MENU_ICONS"),
+    ("legacy_context_menus", "RUSTAR_LEGACY_CONTEXT_MENUS"),
+    ("keep_history", "RUSTAR_KEEP_HISTORY"),
+    ("history_in_dialogs", "RUSTAR_HISTORY_IN_DIALOGS"),
+    ("toolbar_labels", "RUSTAR_TOOLBAR_LABELS"),
+    ("lock_toolbars", "RUSTAR_LOCK_TOOLBARS"),
+    ("always_on_top", "RUSTAR_ALWAYS_ON_TOP"),
+    ("full_paths_title", "RUSTAR_FULL_PATHS_TITLE"),
+    ("taskbar_progress_bar", "RUSTAR_TASKBAR_PROGRESS"),
+    ("wipe_mode", "RUSTAR_WIPE_MODE"),
+    ("propose_virus_scanner", "RUSTAR_PROPOSE_VIRUS_SCANNER"),
+    ("temp_removable_only", "RUSTAR_TEMP_REMOVABLE_ONLY"),
+    ("restore_last_folder", "RUSTAR_RESTORE_LAST_FOLDER"),
+    ("append_archive_name", "RUSTAR_APPEND_ARCHIVE_NAME"),
+    ("remove_redundant_folders", "RUSTAR_REMOVE_REDUNDANT_FOLDERS"),
+    ("viewer_word_wrap", "RUSTAR_VIEWER_WORD_WRAP"),
+    ("viewer_tab_size", "RUSTAR_VIEWER_TAB_SIZE"),
+    ("reuse_viewer", "RUSTAR_REUSE_VIEWER"),
+    ("viewer_autodetect_encoding", "RUSTAR_VIEWER_AUTODETECT"),
+    ("motw_zone_only", "RUSTAR_MOTW_ZONE_ONLY"),
+    ("single_click", "RUSTAR_SINGLE_CLICK"),
+    ("underline_names", "RUSTAR_UNDERLINE_NAMES"),
+    ("ntfs_color", "RUSTAR_NTFS_COLOR"),
+    ("folders_first", "RUSTAR_FOLDERS_FIRST"),
+    ("program_group", "RUSTAR_PROGRAM_GROUP"),
+    ("shell_integration", "RUSTAR_SHELL_INTEGRATION"),
+    ("user_extensions", "RUSTAR_USER_EXTENSIONS"),
+    ("wizard_on_start", "RUSTAR_WIZARD_ON_START"),
+    ("enable_sound", "RUSTAR_ENABLE_SOUND"),
+    ("show_comment", "RUSTAR_SHOW_COMMENT"),
+    ("comment_word_wrap", "RUSTAR_COMMENT_WORD_WRAP"),
+    ("reuse_window", "RUSTAR_REUSE_WINDOW"),
+    ("windows_progress_bars", "RUSTAR_WINDOWS_PROGRESS_BARS"),
+    ("write_log", "RUSTAR_WRITE_LOG"),
+    ("details_view", "RUSTAR_DETAILS_VIEW"),
+];
+
 fn is_drive_path(arg: &str) -> bool {
     let bytes = arg.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -2885,6 +2971,13 @@ pub fn parse_additional_switches(text: &str) -> io::Result<Vec<(String, String)>
             "-ep1" => push(&mut out, "RUSTAR_EP", "2".into()),
             "-ep2" => push(&mut out, "RUSTAR_EP", "3".into()),
             "-ep3" => push(&mut out, "RUSTAR_EP", "4".into()),
+            _ if t.starts_with("-ep4") => {
+                let p = t[4..].strip_prefix('=').unwrap_or(&t[4..]);
+                if p.is_empty() {
+                    return Err(bad("-ep4 needs a path prefix"));
+                }
+                push(&mut out, "RUSTAR_EP4", p.into());
+            }
             _ if t.starts_with("-m") && t.len() == 3 && t[2..].chars().all(|c| c.is_ascii_digit()) => {
                 // CLI -m0..-m5 levels map to the dialog level values.
                 let lvl = match &t[2..] {
@@ -3492,6 +3585,23 @@ fn ai_active() -> bool {
 
 fn oh_active() -> bool {
     env::var("RUSTAR_OH").is_ok_and(|v| v == "1")
+}
+
+/// -oi[0-4][:<minsize>]: save identical files as references
+/// to the first identical entry. Mode 0 (and -oi-) is off;
+/// modes 1-4 enable content comparison, optionally only
+/// for files at least the given size.
+fn oi_active() -> Option<u64> {
+    let mode = env::var("RUSTAR_OI_MODE").ok()?;
+    if mode.is_empty() || mode == "0" {
+        return None;
+    }
+    Some(
+        env::var("RUSTAR_OI_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+    )
 }
 
 fn en_active() -> bool {
@@ -4870,6 +4980,14 @@ pub fn config_path() -> PathBuf {
 static SETTINGS_CACHE: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
 
 pub fn load_settings() -> Settings {
+    // -cfg-: ignore the configuration file for this operation.
+    // Checked before the cache, and the default is not cached
+    // as if it were the file settings: a cached value must
+    // not resurrect the configuration into a -cfg- operation,
+    // and a -cfg- operation must not poison later reads.
+    if env::var("RUSTAR_CFG_OFF").is_ok_and(|v| v == "1") {
+        return Settings::default();
+    }
     // Cached: per-file callers re-read the config file thousands
     // of times. save_settings clears the cache.
     if let Ok(cache) = SETTINGS_CACHE.lock() {
@@ -4877,12 +4995,7 @@ pub fn load_settings() -> Settings {
             return s.clone();
         }
     }
-    // -cfg-: ignore the configuration file for this operation.
-    let s = if env::var("RUSTAR_CFG_OFF").is_ok_and(|v| v == "1") {
-        Settings::default()
-    } else {
-        load_settings_from(&config_path())
-    };
+    let s = load_settings_from(&config_path());
     if let Ok(mut cache) = SETTINGS_CACHE.lock() {
         *cache = Some(s.clone());
     }
@@ -6080,6 +6193,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         } else if a == "-da" {
             env::set_var("RUSTAR_DA", "1");
         } else if let Some(p) = a.strip_prefix("-ep4") {
+            // -ep4<path> and -ep4=<path> are the same switch;
+            // keeping the "=" in the prefix made the second
+            // form silently match nothing.
+            let p = p.strip_prefix('=').unwrap_or(p);
             if p.is_empty() { return Err(bad("-ep4 needs a path prefix")); }
             env::set_var("RUSTAR_EP4", p);
         } else if let Some(v) = a.strip_prefix("-ht") {
@@ -6317,6 +6434,17 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     {
         return Err(bad(
             "-oh only applies when archiving (a/m/u/f); hard-link entries are recreated on extraction by default (-ol- skips them)",
+        ));
+    }
+    if oi_active().is_some()
+        && !matches!(
+            args[0].as_str(),
+            "a" | "add" | "m" | "mf" | "u" | "update" | "f" | "freshen" | "add-to-zip"
+                | "sfx" | "s"
+        )
+    {
+        return Err(bad(
+            "-oi only applies when archiving (a/m/u/f); identical-file references are recreated on extraction by default (-ol- skips them)",
         ));
     }
     if en_active()
@@ -9458,6 +9586,56 @@ fn validate_zip_extra(
     Ok(aes_method)
 }
 
+/// Body of the (single, already validated) ZIP64 extra field.
+fn zip64_extra_body(extra: &[u8]) -> Option<&[u8]> {
+    let mut e = 0usize;
+    while e + 4 <= extra.len() {
+        let tag = u16le(extra, e);
+        let sz = u16le(extra, e + 2) as usize;
+        if e + 4 + sz > extra.len() {
+            return None;
+        }
+        if tag == 0x0001 {
+            return Some(&extra[e + 4..e + 4 + sz]);
+        }
+        e += 4 + sz;
+    }
+    None
+}
+
+/// Length of a data descriptor repeating `crc`/`comp`/`uncomp`,
+/// or None when the bytes do not match. The size width is not
+/// negotiable: ZIP64 entries carry 8-byte sizes and plain
+/// entries 4-byte sizes. Accepting either width for either
+/// kind lets two readers disagree about where the descriptor
+/// ends and the next record begins.
+fn zip_descriptor_len(
+    peek: &[u8],
+    crc: u32,
+    comp: u64,
+    uncomp: u64,
+    zip64: bool,
+) -> Option<usize> {
+    let (body, sig) = if peek.starts_with(b"PK\x07\x08") {
+        (&peek[4..], 4usize)
+    } else {
+        (peek, 0usize)
+    };
+    if zip64 {
+        (body.len() >= 20
+            && u32le(body, 0) == crc
+            && u64::from_le_bytes(body[4..12].try_into().unwrap()) == comp
+            && u64::from_le_bytes(body[12..20].try_into().unwrap()) == uncomp)
+            .then_some(sig + 20)
+    } else {
+        (body.len() >= 12
+            && u32le(body, 0) == crc
+            && u32le(body, 4) as u64 == comp
+            && u32le(body, 8) as u64 == uncomp)
+            .then_some(sig + 12)
+    }
+}
+
 fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
     let eocd = parse_zip_eocd(path)
         .ok_or_else(|| bad("zip end of central directory not found (corrupt or truncated ZIP)"))?;
@@ -9557,32 +9735,53 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
                 owner = parse_zip_owner_extra(&extra[e + 4..e + 4 + sz]);
             }
             if tag == 0x0001 {
-                let mut q = e + 4;
-                let take = |q: &mut usize| -> Option<u64> {
-                    if *q + 8 <= e + 4 + sz {
-                        let v = u64::from_le_bytes(extra[*q..*q + 8].try_into().unwrap());
-                        *q += 8;
-                        Some(v)
-                    } else {
-                        None
+                let body = &extra[e + 4..e + 4 + sz];
+                let values: Vec<u64> = body
+                    .chunks_exact(8)
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                if values.len() > 3 {
+                    return Err(bad("corrupt ZIP64 extra field size"));
+                }
+                // Sentinel fields consume values first, in spec
+                // order; any values beyond those slots are stale
+                // copies of the remaining fields and must agree
+                // with them, or a reader that trusts the extra
+                // field sees different sizes/offset.
+                let fields = [
+                    uncomp == 0xFFFF_FFFF,
+                    comp == 0xFFFF_FFFF,
+                    local_off == 0xFFFF_FFFF,
+                ];
+                let mut order: Vec<usize> =
+                    (0..3).filter(|&i| fields[i]).collect();
+                order.extend((0..3).filter(|&i| !fields[i]));
+                if values.len() < fields.iter().filter(|&&s| s).count() {
+                    return Err(bad("corrupt ZIP64 extra field"));
+                }
+                let mut resolved = [uncomp, comp, local_off];
+                for (slot, &value) in values.iter().enumerate() {
+                    let field = order[slot];
+                    if fields[field] {
+                        resolved[field] = value;
+                    } else if resolved[field] != value {
+                        return Err(bad(
+                            "corrupt ZIP: stale ZIP64 extra values differ from central directory",
+                        ));
                     }
-                };
-                if uncomp == 0xFFFF_FFFF {
-                    uncomp = take(&mut q).ok_or_else(|| bad("corrupt ZIP64 extra field"))?;
                 }
-                if comp == 0xFFFF_FFFF {
-                    comp = take(&mut q).ok_or_else(|| bad("corrupt ZIP64 extra field"))?;
-                }
-                if local_off == 0xFFFF_FFFF {
-                    local_off = take(&mut q).ok_or_else(|| bad("corrupt ZIP64 extra field"))?;
-                }
-                if disk_start == 0xFFFF {
-                    // ZIP64 disk field is u32 after the sizes.
-                    if q + 4 > e + 4 + sz
-                        || u32::from_le_bytes(extra[q..q + 4].try_into().unwrap()) != 0
-                    {
+                [uncomp, comp, local_off] = resolved;
+                // A trailing u32 is the disk number; only disk 0
+                // is a single-file archive.
+                if sz % 8 == 4 {
+                    let disk = u32::from_le_bytes(
+                        body[sz - 4..].try_into().unwrap(),
+                    );
+                    if disk != 0 {
                         return Err(bad("corrupt ZIP: multi-disk entry"));
                     }
+                } else if disk_start == 0xFFFF {
+                    return Err(bad("corrupt ZIP: multi-disk entry"));
                 }
             }
             e += 4 + sz;
@@ -9688,11 +9887,19 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         {
             return Err(bad("corrupt ZIP: local/central header mismatch"));
         }
-        // Bit 3 (data descriptor): local CRC/sizes may be zero.
-        if lflags & 0x08 == 0
-            && (lcrc != rec.crc
-                || (lcomp != rec.comp && lcomp != 0xFFFF_FFFF)
-                || (luncomp != rec.uncomp && luncomp != 0xFFFF_FFFF))
+        // Bit 3 (data descriptor): local CRC/sizes may be zero
+        // placeholders, but a nonzero local value is a claim a
+        // streaming reader trusts, so it must agree with the
+        // central record exactly (or be the ZIP64 sentinel).
+        let bit3 = lflags & 0x08 != 0;
+        let local_ok = |value: u64, central: u64| {
+            value == central
+                || value == 0xFFFF_FFFF
+                || (bit3 && value == 0)
+        };
+        if !(if bit3 { lcrc == 0 || lcrc == rec.crc } else { lcrc == rec.crc })
+            || !local_ok(lcomp, rec.comp)
+            || !local_ok(luncomp, rec.uncomp)
         {
             return Err(bad("corrupt ZIP: local/central CRC or size mismatch"));
         }
@@ -9720,40 +9927,40 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         if (rec.method == 99) != local_aes.is_some() {
             return Err(bad("corrupt ZIP: local AES method/extra mismatch"));
         }
-        if lflags & 0x08 == 0 {
-            let mut e = 0usize;
-            while e + 4 <= lextra.len() {
-                let tag = u16le(&lextra, e);
-                let sz = u16le(&lextra, e + 2) as usize;
-                if e + 4 + sz > lextra.len() {
-                    break;
+        // Local ZIP64 values are positional (uncomp, comp, then
+        // offset/disk copies some writers add). Under bit 3 a
+        // zero is a placeholder the descriptor fills in; any
+        // nonzero value must agree with the central record.
+        // A single value belongs to the sentinel field, or to
+        // uncomp when neither field is a sentinel.
+        let local_zip64 = zip64_extra_body(&lextra);
+        if let Some(body) = local_zip64 {
+            let values: Vec<u64> = body
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            if values.len() > 3 {
+                return Err(bad("corrupt ZIP64 extra field size"));
+            }
+            let expect: &[u64] = if values.len() == 1
+                && luncomp != 0xFFFF_FFFF
+                && lcomp == 0xFFFF_FFFF
+            {
+                &[rec.comp]
+            } else {
+                &[rec.uncomp, rec.comp, rec.local_off]
+            };
+            for (value, &want) in values.iter().zip(expect.iter()) {
+                if *value != want && !(bit3 && *value == 0) {
+                    return Err(bad(
+                        "corrupt ZIP: local ZIP64 sizes differ from central directory",
+                    ));
                 }
-                if tag == 0x0001 {
-                    let body = &lextra[e + 4..e + 4 + sz];
-                    let value = |at: usize| {
-                        u64::from_le_bytes(body[at..at + 8].try_into().unwrap())
-                    };
-                    let mismatch = if sz >= 16 {
-                        value(0) != rec.uncomp || value(8) != rec.comp
-                    } else if sz >= 8 {
-                        // Single-value form: the sentinel field.
-                        if luncomp == 0xFFFF_FFFF {
-                            value(0) != rec.uncomp
-                        } else if lcomp == 0xFFFF_FFFF {
-                            value(0) != rec.comp
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if mismatch {
-                        return Err(bad(
-                            "corrupt ZIP: local ZIP64 sizes differ from central directory",
-                        ));
-                    }
-                }
-                e += 4 + sz;
+            }
+            if body.len() % 8 == 4
+                && u32::from_le_bytes(body[body.len() - 4..].try_into().unwrap()) != 0
+            {
+                return Err(bad("corrupt ZIP: multi-disk entry"));
             }
         }
         let mut ts = (None, None, None);
@@ -9775,34 +9982,24 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             Some(end) if end <= eocd.cd_off => end,
             _ => return Err(bad("corrupt ZIP: entry data overruns central directory")),
         };
-        // Data descriptor (flag bit 3) must repeat the CD CRC/sizes.
+        // Data descriptor (flag bit 3) must repeat the CD
+        // CRC/sizes at the width the entry's ZIP64 state
+        // dictates: a sentinel local size, a local ZIP64 extra,
+        // or a size that needs 64 bits means 8-byte sizes.
         let mut rec_end = data_end;
         if rec.flags & 0x08 != 0 {
             let mut peek = [0u8; 24];
             f.seek(SeekFrom::Start(eocd.offset + data_end))?;
             let got = f.read(&mut peek)?;
             let peek = &peek[..got];
-            let m32 = |b: &[u8]| {
-                b.len() >= 12
-                    && u32le(b, 0) == rec.crc
-                    && u32le(b, 4) as u64 == rec.comp
-                    && u32le(b, 8) as u64 == rec.uncomp
-            };
-            let m64 = |b: &[u8]| {
-                b.len() >= 20
-                    && u32le(b, 0) == rec.crc
-                    && u64::from_le_bytes(b[4..12].try_into().unwrap()) == rec.comp
-                    && u64::from_le_bytes(b[12..20].try_into().unwrap()) == rec.uncomp
-            };
-            let desc_len = if peek.starts_with(b"PK\x07\x08") {
-                if m64(&peek[4..]) { 24 } else if m32(&peek[4..]) { 16 } else { 0 }
-            } else if m64(peek) {
-                20
-            } else if m32(peek) {
-                12
-            } else {
-                0
-            };
+            let zip64 = lcomp == 0xFFFF_FFFF
+                || luncomp == 0xFFFF_FFFF
+                || local_zip64.is_some()
+                || rec.comp >= 0xFFFF_FFFF
+                || rec.uncomp >= 0xFFFF_FFFF;
+            let desc_len =
+                zip_descriptor_len(peek, rec.crc, rec.comp, rec.uncomp, zip64)
+                    .unwrap_or(0);
             if desc_len == 0 || data_end + desc_len as u64 > eocd.cd_off {
                 return Err(bad("corrupt ZIP: bad data descriptor"));
             }
@@ -11414,10 +11611,29 @@ fn canonical_or_abs(p: &Path) -> PathBuf {
 /// the Latin/Armenian ligatures fold to their letters, while
 /// lowercasing leaves most of those unchanged, so a prefix
 /// spelled with one form would miss a component spelled with
-/// the other.
+/// the other. The remaining full-fold mappings (multi-letter
+/// expansions and single letters lowercasing does not reach)
+/// are listed explicitly; Cherokee folds to its uppercase
+/// forms, which lowercasing already equates from both sides.
 fn case_fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
+        // Greek letters with ypogegrammeni fold to the plain
+        // letter plus iota, in three blocks of sixteen.
+        let greek_base = match c {
+            '\u{1f80}'..='\u{1f8f}' => Some(0x1f00),
+            '\u{1f90}'..='\u{1f9f}' => Some(0x1f20),
+            '\u{1fa0}'..='\u{1faf}' => Some(0x1f60),
+            _ => None,
+        };
+        if let Some(base) = greek_base {
+            let offset = (c as u32) & 0x7;
+            if let Some(plain) = char::from_u32(base + offset) {
+                out.push(plain);
+                out.push('\u{03b9}');
+                continue;
+            }
+        }
         match c {
             '\u{00df}' | '\u{1e9e}' => out.push_str("ss"),
             '\u{03c2}' => out.push('\u{03c3}'),
@@ -11442,6 +11658,58 @@ fn case_fold(text: &str) -> String {
             '\u{fb15}' => out.push_str("\u{0574}\u{056b}"),
             '\u{fb16}' => out.push_str("\u{057e}\u{0576}"),
             '\u{fb17}' => out.push_str("\u{0574}\u{056d}"),
+            '\u{0149}' => out.push_str("\u{02bc}\u{006e}"),
+            '\u{01f0}' => out.push_str("\u{006a}\u{030c}"),
+            '\u{0390}' => out.push_str("\u{03b9}\u{0308}\u{0301}"),
+            '\u{03b0}' => out.push_str("\u{03c5}\u{0308}\u{0301}"),
+            '\u{0587}' => out.push_str("\u{0565}\u{0582}"),
+            '\u{1c80}' => out.push_str("\u{0432}"),
+            '\u{1c81}' => out.push_str("\u{0434}"),
+            '\u{1c82}' => out.push_str("\u{043e}"),
+            '\u{1c83}' => out.push_str("\u{0441}"),
+            '\u{1c84}' => out.push_str("\u{0442}"),
+            '\u{1c85}' => out.push_str("\u{0442}"),
+            '\u{1c86}' => out.push_str("\u{044a}"),
+            '\u{1c87}' => out.push_str("\u{0463}"),
+            '\u{1c88}' => out.push_str("\u{a64b}"),
+            '\u{1e96}' => out.push_str("\u{0068}\u{0331}"),
+            '\u{1e97}' => out.push_str("\u{0074}\u{0308}"),
+            '\u{1e98}' => out.push_str("\u{0077}\u{030a}"),
+            '\u{1e99}' => out.push_str("\u{0079}\u{030a}"),
+            '\u{1e9a}' => out.push_str("\u{0061}\u{02be}"),
+            '\u{1e9b}' => out.push_str("\u{1e61}"),
+            '\u{1f50}' => out.push_str("\u{03c5}\u{0313}"),
+            '\u{1f52}' => out.push_str("\u{03c5}\u{0313}\u{0300}"),
+            '\u{1f54}' => out.push_str("\u{03c5}\u{0313}\u{0301}"),
+            '\u{1f56}' => out.push_str("\u{03c5}\u{0313}\u{0342}"),
+            '\u{1fb2}' => out.push_str("\u{1f70}\u{03b9}"),
+            '\u{1fb3}' => out.push_str("\u{03b1}\u{03b9}"),
+            '\u{1fb4}' => out.push_str("\u{03ac}\u{03b9}"),
+            '\u{1fb6}' => out.push_str("\u{03b1}\u{0342}"),
+            '\u{1fb7}' => out.push_str("\u{03b1}\u{0342}\u{03b9}"),
+            '\u{1fbc}' => out.push_str("\u{03b1}\u{03b9}"),
+            '\u{1fbe}' => out.push_str("\u{03b9}"),
+            '\u{1fc2}' => out.push_str("\u{1f74}\u{03b9}"),
+            '\u{1fc3}' => out.push_str("\u{03b7}\u{03b9}"),
+            '\u{1fc4}' => out.push_str("\u{03ae}\u{03b9}"),
+            '\u{1fc6}' => out.push_str("\u{03b7}\u{0342}"),
+            '\u{1fc7}' => out.push_str("\u{03b7}\u{0342}\u{03b9}"),
+            '\u{1fcc}' => out.push_str("\u{03b7}\u{03b9}"),
+            '\u{1fd2}' => out.push_str("\u{03b9}\u{0308}\u{0300}"),
+            '\u{1fd3}' => out.push_str("\u{03b9}\u{0308}\u{0301}"),
+            '\u{1fd6}' => out.push_str("\u{03b9}\u{0342}"),
+            '\u{1fd7}' => out.push_str("\u{03b9}\u{0308}\u{0342}"),
+            '\u{1fe2}' => out.push_str("\u{03c5}\u{0308}\u{0300}"),
+            '\u{1fe3}' => out.push_str("\u{03c5}\u{0308}\u{0301}"),
+            '\u{1fe4}' => out.push_str("\u{03c1}\u{0313}"),
+            '\u{1fe6}' => out.push_str("\u{03c5}\u{0342}"),
+            '\u{1fe7}' => out.push_str("\u{03c5}\u{0308}\u{0342}"),
+            '\u{1ff2}' => out.push_str("\u{1f7c}\u{03b9}"),
+            '\u{1ff3}' => out.push_str("\u{03c9}\u{03b9}"),
+            '\u{1ff4}' => out.push_str("\u{03ce}\u{03b9}"),
+            '\u{1ff6}' => out.push_str("\u{03c9}\u{0342}"),
+            '\u{1ff7}' => out.push_str("\u{03c9}\u{0342}\u{03b9}"),
+            '\u{1ffc}' => out.push_str("\u{03c9}\u{03b9}"),
             _ => out.extend(c.to_lowercase()),
         }
     }
@@ -11506,7 +11774,6 @@ fn ep4_strip(name: &str, prefix: &str) -> String {
     }
     let trailing_slash = name.ends_with('/');
     let body = name.trim_end_matches('/');
-    let name_parts: Vec<&str> = body.split('/').collect();
     let stored_parts = components(body);
     // The stored name's own components may carry a drive the
     // prefix omits, or omit a drive the prefix carries
@@ -11556,12 +11823,13 @@ fn ep4_strip(name: &str, prefix: &str) -> String {
     };
     // The remainder is the stored name's remaining
     // components; normalization only rewrites the leading
-    // drive/UNC spelling, which the match consumed.
-    let rest = if consumed >= stored_parts.len() {
-        name_parts.last().copied().unwrap_or(body).to_string()
-    } else {
-        stored_parts[consumed..].join("/")
-    };
+    // drive/UNC spelling, which the match consumed. A name
+    // that is exactly the prefix has no remainder: returning
+    // its last component would re-add the excluded path.
+    if consumed >= stored_parts.len() {
+        return String::new();
+    }
+    let rest = stored_parts[consumed..].join("/");
     if trailing_slash && !rest.ends_with('/') {
         format!("{rest}/")
     } else {
@@ -11635,9 +11903,25 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             _ => name,
         };
         // -ep4<prefix>: exclude that leading path prefix from
-        // stored names (component boundary only).
+        // stored names (component boundary only). A name that
+        // is exactly the prefix has nothing left to store:
+        // a directory entry drops out, a file is skipped with
+        // a warning instead of silently or under a re-added
+        // last component (and -ap must not resurrect it).
         let name = match env::var("RUSTAR_EP4") {
-            Ok(prefix) if !prefix.is_empty() => ep4_strip(&name, &prefix),
+            Ok(prefix) if !prefix.is_empty() => {
+                let stripped = ep4_strip(&name, &prefix);
+                if stripped.is_empty() {
+                    if !is_dir {
+                        eprintln!(
+                            "warning: skipping {} (-ep4 prefix is its whole stored name)",
+                            sanitize_display(&name)
+                        );
+                    }
+                    return;
+                }
+                stripped
+            }
             _ => name,
         };
         // -cl/-cu: convert the stored name's case (the -ap prefix
@@ -11902,6 +12186,51 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                     }
                     _ => {
                         first_by_identity.entry(id).or_insert_with(|| entry.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    // -oi: later entries whose content is identical to an
+    // earlier regular file become reference (hard-link)
+    // entries naming that first entry. Candidates are grouped
+    // by size first, so only same-size files at or above the
+    // minimum are hashed.
+    if let Some(min_size) = oi_active() {
+        let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (index, entry) in out.iter().enumerate() {
+            if entry.is_dir || entry.link_target.is_some() || entry.hard_link.is_some() {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&entry.disk) {
+                if meta.len() > 0 && meta.len() >= min_size {
+                    by_size.entry(meta.len()).or_default().push(index);
+                }
+            }
+        }
+        let mut first_by_hash: HashMap<(u64, [u8; 32]), String> = HashMap::new();
+        for (size, indexes) in by_size {
+            if indexes.len() < 2 {
+                continue;
+            }
+            for index in indexes {
+                let mut hasher = Sha256::new();
+                let hashed = File::open(&out[index].disk)
+                    .and_then(|mut f| io::copy(&mut f, &mut hasher));
+                if hashed.is_err() {
+                    // Unreadable here will fail at write time
+                    // with the real error; do not reference it.
+                    continue;
+                }
+                let key = (size, hasher.finalize());
+                match first_by_hash.get(&key) {
+                    Some(first) if *first != out[index].name => {
+                        out[index].hard_link = Some(first.clone());
+                    }
+                    _ => {
+                        first_by_hash
+                            .entry(key)
+                            .or_insert_with(|| out[index].name.clone());
                     }
                 }
             }
@@ -12358,6 +12687,14 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         // silently ignore -oh, so refuse instead.
         return Err(bad(
             "-oh hard links are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
+        ));
+    }
+    if oi_active().is_some() && !is_rar && !is_tar_name(&name) {
+        // References are hard-link entries; ZIP/7z have no
+        // such entry type, so refuse instead of storing
+        // copies and silently ignoring -oi.
+        return Err(bad(
+            "-oi identical-file references are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
         ));
     }
     if os_active() {
@@ -15764,6 +16101,26 @@ pub fn list_entry_infos_verified(path: &Path) -> io::Result<Vec<EntryInfo>> {
     Ok(infos)
 }
 
+/// Verified listing bracketed by the archive identity, for
+/// front ends that cache the entries: the returned identity
+/// is the version the entries came from, and a file replaced
+/// during the listing refuses instead of caching a mixture.
+/// Later pages compare the stored identity before combining
+/// cached entries with fresh metadata.
+pub fn list_entry_infos_snapshot(
+    path: &Path,
+) -> io::Result<(Vec<EntryInfo>, ArchiveIdentity)> {
+    let before = archive_identity(path)?;
+    let infos = list_entry_infos_verified(path)?;
+    if archive_identity(path)? != before {
+        return Err(bad(&format!(
+            "{} changed while it was being opened; refusing to cache a mixed listing",
+            path.display()
+        )));
+    }
+    Ok((infos, before))
+}
+
 pub fn list_entry_infos(path: &Path) -> io::Result<Vec<EntryInfo>> {
     list_entry_infos_inner(path, true).map(|(infos, _)| infos)
 }
@@ -17376,57 +17733,94 @@ fn info(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return with_archive(path, info);
     }
-    // gather everything first: no partial stdout on garbage input
+    // Gather everything first, bracketed by the archive
+    // identity: no partial stdout on garbage input, and no
+    // page mixing two versions of a file replaced mid-read.
+    // Every probe is scoped to the detected format, so a
+    // hybrid file cannot borrow another layer's identity.
+    let before = archive_identity(path)?;
     let format = detect(path)?;
     let entries = list_entry_infos(path)?;
-    let meta = fs::metadata(path)?;
     let files = entries.iter().filter(|e| !e.is_dir).count();
     let dirs = entries.len() - files;
     let unpacked: u64 = entries.iter().fold(0u64, |a, e| a.saturating_add(e.size));
-    println!("File: {}", path.display());
-    println!("Size: {} bytes", meta.len());
+    let mut out = String::new();
+    out.push_str(&format!("File: {}\n", path.display()));
+    out.push_str(&format!("Size: {} bytes\n", before.size));
     match format {
-        Format::Legacy(kind) => println!("Format: {} (unpack only)", kind.label()),
-        f => println!("Format: {f:?}"),
+        Format::Legacy(kind) => {
+            out.push_str(&format!("Format: {} (unpack only)\n", kind.label()))
+        }
+        f => out.push_str(&format!("Format: {f:?}\n")),
     }
-    println!("Entries: {} ({files} files, {dirs} folders)", entries.len());
-    println!("Unpacked size: {unpacked} bytes");
+    out.push_str(&format!(
+        "Entries: {} ({files} files, {dirs} folders)\n",
+        entries.len()
+    ));
+    out.push_str(&format!("Unpacked size: {unpacked} bytes\n"));
     if format == Format::Rar {
+        let offset = rar_offset(path).unwrap_or(0);
         let mut sig = [0u8; 8];
         let is_rar5 = File::open(path)
-            .and_then(|mut f| f.read_exact(&mut sig))
+            .and_then(|mut f| {
+                f.seek(SeekFrom::Start(offset))?;
+                f.read_exact(&mut sig)
+            })
             .is_ok_and(|()| &sig == b"Rar!\x1a\x07\x01\x00");
-        println!("RAR version: {}", if is_rar5 { "5" } else { "4" });
+        out.push_str(&format!(
+            "RAR version: {}\n",
+            if is_rar5 { "5" } else { "4" }
+        ));
     }
-    if zip_is_locked(path) || rar_is_locked(path) {
-        println!("Locked: yes");
+    if archive_locked(path) {
+        out.push_str("Locked: yes\n");
     }
-    let service = rar5_service::service_info(path);
+    let service = if format == Format::Rar {
+        rar5_service::service_info(path)
+    } else {
+        Default::default()
+    };
     if let Some(pct) = service.rr_percent.filter(|p| (1..=1000).contains(p)) {
-        println!("Recovery record: yes (native RAR5 RR, {pct}%)");
+        out.push_str(&format!(
+            "Recovery record: yes (native RAR5 RR, {pct}%)\n"
+        ));
     } else if trailer_recovery_percent(path).is_some() {
-        println!("Recovery record: yes (rr)");
+        out.push_str("Recovery record: yes (rr)\n");
     }
     if service.qo_present {
-        println!("Quick-open information: yes (-qo)");
+        out.push_str("Quick-open information: yes (-qo)\n");
     }
     if service.blake_entries > 0 {
-        println!("Checksum: BLAKE2sp (-htb, {} entr{})", service.blake_entries, if service.blake_entries == 1 { "y" } else { "ies" });
+        out.push_str(&format!(
+            "Checksum: BLAKE2sp (-htb, {} entr{})\n",
+            service.blake_entries,
+            if service.blake_entries == 1 { "y" } else { "ies" }
+        ));
     }
-    if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
-        match get_comment(path) {
-            Ok(Some(text)) if !text.is_empty() => println!("Comment: {text}"),
-            _ => {}
+    if matches!(format, Format::Zip | Format::Rar)
+        && !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1")
+    {
+        if let Ok(Some(text)) = get_comment(path) {
+            if !text.is_empty() {
+                out.push_str(&format!("Comment: {text}\n"));
+            }
         }
     }
     // CLI info is a strict surface like list/test/extract: a 7z
-    // header CRC mismatch is reported (entries already shown
-    // above, warning already printed by list_entry_infos) as
-    // Header corrupt rc13, never rc0. GUI entry recovery stays
-    // in list_entry_infos/list_entries.
+    // header CRC mismatch is reported as Header corrupt rc13,
+    // never rc0. GUI entry recovery stays in
+    // list_entry_infos/list_entries.
     if format == Format::SevenZ && check_7z_header(path)?.corrupt {
+        print!("{out}");
         return Err(bad("corrupt 7z archive (Header corrupt)"));
     }
+    if archive_identity(path)? != before {
+        return Err(bad(&format!(
+            "{} changed while its information was being read; refusing to report a mixed snapshot",
+            path.display()
+        )));
+    }
+    print!("{out}");
     Ok(())
 }
 
@@ -21905,6 +22299,11 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
         // when either is sentinel; an 8-byte field is the
         // conditional single-value form.
         let zip64_sentinel = comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF;
+        // A ZIP64 extra with zero-placeholder plain sizes (the
+        // descriptor-streamed form) still means a 64-bit
+        // descriptor, even though no plain field is sentinel.
+        let local_zip64_extra =
+            zip64_extra_body(&name_extra[name_len..]).is_some();
         if zip64_sentinel {
             let extra = &name_extra[name_len..];
             let mut e = 0;
@@ -22057,6 +22456,7 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
             };
             decode(&mut src, &mut spool)?
         };
+        let content_info = content;
         match content {
             Some((content_len, content_crc)) => {
                 if crc != 0 && content_crc != crc {
@@ -22067,15 +22467,34 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                     // a verified descriptor CRC this is unverified,
                     // never a clean recovery.
                     let desc_crc = if has_descriptor {
+                        // Signed or not, the descriptor must repeat
+                        // the recovered CRC and sizes at the width
+                        // the entry's ZIP64 state dictates.
                         let at = data_start.saturating_add(consumed);
-                        let mut buf = [0u8; 8];
-                        if at + 8 <= limit && read_exact_at(&mut src, at, &mut buf).is_ok()
-                            && &buf[..4] == b"PK\x07\x08"
-                        {
-                            Some(u32le(&buf, 4))
+                        let mut buf = [0u8; 24];
+                        let got = if at < limit {
+                            read_exact_at(
+                                &mut src,
+                                at,
+                                &mut buf[..((limit - at).min(24) as usize)],
+                            )
+                            .map(|_| (limit - at).min(24) as usize)
+                            .unwrap_or(0)
                         } else {
-                            None
-                        }
+                            0
+                        };
+                        let zip64 = zip64_sentinel
+                            || local_zip64_extra
+                            || consumed >= 0xFFFF_FFFF
+                            || content_len >= 0xFFFF_FFFF;
+                        zip_descriptor_len(
+                            &buf[..got],
+                            content_crc,
+                            consumed,
+                            content_len,
+                            zip64,
+                        )
+                        .map(|_| content_crc)
                     } else {
                         None
                     };
@@ -22115,23 +22534,32 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
             }
             None => skipped += 1,
         }
-        // advance past data (+ optional data descriptor)
+        // Advance past data and its descriptor. The descriptor
+        // width follows the ZIP64 state (sentinel, local ZIP64
+        // extra, or a size needing 64 bits); a signature-less
+        // descriptor is skipped only when it repeats the
+        // recovered CRC/sizes, so the scan never resumes inside
+        // descriptor bytes or eats the next local header.
         let mut next = data_start.saturating_add(consumed).min(limit);
-        if has_descriptor && next + 4 <= limit {
-            let mut sig = [0u8; 4];
-            read_exact_at(&mut src, next, &mut sig)?;
-            if &sig == b"PK\x07\x08" {
-                let desc_len = if zip64_sentinel
-                    || comp_size > 0xFFFF_FFFF
-                    || uncomp_size > 0xFFFF_FFFF
-                {
-                    24
-                } else {
-                    16
-                };
-                next = (next + desc_len).min(limit);
+        if has_descriptor && next < limit {
+            let zip64 = zip64_sentinel
+                || local_zip64_extra
+                || comp_size >= 0xFFFF_FFFF
+                || uncomp_size >= 0xFFFF_FFFF
+                || consumed >= 0xFFFF_FFFF;
+            let mut peek = [0u8; 24];
+            let want = ((limit - next).min(24)) as usize;
+            if read_exact_at(&mut src, next, &mut peek[..want]).is_ok() {
+                let peek = &peek[..want];
+                let verified = content_info.and_then(|(len, crc)| {
+                    zip_descriptor_len(peek, crc, consumed, len, zip64)
+                });
+                if let Some(desc_len) = verified {
+                    next = (next + desc_len as u64).min(limit);
+                } else if peek.starts_with(b"PK\x07\x08") {
+                    next = (next + if zip64 { 24 } else { 16 }).min(limit);
+                }
             }
-            // else descriptor without signature: scan finds next header
         }
         pos = if geometry_bad {
             hdr + 4
@@ -22427,8 +22855,21 @@ pub fn zip_is_locked(path: &Path) -> bool {
     }
 }
 
+/// Lock state of the archive's own format only. A hybrid
+/// file must not borrow identity from another layer: a RAR
+/// archive with an appended ZIP end record carrying the lock
+/// marker is not a locked ZIP, and a ZIP archive containing
+/// a RAR payload is not a locked RAR.
+pub fn archive_locked(path: &Path) -> bool {
+    match detect(path) {
+        Ok(Format::Zip) => zip_is_locked(path),
+        Ok(Format::Rar) => rar_is_locked(path),
+        _ => false,
+    }
+}
+
 fn ensure_unlocked(path: &Path) -> io::Result<()> {
-    if zip_is_locked(path) || rar_is_locked(path) {
+    if archive_locked(path) {
         return Err(bad(&format!(
             "{} is locked (rustrar unlock to modify)",
             path.display()
@@ -22734,43 +23175,24 @@ fn copy_zip_local_record(
         out.write_all(&name_extra)?;
     }
     copy_cancel(&mut src.take(rec.comp), out)?;
-    // Data descriptor, when present, is copied verbatim. Its length is
-    // determined by matching the CD crc/sizes (32- or 64-bit form).
+    // Data descriptor, when present, is copied verbatim. Its
+    // width follows the entry's ZIP64 state, exactly as in
+    // central-directory validation; bytes that match neither
+    // the signature nor the CD values are corrupt, never a
+    // fixed-size guess copied into the rebuilt archive.
     if rec.flags & 0x08 != 0 {
         let pos = src.stream_position()?;
         let mut peek = [0u8; 24];
         let got = src.read(&mut peek)?;
         let peek = &peek[..got];
-        let matches32 = |b: &[u8]| {
-            b.len() >= 12
-                && u32le(b, 0) == rec.crc
-                && u32le(b, 4) as u64 == rec.comp
-                && u32le(b, 8) as u64 == rec.uncomp
-        };
-        let matches64 = |b: &[u8]| {
-            b.len() >= 20
-                && u32le(b, 0) == rec.crc
-                && u64::from_le_bytes(b[4..12].try_into().unwrap()) == rec.comp
-                && u64::from_le_bytes(b[12..20].try_into().unwrap()) == rec.uncomp
-        };
-        let desc_len = if peek.starts_with(b"PK\x07\x08") {
-            if matches64(&peek[4..]) {
-                24
-            } else if matches32(&peek[4..]) {
-                16
-            } else {
-                16
-            }
-        } else if matches64(peek) {
-            20
-        } else if matches32(peek) {
-            12
-        } else {
-            0
-        };
-        if desc_len > 0 {
-            out.write_all(&peek[..desc_len.min(peek.len())])?;
-        }
+        let zip64 = u32le(&hdr, 18) == 0xFFFF_FFFF
+            || u32le(&hdr, 22) == 0xFFFF_FFFF
+            || zip64_extra_body(extra).is_some()
+            || rec.comp >= 0xFFFF_FFFF
+            || rec.uncomp >= 0xFFFF_FFFF;
+        let desc_len = zip_descriptor_len(peek, rec.crc, rec.comp, rec.uncomp, zip64)
+            .ok_or_else(|| bad("corrupt ZIP: bad data descriptor"))?;
+        out.write_all(&peek[..desc_len])?;
         src.seek(SeekFrom::Start(pos))?;
     }
     // Patch the CD record: name (when renamed) and local offset.
@@ -23226,13 +23648,52 @@ impl<R: Read> Read for CrcReader<R> {
     }
 }
 
-/// Rewrite a RAR archive (rename/delete) by extract-repack,
-/// preserving solid, encryption (password from the store,
-/// header encryption when present) and volume splitting at
-/// the first part's size. The original modifies RAR in place
+/// Rewrite a RAR archive by extract-repack, preserving
+/// solid, encryption (password from the store, header
+/// encryption when present) and volume splitting at the
+/// first part's size. The original modifies RAR in place
 /// including solid/encrypted/volume sets (interop mutate +
 /// wild rename-collide); ZIP keeps its record-level rewrite.
+///
+/// A neutral rewrite (rename/delete) must not recompress
+/// with dialog or saved-settings choices: the canonical
+/// operation env is cleared, the configuration file is
+/// ignored, and neutral compression defaults are pinned,
+/// while archive state (solid, volumes, header encryption,
+/// quick-open, recovery, comment) is preserved by the inner
+/// rewrite. An update/append rewrite keeps the user's
+/// explicit compression choices.
 fn rewrite_rar_entries(
+    path: &Path,
+    neutral: bool,
+    apply: impl FnMut(&Path, &[EntryInfo]) -> io::Result<usize>,
+) -> io::Result<usize> {
+    if !neutral {
+        return rewrite_rar_entries_inner(path, apply);
+    }
+    let saved: Vec<(&str, Option<String>)> = CANONICAL_OP_ENV
+        .iter()
+        .chain(SETTINGS_ENV_PROJECTION.iter().map(|(_, env_key)| env_key))
+        .map(|k| (*k, env::var(k).ok()))
+        .collect();
+    for (k, _) in &saved {
+        env::remove_var(k);
+    }
+    env::set_var("RUSTAR_CFG_OFF", "1");
+    env::set_var("RUSTAR_LEVEL", "5");
+    env::set_var("RUSTAR_METHOD", "default");
+    env::set_var("RUSTAR_DICTIONARY", (32 * 1024 * 1024).to_string());
+    let result = rewrite_rar_entries_inner(path, apply);
+    for (k, v) in saved {
+        match v {
+            Some(v) => env::set_var(k, v),
+            None => env::remove_var(k),
+        }
+    }
+    result
+}
+
+fn rewrite_rar_entries_inner(
     path: &Path,
     mut apply: impl FnMut(&Path, &[EntryInfo]) -> io::Result<usize>,
 ) -> io::Result<usize> {
@@ -23557,7 +24018,7 @@ fn append_rar_repack_gated(
             // the byte-split ZIP path always resplits.
             if volume_size().is_some() || !stale.is_empty() {
                 let removed = stale.len();
-                rewrite_rar_entries(archive, |staging, _infos| {
+                rewrite_rar_entries(archive, false, |staging, _infos| {
                     for name in &stale {
                         let p = staging.join(name);
                         if p.is_dir() {
@@ -23575,7 +24036,7 @@ fn append_rar_repack_gated(
             return Ok(());
         }
     }
-    let changed = rewrite_rar_entries(archive, |staging, _infos| {
+    let changed = rewrite_rar_entries(archive, false, |staging, _infos| {
         for name in &stale {
             let p = staging.join(name);
             if p.is_dir() {
@@ -23877,7 +24338,7 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
             .iter()
             .map(|n| normalize_entry_name(n).trim_end_matches('/').to_string())
             .collect();
-        let removed = rewrite_rar_entries(path, |staging, infos| {
+        let removed = rewrite_rar_entries(path, true, |staging, infos| {
             let mut removed = 0usize;
             for t in &targets {
                 let hit = infos.iter().any(|e| {
@@ -24135,7 +24596,7 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
         // not collide with destinations that are themselves
         // being renamed away.
         let renames_c = renames.clone();
-        rewrite_rar_entries(path, |staging, _infos| {
+        rewrite_rar_entries(path, true, |staging, _infos| {
             let mut temps: Vec<PathBuf> = Vec::with_capacity(renames_c.len());
             for (idx, (old, _)) in renames_c.iter().enumerate() {
                 let src = staging.join(old);
@@ -26261,6 +26722,11 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
             "-oh hard links are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
         ));
     }
+    if oi_active().is_some() && !ends_with_ci(&name, ".rar") && !is_tar_name(&name) {
+        return Err(bad(
+            "-oi identical-file references are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
+        ));
+    }
     if en_active() && !ends_with_ci(&name, ".rar") {
         return Err(bad("-en (no end of archive block) is only supported for RAR archives"));
     }
@@ -27159,9 +27625,26 @@ fn canonical_location(path: &Path) -> PathBuf {
     }
 }
 
+/// Comparison key for a canonical location. Case-insensitive
+/// filesystems (Windows, and APFS in its default form) treat
+/// two spellings differing only by case as one location even
+/// when neither path exists yet, so the key is case-folded
+/// there; case-sensitive filesystems keep the exact spelling,
+/// where `Foo` and `foo` are different files.
+fn alias_location_key(path: &Path, case_insensitive: bool) -> String {
+    let location = canonical_location(path).to_string_lossy().into_owned();
+    if case_insensitive {
+        case_fold(&location)
+    } else {
+        location
+    }
+}
+
 /// True when two paths alias one file or one location:
 /// hard-link identity, or the same canonical location through
-/// symlinked parents (case-folded where the filesystem is).
+/// symlinked parents (case-folded where the filesystem is
+/// case-insensitive, including for paths that do not exist
+/// yet, where identity comparison cannot see the alias).
 fn paths_alias(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -27171,15 +27654,57 @@ fn paths_alias(a: &Path, b: &Path) -> bool {
             return true;
         }
     }
-    let (x, y) = (canonical_location(a), canonical_location(b));
+    let case_insensitive = cfg!(any(windows, target_os = "macos", target_os = "ios"));
+    alias_location_key(a, case_insensitive)
+        == alias_location_key(b, case_insensitive)
+}
+
+/// Identity of an archive file for snapshot bracketing:
+/// stable file identity, size, and modification/change
+/// times. Size and mtime alone are weak (a same-size
+/// replacement can restore both); the stable identity
+/// catches replacement and the change time catches an
+/// in-place edit with a restored mtime, since setting
+/// times itself updates the change time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveIdentity {
+    pub stable: Option<(u64, u64)>,
+    pub size: u64,
+    pub modified: Option<(i64, u32)>,
+    pub changed: Option<(i64, u32)>,
+}
+
+pub fn archive_identity(path: &Path) -> io::Result<ArchiveIdentity> {
+    let meta = fs::metadata(path)?;
+    #[cfg(unix)]
+    let (modified, changed) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            Some((meta.mtime(), meta.mtime_nsec() as u32)),
+            Some((meta.ctime(), meta.ctime_nsec() as u32)),
+        )
+    };
     #[cfg(windows)]
-    {
-        x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        x == y
-    }
+    let (modified, changed) = {
+        let stamp = |t: io::Result<std::time::SystemTime>| {
+            t.ok().map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+                Err(e) => {
+                    let d = e.duration();
+                    (-(d.as_secs() as i64), d.subsec_nanos())
+                }
+            })
+        };
+        (stamp(meta.modified()), stamp(meta.created()))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (modified, changed) = (None, None);
+    Ok(ArchiveIdentity {
+        stable: stable_file_identity(path),
+        size: meta.len(),
+        modified,
+        changed,
+    })
 }
 
 /// One target's staged-install state, for identity-aware
@@ -27651,17 +28176,30 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
 
 /// Extended-attribute policy for staged installs. Mode,
 /// owner, and DACL are essential and fail the install.
-/// Extended attributes are not: a system or security
-/// attribute the process may not remove or set (EPERM /
-/// EACCES), an attribute the filesystem does not support
-/// (ENOTSUP), or a name/value the kernel rejects for its
-/// namespace (EINVAL) must not fail the whole operation or
-/// strand the staged payload. Such attributes are skipped
-/// and excluded from verification; every other error
-/// (ENOSPC, EIO, ...) still propagates.
+/// A benign `user.*` attribute the process may not remove
+/// or set (EPERM / EACCES), one the filesystem does not
+/// support (ENOTSUP), or a name/value the kernel rejects
+/// for its namespace (EINVAL) must not fail the whole
+/// operation or strand the staged payload, so it is
+/// skipped and excluded from verification. Every other
+/// attribute (`security.capability`, system, trusted, and
+/// any unknown namespace) is never silently passed: a
+/// refused set/remove is recorded, and verification then
+/// requires the exact wanted state on read-back, so a
+/// capability retained on the replacement or lost from
+/// the source refuses the install. Every other error
+/// (ENOSPC, EIO, ...) propagates immediately.
 fn xattr_error_skippable(error: &io::Error) -> bool {
     // EPERM, EACCES, EINVAL, ENOTSUP (Linux 95, macOS 45).
     matches!(error.raw_os_error(), Some(1) | Some(13) | Some(22) | Some(95) | Some(45))
+}
+
+/// Attributes whose refused set/remove may be skipped in
+/// verification. Only the user namespace is benign; all
+/// other namespaces carry security or system meaning, or
+/// are unknown and must be treated as if they do.
+fn xattr_benign(name: &[u8]) -> bool {
+    name.starts_with(b"user.")
 }
 
 /// Reconcile a staged file's extended attributes toward
@@ -27700,8 +28238,12 @@ fn reconcile_xattrs(
 }
 
 /// True when the attributes read back match the wanted set
-/// once skipped names are excluded from both sides. An
-/// attribute that appeared meanwhile is not skipped and
+/// once skipped benign names are excluded from both sides.
+/// A skipped non-benign name is compared exactly: the
+/// install passes only when read-back proves the wanted
+/// value (or absence) is already in place, never when a
+/// security or unknown attribute was retained or lost.
+/// An attribute that appeared meanwhile is not skipped and
 /// still fails the comparison.
 fn xattrs_match(
     want: &[(Vec<u8>, Vec<u8>)],
@@ -27710,7 +28252,9 @@ fn xattrs_match(
 ) -> bool {
     let filtered = |set: &[(Vec<u8>, Vec<u8>)]| {
         set.iter()
-            .filter(|(name, _)| !skipped.contains(name))
+            .filter(|(name, _)| {
+                !(skipped.contains(name) && xattr_benign(name))
+            })
             .cloned()
             .collect::<Vec<_>>()
     };
@@ -27729,7 +28273,7 @@ fn xattrs_match(
 /// clears capability xattrs, so they must be written after
 /// it). Destination-only xattrs are removed so the
 /// replacement carries the source set apart from skipped
-/// attributes, and mode/xattrs (Unix) or DACL protected
+/// benign attributes, and mode/xattrs (Unix) or DACL protected
 /// flag + owner + DACL bytes (Windows) are verified after.
 pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result<()> {
     let dst_meta = fs::symlink_metadata(dst).map_err(|e| {
@@ -27770,10 +28314,9 @@ pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result
         })?;
         let want = read_xattrs(source)?;
         let have = read_xattrs(dst)?;
-        // Attributes the system will not let this process
-        // remove or set are skipped, not fatal: the staged
-        // file may carry a system attribute, and the source
-        // may carry one only a privileged process can write.
+        // Benign attributes the system will not let this
+        // process remove or set are skipped; security and
+        // unknown attributes must read back exactly below.
         let skipped = reconcile_xattrs(
             &want,
             &have,
@@ -27787,7 +28330,7 @@ pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result
             ))
         })?;
         // Verify mode, owner, and the xattr set apart from
-        // any skipped attributes.
+        // any skipped benign attributes.
         let got_meta = fs::symlink_metadata(dst)?;
         if got_meta.permissions().mode() & 0o7777
             != src_meta.permissions().mode() & 0o7777
@@ -27801,7 +28344,7 @@ pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result
         }
         if !xattrs_match(&want, &read_xattrs(dst)?, &skipped) {
             return Err(bad(&format!(
-                "preserved extended attributes did not land on {}; refusing to install it",
+                "preserved extended attributes did not land on {} (security and unknown attributes must match exactly); refusing to install it",
                 dst.display()
             )));
         }
@@ -27849,8 +28392,9 @@ fn apply_default_metadata(dst: &Path) -> io::Result<()> {
         fs::set_permissions(dst, fs::Permissions::from_mode(want_mode)).map_err(|e| {
             bad(&format!("cannot set mode on {}: {e}", dst.display()))
         })?;
-        // A system attribute that cannot be removed stays;
-        // it does not fail a brand-new target either.
+        // A benign attribute that cannot be removed stays;
+        // a security or unknown attribute that cannot be
+        // removed refuses the install at verification.
         let have = read_xattrs(dst)?;
         let skipped = reconcile_xattrs(
             &[],
@@ -28196,22 +28740,338 @@ fn xattr_path_c(path: &Path) -> io::Result<std::ffi::CString> {
     })
 }
 
+/// Raw no-follow xattr calls, one shape for every platform:
+/// Linux/Android `l*` functions, macOS `*xattr` with
+/// XATTR_NOFOLLOW, and FreeBSD `extattr_*_link` (names are
+/// mapped to the user/system namespaces and lists are
+/// converted to the NUL-separated prefixed form). Other
+/// Unix platforms have no implementation here and fail
+/// closed instead of silently passing unseen attributes.
+#[cfg(unix)]
+unsafe fn raw_llistxattr(path: *const u8, list: *mut u8, size: usize) -> isize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn llistxattr(path: *const u8, list: *mut u8, size: usize) -> isize;
+        }
+        llistxattr(path, list, size)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        extern "C" {
+            fn listxattr(path: *const u8, list: *mut u8, size: usize, options: i32) -> isize;
+        }
+        listxattr(path, list, size, 0x0001)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        extern "C" {
+            fn extattr_list_link(
+                path: *const u8,
+                namespace: i32,
+                list: *mut u8,
+                size: usize,
+            ) -> isize;
+            fn __error() -> *mut i32;
+        }
+        let mut names: Vec<u8> = Vec::new();
+        let mut unsupported = 0;
+        for (namespace, prefix) in [(1i32, &b"user."[..]), (2i32, &b"system."[..])] {
+            let needed = extattr_list_link(path, namespace, std::ptr::null_mut(), 0);
+            if needed < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(45) {
+                    unsupported += 1;
+                    continue;
+                }
+                return -1;
+            }
+            if needed == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let got =
+                extattr_list_link(path, namespace, buf.as_mut_ptr(), buf.len());
+            if got < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(45) {
+                    unsupported += 1;
+                    continue;
+                }
+                return -1;
+            }
+            buf.truncate(got as usize);
+            // Length-prefixed names, no terminators.
+            let mut at = 0usize;
+            while at < buf.len() {
+                let len = buf[at] as usize;
+                at += 1;
+                if at + len > buf.len() {
+                    *__error() = 22;
+                    return -1;
+                }
+                names.extend_from_slice(prefix);
+                names.extend_from_slice(&buf[at..at + len]);
+                names.push(0);
+                at += len;
+            }
+        }
+        if unsupported == 2 {
+            *__error() = 45;
+            return -1;
+        }
+        if list.is_null() || size == 0 {
+            return names.len() as isize;
+        }
+        if size < names.len() {
+            *__error() = 34;
+            return -1;
+        }
+        std::ptr::copy_nonoverlapping(names.as_ptr(), list, names.len());
+        names.len() as isize
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (path, list, size);
+        -1
+    }
+}
+
+#[cfg(unix)]
+unsafe fn raw_lgetxattr(
+    path: *const u8,
+    name: *const u8,
+    value: *mut u8,
+    size: usize,
+) -> isize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn lgetxattr(path: *const u8, name: *const u8, value: *mut u8, size: usize) -> isize;
+        }
+        lgetxattr(path, name, value, size)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        extern "C" {
+            fn getxattr(
+                path: *const u8,
+                name: *const u8,
+                value: *mut u8,
+                size: usize,
+                position: u32,
+                options: i32,
+            ) -> isize;
+        }
+        getxattr(path, name, value, size, 0, 0x0001)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        extern "C" {
+            fn extattr_get_link(
+                path: *const u8,
+                namespace: i32,
+                name: *const u8,
+                value: *mut u8,
+                size: usize,
+            ) -> isize;
+            fn __error() -> *mut i32;
+        }
+        let Some((namespace, bare)) = freebsd_xattr_name(name) else {
+            *__error() = 22;
+            return -1;
+        };
+        extattr_get_link(path, namespace, bare.as_ptr() as *const u8, value, size)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (path, name, value, size);
+        -1
+    }
+}
+
+#[cfg(unix)]
+unsafe fn raw_lsetxattr(
+    path: *const u8,
+    name: *const u8,
+    value: *const u8,
+    size: usize,
+) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn lsetxattr(path: *const u8, name: *const u8, value: *const u8, size: usize, flags: i32) -> i32;
+        }
+        lsetxattr(path, name, value, size, 0)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        extern "C" {
+            fn setxattr(
+                path: *const u8,
+                name: *const u8,
+                value: *const u8,
+                size: usize,
+                position: u32,
+                options: i32,
+            ) -> i32;
+        }
+        setxattr(path, name, value, size, 0, 0x0001)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        extern "C" {
+            fn extattr_set_link(
+                path: *const u8,
+                namespace: i32,
+                name: *const u8,
+                value: *const u8,
+                size: usize,
+            ) -> isize;
+            fn __error() -> *mut i32;
+        }
+        let Some((namespace, bare)) = freebsd_xattr_name(name) else {
+            *__error() = 22;
+            return -1;
+        };
+        if extattr_set_link(path, namespace, bare.as_ptr() as *const u8, value, size) < 0 {
+            -1
+        } else {
+            0
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (path, name, value, size);
+        -1
+    }
+}
+
+#[cfg(unix)]
+unsafe fn raw_lremovexattr(path: *const u8, name: *const u8) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn lremovexattr(path: *const u8, name: *const u8) -> i32;
+        }
+        lremovexattr(path, name)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        extern "C" {
+            fn removexattr(path: *const u8, name: *const u8, options: i32) -> i32;
+        }
+        removexattr(path, name, 0x0001)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        extern "C" {
+            fn extattr_delete_link(
+                path: *const u8,
+                namespace: i32,
+                name: *const u8,
+            ) -> i32;
+            fn __error() -> *mut i32;
+        }
+        let Some((namespace, bare)) = freebsd_xattr_name(name) else {
+            *__error() = 22;
+            return -1;
+        };
+        extattr_delete_link(path, namespace, bare.as_ptr() as *const u8)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (path, name);
+        -1
+    }
+}
+
+/// FreeBSD namespace and bare name for a prefixed attribute
+/// name. Only the user and system namespaces exist there;
+/// any other prefix is refused rather than mapped loosely.
+#[cfg(target_os = "freebsd")]
+unsafe fn freebsd_xattr_name(name: *const u8) -> Option<(i32, std::ffi::CString)> {
+    let bytes = std::ffi::CStr::from_ptr(name as *const i8).to_bytes();
+    for (prefix, namespace) in [(&b"user."[..], 1i32), (&b"system."[..], 2i32)] {
+        if let Some(bare) = bytes.strip_prefix(prefix) {
+            if bare.is_empty() {
+                return None;
+            }
+            return std::ffi::CString::new(bare)
+                .ok()
+                .map(|bare| (namespace, bare));
+        }
+    }
+    None
+}
+
+/// Platforms without an xattr implementation refuse staged
+/// metadata work explicitly; unseen attributes must not
+/// pass as an empty set.
+#[cfg(unix)]
+fn xattr_platform_supported() -> io::Result<()> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    ))]
+    {
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        Err(bad(
+            "extended attributes are not supported on this platform; refusing to install staged files without verifying them",
+        ))
+    }
+}
+
 /// Extended attributes of a file as a sorted (name, value)
 /// list. Errors propagate, except a filesystem with no xattr
 /// support at all (ENOTSUP), which reads as an empty set on
-/// both sides of a preservation.
+/// both sides of a preservation. A list or value this
+/// process may not see is an error, never an empty set:
+/// unseen attributes cannot be verified.
 #[cfg(unix)]
 fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    extern "C" {
-        fn llistxattr(path: *const u8, list: *mut u8, size: usize) -> isize;
-        fn lgetxattr(path: *const u8, name: *const u8, value: *mut u8, size: usize) -> isize;
-    }
+    xattr_platform_supported()?;
     let path_c = xattr_path_c(path)?;
-    // No xattr support, or a list this process may not see,
-    // reads as no readable attributes under the skip policy.
-    let unsupported = |e: &io::Error| xattr_error_skippable(e);
+    // Only ENOTSUP (Linux 95, macOS/FreeBSD 45) reads as no
+    // attributes; EPERM/EACCES/EINVAL propagate.
+    let unsupported =
+        |e: &io::Error| matches!(e.raw_os_error(), Some(95) | Some(45));
     let names = unsafe {
-        let size = llistxattr(path_c.as_ptr() as *const u8, std::ptr::null_mut(), 0);
+        let size = raw_llistxattr(path_c.as_ptr() as *const u8, std::ptr::null_mut(), 0);
         if size < 0 {
             let e = io::Error::last_os_error();
             if unsupported(&e) {
@@ -28234,7 +29094,7 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
                 )));
             }
             let mut buf = vec![0u8; cap];
-            let got = llistxattr(path_c.as_ptr() as *const u8, buf.as_mut_ptr(), buf.len());
+            let got = raw_llistxattr(path_c.as_ptr() as *const u8, buf.as_mut_ptr(), buf.len());
             if got >= 0 {
                 buf.truncate(got as usize);
                 break buf;
@@ -28258,7 +29118,7 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let name_c = std::ffi::CString::new(name)
             .map_err(|_| bad("extended attribute name contains a NUL byte"))?;
         let value = unsafe {
-            let vsize = lgetxattr(
+            let vsize = raw_lgetxattr(
                 path_c.as_ptr() as *const u8,
                 name_c.as_ptr() as *const u8,
                 std::ptr::null_mut(),
@@ -28266,12 +29126,11 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
             );
             if vsize < 0 {
                 let e = io::Error::last_os_error();
-                // An attribute this process may not read, or
-                // one removed between listing and reading
-                // (ENODATA), is skipped like an unwritable one.
-                if xattr_error_skippable(&e)
-                    || matches!(e.raw_os_error(), Some(61) | Some(93))
-                {
+                // Only an attribute removed between listing
+                // and reading (ENODATA/ENOATTR) is skipped; an
+                // attribute this process may not read cannot
+                // be verified and propagates.
+                if matches!(e.raw_os_error(), Some(61) | Some(93) | Some(87)) {
                     continue;
                 }
                 return Err(bad(&format!(
@@ -28290,7 +29149,7 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
                     )));
                 }
                 let mut buf = vec![0u8; cap];
-                let got = lgetxattr(
+                let got = raw_lgetxattr(
                     path_c.as_ptr() as *const u8,
                     name_c.as_ptr() as *const u8,
                     buf.as_mut_ptr(),
@@ -28305,9 +29164,7 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
                     cap = cap.saturating_mul(2);
                     continue;
                 }
-                if xattr_error_skippable(&e)
-                    || matches!(e.raw_os_error(), Some(61) | Some(93))
-                {
+                if matches!(e.raw_os_error(), Some(61) | Some(93) | Some(87)) {
                     break None;
                 }
                 return Err(bad(&format!(
@@ -28327,19 +29184,16 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
 
 #[cfg(unix)]
 fn set_xattr(path: &Path, name: &[u8], value: &[u8]) -> io::Result<()> {
-    extern "C" {
-        fn lsetxattr(path: *const u8, name: *const u8, value: *const u8, size: usize, flags: i32) -> i32;
-    }
+    xattr_platform_supported()?;
     let path_c = xattr_path_c(path)?;
     let name_c = std::ffi::CString::new(name)
         .map_err(|_| bad("extended attribute name contains a NUL byte"))?;
     let rc = unsafe {
-        lsetxattr(
+        raw_lsetxattr(
             path_c.as_ptr() as *const u8,
             name_c.as_ptr() as *const u8,
             value.as_ptr(),
             value.len(),
-            0,
         )
     };
     if rc != 0 {
@@ -28352,14 +29206,12 @@ fn set_xattr(path: &Path, name: &[u8], value: &[u8]) -> io::Result<()> {
 
 #[cfg(unix)]
 fn remove_xattr(path: &Path, name: &[u8]) -> io::Result<()> {
-    extern "C" {
-        fn lremovexattr(path: *const u8, name: *const u8) -> i32;
-    }
+    xattr_platform_supported()?;
     let path_c = xattr_path_c(path)?;
     let name_c = std::ffi::CString::new(name)
         .map_err(|_| bad("extended attribute name contains a NUL byte"))?;
     let rc = unsafe {
-        lremovexattr(path_c.as_ptr() as *const u8, name_c.as_ptr() as *const u8)
+        raw_lremovexattr(path_c.as_ptr() as *const u8, name_c.as_ptr() as *const u8)
     };
     if rc != 0 {
         // Raw OS error, as in set_xattr.
@@ -29913,8 +30765,17 @@ fn rar5_block(htype: u64, hflags: u64, extra: Option<&[u8]>, data_size: Option<u
 }
 
 fn rar_is_locked(path: &Path) -> bool {
+    // The validated payload offset, so an SFX stub carrying
+    // the signature literal is not mistaken for the archive.
+    rar_is_locked_at(path, rar_offset(path).unwrap_or(0))
+}
+
+fn rar_is_locked_at(path: &Path, offset: u64) -> bool {
     // Read only the main-header prefix, never the whole archive.
     let Ok(mut f) = File::open(path) else { return false };
+    if f.seek(SeekFrom::Start(offset)).is_err() {
+        return false;
+    }
     let mut data = vec![0u8; 65536];
     let Ok(n) = f.read(&mut data) else { return false };
     data.truncate(n);
@@ -33108,35 +33969,25 @@ pub struct ArchiveMeta {
     pub has_comment: bool,
 }
 
-/// Offset of `magic` within the first `cap` bytes (SFX stub size
-/// for formats whose payload is not located from the tail).
-fn signature_offset(path: &Path, magic: &[u8], cap: u64) -> u64 {
-    let Ok(mut f) = File::open(path) else {
-        return 0;
-    };
-    let mut data = Vec::new();
-    if std::io::Read::by_ref(&mut f).take(cap).read_to_end(&mut data).is_err() {
-        return 0;
-    }
-    if data.len() < magic.len() {
-        return 0;
-    }
-    data.windows(magic.len())
-        .position(|w| w == magic)
-        .map(|p| p as u64)
-        .unwrap_or(0)
-}
-
+/// Archive metadata from the archive's own format layer
+/// only. Lock, comment, version, and SFX size are read from
+/// the structures the detected format validates; a hybrid
+/// file cannot borrow another format's identity (an appended
+/// ZIP end record does not give a RAR archive a ZIP comment
+/// or lock, and a signature literal inside an SFX stub is
+/// not the payload). The recovery trailer is format-agnostic
+/// and geometry-validated at the end of the file, so it is
+/// reported for any detected archive carrying one.
 pub fn archive_meta(path: &Path) -> ArchiveMeta {
-    let mut meta = ArchiveMeta {
-        locked: zip_is_locked(path) || rar_is_locked(path),
-        has_comment: matches!(get_comment(path), Ok(Some(_))),
-        ..Default::default()
-    };
-    // Recovery record may sit in any trailer layer.
-    meta.recovery_percent = trailer_recovery_percent(path);
-    match detect(path) {
+    let mut meta = ArchiveMeta::default();
+    let format = detect(path);
+    if format.is_ok() {
+        meta.recovery_percent = trailer_recovery_percent(path);
+    }
+    match format {
         Ok(Format::Zip) => {
+            meta.locked = zip_is_locked(path);
+            meta.has_comment = matches!(get_comment(path), Ok(Some(_)));
             meta.sfx_size = zip_offset(path).unwrap_or(0);
             if let Ok(records) = zip_cd_records(path) {
                 let mut version = 0u16;
@@ -33168,18 +34019,26 @@ pub fn archive_meta(path: &Path) -> ArchiveMeta {
             }
         }
         Ok(Format::Rar) => {
+            // Validated payload offset: the stub itself can
+            // contain the signature literal before the archive.
+            let offset = rar_offset(path).unwrap_or(0);
+            meta.sfx_size = offset;
+            meta.locked = rar_is_locked_at(path, offset);
+            meta.has_comment = matches!(get_comment(path), Ok(Some(_)));
             let mut head = [0u8; 8];
-            if File::open(path)
-                .and_then(|mut f| f.read_exact(&mut head))
-                .is_ok()
-                && head.starts_with(b"Rar!\x1a\x07\x01\x00")
-            {
+            let read = File::open(path).and_then(|mut f| {
+                f.seek(SeekFrom::Start(offset))?;
+                f.read_exact(&mut head)
+            });
+            if read.is_ok() && head.starts_with(b"Rar!\x1a\x07\x01\x00") {
                 meta.version_to_extract = Some("5.0".to_string());
             }
-            meta.sfx_size = signature_offset(path, b"Rar!\x1a\x07", 64 * 1024 * 1024);
             meta.dictionary_size = max_declared_dictionary(path);
         }
         Ok(Format::SevenZ) => {
+            // Detection recognizes 7z only at offset 0, so the
+            // SFX size is 0; a signature found deeper in the
+            // file is entry data, not a stub boundary.
             let mut head = [0u8; 8];
             if File::open(path)
                 .and_then(|mut f| f.read_exact(&mut head))
@@ -33188,8 +34047,7 @@ pub fn archive_meta(path: &Path) -> ArchiveMeta {
             {
                 meta.version_to_extract = Some(format!("{}.{}", head[6], head[7]));
             }
-            meta.sfx_size =
-                signature_offset(path, b"7z\xbc\xaf\x27\x1c", 64 * 1024 * 1024);
+            meta.sfx_size = 0;
         }
         _ => {}
     }
@@ -35575,6 +36433,44 @@ mod tests {
         assert_eq!(meta.sfx_size, 0);
         assert!(!meta.locked && !meta.has_comment);
         assert!(meta.recovery_percent.is_none());
+        // Hybrid identity: a RAR archive with an appended ZIP
+        // end record carrying a comment and the lock marker
+        // does not borrow ZIP identity, and a stub containing
+        // the RAR signature literal is not the payload.
+        let rar_path = dir.join("pack.rar");
+        create_archive(
+            &rar_path,
+            &[dir.join("a.txt").to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let rar_bytes = fs::read(&rar_path).unwrap();
+        let mut forged = rar_bytes.clone();
+        let comment = format!("forged comment\n{LOCK_MARKER}");
+        forged.extend_from_slice(b"PK\x05\x06");
+        forged.extend_from_slice(&[0u8; 16]);
+        forged.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        forged.extend_from_slice(comment.as_bytes());
+        fs::write(&rar_path, &forged).unwrap();
+        let meta = archive_meta(&rar_path);
+        assert!(!meta.locked, "appended ZIP lock marker forged RAR lock");
+        assert!(!meta.has_comment, "appended ZIP comment forged RAR comment");
+        assert!(!archive_locked(&rar_path));
+        // SFX form: stub bytes contain the signature literal
+        // before the validated payload.
+        let stub = b"MZ stub Rar!\x1a\x07\x01\x00 literal padding......".to_vec();
+        let mut sfx = stub.clone();
+        sfx.extend_from_slice(&rar_bytes);
+        fs::write(&rar_path, &sfx).unwrap();
+        let meta = archive_meta(&rar_path);
+        assert_eq!(meta.sfx_size, stub.len() as u64, "{meta:?}");
+        assert_eq!(meta.version_to_extract.as_deref(), Some("5.0"));
+        // Identity: same-size replacement is a change.
+        let id_before = archive_identity(&zip_path).unwrap();
+        let mut zip_bytes = fs::read(&zip_path).unwrap();
+        let last = zip_bytes.len() - 1;
+        zip_bytes[last] ^= 1;
+        fs::write(&zip_path, &zip_bytes).unwrap();
+        assert_ne!(archive_identity(&zip_path).unwrap(), id_before);
         let _ = fs::remove_dir_all(&dir);
         // FINDDLG text search: case, whole word, wrap.
         assert_eq!(find_in_text("a Cat cat", "cat", false, false, 0), Some((2, 5)));
@@ -36673,6 +37569,18 @@ mod tests {
     fn staged_alias_rollback_appeared_and_metadata() {
         use std::os::unix::fs::PermissionsExt;
         let dir = unique_temp_dir("rustrar-staged-alias").unwrap();
+        // Case-insensitive alias identity for paths that do
+        // not exist yet (APFS/Windows): spellings differing
+        // only by case are one location; on a case-sensitive
+        // filesystem they are different files.
+        assert_eq!(
+            alias_location_key(&dir.join("Foo.rev"), true),
+            alias_location_key(&dir.join("foo.rev"), true)
+        );
+        assert_ne!(
+            alias_location_key(&dir.join("Foo.rev"), false),
+            alias_location_key(&dir.join("foo.rev"), false)
+        );
         // Stage aliasing another pair's target refuses
         // before anything moves.
         fs::write(dir.join("a.rev"), b"old-a").unwrap();
@@ -36742,10 +37650,11 @@ mod tests {
 
     #[test]
     fn xattr_skip_policy_and_staged_cleanup() {
-        // Simulated refusals: a system attribute that cannot
-        // be removed and a security attribute that cannot be
-        // set are skipped, ordinary attributes still land,
-        // and verification ignores only the skipped names.
+        // Simulated refusals: a benign attribute that cannot
+        // be removed is skipped, ordinary attributes still
+        // land, and a security attribute that cannot be set
+        // is recorded but never passes verification unless
+        // read-back proves the exact wanted state.
         let want = vec![
             (b"security.example".to_vec(), b"1".to_vec()),
             (b"user.keep".to_vec(), b"yes".to_vec()),
@@ -36781,10 +37690,29 @@ mod tests {
             (b"user.keep".to_vec(), b"yes".to_vec()),
             (b"user.system_taint".to_vec(), b"1".to_vec()),
         ];
-        assert!(xattrs_match(&want, &got, &skipped));
+        // The lost security attribute fails verification:
+        // it is never silently passed.
+        assert!(!xattrs_match(&want, &got, &skipped));
+        // The same refusal passes only when read-back shows
+        // the exact wanted value already in place.
+        let mut exact = got.clone();
+        exact.insert(0, (b"security.example".to_vec(), b"1".to_vec()));
+        assert!(xattrs_match(&want, &exact, &skipped));
+        // A retained destination-only capability fails too.
+        let retained = vec![
+            (b"security.capability".to_vec(), b"cap".to_vec()),
+            (b"user.keep".to_vec(), b"yes".to_vec()),
+        ];
+        let mut cap_skipped = HashSet::new();
+        cap_skipped.insert(b"security.capability".to_vec());
+        assert!(!xattrs_match(
+            &[(b"user.keep".to_vec(), b"yes".to_vec())],
+            &retained,
+            &cap_skipped
+        ));
         // An attribute that appeared meanwhile is not
         // skipped and fails verification.
-        let mut appeared = got.clone();
+        let mut appeared = exact.clone();
         appeared.push((b"user.appeared".to_vec(), b"x".to_vec()));
         assert!(!xattrs_match(&want, &appeared, &skipped));
         // A real storage error still propagates.
@@ -38114,6 +39042,25 @@ mod tests {
             assert!(key.starts_with("RUSTAR_"), "unexpected cleared key {key}");
         }
         assert!(CANONICAL_OP_ENV.len() >= 160);
+        // Exclusions are shared and disjoint from the cleared
+        // set; the settings projection has no duplicate keys,
+        // and its env keys are cleared by both front ends
+        // (canonical overlap only for settings-backed options).
+        for key in OP_ENV_EXCLUSIONS {
+            assert!(
+                !CANONICAL_OP_ENV.contains(key),
+                "excluded key {key} is also cleared"
+            );
+        }
+        let mut projection_seen = std::collections::HashSet::new();
+        for (key, env_key) in SETTINGS_ENV_PROJECTION {
+            assert!(projection_seen.insert(env_key), "duplicate projection {env_key}");
+            assert!(!key.is_empty() && env_key.starts_with("RUSTAR_"));
+            assert!(
+                !OP_ENV_EXCLUSIONS.contains(env_key),
+                "projection key {env_key} is also excluded"
+            );
+        }
         let switches = parse_additional_switches(
             "-m5 -md32m -mlp -mc1 -me1 -v10m -s -ep1 -x*.tmp -n*.txt -mszip \
              -oi1:1024 -os -ow -ol -oh -ao -ac -dh -dr -qo -htb -en -ed \
@@ -38235,6 +39182,140 @@ mod tests {
             zip_cd_records(&arc).is_err(),
             "local sentinel without ZIP64 extra listed"
         );
+        // Data descriptors: width follows the ZIP64 state,
+        // local bit-3 values must be placeholders or exact,
+        // and stale central ZIP64 values must agree.
+        let build_desc = |local_crc: u32,
+                          local_comp: u32,
+                          local_uncomp: u32,
+                          local_extra: &[u8],
+                          descriptor: &[u8],
+                          cd_extra: &[u8]|
+         -> Vec<u8> {
+            let name = b"a.txt";
+            let data = b"hi";
+            let crc = 0x1234_5678u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&0x08u16.to_le_bytes()); // bit 3
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&local_crc.to_le_bytes());
+            out.extend_from_slice(&local_comp.to_le_bytes());
+            out.extend_from_slice(&local_uncomp.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(local_extra);
+            out.extend_from_slice(data);
+            out.extend_from_slice(descriptor);
+            let cd_off = out.len() as u32;
+            out.extend_from_slice(b"PK\x01\x02");
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&45u16.to_le_bytes());
+            out.extend_from_slice(&0x08u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(cd_extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(cd_extra);
+            let cd_size = out.len() as u32 - cd_off;
+            out.extend_from_slice(b"PK\x05\x06");
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+        let crc = 0x1234_5678u32;
+        let mut desc32 = b"PK\x07\x08".to_vec();
+        desc32.extend_from_slice(&crc.to_le_bytes());
+        desc32.extend_from_slice(&2u32.to_le_bytes());
+        desc32.extend_from_slice(&2u32.to_le_bytes());
+        let mut desc64 = b"PK\x07\x08".to_vec();
+        desc64.extend_from_slice(&crc.to_le_bytes());
+        desc64.extend_from_slice(&2u64.to_le_bytes());
+        desc64.extend_from_slice(&2u64.to_le_bytes());
+        let check = |bytes: Vec<u8>| {
+            fs::write(&arc, bytes).unwrap();
+            zip_cd_records(&arc).is_ok()
+        };
+        // Plain entry: 32-bit descriptor only.
+        assert!(check(build_desc(0, 0, 0, &[], &desc32, &[])));
+        assert!(!check(build_desc(0, 0, 0, &[], &desc64, &[])));
+        // ZIP64 entry: 64-bit descriptor only.
+        assert!(check(build_desc(
+            0,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            &zip64(&[2, 2]),
+            &desc64,
+            &[]
+        )));
+        assert!(!check(build_desc(
+            0,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            &zip64(&[2, 2]),
+            &desc32,
+            &[]
+        )));
+        // Zero-placeholder local ZIP64 values are the streamed
+        // form; nonzero mismatches refuse.
+        assert!(check(build_desc(0, 0, 0, &zip64(&[0, 0]), &desc64, &[])));
+        assert!(!check(build_desc(0, 0, 0, &zip64(&[9, 2]), &desc64, &[])));
+        // Nonzero wrong local CRC/sizes under bit 3 refuse.
+        assert!(!check(build_desc(0x9999, 0, 0, &[], &desc32, &[])));
+        assert!(!check(build_desc(0, 5, 0, &[], &desc32, &[])));
+        assert!(check(build_desc(crc, 2, 2, &[], &desc32, &[])));
+        // Stale central ZIP64 values must agree with the
+        // central fields they copy.
+        assert!(check(build_desc(0, 0, 0, &[], &desc32, &zip64(&[2, 2]))));
+        assert!(!check(build_desc(0, 0, 0, &[], &desc32, &zip64(&[9]))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oi_identical_files_become_references() {
+        let dir = unique_temp_dir("rustrar-oi-test").unwrap();
+        fs::write(dir.join("a.bin"), b"identical content here").unwrap();
+        fs::write(dir.join("b.bin"), b"identical content here").unwrap();
+        fs::write(dir.join("c.bin"), b"different content here").unwrap();
+        let inputs: Vec<String> = ["a.bin", "b.bin", "c.bin"]
+            .iter()
+            .map(|n| dir.join(n).to_string_lossy().into_owned())
+            .collect();
+        env::set_var("RUSTAR_OI_MODE", "1");
+        env::remove_var("RUSTAR_OI_MIN");
+        let collected =
+            collect_entries(&dir.join("out.rar"), &inputs).unwrap();
+        env::remove_var("RUSTAR_OI_MODE");
+        assert_eq!(collected[0].hard_link, None);
+        assert_eq!(collected[1].hard_link.as_deref(), Some("a.bin"));
+        assert_eq!(collected[2].hard_link, None);
+        // A minimum size above the files disables references.
+        env::set_var("RUSTAR_OI_MODE", "1");
+        env::set_var("RUSTAR_OI_MIN", "1024");
+        let collected =
+            collect_entries(&dir.join("out.rar"), &inputs).unwrap();
+        env::remove_var("RUSTAR_OI_MODE");
+        env::remove_var("RUSTAR_OI_MIN");
+        assert!(collected.iter().all(|e| e.hard_link.is_none()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -38246,7 +39327,11 @@ mod tests {
         assert_eq!(ep4_strip("\u{212A}/file.txt", "k"), "file.txt");
         assert_eq!(ep4_strip("k/file.txt", "\u{212A}"), "file.txt");
         assert_eq!(ep4_strip("Docs/Sub/file.txt", "docs"), "Sub/file.txt");
-        assert_eq!(ep4_strip("docs/", "docs"), "docs/");
+        // Exact match has no remainder; the last component is
+        // not re-added.
+        assert_eq!(ep4_strip("docs/", "docs"), "");
+        assert_eq!(ep4_strip("docs", "DOCS"), "");
+        assert_eq!(ep4_strip("C_/Users", "Users"), "");
         assert_eq!(ep4_strip("kelvin/file.txt", "k"), "kelvin/file.txt");
         // Case folding, not lowercasing: ß/ss, final sigma,
         // micro sign/mu, long s, and ligatures compare equal
@@ -38257,6 +39342,26 @@ mod tests {
         assert_eq!(ep4_strip("\u{00b5}m/file.txt", "\u{039c}M"), "file.txt");
         assert_eq!(ep4_strip("\u{017f}ecret/file.txt", "SECRET"), "file.txt");
         assert_eq!(ep4_strip("\u{fb00}oo/file.txt", "FFOO"), "file.txt");
+        // Remaining full-fold expansions: Greek ypogegrammeni,
+        // Armenian ech-yiwn, Cyrillic small letters, and the
+        // Latin digraph/modifier forms.
+        assert_eq!(
+            ep4_strip("\u{1f88}/file.txt", "\u{1f00}\u{03b9}"),
+            "file.txt"
+        );
+        assert_eq!(
+            ep4_strip("\u{1f00}\u{03b9}/file.txt", "\u{1f80}"),
+            "file.txt"
+        );
+        assert_eq!(ep4_strip("\u{0587}/file.txt", "\u{0565}\u{0582}"), "file.txt");
+        assert_eq!(ep4_strip("\u{1c80}/file.txt", "\u{0432}"), "file.txt");
+        assert_eq!(ep4_strip("\u{0149}/file.txt", "\u{02bc}n"), "file.txt");
+        assert_eq!(ep4_strip("\u{1e9b}/file.txt", "\u{1e61}"), "file.txt");
+        assert_eq!(
+            ep4_strip("\u{0390}/file.txt", "\u{03b9}\u{0308}\u{0301}"),
+            "file.txt"
+        );
+        assert_eq!(ep4_strip("\u{13a0}/file.txt", "\u{ab70}"), "file.txt");
         assert_eq!(ep4_strip("strasse/file.txt", "strass"), "strasse/file.txt");
         assert_eq!(ep4_strip("other/file.txt", "docs"), "other/file.txt");
         // Verbatim Windows prefixes name the same components
