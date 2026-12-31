@@ -18855,6 +18855,13 @@ fn sfx_options_dialog(
                 );
                 return false;
             }
+            if !ctx.get(111).trim().is_empty() && ctx.get(110).trim().is_empty() {
+                err_box(
+                    ctx.hwnd,
+                    "A TempMode title needs a TempMode question.",
+                );
+                return false;
+            }
             true
         }));
         let mut initial = DlgResult::default();
@@ -18987,8 +18994,11 @@ pub fn sfx_stub_dialog(opts: &crate::SfxOptions, default_dest: &Path) -> Option<
         .clone()
         .unwrap_or_else(|| "RustRAR SFX".to_string());
     if let Some(license) = &opts.license {
+        // Same default as the console and small stubs: a
+        // license without its own title is "License", not
+        // the destination dialog's title.
         let mut spec = DlgSpec::new(
-            opts.license_title.as_deref().unwrap_or(&title),
+            opts.license_title.as_deref().unwrap_or("License"),
             320,
             210,
         );
