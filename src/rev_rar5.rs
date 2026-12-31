@@ -225,6 +225,7 @@ pub fn create(
     Ok(())
 }
 
+#[derive(Debug)]
 struct RarRev {
     rec_num: usize,
     data_count: usize,

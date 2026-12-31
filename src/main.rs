@@ -27515,8 +27515,16 @@ fn set_security(path: &Path, info: u32, owner: *mut u8, dacl: *mut u8) -> io::Re
 fn reset_dacl_inherit(to: &Path) -> io::Result<()> {
     // DACL_SECURITY_INFORMATION (4) with
     // UNPROTECTED_DACL_SECURITY_INFORMATION (0x20000000)
-    // and a null DACL re-enables inheritance.
-    set_security(to, 4 | 0x2000_0000, std::ptr::null_mut(), std::ptr::null_mut())?;
+    // and an empty ACL re-enables inheritance; a null DACL
+    // leaves the protected flag set on some Windows builds
+    // and would grant everyone full access meanwhile.
+    let mut empty_acl = [2u8, 0, 8, 0, 0, 0, 0, 0];
+    set_security(
+        to,
+        4 | 0x2000_0000,
+        std::ptr::null_mut(),
+        empty_acl.as_mut_ptr(),
+    )?;
     if read_security(to)?.protected {
         return Err(bad(&format!(
             "inherited DACL did not land on {}; refusing to install it",
@@ -30304,6 +30312,7 @@ fn rev_path(dir: &Path, stem: &str, index: usize) -> PathBuf {
     }
 }
 
+#[derive(Debug)]
 struct RevInfo {
     index: usize,
     count: usize,
