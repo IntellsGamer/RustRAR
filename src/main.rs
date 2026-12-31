@@ -5558,8 +5558,13 @@ fn ini_file_switches(path: &Path) -> Option<Vec<String>> {
     let text = fs::read_to_string(path).ok()?;
     let mut out = Vec::new();
     for line in text.lines() {
-        if let Some(v) = line.trim().strip_prefix("switches=") {
-            out.extend(v.split_whitespace().map(str::to_string));
+        // Key parsing trims spaces around the key and the
+        // '=' like the other key=value readers, so a spaced
+        // `switches = -r` line carries its switches too.
+        if let Some((key, v)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("switches") {
+                out.extend(v.split_whitespace().map(str::to_string));
+            }
         }
     }
     Some(out)
@@ -13136,6 +13141,22 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
         return Err(bad("unknown archive extension (use .zip/.jar/.epub/.docx/.apk, .7z, .rar, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst)"));
     }
     validate_create_switches(archive)?;
+    // Add/update onto an existing file (or volume set named
+    // by its base) whose contents are a different format
+    // than its name refuses before any route below
+    // (freshen-add removal, volume split, fresh create on a
+    // format mismatch) can replace it based on the name. An
+    // explicit -af format and a direct create are deliberate
+    // recreates and keep their behavior.
+    if af.is_empty()
+        && (env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1")
+            || env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1")
+            || env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1")
+            || env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1")
+            || as_active())
+    {
+        ensure_no_foreign_magic_set(archive, "add/update")?;
+    }
     if password().is_some() && tar_name {
         return Err(bad("tar formats cannot be encrypted; use rar, zip or 7z for password protection"));
     }
@@ -18446,10 +18467,17 @@ impl SfxOptions {
 
 /// Drop any previous SFX script from a payload comment, keeping
 /// the rest verbatim (brace-block bodies included in the drop).
+/// Script lines are recognized with the same key parsing the
+/// script readers use: the line and the key are trimmed, so a
+/// spaced `Silent = 1` or `Setup = app.exe` line is dropped
+/// exactly like the unspaced form the readers also honor.
+/// Splitting on '=' keeps every slice on a character boundary,
+/// so a comment line starting with multi-byte text is kept
+/// verbatim instead of panicking the strip.
 fn strip_sfx_script(comment: &str) -> Vec<String> {
     const KEYS: [&str; 10] = [
-        "Title=", "Text=", "License=", "Path=", "Setup=", "Silent=", "Overwrite=",
-        "Shortcut=", "Icon=", "TempMode",
+        "Title", "Text", "License", "Path", "Setup", "Silent", "Overwrite",
+        "Shortcut", "Icon", "TempMode",
     ];
     let mut kept = Vec::new();
     let mut lines = comment.lines();
@@ -18468,9 +18496,12 @@ fn strip_sfx_script(comment: &str) -> Vec<String> {
             },
         };
         let l = raw.trim();
+        let parsed = l.split_once('=').map(|(key, value)| (key.trim(), value.trim()));
+        let key = parsed.map(|(key, _)| key);
         let is_script = l == ";RustRAR SFX script"
-            || KEYS.iter().any(|k| {
-                l.len() >= k.len() && l[..k.len()].eq_ignore_ascii_case(k)
+            || l.eq_ignore_ascii_case("TempMode")
+            || key.is_some_and(|key| {
+                KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
             });
         if is_script {
             // A brace block body is dropped whole, by brace
@@ -18478,12 +18509,17 @@ fn strip_sfx_script(comment: &str) -> Vec<String> {
             // cannot end the drop early and leak the rest of
             // the license into the kept comment. A remainder
             // after the matching brace is comment text again.
-            let lower = l.to_lowercase();
-            let brace_block = (lower.starts_with("text=")
-                && l[5..].trim_start().starts_with('{'))
-                || (lower.starts_with("license=") && l.contains('{'));
+            // The brace forms mirror the readers: Text={...}
+            // and License=<title>{...}, spaced keys included.
+            let brace_block = match parsed {
+                Some((key, value)) => {
+                    (key.eq_ignore_ascii_case("Text") && value.starts_with('{'))
+                        || (key.eq_ignore_ascii_case("License") && value.contains('{'))
+                }
+                None => false,
+            };
             if brace_block {
-                let value = l.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+                let value = parsed.map(|(_, value)| value).unwrap_or("");
                 let (_, _, remainder) = read_sfx_brace_block(value, &mut lines);
                 if !remainder.is_empty() {
                     queued.push_back(remainder);
@@ -24242,6 +24278,54 @@ fn update_split_volume_set(
     Ok(())
 }
 
+/// True when the file is a plain archive of the detected
+/// format at offset 0: a 7z signature header that parses, or
+/// a compression stream that decodes to its end. A bare magic
+/// prefix in front of other bytes is not plain, even though
+/// detection names the format from the magic alone. Stream
+/// output is discarded with a cap, so the check stays bounded
+/// on a highly compressible file; past the cap the stream is
+/// taken as plain rather than decoded without limit here.
+fn plain_detected_archive(path: &Path, format: Format) -> bool {
+    fn stream_decodes(mut decoder: Box<dyn Read>) -> bool {
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            match decoder.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(n) => {
+                    total += n as u64;
+                    if total > 1024 * 1024 * 1024 {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    let Ok(file) = File::open(path) else { return false };
+    match format {
+        // A header whose CRCs do not check out is a crafted
+        // prefix, not a plain archive, even though the header
+        // check reports it as a warning-level result.
+        Format::SevenZ => check_7z_header(path).is_ok_and(|check| !check.corrupt),
+        Format::Gz | Format::TarGz => {
+            stream_decodes(Box::new(flate2::read::MultiGzDecoder::new(file)))
+        }
+        Format::Bz2 | Format::TarBz2 => {
+            stream_decodes(Box::new(bzip2::read::MultiBzDecoder::new(file)))
+        }
+        Format::Xz | Format::TarXz => {
+            stream_decodes(Box::new(xz2::read::XzDecoder::new_multi_decoder(file)))
+        }
+        Format::Zst | Format::TarZst => match zstd::Decoder::new(file) {
+            Ok(decoder) => stream_decodes(Box::new(decoder)),
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
 /// SFX payload offset for ZIP/RAR, 0 for plain archives.
 fn sfx_offset_of(path: &Path) -> u64 {
     // A plain archive at offset 0 is not an SFX, whatever
@@ -24251,6 +24335,17 @@ fn sfx_offset_of(path: &Path) -> u64 {
     if zip_off == Some(0) || rar_off == Some(0) {
         return 0;
     }
+    // The earliest validated payload past a prefix, if any.
+    // The payload scans themselves are validated, so either
+    // one finding a payload past a prefix is an SFX for
+    // mutation purposes, whatever the prefix or the file
+    // name says.
+    let payload_off = zip_off
+        .filter(|o| *o > 0)
+        .into_iter()
+        .chain(rar_off.filter(|o| *o > 0))
+        .min()
+        .unwrap_or(0);
     match detect(path) {
         Ok(Format::Zip) => zip_off.unwrap_or(0),
         Ok(Format::Rar) => rar_off.unwrap_or(0),
@@ -24289,31 +24384,35 @@ fn sfx_offset_of(path: &Path) -> u64 {
             if plain_tar {
                 0
             } else {
-                zip_off
-                    .filter(|o| *o > 0)
-                    .into_iter()
-                    .chain(rar_off.filter(|o| *o > 0))
-                    .min()
-                    .unwrap_or(0)
+                payload_off
             }
         }
-        Ok(_) => 0,
+        // Detection names 7z and the compression streams
+        // from their magic at offset 0, before any payload
+        // scan. A magic prefix in front of a ZIP/RAR payload
+        // therefore detects as that format, and trusting it
+        // here let add/delete/update rebuild over the file
+        // and destroy prefix and payload, where a garbage
+        // prefix in front of the same payload was refused.
+        // A plain archive of the detected format stays plain
+        // even when it contains a stored ZIP/RAR entry; a
+        // magic prefix that is not a plain archive of its
+        // detected format leaves the payload as the archive
+        // a mutator would rewrite, so it counts as an SFX.
+        Ok(format) => {
+            if payload_off > 0 && !plain_detected_archive(path, format) {
+                payload_off
+            } else {
+                0
+            }
+        }
         // Detection gates a prepended RAR payload on an
         // executable prefix or a .rar/.exe name. A garbage
         // prefix with a payload of the other format (a RAR
         // payload in a .zip name above all) detects as
         // nothing, and trusting that here let add/update
         // rebuild over it and destroy prefix and payload.
-        // The payload scans themselves are validated, so
-        // either one finding a payload past a prefix is an
-        // SFX for mutation purposes, whatever the prefix or
-        // the file name says.
-        Err(_) => zip_off
-            .filter(|o| *o > 0)
-            .into_iter()
-            .chain(rar_off.filter(|o| *o > 0))
-            .min()
-            .unwrap_or(0),
+        Err(_) => payload_off,
     }
 }
 
@@ -24328,10 +24427,150 @@ fn ensure_not_sfx(path: &Path, what: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Refuse an add/update that would mutate a file whose
+/// contents are one archive format while its name says
+/// another. Detection reads the contents, so the name alone
+/// must not turn the operation into a fresh create over the
+/// existing file, or into a rebuild in the detected format
+/// under the misleading name. The file is left
+/// byte-identical; renaming it to match its contents makes
+/// it a normal archive of that format again. A garbage or
+/// empty placeholder detects as nothing and keeps the
+/// fresh-create behavior, as does a ZIP/RAR file under the
+/// other name, which updates as its detected format. A bare
+/// compression stream matches the tar name of the same
+/// stream, which is how the first part of a split tar set
+/// detects.
+fn ensure_no_foreign_magic(path: &Path, what: &str) -> io::Result<()> {
+    ensure_no_foreign_magic_named(path, path, what)
+}
+
+/// As above, with the format name taken from `named_path`
+/// and the contents read from `contents_path`: a volume set
+/// is named by its base, which may not exist as a file,
+/// while its first part carries the contents.
+fn ensure_no_foreign_magic_named(
+    named_path: &Path,
+    contents_path: &Path,
+    what: &str,
+) -> io::Result<()> {
+    fn format_label(format: Format) -> &'static str {
+        match format {
+            Format::Zip => "ZIP",
+            Format::Rar => "RAR",
+            Format::SevenZ => "7z",
+            Format::Tar => "tar",
+            Format::TarGz => "tar.gz",
+            Format::TarBz2 => "tar.bz2",
+            Format::TarXz => "tar.xz",
+            Format::TarZst => "tar.zst",
+            Format::Gz => "gzip",
+            Format::Bz2 => "bzip2",
+            Format::Xz => "xz",
+            Format::Zst => "zstd",
+            Format::Legacy(kind) => kind.label(),
+        }
+    }
+    fn same_family(a: Format, b: Format) -> bool {
+        a == b
+            || matches!(
+                (a, b),
+                (Format::Zip, Format::Rar)
+                    | (Format::Rar, Format::Zip)
+                    | (Format::Gz, Format::TarGz)
+                    | (Format::TarGz, Format::Gz)
+                    | (Format::Bz2, Format::TarBz2)
+                    | (Format::TarBz2, Format::Bz2)
+                    | (Format::Xz, Format::TarXz)
+                    | (Format::TarXz, Format::Xz)
+                    | (Format::Zst, Format::TarZst)
+                    | (Format::TarZst, Format::Zst)
+            )
+    }
+    let name = named_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let named = if ends_with_ci(&name, ".rar") {
+        Some(Format::Rar)
+    } else if is_zip_name(&name) {
+        Some(Format::Zip)
+    } else if ends_with_ci(&name, ".7z") {
+        Some(Format::SevenZ)
+    } else if ends_with_ci(&name, ".tar.gz") || ends_with_ci(&name, ".tgz") {
+        Some(Format::TarGz)
+    } else if ends_with_ci(&name, ".tar.bz2") || ends_with_ci(&name, ".tbz2") {
+        Some(Format::TarBz2)
+    } else if ends_with_ci(&name, ".tar.xz") || ends_with_ci(&name, ".txz") {
+        Some(Format::TarXz)
+    } else if ends_with_ci(&name, ".tar.zst") || ends_with_ci(&name, ".tzst") {
+        Some(Format::TarZst)
+    } else if ends_with_ci(&name, ".tar") {
+        Some(Format::Tar)
+    } else {
+        None
+    };
+    let Some(named) = named else { return Ok(()) };
+    // Plain tar is detected by name alone, so sniff its
+    // header directly: tar contents under another name are
+    // still a real archive, not a garbage placeholder.
+    let contents = match detect(contents_path) {
+        Ok(format) => Some(format),
+        Err(_) => {
+            let mut head = [0u8; 512];
+            let plain_tar = File::open(contents_path)
+                .and_then(|mut f| f.read_exact(&mut head))
+                .is_ok()
+                && &head[257..262] == b"ustar";
+            plain_tar.then_some(Format::Tar)
+        }
+    };
+    if let Some(contents) = contents {
+        if !same_family(named, contents) {
+            return Err(bad(&format!(
+                "{what} cannot modify {} in place: its contents are {}, not the {} its name suggests; rename it to match its contents first",
+                named_path.display(),
+                format_label(contents),
+                format_label(named)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The cross-format check for an archive that may be a
+/// volume set named by its base: the archive file itself
+/// when it exists, otherwise the first existing part.
+fn ensure_no_foreign_magic_set(archive: &Path, what: &str) -> io::Result<()> {
+    if fs::symlink_metadata(archive).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        return ensure_no_foreign_magic(archive, what);
+    }
+    if let Some(part) = existing_volume_files(archive)
+        .into_iter()
+        .find(|p| p.is_file() && !ends_with_ci(&p.to_string_lossy(), ".rev"))
+    {
+        return ensure_no_foreign_magic_named(archive, &part, what);
+    }
+    Ok(())
+}
+
 pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
     ensure_not_sfx(path, "delete")?;
-    if let Ok(Format::Legacy(kind)) = detect(path) {
-        return Err(bad(&format!("{} archives are unpack-only; entries cannot be deleted", kind.label())));
+    // Delete rewrites ZIP and RAR archives only. Any other
+    // detected format refuses here, whatever the file name
+    // says: falling through to the ZIP rewrite let a 7z or
+    // gzip file under a RAR/ZIP name be treated as a ZIP
+    // archive based on its extension. An undetected file
+    // keeps the ZIP path below, which reports the damage.
+    match detect(path) {
+        Ok(Format::Legacy(kind)) => {
+            return Err(bad(&format!("{} archives are unpack-only; entries cannot be deleted", kind.label())));
+        }
+        Ok(Format::Zip) | Ok(Format::Rar) | Err(_) => {}
+        Ok(_) => {
+            return Err(bad("delete only supports ZIP and RAR archives"));
+        }
     }
     if matches!(detect(path), Ok(Format::Rar)) {
         let targets: Vec<String> = names
@@ -26598,9 +26837,15 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     // Every update route rebuilds the payload at offset 0,
     // so an SFX archive (renamed across formats included)
     // refuses here instead of losing its stub on whichever
-    // route its name and payload happen to select.
+    // route its name and payload happen to select. The
+    // cross-format check runs here too, so the volume
+    // routes below cannot rebuild a misnamed archive (or a
+    // set named by its base) in its detected format.
     if archive.is_file() {
         ensure_not_sfx(archive, "update")?;
+    }
+    if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+        ensure_no_foreign_magic_set(archive, "update")?;
     }
     let updated = if archive.is_file()
         && matches!(detect(archive), Ok(Format::Rar))
@@ -26687,6 +26932,13 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     // override onto a renamed SFX archive would destroy the
     // stub and every existing entry instead of updating.
     ensure_not_sfx(archive, "update")?;
+    // Contents in a different format than the name refuse
+    // instead of rebuilding in the detected format under
+    // that name. An explicit -af format below is a
+    // deliberate recreate.
+    if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+        ensure_no_foreign_magic(archive, "update")?;
+    }
     ensure_unlocked(archive)?;
     if is_volume_set(archive) {
         return Err(bad("cannot update a volume set in place; reassemble it first"));
@@ -40565,6 +40817,317 @@ mod tests {
             assert!(refused.is_err());
             assert!(!dest.join("a.txt").exists());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_magic_cross_and_spaced_sfx_keys() {
+        // Spaced script keys are honored by the readers, so
+        // stripping must drop them in every spaced form,
+        // brace blocks included, and keep other comment text
+        // (multi-byte text included) verbatim.
+        let comment = "keep me\n\
+            Silent = 1\n\
+            \tSetup\t=\tevil.exe\n\
+            Title = Hi\n\
+            Text = {hello\nSilent=1\n}\n\
+            License = EULA{\nterms\nSetup=evil.exe\n} Silent = 2\n\
+            TempMode = question,title\n\
+            éééééééé\n\
+            and me";
+        let opts = SfxOptions::parse(comment);
+        assert_eq!(opts.silent_level, 2);
+        assert_eq!(opts.setup.as_deref(), Some("evil.exe"));
+        let kept = strip_sfx_script(comment);
+        assert_eq!(
+            kept,
+            [
+                "keep me".to_string(),
+                "éééééééé".to_string(),
+                "and me".to_string()
+            ]
+        );
+        let cleared = SfxOptions::parse(&kept.join("\n"));
+        assert_eq!(cleared.silent_level, 0);
+        assert_eq!(cleared.setup, None);
+        // Bare and spaced TempMode both strip; a lookalike
+        // key the readers ignore is comment text and stays.
+        assert_eq!(
+            strip_sfx_script("TempMode\n TempMode \nTempModeXYZ=1\nkeep"),
+            ["TempModeXYZ=1".to_string(), "keep".to_string()]
+        );
+
+        let dir = unique_temp_dir("rustrar-foreign-magic").unwrap();
+        // Spaced ini keys carry their switches.
+        let ini = dir.join("rar.ini");
+        fs::write(&ini, "switches = -r -m0\nSwitches\t=\t-y\n").unwrap();
+        assert_eq!(
+            ini_file_switches(&ini).unwrap(),
+            ["-r".to_string(), "-m0".to_string(), "-y".to_string()]
+        );
+        // Comment and lookalike keys carry nothing.
+        fs::write(
+            &ini,
+            "; switches = -x\nswitchesx = -y\n switches = -r\n",
+        )
+        .unwrap();
+        assert_eq!(ini_file_switches(&ini).unwrap(), ["-r".to_string()]);
+
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        fs::write(&b, vec![b'B'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        let b_in = b.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_FRESHEN_ADD", "RUSTAR_AS", "RUSTAR_VOLUME",
+            "RUSTAR_VOLUME_LIST", "RUSTAR_LEVEL",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let plain_zip = dir.join("plain.zip");
+        create_archive(&plain_zip, &[a_in.clone()]).unwrap();
+        let plain_rar = dir.join("plain.rar");
+        create_archive(&plain_rar, &[a_in.clone()]).unwrap();
+        let plain_7z = dir.join("plain.7z");
+        create_archive(&plain_7z, &[a_in.clone()]).unwrap();
+        let plain_targz = dir.join("plain.tar.gz");
+        create_archive(&plain_targz, &[a_in.clone()]).unwrap();
+        let zip_bytes = fs::read(&plain_zip).unwrap();
+        let rar_bytes = fs::read(&plain_rar).unwrap();
+        let gzip_bytes = {
+            let mut encoder = flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            );
+            encoder.write_all(b"hello gzip world").unwrap();
+            encoder.finish().unwrap()
+        };
+        let magic_7z: &[u8] = b"7z\xbc\xaf\x27\x1c";
+        let magic_gz: &[u8] = &[0x1f, 0x8b];
+        let mut cases: Vec<(String, Vec<u8>)> = vec![
+            ("valid-7z".into(), fs::read(&plain_7z).unwrap()),
+            ("valid-targz".into(), fs::read(&plain_targz).unwrap()),
+            ("valid-gzip".into(), gzip_bytes),
+            ("magic7z-junk".into(), [magic_7z, b"junkjunk".as_slice()].concat()),
+            ("magicgz-junk".into(), [magic_gz, b"junkjunk".as_slice()].concat()),
+        ];
+        for (label, prefix) in [
+            ("magic7z", magic_7z),
+            ("magicgz", magic_gz),
+            ("magicbz", b"BZh9".as_slice()),
+            ("garbage", b"garbage-prefix".as_slice()),
+        ] {
+            cases.push((format!("{label}-zip"), [prefix, zip_bytes.as_slice()].concat()));
+            cases.push((format!("{label}-rar"), [prefix, rar_bytes.as_slice()].concat()));
+        }
+        // Add, update and delete refuse every cross-named
+        // case byte-identical, in either naming direction.
+        for (label, bytes) in &cases {
+            for ext in ["rar", "zip"] {
+                let cross = dir.join(format!("{label}.{ext}"));
+                fs::write(&cross, bytes).unwrap();
+                env::set_var("RUSTAR_CLI_ADD", "1");
+                let refused = create_archive_inner(&cross, &[b_in.clone()]);
+                env::remove_var("RUSTAR_CLI_ADD");
+                assert!(refused.is_err(), "add {label}.{ext}");
+                assert_eq!(&fs::read(&cross).unwrap(), bytes, "add {label}.{ext}");
+                assert!(
+                    update_archive(&cross, &[b_in.clone()], false).is_err(),
+                    "update {label}.{ext}"
+                );
+                assert_eq!(&fs::read(&cross).unwrap(), bytes, "update {label}.{ext}");
+                assert!(
+                    delete_entries(&cross, &["a.txt".to_string()]).is_err(),
+                    "delete {label}.{ext}"
+                );
+                assert_eq!(&fs::read(&cross).unwrap(), bytes, "delete {label}.{ext}");
+            }
+        }
+        // The same archives under their own names still
+        // update; delete still refuses 7z byte-identical.
+        let own_7z = dir.join("own.7z");
+        fs::copy(&plain_7z, &own_7z).unwrap();
+        update_archive(&own_7z, &[b_in.clone()], false).unwrap();
+        assert_eq!(list_entry_infos(&own_7z).unwrap().len(), 2);
+        let own_bytes = fs::read(&own_7z).unwrap();
+        assert!(delete_entries(&own_7z, &["a.txt".to_string()]).is_err());
+        assert_eq!(fs::read(&own_7z).unwrap(), own_bytes);
+        let own_targz = dir.join("own.tar.gz");
+        fs::copy(&plain_targz, &own_targz).unwrap();
+        update_archive(&own_targz, &[b_in.clone()], false).unwrap();
+        assert_eq!(list_entry_infos(&own_targz).unwrap().len(), 2);
+        // A plain archive containing a stored ZIP entry is
+        // not a prepended payload and still updates.
+        env::set_var("RUSTAR_LEVEL", "0");
+        let container_7z = dir.join("container.7z");
+        create_archive(
+            &container_7z,
+            &[plain_zip.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let container_targz = dir.join("container.tar.gz");
+        create_archive(
+            &container_targz,
+            &[plain_zip.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        env::remove_var("RUSTAR_LEVEL");
+        for container in [&container_7z, &container_targz] {
+            assert_eq!(sfx_offset_of(container), 0, "{}", container.display());
+            update_archive(container, &[b_in.clone()], false).unwrap();
+            assert_eq!(list_entry_infos(container).unwrap().len(), 2);
+        }
+        // Volume add, freshen-add and synchronize refuse the
+        // same cross file byte-identical, with no parts made.
+        let cross = dir.join("valid-7z.zip");
+        let cross_bytes = fs::read(&cross).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        env::set_var("RUSTAR_VOLUME", "100000");
+        let refused = create_archive_inner(&cross, &[b_in.clone()]);
+        env::remove_var("RUSTAR_VOLUME");
+        assert!(refused.is_err(), "volume add");
+        assert_eq!(fs::read(&cross).unwrap(), cross_bytes);
+        assert!(!dir.join("valid-7z.zip.001").exists());
+        env::set_var("RUSTAR_FRESHEN_ADD", "1");
+        let refused = create_archive_inner(&cross, &[b_in.clone()]);
+        env::remove_var("RUSTAR_FRESHEN_ADD");
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "freshen add");
+        assert_eq!(fs::read(&cross).unwrap(), cross_bytes);
+        assert!(
+            add_update_archive(&cross, &[b_in.clone()], 3).is_err(),
+            "synchronize"
+        );
+        assert_eq!(fs::read(&cross).unwrap(), cross_bytes);
+        // Clearing a stored script removes spaced keys from
+        // the payload comment and keeps the rest.
+        let scripted = dir.join("scripted.zip");
+        create_archive(&scripted, &[a_in.clone()]).unwrap();
+        set_zip_comment(
+            &scripted,
+            "keep me\nSilent = 1\nSetup = evil.exe\néééééééé",
+        )
+        .unwrap();
+        for key in [
+            "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_LICENSE",
+            "RUSTAR_SFX_SETUP", "RUSTAR_SFX_SILENT", "RUSTAR_SFX_PATH",
+            "RUSTAR_SFX_OVERWRITE", "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON",
+            "RUSTAR_SFX_TEMPMODE", "RUSTAR_SFX_LICENSE_TITLE",
+            "RUSTAR_SFX_TEMP_QUESTION", "RUSTAR_SFX_TEMP_TITLE",
+        ] {
+            env::remove_var(key);
+        }
+        env::set_var("RUSTAR_SFX_CLEAR", "1");
+        let cleared = apply_sfx_options(&scripted);
+        env::remove_var("RUSTAR_SFX_CLEAR");
+        cleared.unwrap();
+        let comment = String::from_utf8(
+            existing_comment_bytes(&scripted, Format::Zip)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(comment, "keep me\néééééééé");
+        // The refusal is symmetric: any detected format
+        // under a name of another format refuses add and
+        // update byte-identical, tar contents included.
+        let plain_tar = dir.join("plain.tar");
+        create_archive(&plain_tar, &[a_in.clone()]).unwrap();
+        let plain_tarxz = dir.join("plain.tar.xz");
+        create_archive(&plain_tarxz, &[a_in.clone()]).unwrap();
+        let plain_tarzst = dir.join("plain.tar.zst");
+        create_archive(&plain_tarzst, &[a_in.clone()]).unwrap();
+        for (name, bytes) in [
+            ("cross2.7z", zip_bytes.clone()),
+            ("cross2.tar.gz", fs::read(&plain_7z).unwrap()),
+            ("cross2.zip", fs::read(&plain_tar).unwrap()),
+            ("cross2.tar.bz2", fs::read(&plain_targz).unwrap()),
+            ("cross2.rar", fs::read(&plain_tarxz).unwrap()),
+            ("cross3.zip", fs::read(&plain_tarzst).unwrap()),
+        ] {
+            let cross = dir.join(name);
+            fs::write(&cross, &bytes).unwrap();
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused = create_archive_inner(&cross, &[b_in.clone()]);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(refused.is_err(), "add {name}");
+            assert_eq!(fs::read(&cross).unwrap(), bytes, "add {name}");
+            assert!(
+                update_archive(&cross, &[b_in.clone()], false).is_err(),
+                "update {name}"
+            );
+            assert_eq!(fs::read(&cross).unwrap(), bytes, "update {name}");
+        }
+        // A crafted 7z signature header with bad CRCs in
+        // front of a ZIP payload is a prefix, not a plain
+        // 7z archive, and refuses like any other prefix.
+        let mut crafted = vec![0u8; 32];
+        crafted[..6].copy_from_slice(magic_7z);
+        crafted[7] = 4;
+        crafted.extend_from_slice(&zip_bytes);
+        let crafted_path = dir.join("crafted.zip");
+        fs::write(&crafted_path, &crafted).unwrap();
+        assert!(sfx_offset_of(&crafted_path) > 0);
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&crafted_path, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "crafted header add");
+        assert_eq!(fs::read(&crafted_path).unwrap(), crafted);
+        // A volume set named by its base refuses when its
+        // first part holds another format, on add with
+        // volumes and on update alike, parts untouched.
+        let set_base = dir.join("set.zip");
+        let set_part = dir.join("set.zip.001");
+        let set_bytes = fs::read(&plain_7z).unwrap();
+        fs::write(&set_part, &set_bytes).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        env::set_var("RUSTAR_VOLUME", "100000");
+        let refused = create_archive_inner(&set_base, &[b_in.clone()]);
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "volume set add");
+        assert_eq!(fs::read(&set_part).unwrap(), set_bytes);
+        assert!(!set_base.exists());
+        assert!(
+            update_cmd(&set_base, &[b_in.clone()], false).is_err(),
+            "volume set update"
+        );
+        assert_eq!(fs::read(&set_part).unwrap(), set_bytes);
+        // Update with volumes onto a misnamed plain archive
+        // refuses before any part is made.
+        let cross = dir.join("valid-7z.zip");
+        let cross_bytes = fs::read(&cross).unwrap();
+        env::set_var("RUSTAR_VOLUME", "100000");
+        let refused = update_cmd(&cross, &[b_in.clone()], false);
+        env::remove_var("RUSTAR_VOLUME");
+        assert!(refused.is_err(), "volume update");
+        assert_eq!(fs::read(&cross).unwrap(), cross_bytes);
+        assert!(!dir.join("valid-7z.zip.001").exists());
+        // Legitimate split sets pass the same check: a
+        // tar.gz first part detects as a bare gzip stream.
+        let legit_targz = dir.join("legit.tar.gz");
+        fs::write(
+            dir.join("legit.tar.gz.001"),
+            fs::read(&plain_targz).unwrap(),
+        )
+        .unwrap();
+        ensure_no_foreign_magic_set(&legit_targz, "update").unwrap();
+        let legit_zip = dir.join("legit.zip");
+        fs::write(dir.join("legit.zip.001"), &zip_bytes).unwrap();
+        ensure_no_foreign_magic_set(&legit_zip, "update").unwrap();
+        // A garbage placeholder under a RAR name still
+        // creates fresh on add.
+        let garbage = dir.join("garbage.rar");
+        fs::write(&garbage, b"stale junk").unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let created = create_archive_inner(&garbage, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        created.unwrap();
+        assert_eq!(detect(&garbage).unwrap(), Format::Rar);
 
         let _ = fs::remove_dir_all(&dir);
     }
