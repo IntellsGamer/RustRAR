@@ -20544,7 +20544,7 @@ fn lock_archive_inner(path: &Path, lock: bool) -> io::Result<()> {
     let new_comment: Vec<u8> = if lock {
         let total = current.len()
             + LOCK_MARKER.len()
-            + usize::from(!current.is_empty() && !current.ends_with(b"\n"));
+            + usize::from(!current.is_empty());
         if total > 0xFFFF {
             return Err(bad(&format!(
                 "ZIP archive comment is {} bytes; locking would exceed the 65535-byte format limit",
@@ -20552,14 +20552,23 @@ fn lock_archive_inner(path: &Path, lock: bool) -> io::Result<()> {
             )));
         }
         let mut out = current.clone();
-        if !out.is_empty() && !out.ends_with(b"\n") {
+        if !out.is_empty() {
             out.push(b'\n');
         }
         out.extend_from_slice(LOCK_MARKER.as_bytes());
         out
+    } else if current == LOCK_MARKER.as_bytes() {
+        Vec::new()
+    } else if current.ends_with(LOCK_MARKER.as_bytes())
+        && current[..current.len() - LOCK_MARKER.len()].ends_with(b"\n")
+    {
+        // The lock step appended exactly "\n" + marker, so
+        // removing both restores the comment byte for byte,
+        // including a comment that itself ended in a newline.
+        current[..current.len() - LOCK_MARKER.len() - 1].to_vec()
     } else {
-        // Drop marker lines, keeping every other byte and
-        // line ending exactly as stored.
+        // Marker elsewhere (hand-edited comment): drop marker
+        // lines, keeping every other byte exactly as stored.
         let mut out = Vec::with_capacity(current.len());
         for line in current.split_inclusive(|&b| b == b'\n') {
             let text = String::from_utf8_lossy(line);

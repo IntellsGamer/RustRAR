@@ -369,7 +369,25 @@ fn volume_names(
         h.strip_prefix(&format!("{stem_l}.r"))
             .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()))
     });
-    if data_count > 1 && (old_survivor || old_hint) {
+    // A lone stem.rar first volume with no part-naming
+    // survivor or hint is the old naming scheme: a renamed
+    // first volume is only recognisable beside its partN
+    // siblings, and the standard scheme wins the ambiguity.
+    let part_signal = known_names.iter().any(|name| {
+        let lower = name.to_lowercase();
+        lower
+            .strip_prefix(&format!("{stem_l}.part"))
+            .is_some_and(|rest| {
+                rest.strip_suffix(".rar")
+                    .or_else(|| rest.strip_suffix(".exe"))
+                    .is_some_and(|d| {
+                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+    });
+    let lone_rar_first = has(&format!("{stem}.rar"))
+        || hint_l.as_deref() == Some(format!("{stem_l}.rar").as_str());
+    if data_count > 1 && (old_survivor || old_hint || (lone_rar_first && !part_signal)) {
         return (1..=data_count)
             .map(|n| {
                 if n == 1 {
