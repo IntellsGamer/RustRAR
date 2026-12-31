@@ -299,7 +299,9 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   `hash`, `convert`, `comment`, `split`/`join`, `sfx`, `bench`, `info`,
   `d` delete, `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`,
   `scan` (run configured `scan_cmd` per extracted file, `%f` = path),
-  `lock`/`unlock` (ZIP comment marker; modification commands refuse).
+  `lock`/`unlock` (RAR lock flag; ZIP has no lock flag in its
+  format, so ZIP lock is a RustRAR comment marker that RustRAR's
+  modification commands refuse on and other tools ignore).
   Password manager: `passwords list|add <name>|delete <name>|change-master`
   stores named archive passwords in an encrypted vault beside the
   config (PBKDF2-HMAC-SHA256 + AES-256-CBC + HMAC, master password
@@ -397,24 +399,53 @@ local file headers even with a destroyed central directory.
 
 ## Recovery record
 
-RAR5 archives get the native recovery record: `rustrar protect
+Plain-header single-volume RAR5 archives get the native recovery
+record, preferred wherever the format carries one: `rustrar protect
 <archive.rar> [percent]`, `-rr[N]` on create, or `rr[N]`/`ch -rr[N]`
 writes the `RR` service block (Reed-Solomon parity over GF(2^16),
 main-header protect flag + locator offset) before the end header,
 the same structure other RAR tools repair from. `-qo` adds the
-quick-open `QO` service block (cached headers + locator) that
-listing and extraction use; `-htb` stores BLAKE2sp file hashes
-instead of CRC32, verified on test/extract. `repair`/`rc` rebuild
-damaged sectors from the native record, including from a partially
-damaged record; `rr0` removes it.
+quick-open `QO` service block (cached headers + locator); a damaged
+or mismatched quick-open record is ignored and listing falls back
+to the local headers, never to cached entries that do not match
+the archive. `-htb` stores BLAKE2sp file hashes instead of CRC32,
+verified on test/extract. `repair`/`rc` rebuild damaged sectors
+from the native record, including from a partially damaged record;
+`rr0` removes it. The percent is a creation-time size hint: the
+record geometry (parity sectors for protected sectors) is what
+repair reports, and a percent that cannot be recovered from a
+damaged record is not reported as if it were known.
+
+Exact reconstruction writes `fixed.<name>` and salvage repair,
+which rebuilds the entries that still decode into a new ZIP,
+writes `rebuilt.<stem>.zip`; repair never overwrites its input,
+and an explicit output naming the input is refused. Recovery-volume
+reconstruction (`rc`) renames each damaged volume to `<name>.bad`
+before rebuilding it, so damaged bytes are preserved; an existing
+`.bad` file is never replaced.
 
 `rustrar protect <archive.zip> [percent]` (default 5%) appends an
-XOR-parity recovery record after the ZIP end-of-central-directory,
-RustRAR-style. The original ZIP bytes are untouched; RustRAR treats the
-record as a trailer and still opens the archive normally (other tools
-may warn about trailing data). RAR4 archives keep this trailer form,
-labeled as such; header-encrypted and multi-volume RAR5 sets carry
-the native record and recovery volumes like plain sets.
+XOR-parity recovery record after the ZIP end-of-central-directory.
+ZIP has no native recovery record, so this appended trailer is a
+RustRAR extension: the original ZIP bytes are untouched and RustRAR
+still opens the archive normally (other tools may warn about
+trailing data). RAR4 and header-encrypted RAR5 archives use the
+same trailer form, labeled as such with a warning when it is
+written; a native record is not written inside encrypted headers.
+Protecting an existing volume set is refused; recovery volumes
+(`rv`/`rc`) cover sets. ZIP edits (add/update/delete/rename/
+comment/lock) preserve a recovery trailer by re-protecting the
+edited bytes at its percent, and refuse when a signature trailer
+is present, since the edit would invalidate it; a failed edit
+leaves the archive byte-identical.
+
+Service-block edits on a header-encrypted archive (setting a
+comment, adding or removing quick-open, removing a native recovery
+record, locking) are refused with the archive unchanged, rather
+than decrypting the headers, editing them plain, and re-encrypting.
+Those settings can be chosen at creation time; a parity trailer on
+a header-encrypted archive can still be added and removed, since
+it sits outside the encrypted headers.
 
 Trailer format: parity blocks, then per-block CRC32s, then a 64-byte
 footer (magic `RUSTAR-RECOVERY!`, version, percent, original length,
@@ -556,7 +587,8 @@ uncompressed contents plus a combined digest.
   (Title/Text/License/Path/Setup/Silent/Overwrite/TempMode/
   Shortcut/Icon) in the payload comment. The payload is RAR by
   default or ZIP with `--sfx-format=zip` / `-afzip`; `s` converts
-  an existing ZIP or RAR archive and `s-` removes the stub.
+  an existing ZIP or RAR archive and `s-` copies the plain
+  payload out beside it, leaving the SFX original untouched.
   Running the SFX shows a flat themed dialog on Windows (license
   first, then destination with Browse) and a console prompt
   elsewhere; Silent skips every prompt. TempMode extracts to a
