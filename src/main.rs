@@ -11111,6 +11111,7 @@ fn list(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return with_archive(path, list);
     }
+    warn_trailing_data(path);
     // Original `l` shows the full archive comment before
     // the entries (147 KiB comment end marker present in
     // original listing, interop wild-huge-comment-list-orig).
@@ -11961,6 +11962,8 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         && sfx_offset_of(path) > 0
     {
         verify_sfx_payload_end(path, fs::metadata(path)?.len())?;
+    } else {
+        warn_trailing_data(path);
     }
     fs::create_dir_all(&dest)
         .map_err(|e| bad_create(format!("cannot create destination {}: {e}", dest.display())))?;
@@ -14138,6 +14141,7 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             || as_active())
     {
         ensure_no_foreign_magic_set(archive, "add/update")?;
+        ensure_no_trailing_data_set(archive, "add/update")?;
     }
     if password().is_some() && tar_name {
         return Err(bad("tar formats cannot be encrypted; use rar, zip or 7z for password protection"));
@@ -16895,6 +16899,7 @@ pub fn test(path: &Path) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return with_archive(path, test);
     }
+    warn_trailing_data(path);
     if entry_selection_active() {
         // Test only entries passing -x/-n/-sl/-sm/-ta/-tb/-tn/-to,
         // streaming each by index (CRC verified by the copy paths).
@@ -20081,6 +20086,53 @@ fn rar_payload_end(
     Err(damaged())
 }
 
+/// A Setup command runs code from the payload, so the
+/// payload end must be proven, not assumed. Plain payloads
+/// prove it in verify_sfx_payload_end; a header-encrypted
+/// payload proves it only with the password, and without
+/// that proof junk appended after the end header (or a
+/// trailer footer damaged past recognition) would verify
+/// as clean and Setup would run over unverified bytes.
+/// Refuse Setup until the end is proven; extraction
+/// without Setup keeps its own decryption guard.
+fn ensure_sfx_setup_payload_proven(exe: &Path) -> io::Result<()> {
+    let file_len = fs::metadata(exe)?.len();
+    verify_sfx_payload_end(exe, file_len)?;
+    let Some(offset) = rar_offset(exe) else {
+        return Ok(());
+    };
+    // A RAR entry stored inside a ZIP payload is entry
+    // data, not the payload; the ZIP end proof above is
+    // the verdict there.
+    if let Some(zip_off) = zip_offset(exe) {
+        if zip_off < offset || matches!(detect(exe), Ok(Format::Zip)) {
+            return Ok(());
+        }
+    }
+    // Innermost end of each trailer stack, when one parses.
+    let mut limit = file_len;
+    if let Some(layer) = trailer_layers(exe).last() {
+        limit = limit.min(layer.orig_len());
+    }
+    if let Some((payload_offset, layers)) = sfx_payload_trailer_layers(exe)
+        .filter(|(_, layers)| !layers.is_empty())
+    {
+        if let Some(layer) = layers.last() {
+            limit = limit.min(payload_offset + layer.orig_len());
+        }
+    }
+    match rar_payload_end(exe, offset, limit) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => match hp_rar_payload_end(exe, offset, limit) {
+            Some(end) if end == limit => Ok(()),
+            _ => Err(bad(
+                "SFX archive is damaged (payload footer); refusing to run Setup over an unverified header-encrypted payload",
+            )),
+        },
+        Err(e) => Err(e),
+    }
+}
+
 /// The payload must end exactly where the file ends, or
 /// exactly where a trailer stack begins. Junk after the
 /// payload, or a trailer footer damaged so its stack no
@@ -20182,18 +20234,26 @@ fn verify_sfx_payload_end(exe: &Path, file_len: u64) -> io::Result<()> {
     match rar_payload_end(exe, offset, limit)? {
         Some(end) if end == limit => Ok(()),
         Some(_) => Err(damaged()),
-        // Header-encrypted: the walk cannot prove the end.
-        // A parsed trailer stack is still verified by the
-        // caller; with no stack, extraction's own header
-        // decryption and entry checksums are the guard. A
-        // trailer footer whose magic survives but whose
-        // geometry does not is damage the walk cannot see
-        // past, so it refuses here.
+        // Header-encrypted: the plain walk cannot prove
+        // the end, but the password can: decrypting the
+        // headers walks to the end header, and anything
+        // past it (junk, a second archive, a trailer whose
+        // footer magic was flipped so no stack parses) is
+        // unverified data extraction must not pass over.
+        // Without the password the end stays unproven and
+        // extraction's own decryption is the guard; a
+        // Setup command additionally requires the proof
+        // (see ensure_sfx_setup_payload_proven). A trailer
+        // footer whose magic survives but whose geometry
+        // does not refuses either way.
         None => {
             if damaged_trailer_footer(exe) {
-                Err(damaged())
-            } else {
-                Ok(())
+                return Err(damaged());
+            }
+            match hp_rar_payload_end(exe, offset, limit) {
+                Some(end) if end == limit => Ok(()),
+                Some(_) => Err(damaged()),
+                None => Ok(()),
             }
         }
     }
@@ -20435,6 +20495,9 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
         return Err(bad("SFX Path is empty"));
     }
     verify_sfx_recovery(exe)?;
+    if opts.setup.is_some() {
+        ensure_sfx_setup_payload_proven(exe)?;
+    }
     let default_dest = match &opts.path {
         Some(p) => {
             let p = PathBuf::from(expand_sfx_vars(p));
@@ -20618,6 +20681,10 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
             create_sfx_shortcut(s, &dest, default_icon.as_deref());
         }
         if let Some(setup) = &opts.setup {
+            // The password may only have been supplied
+            // during extraction; prove the payload end
+            // again before any of it runs.
+            ensure_sfx_setup_payload_proven(exe)?;
             let setup = expand_sfx_vars(setup);
             if opts.silent_level != 1 {
                 println!("Running setup: {setup}");
@@ -21176,6 +21243,7 @@ fn protect_inner(
     // protect cannot see it there and would stack a parity
     // trailer over the executable instead of replacing it.
     ensure_not_sfx(path, "protect (rr)")?;
+    ensure_no_trailing_data(path, "protect (rr)")?;
     if format == Format::Rar && !force_trailer {
         let info = rar5_service::service_info(path);
         if info.is_rar5 && !info.header_encrypted && !info.volume {
@@ -24215,6 +24283,7 @@ pub fn lock_archive(path: &Path, lock: bool) -> io::Result<()> {
         _ => return Err(bad("lock only supports ZIP and RAR archives")),
     }
     ensure_not_sfx(path, "lock")?;
+    ensure_no_trailing_data(path, "lock")?;
     staged_trailer_preserved_edit(
         path,
         if lock { "locking" } else { "unlocking" },
@@ -24288,6 +24357,7 @@ pub fn comment(path: &Path, text: Option<&str>) -> io::Result<()> {
             None => Err(bad(&format!("{} has no archive comment", path.display()))),
         },
         Some(text) => {
+            ensure_no_trailing_data(path, "comment")?;
             set_comment_dispatch(path, text)?;
             println!("comment set on {}", path.display());
             Ok(())
@@ -24581,6 +24651,7 @@ fn rewrite_zip_manual_inner(
         return Err(bad("cannot modify a volume set in place; reassemble it first"));
     }
     ensure_not_sfx(path, "archive modification")?;
+    ensure_no_trailing_data(path, "archive modification")?;
     let mut decide = decide;
     staged_trailer_preserved_edit(path, "modifying the archive", |staged| {
         rewrite_zip_manual_raw(staged, &mut decide, comment_override, append, allow_locked)
@@ -24981,6 +25052,7 @@ fn rewrite_rar_entries_inner(
     mut apply: impl FnMut(&Path, &[EntryInfo]) -> io::Result<usize>,
 ) -> io::Result<usize> {
     ensure_unlocked(path)?;
+    ensure_no_trailing_data(path, "archive modification")?;
     let infos = list_entry_infos(path)?;
     let info = rar5_service::service_info(path);
     // Trailer/service state the repack must not silently drop:
@@ -25257,6 +25329,7 @@ fn append_rar_repack_gated(
     // silently strips the stub (solid/encrypted/volume RAR
     // appends all route here).
     ensure_not_sfx(archive, "update")?;
+    ensure_no_trailing_data(archive, "update")?;
     let mut entries = collect_entries(archive, inputs)?;
     let mut stale: Vec<String> = Vec::new();
     if let Some(freshen_only) = gate {
@@ -25573,6 +25646,309 @@ fn plain_detected_archive(path: &Path, format: Format) -> bool {
     }
 }
 
+/// End of a header-encrypted RAR5 payload at `offset`, proven
+/// by walking the encrypted headers with the password: every
+/// header CRC must match and the walk stops at the end
+/// header, so bytes appended after it (junk, a second
+/// archive, a trailer whose footer no longer parses) are
+/// measured instead of trusted. None when there is no
+/// password, the password is wrong, or the payload is not
+/// header-encrypted RAR5; the caller decides what an
+/// unproven end means for its operation.
+fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
+    let pw = password()?;
+    let mut file = File::open(path).ok()?;
+    let mut sig = [0u8; 8];
+    read_exact_at(&mut file, offset, &mut sig).ok()?;
+    if &sig != b"Rar!\x1a\x07\x01\x00" {
+        return None;
+    }
+    // The encryption header (type 4) is stored plain and
+    // carries the salt and password check value.
+    let mut prefix = [0u8; 14];
+    let want = ((limit.saturating_sub(offset + 8)).min(14)) as usize;
+    if want < 6 {
+        return None;
+    }
+    read_exact_at(&mut file, offset + 8, &mut prefix[..want]).ok()?;
+    let mut p = 4usize;
+    let hsize = read_vint(&prefix[..want], &mut p)? as usize;
+    if hsize == 0 || hsize > 1024 {
+        return None;
+    }
+    let mut header = vec![0u8; hsize];
+    read_exact_at(&mut file, offset + 8 + p as u64, &mut header).ok()?;
+    let mut hp = 0usize;
+    if read_vint(&header, &mut hp)? != 4 {
+        return None;
+    }
+    let hflags = read_vint(&header, &mut hp)?;
+    if hflags & 0x0001 != 0 {
+        read_vint(&header, &mut hp)?;
+    }
+    if hflags & 0x0002 != 0 {
+        read_vint(&header, &mut hp)?;
+    }
+    let body = &header[hp..];
+    let mut bp = 0usize;
+    read_vint(body, &mut bp)?;
+    let flags = read_vint(body, &mut bp)?;
+    let kdf = *body.get(bp)?;
+    bp += 1;
+    let salt: [u8; 16] = body.get(bp..bp + 16)?.try_into().ok()?;
+    bp += 16;
+    let (key, _hash_key, check) = rar5_keys(&pw, &salt, kdf);
+    if flags & 0x0001 != 0 {
+        let stored: [u8; 12] = body.get(bp..bp + 12)?.try_into().ok()?;
+        if stored != check {
+            return None;
+        }
+    }
+    let mut pos = offset + 8 + p as u64 + hsize as u64;
+    loop {
+        if pos + 32 > limit {
+            return None;
+        }
+        let mut iv = [0u8; 16];
+        read_exact_at(&mut file, pos, &mut iv).ok()?;
+        let mut first_cipher = [0u8; 16];
+        read_exact_at(&mut file, pos + 16, &mut first_cipher).ok()?;
+        let first = aes256_cbc_decrypt(&key, &iv, &first_cipher);
+        let mut vp = 4usize;
+        let hsize = read_vint(&first, &mut vp)?;
+        if hsize > 2 * 1024 * 1024 {
+            return None;
+        }
+        let plain_len = vp as u64 + hsize;
+        let cipher_len = plain_len.div_ceil(16) * 16;
+        if pos + 16 + cipher_len > limit {
+            return None;
+        }
+        let mut cipher = vec![0u8; cipher_len as usize];
+        read_exact_at(&mut file, pos + 16, &mut cipher).ok()?;
+        let plain = aes256_cbc_decrypt(&key, &iv, &cipher);
+        let plain = &plain[..plain_len as usize];
+        if crc32(&plain[4..]) != u32le(plain, 0) {
+            return None;
+        }
+        let header = &plain[vp..];
+        let mut hp = 0usize;
+        let htype = read_vint(header, &mut hp)?;
+        let hflags = read_vint(header, &mut hp)?;
+        if hflags & 0x0001 != 0 {
+            read_vint(header, &mut hp)?;
+        }
+        let data_size = if hflags & 0x0002 != 0 {
+            read_vint(header, &mut hp)?
+        } else {
+            0
+        };
+        let end = (pos + 16 + cipher_len).checked_add(data_size)?;
+        if end > limit {
+            return None;
+        }
+        if htype == 5 {
+            return Some(end);
+        }
+        if end <= pos {
+            return None;
+        }
+        pos = end;
+    }
+}
+
+/// Logical end of a plain tar file: walk the 512-byte
+/// headers to the end-of-archive zero blocks. Bytes after
+/// them that are not zero padding are appended data (a
+/// second tar, an ISO image whose first blocks are zero,
+/// junk); zero padding is the record blocking every tar
+/// writer emits and is not data. An all-zero file larger
+/// than one 10240-byte record is not an empty tar a writer
+/// produced, so its excess counts as appended data too.
+/// None when the headers do not walk cleanly.
+fn tar_trailing_len(path: &Path, file_len: u64) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut pos: u64 = 0;
+    let mut seen_entry = false;
+    loop {
+        if pos == file_len {
+            return Some(0);
+        }
+        if pos + 512 > file_len {
+            // A partial final block: appended bytes unless
+            // they are zero padding.
+            let mut rest = vec![0u8; (file_len - pos) as usize];
+            read_exact_at(&mut file, pos, &mut rest).ok()?;
+            return Some(if rest.iter().all(|b| *b == 0) {
+                0
+            } else {
+                file_len - pos
+            });
+        }
+        let mut head = [0u8; 512];
+        read_exact_at(&mut file, pos, &mut head).ok()?;
+        if head.iter().all(|b| *b == 0) {
+            // End blocks. Everything after must be zero
+            // padding; the first nonzero byte starts the
+            // appended data.
+            let mut at = pos;
+            let mut buf = vec![0u8; 256 * 1024];
+            while at < file_len {
+                let want = ((file_len - at) as usize).min(buf.len());
+                read_exact_at(&mut file, at, &mut buf[..want]).ok()?;
+                if let Some(i) = buf[..want].iter().position(|b| *b != 0) {
+                    return Some(file_len - (at + i as u64));
+                }
+                at += want as u64;
+            }
+            if !seen_entry && file_len > 10240 {
+                return Some(file_len - 10240);
+            }
+            return Some(0);
+        }
+        // Header checksum: byte sum with the checksum field
+        // counted as spaces.
+        let stored = std::str::from_utf8(&head[148..156])
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok());
+        let sum: u64 = head
+            .iter()
+            .enumerate()
+            .map(|(i, b)| if (148..156).contains(&i) { b' ' as u64 } else { *b as u64 })
+            .sum();
+        if stored != Some(sum) {
+            return None;
+        }
+        // Entry size: octal, or base-256 with the high bit
+        // of the first byte set.
+        let size = if head[124] & 0x80 != 0 {
+            let mut v: u64 = (head[124] & 0x7f) as u64;
+            for b in &head[125..136] {
+                v = v.checked_shl(8)?.checked_add(*b as u64)?;
+            }
+            v
+        } else {
+            std::str::from_utf8(&head[124..136])
+                .ok()
+                .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok())?
+        };
+        seen_entry = true;
+        pos = pos
+            .checked_add(512)?
+            .checked_add(size.div_ceil(512).checked_mul(512)?)?;
+        if pos > file_len {
+            return None;
+        }
+    }
+}
+
+/// Bytes after the logical end of the archive in `path`,
+/// excluding the sign/recovery trailers this program
+/// appends and preserves across edits. Some(0) is an exact
+/// archive; None means the end cannot be proven here (an
+/// SFX offset, a damaged header, header encryption without
+/// the password, a stream whose decoder reports its own
+/// damage, a legacy container) and another check owns the
+/// verdict. A mutator that rebuilds the archive would drop
+/// appended bytes silently, so it refuses on Some(n > 0);
+/// listing, testing and extracting warn and proceed with
+/// the archive that is there.
+fn trailing_data_len(path: &Path) -> Option<u64> {
+    let file_len = fs::metadata(path).ok()?.len();
+    if file_len == 0 {
+        return Some(0);
+    }
+    let effective = effective_zip_len(path, file_len);
+    match detect(path).ok()? {
+        Format::Zip => {
+            // The end record must sit at the effective end;
+            // a nonzero offset is an SFX or a concatenation
+            // the SFX guard already refuses to modify.
+            let eocd = parse_zip_eocd(path)?;
+            if eocd.offset > 0 {
+                return None;
+            }
+            Some(0)
+        }
+        Format::Rar => {
+            if rar_offset(path)? > 0 {
+                return None;
+            }
+            match rar_payload_end(path, 0, effective) {
+                Ok(Some(end)) => Some(effective.saturating_sub(end)),
+                Ok(None) => {
+                    // Header-encrypted: prove the end with
+                    // the password when one is available.
+                    let end = hp_rar_payload_end(path, 0, effective)?;
+                    Some(effective.saturating_sub(end))
+                }
+                Err(_) => None,
+            }
+        }
+        Format::SevenZ => {
+            let check = check_7z_header(path).ok()?;
+            if check.corrupt {
+                return None;
+            }
+            let mut head = [0u8; 32];
+            File::open(path).ok()?.read_exact(&mut head).ok()?;
+            let next_off = u64::from_le_bytes(head[12..20].try_into().ok()?);
+            let next_size = u64::from_le_bytes(head[20..28].try_into().ok()?);
+            let end = 32u64.checked_add(next_off)?.checked_add(next_size)?;
+            Some(effective.saturating_sub(end))
+        }
+        Format::Tar => tar_trailing_len(path, effective),
+        _ => None,
+    }
+}
+
+/// Refuse an in-place edit that would drop appended data:
+/// a concatenated second archive or junk after the logical
+/// end is not part of the archive being rebuilt, and
+/// rebuilding over it destroys it with a success exit.
+fn ensure_no_trailing_data(path: &Path, what: &str) -> io::Result<()> {
+    if let Some(n) = trailing_data_len(path) {
+        if n > 0 {
+            return Err(bad(&format!(
+                "{what} cannot modify {} in place: {n} bytes of data after the end of the archive would be lost; split the appended data off first",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The set form: the archive file itself when it exists,
+/// otherwise every existing part (a concatenated tail on
+/// the last part drops just as silently as on a plain file).
+fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
+    if fs::symlink_metadata(archive).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        return ensure_no_trailing_data(archive, what);
+    }
+    for part in existing_volume_files(archive) {
+        if part.is_file() && !ends_with_ci(&part.to_string_lossy(), ".rev") {
+            ensure_no_trailing_data(&part, what)?;
+        }
+    }
+    Ok(())
+}
+
+/// Warn, without refusing, when listing, testing or
+/// extracting an archive with appended data: only the
+/// first archive is shown, and saying so beats silence.
+fn warn_trailing_data(path: &Path) {
+    // 7z listing and testing already warn through the
+    // signature-header check.
+    if matches!(detect(path), Ok(Format::SevenZ)) {
+        return;
+    }
+    if let Some(n) = trailing_data_len(path) {
+        if n > 0 {
+            eprintln!("warning: There are some data after the end of archive");
+        }
+    }
+}
+
 /// SFX payload offset for ZIP/RAR, 0 for plain archives.
 fn sfx_offset_of(path: &Path) -> u64 {
     // A plain archive at offset 0 is not an SFX, whatever
@@ -25692,6 +26068,222 @@ fn ensure_no_foreign_magic(path: &Path, what: &str) -> io::Result<()> {
     ensure_no_foreign_magic_named(path, path, what)
 }
 
+/// True when the file is a plain, parseable archive of
+/// `format` at offset 0, as opposed to that format's magic
+/// bytes in front of other data. Detection names ZIP and
+/// RAR from magic alone, so a PK or Rar! prefix over a CAB
+/// or ISO payload detects as ZIP/RAR while no archive of
+/// that format is there to update; rebuilding over it
+/// destroys the payload. Each format validates the way its
+/// reader does: ZIP end record at the effective end with a
+/// parseable directory, RAR first header CRC, 7z header
+/// CRCs, a stream that decodes, a tar header checksum.
+fn plain_archive_contents(path: &Path, format: Format) -> bool {
+    match format {
+        Format::Zip => parse_zip_eocd(path).is_some_and(|e| e.offset == 0)
+            && zip_cd_records(path).is_ok(),
+        Format::Rar => rar_header_valid_at(path, 0),
+        Format::SevenZ
+        | Format::Gz
+        | Format::TarGz
+        | Format::Bz2
+        | Format::TarBz2
+        | Format::Xz
+        | Format::TarXz
+        | Format::Zst
+        | Format::TarZst => plain_detected_archive(path, format),
+        Format::Tar => {
+            let mut head = [0u8; 512];
+            let read = File::open(path)
+                .and_then(|mut f| f.read(&mut head))
+                .unwrap_or(0);
+            if read < 512 {
+                return false;
+            }
+            if head.iter().all(|b| *b == 0) {
+                return fs::metadata(path).is_ok_and(|m| m.len() <= 10240);
+            }
+            let stored = std::str::from_utf8(&head[148..156])
+                .ok()
+                .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok());
+            let sum: u64 = head
+                .iter()
+                .enumerate()
+                .map(|(i, b)| if (148..156).contains(&i) { b' ' as u64 } else { *b as u64 })
+                .sum();
+            stored == Some(sum)
+        }
+        Format::Legacy(_) => true,
+    }
+}
+
+/// An archive signature embedded anywhere in the file, for
+/// a payload hiding behind a prefix detection cannot see
+/// past: garbage, an executable stub, or another format's
+/// magic in front of a CAB/ARJ/LZH/ISO/UDF/7z/stream/tar
+/// payload. Only consulted when the file is not a plain
+/// archive, so a stored entry inside a real archive never
+/// matches. Signatures with a cheap structural check (ARJ
+/// header CRC, tar header checksum, CAB reserved fields,
+/// ISO volume descriptor type) use it, so random garbage
+/// does not refuse on a two-byte coincidence.
+fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
+    fn scan(buf: &[u8], final_chunk: bool) -> Option<&'static str> {
+        let mut i = 0usize;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            // Candidates near the end of a non-final chunk
+            // are judged again with the overlap retained.
+            if !final_chunk && rest.len() < 8192 {
+                break;
+            }
+            if rest.starts_with(b"MSCF")
+                && rest.len() >= 36
+                && rest[4..8] == [0, 0, 0, 0]
+                && u32le(rest, 8) >= 36
+            {
+                return Some("CAB");
+            }
+            if rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
+                let basic = u16::from_le_bytes([rest[2], rest[3]]) as usize;
+                if (30..=2600).contains(&basic)
+                    && rest.len() >= 8 + basic
+                    && crc32(&rest[4..4 + basic]) == u32le(rest, 4 + basic)
+                {
+                    return Some("ARJ");
+                }
+            }
+            if rest.len() >= 5
+                && rest[0] == b'-'
+                && rest[4] == b'-'
+                && matches!(
+                    &rest[1..4],
+                    b"lh0" | b"lh1" | b"lh2" | b"lh3" | b"lh4" | b"lh5" | b"lh6"
+                        | b"lh7" | b"lhd" | b"lzs" | b"lz4" | b"lz5" | b"lhx"
+                        | b"pm0" | b"pm1" | b"pm2"
+                )
+            {
+                // The method field is the signature; the
+                // two header-size bytes before it vary.
+                return Some("LZH");
+            }
+            if rest.starts_with(b"7z\xbc\xaf\x27\x1c") {
+                return Some("7z");
+            }
+            if rest.starts_with(b"Rar!\x1a\x07\x00")
+                || rest.starts_with(b"Rar!\x1a\x07\x01\x00")
+            {
+                return Some("RAR");
+            }
+            if rest.starts_with(b"PK\x03\x04")
+                || rest.starts_with(b"PK\x05\x06")
+                || rest.starts_with(b"PK\x07\x08")
+            {
+                return Some("ZIP");
+            }
+            if rest.len() >= 3 && rest[0] == 0x1f && rest[1] == 0x8b && rest[2] == 8 {
+                return Some("gzip");
+            }
+            if rest.len() >= 4
+                && rest.starts_with(b"BZh")
+                && rest[3].is_ascii_digit()
+                && rest[3] != b'0'
+            {
+                return Some("bzip2");
+            }
+            if rest.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+                return Some("xz");
+            }
+            if rest.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                return Some("zstd");
+            }
+            if rest.len() >= 3
+                && rest[0] == 0x1f
+                && rest[1] == 0x9d
+                && (9..=16).contains(&(rest[2] & 0x1f))
+            {
+                return Some("Z");
+            }
+            if i > 0
+                && matches!(buf[i - 1], 0 | 1 | 2 | 3 | 255)
+                && (rest.starts_with(b"CD001")
+                    || rest.starts_with(b"NSR02")
+                    || rest.starts_with(b"NSR03")
+                    || rest.starts_with(b"BEA01"))
+            {
+                return Some("ISO/UDF");
+            }
+            if rest.starts_with(b"ustar") && i >= 257 && buf.len() >= i + 255 {
+                let head = &buf[i - 257..i + 255];
+                let stored = std::str::from_utf8(&head[148..156])
+                    .ok()
+                    .and_then(|s| {
+                        u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok()
+                    });
+                let sum: u64 = head
+                    .iter()
+                    .enumerate()
+                    .map(|(j, b)| {
+                        if (148..156).contains(&j) { b' ' as u64 } else { *b as u64 }
+                    })
+                    .sum();
+                if stored == Some(sum) {
+                    return Some("tar");
+                }
+            }
+            if (i == 0 || buf[i - 1] == b'\n')
+                && rest.starts_with(b"begin ")
+                && rest.len() >= 11
+                && rest[6..9].iter().all(|b| (b'0'..=b'7').contains(b))
+                && rest[9] == b' '
+            {
+                return Some("UUE");
+            }
+            i += 1;
+        }
+        None
+    }
+    let mut file = File::open(path).ok()?;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 {
+            return scan(&tail, true);
+        }
+        let mut data = tail.clone();
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(label) = scan(&data, false) {
+            return Some(label);
+        }
+        let keep = 8192.min(data.len());
+        tail = data[data.len() - keep..].to_vec();
+    }
+}
+
+/// True when every byte is zero and the file is larger
+/// than an empty tar record: a disk image or preallocated
+/// file, not a placeholder a fresh create may replace.
+fn large_zero_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else { return false };
+    if meta.len() <= 10240 {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else { return false };
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                if buf[..n].iter().any(|b| *b != 0) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// As above, with the format name taken from `named_path`
 /// and the contents read from `contents_path`: a volume set
 /// is named by its base, which may not exist as a file,
@@ -25805,6 +26397,109 @@ fn ensure_no_foreign_magic_named(
             )));
         }
     }
+    // A volume part is a truncated archive by design; the
+    // plain-archive and embedded-payload checks below judge
+    // whole files only. The cross-format check above is the
+    // part-level verdict.
+    if named_path != contents_path || is_volume_set(contents_path) {
+        return Ok(());
+    }
+    // A plain archive of the named (or same-family) format
+    // is the normal update path, stored entries of other
+    // formats included. Everything else that carries a
+    // format claim must prove it: magic bytes in front of
+    // other data, an executable with no archive payload, a
+    // payload signature hiding behind a prefix, or a large
+    // zero-filled image are not placeholders, and a fresh
+    // create or rebuild over them destroys real data. A
+    // small garbage or empty placeholder with none of
+    // those claims keeps the fresh-create behavior.
+    if let Some(contents) = contents {
+        if plain_archive_contents(contents_path, contents) {
+            return Ok(());
+        }
+        // Tar is detected by name alone and has no magic,
+        // so unrecognized contents in a .tar name are the
+        // garbage placeholder case unless a check below
+        // finds a claim on the file.
+        if contents != Format::Tar {
+            return Err(bad(&format!(
+                "{what} cannot modify {} in place: it starts with {} magic but is not a plain {} archive; refusing to rebuild over the data behind the magic",
+                named_path.display(),
+                format_label(contents),
+                format_label(contents)
+            )));
+        }
+    }
+    let mut head = [0u8; 8];
+    let head_len = File::open(contents_path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    let head = &head[..head_len];
+    if head.starts_with(b"MZ")
+        || head.starts_with(&[0x7f, b'E', b'L', b'F'])
+        || head.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+        || head.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+        || head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || head.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+    {
+        return Err(bad(&format!(
+            "{what} cannot modify {} in place: its contents are an executable, not the {} its name suggests; refusing to rebuild over it",
+            named_path.display(),
+            format_label(named)
+        )));
+    }
+    // A damaged signature is still a signature: a flipped
+    // magic byte must not turn a real archive into a
+    // garbage placeholder a fresh create may replace.
+    let signatures: &[&[u8]] = &[
+        b"Rar!\x1a\x07\x01\x00",
+        b"Rar!\x1a\x07\x00",
+        b"PK\x03\x04",
+        b"PK\x05\x06",
+        b"PK\x07\x08",
+        b"7z\xbc\xaf\x27\x1c",
+        &[0x1f, 0x8b, 8],
+        b"BZh",
+        &[0xfd, b'7', b'z', b'X', b'Z', 0x00],
+        &[0x28, 0xb5, 0x2f, 0xfd],
+        b"MSCF",
+    ];
+    if signatures.iter().any(|sig| {
+        head.len() >= sig.len()
+            && head[..sig.len()]
+                .iter()
+                .zip(sig.iter())
+                .filter(|(a, b)| a != b)
+                .count()
+                <= 2
+            && head[..sig.len()]
+                .iter()
+                .zip(sig.iter())
+                .filter(|(a, b)| a == b)
+                .count()
+                * 2
+                >= sig.len()
+    }) {
+        return Err(bad(&format!(
+            "{what} cannot modify {} in place: its signature is damaged; refusing to rebuild over a damaged archive (repair it or rename it first)",
+            named_path.display()
+        )));
+    }
+    if large_zero_file(contents_path) {
+        return Err(bad(&format!(
+            "{what} cannot modify {} in place: it is a large zero-filled file, not the {} its name suggests; refusing to rebuild over it",
+            named_path.display(),
+            format_label(named)
+        )));
+    }
+    if let Some(label) = embedded_archive_signature(contents_path) {
+        return Err(bad(&format!(
+            "{what} cannot modify {} in place: it carries a {label} payload behind a prefix, not the {} its name suggests; refusing to rebuild over it",
+            named_path.display(),
+            format_label(named)
+        )));
+    }
     Ok(())
 }
 
@@ -25826,6 +26521,7 @@ fn ensure_no_foreign_magic_set(archive: &Path, what: &str) -> io::Result<()> {
 
 pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
     ensure_not_sfx(path, "delete")?;
+    ensure_no_trailing_data(path, "delete")?;
     // Delete rewrites ZIP and RAR archives only. Any other
     // detected format refuses here, whatever the file name
     // says: falling through to the ZIP rewrite let a 7z or
@@ -25959,6 +26655,7 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
         return Err(bad("rn needs archive and old/new pairs"));
     }
     ensure_not_sfx(path, "rename")?;
+    ensure_no_trailing_data(path, "rename")?;
     if let Ok(Format::Legacy(kind)) = detect(path) {
         return Err(bad(&format!("{} archives are unpack-only; entries cannot be renamed", kind.label())));
     }
@@ -26215,6 +26912,7 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
         return create_archive(path, inputs);
     }
     ensure_unlocked(path)?;
+    ensure_no_trailing_data(path, "update")?;
     let entries = collect_entries(path, inputs)?;
     // Existing names/mtimes from the CD (legacy decoding, duplicates).
     let records = zip_cd_records(path)?;
@@ -26522,6 +27220,7 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     // Signing an SFX would append a trailer the stub cannot
     // verify (it has no password) and then refuse to run.
     ensure_not_sfx(path, "sign")?;
+    ensure_no_trailing_data(path, "sign")?;
     ensure_single_for_trailer(path, "sign")?;
     ensure_unlocked(path)?;
     if damaged_trailer_footer(path) {
@@ -27050,6 +27749,9 @@ enum ListMode {
 fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
     if mode == ListMode::Normal && !entry_selection_active() {
         return list(path);
+    }
+    if volume_parts(path).is_none() {
+        warn_trailing_data(path);
     }
     // Filtered listing of a volume set: reassemble first so the
     // ZIP payload verification below sees a single file.
@@ -28125,6 +28827,7 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     }
     if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
         ensure_no_foreign_magic_set(archive, "update")?;
+        ensure_no_trailing_data_set(archive, "update")?;
     }
     let updated = if archive.is_file()
         && matches!(detect(archive), Ok(Format::Rar))
@@ -28217,6 +28920,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     // deliberate recreate.
     if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
         ensure_no_foreign_magic(archive, "update")?;
+        ensure_no_trailing_data(archive, "update")?;
     }
     ensure_unlocked(archive)?;
     if is_volume_set(archive) {
@@ -28754,6 +29458,7 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
         // offset 0; reporting "no recovery record" would be
         // false. Refuse clearly instead.
         ensure_not_sfx(path, "rr0")?;
+        ensure_no_trailing_data(path, "rr0")?;
         if damaged_trailer_footer(path) {
             return Err(bad(
                 "the archive carries a damaged recovery or signature trailer footer; it cannot be told from archive data, so nothing was removed and the archive is unchanged",
@@ -31308,6 +32013,7 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             "ch cannot modify an SFX archive in place; remove the stub with s- first",
         ));
     }
+    ensure_no_trailing_data(archive, "ch")?;
     if comment_text.is_some() && !matches!(format, Format::Zip | Format::Rar) {
         return Err(bad("-z archive comment is only supported for ZIP and RAR archives"));
     }
@@ -32387,7 +33093,10 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
                 ));
             }
             out.write_all(plain)?;
-            copy_range(&mut src, data_off, file_len - data_off, &mut out)?;
+            // Only the end header's own data belongs to the
+            // archive; bytes after it are appended data the
+            // decrypted copy must not carry into a rebuild.
+            copy_range(&mut src, data_off, data_size, &mut out)?;
             break;
         }
         if !drop_service {
@@ -32723,6 +33432,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     if offset > 0 {
         return Err(bad(&format!("{} is already an SFX archive", archive.display())));
     }
+    ensure_no_trailing_data(archive, "s conversion")?;
     // A trailer covers the plain archive bytes: prepending a
     // stub would drop it (ZIP) or strand it at a stale offset
     // (RAR). A native RR/QO block inside the payload converts
@@ -43500,6 +44210,327 @@ mod tests {
         env::remove_var("RUSTAR_CLI_ADD");
         created.unwrap();
         assert_eq!(detect(&garbage).unwrap(), Format::Rar);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concat_trailing_magic_prefix_zeros_hp() {
+        let dir = unique_temp_dir("rustrar-concat-magic").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        fs::write(&b, vec![b'B'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        let b_in = b.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_FRESHEN_ADD", "RUSTAR_AS", "RUSTAR_VOLUME",
+            "RUSTAR_VOLUME_LIST", "RUSTAR_LEVEL", "RUSTAR_HP", "RUSTAR_OVERWRITE",
+            "RUSTAR_SFX", "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_MODULE",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let plain_rar = dir.join("plain.rar");
+        create_archive(&plain_rar, &[a_in.clone()]).unwrap();
+        let plain_zip = dir.join("plain.zip");
+        create_archive(&plain_zip, &[a_in.clone()]).unwrap();
+        let plain_7z = dir.join("plain.7z");
+        create_archive(&plain_7z, &[a_in.clone()]).unwrap();
+        let plain_tar = dir.join("plain.tar");
+        create_archive(&plain_tar, &[a_in.clone()]).unwrap();
+        let rar_bytes = fs::read(&plain_rar).unwrap();
+        let zip_bytes = fs::read(&plain_zip).unwrap();
+        let sevenz_bytes = fs::read(&plain_7z).unwrap();
+        let tar_bytes = fs::read(&plain_tar).unwrap();
+
+        // Concatenated archives and appended junk under the
+        // archive's own name: add, update, delete and rename
+        // refuse byte-identical instead of rebuilding the
+        // first archive and dropping the appended data.
+        let concat_cases: Vec<(String, Vec<u8>)> = vec![
+            ("cc.rar".into(), [rar_bytes.as_slice(), rar_bytes.as_slice()].concat()),
+            ("cc2.rar".into(), [rar_bytes.as_slice(), zip_bytes.as_slice()].concat()),
+            ("junk.rar".into(), [rar_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            ("cc.zip".into(), [zip_bytes.as_slice(), zip_bytes.as_slice()].concat()),
+            ("junk.zip".into(), [zip_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            ("cc.7z".into(), [sevenz_bytes.as_slice(), rar_bytes.as_slice()].concat()),
+            ("junk.7z".into(), [sevenz_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            ("cc.tar".into(), [tar_bytes.as_slice(), tar_bytes.as_slice()].concat()),
+            ("junk.tar".into(), [tar_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+        ];
+        for (name, bytes) in &concat_cases {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused = create_archive_inner(&path, &[b_in.clone()]);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(refused.is_err(), "add {name}");
+            assert_eq!(&fs::read(&path).unwrap(), bytes, "add {name}");
+            assert!(
+                update_archive(&path, &[b_in.clone()], false).is_err(),
+                "update {name}"
+            );
+            assert_eq!(&fs::read(&path).unwrap(), bytes, "update {name}");
+            assert!(
+                delete_entries(&path, &["a.txt".to_string()]).is_err(),
+                "delete {name}"
+            );
+            assert_eq!(&fs::read(&path).unwrap(), bytes, "delete {name}");
+            assert!(
+                rename_entries(&path, &[("a.txt".into(), "z.txt".into())]).is_err(),
+                "rename {name}"
+            );
+            assert_eq!(&fs::read(&path).unwrap(), bytes, "rename {name}");
+        }
+        // Move refuses the same way and keeps the source.
+        let move_path = dir.join("move.rar");
+        let move_bytes = [rar_bytes.as_slice(), rar_bytes.as_slice()].concat();
+        fs::write(&move_path, &move_bytes).unwrap();
+        assert!(move_cmd(&move_path, &[b_in.clone()], false).is_err());
+        assert_eq!(fs::read(&move_path).unwrap(), move_bytes);
+        assert!(b.exists(), "move source kept");
+        // The plain archives still update, and a tar padded
+        // with zero blocks to a full record is not appended
+        // data.
+        for plain in [&plain_rar, &plain_zip, &plain_7z, &plain_tar] {
+            update_archive(plain, &[b_in.clone()], false).unwrap();
+            assert_eq!(list_entry_infos(plain).unwrap().len(), 2);
+        }
+        let padded_tar = dir.join("padded.tar");
+        let mut padded = tar_bytes.clone();
+        padded.resize(10240, 0);
+        fs::write(&padded_tar, &padded).unwrap();
+        update_archive(&padded_tar, &[b_in.clone()], false).unwrap();
+        assert_eq!(list_entry_infos(&padded_tar).unwrap().len(), 2);
+
+        // A non-ZIP/RAR payload behind a garbage, executable
+        // or magic prefix refuses add and update under every
+        // creatable name, byte-identical, in both magic
+        // directions.
+        let mut cab = vec![0u8; 64];
+        cab[..4].copy_from_slice(b"MSCF");
+        cab[8..12].copy_from_slice(&64u32.to_le_bytes());
+        let mut iso = vec![0u8; 40000];
+        iso[32768] = 1;
+        iso[32769..32774].copy_from_slice(b"CD001");
+        let arj = {
+            let mut v = vec![0x60, 0xea, 30, 0];
+            v.extend_from_slice(&[0u8; 30]);
+            let crc = crc32(&v[4..34]);
+            v.extend_from_slice(&crc.to_le_bytes());
+            v.extend_from_slice(b"payload");
+            v
+        };
+        let lzh = [b"\x1e\x00-lh5-".as_slice(), b"payloadpayload".as_slice()].concat();
+        let prefixes: Vec<(&str, &[u8])> = vec![
+            ("garbage", b"garbage-prefix"),
+            ("mz", b"MZ-stub-padding"),
+            ("elf", &[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]),
+            ("rarmagic", b"Rar!\x1a\x07\x01\x00"),
+            ("pkmagic", b"PK\x03\x04"),
+            ("7zmagic", b"7z\xbc\xaf\x27\x1c"),
+            ("gzmagic", &[0x1f, 0x8b, 8]),
+        ];
+        let payloads: Vec<(&str, &[u8])> = vec![
+            ("cab", &cab),
+            ("iso", &iso),
+            ("arj", &arj),
+            ("lzh", &lzh),
+        ];
+        for (plabel, prefix) in &prefixes {
+            for (label, payload) in &payloads {
+                let bytes = [*prefix, *payload].concat();
+                for ext in ["rar", "zip", "7z", "tar"] {
+                    let path = dir.join(format!("{plabel}-{label}.{ext}"));
+                    fs::write(&path, &bytes).unwrap();
+                    env::set_var("RUSTAR_CLI_ADD", "1");
+                    let refused = create_archive_inner(&path, &[b_in.clone()]);
+                    env::remove_var("RUSTAR_CLI_ADD");
+                    assert!(refused.is_err(), "add {plabel}-{label}.{ext}");
+                    assert_eq!(
+                        fs::read(&path).unwrap(),
+                        bytes,
+                        "add {plabel}-{label}.{ext}"
+                    );
+                    assert!(
+                        update_archive(&path, &[b_in.clone()], false).is_err(),
+                        "update {plabel}-{label}.{ext}"
+                    );
+                    assert_eq!(
+                        fs::read(&path).unwrap(),
+                        bytes,
+                        "update {plabel}-{label}.{ext}"
+                    );
+                }
+            }
+        }
+        // A bare executable under an archive name is not a
+        // placeholder either.
+        for (label, bytes) in [
+            ("exe", [b"MZ".as_slice(), vec![0u8; 512].as_slice()].concat()),
+            ("elf", [&[0x7f, b'E', b'L', b'F'][..], vec![0u8; 512].as_slice()].concat()),
+        ] {
+            for ext in ["rar", "zip", "7z", "tar"] {
+                let path = dir.join(format!("bare-{label}.{ext}"));
+                fs::write(&path, &bytes).unwrap();
+                env::set_var("RUSTAR_CLI_ADD", "1");
+                let refused = create_archive_inner(&path, &[b_in.clone()]);
+                env::remove_var("RUSTAR_CLI_ADD");
+                assert!(refused.is_err(), "add bare-{label}.{ext}");
+                assert_eq!(fs::read(&path).unwrap(), bytes, "add bare-{label}.{ext}");
+                assert!(
+                    update_archive(&path, &[b_in.clone()], false).is_err(),
+                    "update bare-{label}.{ext}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), bytes, "update bare-{label}.{ext}");
+            }
+        }
+        // A flipped signature byte is a damaged archive,
+        // not a placeholder: add and update refuse it under
+        // its own name and the other name alike.
+        for (label, plain) in [
+            ("rar", &rar_bytes),
+            ("zip", &zip_bytes),
+            ("7z", &sevenz_bytes),
+        ] {
+            let mut flipped = plain.clone();
+            flipped[0] ^= 0xff;
+            for ext in ["rar", "zip", "7z", "tar"] {
+                let path = dir.join(format!("flip-{label}.{ext}"));
+                fs::write(&path, &flipped).unwrap();
+                env::set_var("RUSTAR_CLI_ADD", "1");
+                let refused = create_archive_inner(&path, &[b_in.clone()]);
+                env::remove_var("RUSTAR_CLI_ADD");
+                assert!(refused.is_err(), "add flip-{label}.{ext}");
+                assert_eq!(fs::read(&path).unwrap(), flipped, "add flip-{label}.{ext}");
+                assert!(
+                    update_archive(&path, &[b_in.clone()], false).is_err(),
+                    "update flip-{label}.{ext}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), flipped, "update flip-{label}.{ext}");
+            }
+        }
+        // Large zero-filled files refuse under every
+        // creatable name; an empty tar record and a small
+        // zero placeholder keep their behavior.
+        let zeros = vec![0u8; 1024 * 1024];
+        for ext in ["rar", "zip", "7z", "tar", "tar.gz"] {
+            let path = dir.join(format!("zeros.{ext}"));
+            fs::write(&path, &zeros).unwrap();
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused = create_archive_inner(&path, &[b_in.clone()]);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(refused.is_err(), "add zeros.{ext}");
+            assert_eq!(fs::read(&path).unwrap(), zeros, "add zeros.{ext}");
+            assert!(
+                update_archive(&path, &[b_in.clone()], false).is_err(),
+                "update zeros.{ext}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), zeros, "update zeros.{ext}");
+        }
+        let empty_tar = dir.join("empty.tar");
+        fs::write(&empty_tar, vec![0u8; 10240]).unwrap();
+        update_archive(&empty_tar, &[b_in.clone()], false).unwrap();
+        assert_eq!(list_entry_infos(&empty_tar).unwrap().len(), 1);
+        let small_zeros = dir.join("small.rar");
+        fs::write(&small_zeros, vec![0u8; 100]).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let created = create_archive_inner(&small_zeros, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        created.unwrap();
+        assert_eq!(detect(&small_zeros).unwrap(), Format::Rar);
+        // An ISO image under a tar name refuses instead of
+        // updating as an empty tar.
+        let iso_tar = dir.join("image.tar");
+        fs::write(&iso_tar, &iso).unwrap();
+        assert!(update_archive(&iso_tar, &[b_in.clone()], false).is_err());
+        assert_eq!(fs::read(&iso_tar).unwrap(), iso);
+
+        // Header-encrypted archive with appended data: with
+        // the password the end is proven and every edit
+        // refuses byte-identical.
+        let hp = dir.join("hp.rar");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("hppw".to_string()));
+        let created = create_archive(&hp, &[a_in.clone(), b_in.clone()]);
+        env::remove_var("RUSTAR_HP");
+        created.unwrap();
+        let hp_bytes = fs::read(&hp).unwrap();
+        assert_eq!(trailing_data_len(&hp), Some(0));
+        for (label, bytes) in [
+            ("hp-junk.rar", [hp_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            ("hp-cc.rar", [hp_bytes.as_slice(), rar_bytes.as_slice()].concat()),
+        ] {
+            let path = dir.join(label);
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                trailing_data_len(&path).is_some_and(|n| n > 0),
+                "trailing {label}"
+            );
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused = create_archive_inner(&path, &[b_in.clone()]);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(refused.is_err(), "add {label}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "add {label}");
+            assert!(
+                update_archive(&path, &[b_in.clone()], false).is_err(),
+                "update {label}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "update {label}");
+            assert!(
+                delete_entries(&path, &["a.txt".to_string()]).is_err(),
+                "delete {label}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "delete {label}");
+            assert!(
+                rename_entries(&path, &[("a.txt".into(), "z.txt".into())]).is_err(),
+                "rename {label}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "rename {label}");
+        }
+        // Header-encrypted SFX payload: junk after it, and a
+        // trailer footer with flipped magic plus junk, fail
+        // verification and the Setup proof with the password;
+        // the clean payload proves.
+        let exe = dir.join("hp.exe");
+        let mut exe_bytes = b"MZ-stub-padding".to_vec();
+        exe_bytes.extend_from_slice(&hp_bytes);
+        fs::write(&exe, &exe_bytes).unwrap();
+        verify_sfx_recovery(&exe).unwrap();
+        ensure_sfx_setup_payload_proven(&exe).unwrap();
+        let mut junked = exe_bytes.clone();
+        junked.extend_from_slice(b"junkjunk");
+        fs::write(&exe, &junked).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err(), "HP SFX junk");
+        assert!(ensure_sfx_setup_payload_proven(&exe).is_err(), "HP SFX junk setup");
+        let hp_trailer = dir.join("hp-trailer.rar");
+        fs::write(&hp_trailer, &hp_bytes).unwrap();
+        protect(&hp_trailer, 10).unwrap();
+        let mut trailer_bytes = fs::read(&hp_trailer).unwrap();
+        assert!(trailer_bytes.len() > hp_bytes.len());
+        // Flip the trailer footer magic, then append junk:
+        // no stack parses, and the password walk still
+        // measures the unverified bytes.
+        let footer_magic = trailer_bytes.len() - RECOVERY_FOOTER;
+        trailer_bytes[footer_magic] ^= 0xff;
+        trailer_bytes.extend_from_slice(b"junkjunk");
+        let mut exe_bytes = b"MZ-stub-padding".to_vec();
+        exe_bytes.extend_from_slice(&trailer_bytes);
+        fs::write(&exe, &exe_bytes).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err(), "HP magic-flip junk");
+        assert!(
+            ensure_sfx_setup_payload_proven(&exe).is_err(),
+            "HP magic-flip junk setup"
+        );
+        // Without the password the Setup proof still refuses
+        // an unproven header-encrypted payload.
+        set_password(None);
+        assert!(
+            ensure_sfx_setup_payload_proven(&exe).is_err(),
+            "HP unproven setup"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
