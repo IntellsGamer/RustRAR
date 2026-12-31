@@ -25713,7 +25713,10 @@ fn ensure_no_foreign_magic_named(
         Some(Format::SevenZ)
     } else if ends_with_ci(&name, ".tar.gz") || ends_with_ci(&name, ".tgz") {
         Some(Format::TarGz)
-    } else if ends_with_ci(&name, ".tar.bz2") || ends_with_ci(&name, ".tbz2") {
+    } else if ends_with_ci(&name, ".tar.bz2")
+        || ends_with_ci(&name, ".tbz2")
+        || ends_with_ci(&name, ".tbz")
+    {
         Some(Format::TarBz2)
     } else if ends_with_ci(&name, ".tar.xz") || ends_with_ci(&name, ".txz") {
         Some(Format::TarXz)
@@ -25727,16 +25730,35 @@ fn ensure_no_foreign_magic_named(
     let Some(named) = named else { return Ok(()) };
     // Plain tar is detected by name alone, so sniff its
     // header directly: tar contents under another name are
-    // still a real archive, not a garbage placeholder.
+    // still a real archive, not a garbage placeholder. A
+    // compression or 7z magic prefix whose stream does not
+    // validate as that format is still that format's
+    // claim on the file: mutating it under another name
+    // would destroy a possible archive, so the magic
+    // alone refuses here even though detection is stricter.
     let contents = match detect(contents_path) {
         Ok(format) => Some(format),
         Err(_) => {
             let mut head = [0u8; 512];
-            let plain_tar = File::open(contents_path)
-                .and_then(|mut f| f.read_exact(&mut head))
-                .is_ok()
-                && &head[257..262] == b"ustar";
-            plain_tar.then_some(Format::Tar)
+            let read = File::open(contents_path)
+                .and_then(|mut f| f.read(&mut head))
+                .unwrap_or(0);
+            let head = &head[..read];
+            if head.len() >= 262 && &head[257..262] == b"ustar" {
+                Some(Format::Tar)
+            } else if head.starts_with(&[0x1f, 0x8b]) {
+                Some(Format::Gz)
+            } else if head.starts_with(b"BZh") {
+                Some(Format::Bz2)
+            } else if head.starts_with(b"7z\xbc\xaf\x27\x1c") {
+                Some(Format::SevenZ)
+            } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+                Some(Format::Xz)
+            } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                Some(Format::Zst)
+            } else {
+                None
+            }
         }
     };
     if let Some(contents) = contents {
@@ -35866,21 +35888,37 @@ pub struct ArchiveMeta {
 }
 
 /// True when a file carries both payload layers in
-/// sequence: a validated RAR payload before the ZIP
-/// payload begins, or a validated RAR payload starting in
-/// or after the ZIP central directory (the end-record
+/// sequence: a validated RAR payload that ends where the
+/// ZIP payload begins, or a validated RAR payload starting
+/// in or after the ZIP central directory (the end-record
 /// comment region a forged comment length can stretch
-/// over it). A RAR archive stored as a ZIP entry sits
-/// inside the entry data, before the directory, and is
-/// not a second layer; a signature literal in a stub does
-/// not validate as a payload.
+/// over it). An archive stored as an entry of the other
+/// format is content, not a second layer: a RAR archive
+/// stored as a ZIP entry sits inside the entry data,
+/// before the directory, and a ZIP archive stored as a
+/// RAR entry sits inside the RAR payload, which extends
+/// past it. A signature literal in a stub does not
+/// validate as a payload.
 pub fn hybrid_sfx_layers(path: &Path) -> bool {
     let (Some(zip_off), Some(rar_off)) = (zip_offset(path), rar_offset(path))
     else {
         return false;
     };
     if rar_off < zip_off {
-        return true;
+        // The RAR payload is a separate layer only when it
+        // ends at or before the ZIP payload begins. When
+        // its block walk extends past the ZIP offset, the
+        // ZIP is stored entry data inside it. A payload
+        // that cannot be walked (header-encrypted) cannot
+        // prove containment, so it stays a hybrid verdict.
+        let mut limit = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if let Some(layer) = trailer_layers(path).last() {
+            limit = limit.min(layer.orig_len());
+        }
+        return match rar_payload_end(path, rar_off, limit) {
+            Ok(Some(end)) => end <= zip_off,
+            _ => true,
+        };
     }
     if rar_off == zip_off {
         return false;
@@ -42144,8 +42182,10 @@ mod tests {
         let zip3 = dir.join("arc3.zip");
         create_archive(&zip3, &[a.to_string_lossy().into_owned()]).unwrap();
         let plain_len = fs::metadata(&zip3).unwrap().len();
+        // Protect replaces consecutive layers with one
+        // record, so stacking uses the raw append form.
         protect_trailer(&zip3, 10).unwrap();
-        protect_trailer(&zip3, 5).unwrap();
+        append_recovery_trailer(&zip3, 5).unwrap();
         assert_eq!(trailer_layers(&zip3).len(), 2);
         rr_cmd(&zip3, 0).unwrap();
         assert_eq!(trailer_recovery_percent(&zip3), None);
@@ -42153,7 +42193,7 @@ mod tests {
         protect_trailer(&zip3, 10).unwrap();
         set_password(Some("signpw".to_string()));
         sign_archive(&zip3).unwrap();
-        protect_trailer(&zip3, 5).unwrap();
+        append_recovery_trailer(&zip3, 5).unwrap();
         let stacked_len = fs::metadata(&zip3).unwrap().len();
         assert!(
             rr_cmd(&zip3, 0).is_err(),
