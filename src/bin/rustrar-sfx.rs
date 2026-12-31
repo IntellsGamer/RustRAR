@@ -609,8 +609,55 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
                     {
                         return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
                     }
+                    // Local ZIP64 values are positional
+                    // (uncomp, comp, offset): a nonzero value
+                    // must agree with the central record, or
+                    // a reader trusting the local header sees
+                    // different sizes than this stub extracts.
+                    // Under bit 3 a zero is the streamed
+                    // placeholder the descriptor fills in.
+                    let values: Vec<u64> = body
+                        .chunks_exact(8)
+                        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    let expect: &[u64] = if values.len() == 1
+                        && u32le(&head, 22) != 0xFFFF_FFFF
+                        && u32le(&head, 18) == 0xFFFF_FFFF
+                    {
+                        &[entry.comp]
+                    } else {
+                        &[entry.uncomp, entry.comp, entry.local_off]
+                    };
+                    for (value, &want) in values.iter().zip(expect.iter()) {
+                        if *value != want && !(bit3 && *value == 0) {
+                            return Err(bad(
+                                "corrupt ZIP payload (local ZIP64 sizes)",
+                            ));
+                        }
+                    }
+                    // A sentinel local size with no ZIP64
+                    // field carrying it (outside the bit-3
+                    // streamed form) has no real size at all.
+                    if !bit3
+                        && (u32le(&head, 18) == 0xFFFF_FFFF
+                            || u32le(&head, 22) == 0xFFFF_FFFF)
+                        && values.len()
+                            < [u32le(&head, 22), u32le(&head, 18)]
+                                .iter()
+                                .filter(|&&v| v == 0xFFFF_FFFF)
+                                .count()
+                    {
+                        return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
+                    }
                 }
                 ep += 4 + size;
+            }
+            if !local_zip64
+                && !bit3
+                && (u32le(&head, 18) == 0xFFFF_FFFF
+                    || u32le(&head, 22) == 0xFFFF_FFFF)
+            {
+                return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
             }
             // The descriptor after the data must repeat the
             // central CRC/sizes at the ZIP64 width the
@@ -687,15 +734,77 @@ impl Crc32 {
 }
 
 fn safe_join(dest: &Path, name: &str) -> Option<PathBuf> {
+    // The same component rules the full stub extracts by:
+    // a colon is a drive/ADS separator, Windows-illegal
+    // characters and reserved device names refuse, and a
+    // trailing dot or space would land on a different
+    // file than the entry names. The creator never picks
+    // this stub for such names, but a payload appended to
+    // it by hand must not extract them either.
     let mut out = dest.to_path_buf();
+    let mut any = false;
     for part in Path::new(name).components() {
         match part {
-            Component::Normal(p) => out.push(p),
+            Component::Normal(p) => {
+                let text = p.to_string_lossy();
+                if text
+                    .chars()
+                    .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+                    || text.ends_with(['.', ' '])
+                {
+                    return None;
+                }
+                let stem = text
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(['.', ' '])
+                    .to_ascii_uppercase();
+                if matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                        | "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+                        | "COM6" | "COM7" | "COM8" | "COM9" | "LPT0" | "LPT1"
+                        | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7"
+                        | "LPT8" | "LPT9"
+                ) {
+                    return None;
+                }
+                out.push(p);
+                any = true;
+            }
             Component::CurDir => {}
             _ => return None,
         }
     }
-    Some(out)
+    any.then_some(out)
+}
+
+/// True when an existing component of `target` under
+/// `dest` is a symlink resolving outside the destination
+/// (or nowhere): writing through it would extract outside
+/// the folder the user chose.
+fn symlink_escape(dest: &Path, target: &Path) -> bool {
+    let Ok(dest_canon) = fs::canonicalize(dest) else {
+        return false;
+    };
+    let Ok(rel) = target.strip_prefix(dest) else {
+        return true;
+    };
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                match fs::canonicalize(&cur) {
+                    Ok(resolved) if resolved.starts_with(&dest_canon) => {}
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
 }
 
 fn extract(
@@ -728,6 +837,14 @@ fn extract(
         }
         if safe_join(dest, &entry.name).is_none() {
             return Err(bad(&format!("unsafe path in payload: {}", entry.name)));
+        }
+        if let Some(target) = safe_join(dest, &entry.name) {
+            if symlink_escape(dest, &target) {
+                return Err(bad(&format!(
+                    "refusing to extract {} through a symlink outside the destination",
+                    entry.name
+                )));
+            }
         }
         // An entry landing on the running SFX file itself
         // is never extracted over it, whatever the
@@ -1296,13 +1413,27 @@ fn elevate_once(
 }
 
 fn run() -> io::Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let elevated = args.iter().any(|a| a == ELEVATED_ARG);
-    let elevated_retry = args.iter().any(|a| a == ELEVATED_RETRY_ARG);
+    let args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let exe = env::current_exe()?;
     let (entries, comment, shift) = read_payload(&exe)?;
     let script = parse_script(&comment);
     SILENT_LEVEL.store(script.silent, std::sync::atomic::Ordering::Relaxed);
+    // The only argument this stub honors is its own
+    // elevation guard, alone and in leading position.
+    // Anything else (a destination, a switch, --help) is
+    // refused before prompts or extraction instead of
+    // being ignored while Setup runs.
+    let elevated = args.len() == 1 && args[0] == ELEVATED_ARG;
+    let elevated_retry = args.len() == 1 && args[0] == ELEVATED_RETRY_ARG;
+    if !args.is_empty() && !elevated && !elevated_retry {
+        return Err(bad(&format!(
+            "unknown argument {} (this SFX archive takes no arguments)",
+            args[0]
+        )));
+    }
     // A malformed script fails before prompts or extraction,
     // never after files are already written.
     if let Some(setup) = &script.setup {
@@ -1465,17 +1596,16 @@ fn run() -> io::Result<()> {
             SETUP_ATTEMPTED
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             // Setup is another program: it inherits no
-            // credential environment.
+            // credential or operation environment. Every
+            // RUSTAR_* variable is operation state for this
+            // stub, not configuration for the child.
             let mut setup_cmd = std::process::Command::new(&program_path);
-            for key in [
-                "RUSTAR_PASSWORD",
-                "RUSTAR_MASTER_PASSWORD",
-                "RUSTAR_NEW_MASTER_PASSWORD",
-                "RUSTAR_SAVED_PASSWORD",
-                "RARINISWITCHES",
-            ] {
-                setup_cmd.env_remove(key);
+            for (key, _) in env::vars_os() {
+                if key.to_string_lossy().starts_with("RUSTAR_") {
+                    setup_cmd.env_remove(&key);
+                }
             }
+            setup_cmd.env_remove("RARINISWITCHES");
             let status = setup_cmd
                 .args(args)
                 .current_dir(&dest)
@@ -1789,5 +1919,32 @@ mod tests {
         );
         assert_eq!(safe_join(dest, "../evil"), None);
         assert_eq!(safe_join(dest, "/etc/passwd"), None);
+        // ADS colons, reserved device names and trailing
+        // dots/spaces refuse like the full stub.
+        assert_eq!(safe_join(dest, "a:b"), None);
+        assert_eq!(safe_join(dest, "CON"), None);
+        assert_eq!(safe_join(dest, "nul.txt"), None);
+        assert_eq!(safe_join(dest, "a./b.txt"), None);
+        assert_eq!(safe_join(dest, "a /b.txt"), None);
+        assert_eq!(safe_join(dest, ""), None);
+        assert!(safe_join(dest, "console.txt").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_detected() {
+        let dir = env::temp_dir().join(format!(
+            "rustrar-sfx-symlink-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let dest = dir.join("out");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("link")).unwrap();
+        assert!(symlink_escape(&dest, &dest.join("link/evil.txt")));
+        assert!(!symlink_escape(&dest, &dest.join("plain.txt")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

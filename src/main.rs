@@ -516,6 +516,23 @@ pub(crate) fn scrub_credential_env(
     cmd
 }
 
+/// Remove credentials and every operation variable from a
+/// child command. Setup, scanner and viewer programs are
+/// other programs: an operation variable left in their
+/// environment (a forced overwrite, an SFX script value, a
+/// TempMode marker) would silently steer a RustRAR run
+/// they start, and a script value has no business leaving
+/// the process that read it.
+pub(crate) fn scrub_operation_env(
+    cmd: &mut std::process::Command,
+) -> &mut std::process::Command {
+    scrub_credential_env(cmd);
+    for key in CANONICAL_OP_ENV {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
 /// Run `work` with credential variables removed from this
 /// process's environment, for launches that inherit the
 /// environment implicitly and take no per-child environment
@@ -759,11 +776,30 @@ pub fn access_denied_message(msg: &str) -> bool {
     // system and this program actually produce ("Access is
     // denied. (os error 5)", "access denied: ...",
     // "Permission denied (os error 13)", a missing
-    // privilege), not just one form.
-    (m.contains("access is denied")
-        || m.contains("access denied")
-        || m.contains("permission denied")
-        || m.contains("required privilege is not held"))
+    // privilege), not just one form. The phrase must end
+    // its clause: a path or entry named "access
+    // denied/file.txt" or "access denied.txt" in some
+    // other error (a CRC failure, say) is not a denial and
+    // must not offer elevation.
+    let phrase_ends_clause = |phrase: &str| {
+        m.match_indices(phrase).any(|(at, _)| {
+            let after = at + phrase.len();
+            if after == m.len() {
+                return true;
+            }
+            let rest = &m[after..];
+            rest.starts_with([':', ';', '(', '\n'])
+                || rest == "."
+                || rest.starts_with(". (")
+                || rest.starts_with(" (")
+                || rest.starts_with(" - ")
+                || rest.starts_with(" by ")
+        })
+    };
+    (phrase_ends_clause("access is denied")
+        || phrase_ends_clause("access denied")
+        || phrase_ends_clause("permission denied")
+        || phrase_ends_clause("required privilege is not held"))
         && !m.starts_with("wrong password")
         && !m.starts_with("password is incorrect")
 }
@@ -1190,6 +1226,18 @@ fn is_drive_relative(arg: &str) -> bool {
 /// absent or points somewhere else, so carrying it unchanged
 /// would silently work on the wrong file.
 fn unc_rewrite_checked(arg: &str) -> Result<String, String> {
+    unc_rewrite_checked_depth(arg, 0)
+}
+
+fn unc_rewrite_checked_depth(arg: &str, depth: u32) -> Result<String, String> {
+    // A SUBST chain can point back at itself (directly or
+    // through other letters); resolving it must refuse
+    // clearly instead of recursing until the stack ends.
+    if depth > 16 {
+        return Err(format!(
+            "drive mapping for {arg} resolves in a circle or through too many substitutions, so it cannot be carried into an elevated relaunch; use the UNC or local path or re-run elevated"
+        ));
+    }
     #[cfg(windows)]
     {
         // Verbatim and device prefixes around a drive path:
@@ -1198,7 +1246,7 @@ fn unc_rewrite_checked(arg: &str) -> Result<String, String> {
         for prefix in ["\\\\?\\", "\\\\.\\"] {
             if let Some(inner) = arg.strip_prefix(prefix) {
                 if is_drive_path(inner) {
-                    let resolved = unc_rewrite_checked(inner)?;
+                    let resolved = unc_rewrite_checked_depth(inner, depth + 1)?;
                     if resolved == inner {
                         return Ok(arg.to_string());
                     }
@@ -1235,7 +1283,7 @@ fn unc_rewrite_checked(arg: &str) -> Result<String, String> {
             if got > 0 && (got as usize) < buf.len() {
                 let full = String::from_utf16_lossy(&buf[..got as usize]);
                 if !is_drive_relative(&full) {
-                    return unc_rewrite_checked(&full);
+                    return unc_rewrite_checked_depth(&full, depth + 1);
                 }
             }
             return Err(format!(
@@ -1304,7 +1352,8 @@ fn unc_rewrite_checked(arg: &str) -> Result<String, String> {
                 if is_drive_path(path) {
                     // SUBST target: it may itself sit on a
                     // mapped drive, so resolve it the same way.
-                    let base = unc_rewrite_checked(path.trim_end_matches('\\'))?;
+                    let base =
+                        unc_rewrite_checked_depth(path.trim_end_matches('\\'), depth + 1)?;
                     return Ok(format!("{}{}", base.trim_end_matches('\\'), suffix));
                 }
             }
@@ -1430,16 +1479,23 @@ fn unc_rewrite_arg_with_for(
     // <name>,<icon>]: src and icon are local paths read at
     // creation time; the other fields are script text.
     if let Some(spec) = arg.strip_prefix("--sfx-shortcut=") {
-        let mut parts: Vec<String> =
-            spec.split(',').map(str::to_string).collect();
-        for index in [1usize, 5] {
-            if let Some(part) = parts.get(index) {
-                if is_drive_path(part) {
-                    parts[index] = resolve(part)?;
-                }
-            }
+        // Parse with the shortcut grammar, not a comma
+        // split: a quoted field may itself contain commas
+        // (a description, a mapped-drive path), and a split
+        // would shift the icon field and leave its drive
+        // unrewritten for the elevated copy.
+        let Some(mut shortcut) = parse_sfx_shortcut(spec) else {
+            return Ok(arg.to_string());
+        };
+        if is_drive_path(&shortcut.src) {
+            shortcut.src = resolve(&shortcut.src)?;
         }
-        return Ok(format!("--sfx-shortcut={}", parts.join(",")));
+        if is_drive_path(&shortcut.icon) {
+            shortcut.icon = resolve(&shortcut.icon)?;
+        }
+        let line = sfx_shortcut_line(&shortcut);
+        let spec = line.strip_prefix("Shortcut=").unwrap_or(&line);
+        return Ok(format!("--sfx-shortcut={spec}"));
     }
     for prefix in unc_rewrite_prefixes() {
         if extract_cmd && matches!(*prefix, "-x" | "-n") {
@@ -2645,7 +2701,10 @@ fn main() -> ExitCode {
     // its script's silent level before the elevation probe,
     // so a declined prompt under Silent=1 stays quiet
     // instead of printing an error the script suppressed.
-    if elev_args.is_empty() {
+    // Ini default switches do not make it any less a stub
+    // run: keying this on the ini-augmented list let a
+    // stray rar.ini un-silence the probe.
+    if args.is_empty() {
         if let Ok(exe) = env::current_exe() {
             if zip_offset(&exe).is_some_and(|o| o > 0)
                 || rar_offset(&exe).is_some_and(|o| o > 0)
@@ -4449,6 +4508,14 @@ fn rar_part_path(archive: &Path, part: u32) -> PathBuf {
 /// rather than byte-split parts. -vn only changes the naming
 /// (set.rar/set.r00), never the volume structure.
 fn native_rar_volumes(archive: &Path) -> bool {
+    // An explicit -af format decides the product, not the
+    // name: -afrar volumes are native RAR parts under any
+    // name, and -afzip under a .rar name byte-splits.
+    match env::var("RUSTAR_AF").unwrap_or_default().as_str() {
+        "rar" => return true,
+        "" => {}
+        _ => return false,
+    }
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     ends_with_ci(&name, ".rar")
 }
@@ -6169,6 +6236,52 @@ struct IniSources {
     file_switches: Vec<(PathBuf, Vec<String>)>,
 }
 
+/// Split an ini/RARINISWITCHES switch string. A quoted
+/// section keeps its spaces in one switch (`-op"C:\My
+/// Docs"`, `-p"two words"`); a plain whitespace split
+/// would cut the value in half and turn the tail into a
+/// stray operand. A doubled quote inside a quoted section
+/// is one literal quote. An unterminated quote stays in
+/// the token, so the switch parser rejects it instead of
+/// silently using a truncated value.
+fn split_ini_switches(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut quoted = false;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+                started = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if quoted {
+        cur.push('"');
+    }
+    if started {
+        out.push(cur);
+    }
+    out
+}
+
 fn ini_file_switches(path: &Path) -> Option<Vec<String>> {
     let text = fs::read_to_string(path).ok()?;
     let mut out = Vec::new();
@@ -6184,7 +6297,7 @@ fn ini_file_switches(path: &Path) -> Option<Vec<String>> {
             continue;
         }
         if let Some(v) = rest.trim_start().strip_prefix('=') {
-            out.extend(v.split_whitespace().map(str::to_string));
+            out.extend(split_ini_switches(v));
         }
     }
     Some(out)
@@ -6247,9 +6360,9 @@ fn ini_sources(raw_args: &[String]) -> io::Result<IniSources> {
         return Ok(sources);
     }
     if let Ok(s) = env::var("RARINISWITCHES") {
-        for switch in s.split_whitespace() {
-            sources.refs.push(IniRef::Switch(switch.to_string()));
-            sources.switches.push(switch.to_string());
+        for switch in split_ini_switches(&s) {
+            sources.refs.push(IniRef::Switch(switch.clone()));
+            sources.switches.push(switch);
         }
     }
     for ini in ["rar.ini", "rustrar.ini"] {
@@ -8630,6 +8743,9 @@ struct SevenZCheck {
     warnings: Vec<String>,
     /// A CRC mismatch: data is damaged even if it still parses.
     corrupt: bool,
+    /// Bytes follow the archive end (trailers excluded): a
+    /// second layer may be concatenated there.
+    trailing: bool,
 }
 
 fn check_7z_header(path: &Path) -> io::Result<SevenZCheck> {
@@ -8643,7 +8759,7 @@ fn check_7z_header(path: &Path) -> io::Result<SevenZCheck> {
     if !head.starts_with(b"7z\xbc\xaf\x27\x1c") {
         return Err(bad("corrupt 7z archive (Header corrupt: bad signature)"));
     }
-    let mut check = SevenZCheck { warnings: Vec::new(), corrupt: false };
+    let mut check = SevenZCheck { warnings: Vec::new(), corrupt: false, trailing: false };
     if head[6] != 0 || head[7] > 4 {
         check.warnings.push("unsupported 7z signature version".to_string());
     }
@@ -8675,6 +8791,7 @@ fn check_7z_header(path: &Path) -> io::Result<SevenZCheck> {
     // warning, not corruption: appended junk must not block listing,
     // testing or extracting an otherwise intact archive.
     if end != effective_zip_len(path, len) {
+        check.trailing = true;
         check.warnings.push("There are some data after the end of archive".to_string());
     }
     Ok(check)
@@ -11143,7 +11260,7 @@ fn list(path: &Path) -> io::Result<()> {
             // fails as Header corrupt (rc13), never rc0. Appended
             // junk stays a warning; a packed-data CRC flip fails
             // with its own error.
-            let check = check_7z_header(path).unwrap_or(SevenZCheck { corrupt: true, warnings: Vec::new() });
+            let check = check_7z_header(path).unwrap_or(SevenZCheck { corrupt: true, warnings: Vec::new(), trailing: true });
             let files = match sevenz_open(path) {
                 Ok(reader) => reader.archive().files.clone(),
                 Err(_) => match sevenz_archive_files(path) {
@@ -13381,12 +13498,16 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // CMT/QO service data) in post_create before any SFX step.
     let henc_service = header_encrypt()
         && volume_size().is_none()
-        && archive
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase()
-            .ends_with(".rar")
+        && match env::var("RUSTAR_AF").unwrap_or_default().as_str() {
+            "rar" => true,
+            "" => archive
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase()
+                .ends_with(".rar"),
+            _ => false,
+        }
         && (comment_requested()
             || env::var("RUSTAR_COMMENT_BYTES_FILE")
                 .is_ok_and(|v| !v.is_empty())
@@ -13488,6 +13609,9 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // -af<format> overrides the extension's format.
     let af = env::var("RUSTAR_AF").unwrap_or_default();
+    if !af.is_empty() && !matches!(af.as_str(), "zip" | "rar" | "7z") {
+        return Err(bad(&format!("unknown -af format {af} (zip|rar|7z)")));
+    }
     let is_rar = af == "rar" || (af.is_empty() && ends_with_ci(&name, ".rar"));
     let is_zip = af == "zip" || (af.is_empty() && is_zip_name(&name));
     let is_7z = af == "7z" || (af.is_empty() && ends_with_ci(&name, ".7z"));
@@ -14109,13 +14233,15 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
         }
     }
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let tar_name = is_tar_name(&name);
     // -af<format> overrides the extension: -afzip on a .rar name
-    // creates ZIP, -afrar on a .zip name creates RAR5.
+    // creates ZIP, -afrar on a .zip name creates RAR5, and
+    // -afzip on a .tar name creates ZIP, not a tar stream
+    // the password and solid checks then misdescribe.
     let af = env::var("RUSTAR_AF").unwrap_or_default();
     if !af.is_empty() && !matches!(af.as_str(), "zip" | "rar" | "7z") {
         return Err(bad(&format!("unknown -af format {af} (zip|rar|7z)")));
     }
+    let tar_name = af.is_empty() && is_tar_name(&name);
     let is_rar = af == "rar" || (af.is_empty() && ends_with_ci(&name, ".rar"));
     let is_7z = af == "7z" || (af.is_empty() && ends_with_ci(&name, ".7z"));
     let is_zip = af == "zip" || (af.is_empty() && is_zip_name(&name));
@@ -19018,26 +19144,70 @@ struct SfxOptions {
 /// a comma is double-quoted, a quote inside a quoted field is
 /// doubled. Only dest type and source are required.
 fn parse_sfx_shortcut(value: &str) -> Option<SfxShortcut> {
+    // Field grammar: optional spaces, then either a quoted
+    // field (kept exactly, doubled quotes unescaped, only
+    // spaces may follow the closing quote) or plain text up
+    // to the comma (trimmed). A quote in the middle of a
+    // plain field or an unterminated quote would shift the
+    // remaining fields, so both are malformed.
     let mut fields: Vec<String> = Vec::new();
-    let mut cur = String::new();
     let mut chars = value.chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                cur.push('"');
+    loop {
+        while chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
+            chars.next();
+        }
+        let mut cur = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            loop {
+                match chars.next() {
+                    None => return None,
+                    Some('"') if chars.peek() == Some(&'"') => {
+                        cur.push('"');
+                        chars.next();
+                    }
+                    Some('"') => break,
+                    Some(c) => cur.push(c),
+                }
+            }
+            while chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
                 chars.next();
             }
-            '"' => quoted = !quoted,
-            ',' if !quoted => {
-                fields.push(cur.trim().to_string());
-                cur = String::new();
+            match chars.peek() {
+                None | Some(',') => {}
+                Some(_) => return None,
             }
-            _ => cur.push(c),
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                if c == '"' {
+                    return None;
+                }
+                cur.push(c);
+                chars.next();
+            }
+            cur = cur.trim().to_string();
+        }
+        fields.push(cur);
+        match chars.next() {
+            None => break,
+            Some(',') => continue,
+            Some(_) => return None,
         }
     }
-    fields.push(cur.trim().to_string());
-    let dest_type = fields.first()?.chars().next()?.to_ascii_uppercase();
+    // Exactly the documented fields: a seventh field would
+    // be silently dropped, and a multi-character dest type
+    // ("Desktop,...") is not the one-letter code.
+    if fields.len() > 6 {
+        return None;
+    }
+    let dest_field = fields.first()?;
+    if dest_field.chars().count() != 1 {
+        return None;
+    }
+    let dest_type = dest_field.chars().next()?.to_ascii_uppercase();
     if !matches!(dest_type, 'D' | 'P' | 'T' | 'S') {
         return None;
     }
@@ -19058,7 +19228,7 @@ fn parse_sfx_shortcut(value: &str) -> Option<SfxShortcut> {
 
 fn sfx_shortcut_line(s: &SfxShortcut) -> String {
     let q = |v: &str| {
-        if v.contains([',', '"']) {
+        if v.contains([',', '"']) || v.trim() != v {
             format!("\"{}\"", v.replace('"', "\"\""))
         } else {
             v.to_string()
@@ -20594,7 +20764,11 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
     // warning by resolve_target, never silently replaced). An
     // elevated rerun after a denied extraction overwrites, so
     // a partial file from the first run is extracted whole
-    // before Setup instead of being kept as-is.
+    // before Setup instead of being kept as-is. The values
+    // are restored afterwards: a script overwrite mode is
+    // this run's state, not the next operation's.
+    let prev_force = env::var_os("RUSTAR_FORCE");
+    let prev_overwrite = env::var_os("RUSTAR_OVERWRITE");
     if env::var("RUSTAR_ELEVATED_RETRY").is_ok_and(|v| v == "1") {
         env::set_var("RUSTAR_FORCE", "1");
         env::set_var("RUSTAR_OVERWRITE", "overwrite");
@@ -20633,10 +20807,10 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
             SFX_SETUP_ATTEMPTED
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             // Setup is another program: it inherits no
-            // credential environment, whatever password
-            // decrypted this payload.
+            // credential or operation environment, whatever
+            // password decrypted this payload.
             let mut setup_cmd = std::process::Command::new(&program_path);
-            let status = scrub_credential_env(&mut setup_cmd)
+            let status = scrub_operation_env(&mut setup_cmd)
                 .args(args)
                 .current_dir(&dest)
                 .env_remove("RUSTAR_PASSWORD")
@@ -20657,6 +20831,14 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
         let _ = fs::remove_dir_all(&dest);
     } else if result.is_ok() && opts.silent_level != 1 {
         println!("Extracted to {}", dest.display());
+    }
+    match prev_force {
+        Some(v) => env::set_var("RUSTAR_FORCE", v),
+        None => env::remove_var("RUSTAR_FORCE"),
+    }
+    match prev_overwrite {
+        Some(v) => env::set_var("RUSTAR_OVERWRITE", v),
+        None => env::remove_var("RUSTAR_OVERWRITE"),
     }
     result
 }
@@ -24034,7 +24216,7 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
             }
             println!("scan: {}", argv.join(" "));
             let mut scan_cmd = std::process::Command::new(&argv[0]);
-            let status = scrub_credential_env(&mut scan_cmd)
+            let status = scrub_operation_env(&mut scan_cmd)
                 .args(&argv[1..])
                 .env_remove("RUSTAR_PASSWORD")
                 .env_remove("RUSTAR_MASTER_PASSWORD")
@@ -25554,8 +25736,14 @@ fn plain_detected_archive(path: &Path, format: Format) -> bool {
     match format {
         // A header whose CRCs do not check out is a crafted
         // prefix, not a plain archive, even though the header
-        // check reports it as a warning-level result.
-        Format::SevenZ => check_7z_header(path).is_ok_and(|check| !check.corrupt),
+        // check reports it as a warning-level result. Bytes
+        // after the archive end are not plain either: a ZIP
+        // or RAR layer concatenated there (zero padding
+        // included) is a second archive a mutator would
+        // silently drop, not entry data inside this one.
+        Format::SevenZ => {
+            check_7z_header(path).is_ok_and(|check| !check.corrupt && !check.trailing)
+        }
         Format::Gz | Format::TarGz => {
             stream_decodes(Box::new(flate2::read::MultiGzDecoder::new(file)))
         }
@@ -25571,6 +25759,82 @@ fn plain_detected_archive(path: &Path, format: Format) -> bool {
         },
         _ => false,
     }
+}
+
+/// End of a plain tar stream: the offset just past its
+/// terminating zero blocks, or the file length when the
+/// stream ends exactly at a block boundary. None when the
+/// headers do not walk cleanly. Zero padding to a blocking
+/// factor is part of the stream; a validated payload at or
+/// after this offset is a concatenated layer, while one
+/// before it is stored entry data.
+fn tar_archive_end(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut pos: u64 = 0;
+    let mut zero_blocks = 0u32;
+    while pos + 512 <= len {
+        let mut head = [0u8; 512];
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut head).ok()?;
+        if head.iter().all(|&b| b == 0) {
+            zero_blocks += 1;
+            pos += 512;
+            if zero_blocks >= 2 {
+                return Some(pos);
+            }
+            continue;
+        }
+        if zero_blocks > 0 {
+            return None;
+        }
+        // Header checksum, signed or unsigned byte sum.
+        let stored = std::str::from_utf8(&head[148..156])
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok())?;
+        let sum = |signed: bool| -> u64 {
+            head.iter()
+                .enumerate()
+                .map(|(i, &b)| {
+                    if (148..156).contains(&i) {
+                        b' ' as i64
+                    } else if signed {
+                        b as i8 as i64
+                    } else {
+                        b as i64
+                    }
+                })
+                .sum::<i64>() as u64
+        };
+        if stored != sum(false) && stored != sum(true) {
+            return None;
+        }
+        // Size: octal text, or base-256 when the high bit is set.
+        let size: u64 = if head[124] & 0x80 != 0 {
+            let mut value: u64 = (head[124] & 0x7f) as u64;
+            for &b in &head[125..136] {
+                value = value.checked_mul(256)?.checked_add(b as u64)?;
+            }
+            value
+        } else {
+            std::str::from_utf8(&head[124..136])
+                .ok()
+                .and_then(|s| {
+                    let s = s.trim_matches([' ', '\0']);
+                    if s.is_empty() {
+                        Some(0)
+                    } else {
+                        u64::from_str_radix(s, 8).ok()
+                    }
+                })?
+        };
+        let data_blocks = size.checked_add(511)? / 512;
+        pos = pos.checked_add(512)?.checked_add(data_blocks.checked_mul(512)?)?;
+        if pos > len {
+            return None;
+        }
+    }
+    (pos == len && zero_blocks == 0).then_some(pos)
 }
 
 /// SFX payload offset for ZIP/RAR, 0 for plain archives.
@@ -25629,7 +25893,16 @@ fn sfx_offset_of(path: &Path) -> u64 {
                         stored == Some(sum)
                     });
             if plain_tar {
-                0
+                // A payload stored as an entry sits inside
+                // the tar stream; one at or after the tar
+                // end is a concatenated layer a mutator
+                // would drop while rebuilding the tar.
+                match tar_archive_end(path) {
+                    Some(end) if payload_off >= end && payload_off > 0 => {
+                        payload_off
+                    }
+                    _ => 0,
+                }
             } else {
                 payload_off
             }
@@ -25987,6 +26260,15 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
         for part in new.split('/') {
             check_component(part)
                 .map_err(|_| bad(&format!("unsafe new entry name: {new}")))?;
+            // A component past the common 255-byte filesystem
+            // limit renames into an entry no destination can
+            // extract; refuse it here instead.
+            if part.len() > 255 {
+                return Err(bad(&format!(
+                    "new entry name component too long (over 255 bytes): {}...",
+                    part.chars().take(64).collect::<String>()
+                )));
+            }
         }
         if new.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
             return Err(bad(&format!("unsafe new entry name: {new}")));
@@ -27000,7 +27282,7 @@ pub fn open_with_system(path: &Path) -> io::Result<()> {
         c.arg(path);
         c
     };
-    scrub_credential_env(&mut cmd);
+    scrub_operation_env(&mut cmd);
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| bad_open(format!("cannot open {}: {e}", path.display())))
@@ -32703,7 +32985,39 @@ fn rar_set_locked(path: &Path, lock: bool, display: &Path) -> io::Result<()> {
 /// RAR5 CMT header; script options on a RAR4 payload refuse
 /// instead of being dropped, an existing RAR4 comment script
 /// converts as stored).
+/// Resolve a bare stem for s/s-: `s- setup` names
+/// setup.exe and `s setup` names the one archive beside
+/// it, the same bare-stem courtesy rc extends to recovery
+/// sets. An existing file always wins as named; two
+/// candidate archives are ambiguous and refuse instead of
+/// converting (and for s, deleting) a guessed one.
+fn resolve_sfx_stem(path: &Path, extensions: &[&str]) -> io::Result<PathBuf> {
+    if path.is_file() || path.extension().is_some() {
+        return Ok(path.to_path_buf());
+    }
+    let candidates: Vec<PathBuf> = extensions
+        .iter()
+        .map(|ext| path.with_extension(ext))
+        .filter(|candidate| candidate.is_file())
+        .collect();
+    match candidates.len() {
+        0 => Ok(path.to_path_buf()),
+        1 => Ok(candidates.into_iter().next().unwrap()),
+        _ => Err(bad(&format!(
+            "ambiguous archive for bare stem {} ({}); name the archive file",
+            path.display(),
+            candidates
+                .iter()
+                .map(|c| c.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ))),
+    }
+}
+
 fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
+    let archive_owned = resolve_sfx_stem(archive, &["rar", "zip"])?;
+    let archive = &archive_owned;
     if hybrid_sfx_layers(archive) {
         return Err(bad(
             "archive carries both ZIP and RAR payload layers; adding an SFX module would strand one layer inside the other",
@@ -32733,7 +33047,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         ));
     }
     let out = archive.with_extension("exe");
-    if out == archive || paths_alias(&out, archive) {
+    if out == *archive || paths_alias(&out, archive) {
         // A case or normalization variant of the source
         // name is the source file itself on the filesystems
         // that equate them: installing over it and then
@@ -32849,6 +33163,8 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
 /// s-: copy the plain ZIP or RAR payload out of an SFX
 /// archive, leaving the SFX original untouched.
 fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
+    let path_owned = resolve_sfx_stem(path, &["exe"])?;
+    let path = &path_owned;
     if is_volume_set(path) {
         return Err(bad("s- conversion does not support volumes"));
     }
@@ -32906,7 +33222,7 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
         Format::Rar => "rar",
         _ => "zip",
     });
-    if out == path || paths_alias(&out, path) {
+    if out == *path || paths_alias(&out, path) {
         // A case or normalization variant of the source
         // name is the source file itself where the
         // filesystem equates them; copying the payload
@@ -43776,6 +44092,125 @@ mod tests {
             fs::set_permissions(&outside, perms).unwrap();
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_variants_concat_shortcut_ini_af() {
+        // Shortcut grammar is strict: a word dest, a seventh
+        // field, an unterminated quote and a quote inside a
+        // plain field all refuse instead of shifting fields.
+        assert!(parse_sfx_shortcut("Desktop,app.exe").is_none());
+        assert!(parse_sfx_shortcut("D,app.exe,,,,icon,extra").is_none());
+        assert!(parse_sfx_shortcut("D,\"app.exe").is_none());
+        assert!(parse_sfx_shortcut("D,ap\"p.exe").is_none());
+        let classic = parse_sfx_shortcut(
+            "D, app.exe, My App, \"My App, executable\", \"My App\"",
+        )
+        .unwrap();
+        assert_eq!(classic.description, "My App, executable");
+        // Space-padded fields round-trip through the writer.
+        let padded = SfxShortcut {
+            dest_type: 'D',
+            src: " app.exe ".into(),
+            dest_folder: String::new(),
+            description: " desc ".into(),
+            name: String::new(),
+            icon: String::new(),
+        };
+        let line = sfx_shortcut_line(&padded);
+        let back = parse_sfx_shortcut(line.strip_prefix("Shortcut=").unwrap())
+            .unwrap();
+        assert_eq!(back, padded);
+        // Elevation rewrite keeps quoted commas in place and
+        // rewrites both drive paths.
+        let rewritten = unc_rewrite_arg_with(
+            "--sfx-shortcut=D,\"Z:\\a,b.exe\",,\"desc, x\",Name,\"Z:\\i,con.ico\"",
+            &|p| Ok(p.replace("Z:", "\\\\srv\\share")),
+        )
+        .unwrap();
+        let spec = rewritten.strip_prefix("--sfx-shortcut=").unwrap();
+        let parsed = parse_sfx_shortcut(spec).unwrap();
+        assert_eq!(parsed.src, "\\\\srv\\share\\a,b.exe");
+        assert_eq!(parsed.description, "desc, x");
+        assert_eq!(parsed.icon, "\\\\srv\\share\\i,con.ico");
+        // Ini switches keep quoted spaces in one token.
+        assert_eq!(
+            split_ini_switches("-op\"C:\\My Docs\" -p\"two words\" -r"),
+            vec!["-opC:\\My Docs", "-ptwo words", "-r"]
+        );
+        assert_eq!(
+            split_ini_switches("-p\"unterminated"),
+            vec!["-punterminated\""]
+        );
+        // A path named like a denial is not a denial.
+        assert!(!access_denied_message(
+            "access denied/file.txt: CRC failed"
+        ));
+        assert!(!access_denied_message("access denied.txt: CRC failed"));
+        assert!(access_denied_message(
+            "cannot create out/file.txt: Access is denied. (os error 5)"
+        ));
+        assert!(access_denied_message("Permission denied (os error 13)"));
+
+        let dir = env::temp_dir()
+            .join(format!("rustrar-arm-e-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let a_in = dir.join("a.txt");
+        fs::write(&a_in, b"alpha").unwrap();
+        let a_arg = a_in.to_string_lossy().into_owned();
+        // -af wins over a tar name; an unknown -af refuses
+        // before creating anything.
+        env::set_var("RUSTAR_AF", "zip");
+        let af_tar = dir.join("af.tar");
+        let created = create_archive(&af_tar, &[a_arg.clone()]);
+        env::remove_var("RUSTAR_AF");
+        created.unwrap();
+        assert_eq!(&fs::read(&af_tar).unwrap()[..2], b"PK");
+        env::set_var("RUSTAR_AF", "bogus");
+        let af_bad = dir.join("af-bad.zip");
+        let refused = create_archive(&af_bad, &[a_arg.clone()]);
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err());
+        assert!(!af_bad.exists());
+        // Bare stems resolve for s- and refuse ambiguity.
+        fs::write(dir.join("setup.exe"), b"MZ").unwrap();
+        assert_eq!(
+            resolve_sfx_stem(&dir.join("setup"), &["exe"]).unwrap(),
+            dir.join("setup.exe")
+        );
+        fs::write(dir.join("both.rar"), b"x").unwrap();
+        fs::write(dir.join("both.zip"), b"x").unwrap();
+        assert!(resolve_sfx_stem(&dir.join("both"), &["rar", "zip"]).is_err());
+        // A ZIP concatenated after a tar end (or after a 7z
+        // archive) is a second layer: mutators refuse. A ZIP
+        // stored as a tar entry stays plain content.
+        let zip = dir.join("layer.zip");
+        create_archive(&zip, &[a_arg.clone()]).unwrap();
+        let zip_bytes = fs::read(&zip).unwrap();
+        let tar = dir.join("plain.tar");
+        create_archive(&tar, &[a_arg.clone()]).unwrap();
+        let tar_bytes = fs::read(&tar).unwrap();
+        assert_eq!(sfx_offset_of(&tar), 0);
+        let mut concat = tar_bytes.clone();
+        concat.extend_from_slice(&zip_bytes);
+        let concat_tar = dir.join("concat.tar");
+        fs::write(&concat_tar, &concat).unwrap();
+        assert!(sfx_offset_of(&concat_tar) > 0);
+        assert!(ensure_not_sfx(&concat_tar, "rename").is_err());
+        assert_eq!(fs::read(&concat_tar).unwrap(), concat);
+        env::set_var("RUSTAR_AF", "7z");
+        let seven = dir.join("plain.7z");
+        let created = create_archive(&seven, &[a_arg.clone()]);
+        env::remove_var("RUSTAR_AF");
+        created.unwrap();
+        assert_eq!(sfx_offset_of(&seven), 0);
+        let mut seven_concat = fs::read(&seven).unwrap();
+        seven_concat.extend_from_slice(&zip_bytes);
+        let seven_path = dir.join("concat.7z");
+        fs::write(&seven_path, &seven_concat).unwrap();
+        assert!(ensure_not_sfx(&seven_path, "rename").is_err());
+        assert_eq!(fs::read(&seven_path).unwrap(), seven_concat);
         let _ = fs::remove_dir_all(&dir);
     }
 }

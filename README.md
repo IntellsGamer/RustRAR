@@ -309,11 +309,12 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
 - GUI: run `rustrar.exe`. After installing, RustRAR is registered in
   "Open with" and Settings > Default apps for ZIP, 7z, RAR, TAR, TGZ,
   GZ, BZ2, XZ and ZST; pick it there once and double-clicking those
-  archives opens RustRAR. The installer only claims an extension's
-  default handler where it has none — it never overrides an existing
-  default or your per-user choice. Uninstall removes the registration
-  and clears any extension default still pointing at RustRAR, so no
-  dangling ProgId is left behind.
+  archives opens RustRAR. When the file-associations component is
+  selected, the installer claims the machine-wide extension default
+  outright; it never overrides your per-user choice, which Windows
+  may still ask you to confirm once in the picker. Uninstall removes
+  the registration and clears any extension default still pointing
+  at RustRAR, so no dangling ProgId is left behind.
 - CLI: `rustrar l|x|e|a|t <archive> ...`, plus `repair`, `protect`,
   `hash`, `convert`, `comment`, `split`/`join`, `sfx`, `bench`, `info`,
   `d` delete, `rn` rename, `u` update, `f` freshen, `find`, `cat`, `config`,
@@ -356,7 +357,8 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   (tar, tar.gz, tar.bz2, tar.xz, tar.zst); options that a format
   cannot honor grey out instead of being faked, and
   Settings → Compression sets the default archive format (all eight). Settings
-  persist to `~/.config/rustrar/config.toml` (or `rustrar.toml`
+  persist to `%APPDATA%\RustRAR\config.toml` on Windows and
+  `~/.config/rustrar/config.toml` elsewhere (or `rustrar.toml`
   next to the exe for portable mode); the password itself is never
   saved, only whether one was set.
 - Context menu (installer): cascading **RustRAR** menu via
