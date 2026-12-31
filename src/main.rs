@@ -40342,7 +40342,7 @@ mod tests {
         );
         // Once Setup has run, no post-error elevation rerun.
         SFX_SETUP_ATTEMPTED.store(true, std::sync::atomic::Ordering::Relaxed);
-        let rerun = post_error_elevation(&[], true, false, false, false);
+        let rerun = post_error_elevation(&[], "denied", true, false, false, false);
         SFX_SETUP_ATTEMPTED.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(!rerun);
 
