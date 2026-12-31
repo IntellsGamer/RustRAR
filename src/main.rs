@@ -8215,9 +8215,161 @@ fn present_volume_numbers(path: &Path, prefix: &str, suffix: &str) -> Vec<u32> {
     nums
 }
 
+/// Directory entries beside `path` as (file name, path) pairs.
+fn sibling_entries(path: &Path) -> Vec<(String, PathBuf)> {
+    let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(&scan) {
+        for e in rd.flatten() {
+            out.push((e.file_name().to_string_lossy().into_owned(), e.path()));
+        }
+    }
+    out
+}
+
+/// Native RAR parts beside `path` for `stem`: (volume number,
+/// path) for every `stem.partN.rar` / `stem.partN.exe`,
+/// duplicates included so callers can refuse ambiguous sets.
+fn rar_part_siblings(path: &Path, stem: &str) -> Vec<(u32, PathBuf)> {
+    let prefix = format!("{}.part", stem.to_lowercase());
+    let mut out = Vec::new();
+    for (name, p) in sibling_entries(path) {
+        let lower = name.to_lowercase();
+        if let Some(digits) = lower.strip_prefix(&prefix).and_then(|rest| {
+            rest.strip_suffix(".rar").or_else(|| rest.strip_suffix(".exe"))
+        }) {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = digits.parse::<u32>() {
+                    out.push((n, p));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Old-naming parts beside `path` for `stem`: (volume number,
+/// path) for every `stem.rNN` (`.r00` is volume 2), duplicates
+/// and gaps included.
+fn old_part_siblings(path: &Path, stem: &str) -> Vec<(u32, PathBuf)> {
+    let prefix = format!("{}.r", stem.to_lowercase());
+    let mut out = Vec::new();
+    for (name, p) in sibling_entries(path) {
+        let lower = name.to_lowercase();
+        if let Some(digits) = lower.strip_prefix(&prefix) {
+            if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = digits.parse::<u32>() {
+                    out.push((n + 2, p));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Volume state declared by the RAR payload itself, at whatever
+/// offset an SFX stub puts it: (volume flag when readable,
+/// header-encrypted). RAR4 keeps the volume flag in its plain
+/// main header even with encrypted headers; RAR5 encrypts the
+/// main header too, so a header-encrypted RAR5 volume flag is
+/// unreadable without the password and reported as unknown.
+/// None when the file carries no validated RAR payload.
+fn rar_payload_state(path: &Path) -> Option<(Option<bool>, bool)> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut magic = [0u8; 8];
+    let magic_len = File::open(path)
+        .and_then(|mut f| f.read(&mut magic))
+        .unwrap_or(0);
+    let rar_magic = magic[..magic_len].starts_with(b"Rar!\x1a\x07\x00")
+        || magic[..magic_len].starts_with(b"Rar!\x1a\x07\x01\x00");
+    let exe_magic = magic[..magic_len].starts_with(b"MZ")
+        || magic[..magic_len].starts_with(&[0x7f, b'E', b'L', b'F']);
+    if !rar_magic && !exe_magic && !name.ends_with(".rar") && !name.ends_with(".exe") {
+        return None;
+    }
+    let offset = rar_offset(path)?;
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut sig = [0u8; 8];
+    let n = file.read(&mut sig).ok()?;
+    if n >= 8 && &sig == b"Rar!\x1a\x07\x01\x00" {
+        // First block header: CRC32, size vint, header bytes.
+        let mut prefix = [0u8; 14];
+        let m = file.read(&mut prefix).ok()?;
+        let mut p = 4usize;
+        let hsize = read_vint(&prefix[..m], &mut p)? as usize;
+        if hsize == 0 || hsize > 1024 * 1024 {
+            return None;
+        }
+        let mut header = vec![0u8; hsize];
+        file.seek(SeekFrom::Start(offset + 8 + p as u64)).ok()?;
+        file.read_exact(&mut header).ok()?;
+        let mut hp = 0usize;
+        let htype = read_vint(&header, &mut hp)?;
+        if htype == 4 {
+            return Some((None, true));
+        }
+        if htype != 1 {
+            return None;
+        }
+        let hflags = read_vint(&header, &mut hp)?;
+        if hflags & 0x0001 != 0 {
+            read_vint(&header, &mut hp)?; // extra size
+        }
+        if hflags & 0x0002 != 0 {
+            read_vint(&header, &mut hp)?; // data size
+        }
+        let main_flags = read_vint(&header, &mut hp)?;
+        Some((Some(main_flags & 0x0001 != 0), false))
+    } else if n >= 7 && &sig[..7] == b"Rar!\x1a\x07\x00" {
+        // Main header: CRC16, type 0x73, flags, size.
+        let mut head = [0u8; 7];
+        file.seek(SeekFrom::Start(offset + 7)).ok()?;
+        file.read_exact(&mut head).ok()?;
+        if head[2] != 0x73 {
+            return None;
+        }
+        let flags = u16::from_le_bytes([head[3], head[4]]);
+        Some((Some(flags & 0x0001 != 0), flags & 0x0080 != 0))
+    } else {
+        None
+    }
+}
+
+/// First missing volume number in `present` at or after `from`,
+/// when a later volume exists (a gap), else None.
+fn volume_gap(present: &[(u32, PathBuf)], from: u32) -> Option<u32> {
+    let max = present.iter().map(|(n, _)| *n).max()?;
+    (from..=max).find(|n| !present.iter().any(|(p, _)| p == n))
+}
+
 fn check_volume_path(path: &Path) -> io::Result<()> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Ok(()) };
-    if is_rar_volume_name(&name) { return Ok(()); } // native decoder chains volumes
+    let stem = archive_stem(&name);
+    if is_rar_volume_name(&name) {
+        // The native decoder chains volumes, but a gap in the
+        // set is reported by name here instead of as a parse
+        // error partway through the archive. Opening a later
+        // part still redirects to the first volume.
+        let num = parse_volume_name(&name).map(|(_, n, _, _, _)| n).unwrap_or(1);
+        if num == 1 {
+            let present = rar_part_siblings(path, &stem);
+            if let Some(missing) = volume_gap(&present, 2) {
+                let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                return Err(bad(&format!(
+                    "missing volume {} (volume set is incomplete; it may be a stale part from an older set)",
+                    dir.join(format!("{stem}.part{missing}.rar")).display()
+                )));
+            }
+        }
+        return Ok(());
+    }
     if is_old_volume_part(&name) {
         let first = path.with_extension("rar");
         if first.is_file() {
@@ -8226,15 +8378,37 @@ fn check_volume_path(path: &Path) -> io::Result<()> {
                 first.display()
             )));
         }
-        return Ok(());
+        // A complete archive that merely carries an old-style
+        // extension is itself; anything else is a later volume
+        // whose first volume is missing.
+        if archive_looks_complete(path) && old_part_siblings(path, &stem).len() <= 1 {
+            return Ok(());
+        }
+        return Err(bad(&format!(
+            "missing volume {} (this is an old-naming volume part; open the first volume instead)",
+            first.display()
+        )));
     }
-    if ends_with_ci(&name, ".rar") {
-        // Gap in old naming: .r01 present but .r00 missing.
-        if !old_volume_path(path, 2).is_file() && old_volume_path(path, 3).is_file() {
+    if ends_with_ci(&name, ".rar") || ends_with_ci(&name, ".exe") {
+        // Gaps at any distance, in either naming: .r02 present
+        // but .r00/.r01 missing, or a renamed first volume
+        // beside part3 with part2 missing.
+        let old_present = old_part_siblings(path, &stem);
+        if let Some(missing) = volume_gap(&old_present, 2) {
             return Err(bad(&format!(
                 "missing volume {} (old volume naming set is incomplete)",
-                old_volume_path(path, 2).display()
+                old_volume_path(path, missing).display()
             )));
+        }
+        let part_present = rar_part_siblings(path, &stem);
+        if part_present.iter().any(|(n, _)| *n > 1) {
+            if let Some(missing) = volume_gap(&part_present, 2) {
+                let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                return Err(bad(&format!(
+                    "missing volume {} (volume set is incomplete; it may be a stale part from an older set)",
+                    dir.join(format!("{stem}.part{missing}.rar")).display()
+                )));
+            }
         }
         if old_volume_parts(path).is_some() {
             return Ok(());
@@ -8307,59 +8481,76 @@ fn old_volume_parts(path: &Path) -> Option<(String, Vec<PathBuf>)> {
 /// including sets volume_parts() alone would miss because of a gap.
 fn is_volume_set(path: &Path) -> bool {
     // Payload-declared volume state wins over the filename:
-    // a renamed first volume is still a volume.
+    // a renamed first volume is still a volume. The payload
+    // probe also covers SFX offsets and RAR4, whose volume
+    // flag stays readable with encrypted headers.
     let service = rar5_service::service_info(path);
     if service.volume {
         return true;
     }
+    // Plain RAR5 at offset 0 already reported its volume
+    // flag through service_info; the payload probe is for
+    // RAR4 and SFX offsets.
+    let payload = if service.is_rar5 {
+        None
+    } else {
+        rar_payload_state(path)
+    };
+    if let Some((Some(true), _)) = payload {
+        return true;
+    }
+    let header_encrypted = service.header_encrypted
+        || payload.is_some_and(|(_, hp)| hp);
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
+    let stem = archive_stem(&name);
     // Spanned ZIP: vol.z01 beside vol.zip, or vol.zip.001.
     if ends_with_ci(&name, ".zip") {
-        let stem = &name[..name.len() - 4];
-        let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-        if let Ok(rd) = fs::read_dir(if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir }) {
-            for e in rd.flatten() {
-                let f = e.file_name().to_string_lossy().to_lowercase();
-                let stem_l = stem.to_lowercase();
-                if f == format!("{stem_l}.z01")
-                    || f == format!("{stem_l}.zip.001")
-                    || f == format!("{stem_l}.001")
-                {
-                    return true;
-                }
+        let zip_stem = &name[..name.len() - 4];
+        for (f, _) in sibling_entries(path) {
+            let f = f.to_lowercase();
+            let stem_l = zip_stem.to_lowercase();
+            let spanned = f
+                .strip_prefix(&format!("{stem_l}.z"))
+                .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()));
+            if spanned
+                || f == format!("{stem_l}.zip.001")
+                || f == format!("{stem_l}.001")
+            {
+                return true;
             }
         }
     }
-    // Renamed SFX first volume: set.exe beside set.part2.rar.
-    if ends_with_ci(&name, ".exe") {
-        let stem = &name[..name.len() - 4];
-        let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-        let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
-        if let Ok(rd) = fs::read_dir(&scan) {
-            for e in rd.flatten() {
-                let f = e.file_name().to_string_lossy().to_lowercase();
-                if f.starts_with(&format!("{}.part", stem.to_lowercase()))
-                    && (f.ends_with(".rar") || f.ends_with(".exe"))
-                    && f != name.to_lowercase()
-                {
-                    return true;
-                }
-            }
+    // Renamed first volume beside later parts, in either
+    // naming: set.rar / set.exe beside set.part2.rar, or
+    // set.rar / set.exe beside set.r00. This is the only
+    // signal left when header encryption hides the RAR5
+    // volume flag, and a gap (part3 without part2, .r02
+    // without .r00) is still a set, never a single archive.
+    if ends_with_ci(&name, ".rar") || ends_with_ci(&name, ".exe") {
+        if rar_part_siblings(path, &stem).iter().any(|(n, _)| *n > 1) {
+            return true;
+        }
+        if !old_part_siblings(path, &stem).is_empty() {
+            return true;
         }
     }
     if is_rar_volume_name(&name) {
-        // A lone part1 is a complete single-volume archive and
-        // must stay modifiable; only a
-        // set with another part present (or a later part opened
-        // directly) is a volume set.
-        let Some((prefix, num, _width, suffix, _base)) = parse_volume_name(&name) else {
+        let Some((_prefix, num, _width, _suffix, _base)) = parse_volume_name(&name) else {
             return true;
         };
         if num > 1 {
             return true;
         }
-        let present = present_volume_numbers(path, &prefix, &suffix);
-        return present.iter().any(|&n| n > 1);
+        if rar_part_siblings(path, &stem).iter().any(|(n, _)| *n > 1) {
+            return true;
+        }
+        // A lone part1 whose payload declares no volume is a
+        // single archive under a volume-style name and stays
+        // modifiable. With encrypted headers the volume flag
+        // is unreadable, so the part1 name is taken at face
+        // value instead of treating a possibly partial set
+        // as a complete single archive.
+        return header_encrypted;
     }
     if is_old_volume_part(&name) || old_volume_parts(path).is_some() {
         return true;
@@ -23297,76 +23488,202 @@ pub fn hard_link_count(path: &Path) -> u64 {
     }
 }
 
+/// Remove a file the staged install owns (backup, installed
+/// replacement, leftover stage), clearing a read-only
+/// attribute inherited from the original target first.
+fn remove_staged_file(path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut permissions = meta.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+    fs::remove_file(path)
+}
+
+/// Restore backed-up targets after a failed staged install.
+/// Returns one message per target that could not be restored,
+/// naming where its original contents were kept.
+fn rollback_staged(backups: &[(PathBuf, Option<PathBuf>)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (out, backup) in backups.iter().rev() {
+        match remove_staged_file(out) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("cannot remove {} ({e})", out.display())),
+        }
+        if let Some(backup) = backup {
+            if let Err(e) = fs::rename(backup, out) {
+                failures.push(format!(
+                    "cannot restore {} (original kept at {}: {e})",
+                    out.display(),
+                    backup.display()
+                ));
+            }
+        }
+    }
+    failures
+}
+
+fn staged_install_error(error: io::Error, rollback_failures: Vec<String>) -> io::Error {
+    if rollback_failures.is_empty() {
+        error
+    } else {
+        bad(&format!(
+            "{error}; rollback incomplete: {}",
+            rollback_failures.join("; ")
+        ))
+    }
+}
+
 /// Install a staged file set all-or-nothing: existing targets
 /// are moved aside first and restored if any rename fails, so
 /// a failure midway never leaves a half-new set in place.
+/// A replaced target keeps its own mode/ACL; a new target
+/// keeps the staged file's (owner-only for recovery data),
+/// never a widened default derived after the original was
+/// moved aside.
 pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
-    // Preflight every target before moving anything aside:
-    // once a target is renamed to its backup, the per-file
-    // safeguards in rename_preserving_mode can no longer see
-    // it (hard links, symlinks, directories, mode/ACL).
-    for (stage, out) in staged {
-        if let Ok(meta) = fs::symlink_metadata(out) {
-            if meta.file_type().is_symlink() || meta.is_dir() {
+    // Preflight every stage and target before moving anything
+    // aside: once a target is renamed to its backup, the
+    // per-file safeguards can no longer see it (hard links,
+    // symlinks, directories, mode/ACL). A metadata error other
+    // than "not found" is not a missing target.
+    for (i, (stage, out)) in staged.iter().enumerate() {
+        let stage_meta = fs::symlink_metadata(stage).map_err(|e| {
+            bad(&format!("cannot inspect staged file {}: {e}", stage.display()))
+        })?;
+        if stage_meta.file_type().is_symlink() || !stage_meta.is_file() {
+            return Err(bad(&format!(
+                "staged file {} is not a regular file; refusing to install it",
+                stage.display()
+            )));
+        }
+        for (other_stage, other_out) in &staged[..i] {
+            if same_path(out, other_out) {
                 return Err(bad(&format!(
-                    "{} is a {}; refusing to replace it",
-                    out.display(),
-                    if meta.is_dir() { "directory" } else { "symlink" }
-                )));
-            }
-            if hard_link_count(out) > 1 {
-                return Err(bad(&format!(
-                    "{} is hard-linked; refusing to replace it and split the link",
+                    "duplicate staged target {}; refusing to install the set",
                     out.display()
                 )));
             }
-            #[cfg(unix)]
-            {
-                copy_xattrs(out, stage);
-                let _ = fs::set_permissions(stage, meta.permissions());
+            if same_path(stage, other_stage) {
+                return Err(bad(&format!(
+                    "duplicate staged file {}; refusing to install the set",
+                    stage.display()
+                )));
             }
-            #[cfg(windows)]
-            copy_dacl(out, stage);
+        }
+        if same_path(stage, out) {
+            return Err(bad(&format!(
+                "staged file and target are the same file {}; refusing to install it",
+                out.display()
+            )));
+        }
+        match fs::symlink_metadata(out) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    return Err(bad(&format!(
+                        "{} is a {}; refusing to replace it",
+                        out.display(),
+                        if meta.is_dir() { "directory" } else { "symlink" }
+                    )));
+                }
+                if hard_link_count(out) > 1 {
+                    return Err(bad(&format!(
+                        "{} is hard-linked; refusing to replace it and split the link",
+                        out.display()
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    copy_xattrs(out, stage);
+                    let _ = fs::set_permissions(stage, meta.permissions());
+                }
+                #[cfg(windows)]
+                copy_dacl(out, stage);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(bad(&format!(
+                    "cannot inspect {}: {e}; refusing to replace it",
+                    out.display()
+                )));
+            }
         }
     }
     let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    let rollback = |backups: &[(PathBuf, Option<PathBuf>)]| {
-        for (out, backup) in backups.iter().rev() {
-            let _ = fs::remove_file(out);
-            if let Some(backup) = backup {
-                let _ = fs::rename(backup, out);
-            }
-        }
-    };
     for (_, out) in staged {
-        if fs::symlink_metadata(out).is_ok() {
-            let (backup, backup_file) = sibling_temp_file(out)?;
-            drop(backup_file);
-            let _ = fs::remove_file(&backup);
-            if let Err(e) = fs::rename(out, &backup) {
-                rollback(&backups);
-                return Err(e);
+        match fs::symlink_metadata(out) {
+            Ok(_) => {
+                // Every failure after the first target was moved
+                // aside rolls the earlier targets back; a plain
+                // `?` here left them missing under backup names.
+                let (backup, backup_file) = match sibling_temp_file(out) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        return Err(staged_install_error(e, rollback_staged(&backups)));
+                    }
+                };
+                drop(backup_file);
+                if let Err(e) = fs::remove_file(&backup) {
+                    return Err(staged_install_error(
+                        bad(&format!(
+                            "cannot prepare backup for {}: {e}",
+                            out.display()
+                        )),
+                        rollback_staged(&backups),
+                    ));
+                }
+                if let Err(e) = fs::rename(out, &backup) {
+                    return Err(staged_install_error(e, rollback_staged(&backups)));
+                }
+                backups.push((out.clone(), Some(backup)));
             }
-            backups.push((out.clone(), Some(backup)));
-        } else {
-            backups.push((out.clone(), None));
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                backups.push((out.clone(), None));
+            }
+            Err(e) => {
+                return Err(staged_install_error(
+                    bad(&format!("cannot inspect {}: {e}", out.display())),
+                    rollback_staged(&backups),
+                ));
+            }
         }
     }
-    for (stage, out) in staged {
-        if let Err(e) = rename_preserving_mode(stage, out) {
-            for (s, _) in staged {
-                let _ = fs::remove_file(s);
+    for (i, (stage, out)) in staged.iter().enumerate() {
+        let backup = backups[i].1.as_deref();
+        if let Err(e) =
+            rename_preserving_mode_inner(stage, out, true, RenameMeta::Staged(backup))
+        {
+            for (s, _) in &staged[i..] {
+                let _ = remove_staged_file(s);
             }
-            rollback(&backups);
-            return Err(e);
+            return Err(staged_install_error(e, rollback_staged(&backups)));
         }
     }
-    for (_, backup) in &backups {
+    let mut cleanup_failures = Vec::new();
+    for (out, backup) in &backups {
         if let Some(backup) = backup {
-            let _ = fs::remove_file(backup);
+            if let Err(e) = remove_staged_file(backup) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    cleanup_failures.push(format!(
+                        "cannot remove backup of {} at {} ({e})",
+                        out.display(),
+                        backup.display()
+                    ));
+                }
+            }
         }
     }
-    Ok(())
+    if cleanup_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(bad(&format!(
+            "installed the staged set, but backup cleanup failed: {}",
+            cleanup_failures.join("; ")
+        )))
+    }
 }
 
 /// Rename a temp over its target, preserving the target's
@@ -23374,16 +23691,34 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
 /// sibling temp on the destination volume first, so EXDEV
 /// never loses the staged result or truncates the target.
 pub fn rename_preserving_mode(tmp: &Path, target: &Path) -> io::Result<()> {
-    rename_preserving_mode_inner(tmp, target, true)
+    rename_preserving_mode_inner(tmp, target, true, RenameMeta::Target)
 }
 
 /// Like rename_preserving_mode but keeps the staged file on
 /// failure (restore backups must survive a refused restore).
 pub fn rename_preserving_mode_keep(tmp: &Path, target: &Path) -> io::Result<()> {
-    rename_preserving_mode_inner(tmp, target, false)
+    rename_preserving_mode_inner(tmp, target, false, RenameMeta::Target)
 }
 
-fn rename_preserving_mode_inner(tmp: &Path, target: &Path, cleanup: bool) -> io::Result<()> {
+/// Where a rename takes the installed file's mode/ACL from.
+/// `Target` derives it from the file being replaced (a new
+/// target gets the default mode / inherited ACLs). `Staged`
+/// is for install_staged_set, where the original target was
+/// already moved to its backup: deriving from the now-missing
+/// target would widen a restrictive original to the default,
+/// so the backup carries the metadata, and a genuinely new
+/// target keeps the staged file's own restrictive metadata.
+enum RenameMeta<'a> {
+    Target,
+    Staged(Option<&'a Path>),
+}
+
+fn rename_preserving_mode_inner(
+    tmp: &Path,
+    target: &Path,
+    cleanup: bool,
+    meta: RenameMeta<'_>,
+) -> io::Result<()> {
     let fail = |e: io::Error| -> io::Error {
         if cleanup {
             let _ = fs::remove_file(tmp);
@@ -23398,15 +23733,30 @@ fn rename_preserving_mode_inner(tmp: &Path, target: &Path, cleanup: bool) -> io:
             target.display()
         ))));
     }
-    let existing = fs::symlink_metadata(target).ok();
+    // The metadata source: the target itself, the moved-aside
+    // original for a staged install, or the staged file when
+    // the target is new in a staged install.
+    let (meta_path, keep_staged_meta) = match meta {
+        RenameMeta::Target => (Some(target), false),
+        RenameMeta::Staged(Some(backup)) => (Some(backup), false),
+        RenameMeta::Staged(None) => (Some(tmp), true),
+    };
+    let _ = keep_staged_meta;
+    let existing = meta_path.and_then(|p| fs::symlink_metadata(p).ok());
     let mode = existing
         .as_ref()
         .filter(|m| !m.file_type().is_symlink())
         .map(|m| m.permissions());
     #[cfg(unix)]
     {
-        if existing.is_some() && !existing.as_ref().unwrap().file_type().is_symlink() {
-            copy_xattrs(target, tmp);
+        if let Some(source) = meta_path {
+            if existing
+                .as_ref()
+                .is_some_and(|m| !m.file_type().is_symlink())
+                && !keep_staged_meta
+            {
+                copy_xattrs(source, tmp);
+            }
         }
         // Mode is set on the staging file before the rename:
         // chmod after rename leaves a window where the target
@@ -23426,12 +23776,16 @@ fn rename_preserving_mode_inner(tmp: &Path, target: &Path, cleanup: bool) -> io:
         // symlink, whose DACL lookup would follow the link):
         // reset to inherited ACLs; copying the parent folder's
         // DACL verbatim would apply directory ACEs to the file
-        // and can silently widen access.
-        if existing
-            .as_ref()
-            .is_some_and(|m| !m.file_type().is_symlink())
-        {
-            copy_dacl(target, tmp);
+        // and can silently widen access. A new staged target
+        // keeps the staged file's owner-only DACL instead.
+        if keep_staged_meta {
+            // Nothing to copy: the staged file already carries it.
+        } else if let Some(source) = meta_path.filter(|_| {
+            existing
+                .as_ref()
+                .is_some_and(|m| !m.file_type().is_symlink())
+        }) {
+            copy_dacl(source, tmp);
         } else {
             reset_dacl_inherit(tmp);
         }
@@ -23464,10 +23818,13 @@ fn rename_preserving_mode_inner(tmp: &Path, target: &Path, cleanup: bool) -> io:
             }
             #[cfg(unix)]
             {
-                if existing.is_some()
-                    && !existing.as_ref().unwrap().file_type().is_symlink()
-                {
-                    copy_xattrs(target, &stage);
+                if let Some(source) = meta_path {
+                    if existing
+                        .as_ref()
+                        .is_some_and(|m| !m.file_type().is_symlink())
+                    {
+                        copy_xattrs(source, &stage);
+                    }
                 }
                 use std::os::unix::fs::PermissionsExt;
                 let want = match &mode {
@@ -23478,11 +23835,12 @@ fn rename_preserving_mode_inner(tmp: &Path, target: &Path, cleanup: bool) -> io:
             }
             #[cfg(windows)]
             {
-                if existing
-                    .as_ref()
-                    .is_some_and(|m| !m.file_type().is_symlink())
-                {
-                    copy_dacl(target, &stage);
+                if let Some(source) = meta_path.filter(|_| {
+                    existing
+                        .as_ref()
+                        .is_some_and(|m| !m.file_type().is_symlink())
+                }) {
+                    copy_dacl(source, &stage);
                 } else {
                     reset_dacl_inherit(&stage);
                 }
@@ -26341,6 +26699,7 @@ fn rev_path(dir: &Path, stem: &str, index: usize) -> PathBuf {
 
 struct RevInfo {
     index: usize,
+    count: usize,
     names: Vec<String>,
     sizes: Vec<u64>,
     /// Per-volume CRC32 (empty in .rev files written before volcrc):
@@ -26463,6 +26822,7 @@ fn parse_rev_file(path: &Path) -> Option<RevInfo> {
     }
     Some(RevInfo {
         index,
+        count,
         names,
         sizes,
         vol_crcs,
@@ -26488,56 +26848,179 @@ fn file_crc32(path: &Path) -> io::Result<u32> {
     Ok(state ^ 0xFFFF_FFFF)
 }
 
-/// The volume set for rv: existing split parts, or the single archive.
-/// RAR part sets (name.part1.rar, name.part2.rar, ...) are collected
-/// here too: volume_parts() leaves them to the decoder, but parity needs
-/// every part as a plain file.
+/// Order numbered volume parts, refusing duplicates and gaps:
+/// parity over a partial or ambiguous set would silently
+/// protect the wrong bytes. `first` is volume 1 when it lives
+/// outside the numbering (renamed first volume, old naming);
+/// numbered parts then start at volume 2.
+fn ordered_volume_parts(
+    path: &Path,
+    first: Option<PathBuf>,
+    mut numbered: Vec<(u32, PathBuf)>,
+) -> io::Result<Vec<PathBuf>> {
+    numbered.sort();
+    for pair in numbered.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(bad(&format!(
+                "duplicate volume {} for {} ({} and {}); rv needs one file per volume",
+                pair[0].0,
+                path.display(),
+                pair[0].1.display(),
+                pair[1].1.display()
+            )));
+        }
+    }
+    let start = if first.is_some() { 2 } else { 1 };
+    if let Some(missing) = volume_gap(&numbered, start) {
+        return Err(bad(&format!(
+            "volume set for {} is incomplete or gapped (volume {missing} is missing); rv needs every part present",
+            path.display()
+        )));
+    }
+    if first.is_none() && !numbered.iter().any(|(n, _)| *n == 1) {
+        return Err(bad(&format!(
+            "volume set for {} is incomplete (volume 1 is missing); rv needs every part present",
+            path.display()
+        )));
+    }
+    let mut out: Vec<PathBuf> = first.into_iter().collect();
+    out.extend(numbered.into_iter().map(|(_, p)| p));
+    Ok(out)
+}
+
+/// The volume set for rv, in volume order, whichever part or
+/// naming it was invoked through: native part sets, old
+/// naming, a renamed first volume beside later parts, spanned
+/// ZIP, generic split parts, or the single archive. Every
+/// scheme is validated contiguous with no duplicates; a
+/// gapped or partial set is refused instead of protecting
+/// only the parts that happen to be present.
 fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
-    if let Some((_base, parts)) = volume_parts(path) {
-        return Ok(parts);
-    }
-    if !path.is_file() {
-        return Err(bad_open(format!("cannot open {}: no such file", path.display())));
-    }
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    if is_rar_volume_name(&name) {
-        if let Some(idx) = ascii_ci_find(&name, ".part") {
-            let stem = &name[..idx];
-            let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.clone() };
-            let mut numbered: Vec<(u32, PathBuf)> = Vec::new();
-            if let Ok(rd) = fs::read_dir(&scan) {
-                for e in rd.flatten() {
-                    let fname = e.file_name().to_string_lossy().into_owned();
-                    let lower = fname.to_lowercase();
-                    let prefix = format!("{}.part", stem.to_lowercase());
-                    if let Some(rest) = lower.strip_prefix(&prefix) {
-                        if let Some(digits) = rest
-                            .strip_suffix(".rar")
-                            .or_else(|| rest.strip_suffix(".exe"))
-                        {
-                            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                                if let Ok(n) = digits.parse::<u32>() {
-                                    numbered.push((n, dir.join(&fname)));
-                                }
-                            }
-                        }
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem = archive_stem(&name);
+    let explicit_part = is_rar_volume_name(&name);
+    let explicit_old = is_old_volume_part(&name);
+    let renamed_first = !explicit_part
+        && !explicit_old
+        && (ends_with_ci(&name, ".rar") || ends_with_ci(&name, ".exe"));
+    let part_siblings = rar_part_siblings(path, &stem);
+    let old_siblings = old_part_siblings(path, &stem);
+    let has_part_set =
+        explicit_part || (renamed_first && part_siblings.iter().any(|(n, _)| *n > 1));
+    let has_old_set = explicit_old || (renamed_first && !old_siblings.is_empty());
+    if renamed_first && has_part_set && has_old_set {
+        return Err(bad(&format!(
+            "both part-naming and old-naming volume parts exist for {}; rv cannot tell which set it belongs to",
+            path.display()
+        )));
+    }
+    if has_part_set {
+        if renamed_first {
+            if !path.is_file() {
+                return Err(bad_open(format!(
+                    "cannot open {}: no such file",
+                    path.display()
+                )));
+            }
+            if part_siblings.iter().any(|(n, _)| *n == 1) {
+                return Err(bad(&format!(
+                    "duplicate first volume for {} ({} beside a part1 file); rv needs one file per volume",
+                    path.display(),
+                    path.display()
+                )));
+            }
+            return ordered_volume_parts(path, Some(path.to_path_buf()), part_siblings);
+        }
+        return ordered_volume_parts(path, None, part_siblings);
+    }
+    if has_old_set {
+        let first = if explicit_old {
+            dir.join(format!("{stem}.rar"))
+        } else {
+            path.to_path_buf()
+        };
+        if !first.is_file() {
+            return Err(bad(&format!(
+                "volume set for {} is incomplete (first volume {} is missing); rv needs every part present",
+                path.display(),
+                first.display()
+            )));
+        }
+        return ordered_volume_parts(path, Some(first), old_siblings);
+    }
+    // Spanned ZIP: vol.z01, vol.z02, ..., vol.zip last.
+    let zip_stem = if ends_with_ci(&name, ".zip") {
+        Some(name[..name.len() - 4].to_string())
+    } else if let Some((base, digits)) = name.rsplit_once(".z") {
+        if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            Some(base.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(zip_stem) = zip_stem {
+        let prefix = format!("{}.z", zip_stem.to_lowercase());
+        let mut numbered: Vec<(u32, PathBuf)> = Vec::new();
+        for (fname, p) in sibling_entries(path) {
+            let lower = fname.to_lowercase();
+            if let Some(digits) = lower.strip_prefix(&prefix) {
+                if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(n) = digits.parse::<u32>() {
+                        numbered.push((n, p));
                     }
                 }
             }
-            numbered.sort_by_key(|(n, _)| *n);
-            // Contiguous from part 1, no gaps: parity over a gapped
-            // set would silently protect the wrong bytes.
-            if !numbered.is_empty()
-                && numbered.iter().enumerate().all(|(i, (n, _))| *n == i as u32 + 1)
-            {
-                return Ok(numbered.into_iter().map(|(_, p)| p).collect());
-            }
-            return Err(bad(&format!(
-                "RAR volume set for {} is incomplete or gapped; rv needs every part present",
-                path.display()
-            )));
         }
+        if !numbered.is_empty() {
+            let last = dir.join(format!("{zip_stem}.zip"));
+            if !last.is_file() {
+                return Err(bad(&format!(
+                    "volume set for {} is incomplete (final volume {} is missing); rv needs every part present",
+                    path.display(),
+                    last.display()
+                )));
+            }
+            let mut parts = ordered_volume_parts(path, None, numbered)?;
+            parts.push(last);
+            return Ok(parts);
+        }
+    }
+    // Generic split naming: name.zip.001, name.zip.part001,
+    // name.part1.zip. Collected from any part, gaps refused.
+    if let Some((prefix, num, _width, suffix, _base)) = parse_volume_name(&name) {
+        let mut numbered: Vec<(u32, PathBuf)> = Vec::new();
+        for (fname, p) in sibling_entries(path) {
+            if let Some((p_prefix, p_num, _, p_suffix, _)) = parse_volume_name(&fname) {
+                if p_prefix.eq_ignore_ascii_case(&prefix)
+                    && p_suffix.eq_ignore_ascii_case(&suffix)
+                {
+                    numbered.push((p_num, p));
+                }
+            }
+        }
+        let only_self = numbered.len() <= 1;
+        if only_self && archive_looks_complete(path) {
+            return Ok(vec![path.to_path_buf()]);
+        }
+        if num == 1 && only_self {
+            // A lone first part is protected as the single file
+            // it is; completeness of the archive inside is not
+            // rv's to judge.
+            if !path.is_file() {
+                return Err(bad_open(format!(
+                    "cannot open {}: no such file",
+                    path.display()
+                )));
+            }
+            return Ok(vec![path.to_path_buf()]);
+        }
+        return ordered_volume_parts(path, None, numbered);
+    }
+    if !path.is_file() {
+        return Err(bad_open(format!("cannot open {}: no such file", path.display())));
     }
     Ok(vec![path.to_path_buf()])
 }
@@ -26547,6 +27030,85 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
 fn rv_cmd_spec(path: &Path, spec: &str) -> io::Result<()> {
     let volumes = volume_set_files(path)?.len();
     rv_cmd(path, rv_count(spec, volumes)?)
+}
+
+/// Existing recovery volumes that belong to this set, in
+/// either format: the sequential tail of a previous larger
+/// rv, or the other format's files for the same volumes.
+/// Files that merely share a name pattern but describe a
+/// different set are left alone.
+fn existing_rev_files(
+    dir: &Path,
+    stem: &str,
+    volumes: &[PathBuf],
+    sizes: &[u64],
+    rar_format: bool,
+) -> Vec<PathBuf> {
+    let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
+    let volume_names: Vec<String> = volumes
+        .iter()
+        .map(|v| v.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .collect();
+    let mut vol_crcs: Option<Vec<u32>> = None;
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(&scan) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            let stem_l = stem.to_lowercase();
+            let rar_rev = lower
+                .strip_prefix(&format!("{stem_l}.part"))
+                .and_then(|rest| rest.strip_suffix(".rev"))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+            let rustar_rev = lower
+                .strip_prefix(&stem_l)
+                .and_then(|rest| rest.strip_suffix(".rev"))
+                .is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()));
+            if !rar_rev && !rustar_rev {
+                continue;
+            }
+            let relevant = if rar_format {
+                rar_rev
+                    || parse_rev_file(&e.path()).is_some_and(|info| {
+                        info.names == volume_names
+                            || info
+                                .names
+                                .first()
+                                .is_some_and(|n| archive_stem(n).eq_ignore_ascii_case(stem))
+                    })
+            } else if rustar_rev {
+                lower == format!("{stem_l}.rev")
+                    || parse_rev_file(&e.path()).is_some_and(|info| {
+                        info.names == volume_names
+                            || info
+                                .names
+                                .first()
+                                .is_some_and(|n| archive_stem(n).eq_ignore_ascii_case(stem))
+                    })
+            } else {
+                // A RAR-format recovery volume for a non-RAR set
+                // only belongs here when it describes these
+                // exact volumes.
+                rev_rar5::rev_file_info(&e.path()).is_some_and(|(rev_sizes, rev_crcs)| {
+                    if rev_sizes != sizes {
+                        return false;
+                    }
+                    let crcs = vol_crcs.get_or_insert_with(|| {
+                        volumes
+                            .iter()
+                            .map(|v| file_crc32(v).unwrap_or(0))
+                            .collect()
+                    });
+                    &rev_crcs == crcs
+                })
+            };
+            if relevant {
+                out.push(e.path());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
@@ -26575,9 +27137,25 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     }
     // RAR sets get RAR5-compatible .rev files (published format);
     // other formats keep RustRAR's own RUSTAR-REV1 below.
-    if rev_rar5::is_rar_set(&volumes) {
-        return rev_rar5::create(&dir, &stem, &volumes, &sizes, count);
+    let rar_format = rev_rar5::is_rar_set(&volumes);
+    // A previous recovery set is replaced as a whole or not
+    // at all: writing fewer recovery volumes over a larger
+    // set left a stale sequential tail that rc then mixed
+    // with the new parity, and the other format's files for
+    // the same volumes resurfaced the same way.
+    let existing_revs = existing_rev_files(&dir, &stem, &volumes, &sizes, rar_format);
+    if !force() {
+        if let Some(existing) = existing_revs.first() {
+            return Err(bad(&format!(
+                "{} already exists (use -y to overwrite the whole recovery set)",
+                existing.display()
+            )));
+        }
     }
+    let create_result = if rar_format {
+        rev_rar5::create(&dir, &stem, &volumes, &sizes, count)
+    } else {
+        (|| -> io::Result<()> {
     for r in 0..count as usize {
         let out = rev_path(&dir, &stem, r);
         if fs::symlink_metadata(&out).is_ok() && !force() {
@@ -26687,32 +27265,127 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
         count
     );
     Ok(())
+        })()
+    };
+    create_result?;
+    // Remove the previous set's files that the new set does
+    // not replace (stale sequential tail, other format).
+    let new_revs: Vec<PathBuf> = (0..count as usize)
+        .map(|r| {
+            if rar_format {
+                dir.join(format!("{stem}.part{}.rev", r + 1))
+            } else {
+                rev_path(&dir, &stem, r)
+            }
+        })
+        .collect();
+    let mut cleanup_failures = Vec::new();
+    for existing in &existing_revs {
+        if new_revs.iter().any(|n| same_path(n, existing)) {
+            continue;
+        }
+        if let Err(e) = fs::remove_file(existing) {
+            if e.kind() != io::ErrorKind::NotFound {
+                cleanup_failures.push(format!(
+                    "cannot remove stale recovery volume {} ({e})",
+                    existing.display()
+                ));
+            }
+        }
+    }
+    if cleanup_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(bad(&format!(
+            "created the recovery set, but stale cleanup failed: {}",
+            cleanup_failures.join("; ")
+        )))
+    }
 }
 
 fn rc_cmd(path: &Path) -> io::Result<()> {
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let stem = if file_name.to_lowercase().ends_with(".rev") {
-        archive_stem(&file_name.trim_end_matches(".rev").trim_end_matches(|c: char| c.is_ascii_digit()).to_string())
+    let lower_name = file_name.to_lowercase();
+    let stem = if lower_name.ends_with(".rev") {
+        let base = &file_name[..file_name.len() - 4];
+        if let Some(idx) = ascii_ci_rfind(base, ".part") {
+            let digits = &base[idx + 5..];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                base[..idx].to_string()
+            } else {
+                base.to_string()
+            }
+        } else if let Some(info) = parse_rev_file(path) {
+            // stem2.rev and friends: the recorded volume names
+            // carry the real stem, digits included.
+            info.names
+                .first()
+                .map(|n| archive_stem(n))
+                .unwrap_or_else(|| base.to_string())
+        } else {
+            base.to_string()
+        }
     } else {
         archive_stem(&file_name)
     };
-    // RAR5-compatible .rev files first (stem.partN.rev).
-    if let Some(result) = rev_rar5::try_rc(&dir, &stem) {
-        return result;
-    }
-    // Collect .rev files for this stem.
-    let mut revs: Vec<RevInfo> = Vec::new();
-    for r in 0..100 {
-        let p = rev_path(&dir, &stem, r);
-        if p.is_file() {
-            match parse_rev_file(&p) {
-                Some(info) => revs.push(info),
-                None => return Err(bad(&format!("{} is not a readable recovery volume (corrupt header or parity)", p.display()))),
-            }
-        } else if r > 0 && !revs.is_empty() {
-            break;
+    // RAR5-compatible .rev files first (stem.partN.rev), but
+    // only when the invoked name is a RAR set: a stale RAR
+    // recovery volume beside a ZIP set must not hijack its
+    // reconstruction, and invoking rc on a RUSTAR .rev file
+    // means that format.
+    let rar_invoked = lower_name.ends_with(".rar")
+        || lower_name.ends_with(".exe")
+        || is_old_volume_part(&file_name)
+        || (lower_name.ends_with(".rev")
+            && ascii_ci_rfind(&file_name[..file_name.len() - 4], ".part").is_some())
+        || parse_volume_name(&file_name).is_some_and(|(_, _, _, suffix, base)| {
+            suffix.eq_ignore_ascii_case(".rar")
+                || suffix.eq_ignore_ascii_case(".exe")
+                || base.to_lowercase().ends_with(".rar")
+        })
+        || !file_name.contains('.');
+    if rar_invoked {
+        if let Some(result) = rev_rar5::try_rc(&dir, &stem, Some(&file_name)) {
+            return result;
         }
+    }
+    // Collect every .rev file for this stem, across sequential
+    // gaps: stem.rev plus stem3.rev is two usable recovery
+    // volumes, not one. Corrupt files are noted, not fatal
+    // while enough readable parity remains.
+    let mut revs: Vec<RevInfo> = Vec::new();
+    let mut corrupt_revs: Vec<PathBuf> = Vec::new();
+    for (fname, p) in sibling_entries(path) {
+        let lower = fname.to_lowercase();
+        let stem_l = stem.to_lowercase();
+        let is_rev_name = lower
+            .strip_prefix(&stem_l)
+            .and_then(|rest| rest.strip_suffix(".rev"))
+            .is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()));
+        if !is_rev_name || !p.is_file() {
+            continue;
+        }
+        match parse_rev_file(&p) {
+            Some(info) => {
+                // stem2.rev may belong to an archive named
+                // stem2; only this stem's sets count.
+                if info
+                    .names
+                    .first()
+                    .is_some_and(|n| archive_stem(n).eq_ignore_ascii_case(&stem))
+                {
+                    revs.push(info);
+                }
+            }
+            None => corrupt_revs.push(p),
+        }
+    }
+    if revs.is_empty() && !corrupt_revs.is_empty() {
+        return Err(bad(&format!(
+            "{} is not a readable recovery volume (corrupt header or parity)",
+            corrupt_revs[0].display()
+        )));
     }
     if revs.is_empty() {
         // No recovery volumes: a recovery record can repair
@@ -26777,7 +27450,72 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
             path.display()
         )));
     }
-    revs.sort_by_key(|r| r.index);
+    // Group by the volume set each recovery volume describes,
+    // as in the RAR-format path: a stale sequential tail or a
+    // duplicate index must not poison reconstruction. Pick
+    // the group matching the surviving volumes, with the most
+    // distinct indexes, newest on a tie; one file per index.
+    let mut groups: Vec<Vec<RevInfo>> = Vec::new();
+    for rev in revs {
+        match groups.iter_mut().find(|g| {
+            g[0].names == rev.names
+                && g[0].sizes == rev.sizes
+                && g[0].padded == rev.padded
+                && g[0].vol_crcs == rev.vol_crcs
+                && g[0].count == rev.count
+        }) {
+            Some(group) => group.push(rev),
+            None => groups.push(vec![rev]),
+        }
+    }
+    let score = |group: &[RevInfo]| -> (usize, usize, std::time::SystemTime) {
+        let matching = group[0]
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(i, name)| {
+                let p = dir.join(name);
+                fs::metadata(&p).is_ok_and(|m| m.len() == group[0].sizes[*i])
+                    && group[0].vol_crcs.get(*i).is_none_or(|&want| {
+                        file_crc32(&p).is_ok_and(|crc| crc == want)
+                    })
+            })
+            .count();
+        let mut indexes: Vec<usize> = group.iter().map(|r| r.index).collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        let newest = group
+            .iter()
+            .filter_map(|r| {
+                fs::metadata(&r.parity_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+            })
+            .max()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        (matching, indexes.len(), newest)
+    };
+    groups.sort_by_key(|g| score(g));
+    let mut revs = groups.pop().unwrap();
+    revs.sort_by(|a, b| {
+        a.index.cmp(&b.index).then_with(|| {
+            let canonical = |r: &RevInfo| {
+                r.parity_path
+                    .file_name()
+                    .map(|n| {
+                        n.to_string_lossy().eq_ignore_ascii_case(
+                            &rev_path(&dir, &stem, r.index)
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy(),
+                        )
+                    })
+                    .unwrap_or(false)
+            };
+            canonical(b).cmp(&canonical(a))
+        })
+    });
+    revs.dedup_by_key(|r| r.index);
     let first = &revs[0];
     let (names, sizes, padded, vol_crcs) = (
         first.names.clone(),
@@ -26785,11 +27523,6 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         first.padded,
         first.vol_crcs.clone(),
     );
-    if revs.iter().any(|r| {
-        r.names != names || r.sizes != sizes || r.padded != padded || r.vol_crcs != vol_crcs
-    }) {
-        return Err(bad("recovery volumes do not belong to the same volume set"));
-    }
     // Present volumes are streamed chunk-wise; only paths are kept.
     // A volume with the wrong size, or a CRC mismatch when volcrc is
     // recorded, counts as damaged: it is excluded from the parity
@@ -26843,8 +27576,21 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     if missing.len() > revs.len() {
+        let corrupt_note = if corrupt_revs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({} recovery volume(s) are unreadable: {})",
+                corrupt_revs.len(),
+                corrupt_revs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         return Err(bad(&format!(
-            "{} volume(s) missing ({}) but only {} recovery volume(s) available; cannot reconstruct",
+            "{} volume(s) missing ({}) but only {} recovery volume(s) available; cannot reconstruct{corrupt_note}",
             missing.len(),
             missing.iter().map(|&i| names[i].clone()).collect::<Vec<_>>().join(", "),
             revs.len()
@@ -26973,39 +27719,47 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
             )));
         }
     }
-    for (k, (tmp, f, out)) in out_temps.into_iter().enumerate() {
-        drop(f);
-        let vol_idx = missing[k];
-        if damaged.contains(&vol_idx) {
-            // Rebuilt temp is complete; only now replace the damaged
-            // volume (remove first: rename cannot replace on Windows).
-            // A symlink swapped in meanwhile is still refused.
-            match fs::symlink_metadata(&out) {
-                Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(bad(&format!(
-                        "{} changed during reconstruction; refusing to overwrite",
-                        out.display()
-                    )));
-                }
-                Ok(_) => fs::remove_file(&out)?,
-                Err(_) => {}
+    // A volume that appeared while rebuilding is not ours to
+    // overwrite; a damaged volume swapped for a symlink or a
+    // directory is refused the same way.
+    for (k, &vol_idx) in missing.iter().enumerate() {
+        let out = &out_temps[k].2;
+        let appeared = match fs::symlink_metadata(out) {
+            Ok(m) => {
+                !damaged.contains(&vol_idx)
+                    || m.file_type().is_symlink()
+                    || !m.is_file()
             }
-            rename_preserving_mode(&tmp, &out)?;
-            println!("reconstructed damaged volume {}", out.display());
-            continue;
-        }
-        // The target was missing; if something appeared meanwhile,
-        // rename would replace it on Unix. Refuse instead.
-        if fs::symlink_metadata(&out).is_ok() {
-            let _ = fs::remove_file(&tmp);
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        };
+        if appeared {
+            for (tmp, _, _) in &out_temps {
+                let _ = fs::remove_file(tmp);
+            }
             return Err(bad(&format!(
-                "{} appeared during reconstruction; refusing to overwrite",
+                "{} appeared or changed during reconstruction; refusing to overwrite",
                 out.display()
             )));
         }
-        rename_preserving_mode(&tmp, &out)?;
-        println!("reconstructed missing volume {}", out.display());
+    }
+    // Install the rebuilt set all-or-nothing. Sequential
+    // renames left a half-rebuilt set on a later failure, and
+    // removing a damaged volume before its rename widened
+    // its mode/ACL to the new-file default.
+    let staged: Vec<(PathBuf, PathBuf)> = out_temps
+        .into_iter()
+        .map(|(tmp, f, out)| {
+            drop(f);
+            (tmp, out)
+        })
+        .collect();
+    install_staged_set(&staged)?;
+    for (k, (_, out)) in staged.iter().enumerate() {
+        if damaged.contains(&missing[k]) {
+            println!("reconstructed damaged volume {}", out.display());
+        } else {
+            println!("reconstructed missing volume {}", out.display());
+        }
     }
     Ok(())
 }
@@ -29914,6 +30668,261 @@ mod tests {
         let hp_result = set_comment_dispatch(&plain, "hi");
         env::remove_var("RUSTAR_HP");
         assert!(hp_result.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_staged_set_preserves_metadata_and_rolls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("rustrar-staged-install").unwrap();
+        let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // Existing restrictive and shared targets keep their
+        // modes; a new target keeps the staged owner-only mode
+        // instead of widening to the new-file default.
+        let mut staged = Vec::new();
+        for (name, old, old_mode) in [
+            ("a.rev", Some(&b"old-a"[..]), 0o600),
+            ("b.rev", Some(&b"old-b"[..]), 0o640),
+            ("c.rev", None, 0),
+        ] {
+            let out = dir.join(name);
+            if let Some(old) = old {
+                fs::write(&out, old).unwrap();
+                fs::set_permissions(&out, fs::Permissions::from_mode(old_mode)).unwrap();
+            }
+            let stage = dir.join(format!(".{name}.stage"));
+            fs::write(&stage, format!("new-{name}")).unwrap();
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+            staged.push((stage, out));
+        }
+        install_staged_set(&staged).unwrap();
+        assert_eq!(mode_of(&dir.join("a.rev")), 0o600);
+        assert_eq!(mode_of(&dir.join("b.rev")), 0o640);
+        assert_eq!(mode_of(&dir.join("c.rev")), 0o600);
+        assert_eq!(fs::read(dir.join("a.rev")).unwrap(), b"new-a.rev");
+        // Duplicate targets are refused before anything moves.
+        let dup_stage = dir.join(".dup.stage");
+        fs::write(&dup_stage, b"dup").unwrap();
+        let dup_stage2 = dir.join(".dup2.stage");
+        fs::write(&dup_stage2, b"dup2").unwrap();
+        assert!(install_staged_set(&[
+            (dup_stage, dir.join("a.rev")),
+            (dup_stage2, dir.join("a.rev")),
+        ])
+        .is_err());
+        assert_eq!(fs::read(dir.join("a.rev")).unwrap(), b"new-a.rev");
+        // A failure installing a later target restores the
+        // earlier target instead of leaving it missing.
+        let stage = dir.join(".rollback.stage");
+        fs::write(&stage, b"replacement").unwrap();
+        let stage2 = dir.join(".rollback2.stage");
+        fs::write(&stage2, b"nowhere").unwrap();
+        assert!(install_staged_set(&[
+            (stage, dir.join("a.rev")),
+            (stage2, dir.join("missing-dir").join("x.rev")),
+        ])
+        .is_err());
+        assert_eq!(fs::read(dir.join("a.rev")).unwrap(), b"new-a.rev");
+        // A backup failure for a later target (read-only
+        // folder) also rolls earlier targets back.
+        let ro = dir.join("ro");
+        fs::create_dir(&ro).unwrap();
+        fs::write(ro.join("b.rev"), b"old-ro").unwrap();
+        let stage = dir.join(".rollback3.stage");
+        fs::write(&stage, b"replacement").unwrap();
+        let stage2 = dir.join(".rollback4.stage");
+        fs::write(&stage2, b"ro-new").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = install_staged_set(&[
+            (stage, dir.join("a.rev")),
+            (stage2, ro.join("b.rev")),
+        ]);
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        if result.is_err() {
+            // Privileged test runners ignore the read-only
+            // folder and install successfully instead.
+            assert_eq!(fs::read(dir.join("a.rev")).unwrap(), b"new-a.rev");
+            assert_eq!(fs::read(ro.join("b.rev")).unwrap(), b"old-ro");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_gap_renamed_hp_and_rar4_guards() {
+        let dir = unique_temp_dir("rustrar-volgap").unwrap();
+        let hp_bytes = | | {
+            let mut b = b"Rar!\x1a\x07\x01\x00".to_vec();
+            b.extend_from_slice(&rar5_block(4, 0, None, None, &[0u8; 16]));
+            b
+        };
+        // Lone header-encrypted part1: the volume flag is
+        // unreadable, so the name is taken at face value. A
+        // lone header-encrypted single archive stays single.
+        fs::write(dir.join("lone.part1.rar"), hp_bytes()).unwrap();
+        assert!(is_volume_set(&dir.join("lone.part1.rar")));
+        fs::write(dir.join("single.rar"), hp_bytes()).unwrap();
+        assert!(!is_volume_set(&dir.join("single.rar")));
+        // Renamed header-encrypted first volume beside part2:
+        // protect must refuse instead of appending a trailer
+        // to the first volume of the set.
+        let foo = dir.join("foo.rar");
+        fs::write(&foo, hp_bytes()).unwrap();
+        fs::write(dir.join("foo.part2.rar"), b"part2").unwrap();
+        assert!(is_volume_set(&foo));
+        let before = fs::read(&foo).unwrap();
+        assert!(protect(&foo, 5).is_err());
+        assert_eq!(fs::read(&foo).unwrap(), before);
+        // RAR4 keeps its volume flag readable with encrypted
+        // headers, even renamed and alone.
+        let bar = dir.join("bar.rar");
+        fs::write(
+            &bar,
+            rar4_volume_bytes(
+                0x0001 | 0x0080 | 0x0100,
+                0,
+                "data.bin",
+                b"data",
+                4,
+                crc32(b"data"),
+                0,
+            ),
+        )
+        .unwrap();
+        assert!(is_volume_set(&bar));
+        // Old-naming gap at any distance is a set, and the
+        // missing part is named.
+        fs::write(dir.join("old.rar"), b"first").unwrap();
+        fs::write(dir.join("old.r02"), b"fourth").unwrap();
+        assert!(is_volume_set(&dir.join("old.rar")));
+        let err = check_volume_path(&dir.join("old.rar")).unwrap_err();
+        assert!(err.to_string().contains("old.r00"), "{err}");
+        // Part-naming gap likewise.
+        fs::write(dir.join("gap.part1.rar"), b"first").unwrap();
+        fs::write(dir.join("gap.part3.rar"), b"third").unwrap();
+        assert!(is_volume_set(&dir.join("gap.part1.rar")));
+        let err = check_volume_path(&dir.join("gap.part1.rar")).unwrap_err();
+        assert!(err.to_string().contains("gap.part2.rar"), "{err}");
+        // Spanned ZIP with a later span but no first span.
+        fs::write(dir.join("span.zip"), b"zip").unwrap();
+        fs::write(dir.join("span.z02"), b"span").unwrap();
+        assert!(is_volume_set(&dir.join("span.zip")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev_old_sfx_stale_duplicate_and_mixed_sets() {
+        let dir = unique_temp_dir("rustrar-rev-sets").unwrap();
+        // Old naming: rv protects every part in RAR recovery
+        // format, rc rebuilds under the old names from either
+        // end of the set.
+        fs::write(dir.join("set.rar"), vec![b'A'; 120]).unwrap();
+        fs::write(dir.join("set.r00"), vec![b'B'; 90]).unwrap();
+        rv_cmd(&dir.join("set.rar"), 1).unwrap();
+        assert!(dir.join("set.part1.rev").is_file());
+        fs::remove_file(dir.join("set.r00")).unwrap();
+        rc_cmd(&dir.join("set.rar")).unwrap();
+        assert_eq!(fs::read(dir.join("set.r00")).unwrap(), vec![b'B'; 90]);
+        fs::remove_file(dir.join("set.rar")).unwrap();
+        rc_cmd(&dir.join("set.r00")).unwrap();
+        assert_eq!(fs::read(dir.join("set.rar")).unwrap(), vec![b'A'; 120]);
+        // SFX first volume, standard and renamed: a missing
+        // .exe is rebuilt as .exe, never as part1.rar.
+        fs::write(dir.join("kit.part1.exe"), vec![b'E'; 140]).unwrap();
+        fs::write(dir.join("kit.part2.rar"), vec![b'F'; 80]).unwrap();
+        rv_cmd(&dir.join("kit.part1.exe"), 1).unwrap();
+        fs::remove_file(dir.join("kit.part1.exe")).unwrap();
+        rc_cmd(&dir.join("kit.part1.exe")).unwrap();
+        assert_eq!(fs::read(dir.join("kit.part1.exe")).unwrap(), vec![b'E'; 140]);
+        assert!(!dir.join("kit.part1.rar").exists());
+        fs::write(dir.join("app.exe"), vec![b'G'; 130]).unwrap();
+        fs::write(dir.join("app.part2.rar"), vec![b'H'; 70]).unwrap();
+        rv_cmd(&dir.join("app.exe"), 1).unwrap();
+        assert!(dir.join("app.part1.rev").is_file());
+        fs::remove_file(dir.join("app.exe")).unwrap();
+        rc_cmd(&dir.join("app.exe")).unwrap();
+        assert_eq!(fs::read(dir.join("app.exe")).unwrap(), vec![b'G'; 130]);
+        // Renamed first volume beside part2 is protected as a
+        // set and rebuilt under its renamed name.
+        fs::write(dir.join("renamed.rar"), vec![b'S'; 125]).unwrap();
+        fs::write(dir.join("renamed.part2.rar"), vec![b'T'; 65]).unwrap();
+        rv_cmd(&dir.join("renamed.rar"), 1).unwrap();
+        fs::remove_file(dir.join("renamed.rar")).unwrap();
+        rc_cmd(&dir.join("renamed.rar")).unwrap();
+        assert_eq!(fs::read(dir.join("renamed.rar")).unwrap(), vec![b'S'; 125]);
+        assert!(!dir.join("renamed.part1.rar").exists());
+        // Duplicate recovery file under a padded name does not
+        // count as a second independent recovery volume.
+        fs::write(dir.join("dup.part1.rar"), vec![b'I'; 110]).unwrap();
+        fs::write(dir.join("dup.part2.rar"), vec![b'J'; 60]).unwrap();
+        rv_cmd(&dir.join("dup.part1.rar"), 2).unwrap();
+        fs::copy(dir.join("dup.part1.rev"), dir.join("dup.part01.rev")).unwrap();
+        fs::remove_file(dir.join("dup.part1.rar")).unwrap();
+        fs::remove_file(dir.join("dup.part2.rar")).unwrap();
+        rc_cmd(&dir.join("dup.part1.rar")).unwrap();
+        assert_eq!(fs::read(dir.join("dup.part1.rar")).unwrap(), vec![b'I'; 110]);
+        assert_eq!(fs::read(dir.join("dup.part2.rar")).unwrap(), vec![b'J'; 60]);
+        // Replacing the set with fewer recovery volumes needs
+        // force and removes the stale sequential tail.
+        fs::write(dir.join("dup.part1.rar"), vec![b'K'; 200]).unwrap();
+        fs::write(dir.join("dup.part2.rar"), vec![b'L'; 180]).unwrap();
+        env::remove_var("RUSTAR_FORCE");
+        assert!(rv_cmd(&dir.join("dup.part1.rar"), 1).is_err());
+        env::set_var("RUSTAR_FORCE", "1");
+        let forced = rv_cmd(&dir.join("dup.part1.rar"), 1);
+        env::remove_var("RUSTAR_FORCE");
+        forced.unwrap();
+        assert!(!dir.join("dup.part2.rev").exists());
+        assert!(!dir.join("dup.part01.rev").exists());
+        fs::remove_file(dir.join("dup.part2.rar")).unwrap();
+        rc_cmd(&dir.join("dup.part1.rar")).unwrap();
+        assert_eq!(fs::read(dir.join("dup.part2.rar")).unwrap(), vec![b'L'; 180]);
+        // Gapped and duplicate volume sets are refused by rv.
+        fs::write(dir.join("gap.zip.001"), vec![b'M'; 50]).unwrap();
+        fs::write(dir.join("gap.zip.003"), vec![b'N'; 50]).unwrap();
+        assert!(rv_cmd(&dir.join("gap.zip.001"), 1).is_err());
+        fs::write(dir.join("two.part1.rar"), vec![b'O'; 50]).unwrap();
+        fs::write(dir.join("two.part01.rar"), vec![b'O'; 50]).unwrap();
+        fs::write(dir.join("two.part2.rar"), vec![b'P'; 50]).unwrap();
+        assert!(rv_cmd(&dir.join("two.part1.rar"), 1).is_err());
+        fs::write(dir.join("old.rar"), vec![b'Q'; 50]).unwrap();
+        fs::write(dir.join("old.r01"), vec![b'R'; 50]).unwrap();
+        assert!(rv_cmd(&dir.join("old.rar"), 1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rev_sequential_gap_duplicate_and_mixed_format() {
+        let dir = unique_temp_dir("rustrar-rev-seq").unwrap();
+        // Sequential gap plus a duplicate index: stem.rev,
+        // a copy of it as stem2.rev, and the real second
+        // recovery volume renamed stem3.rev still rebuild
+        // two missing volumes.
+        fs::write(dir.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
+        fs::write(dir.join("vol.zip.002"), vec![b'B'; 90]).unwrap();
+        rv_cmd(&dir.join("vol.zip.001"), 2).unwrap();
+        fs::rename(dir.join("vol2.rev"), dir.join("vol3.rev")).unwrap();
+        fs::copy(dir.join("vol.rev"), dir.join("vol2.rev")).unwrap();
+        fs::remove_file(dir.join("vol.zip.001")).unwrap();
+        fs::remove_file(dir.join("vol.zip.002")).unwrap();
+        rc_cmd(&dir.join("vol.zip.001")).unwrap();
+        assert_eq!(fs::read(dir.join("vol.zip.001")).unwrap(), vec![b'A'; 100]);
+        assert_eq!(fs::read(dir.join("vol.zip.002")).unwrap(), vec![b'B'; 90]);
+        // A stale RAR-format recovery volume beside a ZIP set
+        // neither blocks rv nor hijacks rc.
+        fs::write(dir.join("mix.part1.rar"), vec![b'C'; 120]).unwrap();
+        fs::write(dir.join("mix.part2.rar"), vec![b'D'; 110]).unwrap();
+        rv_cmd(&dir.join("mix.part1.rar"), 1).unwrap();
+        fs::remove_file(dir.join("mix.part1.rar")).unwrap();
+        fs::remove_file(dir.join("mix.part2.rar")).unwrap();
+        fs::write(dir.join("mix.zip.001"), vec![b'E'; 50]).unwrap();
+        fs::write(dir.join("mix.zip.002"), vec![b'F'; 40]).unwrap();
+        rv_cmd(&dir.join("mix.zip.001"), 1).unwrap();
+        assert!(dir.join("mix.rev").is_file());
+        fs::remove_file(dir.join("mix.zip.002")).unwrap();
+        rc_cmd(&dir.join("mix.zip.001")).unwrap();
+        assert_eq!(fs::read(dir.join("mix.zip.002")).unwrap(), vec![b'F'; 40]);
+        assert!(!dir.join("mix.part1.rar").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
