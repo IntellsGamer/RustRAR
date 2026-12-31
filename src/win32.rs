@@ -1330,7 +1330,10 @@ fn log_path() -> PathBuf {
 }
 fn load_kv(path: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    if let Ok(text) = std::fs::read_to_string(path) {
+    // Legacy decode: one non-UTF-8 value must not drop
+    // every saved setting to defaults.
+    if let Ok(raw) = std::fs::read(path) {
+        let text = crate::decode_config_text(&raw);
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 map.insert(k.trim().to_string(), v.trim().to_string());
@@ -1352,9 +1355,10 @@ fn save_kv(path: &Path, map: &HashMap<String, String>) -> io::Result<()> {
     crate::atomic_write(path, text.as_bytes())
 }
 fn load_lines(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|t| {
-            t.lines()
+    std::fs::read(path)
+        .map(|raw| {
+            crate::decode_config_text(&raw)
+                .lines()
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect()
@@ -19171,13 +19175,25 @@ pub fn create_sfx_shortcut(
     };
     let base = known_folder(guid)
         .ok_or_else(|| io::Error::other("cannot resolve shortcut folder"))?;
+    // The link stays inside its known folder: a traversing
+    // folder or name field must not place (or overwrite) a
+    // .lnk anywhere else, Startup included.
     let folder = if s.dest_folder.is_empty() {
-        base
+        base.clone()
     } else {
-        base.join(crate::expand_sfx_vars(&s.dest_folder))
+        let rel = crate::sfx_relative_path(&s.dest_folder, true)
+            .ok_or_else(|| {
+                io::Error::other("SFX shortcut folder escapes its known folder")
+            })?;
+        base.join(rel)
     };
     std::fs::create_dir_all(&folder)?;
-    let name = if s.name.is_empty() {
+    if crate::canonical_inside(&base, &folder).is_none() {
+        return Err(io::Error::other(
+            "SFX shortcut folder escapes its known folder",
+        ));
+    }
+    let raw_name = if s.name.is_empty() {
         src.file_stem()
             .unwrap_or_default()
             .to_string_lossy()
@@ -19185,6 +19201,8 @@ pub fn create_sfx_shortcut(
     } else {
         s.name.clone()
     };
+    let name = crate::sfx_shortcut_name(&raw_name)
+        .ok_or_else(|| io::Error::other("SFX shortcut name is not a plain file name"))?;
     let link_path = folder.join(format!("{name}.lnk"));
     unsafe {
         let _ = OleInitialize(None);
