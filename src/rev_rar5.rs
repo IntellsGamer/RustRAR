@@ -516,12 +516,17 @@ fn validate_volume_naming(
                 .parse::<u32>()
                 .map_err(|_| format!("invalid volume name {name}"))?;
             // Old naming pads to two digits and widens
-            // naturally past .r99; .r000 is a padding
-            // variant of .r00, not another volume name.
+            // naturally past .r99 when reading; .r000 is a
+            // padding variant of .r00, not another volume
+            // name. A number too large to offset is invalid,
+            // never a wrapped volume number.
             if digits.len() != format!("{parsed:02}").len() {
                 return Err(format!("invalid volume name {name}"));
             }
-            push("old naming", digits, parsed + 2, markers);
+            let number = parsed
+                .checked_add(2)
+                .ok_or_else(|| format!("invalid volume name {name}"))?;
+            push("old naming", digits, number, markers);
         }
         Ok(())
     };

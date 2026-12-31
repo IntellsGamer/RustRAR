@@ -15,6 +15,62 @@ use std::path::PathBuf;
 const MAGIC: &[u8; 8] = b"RRVAULT1";
 const ROUNDS: u32 = 600_000;
 
+/// Credential environment variables, moved into memory at
+/// startup and removed from the environment so child
+/// processes (Setup programs, scanners, viewers, mail
+/// clients) never inherit a master or saved password.
+pub const CREDENTIAL_ENV_KEYS: [&str; 3] = [
+    "RUSTAR_MASTER_PASSWORD",
+    "RUSTAR_SAVED_PASSWORD",
+    "RUSTAR_NEW_MASTER_PASSWORD",
+];
+
+static CREDENTIAL_STORE: std::sync::Mutex<[Option<String>; 3]> =
+    std::sync::Mutex::new([None, None, None]);
+
+pub fn scrub_credential_env() {
+    for (slot, key) in CREDENTIAL_ENV_KEYS.iter().enumerate() {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                if let Ok(mut store) = CREDENTIAL_STORE.lock() {
+                    if store[slot].is_none() {
+                        store[slot] = Some(value);
+                    }
+                }
+            }
+            std::env::remove_var(key);
+        }
+    }
+}
+
+/// Stored credentials as environment pairs, for relaunching
+/// this same executable (elevated or background copy) which
+/// needs them to repeat the operation. External programs
+/// never receive these.
+pub fn credential_env_pairs() -> Vec<(&'static str, String)> {
+    scrub_credential_env();
+    let Ok(store) = CREDENTIAL_STORE.lock() else {
+        return Vec::new();
+    };
+    CREDENTIAL_ENV_KEYS
+        .iter()
+        .zip(store.iter())
+        .filter_map(|(key, value)| value.clone().map(|value| (*key, value)))
+        .collect()
+}
+
+fn credential_env(key: &str) -> Option<String> {
+    // Scrub first in case a caller reaches here without the
+    // startup scrub (GUI entry points, tests).
+    scrub_credential_env();
+    let slot = CREDENTIAL_ENV_KEYS.iter().position(|k| *k == key)?;
+    CREDENTIAL_STORE
+        .lock()
+        .ok()
+        .and_then(|store| store[slot].clone())
+        .filter(|value| !value.is_empty())
+}
+
 pub fn vault_path() -> PathBuf {
     if let Ok(p) = std::env::var("RUSTAR_VAULT") {
         if !p.is_empty() {
@@ -273,10 +329,8 @@ pub fn vault_change_master(old: &str, new: &str) -> io::Result<()> {
 /// Master password from RUSTAR_MASTER_PASSWORD, else one stdin line.
 /// Never echoed by us; set the env var to avoid terminal echo.
 pub fn master_from_env_or_stdin() -> io::Result<String> {
-    if let Ok(pw) = std::env::var("RUSTAR_MASTER_PASSWORD") {
-        if !pw.is_empty() {
-            return Ok(pw);
-        }
+    if let Some(pw) = credential_env("RUSTAR_MASTER_PASSWORD") {
+        return Ok(pw);
     }
     eprint!("Master password: ");
     let mut line = String::new();
@@ -310,9 +364,9 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
                 return Err(bad("passwords add takes only a name; the password comes from RUSTAR_SAVED_PASSWORD or stdin, never argv"));
             }
             let master = master_from_env_or_stdin()?;
-            let saved = match std::env::var("RUSTAR_SAVED_PASSWORD") {
-                Ok(pw) if !pw.is_empty() => pw,
-                _ => {
+            let saved = match credential_env("RUSTAR_SAVED_PASSWORD") {
+                Some(pw) => pw,
+                None => {
                     eprint!("Password to save for {name:?}: ");
                     let mut line = String::new();
                     std::io::stdin().read_line(&mut line)?;
@@ -332,9 +386,9 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
         }
         "change-master" => {
             let old = master_from_env_or_stdin()?;
-            let new = match std::env::var("RUSTAR_NEW_MASTER_PASSWORD") {
-                Ok(pw) if !pw.is_empty() => pw,
-                _ => {
+            let new = match credential_env("RUSTAR_NEW_MASTER_PASSWORD") {
+                Some(pw) => pw,
+                None => {
                     eprint!("New master password: ");
                     let mut line = String::new();
                     std::io::stdin().read_line(&mut line)?;

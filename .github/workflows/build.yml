@@ -78,7 +78,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $listed = cargo test --release -- --list 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed: $LASTEXITCODE" }
-          foreach ($name in 'additional_switches_accept_mlp_mc_me', 'elevation_replays_recorded_action_for_same_archive') {
+          foreach ($name in 'additional_switches_accept_mlp_mc_me', 'elevation_replays_recorded_action_for_same_archive', 'silent_only_explicit_values_suppress_prompts', 'bare_rc_stale_sets_and_duplicate_volumes') {
             if ($listed -notmatch [regex]::Escape($name)) {
               throw "Win32 unit test $name missing from the Windows test binary"
             }
@@ -91,7 +91,18 @@ jobs:
         # The shell implementation is cfg(windows): only this
         # job actually compiles and runs its unit tests. The
         # Linux step of the same name exercises the stub.
-        run: cargo test --release -p rustrar-shell -- --test-threads=1
+        # The list check proves the Windows tests are in the
+        # binary: an empty stub test run would pass silently.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $listed = cargo test --release -p rustrar-shell -- --list 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed: $LASTEXITCODE" }
+          $count = ([regex]::Matches($listed, ': test')).Count
+          if ($count -lt 1) { throw "no shell unit tests in the Windows test binary" }
+          Write-Host "shell unit tests listed: $count"
+          cargo test --release -p rustrar-shell -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "shell cargo test failed: $LASTEXITCODE" }
       - name: Build 32-bit shell extension DLL
         shell: pwsh
         run: |
@@ -258,18 +269,25 @@ jobs:
           # asInvoker is load-bearing: elevation is requested
           # per operation, never at launch. A manifest that
           # demands administrator rights (or the highest
-          # available) would prompt on every start.
+          # available) would prompt on every start. The whole
+          # requestedExecutionLevel element is matched, with
+          # uiAccess off: the bare word asInvoker elsewhere in
+          # the binary (a string, a comment in a resource)
+          # must not satisfy this check, and uiAccess=true
+          # would refuse to launch unsigned outside Program
+          # Files.
+          $asInvoker = '<requestedExecutionLevel level="asInvoker" uiAccess="false"/>'
           Assert-Manifest 'target\release\rustrar.exe' @(
             'Microsoft.Windows.Common-Controls', 'PerMonitorV2',
-            'longPathAware', 'supportedOS', 'asInvoker')
+            'longPathAware', 'supportedOS', $asInvoker)
           Assert-Manifest 'target\release\rustrar-sfx.exe' @(
             'Microsoft.Windows.Common-Controls', 'PerMonitorV2',
-            'longPathAware', 'supportedOS', 'asInvoker')
+            'longPathAware', 'supportedOS', $asInvoker)
           foreach ($file in 'target\release\rustrar.exe',
                             'target\release\rustrar-sfx.exe') {
             $text = [Text.Encoding]::ASCII.GetString(
               [IO.File]::ReadAllBytes($file))
-            foreach ($n in 'requireAdministrator', 'highestAvailable') {
+            foreach ($n in 'requireAdministrator', 'highestAvailable', 'uiAccess="true"') {
               if ($text.Contains($n)) {
                 throw "$file manifest must stay asInvoker, found: $n"
               }
@@ -283,9 +301,14 @@ jobs:
             throw 'RustRARExt.dll must not carry a Common-Controls manifest'
           }
           Write-Host 'manifest ok: RustRARExt.dll (none, by design)'
+          # The installer is the one binary that must demand
+          # administrator rights (it writes HKLM and Program
+          # Files); pin that level too so a silent change in
+          # either direction is caught.
           Assert-Manifest '.\RustRAR-Setup.exe' @(
             'Microsoft.Windows.Common-Controls', 'dpiAware',
-            'longPathAware', 'supportedOS')
+            'longPathAware', 'supportedOS',
+            'level="requireAdministrator"')
       # Installer silent install/uninstall on the runner: files,
       # registry InstallDir + context-menu verb, then clean removal.
       - name: Installer verify
