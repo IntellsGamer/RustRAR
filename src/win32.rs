@@ -18914,6 +18914,13 @@ fn sfx_options_dialog(
             path: opt(105),
             setup: opt(106),
             silent: result.is_checked(107),
+            // The checkbox cannot express Silent=2, so an
+            // existing level survives a dialog round-trip.
+            silent_level: if result.is_checked(107) {
+                if initial_opts.silent_level == 2 { 2 } else { 1 }
+            } else {
+                0
+            },
             overwrite: match result.combo_sel(109) {
                 1 => Some("overwrite".into()),
                 2 => Some("skip".into()),

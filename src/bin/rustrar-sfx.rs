@@ -28,127 +28,208 @@ struct Script {
     license: Option<String>,
     path: Option<String>,
     setup: Option<String>,
-    silent: bool,
+    /// 0 = prompts and progress, 1 = no prompts or messages,
+    /// 2 = no start prompts, progress messages still shown.
+    silent: u8,
     overwrite: Option<String>,
     temp_mode: bool,
     temp_question: Option<String>,
     temp_title: Option<String>,
 }
 
-fn parse_script(comment: &str) -> Script {
-    let mut s = Script::default();
-    // Brace blocks (Text={...}, License=title{...}) may span
-    // lines; flatten them first, keeping inner line breaks.
-    let mut lines: Vec<String> = Vec::new();
-    let mut pending: Option<String> = None;
-    for line in comment.lines() {
-        match &mut pending {
-            Some(buf) => {
-                if let Some(end) = line.find('}') {
-                    buf.push_str(&line[..end]);
-                    lines.push(std::mem::take(buf));
-                    pending = None;
-                } else {
-                    buf.push_str(line);
-                    buf.push('\n');
+impl Script {
+    fn silent(&self) -> bool {
+        self.silent > 0
+    }
+    fn fully_silent(&self) -> bool {
+        self.silent == 1
+    }
+}
+
+/// The one Silent value grammar both stubs share: only an
+/// explicit 1, 2, or true suppresses prompts. Anything else
+/// (0, false, yes, garbage, empty) prompts like a normal
+/// archive, so a damaged or foreign script can never turn
+/// into a silent install by accident.
+fn silent_level(value: &str) -> u8 {
+    match value.trim() {
+        "1" => 1,
+        "2" => 2,
+        v if v.eq_ignore_ascii_case("true") => 1,
+        _ => 0,
+    }
+}
+
+/// Plain Text/License values carry line breaks as \n and a
+/// literal backslash as \\; every other backslash is plain
+/// text. Braces in a plain value are plain text too.
+fn unescape_script_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
                 }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Read one brace block starting at the first '{' in `value`,
+/// consuming following lines until the matching '}'. Nested
+/// balanced braces are content, not the end of the block, so
+/// brace text round-trips and lines inside the block can
+/// never be read as script commands. An unterminated block
+/// consumes the rest of the script the same way. Returns
+/// (head before '{', content, remainder after the matching
+/// '}' on its line).
+fn read_brace_block<'a>(
+    value: &str,
+    lines: &mut impl Iterator<Item = &'a str>,
+) -> (String, String, String) {
+    let open = value.find('{').unwrap_or(value.len());
+    let head = value[..open].to_string();
+    let mut content = String::new();
+    let mut depth = 1usize;
+    let mut rest = &value[open + 1..];
+    loop {
+        for (i, c) in rest.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        content.push_str(&rest[..i]);
+                        let remainder = rest[i + 1..].trim().to_string();
+                        // The framing line breaks of the
+                        // multi-line form are not content.
+                        let content = content
+                            .strip_prefix('\n')
+                            .unwrap_or(&content)
+                            .strip_suffix('\n')
+                            .unwrap_or(content.strip_prefix('\n').unwrap_or(&content))
+                            .to_string();
+                        return (head, content, remainder);
+                    }
+                }
+                _ => {}
+            }
+        }
+        content.push_str(rest);
+        match lines.next() {
+            Some(next) => {
+                content.push('\n');
+                rest = next;
             }
             None => {
-                // Only Text={...} and License=title{...} are
-                // brace blocks. A brace in any other value
-                // (a Setup command, a title) is plain text and
-                // must not swallow the following script lines.
-                let key = line
-                    .split_once('=')
-                    .map(|(k, _)| k.trim().to_ascii_lowercase());
-                let value = line.split_once('=').map(|(_, v)| v.trim_start());
-                let brace_block = match (key.as_deref(), value) {
-                    (Some("text"), Some(v)) => v.starts_with('{'),
-                    (Some("license"), Some(v)) => v.contains('{'),
-                    _ => false,
-                };
-                if brace_block {
-                    if let Some(open) = line.find("={") {
-                        let (head, rest) = line.split_at(open + 2);
-                        if let Some(end) = rest.find('}') {
-                            lines.push(format!("{head}{}", &rest[..end]));
-                        } else {
-                            pending = Some(format!("{head}{rest}\n"));
-                        }
-                    } else if let Some(eq) = line.find('=') {
-                        let value = &line[eq + 1..];
-                        if let Some(open) = value.find('{') {
-                            if !value[open..].contains('}') {
-                                pending = Some(format!("{line}\n"));
-                                continue;
-                            }
-                        }
-                        lines.push(line.to_string());
-                    } else {
-                        lines.push(line.to_string());
-                    }
-                } else {
-                    lines.push(line.to_string());
-                }
+                let content = content
+                    .strip_prefix('\n')
+                    .unwrap_or(&content)
+                    .to_string();
+                return (head, content, String::new());
             }
         }
     }
-    if let Some(buf) = pending {
-        lines.push(buf);
-    }
-    for line in &lines {
-        let line = line.trim();
+}
+
+fn parse_script(comment: &str) -> Script {
+    let mut s = Script::default();
+    let mut lines = comment.lines().peekable();
+    // A remainder after a brace block is its own script line.
+    let mut queued: std::collections::VecDeque<String> =
+        std::collections::VecDeque::new();
+    loop {
+        let owned;
+        let raw = match queued.pop_front() {
+            Some(line) => {
+                owned = line;
+                &owned
+            }
+            None => match lines.next() {
+                Some(line) => line,
+                None => break,
+            },
+        };
+        let line = raw.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
+        if line.eq_ignore_ascii_case("TempMode") {
+            s.temp_mode = true;
+            continue;
+        }
         let Some(eq) = line.find('=') else { continue };
-        let (key, value) = (&line[..eq], line[eq + 1..].trim());
-        let unescape = |v: &str| {
-            v.trim()
-                .strip_prefix('{')
-                .unwrap_or(v.trim())
-                .strip_suffix('}')
-                .unwrap_or(v.trim().strip_prefix('{').unwrap_or(v.trim()))
-                .replace("\\n", "\n")
+        let key = line[..eq].trim().to_ascii_lowercase();
+        let value = line[eq + 1..].trim();
+        // Only Text={...} and License=title{...} are brace
+        // blocks. A brace in any other value (a Setup command,
+        // a title, plain dialog text) is plain text and must
+        // not swallow the following script lines.
+        let brace_block = match key.as_str() {
+            "text" => value.starts_with('{'),
+            "license" => value.contains('{'),
+            _ => false,
         };
-        match key.trim().to_ascii_lowercase().as_str() {
-            "title" => s.title = Some(unescape(value)),
-            "text" => s.text = Some(unescape(value)),
-            "license" => {
-                if let Some(open) = value.find('{') {
-                    let title = value[..open].trim();
-                    if !title.is_empty() {
-                        s.license_title = Some(title.to_string());
-                    }
-                    s.license = Some(
-                        value[open + 1..].trim_end_matches('}').to_string(),
-                    );
-                } else {
-                    s.license = Some(unescape(value));
+        if brace_block {
+            let (head, content, remainder) = read_brace_block(value, &mut lines);
+            if key == "license" {
+                let title = head.trim();
+                if !title.is_empty() {
+                    s.license_title = Some(title.to_string());
                 }
+                s.license = Some(content);
+            } else {
+                s.text = Some(content);
             }
+            if !remainder.is_empty() {
+                queued.push_back(remainder);
+            }
+            continue;
+        }
+        match key.as_str() {
+            "title" => s.title = Some(value.to_string()),
+            "text" => s.text = Some(unescape_script_text(value)),
+            "license" => s.license = Some(unescape_script_text(value)),
             "path" => s.path = Some(value.to_string()),
             "setup" => s.setup = Some(value.to_string()),
-            "silent" => s.silent = value != "0",
+            "silent" => s.silent = silent_level(value),
             "overwrite" => {
-                s.overwrite = Some(match value {
-                    "0" => "ask".into(),
-                    "1" => "overwrite".into(),
-                    "2" => "skip".into(),
-                    other => other.to_ascii_lowercase(),
-                })
+                // Classic numeric form: 0 ask, 1 overwrite,
+                // 2 skip. An unknown mode is ignored, never
+                // guessed into a destructive one.
+                let mode = match value.to_ascii_lowercase().as_str() {
+                    "0" | "ask" => Some("ask"),
+                    "1" | "overwrite" => Some("overwrite"),
+                    "2" | "skip" => Some("skip"),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    s.overwrite = Some(mode.to_string());
+                }
             }
             "tempmode" => {
                 s.temp_mode = true;
-                if let Some((q, t)) = value.split_once(',') {
-                    if !q.trim().is_empty() {
-                        s.temp_question = Some(q.trim().to_string());
+                if !value.is_empty() {
+                    // TempMode=<question>,<title>: the title
+                    // is the short tail after the last comma.
+                    match value.rsplit_once(',') {
+                        Some((q, t))
+                            if !q.trim().is_empty() && !t.trim().is_empty() =>
+                        {
+                            s.temp_question = Some(q.trim().to_string());
+                            s.temp_title = Some(t.trim().to_string());
+                        }
+                        _ => s.temp_question = Some(value.to_string()),
                     }
-                    if !t.trim().is_empty() {
-                        s.temp_title = Some(t.trim().to_string());
-                    }
-                } else if !value.is_empty() {
-                    s.temp_question = Some(value.to_string());
                 }
             }
             _ => {}
@@ -224,7 +305,20 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
             }
         }
     }
-    let i = eocd.ok_or_else(|| bad("no ZIP payload found in this file"))?;
+    let i = eocd.ok_or_else(|| {
+        bad("no ZIP payload found in this file (damaged or trailing data after the payload)")
+    })?;
+    // The footer must agree with itself exactly: single disk,
+    // both entry counts equal, and the central directory
+    // ending where the footer begins. A damaged footer is
+    // refused here, before any prompt, extraction, or Setup,
+    // never read as a shorter payload that still runs Setup.
+    if u16le(&tail, i + 4) != 0
+        || u16le(&tail, i + 6) != 0
+        || u16le(&tail, i + 8) != u16le(&tail, i + 10)
+    {
+        return Err(bad("corrupt ZIP payload (footer)"));
+    }
     let total = u16le(&tail, i + 10) as usize;
     let cd_size = u32le(&tail, i + 12) as u64;
     let cd_off = u32le(&tail, i + 16) as u64;
@@ -235,20 +329,29 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
             "ZIP64 SFX payload needs the full RustRAR to extract",
         ));
     }
-    let comment = String::from_utf8_lossy(&tail[i + 22..]).into_owned();
-    let eocd_pos = len - tail_len + i as u64;
-    if cd_size > eocd_pos {
-        return Err(bad("corrupt ZIP payload (central directory)"));
+    if total as u64 > cd_size / 47 + 1 && !(total == 0 && cd_size == 0) {
+        return Err(bad("corrupt ZIP payload (footer entry count)"));
     }
-    let shift = (eocd_pos - cd_size).saturating_sub(cd_off);
+    // The script comment is text this stub acts on; a lossy
+    // decode could mangle a command into a different one.
+    let comment = String::from_utf8(tail[i + 22..].to_vec())
+        .map_err(|_| bad("SFX script comment is not valid UTF-8"))?;
+    let eocd_pos = len - tail_len + i as u64;
+    let shift = eocd_pos
+        .checked_sub(cd_size)
+        .and_then(|n| n.checked_sub(cd_off))
+        .ok_or_else(|| bad("corrupt ZIP payload (central directory)"))?;
     f.seek(SeekFrom::Start(cd_off + shift))?;
     let mut cd = vec![0u8; cd_size as usize];
     f.read_exact(&mut cd)?;
     let mut entries = Vec::new();
     let mut pos = 0usize;
-    while pos + 46 <= cd.len() && entries.len() < total.max(1) {
+    while pos < cd.len() {
+        if entries.len() >= total || pos + 46 > cd.len() {
+            return Err(bad("corrupt ZIP payload (central directory count)"));
+        }
         if &cd[pos..pos + 4] != b"PK\x01\x02" {
-            break;
+            return Err(bad("corrupt ZIP payload (central directory entry)"));
         }
         let flags = u16le(&cd, pos + 8);
         let method = u16le(&cd, pos + 10);
@@ -267,41 +370,69 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
             return Err(bad("corrupt ZIP payload (truncated entry)"));
         }
         // ZIP64 extra field carries the real values for any
-        // 0xFFFFFFFF field, in uncomp/comp/offset order.
+        // 0xFFFFFFFF field, in uncomp/comp/offset order. An
+        // extra field that overruns its record, or a ZIP64
+        // field too short for the sentinel values it must
+        // carry, is damage, not a value to guess at.
         let extra = &cd[extra_start..extra_start + extra_len];
         let mut ep = 0usize;
-        while ep + 4 <= extra.len() {
+        while ep < extra.len() {
+            if ep + 4 > extra.len() {
+                return Err(bad("corrupt ZIP payload (extra field)"));
+            }
             let tag = u16le(extra, ep);
             let size = u16le(extra, ep + 2) as usize;
-            let body = &extra[ep + 4..(ep + 4 + size).min(extra.len())];
+            if ep + 4 + size > extra.len() {
+                return Err(bad("corrupt ZIP payload (extra field)"));
+            }
+            let body = &extra[ep + 4..ep + 4 + size];
             if tag == 0x0001 {
                 let mut bp = 0usize;
-                let take = |bp: &mut usize| -> u64 {
+                let mut take = |bp: &mut usize| -> io::Result<u64> {
                     if *bp + 8 <= body.len() {
                         let v = u64::from_le_bytes(
                             body[*bp..*bp + 8].try_into().unwrap(),
                         );
                         *bp += 8;
-                        v
+                        Ok(v)
                     } else {
-                        0
+                        Err(bad("corrupt ZIP payload (ZIP64 extra field)"))
                     }
                 };
                 if uncomp == 0xFFFF_FFFF {
-                    uncomp = take(&mut bp);
+                    uncomp = take(&mut bp)?;
                 }
                 if comp == 0xFFFF_FFFF {
-                    comp = take(&mut bp);
+                    comp = take(&mut bp)?;
                 }
                 if local_off == 0xFFFF_FFFF {
-                    local_off = take(&mut bp);
+                    local_off = take(&mut bp)?;
                 }
             }
             ep += 4 + size;
         }
+        // Names this stub cannot decode exactly belong to
+        // the full stub; a lossy name could extract to a
+        // different path than the payload declares.
+        let name_bytes = &cd[name_start..name_start + name_len];
+        if name_bytes.is_empty() || name_bytes.contains(&0) {
+            return Err(bad("corrupt ZIP payload (entry name)"));
+        }
+        let name = if flags & 0x800 != 0 || name_bytes.iter().all(|b| b.is_ascii()) {
+            String::from_utf8(name_bytes.to_vec())
+                .map_err(|_| bad("corrupt ZIP payload (entry name)"))?
+        } else {
+            return Err(bad(
+                "SFX payload with non-UTF-8 names needs the full RustRAR to extract",
+            ));
+        }
+        // The entry data must sit inside the payload, before
+        // the central directory, never overlapping the footer.
+        if local_off >= cd_off && !(total == 0) {
+            return Err(bad("corrupt ZIP payload (entry offset)"));
+        }
         entries.push(Entry {
-            name: String::from_utf8_lossy(&cd[name_start..name_start + name_len])
-                .replace('\\', "/"),
+            name: name.replace('\\', "/"),
             method,
             flags,
             crc,
@@ -312,8 +443,54 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
         });
         pos = end;
     }
-    if entries.is_empty() && total > 0 {
-        return Err(bad("corrupt ZIP payload (no entries read)"));
+    if entries.len() != total || pos != cd.len() {
+        return Err(bad("corrupt ZIP payload (central directory count)"));
+    }
+    // Cross-check every local header against its central
+    // record before anything extracts: a damaged local
+    // header must fail the whole payload, not extract the
+    // entries before it and then run Setup on a partial set.
+    for entry in &entries {
+        f.seek(SeekFrom::Start(shift + entry.local_off))?;
+        let mut head = [0u8; 30];
+        f.read_exact(&mut head)
+            .map_err(|_| bad("corrupt ZIP payload (local header)"))?;
+        if &head[0..4] != b"PK\x03\x04"
+            || u16le(&head, 6) != entry.flags
+            || u16le(&head, 8) != entry.method
+        {
+            return Err(bad("corrupt ZIP payload (local header)"));
+        }
+        // Bit 3 (data descriptor): local CRC/sizes may be zero.
+        if entry.flags & 0x08 == 0
+            && (u32le(&head, 14) != entry.crc
+                || (u32le(&head, 18) as u64 != entry.comp
+                    && u32le(&head, 18) != 0xFFFF_FFFF)
+                || (u32le(&head, 22) as u64 != entry.uncomp
+                    && u32le(&head, 22) != 0xFFFF_FFFF))
+        {
+            return Err(bad("corrupt ZIP payload (local header)"));
+        }
+        let lname_len = u16le(&head, 26) as u64;
+        let lextra_len = u16le(&head, 28) as u64;
+        let data_end = entry
+            .local_off
+            .checked_add(30 + lname_len + lextra_len)
+            .and_then(|n| n.checked_add(entry.comp))
+            .ok_or_else(|| bad("corrupt ZIP payload (entry offset)"))?;
+        if data_end > cd_off {
+            return Err(bad("corrupt ZIP payload (entry offset)"));
+        }
+        let mut lname = vec![0u8; lname_len as usize];
+        f.read_exact(&mut lname)
+            .map_err(|_| bad("corrupt ZIP payload (local header)"))?;
+        let lname: Vec<u8> = lname
+            .iter()
+            .map(|&b| if b == b'\\' { b'/' } else { b })
+            .collect();
+        if lname != entry.name.as_bytes() {
+            return Err(bad("corrupt ZIP payload (local header name)"));
+        }
     }
     Ok((entries, comment, shift))
 }
@@ -364,9 +541,11 @@ fn extract(
     shift: u64,
     dest: &Path,
     overwrite: bool,
+    progress: bool,
 ) -> io::Result<usize> {
-    let mut skipped = 0usize;
-    let mut f = File::open(exe)?;
+    // Every entry is checked before any file is written, so
+    // an entry this stub cannot honor fails the payload
+    // whole instead of leaving a partial extraction behind.
     for entry in entries {
         if entry.flags & 1 != 0 {
             return Err(bad(
@@ -377,6 +556,29 @@ fn extract(
             return Err(bad(
                 "SFX payload with links needs the full RustRAR to extract",
             ));
+        }
+        if !matches!(entry.method, 0 | 8) {
+            return Err(bad(&format!(
+                "SFX payload method {} needs the full RustRAR to extract",
+                entry.method
+            )));
+        }
+        if safe_join(dest, &entry.name).is_none() {
+            return Err(bad(&format!("unsafe path in payload: {}", entry.name)));
+        }
+    }
+    let mut skipped = 0usize;
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut f = File::open(exe)?;
+    for entry in entries {
+        // First duplicate wins, later ones are skipped, the
+        // same rule the full stub extracts by.
+        if !entry.name.ends_with('/')
+            && !seen.insert(entry.name.to_ascii_lowercase())
+        {
+            skipped += 1;
+            continue;
         }
         let Some(target) = safe_join(dest, &entry.name) else {
             return Err(bad(&format!("unsafe path in payload: {}", entry.name)));
@@ -406,36 +608,53 @@ fn extract(
         let mut crc = Crc32::new();
         let mut written = 0u64;
         let mut buf = [0u8; 65_536];
-        let mut copy = |reader: &mut dyn Read,
-                        crc: &mut Crc32,
-                        written: &mut u64|
-         -> io::Result<()> {
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
+        let result = (|| -> io::Result<()> {
+            let mut copy = |reader: &mut dyn Read| -> io::Result<()> {
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    crc.update(&buf[..n]);
+                    out.write_all(&buf[..n])?;
+                    written += n as u64;
+                    if written > entry.uncomp {
+                        return Err(bad(&format!(
+                            "corrupt ZIP payload (entry size in {})",
+                            entry.name
+                        )));
+                    }
                 }
-                crc.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
-                *written += n as u64;
+                Ok(())
+            };
+            match entry.method {
+                0 => copy(&mut packed)?,
+                8 => {
+                    let mut decoder =
+                        flate2::read::DeflateDecoder::new(&mut packed);
+                    copy(&mut decoder)?;
+                }
+                other => {
+                    return Err(bad(&format!(
+                        "SFX payload method {other} needs the full RustRAR to extract"
+                    )))
+                }
             }
-            Ok(())
-        };
-        match entry.method {
-            0 => copy(&mut packed, &mut crc, &mut written)?,
-            8 => {
-                let mut decoder = flate2::read::DeflateDecoder::new(&mut packed);
-                copy(&mut decoder, &mut crc, &mut written)?;
-            }
-            other => {
-                return Err(bad(&format!(
-                    "SFX payload method {other} needs the full RustRAR to extract"
-                )))
-            }
+            out.flush()
+        })();
+        drop(out);
+        if let Err(e) = result {
+            // A failed entry leaves no partial file for a
+            // later run (or Setup) to mistake for the real one.
+            let _ = fs::remove_file(&target);
+            return Err(e);
         }
-        out.flush()?;
         if written != entry.uncomp || crc.finish() != entry.crc {
+            let _ = fs::remove_file(&target);
             return Err(bad(&format!("CRC error in {}", entry.name)));
+        }
+        if progress {
+            println!("{}", target.display());
         }
     }
     Ok(skipped)
@@ -500,6 +719,146 @@ mod win {
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(p: *mut std::ffi::c_void);
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+        fn GetExitCodeProcess(
+            handle: *mut std::ffi::c_void,
+            code: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process: *mut std::ffi::c_void,
+            access: u32,
+            token: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token: *mut std::ffi::c_void,
+            class: u32,
+            info: *mut u8,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    }
+
+    #[repr(C)]
+    struct ShellExecuteInfo {
+        cb_size: u32,
+        mask: u32,
+        hwnd: *mut std::ffi::c_void,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+        inst_app: *mut std::ffi::c_void,
+        id_list: *mut std::ffi::c_void,
+        class: *const u16,
+        class_key: *mut std::ffi::c_void,
+        hot_key: u32,
+        icon: *mut std::ffi::c_void,
+        process: *mut std::ffi::c_void,
+    }
+
+    pub fn is_elevated() -> bool {
+        unsafe {
+            let mut token: *mut std::ffi::c_void = std::ptr::null_mut();
+            // TOKEN_QUERY = 0x0008, TokenElevation = 20.
+            if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation: u32 = 0;
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                20,
+                &mut elevation as *mut u32 as *mut u8,
+                4,
+                &mut ret_len,
+            ) != 0;
+            CloseHandle(token);
+            ok && elevation != 0
+        }
+    }
+
+    pub enum Elevation {
+        /// The elevated copy ran; its exit code is ours.
+        Ran(u32),
+        /// The consent prompt was declined.
+        Declined,
+        Failed(String),
+    }
+
+    /// Relaunch this stub elevated with one guard argument,
+    /// wait for it, and report its exit code. This is the
+    /// only elevation prompt a run ever shows: the guard
+    /// argument keeps the elevated copy from prompting again.
+    pub fn relaunch_elevated(exe: &std::path::Path, guard: &str) -> Elevation {
+        let verb = wide("runas");
+        let file: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let params = wide(guard);
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let directory: Vec<u16> = cwd
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut info = ShellExecuteInfo {
+            cb_size: std::mem::size_of::<ShellExecuteInfo>() as u32,
+            // SEE_MASK_NOCLOSEPROCESS
+            mask: 0x0000_0040,
+            hwnd: std::ptr::null_mut(),
+            verb: verb.as_ptr(),
+            file: file.as_ptr(),
+            parameters: params.as_ptr(),
+            directory: directory.as_ptr(),
+            show: 1, // SW_SHOWNORMAL
+            inst_app: std::ptr::null_mut(),
+            id_list: std::ptr::null_mut(),
+            class: std::ptr::null(),
+            class_key: std::ptr::null_mut(),
+            hot_key: 0,
+            icon: std::ptr::null_mut(),
+            process: std::ptr::null_mut(),
+        };
+        unsafe {
+            if ShellExecuteExW(&mut info) == 0 {
+                let code = GetLastError();
+                // ERROR_CANCELLED: consent was declined.
+                return if code == 1223 {
+                    Elevation::Declined
+                } else {
+                    Elevation::Failed(format!(
+                        "could not start elevated process (Windows error {code}); the target needs administrator rights"
+                    ))
+                };
+            }
+            if info.process.is_null() {
+                return Elevation::Failed(
+                    "elevated process may have started but returned no handle; outcome unknown"
+                        .to_string(),
+                );
+            }
+            WaitForSingleObject(info.process, u32::MAX);
+            let mut code: u32 = 1;
+            GetExitCodeProcess(info.process, &mut code);
+            CloseHandle(info.process);
+            Elevation::Ran(code)
+        }
     }
 
     #[repr(C)]
@@ -600,10 +959,170 @@ fn confirm(title: &str, text: &str) -> bool {
     }
 }
 
+/// Guard argument of the elevated copy: it never prompts
+/// for elevation again.
+const ELEVATED_ARG: &str = "--rustrar-sfx-elevated";
+/// Guard argument after a partial extraction failed with
+/// access denied: the elevated copy overwrites, so files the
+/// first attempt wrote partially are extracted whole before
+/// Setup runs.
+const ELEVATED_RETRY_ARG: &str = "--rustrar-sfx-elevated-retry";
+
+static SILENT_LEVEL: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+static SETUP_ATTEMPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn is_access_denied(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Split a Setup command into program and arguments,
+/// honoring double quotes around paths with spaces.
+fn setup_parts(setup: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for c in setup.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    parts.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn probe_dir(dir: &Path) -> io::Result<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(
+        ".rustrar-sfx-probe-{}-{nanos}",
+        std::process::id()
+    ));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    drop(file);
+    fs::remove_file(&probe)
+}
+
+/// Check the destination is writable before anything
+/// extracts: the nearest existing ancestor, every existing
+/// folder an entry lands in, and every existing file an
+/// overwrite would replace. A privileged destination (the
+/// Program Files case) is found here, while elevation can
+/// still rerun the whole install cleanly, instead of after
+/// a partial extraction.
+fn probe_writable(
+    dest: &Path,
+    entries: &[Entry],
+    overwrite: bool,
+) -> io::Result<()> {
+    let mut ancestor = dest;
+    while !ancestor.is_dir() {
+        match ancestor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => ancestor = parent,
+            _ => {
+                ancestor = Path::new(".");
+                break;
+            }
+        }
+    }
+    probe_dir(ancestor)?;
+    let mut probed: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    for entry in entries {
+        let Some(target) = safe_join(dest, &entry.name) else {
+            continue;
+        };
+        let mut dir = target.parent().map(|p| p.to_path_buf());
+        while let Some(d) = dir {
+            if d == dest || !d.starts_with(dest) {
+                break;
+            }
+            if d.is_dir() && probed.insert(d.clone()) {
+                probe_dir(&d)?;
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
+        if overwrite && target.is_file() {
+            // Opening for write without truncating tests the
+            // file itself without changing it.
+            fs::OpenOptions::new().write(true).open(&target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Elevate once for a denied destination and exit with the
+/// elevated copy's code, or return the error to report when
+/// elevation is unavailable, already used, or declined. A
+/// declined prompt under Silent=1 stays quiet: main reads
+/// the silent level and shows no error dialog for it.
+fn elevate_once(
+    exe: &Path,
+    guard: &str,
+    already: bool,
+    denied: io::Error,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if !already && !win::is_elevated() {
+            match win::relaunch_elevated(exe, guard) {
+                win::Elevation::Ran(code) => std::process::exit(code as i32),
+                win::Elevation::Declined => {
+                    return Err(bad(
+                        "elevation was declined; the target needs administrator rights",
+                    ));
+                }
+                win::Elevation::Failed(msg) => return Err(bad(&msg)),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, guard, already);
+    }
+    Err(denied)
+}
+
 fn run() -> io::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let elevated = args.iter().any(|a| a == ELEVATED_ARG);
+    let elevated_retry = args.iter().any(|a| a == ELEVATED_RETRY_ARG);
     let exe = env::current_exe()?;
     let (entries, comment, shift) = read_payload(&exe)?;
     let script = parse_script(&comment);
+    SILENT_LEVEL.store(script.silent, std::sync::atomic::Ordering::Relaxed);
+    // A malformed script fails before prompts or extraction,
+    // never after files are already written.
+    if let Some(setup) = &script.setup {
+        if setup_parts(&expand_vars(setup)).is_empty() {
+            return Err(bad("SFX Setup command is empty"));
+        }
+    }
+    if script.path.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(bad("SFX Path is empty"));
+    }
     let title = script
         .title
         .clone()
@@ -621,7 +1140,7 @@ fn run() -> io::Result<()> {
         }
         None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
-    let dest = if script.silent {
+    let dest = if script.silent() {
         if script.temp_mode {
             temp_dir()?
         } else {
@@ -683,11 +1202,50 @@ fn run() -> io::Result<()> {
             }
         }
     };
+    let mut overwrite = elevated_retry
+        || script.overwrite.as_deref() == Some("overwrite");
+    // Overwrite=ask (the default) asks once when existing
+    // files are in the way; a silent run cannot ask and
+    // keeps the existing files, saying so in the skip count.
+    if !overwrite
+        && script.overwrite.as_deref() != Some("skip")
+        && !script.silent()
+        && entries.iter().any(|entry| {
+            !entry.name.ends_with('/')
+                && safe_join(&dest, &entry.name)
+                    .is_some_and(|target| target.exists())
+        })
+    {
+        overwrite = confirm(
+            &title,
+            "Some destination files already exist. Overwrite them?",
+        );
+    }
+    // A denied destination elevates before anything is
+    // written, so the elevated copy is the only run that
+    // extracts or runs Setup. TempMode extracts to a fresh
+    // temp folder, which needs no probe.
+    if !script.temp_mode {
+        if let Err(e) = probe_writable(&dest, &entries, overwrite) {
+            if is_access_denied(&e) {
+                return elevate_once(
+                    &exe,
+                    ELEVATED_ARG,
+                    elevated || elevated_retry,
+                    e,
+                );
+            }
+            return Err(e);
+        }
+    }
     fs::create_dir_all(&dest)?;
-    let overwrite = script.overwrite.as_deref() == Some("overwrite");
     let result = (|| -> io::Result<()> {
-        let skipped = extract(&exe, &entries, shift, &dest, overwrite)?;
-        if skipped > 0 && !script.silent {
+        // Silent=1 shows nothing; Silent=2 and a normal run
+        // show extraction progress.
+        let progress = !script.fully_silent();
+        let skipped =
+            extract(&exe, &entries, shift, &dest, overwrite, progress)?;
+        if skipped > 0 && progress {
             let msg = format!(
                 "{skipped} existing file(s) were kept (overwrite mode is not \"overwrite\")."
             );
@@ -698,10 +1256,12 @@ fn run() -> io::Result<()> {
         }
         if let Some(setup) = &script.setup {
             let setup = expand_vars(setup);
-            let mut parts = setup.split_whitespace();
-            let program = parts.next().unwrap_or_default();
-            if program.is_empty() {
+            let parts = setup_parts(&setup);
+            let Some((program, args)) = parts.split_first() else {
                 return Err(bad("SFX Setup command is empty"));
+            };
+            if progress {
+                println!("Running setup: {setup}");
             }
             let in_dest = dest.join(program);
             let program_path = if in_dest.is_file() {
@@ -709,8 +1269,10 @@ fn run() -> io::Result<()> {
             } else {
                 PathBuf::from(program)
             };
+            SETUP_ATTEMPTED
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let status = std::process::Command::new(&program_path)
-                .args(parts)
+                .args(args)
                 .current_dir(&dest)
                 .status()
                 .map_err(|e| bad(&format!("SFX Setup {setup}: {e}")))?;
@@ -720,21 +1282,53 @@ fn run() -> io::Result<()> {
                 )));
             }
         }
+        if progress {
+            println!("Extracted to {}", dest.display());
+        }
         Ok(())
     })();
     if script.temp_mode {
         let _ = fs::remove_dir_all(&dest);
     }
-    result
+    // A denied extraction may rerun elevated once, because
+    // Setup has not run yet. Once Setup has been attempted
+    // there is no rerun: Setup runs at most once, and only
+    // after a successful extraction.
+    if let Err(e) = result {
+        if is_access_denied(&e)
+            && !SETUP_ATTEMPTED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return elevate_once(
+                &exe,
+                ELEVATED_RETRY_ARG,
+                elevated || elevated_retry,
+                e,
+            );
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn main() {
     if let Err(e) = run() {
-        #[cfg(windows)]
-        win::error("RustRAR SFX", &e.to_string());
-        #[cfg(not(windows))]
-        eprintln!("SFX error: {e}");
-        std::process::exit(1);
+        let msg = e.to_string();
+        // Cancelling a prompt is not an error to report, and
+        // Silent=1 reports nothing at all: the exit code is
+        // the message. Silent=2 and normal runs show it.
+        let quiet = msg == "cancelled"
+            || SILENT_LEVEL.load(std::sync::atomic::Ordering::Relaxed) == 1;
+        if !quiet {
+            #[cfg(windows)]
+            win::error("RustRAR SFX", &msg);
+            #[cfg(not(windows))]
+            eprintln!("SFX error: {e}");
+        }
+        std::process::exit(if msg.starts_with("elevation was declined") {
+            5
+        } else {
+            1
+        });
     }
 }
 
@@ -758,19 +1352,186 @@ mod tests {
         assert_eq!(s.temp_question.as_deref(), Some("Install?"));
         let s = parse_script("Text={braced\nblock}\nSilent=1\n");
         assert_eq!(s.text.as_deref(), Some("braced\nblock"));
-        assert!(s.silent);
+        assert_eq!(s.silent, 1);
         // Braces outside Text/License are plain values and
         // never swallow the commands after them.
         let s = parse_script(
             "Title={App\nSetup=run {now\nSilent=1\nPath=C:\\app\n",
         );
-        assert_eq!(s.title.as_deref(), Some("App"));
+        assert_eq!(s.title.as_deref(), Some("{App"));
         assert_eq!(s.setup.as_deref(), Some("run {now"));
-        assert!(s.silent);
+        assert_eq!(s.silent, 1);
         assert_eq!(s.path.as_deref(), Some("C:\\app"));
         let s = parse_script("Text=plain {text\nSetup=setup.exe\n");
         assert_eq!(s.text.as_deref(), Some("plain {text"));
         assert_eq!(s.setup.as_deref(), Some("setup.exe"));
+    }
+
+    #[test]
+    fn silent_only_explicit_values_suppress_prompts() {
+        for (value, level) in [
+            ("1", 1),
+            ("2", 2),
+            ("true", 1),
+            ("TRUE", 1),
+            ("0", 0),
+            ("false", 0),
+            ("yes", 0),
+            ("garbage", 0),
+            ("", 0),
+            ("01", 0),
+            ("1junk", 0),
+            ("-1", 0),
+            ("3", 0),
+        ] {
+            let s = parse_script(&format!("Silent={value}\nSetup=setup.exe\n"));
+            assert_eq!(s.silent, level, "Silent={value}");
+            assert_eq!(s.silent(), level > 0, "Silent={value}");
+            assert_eq!(s.fully_silent(), level == 1, "Silent={value}");
+        }
+        // A later explicit value wins over an earlier one,
+        // in both directions.
+        assert_eq!(parse_script("Silent=1\nSilent=false\n").silent, 0);
+        assert_eq!(parse_script("Silent=false\nSilent=2\n").silent, 2);
+        // Unknown overwrite modes are ignored, never guessed.
+        assert_eq!(parse_script("Overwrite=garbage\n").overwrite, None);
+        assert_eq!(
+            parse_script("Overwrite=2\n").overwrite.as_deref(),
+            Some("skip")
+        );
+        // The TempMode title is the tail after the last comma.
+        let s = parse_script("TempMode=Install, really?,Setup title\n");
+        assert_eq!(s.temp_question.as_deref(), Some("Install, really?"));
+        assert_eq!(s.temp_title.as_deref(), Some("Setup title"));
+    }
+
+    #[test]
+    fn brace_content_round_trips_without_injection() {
+        // Nested balanced braces are content, and the text
+        // after the matching brace is not lost.
+        let s = parse_script(
+            "Text={use {curly} braces\nsecond } line}\nSetup=setup.exe\n",
+        );
+        assert_eq!(
+            s.text.as_deref(),
+            Some("use {curly} braces\nsecond } line")
+        );
+        assert_eq!(s.setup.as_deref(), Some("setup.exe"));
+        let s = parse_script("License=EULA{terms {a} more}\nSilent=1\n");
+        assert_eq!(s.license.as_deref(), Some("terms {a} more"));
+        assert_eq!(s.silent, 1);
+        // Lines inside a brace block are never commands,
+        // even when they look like them.
+        let s = parse_script(
+            "License=EULA{\nterms\nSilent=1\nSetup=evil.exe\n}\nPath=C:\\app\n",
+        );
+        assert_eq!(
+            s.license.as_deref(),
+            Some("terms\nSilent=1\nSetup=evil.exe")
+        );
+        assert_eq!(s.silent, 0);
+        assert_eq!(s.setup, None);
+        assert_eq!(s.path.as_deref(), Some("C:\\app"));
+        // An unterminated block consumes the rest as content.
+        let s = parse_script("Text={hello\nSilent=1\nSetup=evil.exe\n");
+        assert_eq!(s.silent, 0);
+        assert_eq!(s.setup, None);
+        // Plain values keep braces and literal backslashes.
+        let s = parse_script("Text=a } b \\\\n c\\nd\n");
+        assert_eq!(s.text.as_deref(), Some("a } b \\n c\nd"));
+        // Quoted Setup paths with spaces stay one program.
+        assert_eq!(
+            setup_parts("\"C:\\Program Files\\app.exe\" /quiet \"a b\""),
+            ["C:\\Program Files\\app.exe", "/quiet", "a b"]
+        );
+    }
+
+    fn zip_sfx(comment: &str, total: u16, junk: &[u8]) -> Vec<u8> {
+        let name = b"a.txt";
+        let data = b"hello";
+        let mut crc = Crc32::new();
+        crc.update(data);
+        let crc = crc.finish();
+        let mut out = b"MZ-stub".to_vec();
+        let local_off = 0u32;
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        let cd_off = (out.len() - 7) as u32;
+        out.extend_from_slice(b"PK\x01\x02");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&local_off.to_le_bytes());
+        out.extend_from_slice(name);
+        let cd_size = (out.len() - 7) as u32 - cd_off;
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(comment.as_bytes());
+        out.extend_from_slice(junk);
+        out
+    }
+
+    #[test]
+    fn damaged_footer_fails_closed() {
+        let dir = env::temp_dir().join(format!(
+            "rustrar-sfx-footer-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        // Intact payload parses with its script.
+        fs::write(&exe, zip_sfx("Silent=1\nSetup=setup.exe\n", 1, b""))
+            .unwrap();
+        let (entries, comment, _) = read_payload(&exe).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(parse_script(&comment).silent, 1);
+        // Junk after the footer, a count that hides an entry,
+        // and a count that invents one all refuse.
+        for bytes in [
+            zip_sfx("Setup=setup.exe\n", 1, b"junk"),
+            zip_sfx("Setup=setup.exe\n", 0, b""),
+            zip_sfx("Setup=setup.exe\n", 2, b""),
+        ] {
+            fs::write(&exe, &bytes).unwrap();
+            assert!(read_payload(&exe).is_err());
+        }
+        // A flipped central-directory size refuses too.
+        let mut bytes = zip_sfx("Setup=setup.exe\n", 1, b"");
+        let eocd = bytes.len() - 22 - "Setup=setup.exe\n".len();
+        bytes[eocd + 12] ^= 0xff;
+        fs::write(&exe, &bytes).unwrap();
+        assert!(read_payload(&exe).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -418,13 +418,30 @@ pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
     }
 }
 
-/// True while a silent SFX stub is running, so an elevation
-/// failure stays quiet instead of printing a message.
-static SFX_SILENT: std::sync::atomic::AtomicBool =
+/// Silent level of the SFX stub running in this process:
+/// 1 hides every message (an elevation failure stays quiet
+/// instead of printing), 2 hides only the start prompts and
+/// still shows progress and errors.
+static SFX_SILENT_LEVEL: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+/// True when this process is running as an SFX stub, so a
+/// cancelled prompt reports nothing instead of an error.
+static SFX_STUB_RAN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 fn sfx_silent() -> bool {
-    SFX_SILENT.load(std::sync::atomic::Ordering::Relaxed)
+    SFX_SILENT_LEVEL.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
+/// True once the SFX Setup program has been started. A
+/// post-error elevation rerun after that point would run
+/// Setup a second time, so it never happens: Setup runs at
+/// most once, and only after a successful extraction.
+static SFX_SETUP_ATTEMPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn sfx_setup_attempted() -> bool {
+    SFX_SETUP_ATTEMPTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// True when an elevation launch error means the consent
@@ -542,6 +559,7 @@ pub fn gui_should_offer_elevation(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     should_elevate(
         access_denied_message(msg)
+            && !sfx_setup_attempted()
             && !m.contains("read-only")
             && !m.contains("readonly"),
         is_elevated(),
@@ -1378,6 +1396,7 @@ fn post_error_elevation(
 ) -> bool {
     elevation_applies(args)
         && !stdin_fed
+        && !sfx_setup_attempted()
         && should_elevate(denied, elevated, already_retried)
         && match elevation_probe(args) {
             ElevationProbe::Denied => true,
@@ -1687,6 +1706,25 @@ fn main() -> ExitCode {
     let ini_switches = ini_default_switches(&args);
     let mut elev_args = ini_switches.clone();
     elev_args.extend(args.iter().cloned());
+    // An SFX stub run (no arguments, payload appended) reads
+    // its script's silent level before the elevation probe,
+    // so a declined prompt under Silent=1 stays quiet
+    // instead of printing an error the script suppressed.
+    if elev_args.is_empty() {
+        if let Ok(exe) = env::current_exe() {
+            if zip_offset(&exe).is_some_and(|o| o > 0)
+                || rar_offset(&exe).is_some_and(|o| o > 0)
+            {
+                let opts = SfxOptions::parse(&sfx_script_comment(&exe));
+                SFX_SILENT_LEVEL.store(
+                    opts.silent_level,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                SFX_STUB_RAN
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
     // -ibck in switch position only (a literal operand after
     // -- stays), decided on the effective ini-plus-argv
     // sequence, and never under the dry seam: a background
@@ -1759,6 +1797,11 @@ fn main() -> ExitCode {
     });
     if elevation_applies(&elev_args)
         && !gui_dialog_action
+        // An SFX stub's destination comes from its script,
+        // not the working folder: the stub probes that
+        // destination itself and the post-error prompt
+        // below covers a denied one, exactly once.
+        && !SFX_STUB_RAN.load(std::sync::atomic::Ordering::Relaxed)
         && !elev_guard
         && (!is_elevated() || dry)
         && !elevation_source_missing(&elev_args)
@@ -1825,7 +1868,12 @@ fn main() -> ExitCode {
     }
     if let Err(e) = &result {
         // -ierr = messages to stderr (original). Email is -ieml.
-        if env::var("RUSTAR_IERR_STDERR").is_ok() {
+        // Silent=1 and a cancelled SFX prompt report nothing:
+        // the exit code is the message.
+        let sfx_quiet = sfx_silent()
+            || (SFX_STUB_RAN.load(std::sync::atomic::Ordering::Relaxed)
+                && e.to_string() == "cancelled");
+        if env::var("RUSTAR_IERR_STDERR").is_ok() && !sfx_quiet {
             eprintln!("rustrar: {e}");
         }
     }
@@ -1842,7 +1890,10 @@ fn main() -> ExitCode {
         Ok(()) if warning_emitted() => ExitCode::from(1),
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            if !env::var("RUSTAR_IERR_STDERR").is_ok() {
+            let sfx_quiet = sfx_silent()
+                || (SFX_STUB_RAN.load(std::sync::atomic::Ordering::Relaxed)
+                    && e.to_string() == "cancelled");
+            if !env::var("RUSTAR_IERR_STDERR").is_ok() && !sfx_quiet {
                 eprintln!("rustrar: {e}");
             }
             ExitCode::from(exit_code_for(&e))
@@ -17120,6 +17171,10 @@ struct SfxOptions {
     path: Option<String>,
     setup: Option<String>,
     silent: bool,
+    /// 0 = prompts and progress, 1 = no prompts or messages,
+    /// 2 = no start prompts, progress messages still shown.
+    /// `silent` is the prompt-suppression view of the level.
+    silent_level: u8,
     overwrite: Option<String>,
     temp_mode: bool,
     temp_question: Option<String>,
@@ -17191,6 +17246,139 @@ fn sfx_shortcut_line(s: &SfxShortcut) -> String {
     format!("Shortcut={}", parts.join(","))
 }
 
+/// The one Silent value grammar both stubs share: only an
+/// explicit 1, 2, or true suppresses prompts. Anything else
+/// (0, false, yes, garbage, empty) prompts like a normal
+/// archive, so a damaged or foreign script can never turn
+/// into a silent install by accident.
+fn sfx_silent_level(value: &str) -> u8 {
+    match value.trim() {
+        "1" => 1,
+        "2" => 2,
+        v if v.eq_ignore_ascii_case("true") => 1,
+        _ => 0,
+    }
+}
+
+/// Plain Text/License values carry line breaks as \n and a
+/// literal backslash as \\; every other backslash is plain
+/// text. Braces in a plain value are plain text too.
+fn unescape_sfx_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn escape_sfx_text(value: &str) -> String {
+    value
+        .replace('\r', "")
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+}
+
+/// Read one brace block starting at the first '{' in `value`,
+/// consuming following lines until the matching '}'. Nested
+/// balanced braces are content, not the end of the block, so
+/// brace text round-trips and lines inside the block can
+/// never be read as script commands. An unterminated block
+/// consumes the rest of the script the same way. Returns
+/// (head before '{', content, remainder after the matching
+/// '}' on its line).
+fn read_sfx_brace_block<'a>(
+    value: &str,
+    lines: &mut impl Iterator<Item = &'a str>,
+) -> (String, String, String) {
+    let open = value.find('{').unwrap_or(value.len());
+    let head = value[..open].to_string();
+    let mut content = String::new();
+    let mut depth = 1usize;
+    let mut rest = &value[open + 1..];
+    loop {
+        for (i, c) in rest.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        content.push_str(&rest[..i]);
+                        let remainder = rest[i + 1..].trim().to_string();
+                        // The framing line breaks of the
+                        // multi-line form are not content.
+                        let unframed =
+                            content.strip_prefix('\n').unwrap_or(&content);
+                        let content = unframed
+                            .strip_suffix('\n')
+                            .unwrap_or(unframed)
+                            .to_string();
+                        return (head, content, remainder);
+                    }
+                }
+                _ => {}
+            }
+        }
+        content.push_str(rest);
+        match lines.next() {
+            Some(next) => {
+                content.push('\n');
+                rest = next;
+            }
+            None => {
+                let content = content
+                    .strip_prefix('\n')
+                    .unwrap_or(&content)
+                    .to_string();
+                return (head, content, String::new());
+            }
+        }
+    }
+}
+
+/// Split a Setup command into program and arguments,
+/// honoring double quotes around paths with spaces.
+fn sfx_setup_parts(setup: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for c in setup.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    parts.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        parts.push(cur);
+    }
+    parts
+}
+
 impl SfxOptions {
     fn any(&self) -> bool {
         self.title.is_some()
@@ -17213,6 +17401,9 @@ impl SfxOptions {
                     .collect()
             })
             .unwrap_or_default();
+        let silent_level = env::var("RUSTAR_SFX_SILENT")
+            .map(|v| sfx_silent_level(&v))
+            .unwrap_or(0);
         SfxOptions {
             title: get("RUSTAR_SFX_TITLE"),
             text: get("RUSTAR_SFX_TEXT"),
@@ -17220,7 +17411,8 @@ impl SfxOptions {
             license: get("RUSTAR_SFX_LICENSE"),
             path: get("RUSTAR_SFX_PATH"),
             setup: get("RUSTAR_SFX_SETUP"),
-            silent: env::var("RUSTAR_SFX_SILENT").is_ok_and(|v| v == "1"),
+            silent: silent_level > 0,
+            silent_level,
             overwrite: get("RUSTAR_SFX_OVERWRITE"),
             temp_mode: env::var("RUSTAR_SFX_TEMPMODE").is_ok_and(|v| v == "1"),
             temp_question: get("RUSTAR_SFX_TEMP_QUESTION"),
@@ -17256,7 +17448,13 @@ impl SfxOptions {
             ("RUSTAR_SFX_SETUP", self.setup.clone()),
             (
                 "RUSTAR_SFX_SILENT",
-                if self.silent { Some("1".into()) } else { None },
+                if self.silent_level > 0 {
+                    Some(self.silent_level.to_string())
+                } else if self.silent {
+                    Some("1".into())
+                } else {
+                    None
+                },
             ),
             ("RUSTAR_SFX_OVERWRITE", self.overwrite.clone()),
             ("RUSTAR_SFX_LICENSE", self.license.clone()),
@@ -17277,19 +17475,21 @@ impl SfxOptions {
             lines.push(format!("Title={}", v.replace(['\n', '\r'], " ")));
         }
         if let Some(v) = &self.text {
-            lines.push(format!("Text={}", v.replace('\r', "").replace('\n', "\\n")));
+            lines.push(format!("Text={}", escape_sfx_text(v)));
         }
         if let Some(v) = &self.license {
-            // Classic brace block; a lone } line ends it, so the
-            // license text itself must not contain one.
+            // Classic brace block. The text is emitted
+            // verbatim between the braces; generation through
+            // the environment refuses a '}' in it, because
+            // other readers end the block at the first one.
             let title = self
                 .license_title
                 .as_deref()
                 .unwrap_or("License")
                 .replace(['\n', '\r', '{', '}'], " ");
             lines.push(format!("License={title}{{"));
-            for l in v.replace('\r', "").lines() {
-                lines.push(if l.trim() == "}" { " }".to_string() } else { l.to_string() });
+            for l in v.replace('\r', "").split('\n') {
+                lines.push(l.to_string());
             }
             lines.push("}".to_string());
         }
@@ -17299,7 +17499,9 @@ impl SfxOptions {
         if let Some(v) = &self.setup {
             lines.push(format!("Setup={}", v.replace(['\n', '\r'], " ")));
         }
-        if self.silent {
+        if self.silent_level > 0 {
+            lines.push(format!("Silent={}", self.silent_level));
+        } else if self.silent {
             lines.push("Silent=1".to_string());
         }
         if let Some(v) = &self.overwrite {
@@ -17328,8 +17530,22 @@ impl SfxOptions {
     }
     fn parse(comment: &str) -> SfxOptions {
         let mut opts = SfxOptions::default();
-        let mut lines = comment.lines().peekable();
-        while let Some(raw) = lines.next() {
+        let mut lines = comment.lines();
+        // A remainder after a brace block is its own script line.
+        let mut queued: std::collections::VecDeque<String> =
+            std::collections::VecDeque::new();
+        loop {
+            let owned;
+            let raw = match queued.pop_front() {
+                Some(line) => {
+                    owned = line;
+                    &owned
+                }
+                None => match lines.next() {
+                    Some(line) => line,
+                    None => break,
+                },
+            };
             let line = raw.trim();
             if line.eq_ignore_ascii_case("TempMode") {
                 opts.temp_mode = true;
@@ -17338,63 +17554,46 @@ impl SfxOptions {
             let Some((key, value)) = line.split_once('=') else { continue };
             let key = key.trim();
             let value = value.trim().to_string();
-            // Brace blocks: License=<title>{ ... } and Text={ ... },
-            // the block may start on the same line and ends at a
-            // lone } (or a trailing } on the last text line). A
-            // brace later in a plain Text value is dialog text,
-            // not a block opener that swallows following commands.
+            // Brace blocks: License=<title>{ ... } and
+            // Text={ ... }, ending at the matching brace. A
+            // brace later in a plain Text value is dialog
+            // text, not a block opener that swallows the
+            // following commands.
             if (key.eq_ignore_ascii_case("License") && value.contains('{'))
                 || (key.eq_ignore_ascii_case("Text") && value.starts_with('{'))
             {
-                let (head, rest) = value.split_once('{').unwrap();
-                let mut body: Vec<String> = Vec::new();
-                let mut rest = rest.trim().to_string();
-                loop {
-                    if let Some(stripped) = rest.strip_suffix('}') {
-                        let stripped = stripped.trim_end();
-                        if !stripped.is_empty() {
-                            body.push(stripped.to_string());
-                        }
-                        break;
-                    }
-                    if !rest.is_empty() || !body.is_empty() {
-                        body.push(rest.clone());
-                    }
-                    match lines.next() {
-                        Some(next) => rest = next.trim_end().to_string(),
-                        None => break,
-                    }
-                    if rest.trim() == "}" {
-                        break;
-                    }
-                }
-                let text = body.join("\n").trim().to_string();
+                let (head, content, remainder) =
+                    read_sfx_brace_block(&value, &mut lines);
                 if key.eq_ignore_ascii_case("License") {
                     let head = head.trim();
                     if !head.is_empty() {
                         opts.license_title = Some(head.to_string());
                     }
-                    opts.license = Some(text);
+                    opts.license = Some(content);
                 } else {
-                    opts.text = Some(text);
+                    opts.text = Some(content);
+                }
+                if !remainder.is_empty() {
+                    queued.push_back(remainder);
                 }
                 continue;
             }
             match key {
                 _ if key.eq_ignore_ascii_case("Title") => opts.title = Some(value),
                 _ if key.eq_ignore_ascii_case("Text") => {
-                    opts.text = Some(value.replace("\\n", "\n"))
+                    opts.text = Some(unescape_sfx_text(&value))
                 }
                 _ if key.eq_ignore_ascii_case("License") => {
-                    opts.license = Some(value.replace("\\n", "\n"))
+                    opts.license = Some(unescape_sfx_text(&value))
                 }
                 _ if key.eq_ignore_ascii_case("Path") => opts.path = Some(value),
                 _ if key.eq_ignore_ascii_case("Setup") => opts.setup = Some(value),
                 _ if key.eq_ignore_ascii_case("Silent") => {
-                    // Classic: 1 hides dialog+progress, 2 hides the
-                    // start dialog only. Both skip our prompts.
-                    opts.silent = matches!(value.as_str(), "1" | "2")
-                        || value.eq_ignore_ascii_case("true")
+                    // Classic: 1 hides dialog and progress, 2
+                    // hides the start dialog only. Both skip
+                    // our prompts; only 1 hides messages.
+                    opts.silent_level = sfx_silent_level(&value);
+                    opts.silent = opts.silent_level > 0;
                 }
                 _ if key.eq_ignore_ascii_case("Overwrite") => {
                     // Classic numeric form: 0 ask, 1 overwrite, 2 skip.
@@ -17443,26 +17642,42 @@ fn strip_sfx_script(comment: &str) -> Vec<String> {
         "Shortcut=", "Icon=", "TempMode",
     ];
     let mut kept = Vec::new();
-    let mut in_brace = false;
-    for raw in comment.lines() {
-        let l = raw.trim();
-        if in_brace {
-            if l == "}" || l.ends_with('}') {
-                in_brace = false;
+    let mut lines = comment.lines();
+    let mut queued: std::collections::VecDeque<String> =
+        std::collections::VecDeque::new();
+    loop {
+        let owned;
+        let raw = match queued.pop_front() {
+            Some(line) => {
+                owned = line;
+                &owned
             }
-            continue;
-        }
+            None => match lines.next() {
+                Some(line) => line,
+                None => break,
+            },
+        };
+        let l = raw.trim();
         let is_script = l == ";RustRAR SFX script"
             || KEYS.iter().any(|k| {
                 l.len() >= k.len() && l[..k.len()].eq_ignore_ascii_case(k)
             });
         if is_script {
-            if (l.to_lowercase().starts_with("license=")
-                || l.to_lowercase().starts_with("text="))
-                && l.contains('{')
-                && !l.trim_end().ends_with('}')
-            {
-                in_brace = true;
+            // A brace block body is dropped whole, by brace
+            // depth, so a nested closing brace in the text
+            // cannot end the drop early and leak the rest of
+            // the license into the kept comment. A remainder
+            // after the matching brace is comment text again.
+            let lower = l.to_lowercase();
+            let brace_block = (lower.starts_with("text=")
+                && l[5..].trim_start().starts_with('{'))
+                || (lower.starts_with("license=") && l.contains('{'));
+            if brace_block {
+                let value = l.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+                let (_, _, remainder) = read_sfx_brace_block(value, &mut lines);
+                if !remainder.is_empty() {
+                    queued.push_back(remainder);
+                }
             }
             continue;
         }
@@ -17528,7 +17743,7 @@ fn is_rar4_file(path: &Path) -> bool {
 
 /// Raw existing archive comment bytes for SFX script merging:
 /// ZIP EOCD comment, or RAR5 CMT bytes. None when there is
-/// no comment (or a RAR4 payload, whose script is skipped).
+/// no comment (RAR4 script options refuse before merging).
 fn existing_comment_bytes(path: &Path, format: Format) -> io::Result<Option<Vec<u8>>> {
     match format {
         Format::Zip => Ok(parse_zip_eocd(path).map(|eocd| eocd.comment)),
@@ -17695,15 +17910,17 @@ fn apply_sfx_options(payload: &Path) -> io::Result<()> {
             set_zip_comment(payload, &lines.join("\n"))
         }
         Format::Rar => {
-            // RAR4 has no CMT service header we can write: the
-            // payload converts without a script, said out loud
-            // instead of failing the whole conversion.
+            // Script options cannot be stored in a RAR4
+            // payload. Converting without them would silently
+            // drop the requested title, license, silent mode,
+            // and Setup command, so the conversion refuses
+            // and the archive stays byte-identical. An
+            // existing RAR4 comment script needs no options
+            // and is honored by the stub as stored.
             if is_rar4_file(payload) {
-                eprintln!(
-                    "warning: SFX script options cannot be stored in a RAR4 payload; \
-                     converting without them"
-                );
-                return Ok(());
+                return Err(bad(
+                    "SFX script options cannot be stored in a RAR4 payload; convert to RAR5 first, or convert without script options",
+                ));
             }
             let existing = existing_comment_bytes(payload, Format::Rar)?;
             sfx_script_preflight(false, existing.as_deref(), None, false)?;
@@ -17832,6 +18049,254 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
     }
 }
 
+/// End of a RAR payload by strict block walk: every header
+/// CRC must match and blocks must tile the payload exactly
+/// up to `limit` (the end block, or a block boundary there
+/// for the no-end-block form). Header-encrypted payloads
+/// cannot be walked without the password and return None.
+fn rar_payload_end(
+    path: &Path,
+    offset: u64,
+    limit: u64,
+) -> io::Result<Option<u64>> {
+    let damaged = || {
+        bad("SFX archive is damaged (payload footer); refusing to extract")
+    };
+    let mut file = File::open(path)?;
+    let mut sig = [0u8; 8];
+    read_exact_at(&mut file, offset, &mut sig).map_err(|_| damaged())?;
+    if &sig == b"Rar!\x1a\x07\x01\x00" {
+        let mut pos = offset + 8;
+        let mut seen_block = false;
+        while pos < limit {
+            seen_block = true;
+            let mut prefix = [0u8; 14];
+            let want = ((limit - pos).min(14)) as usize;
+            if want < 6 {
+                return Err(damaged());
+            }
+            read_exact_at(&mut file, pos, &mut prefix[..want])
+                .map_err(|_| damaged())?;
+            let stored_crc = u32le(&prefix, 0);
+            let mut p = 4usize;
+            let hsize = read_vint(&prefix[..want], &mut p)
+                .ok_or_else(damaged)?;
+            if hsize == 0 || hsize > 1024 * 1024 {
+                return Err(damaged());
+            }
+            let header_start = pos + p as u64;
+            let header_end = header_start
+                .checked_add(hsize)
+                .filter(|end| *end <= limit)
+                .ok_or_else(damaged)?;
+            let mut header = vec![0u8; hsize as usize];
+            read_exact_at(&mut file, header_start, &mut header)
+                .map_err(|_| damaged())?;
+            let mut crc_data = prefix[4..p].to_vec();
+            crc_data.extend_from_slice(&header);
+            if crc32(&crc_data) != stored_crc {
+                return Err(damaged());
+            }
+            let mut hp = 0usize;
+            let htype = read_vint(&header, &mut hp).ok_or_else(damaged)?;
+            let hflags = read_vint(&header, &mut hp).ok_or_else(damaged)?;
+            if htype == 4 {
+                // Encryption header: the rest cannot be
+                // walked in the clear.
+                return Ok(None);
+            }
+            if hflags & 0x0001 != 0 {
+                read_vint(&header, &mut hp).ok_or_else(damaged)?;
+            }
+            let data_size = if hflags & 0x0002 != 0 {
+                read_vint(&header, &mut hp).ok_or_else(damaged)?
+            } else {
+                0
+            };
+            let end = header_end
+                .checked_add(data_size)
+                .filter(|end| *end <= limit)
+                .ok_or_else(damaged)?;
+            if htype == 5 {
+                return Ok(Some(end));
+            }
+            if end <= pos {
+                return Err(damaged());
+            }
+            pos = end;
+        }
+        if seen_block && pos == limit {
+            return Ok(Some(limit));
+        }
+        return Err(damaged());
+    }
+    if &sig[..7] == b"Rar!\x1a\x07\x00" {
+        let mut pos = offset + 7;
+        let mut seen_block = false;
+        while pos < limit {
+            seen_block = true;
+            if pos + 7 > limit {
+                return Err(damaged());
+            }
+            let mut head = [0u8; 7];
+            read_exact_at(&mut file, pos, &mut head)
+                .map_err(|_| damaged())?;
+            let btype = head[2];
+            let flags = u16::from_le_bytes([head[3], head[4]]);
+            let hsize = u16::from_le_bytes([head[5], head[6]]) as u64;
+            if hsize < 7 || pos + hsize > limit {
+                return Err(damaged());
+            }
+            let mut header = vec![0u8; hsize as usize];
+            read_exact_at(&mut file, pos, &mut header)
+                .map_err(|_| damaged())?;
+            let stored_crc = u16::from_le_bytes([head[0], head[1]]);
+            if (crc32(&header[2..]) & 0xffff) as u16 != stored_crc {
+                return Err(damaged());
+            }
+            if btype == 0x73 && flags & 0x0080 != 0 {
+                // Header-encrypted: following headers are
+                // ciphertext, not walkable blocks.
+                return Ok(None);
+            }
+            let add_size = if flags & 0x8000 != 0 {
+                if hsize < 11 {
+                    return Err(damaged());
+                }
+                u32le(&header, 7) as u64
+            } else {
+                0
+            };
+            let end = pos
+                .checked_add(hsize)
+                .and_then(|n| n.checked_add(add_size))
+                .filter(|end| *end <= limit)
+                .ok_or_else(damaged)?;
+            if btype == 0x7b {
+                return Ok(Some(end));
+            }
+            if end <= pos {
+                return Err(damaged());
+            }
+            pos = end;
+        }
+        if seen_block && pos == limit {
+            return Ok(Some(limit));
+        }
+        return Err(damaged());
+    }
+    Err(damaged())
+}
+
+/// The payload must end exactly where the file ends, or
+/// exactly where a trailer stack begins. Junk after the
+/// payload, or a trailer footer damaged so its stack no
+/// longer parses, is unverified data between the payload
+/// and Setup: refuse instead of extracting past it. The
+/// trailer stacks themselves are verified by the caller.
+fn verify_sfx_payload_end(exe: &Path, file_len: u64) -> io::Result<()> {
+    let damaged = || {
+        bad("SFX archive is damaged (payload footer); refusing to extract")
+    };
+    // Innermost end of each trailer stack, when one parses.
+    let mut limit = file_len;
+    if let Some(layer) = trailer_layers(exe).last() {
+        limit = limit.min(layer.orig_len());
+    }
+    let payload_trailer = sfx_payload_trailer_layers(exe)
+        .filter(|(_, layers)| !layers.is_empty());
+    if let Some((offset, layers)) = &payload_trailer {
+        if let Some(layer) = layers.last() {
+            limit = limit.min(offset + layer.orig_len());
+        }
+    }
+    let zip_off = zip_offset(exe);
+    let rar_off = rar_offset(exe);
+    let zip_payload = match (zip_off, rar_off) {
+        (Some(_), None) => true,
+        (Some(z), Some(r)) => {
+            matches!(detect(exe), Ok(Format::Zip)) || z <= r
+        }
+        (None, _) => {
+            payload_trailer.is_some()
+                && zip_payload_offset_loose(exe).is_some()
+        }
+    };
+    if zip_payload {
+        // Central directory and local headers must agree
+        // before any prompt or extraction, not only once
+        // extraction reaches the damaged entry. With a
+        // payload trailer the end record is not at the end
+        // of the file, so the payload is checked on a
+        // private copy cut at the trailer boundary.
+        if parse_zip_eocd(exe).is_some() {
+            let eocd = parse_zip_eocd(exe).ok_or_else(damaged)?;
+            zip_cd_records(exe).map_err(|_| damaged())?;
+            if limit < 22 + eocd.comment.len() as u64 {
+                return Err(damaged());
+            }
+            let eocd_pos = limit - 22 - eocd.comment.len() as u64;
+            let mut sig = [0u8; 4];
+            let mut file = File::open(exe)?;
+            read_exact_at(&mut file, eocd_pos, &mut sig)
+                .map_err(|_| damaged())?;
+            let cd_end = eocd.offset + eocd.cd_off + eocd.cd_size;
+            if &sig != b"PK\x05\x06"
+                || cd_end > eocd_pos
+                || (cd_end != eocd_pos && !eocd.zip64_locator)
+            {
+                return Err(damaged());
+            }
+            return Ok(());
+        }
+        let Some((offset, _)) = payload_trailer else {
+            return Err(damaged());
+        };
+        if limit <= offset {
+            return Err(damaged());
+        }
+        let (payload_tmp, payload_file) = sibling_temp_file(exe)?;
+        let result = (|| -> io::Result<()> {
+            let mut writer = io::BufWriter::new(payload_file);
+            let mut src = File::open(exe)?;
+            copy_range(&mut src, offset, limit - offset, &mut writer)?;
+            writer.flush()?;
+            drop(writer);
+            let eocd = parse_zip_eocd(&payload_tmp).ok_or_else(damaged)?;
+            zip_cd_records(&payload_tmp).map_err(|_| damaged())?;
+            let payload_len = limit - offset;
+            if payload_len < 22 + eocd.comment.len() as u64
+                || eocd.offset != 0
+            {
+                return Err(damaged());
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_file(&payload_tmp);
+        return result;
+    }
+    let Some(offset) = rar_off else {
+        // An end record with bytes after it that no trailer
+        // stack accounts for is a damaged footer or junk,
+        // not a payload. (A RAR payload containing a ZIP
+        // entry reaches the block walk below instead: its
+        // embedded end record is entry data, not a footer.)
+        if zip_payload_offset_loose(exe).is_some() {
+            return Err(damaged());
+        }
+        return Err(bad("no SFX payload found in this file"));
+    };
+    match rar_payload_end(exe, offset, limit)? {
+        Some(end) if end == limit => Ok(()),
+        Some(_) => Err(damaged()),
+        // Header-encrypted: the walk cannot prove the end.
+        // A parsed trailer stack is still verified by the
+        // caller; with no stack, extraction's own header
+        // decryption and entry checksums are the guard.
+        None => Ok(()),
+    }
+}
+
 /// Verify an SFX payload's recovery record before extraction:
 /// a flipped payload byte must stop the stub (and especially
 /// its Setup program), not extract and execute damaged bytes
@@ -17839,6 +18304,7 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
 /// to verify; entry checksums still guard extraction itself.
 fn verify_sfx_recovery(exe: &Path) -> io::Result<()> {
     let file_len = fs::metadata(exe)?.len();
+    verify_sfx_payload_end(exe, file_len)?;
     // Trailers recorded against the plain payload are
     // invisible to the whole-file walk once a stub is
     // prepended. Verify them on a private payload copy,
@@ -17970,21 +18436,92 @@ fn verify_sfx_recovery(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Script comment of an SFX payload, wherever it sits: RAR
+/// CMT (RAR4 comment included), ZIP comment, or the ZIP
+/// comment in front of a payload trailer, where the end
+/// record is not at the end of the file.
+fn sfx_script_comment(exe: &Path) -> String {
+    let zip_comment = parse_zip_eocd(exe).map(|e| decode_raw_name(&e.comment));
+    if matches!(detect(exe), Ok(Format::Rar))
+        || (zip_comment.is_none() && rar_offset(exe).is_some())
+    {
+        if let Ok(Some(comment)) = rar_get_comment(exe) {
+            return comment;
+        }
+        if matches!(detect(exe), Ok(Format::Rar)) {
+            return String::new();
+        }
+    }
+    if let Some(comment) = zip_comment {
+        return comment;
+    }
+    // Payload trailer after the ZIP: the end record ends
+    // where the innermost trailer layer begins.
+    if let Some((offset, layers)) = sfx_payload_trailer_layers(exe) {
+        if let Some(layer) = layers.last() {
+            let limit = offset + layer.orig_len();
+            if let Ok(mut file) = File::open(exe) {
+                let tail_len = limit.min(65_557 + 22);
+                let mut tail = vec![0u8; tail_len as usize];
+                if file
+                    .seek(SeekFrom::Start(limit - tail_len))
+                    .and_then(|_| file.read_exact(&mut tail))
+                    .is_ok()
+                {
+                    for i in (0..tail.len().saturating_sub(21)).rev() {
+                        if &tail[i..i + 4] == b"PK\x05\x06"
+                            && i + 22 + u16le(&tail, i + 20) as usize
+                                == tail.len()
+                        {
+                            return decode_raw_name(&tail[i + 22..]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// Run this executable as an SFX stub: read the script from the
 /// payload comment (ZIP or RAR), show the license/dialog (GUI on
 /// Windows, console elsewhere; Silent= skips all prompts),
 /// extract to Path= (or cwd, or a temp folder in TempMode),
 /// create Shortcut= links, then run Setup= in the destination.
+/// Silent=1 shows no messages at all, Silent=2 skips the
+/// start prompts and still shows extraction progress.
 fn run_sfx_stub(exe: &Path) -> io::Result<()> {
-    let comment = match detect(exe) {
-        Ok(Format::Rar) => rar_get_comment(exe).ok().flatten().unwrap_or_default(),
-        _ => parse_zip_eocd(exe)
-            .map(|e| decode_raw_name(&e.comment))
-            .unwrap_or_default(),
-    };
-    let opts = SfxOptions::parse(&comment);
-    if opts.silent {
-        SFX_SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
+    let opts = SfxOptions::parse(&sfx_script_comment(exe));
+    SFX_SILENT_LEVEL.store(
+        opts.silent_level,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    SFX_STUB_RAN.store(true, std::sync::atomic::Ordering::Relaxed);
+    let prev_quiet = QUIET_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+    match opts.silent_level {
+        // No stdout progress, no warnings, no error text:
+        // the exit code is the message.
+        1 => QUIET_LEVEL.store(2, std::sync::atomic::Ordering::Relaxed),
+        // Progress messages show even if a default switch
+        // asked for quiet: the script level is explicit.
+        2 => QUIET_LEVEL.store(0, std::sync::atomic::Ordering::Relaxed),
+        _ => {}
+    }
+    let result = run_sfx_stub_inner(exe, &opts);
+    QUIET_LEVEL.store(prev_quiet, std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
+fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
+    // A malformed script fails before prompts or extraction,
+    // never after files are already written.
+    if let Some(setup) = &opts.setup {
+        if sfx_setup_parts(&expand_sfx_vars(setup)).is_empty() {
+            return Err(bad("SFX Setup command is empty"));
+        }
+    }
+    if opts.path.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(bad("SFX Path is empty"));
     }
     verify_sfx_recovery(exe)?;
     let default_dest = match &opts.path {
@@ -18044,16 +18581,89 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
             }
         }
     };
+    // A denied destination is found before anything is
+    // written, so the post-error elevation rerun is the only
+    // run that extracts or runs Setup. TempMode extracts to
+    // a fresh temp folder, which needs no probe.
+    if !opts.temp_mode {
+        let mut ancestor = dest.as_path();
+        while !ancestor.is_dir() {
+            match ancestor.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    ancestor = parent;
+                }
+                _ => {
+                    ancestor = Path::new(".");
+                    break;
+                }
+            }
+        }
+        if let Err(e) = probe_dir_writable(ancestor) {
+            if is_access_denied(&e) {
+                return Err(e);
+            }
+        }
+        // Existing folders an entry lands in, and existing
+        // files an overwrite would replace, are probed too:
+        // a denied subfolder found mid-extraction would
+        // leave a partial set behind.
+        if let Ok(infos) = list_entry_infos(exe) {
+            let mut probed: HashSet<PathBuf> = HashSet::new();
+            for info in &infos {
+                if info
+                    .name
+                    .split(['/', '\\'])
+                    .any(|part| part == ".." || part.contains(':'))
+                {
+                    continue;
+                }
+                let target = dest.join(info.name.replace('\\', "/"));
+                let mut dir = target.parent().map(|p| p.to_path_buf());
+                while let Some(d) = dir {
+                    if d == dest || !d.starts_with(&dest) {
+                        break;
+                    }
+                    if d.is_dir() && probed.insert(d.clone()) {
+                        if let Err(e) = probe_dir_writable(&d) {
+                            if is_access_denied(&e) {
+                                return Err(e);
+                            }
+                        }
+                    }
+                    dir = d.parent().map(|p| p.to_path_buf());
+                }
+                if opts.overwrite.as_deref() == Some("overwrite")
+                    && target.is_file()
+                {
+                    if let Err(e) =
+                        OpenOptions::new().write(true).open(&target)
+                    {
+                        if is_access_denied(&e) {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Overwrite mode maps onto the extraction overwrite switch;
     // "ask" keeps the default (existing files are skipped with a
-    // warning by resolve_target, never silently replaced).
-    match opts.overwrite.as_deref() {
-        Some("overwrite") => {
-            env::set_var("RUSTAR_FORCE", "1");
-            env::set_var("RUSTAR_OVERWRITE", "overwrite");
+    // warning by resolve_target, never silently replaced). An
+    // elevated rerun after a denied extraction overwrites, so
+    // a partial file from the first run is extracted whole
+    // before Setup instead of being kept as-is.
+    if env::var("RUSTAR_ELEVATED_RETRY").is_ok_and(|v| v == "1") {
+        env::set_var("RUSTAR_FORCE", "1");
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+    } else {
+        match opts.overwrite.as_deref() {
+            Some("overwrite") => {
+                env::set_var("RUSTAR_FORCE", "1");
+                env::set_var("RUSTAR_OVERWRITE", "overwrite");
+            }
+            Some("skip") => env::set_var("RUSTAR_OVERWRITE", "skip"),
+            _ => {}
         }
-        Some("skip") => env::set_var("RUSTAR_OVERWRITE", "skip"),
-        _ => {}
     }
     let result = (|| -> io::Result<()> {
         extract(exe, dest.clone(), true)?;
@@ -18066,20 +18676,21 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
         }
         if let Some(setup) = &opts.setup {
             let setup = expand_sfx_vars(setup);
-            if !opts.silent {
+            if opts.silent_level != 1 {
                 println!("Running setup: {setup}");
             }
-            let mut parts = setup.split_whitespace();
-            let program = parts.next().unwrap_or_default();
-            if program.is_empty() {
+            let parts = sfx_setup_parts(&setup);
+            let Some((program, args)) = parts.split_first() else {
                 return Err(bad("SFX Setup command is empty"));
-            }
+            };
             // A relative program name resolves inside the destination
             // first (the classic Setup=app.exe form).
             let in_dest = dest.join(program);
             let program_path = if in_dest.is_file() { in_dest } else { PathBuf::from(program) };
+            SFX_SETUP_ATTEMPTED
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let status = std::process::Command::new(&program_path)
-                .args(parts)
+                .args(args)
                 .current_dir(&dest)
                 .status()
                 .map_err(|e| bad(&format!("SFX Setup {setup}: {e}")))?;
@@ -18093,7 +18704,7 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
         // Classic TempMode: the temp folder is deleted once Setup
         // has run (or extraction failed), never left behind.
         let _ = fs::remove_dir_all(&dest);
-    } else if result.is_ok() && !opts.silent {
+    } else if result.is_ok() && opts.silent_level != 1 {
         println!("Extracted to {}", dest.display());
     }
     result
@@ -18170,6 +18781,12 @@ fn small_sfx_stub_eligible(format: Format, payload: Option<&Path>) -> bool {
         // record+locator length, so such payloads keep the
         // full stub.
         if eocd.zip64_locator {
+            return false;
+        }
+        // The small stub reads the script comment as UTF-8
+        // exactly; a legacy-encoded comment keeps the full
+        // stub, which decodes it the classic way.
+        if std::str::from_utf8(&eocd.comment).is_err() {
             return false;
         }
         let script = SfxOptions::parse(&decode_raw_name(&eocd.comment));
@@ -22763,10 +23380,76 @@ fn update_split_volume_set(
 
 /// SFX payload offset for ZIP/RAR, 0 for plain archives.
 fn sfx_offset_of(path: &Path) -> u64 {
+    // A plain archive at offset 0 is not an SFX, whatever
+    // other-format archive it happens to contain as an entry.
+    let zip_off = zip_offset(path);
+    let rar_off = rar_offset(path);
+    if zip_off == Some(0) || rar_off == Some(0) {
+        return 0;
+    }
     match detect(path) {
-        Ok(Format::Zip) => zip_offset(path).unwrap_or(0),
-        Ok(Format::Rar) => rar_offset(path).unwrap_or(0),
-        _ => 0,
+        Ok(Format::Zip) => zip_off.unwrap_or(0),
+        Ok(Format::Rar) => rar_off.unwrap_or(0),
+        Ok(Format::Tar) => {
+            // Tar is detected by name alone, so a prepended
+            // payload in a .tar name must still be caught;
+            // a real tar header at offset 0 is plain.
+            let mut head = [0u8; 512];
+            let plain_tar = File::open(path)
+                .and_then(|mut f| f.read_exact(&mut head))
+                .is_ok()
+                && (&head[257..262] == b"ustar"
+                    || {
+                        // Pre-ustar tar: the header checksum
+                        // is the byte sum with its own field
+                        // counted as spaces.
+                        let stored = std::str::from_utf8(&head[148..156])
+                            .ok()
+                            .and_then(|s| {
+                                u64::from_str_radix(s.trim_matches([' ', '\0']), 8)
+                                    .ok()
+                            });
+                        let sum: u64 = head
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| {
+                                if (148..156).contains(&i) {
+                                    b' ' as u64
+                                } else {
+                                    *b as u64
+                                }
+                            })
+                            .sum();
+                        stored == Some(sum)
+                    });
+            if plain_tar {
+                0
+            } else {
+                zip_off
+                    .filter(|o| *o > 0)
+                    .into_iter()
+                    .chain(rar_off.filter(|o| *o > 0))
+                    .min()
+                    .unwrap_or(0)
+            }
+        }
+        Ok(_) => 0,
+        // Detection gates a prepended RAR payload on an
+        // executable prefix or a .rar/.exe name. A garbage
+        // prefix with a payload of the other format (a RAR
+        // payload in a .zip name above all) detects as
+        // nothing, and trusting that here let add/update
+        // rebuild over it and destroy prefix and payload.
+        // The payload scans themselves are validated, so
+        // either one finding a payload past a prefix is an
+        // SFX for mutation purposes, whatever the prefix or
+        // the file name says.
+        Err(_) => zip_off
+            .filter(|o| *o > 0)
+            .into_iter()
+            .chain(rar_off.filter(|o| *o > 0))
+            .min()
+            .unwrap_or(0),
     }
 }
 
@@ -27470,6 +28153,11 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             ));
         }
     }
+    if want_sfx && is_rar4_file(archive) && sfx_script_merge_pending() {
+        return Err(bad(
+            "SFX script options cannot be stored in a RAR4 payload; convert to RAR5 first, or convert without script options",
+        ));
+    }
     if want_sfx && !is_rar4_file(archive) {
         // Script merge preflight against the comment the
         // conversion will actually see (replacement comment
@@ -28231,11 +28919,30 @@ fn rar5_headers_file(path: &Path) -> Vec<Rar5Header> {
 }
 
 fn rar_get_comment(path: &Path) -> io::Result<Option<String>> {
-    let mut sig = [0u8; 8];
-    if File::open(path).and_then(|mut f| f.read_exact(&mut sig)).is_ok()
-        && &sig[..7] == b"Rar!\x1a\x07\x00"
-    {
-        return Ok(None); // RAR4 comment blocks are not read here
+    // RAR4 archive comments (CMT subblock, old comment
+    // block, embedded main-header comment) are read by the
+    // decoder, at a stub offset exactly as at offset 0, so
+    // an SFX script stored in one is honored instead of
+    // silently ignored.
+    if let Some((true, offset, resolved)) = native_format(path) {
+        if let Ok(mut archive) =
+            rar4_decode::Archive::open_at_offset(&resolved, password(), offset)
+        {
+            loop {
+                match archive.next_entry() {
+                    Ok(Some(_)) => {
+                        if archive.comment.is_some() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(text) = archive.comment.take() {
+                return Ok(if text.is_empty() { None } else { Some(text) });
+            }
+        }
+        return Ok(None);
     }
     // Decoder first: it decompresses a compressed CMT block
     // (ours and the original's) and decrypts an encrypted one.
@@ -28760,7 +29467,9 @@ fn rar_set_locked(path: &Path, lock: bool, display: &Path) -> io::Result<()> {
 /// s: convert a ZIP or RAR archive to SFX by prepending this
 /// executable. The original archive is replaced by the .exe.
 /// Script options land in the payload comment (ZIP comment or
-/// RAR5 CMT header; a RAR4 payload converts without a script).
+/// RAR5 CMT header; script options on a RAR4 payload refuse
+/// instead of being dropped, an existing RAR4 comment script
+/// converts as stored).
 fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     if volume_parts(archive).is_some() || is_volume_set(archive) {
         return Err(bad("s conversion does not support volumes"));
@@ -28798,8 +29507,15 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     {
         return Err(bad("refusing to overwrite the running executable"));
     }
+    // Script options cannot be stored in a RAR4 payload:
+    // refuse before staging instead of dropping them.
+    if is_rar4_file(archive) && sfx_script_merge_pending() {
+        return Err(bad(
+            "SFX script options cannot be stored in a RAR4 payload; convert to RAR5 first, or convert without script options",
+        ));
+    }
     // Script merge preflight before the source comment is
-    // touched (RAR4 payloads convert without a script).
+    // touched.
     if !is_rar4_file(archive) {
         let existing = if sfx_script_merge_pending() {
             existing_comment_bytes(archive, format)?
@@ -33193,6 +33909,7 @@ mod tests {
             path: Some("out dir".into()),
             setup: Some("app.exe /quiet".into()),
             silent: true,
+            silent_level: 1,
             overwrite: Some("skip".into()),
             ..Default::default()
         };
@@ -33881,6 +34598,7 @@ mod tests {
             path: Some("%temp%\\myapp".into()),
             setup: Some("setup.exe /quiet".into()),
             silent: false,
+            silent_level: 0,
             overwrite: Some("overwrite".into()),
             temp_mode: true,
             temp_question: Some("Install My App?".into()),
@@ -33916,6 +34634,12 @@ mod tests {
         assert_eq!(classic.text.as_deref(), Some("hello\nworld"));
         assert_eq!(classic.overwrite.as_deref(), Some("skip"));
         assert!(classic.silent && classic.temp_mode);
+        // Silent=2 keeps its level through a script round-trip.
+        assert_eq!(classic.silent_level, 2);
+        assert_eq!(
+            SfxOptions::parse(&classic.script_lines().join("\n")).silent_level,
+            2
+        );
         assert_eq!(classic.shortcuts.len(), 1);
         assert_eq!(classic.shortcuts[0].description, "My App, executable");
         // Stripping a script keeps unrelated comment text.
@@ -37315,6 +38039,277 @@ mod tests {
         let forged_tail = dir.join("tail.zip");
         fs::write(&forged_tail, &tail).unwrap();
         assert!(parse_zip_eocd(&forged_tail).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfx_silent_brace_footer_and_cross_format_guards() {
+        // Only explicit Silent values suppress prompts, in
+        // both stubs' shared grammar.
+        for (value, level) in [
+            ("1", 1),
+            ("2", 2),
+            ("true", 1),
+            ("0", 0),
+            ("false", 0),
+            ("yes", 0),
+            ("garbage", 0),
+            ("", 0),
+            ("01", 0),
+            ("3", 0),
+        ] {
+            let opts = SfxOptions::parse(&format!("Silent={value}\n"));
+            assert_eq!(opts.silent_level, level, "Silent={value}");
+            assert_eq!(opts.silent, level > 0, "Silent={value}");
+        }
+        // Nested balanced braces are content; lines inside a
+        // brace block are never commands; plain braces and
+        // literal backslashes round-trip.
+        let opts = SfxOptions::parse(
+            "Text={use {curly} braces\nsecond } line}\nSetup=setup.exe\n",
+        );
+        assert_eq!(
+            opts.text.as_deref(),
+            Some("use {curly} braces\nsecond } line")
+        );
+        assert_eq!(opts.setup.as_deref(), Some("setup.exe"));
+        let opts = SfxOptions::parse(
+            "License=EULA{\nterms\nSilent=1\nSetup=evil.exe\n}\nPath=C:\\app\n",
+        );
+        assert_eq!(
+            opts.license.as_deref(),
+            Some("terms\nSilent=1\nSetup=evil.exe")
+        );
+        assert_eq!(opts.silent_level, 0);
+        assert_eq!(opts.setup, None);
+        let opts = SfxOptions {
+            text: Some("a } b \\n c\nd".into()),
+            license: Some("terms {a} more\n\n".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            SfxOptions::parse(&opts.script_lines().join("\n")),
+            opts
+        );
+        // Stripping drops a nested-brace license whole.
+        let kept = strip_sfx_script(
+            "keep\nLicense=EULA{terms {a} more\nstill license}\nand me",
+        );
+        assert_eq!(kept, ["keep".to_string(), "and me".to_string()]);
+        assert_eq!(
+            sfx_setup_parts("\"C:\\Program Files\\app.exe\" /quiet \"a b\""),
+            ["C:\\Program Files\\app.exe", "/quiet", "a b"]
+        );
+        // Once Setup has run, no post-error elevation rerun.
+        SFX_SETUP_ATTEMPTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let rerun = post_error_elevation(&[], true, false, false, false);
+        SFX_SETUP_ATTEMPTED.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!rerun);
+
+        let dir = unique_temp_dir("rustrar-sfx-guards").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        fs::write(&b, vec![b'B'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        let b_in = b.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_LICENSE",
+            "RUSTAR_SFX_SETUP", "RUSTAR_SFX_SILENT", "RUSTAR_SFX_CLEAR",
+            "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_CLI_ADD",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+
+        // Junk after the payload, and a damaged trailer
+        // footer, refuse before extraction or Setup, for
+        // ZIP and RAR payloads alike.
+        let plain_zip = dir.join("plain.zip");
+        create_archive(&plain_zip, &[a_in.clone()]).unwrap();
+        let plain_rar = dir.join("plain.rar");
+        create_archive(&plain_rar, &[a_in.clone()]).unwrap();
+        let exe = dir.join("app.exe");
+        for plain in [&plain_zip, &plain_rar] {
+            let mut bytes = b"MZ-stub-padding".to_vec();
+            bytes.extend_from_slice(&fs::read(plain).unwrap());
+            fs::write(&exe, &bytes).unwrap();
+            verify_sfx_recovery(&exe).unwrap();
+            bytes.extend_from_slice(b"junk");
+            fs::write(&exe, &bytes).unwrap();
+            assert!(
+                verify_sfx_recovery(&exe).is_err(),
+                "trailing junk after {}",
+                plain.display()
+            );
+        }
+        let trailer_rar = dir.join("trailer.rar");
+        create_archive(&trailer_rar, &[a_in.clone()]).unwrap();
+        protect_trailer(&trailer_rar, 10).unwrap();
+        let mut bytes = b"MZ-stub-padding".to_vec();
+        bytes.extend_from_slice(&fs::read(&trailer_rar).unwrap());
+        fs::write(&exe, &bytes).unwrap();
+        verify_sfx_recovery(&exe).unwrap();
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 0xff;
+        fs::write(&exe, &damaged).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err(), "damaged footer");
+        let mut junked = bytes;
+        junked.extend_from_slice(b"junk");
+        fs::write(&exe, &junked).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err(), "junk after trailer");
+
+        // A non-executable prefix with a payload of the
+        // other format refuses add/update byte-identical,
+        // in either naming direction.
+        for (name, plain) in [
+            ("cross.zip", &plain_rar),
+            ("cross.rar", &plain_zip),
+            ("cross.tar", &plain_rar),
+        ] {
+            let cross = dir.join(name);
+            let mut bytes = b"garbage-prefix".to_vec();
+            bytes.extend_from_slice(&fs::read(plain).unwrap());
+            fs::write(&cross, &bytes).unwrap();
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused = create_archive_inner(&cross, &[b_in.clone()]);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(refused.is_err(), "{name}");
+            assert_eq!(fs::read(&cross).unwrap(), bytes, "{name}");
+            assert!(update_archive(&cross, &[b_in.clone()], false).is_err());
+            assert_eq!(fs::read(&cross).unwrap(), bytes, "{name}");
+        }
+        // A plain archive containing the other format as an
+        // entry is not an SFX and still updates.
+        let container = dir.join("container.zip");
+        create_archive(
+            &container,
+            &[plain_rar.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let updated = create_archive_inner(&container, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        updated.unwrap();
+        assert_eq!(list_entry_infos(&container).unwrap().len(), 2);
+        // A RAR payload containing a ZIP entry verifies: the
+        // embedded end record is entry data, not a footer.
+        let rar_container = dir.join("container.rar");
+        create_archive(
+            &rar_container,
+            &[plain_zip.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let mut bytes = b"MZ-stub-padding".to_vec();
+        bytes.extend_from_slice(&fs::read(&rar_container).unwrap());
+        fs::write(&exe, &bytes).unwrap();
+        verify_sfx_recovery(&exe).unwrap();
+
+        // RAR4: an existing comment script is read at a stub
+        // offset, and new script options refuse conversion
+        // byte-identical instead of being dropped.
+        fn rar4_block(btype: u8, flags: u16, extra: &[u8], data: &[u8]) -> Vec<u8> {
+            let head_size = 7 + extra.len();
+            let mut header = vec![0u8, 0, btype];
+            header.extend_from_slice(&flags.to_le_bytes());
+            header.extend_from_slice(&(head_size as u16).to_le_bytes());
+            header.extend_from_slice(extra);
+            let crc = crc32(&header[2..]) as u16;
+            header[0..2].copy_from_slice(&crc.to_le_bytes());
+            header.extend_from_slice(data);
+            header
+        }
+        fn rar4_entry(name: &str, data: &[u8]) -> Vec<u8> {
+            let mut extra = Vec::new();
+            extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            extra.push(2);
+            extra.extend_from_slice(&crc32(data).to_le_bytes());
+            extra.extend_from_slice(&0u32.to_le_bytes());
+            extra.push(29);
+            extra.push(0x30);
+            extra.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            extra.extend_from_slice(&0u32.to_le_bytes());
+            extra.extend_from_slice(name.as_bytes());
+            extra
+        }
+        let script = "Silent=1\nSetup=setup.exe\n";
+        let mut rar4 = b"Rar!\x1a\x07\x00".to_vec();
+        rar4.extend_from_slice(&rar4_block(0x73, 0, &[0u8; 6], &[]));
+        rar4.extend_from_slice(&rar4_block(
+            0x7a,
+            0x8000,
+            &rar4_entry("CMT", script.as_bytes()),
+            script.as_bytes(),
+        ));
+        rar4.extend_from_slice(&rar4_block(
+            0x74,
+            0x8000,
+            &rar4_entry("a.txt", b"hello"),
+            b"hello",
+        ));
+        rar4.extend_from_slice(&rar4_block(0x7b, 0, &[], &[]));
+        let rar4_path = dir.join("old.rar");
+        fs::write(&rar4_path, &rar4).unwrap();
+        assert_eq!(
+            rar_get_comment(&rar4_path).unwrap().as_deref(),
+            Some(script)
+        );
+        let mut rar4_sfx = b"MZ-stub-padding".to_vec();
+        rar4_sfx.extend_from_slice(&rar4);
+        fs::write(&exe, &rar4_sfx).unwrap();
+        assert_eq!(sfx_script_comment(&exe), script);
+        verify_sfx_recovery(&exe).unwrap();
+        env::set_var("RUSTAR_SFX_TITLE", "App");
+        let refused = convert_to_sfx(&rar4_path);
+        env::remove_var("RUSTAR_SFX_TITLE");
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&rar4_path).unwrap(), rar4);
+
+        // Silent levels run without prompts; a garbage
+        // Silent value prompts like a normal archive (the
+        // console license prompt sees EOF and cancels).
+        #[cfg(not(windows))]
+        {
+            for (silent, dest_name) in [("1", "out1"), ("2", "out2")] {
+                let dest = dir.join(dest_name);
+                let zip = dir.join(format!("silent{silent}.zip"));
+                create_archive(&zip, &[a_in.clone()]).unwrap();
+                set_zip_comment(
+                    &zip,
+                    &format!(
+                        "Silent={silent}\nPath={}\nOverwrite=1\n",
+                        dest.display()
+                    ),
+                )
+                .unwrap();
+                let mut bytes = b"MZ-stub-padding".to_vec();
+                bytes.extend_from_slice(&fs::read(&zip).unwrap());
+                fs::write(&exe, &bytes).unwrap();
+                run_sfx_stub(&exe).unwrap();
+                env::remove_var("RUSTAR_FORCE");
+                env::remove_var("RUSTAR_OVERWRITE");
+                assert!(dest.join("a.txt").is_file());
+            }
+            let dest = dir.join("out-garbage");
+            let zip = dir.join("garbage-silent.zip");
+            create_archive(&zip, &[a_in.clone()]).unwrap();
+            set_zip_comment(
+                &zip,
+                &format!(
+                    "Silent=false\nLicense=EULA{{terms}}\nPath={}\nOverwrite=1\n",
+                    dest.display()
+                ),
+            )
+            .unwrap();
+            let mut bytes = b"MZ-stub-padding".to_vec();
+            bytes.extend_from_slice(&fs::read(&zip).unwrap());
+            fs::write(&exe, &bytes).unwrap();
+            let refused = run_sfx_stub(&exe);
+            assert!(refused.is_err());
+            assert!(!dest.join("a.txt").exists());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
