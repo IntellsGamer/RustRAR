@@ -1128,6 +1128,21 @@ fn elevation_args_choice(
     }
     recorded.unwrap_or(argv)
 }
+/// Whether an error may offer the elevation relaunch.
+/// Never while a modal dialog or its worker is running:
+/// accepting exits this copy, which would kill the worker
+/// mid-write and strand its staged files; the plain error
+/// shows instead and the operation finishes or cancels
+/// normally. Never while closing either.
+fn elevation_offer_allowed(
+    should_offer: bool,
+    spaced: bool,
+    modal_depth: usize,
+    closing: bool,
+) -> bool {
+    should_offer && spaced && modal_depth == 0 && !closing
+}
+
 fn err_box(owner: HWND, text: &str) {
     log_line(&format!("Error: {text}"));
     // A privileged target folder asks for elevation instead of
@@ -1144,9 +1159,18 @@ fn err_box(owner: HWND, text: &str) {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let last_offer = ELEVATION_OFFERED_AT.load(std::sync::atomic::Ordering::SeqCst);
-    if crate::gui_should_offer_elevation(text)
-        && now_ms.saturating_sub(last_offer) > 60_000
-    {
+    let app_state = main_app();
+    let (modal_depth, closing) = if app_state.is_null() {
+        (0, false)
+    } else {
+        unsafe { ((*app_state).modal_depth, (*app_state).closing) }
+    };
+    if elevation_offer_allowed(
+        crate::gui_should_offer_elevation(text),
+        now_ms.saturating_sub(last_offer) > 60_000,
+        modal_depth,
+        closing,
+    ) {
         ELEVATION_OFFERED_AT.store(now_ms, std::sync::atomic::Ordering::SeqCst);
         if !confirm(
             owner,
@@ -1179,17 +1203,41 @@ fn err_box(owner: HWND, text: &str) {
             crate::strip_elevation_prefix(&mut args);
             // Wait for the elevated copy (hidden meanwhile) so
             // its failure is reported here instead of exiting 0
-            // and masking it; its exit code becomes ours.
-            unsafe {
-                let _ = ShowWindow(owner, SW_HIDE);
+            // and masking it; its exit code becomes ours. The
+            // main window hides, not the error's owner: the
+            // owner may be a dialog whose own modal loop is
+            // still on the stack, and hiding or reshowing it
+            // here would strand that dialog. Its prior
+            // visibility is restored exactly on failure.
+            let main_hwnd = if !app.is_null()
+                && unsafe { !(*app).hwnd.is_invalid() }
+            {
+                unsafe { (*app).hwnd }
+            } else {
+                owner
+            };
+            let was_visible = unsafe {
+                !main_hwnd.is_invalid()
+                    && IsWindow(main_hwnd).as_bool()
+                    && IsWindowVisible(main_hwnd).as_bool()
+            };
+            if was_visible {
+                unsafe {
+                    let _ = ShowWindow(main_hwnd, SW_HIDE);
+                }
             }
             match crate::relaunch_elevated(&args, true) {
                 Ok(code) => {
-                    // Decrypted view temps belong to this
-                    // copy; remove them before exiting
-                    // instead of leaving plaintext behind.
                     if !app.is_null() {
                         unsafe {
+                            // Exiting bypasses the close
+                            // handler, so do its cleanup here:
+                            // decrypted view temps must not
+                            // survive as plaintext, and the
+                            // column layout is captured as on
+                            // close.
+                            (*app).closing = true;
+                            (*app).capture_column_layout();
                             (*app).cleanup_view_temps();
                         }
                     }
@@ -1198,8 +1246,10 @@ fn err_box(owner: HWND, text: &str) {
                 Err(e) => {
                     // The offer stamp above also covers failure:
                     // a batch must not re-prompt per archive.
-                    unsafe {
-                        let _ = ShowWindow(owner, SW_SHOWNORMAL);
+                    if was_visible {
+                        unsafe {
+                            let _ = ShowWindow(main_hwnd, SW_SHOWNORMAL);
+                        }
                     }
                     log_line(&format!("Error: {e}"));
                     msg_box(owner, &e.to_string(), "RustRAR", MB_OK | MB_ICONERROR);
@@ -2999,11 +3049,12 @@ fn browse_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
         }
     }
 }
-/// Registry helper command with no credential environment:
-/// a child process must never inherit a password variable.
+/// Registry helper command with none of this program's
+/// environment: a child process must never inherit a
+/// password variable or an operation choice.
 fn reg_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("reg.exe");
-    crate::scrub_credential_env(&mut cmd);
+    crate::scrub_external_env(&mut cmd);
     cmd
 }
 fn shell_open(owner: HWND, verb: &str, file: &Path) -> bool {
@@ -12497,7 +12548,7 @@ fn import_settings(app: *mut App) {
                             let _ = save_kv(&extra_path(), &map);
                         }
                         if let Some(favs) = bundle.get("favorites") {
-                            let lines: Vec<String> = favs.values().cloned().collect();
+                            let lines = crate::batch2::bundle_favorites(favs);
                             let _ = save_lines(&favorites_path(), &lines);
                             (*app).favorites = lines;
                         }
@@ -12543,6 +12594,34 @@ fn export_settings(app: *mut App, ini: bool) {
             )
         };
         if let Some(path) = target {
+            if ini {
+                // The ini form is the [RustRAR] key spelling
+                // the importer reads back, not the core file
+                // with a bundle appended: importing it must
+                // restore these values, not defaults.
+                let text = format!(
+                    "[RustRAR]\nLevel={}\nMethod={}\nSolid={}\nOverwriteMode={}\nDictionaryBytes={}\nThreads={}\nUpdateMode={}\nDefaultProfile={}\nDefaultFormat={}\n",
+                    settings.level.clamp(0, 9),
+                    settings.method.replace(['\n', '\r'], " "),
+                    settings.solid as u8,
+                    settings.overwrite_mode.replace(['\n', '\r'], " "),
+                    settings.dictionary,
+                    settings.threads.min(64),
+                    settings.update_mode.min(3),
+                    settings.default_profile.replace(['\n', '\r'], " "),
+                    settings.default_format.replace(['\n', '\r'], " "),
+                );
+                match crate::atomic_write(&path, text.as_bytes()) {
+                    Ok(()) => info_box(
+                        (*app).hwnd,
+                        &format!("Settings exported to {}", path.display()),
+                    ),
+                    Err(e) => {
+                        err_box((*app).hwnd, &format!("Export failed: {e}"))
+                    }
+                }
+                return;
+            }
             let bundle_result = (|| -> io::Result<()> {
                 crate::save_settings_to(&settings, &path)?;
                 let mut sections = std::collections::BTreeMap::new();
@@ -16054,13 +16133,13 @@ fn when_done_action(owner: HWND, mode: usize) {
         match mode {
             1 => {
                 let mut cmd = std::process::Command::new("shutdown");
-                let _ = crate::scrub_credential_env(&mut cmd)
+                let _ = crate::scrub_external_env(&mut cmd)
                     .args(["/s", "/t", "0"])
                     .spawn();
             }
             4 => {
                 let mut cmd = std::process::Command::new("shutdown");
-                let _ = crate::scrub_credential_env(&mut cmd)
+                let _ = crate::scrub_external_env(&mut cmd)
                     .args(["/r", "/t", "0"])
                     .spawn();
             }
@@ -19333,7 +19412,19 @@ pub fn replace_exe_icon(exe: &Path, ico: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::elevation_args_choice;
+    use super::{elevation_args_choice, elevation_offer_allowed};
+
+    #[test]
+    fn elevation_offer_never_kills_a_modal_operation() {
+        assert!(elevation_offer_allowed(true, true, 0, false));
+        // A running modal dialog/worker or a closing window
+        // gets the plain error, never the exit-the-copy
+        // relaunch.
+        assert!(!elevation_offer_allowed(true, true, 1, false));
+        assert!(!elevation_offer_allowed(true, true, 0, true));
+        assert!(!elevation_offer_allowed(false, true, 0, false));
+        assert!(!elevation_offer_allowed(true, false, 0, false));
+    }
 
     #[test]
     fn elevation_replays_recorded_action_for_same_archive() {

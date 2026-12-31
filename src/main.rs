@@ -516,21 +516,105 @@ pub(crate) fn scrub_credential_env(
     cmd
 }
 
-/// Run `work` with credential variables removed from this
-/// process's environment, for launches that inherit the
-/// environment implicitly and take no per-child environment
-/// (ShellExecute). Only RARINISWITCHES is restored: it is
-/// configuration the process still needs, while a password
-/// variable removed here stays removed.
+/// Process-role guard variables: a relaunched copy must not
+/// inherit the role of the copy that launched it (a GUI
+/// copy started from a background or elevated-retry process
+/// is neither), and no other program may inherit them.
+pub(crate) const GUARD_ENV_VARS: &[&str] = &[
+    "RUSTAR_IBCK_CHILD",
+    "RUSTAR_ELEVATED_RETRY",
+    "RUSTAR_ELEVATE_DRY",
+];
+
+/// Remove operation and guard variables from a child
+/// command, keeping process configuration (config and
+/// vault locations). Used for a relaunched copy of this
+/// program: it starts a fresh operation, so the launching
+/// operation's choices (log file, overwrite mode, SFX
+/// script, limits, ...) and role guards must not leak
+/// into it, while its configuration stays the user's.
+pub(crate) fn scrub_operation_env(
+    cmd: &mut std::process::Command,
+) -> &mut std::process::Command {
+    for key in CANONICAL_OP_ENV {
+        cmd.env_remove(key);
+    }
+    for (_, env_key) in SETTINGS_ENV_PROJECTION {
+        cmd.env_remove(env_key);
+    }
+    for key in GUARD_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+/// Remove every variable this program uses for itself from
+/// a child command that runs another program (SFX Setup,
+/// viewer, scanner, shell helpers): credentials, the
+/// running operation's choices, role guards, and the
+/// config/vault locations. Another program has no use for
+/// any of them, and several name files or choices that
+/// were never meant to leave this process.
+pub(crate) fn scrub_external_env(
+    cmd: &mut std::process::Command,
+) -> &mut std::process::Command {
+    scrub_credential_env(cmd);
+    scrub_operation_env(cmd);
+    for key in OP_ENV_EXCLUSIONS {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+/// Every variable `scrub_external_env` removes, for the
+/// launches that inherit the environment implicitly.
+fn external_env_keys() -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = Vec::new();
+    for key in CREDENTIAL_ENV_VARS
+        .iter()
+        .chain(CANONICAL_OP_ENV.iter())
+        .chain(GUARD_ENV_VARS.iter())
+        .chain(OP_ENV_EXCLUSIONS.iter())
+    {
+        if !keys.contains(key) {
+            keys.push(key);
+        }
+    }
+    for (_, env_key) in SETTINGS_ENV_PROJECTION {
+        if !keys.contains(env_key) {
+            keys.push(env_key);
+        }
+    }
+    keys
+}
+
+/// Run `work` with every variable this program uses for
+/// itself removed from this process's environment, for
+/// launches that inherit the environment implicitly and
+/// take no per-child environment (ShellExecute): the
+/// launched program must not inherit credentials, the
+/// running operation's choices, role guards, or the
+/// config/vault locations. Everything except credential
+/// variables is restored afterwards; RARINISWITCHES is
+/// configuration the process still needs, while a
+/// password variable removed here stays removed.
 pub(crate) fn with_credential_env_scrubbed<T>(work: impl FnOnce() -> T) -> T {
-    let ini_switches = env::var_os("RARINISWITCHES");
-    for key in CREDENTIAL_ENV_VARS {
+    let keys = external_env_keys();
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+        keys.iter().map(|k| (*k, env::var_os(k))).collect();
+    for key in &keys {
         env::remove_var(key);
     }
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-    if let Some(value) = ini_switches {
-        env::set_var("RARINISWITCHES", value);
+    for (key, value) in saved {
+        if key != "RARINISWITCHES" && CREDENTIAL_ENV_VARS.contains(&key) {
+            continue;
+        }
+        match value {
+            Some(value) => env::set_var(key, value),
+            None => env::remove_var(key),
+        }
     }
     match result {
         Ok(value) => value,
@@ -4922,11 +5006,13 @@ fn rotate_disk_versions(target: &Path, cap: Option<u32>) -> io::Result<()> {
             if fs::symlink_metadata(&to).is_ok() {
                 fs::remove_file(&to)?;
             }
-            fs::rename(&from, &to)?;
+            // A version file that appeared after the scan is
+            // an error, never overwritten by the shift.
+            rename_no_replace(&from, &to)?;
         }
     }
     let first = PathBuf::from(version_name(&target.to_string_lossy(), 1));
-    fs::rename(target, &first)?;
+    rename_no_replace(target, &first)?;
     println!("kept previous version {}", first.display());
     Ok(())
 }
@@ -5835,6 +5921,68 @@ pub fn load_settings() -> Settings {
     s
 }
 
+/// Parse one settings value. A quoted value keeps '#',
+/// '=', quotes, and line breaks (escaped) intact; an
+/// unquoted legacy value ends at a '#' comment.
+fn settings_value(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(quoted) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                },
+                _ => out.push(c),
+            }
+        }
+        return out;
+    }
+    raw.split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"')
+        .to_string()
+}
+
+fn quote_settings_value(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Keys the settings writer owns; every other line in an
+/// existing file is preserved on save.
+const SETTINGS_KEYS: &[&str] = &[
+    "level",
+    "overwrite",
+    "has_password",
+    "scan_cmd",
+    "method",
+    "solid",
+    "overwrite_mode",
+    "default_profile",
+    "default_format",
+    "dictionary",
+    "threads",
+    "update_mode",
+];
+
 pub fn load_settings_from(path: &Path) -> Settings {
     let mut s = Settings::default();
     // Legacy decode, not read_to_string: a config with a
@@ -5842,35 +5990,65 @@ pub fn load_settings_from(path: &Path) -> Settings {
     // path) must not drop every setting to defaults.
     let Ok(raw) = fs::read(path) else { return s };
     let text = decode_config_text(&raw);
+    // Bundle sections ([extra], [favorites], ...) are not
+    // core settings: their keys must not override the core
+    // values above them. The ini form ([RustRAR] with
+    // CamelCase keys) is core settings in another spelling.
+    let mut core_section = true;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            core_section = section.eq_ignore_ascii_case("rustrar")
+                || section.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !core_section {
             continue;
         }
         let Some((key, raw_value)) = trimmed.split_once('=') else { continue };
-        let key = key.trim();
-        // scan_cmd may contain '#' and '='; keep it verbatim.
-        if key == "scan_cmd" {
-            s.scan_cmd = raw_value.trim().trim_matches('"').to_string();
+        let key = key.trim().to_ascii_lowercase();
+        // scan_cmd may contain '#' and '='; an unquoted
+        // legacy value is kept verbatim.
+        if key == "scan_cmd" || key == "scancmd" {
+            s.scan_cmd = if raw_value.trim_start().starts_with('"') {
+                settings_value(raw_value)
+            } else {
+                raw_value.trim().trim_matches('"').to_string()
+            };
             continue;
         }
-        let value = raw_value.split('#').next().unwrap_or("").trim().trim_matches('"');
-        match key {
+        let value = settings_value(raw_value);
+        let truthy = value == "true" || value == "1";
+        match key.as_str() {
             "level" => {
                 if let Ok(v) = value.parse::<i64>() {
                     s.level = v.clamp(0, 9);
                 }
             }
-            "overwrite" => s.overwrite = value == "true" || value == "1",
-            "has_password" => s.has_password = value == "true" || value == "1",
-            "method" => s.method = value.to_string(),
-            "solid" => s.solid = value == "true" || value == "1",
-            "overwrite_mode" => s.overwrite_mode = value.to_string(),
-            "default_profile" => s.default_profile = value.to_string(),
-            "default_format" => s.default_format = value.to_string(),
-            "dictionary" => s.dictionary = value.parse().unwrap_or(0),
+            "overwrite" => s.overwrite = truthy,
+            "has_password" | "haspassword" => s.has_password = truthy,
+            "method" => s.method = value,
+            "solid" => s.solid = truthy,
+            "overwrite_mode" | "overwritemode" => s.overwrite_mode = value,
+            "default_profile" | "defaultprofile" => s.default_profile = value,
+            "default_format" | "defaultformat" => s.default_format = value,
+            // The ini form carries DictionaryBytes; its
+            // Dictionary is a dialog index, not bytes, and
+            // must not replace the byte count.
+            "dictionarybytes" => s.dictionary = value.parse().unwrap_or(0),
+            "dictionary" => {
+                if s.dictionary == 0 {
+                    s.dictionary = value.parse().unwrap_or(0);
+                }
+            }
             "threads" => s.threads = value.parse::<usize>().unwrap_or(0).min(64),
-            "update_mode" => s.update_mode = value.parse::<usize>().unwrap_or(0).min(3),
+            "update_mode" | "updatemode" => {
+                s.update_mode = value.parse::<usize>().unwrap_or(0).min(3)
+            }
             _ => {}
         }
     }
@@ -5890,17 +6068,48 @@ pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
+    // String values are quoted so '#', '=', quotes, and
+    // line breaks in them round-trip instead of truncating
+    // or injecting further keys. Lines this writer does
+    // not own (unknown keys, comments) in an existing file
+    // are preserved; bundle sections are not core settings
+    // and are left to the bundle writer.
+    let mut preserved = String::new();
+    if let Ok(existing) = fs::read_to_string(path) {
+        let mut core_section = true;
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let section = trimmed[1..trimmed.len() - 1].trim();
+                core_section = section.eq_ignore_ascii_case("rustrar")
+                    || section.eq_ignore_ascii_case("core");
+                continue;
+            }
+            if !core_section || trimmed.is_empty() || trimmed == "# RustRAR settings" {
+                continue;
+            }
+            let owned = trimmed
+                .split_once('=')
+                .is_some_and(|(key, _)| {
+                    SETTINGS_KEYS.contains(&key.trim().to_ascii_lowercase().as_str())
+                });
+            if !owned {
+                preserved.push_str(line);
+                preserved.push('\n');
+            }
+        }
+    }
     let text = format!(
-        "# RustRAR settings\nlevel = {}\noverwrite = {}\nhas_password = {}\nscan_cmd = {}\nmethod = {}\nsolid = {}\noverwrite_mode = {}\ndefault_profile = {}\ndefault_format = {}\ndictionary = {}\nthreads = {}\nupdate_mode = {}\n",
+        "# RustRAR settings\nlevel = {}\noverwrite = {}\nhas_password = {}\nscan_cmd = {}\nmethod = {}\nsolid = {}\noverwrite_mode = {}\ndefault_profile = {}\ndefault_format = {}\ndictionary = {}\nthreads = {}\nupdate_mode = {}\n{preserved}",
         s.level.clamp(0, 9),
         s.overwrite,
         s.has_password,
-        s.scan_cmd,
-        s.method,
+        quote_settings_value(&s.scan_cmd),
+        quote_settings_value(&s.method),
         s.solid,
-        s.overwrite_mode,
-        s.default_profile,
-        s.default_format,
+        quote_settings_value(&s.overwrite_mode),
+        quote_settings_value(&s.default_profile),
+        quote_settings_value(&s.default_format),
         s.dictionary,
         s.threads.min(64),
         s.update_mode.min(3)
@@ -5998,7 +6207,11 @@ pub fn profile_rename(old: &str, new: &str) -> io::Result<()> {
     if fs::symlink_metadata(&dst).is_ok() {
         return Err(bad(&format!("profile {new:?} already exists")));
     }
-    fs::rename(&src, &dst)?;
+    // Atomic no-replace: a profile created at the new name
+    // after the check above is an error, not overwritten.
+    rename_no_replace(&src, &dst).map_err(|e| {
+        bad(&format!("profile {new:?} already exists or cannot be created: {e}"))
+    })?;
     let names: Vec<String> = list_profiles()
         .into_iter()
         .map(|n| if n == old { new.to_string() } else { n })
@@ -14329,7 +14542,7 @@ fn send_error_email(addr: &str, error: &str) -> io::Result<()> {
     #[cfg(not(windows))]
     {
         let mut cmd = std::process::Command::new("xdg-open");
-        let status = scrub_credential_env(&mut cmd).arg(&url).status();
+        let status = scrub_external_env(&mut cmd).arg(&url).status();
         match status { Ok(s) if s.success() => Ok(()), _ => Err(bad("could not open mail client for -ierr")) }
     }
     #[cfg(windows)]
@@ -14377,7 +14590,7 @@ pub fn send_archive_email(archive: &Path, addr: &str) -> io::Result<()> {
     #[cfg(not(windows))]
     {
         let mut cmd = std::process::Command::new("xdg-open");
-        let status = scrub_credential_env(&mut cmd).arg(&url).status();
+        let status = scrub_external_env(&mut cmd).arg(&url).status();
         match status {
             Ok(s) if s.success() => {}
             _ => return Err(bad("could not open the default mail client for -ieml (xdg-open failed)")),
@@ -19309,21 +19522,51 @@ fn parse_sfx_shortcut(value: &str) -> Option<SfxShortcut> {
     let mut cur = String::new();
     let mut chars = value.chars().peekable();
     let mut quoted = false;
+    // A quoted field keeps its padding; only whitespace
+    // outside the quotes is framing and trimmed.
+    let mut cur_quoted = false;
+    let mut after_quote = false;
+    let finish = |cur: &str, cur_quoted: bool| {
+        if cur_quoted {
+            cur.to_string()
+        } else {
+            cur.trim().to_string()
+        }
+    };
     while let Some(c) = chars.next() {
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => {
                 cur.push('"');
                 chars.next();
             }
-            '"' => quoted = !quoted,
-            ',' if !quoted => {
-                fields.push(cur.trim().to_string());
-                cur = String::new();
+            '"' => {
+                if !quoted && cur.trim().is_empty() {
+                    cur.clear();
+                }
+                quoted = !quoted;
+                cur_quoted = true;
+                after_quote = !quoted;
             }
-            _ => cur.push(c),
+            ',' if !quoted => {
+                fields.push(finish(&cur, cur_quoted));
+                cur = String::new();
+                cur_quoted = false;
+                after_quote = false;
+            }
+            c if after_quote && c.is_whitespace() => {}
+            _ => {
+                after_quote = false;
+                cur.push(c);
+            }
         }
     }
-    fields.push(cur.trim().to_string());
+    fields.push(finish(&cur, cur_quoted));
+    // More fields than the form carries is malformed:
+    // dropping the extras silently would build a shortcut
+    // different from the one described.
+    if fields.len() > 6 {
+        return None;
+    }
     let dest_type = fields.first()?.chars().next()?.to_ascii_uppercase();
     if !matches!(dest_type, 'D' | 'P' | 'T' | 'S') {
         return None;
@@ -19345,7 +19588,10 @@ fn parse_sfx_shortcut(value: &str) -> Option<SfxShortcut> {
 
 fn sfx_shortcut_line(s: &SfxShortcut) -> String {
     let q = |v: &str| {
-        if v.contains([',', '"']) {
+        // Quote space-padded fields too: the parser trims
+        // unquoted fields, so writing them bare would lose
+        // the padding on the next read.
+        if v.contains([',', '"']) || v.trim() != v {
             format!("\"{}\"", v.replace('"', "\"\""))
         } else {
             v.to_string()
@@ -21232,17 +21478,13 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
             let program_path = if in_dest.is_file() { in_dest } else { PathBuf::from(program) };
             SFX_SETUP_ATTEMPTED
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            // Setup is another program: it inherits no
-            // credential environment, whatever password
+            // Setup is another program: it inherits none of
+            // this program's environment, whatever password
             // decrypted this payload.
             let mut setup_cmd = std::process::Command::new(&program_path);
-            let status = scrub_credential_env(&mut setup_cmd)
+            let status = scrub_external_env(&mut setup_cmd)
                 .args(args)
                 .current_dir(&dest)
-                .env_remove("RUSTAR_PASSWORD")
-                .env_remove("RUSTAR_MASTER_PASSWORD")
-                .env_remove("RUSTAR_SAVED_PASSWORD")
-                .env_remove("RUSTAR_NEW_MASTER_PASSWORD")
                 .status()
                 .map_err(|e| bad(&format!("SFX Setup {script_setup}: {e}")))?;
             if !status.success() {
@@ -24637,12 +24879,8 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
             }
             println!("scan: {}", argv.join(" "));
             let mut scan_cmd = std::process::Command::new(&argv[0]);
-            let status = scrub_credential_env(&mut scan_cmd)
+            let status = scrub_external_env(&mut scan_cmd)
                 .args(&argv[1..])
-                .env_remove("RUSTAR_PASSWORD")
-                .env_remove("RUSTAR_MASTER_PASSWORD")
-                .env_remove("RUSTAR_SAVED_PASSWORD")
-                .env_remove("RUSTAR_NEW_MASTER_PASSWORD")
                 .status();
             match status {
                 Ok(st) if st.success() => println!("clean: {}", file.display()),
@@ -27354,7 +27592,7 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
                     extra += 1;
                     temp = staging.join(format!(".rustrar-rename-{idx}-{extra}"));
                 }
-                fs::rename(&src, &temp)?;
+                rename_no_replace(&src, &temp)?;
                 temps.push(temp);
             }
             for (temp, (_, new)) in temps.iter().zip(renames_c.iter()) {
@@ -27367,7 +27605,7 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
                 if fs::symlink_metadata(&dst).is_ok() {
                     return Err(bad(&format!("entry {new} already exists")));
                 }
-                fs::rename(temp, &dst)?;
+                rename_no_replace(temp, &dst)?;
             }
             Ok(renames_c.len())
         })?;
@@ -28234,7 +28472,7 @@ pub fn open_with_system(path: &Path) -> io::Result<()> {
         c.arg(path);
         c
     };
-    scrub_credential_env(&mut cmd);
+    scrub_external_env(&mut cmd);
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| bad_open(format!("cannot open {}: {e}", path.display())))
@@ -29048,20 +29286,42 @@ pub(crate) fn recycle_file(path: &Path) -> io::Result<()> {
         name = format!("{base}.{n}");
     };
     let dest = files_dir.join(&name);
-    let moved = fs::rename(path, &dest).or_else(|_| {
+    // The trashinfo claim does not reserve the files/ name:
+    // a file that appeared there after the claim must not
+    // be overwritten by the move, on either path, and the
+    // failure cleanup below must not delete it either: it
+    // removes the destination only when the fallback copy
+    // created it.
+    let created_dest = std::cell::Cell::new(false);
+    let moved = rename_no_replace(path, &dest).or_else(|rename_err| {
         // Cross-filesystem: copy (following no links: a symlink is
-        // recreated as a symlink), then remove the source.
+        // recreated as a symlink), then remove the source. The
+        // copy creates its destination exclusively for the
+        // same reason.
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
             let target = fs::read_link(path)?;
             std::os::unix::fs::symlink(&target, &dest)?;
+            created_dest.set(true);
+        } else if meta.is_file() {
+            let mut input = fs::File::open(path)?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .map_err(|_| rename_err)?;
+            created_dest.set(true);
+            io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
         } else {
-            fs::copy(path, &dest)?;
+            return Err(rename_err);
         }
         fs::remove_file(path)
     });
     if let Err(e) = moved {
-        let _ = fs::remove_file(&dest);
+        if created_dest.get() {
+            let _ = fs::remove_file(&dest);
+        }
         let _ = fs::remove_file(&info_path);
         return Err(e);
     }
@@ -30284,12 +30544,80 @@ fn remove_staged_file(path: &Path) -> io::Result<()> {
     fs::remove_file(long_path(path))
 }
 
-/// Rename without replacing an existing destination. Linux
-/// renameat2 with RENAME_NOREPLACE makes the check atomic;
-/// elsewhere the destination is rechecked immediately
-/// before the rename. A destination that appeared is an
-/// error, never overwritten.
+/// Rename without replacing an existing destination. The
+/// no-replace check is atomic where the platform offers it
+/// (Linux renameat2 RENAME_NOREPLACE, macOS renamex_np
+/// RENAME_EXCL, Windows MoveFileExW without
+/// MOVEFILE_REPLACE_EXISTING, which fails when the
+/// destination exists); elsewhere the destination is
+/// rechecked immediately before the rename. A destination
+/// that appeared is an error, never overwritten.
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn MoveFileExW(
+                existing: *const u16,
+                new_name: *const u16,
+                flags: u32,
+            ) -> i32;
+        }
+        // MOVEFILE_COPY_ALLOWED lets a cross-volume move copy
+        // and delete; without MOVEFILE_REPLACE_EXISTING an
+        // existing destination is an error, checked by the
+        // filesystem rather than by a prior stat.
+        const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
+        let from_w: Vec<u16> = long_path(from)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let to_w: Vec<u16> = long_path(to)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let rc = unsafe {
+            MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_COPY_ALLOWED)
+        };
+        if rc != 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn renamex_np(
+                from: *const u8,
+                to: *const u8,
+                flags: u32,
+            ) -> i32;
+        }
+        let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains a NUL byte"))?;
+        let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains a NUL byte"))?;
+        // RENAME_EXCL.
+        let rc = unsafe {
+            renamex_np(
+                from_c.as_ptr() as *const u8,
+                to_c.as_ptr() as *const u8,
+                0x0000_0004,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // ENOTSUP/EINVAL: filesystem without exclusive
+        // rename falls through to the recheck.
+        if !matches!(e.raw_os_error(), Some(45) | Some(22)) {
+            return Err(e);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -39516,6 +39844,22 @@ mod tests {
         );
         assert_eq!(classic.shortcuts.len(), 1);
         assert_eq!(classic.shortcuts[0].description, "My App, executable");
+        // Padded shortcut fields round-trip; extra fields
+        // are malformed instead of silently dropped.
+        let padded = SfxShortcut {
+            dest_type: 'D',
+            src: " app.exe ".into(),
+            dest_folder: String::new(),
+            description: " desc ".into(),
+            name: String::new(),
+            icon: String::new(),
+        };
+        let line = sfx_shortcut_line(&padded);
+        assert_eq!(
+            parse_sfx_shortcut(line.strip_prefix("Shortcut=").unwrap()),
+            Some(padded)
+        );
+        assert!(parse_sfx_shortcut("D,app.exe,,,,icon,extra").is_none());
         // Stripping a script keeps unrelated comment text.
         let kept = strip_sfx_script(&format!("keep me\n{script}\nand me"));
         assert_eq!(kept, ["keep me".to_string(), "and me".to_string()]);
@@ -40086,6 +40430,44 @@ mod tests {
         assert_eq!(back.dictionary, 64 * 1024 * 1024);
         assert_eq!(back.threads, 4);
         assert_eq!(back.update_mode, 3);
+        // Values with '#', '=', quotes, and line breaks
+        // round-trip; unknown lines survive a save; bundle
+        // sections never override core values; the ini
+        // spelling reads back as the same settings.
+        let tricky = Settings {
+            scan_cmd: "scan #1 \"quoted\" %f".into(),
+            method: "a#b=c".into(),
+            default_profile: "line\nbreak".into(),
+            ..s.clone()
+        };
+        fs::write(
+            &path,
+            "# keep this comment\nfuture_key = keepme\nlevel = 1\n[extra]\nlevel = 2\nmethod = wrong\n",
+        )
+        .unwrap();
+        save_settings_to(&tricky, &path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep this comment"), "{text}");
+        assert!(text.contains("future_key = keepme"), "{text}");
+        let back = load_settings_from(&path);
+        assert_eq!(back.scan_cmd, tricky.scan_cmd);
+        assert_eq!(back.method, tricky.method);
+        assert_eq!(back.default_profile, tricky.default_profile);
+        assert_eq!(back.level, 9);
+        let ini = dir.join("RustRAR.ini");
+        fs::write(
+            &ini,
+            "[RustRAR]\nLevel=7\nMethod=zstd\nSolid=1\nOverwriteMode=skip\nDictionary=3\nDictionaryBytes=33554432\nThreads=2\nUpdateMode=1\n",
+        )
+        .unwrap();
+        let back = load_settings_from(&ini);
+        assert_eq!(back.level, 7);
+        assert_eq!(back.method, "zstd");
+        assert!(back.solid);
+        assert_eq!(back.overwrite_mode, "skip");
+        assert_eq!(back.dictionary, 33554432);
+        assert_eq!(back.threads, 2);
+        assert_eq!(back.update_mode, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -42898,6 +43280,44 @@ mod tests {
             .collect();
         for key in CREDENTIAL_ENV_VARS {
             assert!(removed.iter().any(|k| k == key), "{key} not scrubbed");
+        }
+        // Another program inherits none of this program's
+        // environment: operation choices, role guards, and
+        // config/vault locations are scrubbed too. A
+        // relaunched copy keeps config/vault but not the
+        // operation choices or guards.
+        let removed_keys = |cmd: &std::process::Command| {
+            cmd.get_envs()
+                .filter(|(_, value)| value.is_none())
+                .map(|(key, _)| key.to_string_lossy().into_owned())
+                .collect::<Vec<String>>()
+        };
+        let mut external = std::process::Command::new("true");
+        scrub_external_env(&mut external);
+        let removed = removed_keys(&external);
+        for key in [
+            "RUSTAR_PASSWORD",
+            "RARINISWITCHES",
+            "RUSTAR_ILOG",
+            "RUSTAR_OVERWRITE",
+            "RUSTAR_SFX_SETUP",
+            "RUSTAR_IBCK_CHILD",
+            "RUSTAR_ELEVATED_RETRY",
+            "RUSTAR_ELEVATE_DRY",
+            "RUSTAR_CONFIG",
+            "RUSTAR_VAULT",
+        ] {
+            assert!(removed.iter().any(|k| k == key), "{key} leaks externally");
+        }
+        let mut relaunched = std::process::Command::new("true");
+        scrub_credential_env(&mut relaunched);
+        scrub_operation_env(&mut relaunched);
+        let removed = removed_keys(&relaunched);
+        for key in ["RUSTAR_ILOG", "RUSTAR_IBCK_CHILD", "RUSTAR_ELEVATED_RETRY"] {
+            assert!(removed.iter().any(|k| k == key), "{key} leaks to relaunch");
+        }
+        for key in ["RUSTAR_CONFIG", "RUSTAR_VAULT"] {
+            assert!(!removed.iter().any(|k| k == key), "{key} lost on relaunch");
         }
         // Declined consent is classified apart from other
         // launch failures, so callers can stay quiet.

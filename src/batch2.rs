@@ -48,26 +48,83 @@ pub fn favorite_move(favs: &mut Vec<String>, idx: usize, delta: isize) -> Result
 }
 
 /// Settings bundle: sections of key=value, full import/export.
+/// Values escape backslash, newline, and carriage return;
+/// decoding is a single left-to-right pass, so a literal
+/// backslash-n in a value round-trips instead of becoming
+/// a newline. Unknown escapes stay literal.
 pub fn bundle_encode(sections: &BTreeMap<String, BTreeMap<String, String>>) -> String {
     let mut out = String::from("# RustRAR settings bundle v1\n");
     for (sec, kv) in sections {
         out.push_str(&format!("[{sec}]\n"));
-        for (k, v) in kv { out.push_str(&format!("{k}={}\n", v.replace('\\', "\\\\").replace('\n', "\\n"))); }
+        for (k, v) in kv {
+            let escaped = v
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r");
+            out.push_str(&format!("{k}={escaped}\n"));
+        }
     }
     out
 }
+
+fn bundle_unescape(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut sec = "core".to_string();
     for (i, line) in text.lines().enumerate() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') || l.starts_with(';') { continue; }
-        if l.starts_with('[') && l.ends_with(']') { sec = l[1..l.len()-1].trim().to_string(); continue; }
-        let (k, v) = l.split_once('=').ok_or_else(|| format!("settings bundle line {}: expected key=value", i+1))?;
-        out.entry(sec.clone()).or_default().insert(k.trim().into(), v.replace("\\n", "\n").replace("\\\\", "\\"));
+        // Only the line ending is framing: a value's leading
+        // or trailing spaces are part of the value.
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') { continue; }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            sec = trimmed[1..trimmed.len()-1].trim().to_string();
+            continue;
+        }
+        let (k, v) = line.split_once('=').ok_or_else(|| format!("settings bundle line {}: expected key=value", i+1))?;
+        out.entry(sec.clone()).or_default().insert(k.trim().into(), bundle_unescape(v));
     }
     if out.is_empty() { return Err("settings bundle is empty".into()); }
     Ok(out)
+}
+
+/// Favorites from a bundle section, in list order. Keys are
+/// fav<index>; sorting them as text scrambles the list
+/// past nine entries (fav10 before fav2), so the numeric
+/// suffix decides. Non-numeric keys keep text order after.
+pub fn bundle_favorites(section: &BTreeMap<String, String>) -> Vec<String> {
+    let mut items: Vec<(usize, &String, &String)> = section
+        .iter()
+        .map(|(k, v)| {
+            let index = k
+                .strip_prefix("fav")
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(usize::MAX);
+            (index, k, v)
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    items.into_iter().map(|(_, _, v)| v.clone()).collect()
 }
 
 /// Theme package: a folder/zip-name with theme.txt key=value colors.
@@ -297,6 +354,24 @@ mod tests {
         let mut s = BTreeMap::new(); let mut kv = BTreeMap::new(); kv.insert("theme".into(),"dark".into()); s.insert("theme".into(),kv);
         assert_eq!(bundle_decode(&bundle_encode(&s)).unwrap(), s);
         assert!(bundle_decode("nonsense").is_err());
+        // Literal backslash sequences, real line breaks, and
+        // padded values round-trip exactly.
+        let mut s = BTreeMap::new();
+        let mut kv = BTreeMap::new();
+        kv.insert("literal".into(), "a\\nb\\\\c\\rd".into());
+        kv.insert("breaks".into(), "a\nb\rc".into());
+        kv.insert("padded".into(), "  spaced  ".into());
+        kv.insert("equals".into(), "k=v # not a comment".into());
+        s.insert("extra".into(), kv);
+        assert_eq!(bundle_decode(&bundle_encode(&s)).unwrap(), s);
+        // Favorites keep list order past nine entries.
+        let favs: BTreeMap<String, String> = (0..12)
+            .map(|i| (format!("fav{i}"), format!("path{i}")))
+            .collect();
+        assert_eq!(
+            bundle_favorites(&favs),
+            (0..12).map(|i| format!("path{i}")).collect::<Vec<_>>()
+        );
     }
     #[test] fn security_consumers() {
         assert!(prohibited_blocked("x.EXE", true, "*.exe;*.bat"));

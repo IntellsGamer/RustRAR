@@ -2140,7 +2140,7 @@ impl App {
                 // opening a viewer is not printing, and claiming
                 // "Printed" for it would be fake success.
                 let mut print_cmd = std::process::Command::new("lpr");
-                let status = crate::scrub_credential_env(&mut print_cmd)
+                let status = crate::scrub_external_env(&mut print_cmd)
                     .arg(&out)
                     .status()
                     .map_err(|e| {
@@ -2157,7 +2157,7 @@ impl App {
             } else if open && !viewer.trim().is_empty() {
                 let mut viewer_cmd =
                     std::process::Command::new(viewer.trim());
-                crate::scrub_credential_env(&mut viewer_cmd)
+                crate::scrub_external_env(&mut viewer_cmd)
                     .arg(&out)
                     .spawn()
                     .map_err(|e| format!("Cannot start viewer program: {e}"))?;
@@ -2311,7 +2311,7 @@ impl App {
                     }
                     _ => {}
                 }
-                crate::scrub_credential_env(&mut cmd)
+                crate::scrub_external_env(&mut cmd)
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
@@ -2613,6 +2613,27 @@ impl App {
         if !path.is_file() {
             self.status = format!("Cannot import settings: {} is not a file", path.display());
             return;
+        }
+        // A full bundle also carries [extra] and
+        // [favorites]; applying only the core values would
+        // silently drop them on import.
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if text.contains("[extra]") || text.contains("[favorites]") {
+                if let Ok(bundle) = crate::batch2::bundle_decode(&text) {
+                    if let Some(extra) = bundle.get("extra") {
+                        let map: HashMap<String, String> = extra
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        save_extra(&map);
+                    }
+                    if let Some(favs) = bundle.get("favorites") {
+                        self.favorites =
+                            crate::batch2::bundle_favorites(favs);
+                        save_lines("favorites.txt", &self.favorites);
+                    }
+                }
+            }
         }
         let settings = crate::load_settings_from(&path);
         self.level = settings.level;
@@ -6539,7 +6560,12 @@ fn relaunch_with_mesa(archive: &Option<PathBuf>) -> bool {
         }
     }
     let mut cmd = std::process::Command::new(&staged_exe);
+    // A fresh GUI copy: no credentials, and none of the
+    // launching process's operation choices or role guards
+    // (background/elevated-retry) leak into it. Config and
+    // vault locations stay, so it opens the same settings.
     crate::scrub_credential_env(&mut cmd);
+    crate::scrub_operation_env(&mut cmd);
     cmd.env("RUSTRAR_MESA", "1").env("GALLIUM_DRIVER", "llvmpipe");
     if let Some(a) = archive {
         cmd.arg(a);
