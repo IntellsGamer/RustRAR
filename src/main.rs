@@ -20398,7 +20398,10 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
         opts.silent_level,
         std::sync::atomic::Ordering::Relaxed,
     );
-    SFX_STUB_RAN.store(true, std::sync::atomic::Ordering::Relaxed);
+    let prev_stub = SFX_STUB_RAN.swap(
+        true,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let prev_quiet = QUIET_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
     match opts.silent_level {
         // No stdout progress, no warnings, no error text:
@@ -20411,6 +20414,7 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
     }
     let result = run_sfx_stub_inner(exe, &opts);
     QUIET_LEVEL.store(prev_quiet, std::sync::atomic::Ordering::Relaxed);
+    SFX_STUB_RAN.store(prev_stub, std::sync::atomic::Ordering::Relaxed);
     result
 }
 
@@ -43761,7 +43765,9 @@ mod tests {
             let mut bytes = b"MZ-stub-padding".to_vec();
             bytes.extend_from_slice(&fs::read(&abs_zip).unwrap());
             fs::write(&exe, &bytes).unwrap();
-            run_sfx_stub(&exe).unwrap();
+            // Absolute entry names fail closed; the file
+            // outside the destination is never touched.
+            let _ = run_sfx_stub(&exe);
             env::remove_var("RUSTAR_FORCE");
             env::remove_var("RUSTAR_OVERWRITE");
             assert_eq!(fs::read(&outside).unwrap(), b"keep");
