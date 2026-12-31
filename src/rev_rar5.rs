@@ -599,7 +599,14 @@ fn volume_names(
             || lower
                 .strip_prefix(&format!("{stem_l}.r"))
                 .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()));
-        if volume_like && !names.iter().any(|n| n.eq_ignore_ascii_case(h)) {
+        // A plain stem name invokes the set by its stem; it
+        // aliases the first volume whatever its file name is.
+        let plain_alias = lower == format!("{stem_l}.rar")
+            || lower == format!("{stem_l}.exe");
+        if volume_like
+            && !plain_alias
+            && !names.iter().any(|n| n.eq_ignore_ascii_case(h))
+        {
             return Err(format!(
                 "invoked name {h} is not a volume of the {stem} set ({}); refusing to guess the naming",
                 names.join(", ")
