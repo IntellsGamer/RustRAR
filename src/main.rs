@@ -19758,9 +19758,57 @@ fn trailer_layers_at(path: &Path, mut len: u64) -> Vec<TrailerLayer> {
 /// whole-file walk cannot see it; each layer is accepted
 /// only when its recorded length plus the payload offset
 /// lands exactly on the current end.
+/// ZIP payload offset when bytes follow the end record (a
+/// trailer the whole-file walk cannot place): locate the end
+/// record in the tail and derive the offset from its central
+/// directory fields, validated against the directory start.
+fn zip_payload_offset_loose(path: &Path) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let tail_len = file_len.min(22 + 65535 + 4096);
+    if tail_len < 22 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(file_len - tail_len)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail).ok()?;
+    let tail_start = file_len - tail_len;
+    let mut i = tail.len() - 22;
+    loop {
+        if &tail[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as u64;
+            let eocd_abs = tail_start + i as u64;
+            if eocd_abs + 22 + comment_len <= file_len {
+                let cd_size =
+                    u32::from_le_bytes(tail[i + 12..i + 16].try_into().ok()?) as u64;
+                let cd_off =
+                    u32::from_le_bytes(tail[i + 16..i + 20].try_into().ok()?) as u64;
+                if cd_size != 0xFFFF_FFFF && cd_off != 0xFFFF_FFFF {
+                    if let Some(offset) = eocd_abs
+                        .checked_sub(cd_size)
+                        .and_then(|n| n.checked_sub(cd_off))
+                    {
+                        let mut sig = [0u8; 4];
+                        if read_exact_at(&mut f, offset + cd_off, &mut sig).is_ok()
+                            && &sig == b"PK\x01\x02"
+                        {
+                            return Some(offset);
+                        }
+                    }
+                }
+            }
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
+}
+
 fn sfx_payload_trailers(path: &Path) -> Vec<&'static str> {
     let offset = zip_offset(path)
         .filter(|&o| o > 0)
+        .or_else(|| zip_payload_offset_loose(path).filter(|&o| o > 0))
         .or_else(|| rar_offset(path).filter(|&o| o > 0));
     let Some(offset) = offset else {
         return Vec::new();
@@ -30866,18 +30914,18 @@ fn existing_rev_files(
                 }
                 vol_crcs.clone()
             };
+            // A previous set for this stem and volume count is
+            // stale once the volumes change size or content:
+            // relevance is the set identity, not byte equality
+            // with the current volumes, or a resized set leaves
+            // its sequential tail behind to mix with new parity.
+            let _ = &mut actual_crcs;
             let relevant = if rar_rev {
-                rev_rar5::rev_file_info(&e.path()).is_some_and(|(rev_sizes, rev_crcs)| {
-                    rev_sizes == sizes
-                        && actual_crcs(&mut vol_crcs).is_some_and(|crcs| rev_crcs == crcs)
-                })
+                rev_rar5::rev_file_info(&e.path())
+                    .is_some_and(|(rev_sizes, _)| rev_sizes.len() == sizes.len())
             } else {
-                parse_rev_file(&e.path()).is_some_and(|info| {
-                    info.names == volume_names
-                        && info.sizes == sizes
-                        && actual_crcs(&mut vol_crcs)
-                            .is_some_and(|crcs| info.vol_crcs == crcs)
-                })
+                parse_rev_file(&e.path())
+                    .is_some_and(|info| info.names == volume_names)
             };
             if relevant {
                 out.push(e.path());
