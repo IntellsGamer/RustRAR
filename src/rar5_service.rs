@@ -603,7 +603,19 @@ pub struct ServiceInfo {
     pub main_flags: u64,
     pub volume: bool,
     pub volume_number: Option<u64>,
+    /// Canonical quick-open only: exactly one QO block and
+    /// exactly one locator record whose quick-open offset
+    /// points at that block. A duplicate block, a duplicate
+    /// locator, or a locator/QO mismatch is a hybrid, never
+    /// reported as plain quick-open presence.
     pub qo_present: bool,
+    pub qo_count: usize,
+    pub locator_count: usize,
+    /// Quick-open state is neither cleanly absent nor
+    /// canonical (see `qo_present`): mutations must rebuild
+    /// (canonicalizing to one block + one locator) or refuse,
+    /// never splice/in-place edit around the hybrid.
+    pub qo_hybrid: bool,
     pub qo_offset: u64, // locator value, 0 = not stored
     pub rr_percent: Option<u32>,
     pub rr_offset: u64,
@@ -651,7 +663,11 @@ fn rr_percent_of(extra: &[u8]) -> Option<u32> {
     for (rec_type, rec_body) in extra_records(extra) {
         if rec_type == 7 {
             let mut rp = 0usize;
-            return vint(rec_body, &mut rp).map(|pct| pct as u32);
+            // Saturate, never wrap: an untrusted percent past
+            // u32 range must stay visibly invalid (>1000) for
+            // the range checks, not alias a small valid value.
+            return vint(rec_body, &mut rp)
+                .map(|pct| u32::try_from(pct).unwrap_or(u32::MAX));
         }
     }
     None
@@ -693,6 +709,7 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
     // last one), matching repair: an earlier lookalike block
     // must not shadow the real record's percent.
     let mut rr_blocks: Vec<(u64, Option<u32>)> = Vec::new();
+    let mut qo_starts: Vec<u64> = Vec::new();
     let mut blocks = Vec::new();
     let mut main: Option<Block> = None;
     let mut end: Option<Block> = None;
@@ -790,6 +807,14 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
                 }
                 for (rec_type, rec_body) in extra_records(&block.extra) {
                     if rec_type == 1 {
+                        info.locator_count += 1;
+                        // The first locator record is
+                        // authoritative; duplicates make the
+                        // state a hybrid (counted above) and
+                        // must not silently override it.
+                        if info.locator_count > 1 {
+                            continue;
+                        }
                         let mut rp = 0usize;
                         if let Some(flags) = vint(rec_body, &mut rp) {
                             if flags & 0x0001 != 0 {
@@ -821,7 +846,8 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
             }
             2 | 3 => {
                 if block.htype == 3 && block.name.as_deref() == Some("QO") {
-                    info.qo_present = true;
+                    info.qo_count += 1;
+                    qo_starts.push(block.start);
                 }
                 if block.htype == 3 && block.name.as_deref() == Some("RR") {
                     rr_blocks.push((block.start, rr_percent_of(&block.extra)));
@@ -851,6 +877,17 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
         pos = data_end;
     }
     let main = main.ok_or_else(|| bad("corrupt RAR5 archive (no main header)"))?;
+    // Canonical quick-open is exactly one QO block plus
+    // exactly one locator record pointing at it. Cleanly
+    // absent is no QO block and no quick-open locator offset
+    // (a locator carrying only the recovery offset is fine).
+    // Anything else is a hybrid.
+    info.qo_present = info.qo_count == 1
+        && info.locator_count == 1
+        && info.qo_offset > 0
+        && qo_starts.first() == Some(&(main.start + info.qo_offset));
+    let qo_absent = info.qo_count == 0 && info.qo_offset == 0 && info.locator_count <= 1;
+    info.qo_hybrid = !info.qo_present && !qo_absent;
     if !rr_blocks.is_empty() {
         let chosen = if info.rr_offset > 0 {
             rr_blocks
@@ -1179,7 +1216,7 @@ pub fn qo_entries(path: &Path) -> Option<Vec<QoEntry>> {
     // listing from it would silently truncate the set listing
     // to one part. Fall back to the header walk, which follows
     // the set across volumes.
-    if s.info.volume || s.info.qo_offset == 0 {
+    if s.info.volume || !s.info.qo_present {
         return None;
     }
     let qo_pos = s.main.start + s.info.qo_offset;
@@ -1555,9 +1592,28 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
             )));
         }
     }
-    let want_qo = plan.qo.unwrap_or(s.info.qo_present);
+    // Preserving quick-open canonicalizes a hybrid (duplicate
+    // QO blocks / locator records, locator without a block,
+    // block without a locator) to exactly one regenerated
+    // block with one locator, atomically via the temp file
+    // below; it never carries the hybrid forward.
+    let want_qo = plan
+        .qo
+        .unwrap_or(s.info.qo_present || s.info.qo_hybrid);
     let want_rr: Option<u32> = match &plan.rr {
-        None => s.info.rr_percent.filter(|&p| p > 0),
+        None => match s.info.rr_percent {
+            // An existing record whose percent is missing or
+            // outside 1..=1000 is untrusted: refuse instead of
+            // silently dropping the protection (or inventing a
+            // percent). Explicit removal/replacement through
+            // the plan remains available.
+            Some(pct) if !(1..=1000).contains(&pct) => {
+                return Err(bad(
+                    "existing recovery record percent is invalid (must be 1-1000); refusing to rebuild and silently drop or invent protection (remove it with rr0 or replace it with rr<percent> first)",
+                ));
+            }
+            other => other,
+        },
         Some(inner) => *inner,
     };
     if let Some(pct) = want_rr {
@@ -2948,6 +3004,14 @@ fn locate_rr_by_records(f: &mut File, file_len: u64) -> Option<RrLocation> {
 /// locator falls back to the fully validated record scan.
 fn locate_rr(path: &Path) -> Option<RrLocation> {
     if let Ok(s) = scan(path) {
+        if s.info.qo_hybrid {
+            // Repair copies the protected region verbatim, so
+            // it cannot canonicalize a duplicate QO/locator
+            // hybrid sitting inside it, and must not vouch
+            // for the result as intact. No native repair;
+            // the caller falls back to salvage.
+            return None;
+        }
         // Prefer the locator-designated RR block: an extra/fake
         // RR service block must not shadow the real one, and the
         // percent comes from the chosen block itself.
@@ -3018,8 +3082,16 @@ fn locate_rr(path: &Path) -> Option<RrLocation> {
         return locate_rr_by_records(&mut f, file_len);
     }
     let mut rr_offset = 0u64;
+    let mut locator_count = 0usize;
     for (rec_type, rec_body) in extra_records(&main.extra) {
         if rec_type == 1 {
+            locator_count += 1;
+            if locator_count > 1 {
+                // Duplicate locator hybrid inside the
+                // protected region: repair cannot canonicalize
+                // it verbatim, so no native repair.
+                return None;
+            }
             let mut rp = 0usize;
             if let Some(flags) = vint(rec_body, &mut rp) {
                 if flags & 0x0001 != 0 {
@@ -3044,6 +3116,7 @@ fn locate_rr(path: &Path) -> Option<RrLocation> {
             let percent = rr_percent_of(&b.extra).unwrap_or(0);
             let trusted = b.htype == 3
                 && b.name.as_deref() == Some("RR")
+                && (1..=1000).contains(&percent)
                 && header_crc_ok(&mut f, b);
             (percent, trusted, b.header_end, b.data_end)
         }
@@ -4083,6 +4156,154 @@ mod tests {
         let repaired = dir.join("fixed.rar");
         let outcome = repair_rr(&path, &repaired).unwrap().expect("rr repair");
         assert_eq!(outcome.percent, 10, "{outcome:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_qo_and_locator_are_hybrid_then_canonicalized() {
+        let dir = crate::unique_temp_dir("rustrar-qo-hybrid-test").unwrap();
+        let payload: Vec<u8> =
+            (0..2_000u32).map(|i| ((i * 13 + i / 3) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "a.rar", &payload);
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(true),
+                rr: Some(None),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        let intact = fs::read(&path).unwrap();
+        let s = scan(&path).unwrap();
+        assert!(s.info.qo_present && !s.info.qo_hybrid, "{:?}", s.info);
+        let qo = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("QO"))
+            .unwrap()
+            .clone();
+        let end_start = s.end.as_ref().unwrap().start as usize;
+        // Duplicate QO block spliced before the end header:
+        // a hybrid, never plain quick-open, and listing must
+        // not trust it.
+        let mut bytes = intact[..end_start].to_vec();
+        bytes.extend_from_slice(&intact[qo.start as usize..qo.data_end as usize]);
+        bytes.extend_from_slice(&intact[end_start..]);
+        fs::write(&path, &bytes).unwrap();
+        let info = service_info(&path);
+        assert_eq!(info.qo_count, 2, "{info:?}");
+        assert!(!info.qo_present && info.qo_hybrid, "{info:?}");
+        assert!(qo_entries(&path).is_none());
+        // A preserving rebuild canonicalizes to exactly one.
+        rebuild(&path, &ServicePlan::default()).unwrap();
+        let info = service_info(&path);
+        assert_eq!(info.qo_count, 1, "{info:?}");
+        assert_eq!(info.locator_count, 1, "{info:?}");
+        assert!(info.qo_present && !info.qo_hybrid, "{info:?}");
+        assert!(qo_entries(&path).is_some());
+        // Duplicate locator record in the main header: also a
+        // hybrid, canonicalized by the same rebuild.
+        let intact = fs::read(&path).unwrap();
+        let s = scan(&path).unwrap();
+        let mut dup_locator = Vec::new();
+        {
+            let mut record = Vec::new();
+            crate::write_vint(&mut record, 1);
+            crate::write_vint(&mut record, 0x0001);
+            write_vint_padded(&mut record, s.info.qo_offset, 4);
+            crate::write_vint(&mut dup_locator, record.len() as u64);
+            dup_locator.extend_from_slice(&record);
+        }
+        let old_main_len = (s.main.data_end - s.main.start) as usize;
+        let main = main_header(
+            s.info.main_flags,
+            None,
+            &dup_locator,
+            Some((4, s.info.qo_offset)),
+            None,
+        );
+        let delta = main.len() as i64 - old_main_len as i64;
+        let main = main_header(
+            s.info.main_flags,
+            None,
+            &dup_locator,
+            Some((4, (s.info.qo_offset as i64 + delta) as u64)),
+            None,
+        );
+        let mut bytes = intact[..8].to_vec();
+        bytes.extend_from_slice(&main);
+        bytes.extend_from_slice(&intact[8 + old_main_len..]);
+        fs::write(&path, &bytes).unwrap();
+        let info = service_info(&path);
+        assert_eq!(info.locator_count, 2, "{info:?}");
+        assert!(!info.qo_present && info.qo_hybrid, "{info:?}");
+        rebuild(&path, &ServicePlan::default()).unwrap();
+        let info = service_info(&path);
+        assert_eq!(info.locator_count, 1, "{info:?}");
+        assert!(info.qo_present && !info.qo_hybrid, "{info:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_rr_percent_refuses_preserving_rebuild() {
+        let dir = crate::unique_temp_dir("rustrar-rr-invalid-percent-test").unwrap();
+        let payload: Vec<u8> =
+            (0..2_000u32).map(|i| ((i * 19 + i / 5) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "a.rar", &payload);
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(false),
+                rr: Some(Some(10)),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        let intact = fs::read(&path).unwrap();
+        let s = scan(&path).unwrap();
+        let rr = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
+            .unwrap()
+            .clone();
+        // 0, past the cap, and a value that would wrap u32
+        // into a valid-looking percent: all untrusted.
+        for pct in [0u64, 1001, (1u64 << 32) + 5] {
+            let mut extra = Vec::new();
+            let mut record = Vec::new();
+            crate::write_vint(&mut record, 7);
+            crate::write_vint(&mut record, pct);
+            crate::write_vint(&mut extra, record.len() as u64);
+            extra.extend_from_slice(&record);
+            let header =
+                service_header("RR", rr.data_end - rr.header_end, &extra, true);
+            let mut bytes = intact[..rr.start as usize].to_vec();
+            bytes.extend_from_slice(&header);
+            bytes.extend_from_slice(&intact[rr.header_end as usize..]);
+            fs::write(&path, &bytes).unwrap();
+            let reported = service_info(&path).rr_percent.unwrap();
+            assert!(!(1..=1000).contains(&reported), "pct {pct} reported {reported}");
+            // Preserving rebuild refuses and leaves the file
+            // byte-identical; explicit removal still works.
+            assert!(rebuild(&path, &ServicePlan::default()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            rebuild(
+                &path,
+                &ServicePlan {
+                    qo: None,
+                    rr: Some(None),
+                    comment: None,
+                    lock: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(service_info(&path).rr_percent, None);
+            fs::write(&path, &intact).unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
