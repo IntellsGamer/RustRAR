@@ -43,9 +43,12 @@ and in our benchmarks it archives and extracts faster than the original
 in most cases — see the honest numbers below, including the ones it
 loses.
 
-> RustRAR is an independent, clean-room implementation. It is not affiliated
-> with, endorsed by, or derived from the code of any other archiver. All
-> artwork is original to this project (see [License](#license)).
+> RustRAR is an independent implementation, not affiliated with or
+> endorsed by any other archiver. Compatibility and behavior are
+> checked against the original archiver and independent readers as
+> oracles; the RAR codec is built in, and third-party dependencies
+> (including vendored sevenz-rust, Apache-2.0) are listed in NOTICE.
+> Artwork is original to this project (see [License](#license)).
 
 ## Download
 
@@ -91,15 +94,23 @@ the file-associations component. Windows 11 may still show its one-time
   format SFX archives refuse add/update instead of being
   destroyed, duplicate or ambiguous recovery sets refuse, and
   SFX payload recovery is verified before extraction or Setup.
-- **Staged installs.** Unremovable extended attributes no
-  longer fail an install or strand the payload; rollback is
-  identity-checked and never deletes a file that appeared
-  meanwhile; recovery-volume padding is consistent.
+- **Staged installs.** Unremovable benign (`user.*`) extended
+  attributes no longer fail an install or strand the payload;
+  security and unknown attributes must read back exactly or
+  the install refuses. Rollback is identity-checked (including
+  case-insensitive alias locations) and never deletes a file
+  that appeared meanwhile; recovery-volume padding is
+  consistent.
 - **GUI and ZIP64.** Both front ends share one cleared
-  operation-option set, rename and Info read no dialog
-  options, Info snapshots cannot mix archive versions,
-  duplicate or mismatched local ZIP64 records refuse, and
-  `-ep4` prefix stripping folds case properly.
+  operation-option set with shared exclusions and settings
+  projection, rename/delete repack with neutral compression
+  defaults and Info reads no dialog options, Info snapshots
+  are bracketed by archive identity (stable identity, size,
+  and change times) so cached entries cannot mix with fresh
+  metadata from another version, duplicate or mismatched
+  local/central ZIP64 records and wrong-width data
+  descriptors refuse, and `-ep4` prefix stripping uses full
+  Unicode case folding (including `-ep4=<path>`).
 
 ## What's new in 10.8.38
 
@@ -227,14 +238,16 @@ same right-click cascade, same CLI switches your scripts use — except:
 - 🔓 **Open source, MIT.** Read it, fork it, ship it. Your archiver answers to you.
 - 🛡️ **Safety built in**: archive-bomb guard on actual decompressed bytes,
   path-traversal protection, hostile-archive hardening.
-- 🦀 **Written in Rust**, memory-safe by construction, single small binary.
+- 🦀 **Written in Rust**, memory-safe by construction; the main
+  application is one small executable (the installed product also
+  carries the Explorer shell-extension DLLs).
 
 ## Features
 
 | | |
 |---|---|
 | **Formats** | Create/extract RAR, ZIP, 7z, TAR (plain/GZ/BZ2/XZ/ZST — all in the Add dialog, TAR subtype dropdown included); extract single-stream GZ, BZ2, XZ, ZST. Unpack-only legacy CAB/ARJ/LZH/UUE/Z/ISO list/extract/test — see Formats below |
-| **Native RAR decoder** | Fully built-in RAR/RAR5 decoding — solid, encrypted, header-encrypted, volumes, PPMd, filters, comments. No third-party RAR code |
+| **Native RAR decoder** | Fully built-in RAR/RAR5 decoding — solid, encrypted, header-encrypted, volumes, PPMd, filters, comments. The RAR codec itself is native; other formats use the dependencies in NOTICE |
 | **Familiar UI** | Same menus, toolbar, dialogs, mnemonics and accelerators — native Win32, light + dark |
 | **Explorer integration** | Cascaded right-click submenu: Open / Extract files… / Extract here / Extract to folder |
 | **Compression** | Store → Best, solid archives, dictionary sizes up to 64 MiB declared window (`-md`), multithreaded create and extract (`-mt`), profiles |
@@ -343,17 +356,17 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   next to the exe for portable mode); the password itself is never
   saved, only whether one was set.
 - Context menu (installer): cascading **RustRAR** menu via
-  `RustRARExt.dll` (IExplorerCommand, the Windows 11 command model):
-  Open with RustRAR, Extract Here, Extract to folder, Test archive,
-  Add to ZIP archive. Registered as an ExplorerCommandHandler verb on
-  the same archive extensions as the file associations (ZIP, 7z, RAR,
-  TAR, TGZ, GZ, BZ2, XZ, ZST), all files and folders; flat Open /
-  Extract Here / Extract to folder / Add to ZIP verbs are registered
-  alongside as a fallback if the DLL cannot load. There is no shellex
-  ContextMenuHandlers registration (the DLL implements
-  IExplorerCommand, not IContextMenu); install and uninstall both
-  delete the legacy ContextMenuHandlers keys older versions wrote.
-  Uninstall removes all of it. If the exe or DLL is locked (RustRAR
+  `RustRARExt.dll`: Open with RustRAR, Extract Here, Extract to
+  folder, Test archive, Add to ZIP archive. One registered CLSID
+  serves every shell role — the IExplorerCommand cascade, the
+  classic IShellExtInit + IContextMenu menu (shellex
+  ContextMenuHandlers), drag-drop onto archives, and Archive /
+  Comment property pages — through shellex handler keys on the
+  archive ProgIds, all files and folders. No registry shell verbs
+  are registered; install and uninstall both delete the stale
+  flat/cascaded verbs, per-extension shellex keys, per-user hide
+  keys and extra CLSIDs older versions wrote. Uninstall removes
+  all of it. If the exe or DLL is locked (RustRAR
   running, Explorer holding the DLL) during install or uninstall,
   the locked file is renamed aside and deleted at reboot; if it
   cannot even be renamed, Setup/Uninstall stops before changing
@@ -365,7 +378,8 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
 Formats: ZIP (AES-256 password), 7z, RAR/RAR5 extraction via the
 fully built-in native decoder (solid, encrypted, header-encrypted,
 multi-volume, PPMd, delta/E8/E8E9/ARM/RGB/audio filters, comments,
-redirection entries; no third-party RAR code anywhere in the tree),
+redirection entries; the RAR codec is native, other formats use
+the dependencies listed in NOTICE),
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
 Unpack-only legacy formats: CAB (including multi-cabinet
 sets), ARJ (methods 0-4, garbled entries with a password,
@@ -570,8 +584,13 @@ uncompressed contents plus a combined digest.
   log when an operation fails.
 - Background: `-ibck` runs the operation in a detached background
   process and returns immediately.
-- Security info: `-oi[0-4]` saves file permissions on archiving and
-  restores them on extraction.
+- Identical files: `-oi[0-4][:<minsize>]` saves later files whose
+  content is identical to an earlier entry as references
+  (hard-link entries) instead of storing the data again; mode 0
+  and `-oi-` disable it, and the optional minimum size limits
+  references to files at least that large. TAR and RAR only —
+  ZIP/7z have no hard-link entries and refuse the switch.
+  (Permissions are `-ow` for owner/group; see below.)
 - NTFS streams: `-os` saves named alternate data streams as
   `file:stream` entries (ZIP/RAR) and restores them on extraction
   with `-os`. Windows only, refused loudly elsewhere; stream
