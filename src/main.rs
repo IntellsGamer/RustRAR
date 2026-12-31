@@ -5706,6 +5706,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "RUSTAR_QO",
         "RUSTAR_LOCK",
         "RUSTAR_SFX",
+        "RUSTAR_SFX_MODULE",
         "RUSTAR_COMMENT_FILE",
         "RUSTAR_COMMENT_STDIN",
         "RUSTAR_COMMENT_TEXT",
@@ -6819,8 +6820,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         "rn" | "rename" => {
             if args.len() < 4 || args.len() % 2 != 0 { return Err(bad("rn needs archive and old/new pairs")); }
-            for pair in args[2..].chunks(2) { rename_entry(Path::new(&args[1]), &pair[0], &pair[1])?; }
-            Ok(())
+            let pairs: Vec<(String, String)> = args[2..]
+                .chunks(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect();
+            rename_entries(Path::new(&args[1]), &pairs)
         }
         "u" | "update" => {
             if args.len() < 3 && !stdin_switch_active() { return Err(bad("u needs an archive and at least one file (or -si)")); }
@@ -11256,7 +11260,62 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
             return Err(bad("-z archive comment is only supported for ZIP and RAR archives"));
         }
         // Read it now so a missing comment file fails before creation.
-        let _ = comment_text_from_env()?;
+        let text = comment_text_from_env()?;
+        if is_zip {
+            // The comment (and a following -k lock marker)
+            // must fit the ZIP limit and must not spoof the
+            // lock marker; failing here keeps a refused
+            // combination from leaving a created archive
+            // behind when the post-create step rejects it.
+            if let Some(text) = &text {
+                let lock_after = env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1");
+                validate_zip_user_comment(text, lock_after)?;
+                // An SFX conversion merges its script into the
+                // same comment after the lock step; the merged
+                // comment must still fit, or conversion would
+                // fail with the payload archive already built.
+                if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+                    let opts = SfxOptions::from_env();
+                    if opts.any() {
+                        let script_len = opts.script_lines().join("\n").len();
+                        let total = text.len()
+                            + script_len
+                            + 1
+                            + if lock_after {
+                                LOCK_MARKER.len() + 1
+                            } else {
+                                0
+                            };
+                        if total > 0xFFFF {
+                            return Err(bad(
+                                "ZIP archive comment plus SFX script exceeds the 65535-byte format limit",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    } else if is_zip
+        && env::var("RUSTAR_LOCK").is_ok_and(|v| v == "1")
+        && archive.is_file()
+    {
+        // Locking an existing archive appends the marker to
+        // its current comment; refuse before the update when
+        // that would overflow the ZIP comment limit.
+        if let Some(eocd) = parse_zip_eocd(archive) {
+            let already = String::from_utf8_lossy(&eocd.comment)
+                .lines()
+                .any(|l| l.trim() == LOCK_MARKER);
+            let total = eocd.comment.len()
+                + LOCK_MARKER.len()
+                + usize::from(!eocd.comment.is_empty() && !eocd.comment.ends_with(b"\n"));
+            if !already && total > 0xFFFF {
+                return Err(bad(&format!(
+                    "ZIP archive comment is {} bytes; locking would exceed the 65535-byte format limit",
+                    eocd.comment.len()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -11264,6 +11323,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
 fn comment_requested() -> bool {
     env::var("RUSTAR_COMMENT_FILE").is_ok_and(|v| !v.is_empty())
         || env::var("RUSTAR_COMMENT_STDIN").is_ok_and(|v| v == "1")
+        || env::var("RUSTAR_COMMENT_TEXT").is_ok()
 }
 
 /// Comment text from -z[file] / bare -z (stdin), read once and cached.
@@ -19406,22 +19466,72 @@ fn ensure_unlocked(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// True when a user-supplied ZIP comment carries the lock
+/// marker as its own line. Such a comment would make the
+/// archive read as locked without a lock operation, and a
+/// later unlock would delete that user line, so user comment
+/// entry points refuse it; the marker is written only by the
+/// lock operation itself.
+fn comment_has_lock_marker(text: &str) -> bool {
+    text.lines().any(|l| l.trim() == LOCK_MARKER)
+}
+
+/// Validate a user ZIP comment before any archive is created
+/// or modified: no lock-marker spoof, and the comment (plus
+/// the marker a following lock step appends) fits the u16
+/// EOCD comment length. Checking only at write time left a
+/// freshly created archive behind when the comment or lock
+/// step then failed.
+fn validate_zip_user_comment(text: &str, lock_after: bool) -> io::Result<()> {
+    if comment_has_lock_marker(text) {
+        return Err(bad(
+            "ZIP archive comment cannot contain the lock marker line; use k to lock the archive",
+        ));
+    }
+    let total = text.len()
+        + if lock_after {
+            LOCK_MARKER.len() + usize::from(!text.is_empty())
+        } else {
+            0
+        };
+    if total > 0xFFFF {
+        return Err(bad(&format!(
+            "ZIP archive comment is {} bytes; the format limit is 65535 bytes{}",
+            text.len(),
+            if lock_after {
+                " (including the lock marker)"
+            } else {
+                ""
+            }
+        )));
+    }
+    Ok(())
+}
+
 /// Lock/unlock a ZIP: marker line in the archive comment; delete, rename,
-/// update and comment changes refuse locked archives.
+/// update and comment changes refuse locked archives. An SFX
+/// payload is refused for both formats: the ZIP rewrite
+/// writes the payload at offset 0 and would strip the stub,
+/// and the RAR lock bit sits at a payload offset the plain
+/// header walk does not address.
 pub fn lock_archive(path: &Path, lock: bool) -> io::Result<()> {
     if volume_parts(path).is_some() {
         return Err(bad("lock supports a single archive file, not volumes"));
     }
+    ensure_not_sfx(path, if lock { "lock" } else { "unlock" })?;
     match detect(path)? {
         Format::Zip => {}
         Format::Rar => return rar_set_locked(path, lock),
         _ => return Err(bad("lock only supports ZIP and RAR archives")),
     }
-    let current = {
-        let z = open_zip(path)?;
-        String::from_utf8_lossy(z.comment()).into_owned()
-    };
-    let already = current.lines().any(|l| l.trim() == LOCK_MARKER);
+    // Work on the raw comment bytes so a non-UTF-8 comment
+    // survives a lock/unlock round-trip byte for byte.
+    let current = parse_zip_eocd(path)
+        .ok_or_else(|| bad("not a readable ZIP archive"))?
+        .comment;
+    let already = String::from_utf8_lossy(&current)
+        .lines()
+        .any(|l| l.trim() == LOCK_MARKER);
     if lock && already {
         println!("{} is already locked", path.display());
         return Ok(());
@@ -19430,26 +19540,49 @@ pub fn lock_archive(path: &Path, lock: bool) -> io::Result<()> {
         println!("{} is not locked", path.display());
         return Ok(());
     }
-    let new_comment = if lock {
-        if current.is_empty() {
-            LOCK_MARKER.to_string()
-        } else {
-            format!("{current}\n{LOCK_MARKER}")
+    let new_comment: Vec<u8> = if lock {
+        let total = current.len()
+            + LOCK_MARKER.len()
+            + usize::from(!current.is_empty() && !current.ends_with(b"\n"));
+        if total > 0xFFFF {
+            return Err(bad(&format!(
+                "ZIP archive comment is {} bytes; locking would exceed the 65535-byte format limit",
+                current.len()
+            )));
         }
+        let mut out = current.clone();
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(LOCK_MARKER.as_bytes());
+        out
     } else {
-        current
-            .lines()
-            .filter(|l| l.trim() != LOCK_MARKER)
-            .collect::<Vec<_>>()
-            .join("\n")
+        // Drop marker lines, keeping every other byte and
+        // line ending exactly as stored.
+        let mut out = Vec::with_capacity(current.len());
+        for line in current.split_inclusive(|&b| b == b'\n') {
+            let text = String::from_utf8_lossy(line);
+            if text.trim() != LOCK_MARKER {
+                out.extend_from_slice(line);
+            }
+        }
+        out
     };
-    set_zip_comment(path, &new_comment)?;
+    set_zip_comment_bytes(path, &new_comment)?;
     println!("{} {}", if lock { "locked" } else { "unlocked" }, path.display());
     Ok(())
 }
 
+/// Internal ZIP comment write. Callers are the lock toggle
+/// and SFX script merging, both of which must work on a
+/// locked payload while preserving its marker; user comment
+/// entry points check the lock state before calling in.
 fn set_zip_comment(path: &Path, text: &str) -> io::Result<()> {
-    rewrite_zip_manual(path, |_| ZipKeep::Keep, Some(text.as_bytes()), &[])?;
+    set_zip_comment_bytes(path, text.as_bytes())
+}
+
+fn set_zip_comment_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    rewrite_zip_manual_inner(path, |_| ZipKeep::Keep, Some(bytes), &[], true)?;
     Ok(())
 }
 
@@ -19515,6 +19648,14 @@ fn copy_zip_local_record(
     out: &mut impl Write,
     new_local_off: u64,
 ) -> io::Result<Vec<u8>> {
+    // The local and central name lengths are u16 fields:
+    // refuse a longer rename instead of wrapping the length
+    // and writing a corrupt record.
+    if new_name.is_some_and(|n| n.len() > 0xFFFF) {
+        return Err(bad(
+            "entry name too long for ZIP (over 65535 bytes)",
+        ));
+    }
     src.seek(SeekFrom::Start(payload_offset + rec.local_off))?;
     let mut hdr = [0u8; 30];
     src.read_exact(&mut hdr)
@@ -19590,37 +19731,98 @@ fn copy_zip_local_record(
         cd.extend_from_slice(new_name.as_bytes());
         cd.extend_from_slice(&tail);
     }
+    // Local offset: plain u32 field, ZIP64 extra slot, or
+    // both. Some writers store the offset slot in the ZIP64
+    // extra even when the plain field is not the sentinel;
+    // that slot must move with the record or readers that
+    // prefer the extra follow a stale offset. A rewrite that
+    // pushes a record past the plain field's range converts
+    // the record to the sentinel-plus-extra form.
     let cd_local = u32le(&cd, 42);
+    let need_zip64_off = new_local_off > 0xFFFF_FFFE;
+    let name_len = u16le(&cd, 28) as usize;
+    let extra_len = u16le(&cd, 30) as usize;
+    let extra_start = 46 + name_len;
+    let extra_end = extra_start + extra_len;
+    // ZIP64 extra values appear in uncompressed-size,
+    // compressed-size, local-offset order, one per sentinel
+    // field; the offset slot follows the size slots.
+    let slot_rel = [u32le(&cd, 24), u32le(&cd, 20)]
+        .iter()
+        .filter(|&&v| v == 0xFFFF_FFFF)
+        .count()
+        * 8;
+    let mut zip64_field: Option<(usize, usize)> = None; // (field start, body size)
+    let mut e = extra_start;
+    while e + 4 <= extra_end.min(cd.len()) {
+        let tag = u16le(&cd, e);
+        let sz = u16le(&cd, e + 2) as usize;
+        if e + 4 + sz > extra_end {
+            break;
+        }
+        if tag == 0x0001 && zip64_field.is_none() {
+            zip64_field = Some((e, sz));
+        }
+        e += 4 + sz;
+    }
+    let slot_pos = zip64_field.and_then(|(field, sz)| {
+        let q = field + 4 + slot_rel;
+        (slot_rel + 8 <= sz && q + 8 <= cd.len()).then_some(q)
+    });
+    // With a plain (non-sentinel) offset field, an extra slot
+    // is only unambiguous when the extra body ends right
+    // after it (optionally followed by the disk field); a
+    // longer body carries size values in that position.
+    let slot_matches = slot_pos.is_some_and(|q| {
+        zip64_field.is_some_and(|(_, sz)| sz == slot_rel + 8 || sz == slot_rel + 12)
+            && u64::from_le_bytes(cd[q..q + 8].try_into().unwrap()) == rec.local_off
+    });
     if cd_local == 0xFFFF_FFFF {
-        // Patch the ZIP64 extra local-offset field in place.
-        let name_len = u16le(&cd, 28) as usize;
-        let extra_len = u16le(&cd, 30) as usize;
-        let extra_start = 46 + name_len;
-        let mut e = extra_start;
-        let mut patched = false;
-        while e + 4 <= extra_start + extra_len {
-            let tag = u16le(&cd, e);
-            let sz = u16le(&cd, e + 2) as usize;
-            if tag == 0x0001 {
-                let mut q = e + 4;
-                if u32le(&cd, 24) == 0xFFFF_FFFF {
-                    q += 8;
-                }
-                if u32le(&cd, 20) == 0xFFFF_FFFF {
-                    q += 8;
-                }
-                if q + 8 <= e + 4 + sz {
-                    cd[q..q + 8].copy_from_slice(&new_local_off.to_le_bytes());
-                    patched = true;
-                }
-            }
-            e += 4 + sz;
-        }
-        if !patched {
+        let Some(q) = slot_pos else {
             return Err(bad("corrupt ZIP64 extra field (local offset)"));
+        };
+        cd[q..q + 8].copy_from_slice(&new_local_off.to_le_bytes());
+    } else if slot_matches {
+        let q = slot_pos.unwrap();
+        cd[q..q + 8].copy_from_slice(&new_local_off.to_le_bytes());
+        if need_zip64_off {
+            cd[42..46].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        } else {
+            cd[42..46].copy_from_slice(&(new_local_off as u32).to_le_bytes());
         }
-    } else if new_local_off > 0xFFFF_FFFE {
-        return Err(bad("archive too large to rewrite without ZIP64 conversion"));
+    } else if need_zip64_off {
+        // Convert: sentinel plain field plus an offset slot
+        // inserted into (or appended as) the ZIP64 extra.
+        let grow = if zip64_field.is_some() { 8 } else { 12 };
+        if extra_len + grow > 0xFFFF {
+            return Err(bad(
+                "central directory extra field too large for ZIP64 conversion",
+            ));
+        }
+        match zip64_field {
+            Some((field, sz)) => {
+                if slot_rel > sz {
+                    return Err(bad("corrupt ZIP64 extra field (local offset)"));
+                }
+                let q = field + 4 + slot_rel;
+                cd.splice(q..q, new_local_off.to_le_bytes());
+                cd[field + 2..field + 4]
+                    .copy_from_slice(&((sz + 8) as u16).to_le_bytes());
+            }
+            None => {
+                let mut field = Vec::with_capacity(12);
+                field.extend_from_slice(&0x0001u16.to_le_bytes());
+                field.extend_from_slice(&8u16.to_le_bytes());
+                field.extend_from_slice(&new_local_off.to_le_bytes());
+                cd.splice(extra_end..extra_end, field);
+            }
+        }
+        cd[30..32].copy_from_slice(&((extra_len + grow) as u16).to_le_bytes());
+        cd[42..46].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // Version needed to extract: at least 4.5 for ZIP64.
+        if u16le(&cd, 6) < 45 {
+            cd[6..8].copy_from_slice(&45u16.to_le_bytes());
+        }
     } else {
         cd[42..46].copy_from_slice(&(new_local_off as u32).to_le_bytes());
     }
@@ -19683,9 +19885,19 @@ fn write_zip_eocd(
 /// Returns (copied, changed).
 fn rewrite_zip_manual(
     path: &Path,
+    decide: impl FnMut(&ZipCdRecord) -> ZipKeep,
+    comment_override: Option<&[u8]>,
+    append: &[&CollectEntry],
+) -> io::Result<(usize, usize)> {
+    rewrite_zip_manual_inner(path, decide, comment_override, append, false)
+}
+
+fn rewrite_zip_manual_inner(
+    path: &Path,
     mut decide: impl FnMut(&ZipCdRecord) -> ZipKeep,
     comment_override: Option<&[u8]>,
     append: &[&CollectEntry],
+    allow_locked: bool,
 ) -> io::Result<(usize, usize)> {
     if detect(path)? != Format::Zip {
         return Err(bad("only ZIP archives can be modified in place"));
@@ -19693,7 +19905,20 @@ fn rewrite_zip_manual(
     if is_volume_set(path) {
         return Err(bad("cannot modify a volume set in place; reassemble it first"));
     }
-    ensure_unlocked(path)?;
+    // The rewrite writes the payload at offset 0, so an SFX
+    // stub would be stripped and the .exe left as a plain
+    // ZIP. Every in-place mutator refuses here, whatever
+    // entry point reached the rewrite.
+    ensure_not_sfx(path, "archive modification")?;
+    if !allow_locked {
+        ensure_unlocked(path)?;
+    }
+    if comment_override.is_some_and(|c| c.len() > 0xFFFF) {
+        return Err(bad(&format!(
+            "ZIP archive comment is {} bytes; the format limit is 65535 bytes",
+            comment_override.unwrap().len()
+        )));
+    }
     warn_trailer_strip(path);
     let eocd = parse_zip_eocd(path).ok_or_else(|| bad("corrupt ZIP (no end of central directory)"))?;
     let records = zip_cd_records(path)?;
@@ -20570,119 +20795,255 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Case-folding key for rename collision checks, following
+/// NTFS name equivalence rather than full Unicode folding:
+/// each character folds by its single-character lowercase
+/// mapping (so a ligature or dotted capital that NTFS keeps
+/// distinct does not collide, while the Kelvin sign folds
+/// to k), and trailing dots/spaces in a component are
+/// insignificant unless incompatible names are allowed.
+fn rename_fold_key(name: &str, allow_incompatible: bool) -> String {
+    name.trim_end_matches('/')
+        .split('/')
+        .map(|part| {
+            let part = if allow_incompatible {
+                part
+            } else {
+                part.trim_end_matches(['.', ' '])
+            };
+            part.chars()
+                .map(|c| {
+                    let mut lower = c.to_lowercase();
+                    match (lower.next(), lower.next()) {
+                        (Some(single), None) => single,
+                        _ => c,
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
+    rename_entries(path, &[(old.to_string(), new.to_string())])
+}
+
+/// Rename one or more entries as a single operation. Every
+/// pair is validated against the namespace that results
+/// from applying all of them at once, before any mutation:
+/// a missing source, an unsafe or over-long target, or a
+/// collision between targets (including duplicate targets
+/// and case-fold variants) refuses the whole command with
+/// the archive untouched, instead of applying the pairs
+/// before the failing one. Sources are matched by their
+/// original names, so swaps and chains rename correctly.
+pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()> {
+    if pairs.is_empty() {
+        return Err(bad("rn needs archive and old/new pairs"));
+    }
     ensure_not_sfx(path, "rename")?;
     if let Ok(Format::Legacy(kind)) = detect(path) {
         return Err(bad(&format!("{} archives are unpack-only; entries cannot be renamed", kind.label())));
     }
-    if is_volume_set(path) && !matches!(detect(path), Ok(Format::Rar)) {
+    let format = detect(path)?;
+    if !matches!(format, Format::Zip | Format::Rar) {
+        return Err(bad("rename only supports ZIP and RAR archives"));
+    }
+    if is_volume_set(path) && format != Format::Rar {
         return Err(bad("cannot modify a volume set in place; reassemble it first"));
     }
-    let old = normalize_entry_name(old).trim_end_matches('/').to_string();
-    let new = normalize_entry_name(new).trim_end_matches('/').to_string();
-    if old.is_empty() || new.is_empty() || old == new {
-        return Err(bad("unsafe entry name"));
+    ensure_unlocked(path)?;
+    let mut renames: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+    for (old, new) in pairs {
+        let old = normalize_entry_name(old).trim_end_matches('/').to_string();
+        let new = normalize_entry_name(new).trim_end_matches('/').to_string();
+        if old.is_empty() || new.is_empty() || old == new {
+            return Err(bad("unsafe entry name"));
+        }
+        // Validate every component of the target with the
+        // archive-internal check: any colon (ADS/drive, `a:b`
+        // included) is rejected on every platform, as are
+        // Windows-illegal characters, reserved device names,
+        // trailing dot/space, traversal and empty/dot
+        // components. A plain Unix `a\b` target stays legal
+        // there (literal backslash).
+        for part in new.split('/') {
+            check_component(part)
+                .map_err(|_| bad(&format!("unsafe new entry name: {new}")))?;
+        }
+        if new.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+            return Err(bad(&format!("unsafe new entry name: {new}")));
+        }
+        safe_join(Path::new("."), &new)?;
+        if new.starts_with(&format!("{old}/")) {
+            return Err(bad("cannot rename an entry into its own subtree"));
+        }
+        renames.push((old, new));
     }
-    // Validate every component of the target with the
-    // archive-internal check: any colon (ADS/drive, `a:b`
-    // included) is rejected on every platform, as are
-    // Windows-illegal characters, reserved device names, trailing
-    // dot/space, traversal and empty/dot components. A plain Unix
-    // `a\b` target stays legal there (literal backslash).
-    for part in new.split('/') {
-        check_component(part)
-            .map_err(|_| bad(&format!("unsafe new entry name: {new}")))?;
-    }
-    if new.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
-        return Err(bad(&format!("unsafe new entry name: {new}")));
-    }
-    safe_join(Path::new("."), &new)?;
-    if new.starts_with(&format!("{old}/")) {
-        return Err(bad("cannot rename an entry into its own subtree"));
+    // Overlapping sources would map one entry through two
+    // pairs; refuse instead of picking a winner.
+    for i in 0..renames.len() {
+        for j in i + 1..renames.len() {
+            let (a, b) = (&renames[i].0, &renames[j].0);
+            if a == b
+                || a.starts_with(&format!("{b}/"))
+                || b.starts_with(&format!("{a}/"))
+            {
+                return Err(bad(&format!(
+                    "overlapping rename sources: {a} and {b}"
+                )));
+            }
+        }
     }
     let infos = list_entry_infos(path)?;
-    let old_prefix = format!("{old}/");
-    let new_prefix = format!("{new}/");
-    let found = infos
+    for (old, _) in &renames {
+        let old_prefix = format!("{old}/");
+        let found = infos
+            .iter()
+            .any(|e| e.name.trim_end_matches('/') == old || e.name.starts_with(&old_prefix));
+        if !found {
+            // No rewrite on a missing entry.
+            return Err(bad(&format!("entry {old} not found in {}", path.display())));
+        }
+    }
+    // Map every entry through the pairs by its original name.
+    let map_name = |name: &str| -> Option<(usize, String)> {
+        let base = name.trim_end_matches('/');
+        for (idx, (old, new)) in renames.iter().enumerate() {
+            if base == old {
+                let slash = if name.ends_with('/') { "/" } else { "" };
+                return Some((idx, format!("{new}{slash}")));
+            }
+            let old_prefix = format!("{old}/");
+            if let Some(rest) = name.strip_prefix(&old_prefix) {
+                return Some((idx, format!("{new}/{rest}")));
+            }
+        }
+        None
+    };
+    // (final name, is_dir, source pair when renamed)
+    let finals: Vec<(String, bool, Option<usize>)> = infos
         .iter()
-        .any(|e| e.name.trim_end_matches('/') == old || e.name.starts_with(&old_prefix));
-    if !found {
-        // No rewrite on a missing entry.
-        return Err(bad(&format!("entry {old} not found in {}", path.display())));
+        .map(|e| match map_name(&e.name) {
+            Some((idx, final_name)) => (final_name, e.is_dir, Some(idx)),
+            None => (e.name.clone(), e.is_dir, None),
+        })
+        .collect();
+    if format == Format::Zip {
+        // Every resulting name must fit the u16 name-length
+        // fields, including children lengthened by a renamed
+        // parent directory.
+        for (final_name, _, pair) in &finals {
+            if pair.is_some() && final_name.len() > 0xFFFF {
+                return Err(bad(&format!(
+                    "entry name too long for ZIP (over 65535 bytes): {}...",
+                    final_name.chars().take(64).collect::<String>()
+                )));
+            }
+        }
     }
-    // Collision precheck for every format, before any rewrite:
-    // exact target, target subtree, a file standing where a
-    // target parent directory must go, and case-insensitive
-    // variants (Windows filesystems fold case, so a staging
-    // rename onto a case-variant would delete that entry).
-    let new_lower = new.to_lowercase();
-    let new_prefix_lower = format!("{new_lower}/");
-    if infos.iter().any(|e| {
-        let name = e.name.trim_end_matches('/');
-        let lower = name.to_lowercase();
-        let in_old = name == old || e.name.starts_with(&old_prefix);
-        !in_old
-            && (lower == new_lower
-                || lower.starts_with(&new_prefix_lower)
-                || (!e.is_dir && new_lower.starts_with(&format!("{lower}/"))))
-    }) {
-        return Err(bad(&format!("entry {new} already exists")));
+    // Collision precheck against the final namespace, before
+    // any rewrite: duplicate targets, an unchanged entry at
+    // or under a target, a file standing where a target
+    // parent directory must go, and fold variants (NTFS
+    // folds case and trailing dots/spaces, so a staging
+    // rename onto such a variant would delete that entry).
+    // Entries renamed by the same pair (a directory and its
+    // children, duplicate copies of one entry) keep their
+    // relative names and do not collide with each other.
+    let allow_incompatible = env::var("RUSTAR_ONI").is_ok_and(|v| v == "1");
+    let fold_keys: Vec<String> = finals
+        .iter()
+        .map(|(name, _, _)| rename_fold_key(name, allow_incompatible))
+        .collect();
+    // A target directory that already holds unchanged
+    // entries is a collision even when the archive stores
+    // no explicit directory entry for it.
+    for (_, new) in &renames {
+        let target = rename_fold_key(new, allow_incompatible);
+        if finals.iter().zip(fold_keys.iter()).any(|((_, _, pair), key)| {
+            pair.is_none() && (key == &target || key.starts_with(&format!("{target}/")))
+        }) {
+            return Err(bad(&format!("entry {new} already exists")));
+        }
     }
-    if matches!(detect(path), Ok(Format::Rar)) {
-        // Rename onto an existing name replaces it, like the
-        // original (interop rename-collide); repack preserves
-        // solid/encryption/volumes.
-        let (old_c, new_c) = (old.clone(), new.clone());
+    for (i, (final_name, is_dir, pair)) in finals.iter().enumerate() {
+        let Some(pair) = pair else { continue };
+        for (j, (_, other_is_dir, other_pair)) in finals.iter().enumerate() {
+            if i == j || *other_pair == Some(*pair) {
+                continue;
+            }
+            let (mine, theirs) = (&fold_keys[i], &fold_keys[j]);
+            let collision = mine == theirs
+                || (other_pair.is_none() && theirs.starts_with(&format!("{mine}/")))
+                || (!other_is_dir && mine.starts_with(&format!("{theirs}/")))
+                || (!is_dir && theirs.starts_with(&format!("{mine}/")));
+            if collision {
+                return Err(bad(&format!(
+                    "entry {} already exists",
+                    final_name.trim_end_matches('/')
+                )));
+            }
+        }
+    }
+    if format == Format::Rar {
+        // Repack preserves solid/encryption/volumes. Sources
+        // move to staging names first so swaps and chains do
+        // not collide with destinations that are themselves
+        // being renamed away.
+        let renames_c = renames.clone();
         rewrite_rar_entries(path, |staging, _infos| {
-            let src = staging.join(&old_c);
-            let dst = staging.join(&new_c);
-            if !src.exists() && fs::symlink_metadata(&src).is_err() {
-                return Err(bad(&format!("entry {old_c} not found")));
+            let mut temps: Vec<PathBuf> = Vec::with_capacity(renames_c.len());
+            for (idx, (old, _)) in renames_c.iter().enumerate() {
+                let src = staging.join(old);
+                if !src.exists() && fs::symlink_metadata(&src).is_err() {
+                    return Err(bad(&format!("entry {old} not found")));
+                }
+                let mut temp = staging.join(format!(".rustrar-rename-{idx}"));
+                let mut extra = 0usize;
+                while fs::symlink_metadata(&temp).is_ok() {
+                    extra += 1;
+                    temp = staging.join(format!(".rustrar-rename-{idx}-{extra}"));
+                }
+                fs::rename(&src, &temp)?;
+                temps.push(temp);
             }
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
+            for (temp, (_, new)) in temps.iter().zip(renames_c.iter()) {
+                let dst = staging.join(new);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                // Never delete an existing entry to make room:
+                // renaming onto another entry is a collision.
+                if fs::symlink_metadata(&dst).is_ok() {
+                    return Err(bad(&format!("entry {new} already exists")));
+                }
+                fs::rename(temp, &dst)?;
             }
-            // Never delete an existing entry to make room:
-            // renaming onto another entry is a collision.
-            if fs::symlink_metadata(&dst).is_ok() {
-                return Err(bad(&format!("entry {new_c} already exists")));
-            }
-            fs::rename(&src, &dst)?;
-            Ok(1)
+            Ok(renames_c.len())
         })?;
+    } else {
+        let (_copied, changed) = rewrite_zip_manual(
+            path,
+            |rec| match map_name(&rec.name) {
+                Some((_, final_name)) => ZipKeep::Rename(final_name),
+                None => ZipKeep::Keep,
+            },
+            None,
+            &[],
+        )?;
+        if changed == 0 {
+            return Err(bad(&format!(
+                "entry {} not found in {}",
+                renames[0].0,
+                path.display()
+            )));
+        }
+    }
+    for (old, new) in &renames {
         println!("renamed {old} -> {new} in {}", path.display());
-        return Ok(());
     }
-    let is_dir_rename = infos.iter().any(|e| e.name.starts_with(&old_prefix));
-    if infos.iter().any(|e| {
-        (e.name.trim_end_matches('/') == new
-            || (is_dir_rename && e.name.starts_with(&new_prefix)))
-            && !e.name.starts_with(&old_prefix)
-            && e.name.trim_end_matches('/') != old
-    }) {
-        return Err(bad(&format!("entry {new} already exists")));
-    }
-    let (_copied, changed) = rewrite_zip_manual(
-        path,
-        |rec| {
-            let name = &rec.name;
-            if name == &old {
-                ZipKeep::Rename(new.clone())
-            } else if name == &old_prefix {
-                ZipKeep::Rename(new_prefix.clone())
-            } else if name.starts_with(&old_prefix) {
-                ZipKeep::Rename(format!("{new_prefix}{}", &name[old_prefix.len()..]))
-            } else {
-                ZipKeep::Keep
-            }
-        },
-        None,
-        &[],
-    )?;
-    if changed == 0 {
-        return Err(bad(&format!("entry {old} not found in {}", path.display())));
-    }
-    println!("renamed {old} -> {new} in {}", path.display());
     Ok(())
 }
 
@@ -23718,10 +24079,15 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             } else {
                 env::set_var("RUSTAR_COMMENT_FILE", file);
             }
-        } else if a == "-sfx" {
+        } else if let Some(module) = a.strip_prefix("-sfx") {
+            // -sfx[module] after the archive, matching the
+            // form accepted before it.
             env::set_var("RUSTAR_SFX", "1");
+            if !module.is_empty() {
+                env::set_var("RUSTAR_SFX_MODULE", module);
+            }
         } else {
-            return Err(bad(&format!("unknown ch switch {a} (use -rr[N], -qo[-], -k, -z[file], -sfx)")));
+            return Err(bad(&format!("unknown ch switch {a} (use -rr[N], -qo[-], -k, -z[file], -sfx[module])")));
         }
     }
     // Prevalidate every requested change before the first
@@ -23768,6 +24134,33 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
     }
     if want_lock && !matches!(format, Format::Zip | Format::Rar) {
         return Err(bad("-k lock is only supported for ZIP and RAR archives"));
+    }
+    if format == Format::Zip {
+        // Comment plus lock marker must fit the ZIP limit,
+        // and a user comment must not spoof the marker;
+        // refuse before the snapshot/mutation sequence.
+        match &comment_text {
+            Some(text) => validate_zip_user_comment(text, want_lock)?,
+            None if want_lock => {
+                if let Some(eocd) = parse_zip_eocd(archive) {
+                    let already = String::from_utf8_lossy(&eocd.comment)
+                        .lines()
+                        .any(|l| l.trim() == LOCK_MARKER);
+                    let total = eocd.comment.len()
+                        + LOCK_MARKER.len()
+                        + usize::from(
+                            !eocd.comment.is_empty() && !eocd.comment.ends_with(b"\n"),
+                        );
+                    if !already && total > 0xFFFF {
+                        return Err(bad(&format!(
+                            "ZIP archive comment is {} bytes; locking would exceed the 65535-byte format limit",
+                            eocd.comment.len()
+                        )));
+                    }
+                }
+            }
+            None => {}
+        }
     }
     if let Some(qo) = &want_qo {
         if format != Format::Rar {
@@ -24024,15 +24417,16 @@ fn set_comment_dispatch(path: &Path, text: &str) -> io::Result<()> {
                 ));
             }
             ensure_unlocked(path)?;
-            if text.len() > 0xFFFF {
-                return Err(bad(&format!(
-                    "ZIP archive comment is {} bytes; the format limit is 65535 bytes",
-                    text.len()
-                )));
-            }
+            validate_zip_user_comment(text, false)?;
             set_zip_comment(path, text)
         }
         Format::Rar => {
+            // The comment of an SFX payload is its script, and
+            // splicing a new CMT block in at a payload offset
+            // would leave quick-open/recovery locators stale.
+            // Refuse like the ZIP branch instead of silently
+            // overwriting the script.
+            ensure_not_sfx(path, "comment")?;
             ensure_unlocked(path)?;
             rar_set_comment(path, text)
         }
@@ -24806,6 +25200,7 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
 /// Insert/replace the CMT service header before the end header.
 /// Any trailing recovery trailer after the end header is preserved.
 fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
+    ensure_not_sfx(path, "comment")?;
     let mut sig = [0u8; 8];
     if File::open(path).and_then(|mut f| f.read_exact(&mut sig)).is_ok()
         && &sig[..7] == b"Rar!\x1a\x07\x00"
@@ -29886,6 +30281,297 @@ mod tests {
             .map(|e| e.name.clone())
             .collect();
         assert!(names.iter().any(|n| n.ends_with("B.txt")), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_lock_unlock_comment_spoof_and_sfx_guards() {
+        let dir = unique_temp_dir("rustrar-lock-sfx").unwrap();
+        let a = dir.join("a.txt");
+        fs::write(&a, b"alpha").unwrap();
+        // Create-time prevalidation: a spoofed marker and a
+        // comment that only overflows once the lock marker is
+        // appended both refuse before anything is created.
+        env::set_var("RUSTAR_COMMENT_TEXT", LOCK_MARKER);
+        let spoof = validate_create_switches(&dir.join("new.zip"));
+        env::set_var("RUSTAR_COMMENT_TEXT", "x".repeat(65530));
+        env::set_var("RUSTAR_LOCK", "1");
+        let overflow = validate_create_switches(&dir.join("new.zip"));
+        env::remove_var("RUSTAR_COMMENT_TEXT");
+        env::remove_var("RUSTAR_LOCK");
+        assert!(spoof.is_err());
+        assert!(overflow.is_err());
+        assert!(!dir.join("new.zip").exists());
+
+        let arc = dir.join("arc.zip");
+        create_archive(&arc, &[a.to_string_lossy().into_owned()]).unwrap();
+        set_comment_dispatch(&arc, "hello\r\nworld").unwrap();
+        // A user comment carrying the marker line is refused
+        // and does not lock the archive.
+        assert!(set_comment_dispatch(&arc, LOCK_MARKER).is_err());
+        assert!(!zip_is_locked(&arc));
+        // Lock then unlock round-trips, preserving the raw
+        // comment bytes exactly.
+        lock_archive(&arc, true).unwrap();
+        assert!(zip_is_locked(&arc));
+        lock_archive(&arc, false).unwrap();
+        assert!(!zip_is_locked(&arc));
+        assert_eq!(
+            parse_zip_eocd(&arc).unwrap().comment,
+            b"hello\r\nworld".to_vec()
+        );
+
+        // ZIP SFX: lock/unlock/comment refuse and leave the
+        // stub and payload byte-identical.
+        let exe = dir.join("arc.exe");
+        let mut sfx_bytes = b"MZstubstub".to_vec();
+        sfx_bytes.extend_from_slice(&fs::read(&arc).unwrap());
+        fs::write(&exe, &sfx_bytes).unwrap();
+        assert!(lock_archive(&exe, true).is_err());
+        assert!(lock_archive(&exe, false).is_err());
+        assert!(set_comment_dispatch(&exe, "new").is_err());
+        assert_eq!(fs::read(&exe).unwrap(), sfx_bytes);
+        // ch accepts -sfx<module> after the archive (it then
+        // refuses the in-place lock on the SFX, rather than
+        // rejecting the switch position as unknown).
+        let ch = ch_cmd(&[
+            "ch".into(),
+            exe.to_string_lossy().into_owned(),
+            "-sfxDefault".into(),
+            "-k".into(),
+        ]);
+        env::remove_var("RUSTAR_SFX");
+        env::remove_var("RUSTAR_SFX_MODULE");
+        env::remove_var("RUSTAR_LOCK");
+        let ch_err = ch.unwrap_err().to_string();
+        assert!(ch_err.contains("SFX"), "{ch_err}");
+        assert_eq!(fs::read(&exe).unwrap(), sfx_bytes);
+
+        // RAR SFX with quick-open, recovery and a script
+        // comment: comment/lock refuse instead of overwriting
+        // the script and leaving stale locators.
+        let rar = dir.join("arc.rar");
+        create_archive(&rar, &[a.to_string_lossy().into_owned()]).unwrap();
+        rar5_service::rebuild(
+            &rar,
+            &rar5_service::ServicePlan {
+                qo: Some(true),
+                rr: Some(Some(5)),
+                comment: Some(Some("Title=Hi\nSetup=a.txt".to_string())),
+                lock: None,
+            },
+        )
+        .unwrap();
+        let rar_exe = dir.join("rar.exe");
+        let mut rar_sfx = b"MZstubstub".to_vec();
+        rar_sfx.extend_from_slice(&fs::read(&rar).unwrap());
+        fs::write(&rar_exe, &rar_sfx).unwrap();
+        assert!(set_comment_dispatch(&rar_exe, "new comment").is_err());
+        assert!(lock_archive(&rar_exe, true).is_err());
+        assert!(lock_archive(&rar_exe, false).is_err());
+        assert_eq!(fs::read(&rar_exe).unwrap(), rar_sfx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_rename_long_names_and_multi_pair_atomicity() {
+        let dir = unique_temp_dir("rustrar-rename-atomic").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        let c = dir.join("c.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"beta!").unwrap();
+        fs::write(&c, b"gamma").unwrap();
+        let arc = dir.join("arc.zip");
+        create_archive(
+            &arc,
+            &[
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+                c.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        let original = fs::read(&arc).unwrap();
+        let names = |arc: &Path| -> Vec<String> {
+            list_entry_infos(arc)
+                .unwrap()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        };
+        // Over-long target: refused, never wrapped into the
+        // u16 name-length fields, archive untouched.
+        let long = "x".repeat(65536);
+        assert!(rename_entry(&arc, "a.txt", &long).is_err());
+        assert_eq!(fs::read(&arc).unwrap(), original);
+        // Duplicate targets across pairs refuse the whole
+        // command before the first pair is applied.
+        assert!(rename_entries(
+            &arc,
+            &[
+                ("a.txt".into(), "x.txt".into()),
+                ("b.txt".into(), "x.txt".into()),
+            ],
+        )
+        .is_err());
+        assert_eq!(fs::read(&arc).unwrap(), original);
+        // A missing source in a later pair likewise leaves
+        // every earlier pair unapplied.
+        assert!(rename_entries(
+            &arc,
+            &[
+                ("a.txt".into(), "x.txt".into()),
+                ("missing.txt".into(), "y.txt".into()),
+            ],
+        )
+        .is_err());
+        assert_eq!(fs::read(&arc).unwrap(), original);
+        // Overlapping sources are ambiguous and refused.
+        assert!(rename_entries(
+            &arc,
+            &[
+                ("a.txt".into(), "x.txt".into()),
+                ("a.txt".into(), "y.txt".into()),
+            ],
+        )
+        .is_err());
+        assert_eq!(fs::read(&arc).unwrap(), original);
+        // Swap: sources match by original name, contents
+        // follow their entries.
+        let crc_of = |arc: &Path, name: &str| -> u32 {
+            zip_cd_records(arc)
+                .unwrap()
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .crc
+        };
+        let (crc_a, crc_b) = (crc_of(&arc, "a.txt"), crc_of(&arc, "b.txt"));
+        rename_entries(
+            &arc,
+            &[
+                ("a.txt".into(), "b.txt".into()),
+                ("b.txt".into(), "a.txt".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(crc_of(&arc, "a.txt"), crc_b);
+        assert_eq!(crc_of(&arc, "b.txt"), crc_a);
+        assert!(names(&arc).iter().any(|n| n == "c.txt"));
+        // NTFS fold: trailing dot/space and the Kelvin sign
+        // fold, ligatures and dotted capitals do not, and
+        // incompatible-name mode keeps trailing characters.
+        assert_eq!(rename_fold_key("a.", false), rename_fold_key("a", false));
+        assert_eq!(rename_fold_key("a ", false), rename_fold_key("A", false));
+        assert_ne!(rename_fold_key("a.", true), rename_fold_key("a", true));
+        assert_eq!(
+            rename_fold_key("\u{212a}.txt", false),
+            rename_fold_key("k.txt", false)
+        );
+        assert_ne!(
+            rename_fold_key("ß.txt", false),
+            rename_fold_key("ss.txt", false)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip64_cd_offset_slot_patch_and_conversion() {
+        let dir = unique_temp_dir("rustrar-zip64-cd").unwrap();
+        let src_path = dir.join("src.bin");
+        let mut local = Vec::new();
+        local.extend_from_slice(b"PK\x03\x04");
+        local.extend_from_slice(&20u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes()); // flags
+        local.extend_from_slice(&0u16.to_le_bytes()); // method
+        local.extend_from_slice(&0u16.to_le_bytes()); // time
+        local.extend_from_slice(&0u16.to_le_bytes()); // date
+        local.extend_from_slice(&0u32.to_le_bytes()); // crc
+        local.extend_from_slice(&2u32.to_le_bytes()); // comp
+        local.extend_from_slice(&2u32.to_le_bytes()); // uncomp
+        local.extend_from_slice(&5u16.to_le_bytes()); // name len
+        local.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        local.extend_from_slice(b"a.txt");
+        local.extend_from_slice(b"hi");
+        fs::write(&src_path, &local).unwrap();
+        let make_rec = |extra: &[u8], sentinel_sizes: bool| -> ZipCdRecord {
+            let mut cd = vec![0u8; 46];
+            cd[..4].copy_from_slice(b"PK\x01\x02");
+            cd[6..8].copy_from_slice(&20u16.to_le_bytes());
+            if sentinel_sizes {
+                cd[20..24].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                cd[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            } else {
+                cd[20..24].copy_from_slice(&2u32.to_le_bytes());
+                cd[24..28].copy_from_slice(&2u32.to_le_bytes());
+            }
+            cd[28..30].copy_from_slice(&5u16.to_le_bytes());
+            cd[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(b"a.txt");
+            cd.extend_from_slice(extra);
+            ZipCdRecord {
+                uncomp: 2,
+                comp: 2,
+                name: "a.txt".to_string(),
+                name_bytes: b"a.txt".to_vec(),
+                is_dir: false,
+                crc: 0,
+                modified: String::new(),
+                mtime: 0,
+                ctime: 0,
+                atime: 0,
+                local_off: 0,
+                method: 0,
+                mode: 0,
+                flags: 0,
+                uid: None,
+                gid: None,
+                raw_cd: cd,
+            }
+        };
+        let copy = |rec: &ZipCdRecord, new_off: u64| -> Vec<u8> {
+            let mut src = File::open(&src_path).unwrap();
+            let mut out = Vec::new();
+            copy_zip_local_record(&mut src, 0, rec, None, &mut out, new_off).unwrap()
+        };
+        // Offset slot stored beside a plain offset field
+        // moves with the record instead of going stale.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&8u16.to_le_bytes());
+        extra.extend_from_slice(&0u64.to_le_bytes());
+        let cd = copy(&make_rec(&extra, false), 123);
+        assert_eq!(u32le(&cd, 42), 123);
+        assert_eq!(
+            u64::from_le_bytes(cd[55..63].try_into().unwrap()),
+            123
+        );
+        // A record pushed past the plain field's range
+        // converts to sentinel plus ZIP64 extra.
+        let cd = copy(&make_rec(&[], false), 0x1_0000_0005);
+        assert_eq!(u32le(&cd, 42), 0xFFFF_FFFF);
+        assert_eq!(u16le(&cd, 6), 45);
+        assert_eq!(u16le(&cd, 30), 12);
+        assert_eq!(u16le(&cd, 51), 0x0001);
+        assert_eq!(
+            u64::from_le_bytes(cd[55..63].try_into().unwrap()),
+            0x1_0000_0005
+        );
+        // Conversion with sentinel sizes already in the extra
+        // inserts the offset slot after the size values.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&16u16.to_le_bytes());
+        extra.extend_from_slice(&2u64.to_le_bytes());
+        extra.extend_from_slice(&2u64.to_le_bytes());
+        let cd = copy(&make_rec(&extra, true), 0x1_0000_0005);
+        assert_eq!(u32le(&cd, 42), 0xFFFF_FFFF);
+        assert_eq!(u16le(&cd, 53), 24);
+        assert_eq!(
+            u64::from_le_bytes(cd[71..79].try_into().unwrap()),
+            0x1_0000_0005
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
