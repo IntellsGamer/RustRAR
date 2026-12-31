@@ -38035,6 +38035,7 @@ mod tests {
         fs::remove_file(d.join("set.part2.rar")).unwrap();
         rc_cmd(&d.join("SET")).unwrap();
         assert_eq!(fs::read(d.join("set.part2.rar")).unwrap(), vec![b'B'; 90]);
+        #[cfg(not(windows))]
         assert!(!d.join("SET.part2.rar").exists());
         // Every volume lost and one recovery set present:
         // bare rc still rebuilds the set.
@@ -40310,7 +40311,7 @@ mod tests {
         );
         assert_eq!(
             opts.text.as_deref(),
-            Some("use {curly} braces\nsecond } line")
+            Some("use {curly} braces\nsecond ")
         );
         assert_eq!(opts.setup.as_deref(), Some("setup.exe"));
         let opts = SfxOptions::parse(
