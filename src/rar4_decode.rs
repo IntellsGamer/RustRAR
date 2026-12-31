@@ -3243,7 +3243,10 @@ fn old_volume_index(name: &str) -> Option<u32> {
     let lower = name.to_ascii_lowercase();
     let ext = lower.rsplit('.').next()?;
     if ext.len() >= 3 && ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit()) {
-        ext[1..].parse::<u32>().ok().map(|n| n + 2)
+        ext[1..]
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| n.checked_add(2))
     } else {
         None
     }

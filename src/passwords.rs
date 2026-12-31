@@ -15,6 +15,69 @@ use std::path::PathBuf;
 const MAGIC: &[u8; 8] = b"RRVAULT1";
 const ROUNDS: u32 = 600_000;
 
+/// Credential environment variables, moved into memory at
+/// startup and removed from the environment so child
+/// processes (Setup programs, scanners, viewers, mail
+/// clients) never inherit a master or saved password.
+pub const CREDENTIAL_ENV_KEYS: [&str; 3] = [
+    "RUSTAR_MASTER_PASSWORD",
+    "RUSTAR_SAVED_PASSWORD",
+    "RUSTAR_NEW_MASTER_PASSWORD",
+];
+
+static CREDENTIAL_STORE: std::sync::Mutex<[Option<String>; 3]> =
+    std::sync::Mutex::new([None, None, None]);
+
+pub fn scrub_credential_env() {
+    for (slot, key) in CREDENTIAL_ENV_KEYS.iter().enumerate() {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                if let Ok(mut store) = CREDENTIAL_STORE.lock() {
+                    if store[slot].is_none() {
+                        store[slot] = Some(value);
+                    }
+                }
+            }
+            std::env::remove_var(key);
+        }
+    }
+}
+
+/// Stored credentials as environment pairs, for relaunching
+/// this same executable (elevated or background copy) which
+/// needs them to repeat the operation. External programs
+/// never receive these.
+pub fn credential_env_pairs() -> Vec<(&'static str, String)> {
+    scrub_credential_env();
+    let Ok(store) = CREDENTIAL_STORE.lock() else {
+        return Vec::new();
+    };
+    CREDENTIAL_ENV_KEYS
+        .iter()
+        .zip(store.iter())
+        .filter_map(|(key, value)| value.clone().map(|value| (*key, value)))
+        .collect()
+}
+
+/// Whether a credential variable was supplied, in the
+/// environment or already moved into memory by the scrub.
+/// Presence only; the value stays in the store.
+pub fn credential_present(key: &str) -> bool {
+    credential_env(key).is_some()
+}
+
+fn credential_env(key: &str) -> Option<String> {
+    // Scrub first in case a caller reaches here without the
+    // startup scrub (GUI entry points, tests).
+    scrub_credential_env();
+    let slot = CREDENTIAL_ENV_KEYS.iter().position(|k| *k == key)?;
+    CREDENTIAL_STORE
+        .lock()
+        .ok()
+        .and_then(|store| store[slot].clone())
+        .filter(|value| !value.is_empty())
+}
+
 pub fn vault_path() -> PathBuf {
     if let Ok(p) = std::env::var("RUSTAR_VAULT") {
         if !p.is_empty() {
@@ -270,20 +333,12 @@ pub fn vault_change_master(old: &str, new: &str) -> io::Result<()> {
     store(new, &entries)
 }
 
-/// Read a credential variable and remove it from the
-/// environment, so no child process started later inherits
-/// it. The value lives only in the caller's buffer.
-fn take_credential_env(name: &str) -> Option<String> {
-    let value = std::env::var(name).ok().filter(|v| !v.is_empty());
-    std::env::remove_var(name);
-    value
-}
-
 /// Master password from RUSTAR_MASTER_PASSWORD, else one stdin line.
 /// Never echoed by us; set the env var to avoid terminal echo.
-/// The variable is removed from the environment once read.
+/// The variable is removed from the environment at startup
+/// and read from memory, so no child process inherits it.
 pub fn master_from_env_or_stdin() -> io::Result<String> {
-    if let Some(pw) = take_credential_env("RUSTAR_MASTER_PASSWORD") {
+    if let Some(pw) = credential_env("RUSTAR_MASTER_PASSWORD") {
         return Ok(pw);
     }
     eprint!("Master password: ");
@@ -318,9 +373,9 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
                 return Err(bad("passwords add takes only a name; the password comes from RUSTAR_SAVED_PASSWORD or stdin, never argv"));
             }
             let master = master_from_env_or_stdin()?;
-            let saved = match take_credential_env("RUSTAR_SAVED_PASSWORD") {
+            let saved = match credential_env("RUSTAR_SAVED_PASSWORD") {
                 Some(pw) => pw,
-                _ => {
+                None => {
                     eprint!("Password to save for {name:?}: ");
                     let mut line = String::new();
                     std::io::stdin().read_line(&mut line)?;
@@ -340,9 +395,9 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
         }
         "change-master" => {
             let old = master_from_env_or_stdin()?;
-            let new = match take_credential_env("RUSTAR_NEW_MASTER_PASSWORD") {
+            let new = match credential_env("RUSTAR_NEW_MASTER_PASSWORD") {
                 Some(pw) => pw,
-                _ => {
+                None => {
                     eprint!("New master password: ");
                     let mut line = String::new();
                     std::io::stdin().read_line(&mut line)?;

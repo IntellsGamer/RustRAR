@@ -1503,14 +1503,20 @@ struct ElevationEnv {
 
 fn elevation_env() -> ElevationEnv {
     let present = |key: &str| env::var(key).is_ok_and(|v| !v.is_empty());
+    // Master/saved credentials move into memory at startup
+    // and leave the environment; presence must see the
+    // stored copy or the refusal below would never trigger.
+    let credential = |key: &str| {
+        present(key) || passwords::credential_present(key)
+    };
     let location = |key: &str| env::var(key).ok().filter(|v| !v.is_empty());
     ElevationEnv {
         config: location("RUSTAR_CONFIG"),
         vault: location("RUSTAR_VAULT"),
         env_password: present("RUSTAR_PASSWORD"),
-        master_password: present("RUSTAR_MASTER_PASSWORD"),
-        saved_password: present("RUSTAR_SAVED_PASSWORD"),
-        new_master_password: present("RUSTAR_NEW_MASTER_PASSWORD"),
+        master_password: credential("RUSTAR_MASTER_PASSWORD"),
+        saved_password: credential("RUSTAR_SAVED_PASSWORD"),
+        new_master_password: credential("RUSTAR_NEW_MASTER_PASSWORD"),
         store_password: password().is_some(),
     }
 }
@@ -1829,8 +1835,26 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
             icon_or_monitor: std::ptr::null_mut(),
             process: std::ptr::null_mut(),
         };
-        if unsafe { ShellExecuteExW(&mut info) } == 0 {
-            return Err(elevation_launch_error(unsafe { GetLastError() }));
+        // The elevated copy is this same executable repeating
+        // the operation, so stored credentials are supplied
+        // through its environment for the launch only and
+        // removed again immediately after; they never enter
+        // the command line.
+        let credential_pairs = passwords::credential_env_pairs();
+        for (key, value) in &credential_pairs {
+            env::set_var(key, value);
+        }
+        let launched = unsafe { ShellExecuteExW(&mut info) };
+        let launch_error = if launched == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        for (key, _) in &credential_pairs {
+            env::remove_var(key);
+        }
+        if launched == 0 {
+            return Err(elevation_launch_error(launch_error));
         }
         if !wait {
             if !info.process.is_null() {
@@ -2565,6 +2589,10 @@ fn main() -> ExitCode {
     // guard variable in the environment never suppresses a
     // prompt on its own.
     env::remove_var("RUSTAR_ELEVATED_RETRY");
+    // Credential carriers move into memory before any child
+    // process can inherit them; relaunching this executable
+    // re-supplies them explicitly (see credential_env_pairs).
+    passwords::scrub_credential_env();
     if take_elevation_guard(&mut args) {
         env::set_var("RUSTAR_ELEVATED_RETRY", "1");
     }
@@ -2658,7 +2686,10 @@ fn main() -> ExitCode {
                 // operation, so the operation password and
                 // ini switches travel with it; master and
                 // saved-password credentials never do (-pm
-                // is refused with -ibck above).
+                // is refused with -ibck above). They were
+                // already moved out of the environment at
+                // startup; removing them here keeps that
+                // true even if a caller re-set one.
                 .env_remove("RUSTAR_MASTER_PASSWORD")
                 .env_remove("RUSTAR_NEW_MASTER_PASSWORD")
                 .env_remove("RUSTAR_SAVED_PASSWORD")
@@ -5399,6 +5430,15 @@ pub const ADD_FORMAT_LABELS: [&str; 8] =
 /// unknown/unset is RAR, the original default.
 pub fn add_format_index(setting: &str) -> usize {
     let s = setting.trim().trim_start_matches('.').to_ascii_uppercase();
+    // Compressed-TAR aliases name the same formats as the
+    // compound extensions the dialog writes.
+    let s = match s.as_str() {
+        "TGZ" => "TAR.GZ",
+        "TBZ2" | "TBZ" => "TAR.BZ2",
+        "TXZ" => "TAR.XZ",
+        "TZST" => "TAR.ZST",
+        other => other,
+    };
     ADD_FORMATS
         .iter()
         .position(|(_, ext, value)| {
@@ -8481,16 +8521,27 @@ fn detect(path: &Path) -> io::Result<Format> {
     let tar = name.ends_with(".tar") || name.ends_with(".tar.gz") || name.ends_with(".tar.bz2")
         || name.ends_with(".tar.xz") || name.ends_with(".tar.zst") || name.ends_with(".tgz")
         || name.ends_with(".tbz2") || name.ends_with(".tbz") || name.ends_with(".txz") || name.ends_with(".tzst");
-    if m.starts_with(&[0x1f, 0x8b]) {
+    // Compression magics are matched whole: a gzip header
+    // declares method 8, a bzip2 header a block size digit,
+    // and a zstd stream may open with a skippable frame.
+    // A two- or three-byte prefix alone would claim files
+    // that merely start with those bytes.
+    if m.len() >= 3 && m[0] == 0x1f && m[1] == 0x8b && m[2] == 8 {
         return Ok(if tar { Format::TarGz } else { Format::Gz });
     }
-    if m.starts_with(b"BZh") {
+    if m.len() >= 4 && m.starts_with(b"BZh") && m[3].is_ascii_digit() && m[3] != b'0' {
         return Ok(if tar { Format::TarBz2 } else { Format::Bz2 });
     }
     if m.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
         return Ok(if tar { Format::TarXz } else { Format::Xz });
     }
-    if m.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+    if m.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        || (m.len() >= 4
+            && m[0] & 0xf0 == 0x50
+            && m[1] == 0x2a
+            && m[2] == 0x4d
+            && m[3] == 0x18)
+    {
         return Ok(if tar { Format::TarZst } else { Format::Zst });
     }
     if name.ends_with(".tar") {
@@ -10337,6 +10388,24 @@ fn zip64_extra_body(extra: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// True when a central record carries a ZIP64 extra field,
+/// even one whose values merely copy the plain fields. Such
+/// an entry is in ZIP64 form, so its data descriptor carries
+/// 8-byte sizes; reading it as a plain entry would end the
+/// descriptor early and disagree with ZIP64 readers about
+/// where the next record begins.
+fn central_zip64_extra(rec: &ZipCdRecord) -> bool {
+    let cd = &rec.raw_cd;
+    if cd.len() < 46 {
+        return false;
+    }
+    let name_len = u16le(cd, 28) as usize;
+    let extra_len = u16le(cd, 30) as usize;
+    let start = 46 + name_len;
+    cd.get(start..start + extra_len)
+        .is_some_and(|extra| zip64_extra_body(extra).is_some())
+}
+
 /// Length of a data descriptor repeating `crc`/`comp`/`uncomp`,
 /// or None when the bytes do not match. The size width is not
 /// negotiable: ZIP64 entries carry 8-byte sizes and plain
@@ -10722,8 +10791,9 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
         };
         // Data descriptor (flag bit 3) must repeat the CD
         // CRC/sizes at the width the entry's ZIP64 state
-        // dictates: a sentinel local size, a local ZIP64 extra,
-        // or a size that needs 64 bits means 8-byte sizes.
+        // dictates: a sentinel local size, a local or central
+        // ZIP64 extra, or a size that needs 64 bits means
+        // 8-byte sizes.
         let mut rec_end = data_end;
         if rec.flags & 0x08 != 0 {
             let mut peek = [0u8; 24];
@@ -10734,6 +10804,7 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
                 || luncomp == 0xFFFF_FFFF
                 || local_zip64.is_some()
                 || cd_has_zip64_extra(&rec.raw_cd)
+                || central_zip64_extra(rec)
                 || rec.comp >= 0xFFFF_FFFF
                 || rec.uncomp >= 0xFFFF_FFFF;
             let desc_len =
@@ -14933,6 +15004,19 @@ fn write_native_rar_volumes(tmp: &Path, archive: &Path, sizes: &[u64]) -> io::Re
          -> io::Result<(io::BufWriter<File>, PathBuf, u64)> {
             if part > 10000 {
                 return Err(bad("too many volumes (>10000); use a larger -v size"));
+            }
+            // Old naming ends at .r99 (101 volumes with the
+            // .rar first volume). Widening to .r100 would
+            // write names other readers do not chain, so
+            // refuse and let the caller remove the parts
+            // already created.
+            if part > 101
+                && vn_active()
+                && env::var("RUSTAR_SFX").map(|v| v != "1").unwrap_or(true)
+            {
+                return Err(bad(
+                    "too many volumes for old naming (-vn ends at .r99, 101 volumes); use a larger -v size or drop -vn",
+                ));
             }
             if env::var("RUSTAR_VP").is_ok_and(|v| v == "1") && !force() {
                 eprint!("Insert disk for volume {part} and press Enter to continue (Ctrl+C to abort)... ");
@@ -19250,6 +19334,9 @@ impl SfxOptions {
     }
     fn parse(comment: &str) -> SfxOptions {
         let mut opts = SfxOptions::default();
+        // A byte-order mark before the first key is framing,
+        // not part of the key.
+        let comment = comment.strip_prefix('\u{feff}').unwrap_or(comment);
         let mut lines = comment.lines();
         loop {
             let Some(raw) = lines.next() else { break };
@@ -19357,6 +19444,7 @@ fn strip_sfx_script(comment: &str) -> Vec<String> {
         "Shortcut", "Icon", "TempMode",
     ];
     let mut kept = Vec::new();
+    let comment = comment.strip_prefix('\u{feff}').unwrap_or(comment);
     let mut lines = comment.lines();
     let mut queued: std::collections::VecDeque<String> =
         std::collections::VecDeque::new();
@@ -19373,6 +19461,11 @@ fn strip_sfx_script(comment: &str) -> Vec<String> {
             },
         };
         let l = raw.trim();
+        // Keys are recognised the way the script parser
+        // recognises them: whitespace around the key and the
+        // '=' is allowed. A spaced old command (Silent = 1)
+        // left in the kept comment would still run after the
+        // script is replaced, ahead of the new script.
         let parsed = l.split_once('=').map(|(key, value)| (key.trim(), value.trim()));
         let key = parsed.map(|(key, _)| key);
         let is_script = l == ";RustRAR SFX script"
@@ -19510,6 +19603,22 @@ fn sfx_script_preflight(
         }
     }
     let opts = SfxOptions::from_env();
+    // A license title without license text (or a TempMode
+    // question/title without TempMode) has nowhere to go in
+    // the script; dropping it silently would build an SFX
+    // that does not carry what was asked for.
+    if opts.license_title.is_some() && opts.license.is_none() {
+        return Err(bad(
+            "SFX license title needs license text (--sfx-license=...)",
+        ));
+    }
+    if (opts.temp_question.is_some() || opts.temp_title.is_some())
+        && !opts.temp_mode
+    {
+        return Err(bad(
+            "SFX TempMode question/title need TempMode (--sfx-tempmode)",
+        ));
+    }
     if let Some(license) = &opts.license {
         // Readers end the license brace block at a closing
         // brace, and not all of them require it to end the
@@ -20496,6 +20605,10 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
             let status = scrub_credential_env(&mut setup_cmd)
                 .args(args)
                 .current_dir(&dest)
+                .env_remove("RUSTAR_PASSWORD")
+                .env_remove("RUSTAR_MASTER_PASSWORD")
+                .env_remove("RUSTAR_SAVED_PASSWORD")
+                .env_remove("RUSTAR_NEW_MASTER_PASSWORD")
                 .status()
                 .map_err(|e| bad(&format!("SFX Setup {setup}: {e}")))?;
             if !status.success() {
@@ -22847,9 +22960,12 @@ fn salvage_output_guard(out_path: &Path) -> io::Result<()> {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
-    if [".exe", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst"]
-        .iter()
-        .any(|ext| name.ends_with(ext))
+    if [
+        ".exe", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".tgz",
+        ".tbz2", ".txz", ".tzst",
+    ]
+    .iter()
+    .any(|ext| name.ends_with(ext))
     {
         return Err(bad(&format!(
             "salvage repair produces a ZIP archive; choose a .zip output name instead of {}",
@@ -23886,6 +24002,10 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
             let mut scan_cmd = std::process::Command::new(&argv[0]);
             let status = scrub_credential_env(&mut scan_cmd)
                 .args(&argv[1..])
+                .env_remove("RUSTAR_PASSWORD")
+                .env_remove("RUSTAR_MASTER_PASSWORD")
+                .env_remove("RUSTAR_SAVED_PASSWORD")
+                .env_remove("RUSTAR_NEW_MASTER_PASSWORD")
                 .status();
             match status {
                 Ok(st) if st.success() => println!("clean: {}", file.display()),
@@ -24316,6 +24436,7 @@ fn copy_zip_local_record(
             || u32le(&hdr, 22) == 0xFFFF_FFFF
             || zip64_extra_body(extra).is_some()
             || cd_has_zip64_extra(&rec.raw_cd)
+            || central_zip64_extra(rec)
             || rec.comp >= 0xFFFF_FFFF
             || rec.uncomp >= 0xFFFF_FFFF;
         let desc_len = zip_descriptor_len(peek, rec.crc, rec.comp, rec.uncomp, zip64)
@@ -28463,6 +28584,37 @@ fn recovery_trailer_fully_valid_at(
     true
 }
 
+/// Outermost contiguous recovery layers rr0 removes, in
+/// stack order. Stacked records are removed together in one
+/// truncation; removing only the outermost would leave the
+/// inner record behind while reporting success. A signature
+/// anywhere over a recovery layer refuses before anything is
+/// truncated, so a record under a signature is never exposed
+/// by first removing the record over the signature. A
+/// signature under every removed record stays valid.
+fn recovery_layers_to_remove(path: &Path) -> io::Result<Vec<RecoveryInfo>> {
+    let layers = trailer_layers(path);
+    for (at, layer) in layers.iter().enumerate() {
+        if matches!(layer, TrailerLayer::Sign(_))
+            && layers[at + 1..]
+                .iter()
+                .any(|inner| matches!(inner, TrailerLayer::Recovery(_)))
+        {
+            return Err(bad(
+                "recovery record is under a signature trailer; re-sign after removing it is not possible without dropping the signature",
+            ));
+        }
+    }
+    Ok(layers
+        .iter()
+        .take_while(|layer| matches!(layer, TrailerLayer::Recovery(_)))
+        .filter_map(|layer| match layer {
+            TrailerLayer::Recovery(info) => Some(*info),
+            TrailerLayer::Sign(_) => None,
+        })
+        .collect())
+}
+
 /// rr0 on a header-encrypted RAR5 archive. A native record
 /// inside the encrypted headers cannot be edited in place,
 /// but the parity trailer outside them can be removed. With
@@ -28480,20 +28632,7 @@ fn rr0_header_encrypted(path: &Path) -> io::Result<()> {
         ));
     }
     let file_len = fs::metadata(path)?.len();
-    let layers = trailer_layers(path);
-    let sign_at = layers
-        .iter()
-        .position(|layer| matches!(layer, TrailerLayer::Sign(_)));
-    if sign_at.is_some_and(|at| {
-        layers[at + 1..]
-            .iter()
-            .any(|layer| matches!(layer, TrailerLayer::Recovery(_)))
-    }) {
-        return Err(bad(
-            "recovery record is under a signature trailer; re-sign after removing it is not possible without dropping the signature",
-        ));
-    }
-    let infos = consecutive_recovery_layers(path);
+    let infos = recovery_layers_to_remove(path)?;
     if password().is_some() {
         let native = prove_header_encrypted_single(path, "rr0")?;
         if let Some(info) = infos.last() {
@@ -28581,7 +28720,6 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
                 "removing a native recovery record from a header-encrypted archive is not supported; the archive is unchanged",
             ));
         }
-        let mut removed_native = false;
         if service.is_rar5 && service.rr_percent.is_some() {
             if has_sign_trailer(path) {
                 return Err(bad(
@@ -28605,7 +28743,6 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
                 )?;
                 Ok(())
             })?;
-            removed_native = true;
             println!("recovery record removed from {}", path.display());
             return Ok(());
         }
@@ -28615,26 +28752,9 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
         // silently invalidate/drop the signature: refuse
         // clearly. A signature under the layers stays
         // valid once they are gone.
-        let infos = consecutive_recovery_layers(path);
+        let infos = recovery_layers_to_remove(path)?;
         let Some(info) = infos.last() else {
-            let layers = trailer_layers(path);
-            let sign_at = layers
-                .iter()
-                .position(|layer| matches!(layer, TrailerLayer::Sign(_)));
-            if sign_at.is_some_and(|at| {
-                layers[at + 1..]
-                    .iter()
-                    .any(|layer| matches!(layer, TrailerLayer::Recovery(_)))
-            }) {
-                return Err(bad(
-                    "recovery record is under a signature trailer; re-sign after removing it is not possible without dropping the signature",
-                ));
-            }
-            if removed_native {
-                println!("recovery record removed from {}", path.display());
-            } else {
-                println!("{} has no recovery record", path.display());
-            }
+            println!("{} has no recovery record", path.display());
             return Ok(());
         };
         truncate_file_to(path, info.orig_len)?;
@@ -34594,7 +34714,32 @@ pub fn rename_damaged_volumes_bad(
                 bad_path.display()
             )));
         }
-        pairs.push((path.clone(), bad_path, stable_file_identity(path)));
+        // Rollback can only prove it restores the measured
+        // file when an identity was measured. Without one,
+        // renaming aside could later install a swapped file
+        // as the volume, so refuse before moving anything.
+        // A repeated damaged path would rename the same
+        // volume twice and roll it back over itself.
+        let id = stable_file_identity(path).ok_or_else(|| {
+            bad(&format!(
+                "cannot identify damaged volume {}; refusing to rename it aside",
+                path.display()
+            ))
+        })?;
+        if pairs
+            .iter()
+            .any(|(seen, seen_bad, seen_id)| {
+                seen == path
+                    || seen_bad == &bad_path
+                    || *seen_id == Some(id)
+            })
+        {
+            return Err(bad(&format!(
+                "damaged volume {} is listed more than once; refusing to rename it aside",
+                path.display()
+            )));
+        }
+        pairs.push((path.clone(), bad_path, Some(id)));
     }
     let mut done: Vec<DamagedBadPair> = Vec::new();
     for (path, bad_path, id) in pairs {
@@ -34653,17 +34798,39 @@ pub fn rollback_damaged_volumes_bad(pairs: &[DamagedBadPair]) {
         {
             continue;
         }
-        if id.is_some() && stable_file_identity(bad_path) != *id {
+        // No measured identity, no rollback: the file under
+        // the .bad name cannot be proven to be the damaged
+        // volume, so it stays there instead of being
+        // installed under the volume name.
+        let Some(id) = id else { continue };
+        if stable_file_identity(bad_path) != Some(*id) {
             continue;
         }
         if rename_no_replace(bad_path, path).is_ok()
-            && id.is_some()
-            && stable_file_identity(path) != *id
+            && stable_file_identity(path) != Some(*id)
         {
             // Not the measured file after all; move it back
             // to the .bad name rather than leave it installed
-            // as the volume.
-            let _ = rename_no_replace(path, bad_path);
+            // as the volume. If that name was taken meanwhile,
+            // park it under a unique sibling name instead:
+            // leaving it installed is the one outcome rollback
+            // must never produce.
+            if rename_no_replace(path, bad_path).is_err() {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                for _ in 0..100 {
+                    let cand = parent.join(format!(
+                        ".rustrar-bad-rollback-{}",
+                        unique_suffix()
+                    ));
+                    if rename_no_replace(path, &cand).is_ok() {
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -37111,6 +37278,17 @@ mod tests {
         assert_eq!(add_format_index(""), 0);
         assert_eq!(add_format_index_for_name("a.tar.gz"), Some(4));
         assert_eq!(add_format_index_for_name("a.TAR"), Some(3));
+        // Compressed-TAR aliases resolve to the same formats
+        // in settings, names, and extension replacement.
+        assert_eq!(add_format_index("TGZ"), 4);
+        assert_eq!(add_format_index(".tbz2"), 5);
+        assert_eq!(add_format_index_for_name("a.tgz"), Some(4));
+        assert_eq!(add_format_index_for_name("a.TXZ"), Some(6));
+        assert_eq!(add_format_index_for_name("a.tzst"), Some(7));
+        assert_eq!(with_add_format_extension("a.tgz", 0), "a.rar");
+        assert_eq!(with_add_format_extension("a.tbz2", 1), "a.zip");
+        assert!(salvage_output_guard(Path::new("out.tgz")).is_err());
+        assert!(salvage_output_guard(Path::new("out.tzst")).is_err());
         assert_eq!(with_add_format_extension("a.tar.gz", 0), "a.rar");
         assert_eq!(with_add_format_extension("a.rar", 7), "a.tar.zst");
         assert_eq!(with_add_format_extension("a", 2), "a.7z");
@@ -39744,6 +39922,18 @@ mod tests {
             fs::create_dir(&d).unwrap();
             d
         };
+        // Case-variant duplicates can only exist where the
+        // filesystem keeps them apart. That is a property of
+        // the directory, not the operating system: default
+        // macOS volumes fold case, and Windows directories
+        // can be marked case-sensitive. Probe it directly.
+        let case_sensitive = {
+            let probe = sub("case-probe");
+            fs::write(probe.join("probe"), b"a").unwrap();
+            fs::write(probe.join("PROBE"), b"b").unwrap();
+            fs::read(probe.join("probe")).unwrap() == b"a"
+                && fs::read(probe.join("PROBE")).unwrap() == b"b"
+        };
         // Stale RAR recovery volumes beside a current ZIP
         // set: bare rc refuses instead of resurrecting the
         // RAR set, even with enough parity to rebuild it.
@@ -39799,10 +39989,9 @@ mod tests {
         fs::remove_file(d.join("set.part2.rar")).unwrap();
         rc_cmd(&d.join("SET")).unwrap();
         assert_eq!(fs::read(d.join("set.part2.rar")).unwrap(), vec![b'B'; 90]);
-        // Case-variant spellings are one file on Windows
-        // and on the default case-insensitive APFS volumes.
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-        assert!(!d.join("SET.part2.rar").exists());
+        if case_sensitive {
+            assert!(!d.join("SET.part2.rar").exists());
+        }
         // Every volume lost and one recovery set present:
         // bare rc still rebuilds the set.
         let d = sub("bare-all-lost");
@@ -39817,8 +40006,7 @@ mod tests {
         // Duplicate volumes by case, padding, plain form,
         // and alternate naming refuse rc and rv, leaving
         // the damaged or missing volume untouched.
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-        {
+        if case_sensitive {
         let d = sub("dup-single-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
         rv_cmd(&d.join("set.rar"), 1).unwrap();
@@ -39836,8 +40024,7 @@ mod tests {
         assert!(rc_cmd(&d.join("set.rar")).is_err());
         assert_eq!(fs::read(d.join("set.rar")).unwrap(), vec![b'X'; 100]);
 
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-        {
+        if case_sensitive {
         let d = sub("dup-multi-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
         fs::write(d.join("set.part2.rar"), vec![b'B'; 90]).unwrap();
@@ -39856,8 +40043,7 @@ mod tests {
         assert!(rc_cmd(&d.join("set.part1.rar")).is_err());
         assert_eq!(fs::read(d.join("set.part1.rar")).unwrap(), vec![b'X'; 100]);
 
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-        {
+        if case_sensitive {
         let d = sub("dup-rustar-case");
         fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
         fs::write(d.join("vol.zip.002"), vec![b'B'; 90]).unwrap();
@@ -39877,8 +40063,7 @@ mod tests {
         assert!(rc_cmd(&d.join("vol.zip.001")).is_err());
         assert!(!d.join("vol.zip.002").exists());
 
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-        {
+        if case_sensitive {
         let d = sub("dup-single-zip-case");
         fs::write(d.join("vol.zip"), vec![b'A'; 100]).unwrap();
         rv_cmd(&d.join("vol.zip"), 1).unwrap();
@@ -39905,8 +40090,7 @@ mod tests {
         assert!(rc_cmd(&d.join("old.rar")).is_err());
         assert!(!d.join("old.r00").exists());
 
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-        {
+        if case_sensitive {
         let d = sub("dup-rv-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
         fs::write(d.join("SET.RAR"), vec![b'A'; 100]).unwrap();
@@ -40229,6 +40413,19 @@ mod tests {
         rollback_damaged_volumes_bad(&[(orig.clone(), bad_path.clone(), bad_id)]);
         assert!(!orig.exists());
         assert_eq!(fs::read(&bad_path).unwrap(), b"swapped");
+        // Without a measured identity rollback installs
+        // nothing, and a repeated damaged path refuses
+        // before anything moves.
+        rollback_damaged_volumes_bad(&[(orig.clone(), bad_path.clone(), None)]);
+        assert!(!orig.exists());
+        assert_eq!(fs::read(&bad_path).unwrap(), b"swapped");
+        let dup = dir.join("dup.zip.001");
+        fs::write(&dup, b"damaged").unwrap();
+        assert!(
+            rename_damaged_volumes_bad(&[dup.clone(), dup.clone()]).is_err()
+        );
+        assert_eq!(fs::read(&dup).unwrap(), b"damaged");
+        assert!(!dir.join("dup.zip.001.bad").exists());
         // A swapped staged backup is not restored as the
         // original target.
         let out = dir.join("out.rev");
@@ -41584,9 +41781,13 @@ mod tests {
         assert!(!check(build_desc(0, 5, 0, &[], &desc32, &[])));
         assert!(check(build_desc(crc, 2, 2, &[], &desc32, &[])));
         // Stale central ZIP64 values must agree with the
-        // central fields they copy.
-        assert!(check(build_desc(0, 0, 0, &[], &desc32, &zip64(&[2, 2]))));
-        assert!(!check(build_desc(0, 0, 0, &[], &desc32, &zip64(&[9]))));
+        // central fields they copy, and a central ZIP64 extra
+        // alone puts the entry in ZIP64 form: its descriptor
+        // carries 8-byte sizes even when the local header is
+        // plain.
+        assert!(check(build_desc(0, 0, 0, &[], &desc64, &zip64(&[2, 2]))));
+        assert!(!check(build_desc(0, 0, 0, &[], &desc32, &zip64(&[2, 2]))));
+        assert!(!check(build_desc(0, 0, 0, &[], &desc64, &zip64(&[9]))));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -41936,6 +42137,29 @@ mod tests {
         assert!(protect(&zip2, 5).is_err(), "duplicate recovery copy");
         assert!(rr_cmd(&zip2, 0).is_err(), "recovery under signature");
         verify_archive(&zip2).unwrap();
+        set_password(None);
+        // Stacked recovery layers: rr0 removes every layer
+        // in one go, not just the outermost, and a signature
+        // between two records refuses before any truncation.
+        let zip3 = dir.join("arc3.zip");
+        create_archive(&zip3, &[a.to_string_lossy().into_owned()]).unwrap();
+        let plain_len = fs::metadata(&zip3).unwrap().len();
+        protect_trailer(&zip3, 10).unwrap();
+        protect_trailer(&zip3, 5).unwrap();
+        assert_eq!(trailer_layers(&zip3).len(), 2);
+        rr_cmd(&zip3, 0).unwrap();
+        assert_eq!(trailer_recovery_percent(&zip3), None);
+        assert_eq!(fs::metadata(&zip3).unwrap().len(), plain_len);
+        protect_trailer(&zip3, 10).unwrap();
+        set_password(Some("signpw".to_string()));
+        sign_archive(&zip3).unwrap();
+        protect_trailer(&zip3, 5).unwrap();
+        let stacked_len = fs::metadata(&zip3).unwrap().len();
+        assert!(
+            rr_cmd(&zip3, 0).is_err(),
+            "record under signature between records"
+        );
+        assert_eq!(fs::metadata(&zip3).unwrap().len(), stacked_len);
         set_password(None);
         // Plain RAR trailer survives comment and lock edits at
         // its percent, with parity over the edited bytes.
@@ -42636,6 +42860,21 @@ mod tests {
             "keep\nLicense=EULA{terms {a} more\nstill license}\nand me",
         );
         assert_eq!(kept, ["keep".to_string(), "and me".to_string()]);
+        // Spaced keys are script commands to the parser, so
+        // stripping must drop them too, brace bodies included;
+        // a byte-order mark does not hide the first command.
+        let kept = strip_sfx_script(
+            "keep\nSilent = 1\nLicense = EULA{\nterms\nSetup=evil.exe\n}\nSetup = evil.exe\nand me",
+        );
+        assert_eq!(kept, ["keep".to_string(), "and me".to_string()]);
+        assert_eq!(
+            SfxOptions::parse("\u{feff}Silent=1\n").silent_level,
+            1
+        );
+        assert_eq!(
+            SfxOptions::parse("Silent = 2\n").silent_level,
+            2
+        );
         assert_eq!(
             sfx_setup_parts("\"C:\\Program Files\\app.exe\" /quiet \"a b\""),
             ["C:\\Program Files\\app.exe", "/quiet", "a b"]

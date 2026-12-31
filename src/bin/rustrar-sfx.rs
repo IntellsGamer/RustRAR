@@ -143,6 +143,10 @@ fn read_brace_block<'a>(
 
 fn parse_script(comment: &str) -> Script {
     let mut s = Script::default();
+    // A byte-order mark before the first key is framing, not
+    // part of the key; without this the first command (which
+    // may be Silent or License) would be silently ignored.
+    let comment = comment.strip_prefix('\u{feff}').unwrap_or(comment);
     let mut lines = comment.lines();
     loop {
         let Some(raw) = lines.next() else { break };
@@ -266,6 +270,38 @@ struct Entry {
     local_off: u64,
     mode: u32,
     cd_zip64: bool,
+}
+
+/// Length of a data descriptor repeating the central CRC and
+/// sizes, or None when the bytes do not match. The size width
+/// follows the entry's ZIP64 state exactly: accepting either
+/// width would let this stub and a ZIP64 reader disagree
+/// about where the descriptor ends.
+fn descriptor_len(
+    peek: &[u8],
+    crc: u32,
+    comp: u64,
+    uncomp: u64,
+    zip64: bool,
+) -> Option<usize> {
+    let (body, sig) = if peek.starts_with(b"PK\x07\x08") {
+        (&peek[4..], 4usize)
+    } else {
+        (peek, 0usize)
+    };
+    if zip64 {
+        (body.len() >= 20
+            && u32le(body, 0) == crc
+            && u64::from_le_bytes(body[4..12].try_into().unwrap()) == comp
+            && u64::from_le_bytes(body[12..20].try_into().unwrap()) == uncomp)
+            .then_some(sig + 20)
+    } else {
+        (body.len() >= 12
+            && u32le(body, 0) == crc
+            && u32le(body, 4) as u64 == comp
+            && u32le(body, 8) as u64 == uncomp)
+            .then_some(sig + 12)
+    }
 }
 
 fn u16le(b: &[u8], at: usize) -> u16 {
@@ -493,6 +529,7 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
     // record before anything extracts: a damaged local
     // header must fail the whole payload, not extract the
     // entries before it and then run Setup on a partial set.
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
     for entry in &entries {
         f.seek(SeekFrom::Start(shift + entry.local_off))?;
         let mut head = [0u8; 30];
@@ -504,13 +541,21 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
         {
             return Err(bad("corrupt ZIP payload (local header)"));
         }
-        // Bit 3 (data descriptor): local CRC/sizes may be zero.
-        if entry.flags & 0x08 == 0
-            && (u32le(&head, 14) != entry.crc
-                || (u32le(&head, 18) as u64 != entry.comp
-                    && u32le(&head, 18) != 0xFFFF_FFFF)
-                || (u32le(&head, 22) as u64 != entry.uncomp
-                    && u32le(&head, 22) != 0xFFFF_FFFF))
+        // Bit 3 (data descriptor): local CRC/sizes may be zero
+        // placeholders, but a nonzero local value must agree
+        // with the central record (or be the ZIP64 sentinel).
+        let bit3 = entry.flags & 0x08 != 0;
+        let local_ok = |value: u64, central: u64| {
+            value == central
+                || value == 0xFFFF_FFFF
+                || (bit3 && value == 0)
+        };
+        if !(if bit3 {
+            u32le(&head, 14) == 0 || u32le(&head, 14) == entry.crc
+        } else {
+            u32le(&head, 14) == entry.crc
+        }) || !local_ok(u32le(&head, 18) as u64, entry.comp)
+            || !local_ok(u32le(&head, 22) as u64, entry.uncomp)
         {
             return Err(bad("corrupt ZIP payload (local header)"));
         }
@@ -534,12 +579,10 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
         if lname != entry.name.as_bytes() {
             return Err(bad("corrupt ZIP payload (local header name)"));
         }
-        // Data descriptor (bit 3) must repeat the central
-        // CRC and sizes at the width the entry's ZIP64
-        // state dictates, and fit before the directory:
-        // a descriptor of the other width is where two
-        // readers disagree about the next record.
-        if entry.flags & 0x08 != 0 {
+        // Local extra fields are validated for every entry:
+        // a duplicate or malformed ZIP64 field is ambiguous
+        // however the entry is stored.
+        {
             let mut lextra = vec![0u8; lextra_len as usize];
             f.read_exact(&mut lextra)
                 .map_err(|_| bad("corrupt ZIP payload (local header)"))?;
@@ -569,37 +612,48 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
                 }
                 ep += 4 + size;
             }
-            let zip64 = u32le(&head, 18) == 0xFFFF_FFFF
-                || u32le(&head, 22) == 0xFFFF_FFFF
-                || local_zip64
-                || entry.cd_zip64
-                || entry.comp >= 0xFFFF_FFFF
-                || entry.uncomp >= 0xFFFF_FFFF;
-            let mut peek = [0u8; 24];
-            f.seek(SeekFrom::Start(shift + data_end))?;
-            let got = f.read(&mut peek)?;
-            let peek = &peek[..got];
-            let (body, sig) = if peek.starts_with(b"PK\x07\x08") {
-                (&peek[4..], 4u64)
-            } else {
-                (peek, 0u64)
-            };
-            let matches = if zip64 {
-                body.len() >= 20
-                    && u32le(body, 0) == entry.crc
-                    && u64::from_le_bytes(body[4..12].try_into().unwrap()) == entry.comp
-                    && u64::from_le_bytes(body[12..20].try_into().unwrap()) == entry.uncomp
-            } else {
-                body.len() >= 12
-                    && u32le(body, 0) == entry.crc
-                    && u32le(body, 4) as u64 == entry.comp
-                    && u32le(body, 8) as u64 == entry.uncomp
-            };
-            let desc_len = sig + if zip64 { 20 } else { 12 };
-            if !matches || data_end + desc_len > cd_off {
-                return Err(bad("corrupt ZIP payload (data descriptor)"));
+            // The descriptor after the data must repeat the
+            // central CRC/sizes at the ZIP64 width the
+            // entry's state dictates, and sit before the
+            // central directory. Ignoring it would extract
+            // a payload whose descriptor disagrees with its
+            // directory, and a descriptor of the other width
+            // is where two readers disagree about the next
+            // record.
+            let mut rec_end = data_end;
+            if bit3 {
+                let zip64 = u32le(&head, 18) == 0xFFFF_FFFF
+                    || u32le(&head, 22) == 0xFFFF_FFFF
+                    || local_zip64
+                    || entry.cd_zip64
+                    || entry.comp >= 0xFFFF_FFFF
+                    || entry.uncomp >= 0xFFFF_FFFF;
+                let mut peek = [0u8; 24];
+                f.seek(SeekFrom::Start(shift + data_end))?;
+                let got = f.read(&mut peek)?;
+                let desc_len = descriptor_len(
+                    &peek[..got],
+                    entry.crc,
+                    entry.comp,
+                    entry.uncomp,
+                    zip64,
+                )
+                .ok_or_else(|| {
+                    bad("corrupt ZIP payload (data descriptor)")
+                })?;
+                rec_end = data_end + desc_len as u64;
+                if rec_end > cd_off {
+                    return Err(bad(
+                        "corrupt ZIP payload (data descriptor)",
+                    ));
+                }
             }
+            intervals.push((entry.local_off, rec_end));
         }
+    }
+    intervals.sort_unstable();
+    if intervals.windows(2).any(|w| w[1].0 < w[0].1) {
+        return Err(bad("corrupt ZIP payload (overlapping entries)"));
     }
     Ok((entries, comment, shift))
 }
@@ -1284,10 +1338,13 @@ fn run() -> io::Result<()> {
         }
     } else {
         if let Some(license) = &script.license {
+            // An empty license title falls back to the archive
+            // title, the same default the full stub's dialog
+            // uses, so both stubs title the prompt alike.
             let license_title = script
                 .license_title
                 .clone()
-                .unwrap_or_else(|| "License".to_string());
+                .unwrap_or_else(|| title.clone());
             if !confirm(
                 &license_title,
                 &format!("{license}\n\nAccept the license and continue?"),
@@ -1422,6 +1479,10 @@ fn run() -> io::Result<()> {
             let status = setup_cmd
                 .args(args)
                 .current_dir(&dest)
+                .env_remove("RUSTAR_PASSWORD")
+                .env_remove("RUSTAR_MASTER_PASSWORD")
+                .env_remove("RUSTAR_SAVED_PASSWORD")
+                .env_remove("RUSTAR_NEW_MASTER_PASSWORD")
                 .status()
                 .map_err(|e| bad(&format!("SFX Setup {setup}: {e}")))?;
             if !status.success() {
@@ -1551,6 +1612,27 @@ mod tests {
         let s = parse_script("TempMode=Install, really?,Setup title\n");
         assert_eq!(s.temp_question.as_deref(), Some("Install, really?"));
         assert_eq!(s.temp_title.as_deref(), Some("Setup title"));
+        // Spaced keys and a byte-order mark do not hide a
+        // command from this stub.
+        assert_eq!(parse_script("\u{feff}Silent = 1\n").silent, 1);
+        let s = parse_script("License = {terms}\n");
+        assert_eq!(s.license_title, None);
+        assert_eq!(s.license.as_deref(), Some("terms"));
+        // Descriptor width follows the ZIP64 state exactly.
+        let crc = 0x1234_5678u32;
+        let mut desc32 = b"PK\x07\x08".to_vec();
+        desc32.extend_from_slice(&crc.to_le_bytes());
+        desc32.extend_from_slice(&2u32.to_le_bytes());
+        desc32.extend_from_slice(&2u32.to_le_bytes());
+        let mut desc64 = b"PK\x07\x08".to_vec();
+        desc64.extend_from_slice(&crc.to_le_bytes());
+        desc64.extend_from_slice(&2u64.to_le_bytes());
+        desc64.extend_from_slice(&2u64.to_le_bytes());
+        assert_eq!(descriptor_len(&desc32, crc, 2, 2, false), Some(16));
+        assert_eq!(descriptor_len(&desc32, crc, 2, 2, true), None);
+        assert_eq!(descriptor_len(&desc64, crc, 2, 2, true), Some(24));
+        assert_eq!(descriptor_len(&desc64, crc, 2, 2, false), None);
+        assert_eq!(descriptor_len(&desc64, crc ^ 1, 2, 2, true), None);
     }
 
     #[test]
