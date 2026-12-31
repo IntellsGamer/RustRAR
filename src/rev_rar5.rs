@@ -95,11 +95,20 @@ pub fn create(
     count: u32,
 ) -> io::Result<()> {
     let data_count = volumes.len();
-    if data_count > u16::MAX as usize || count as usize + data_count > u16::MAX as usize {
-        return Err(bad("too many volumes for RAR5 recovery volumes (>65535 total)"));
+    if data_count == 0
+        || data_count > 10000
+        || count == 0
+        || count > 100
+        || data_count + count as usize > 10100
+    {
+        return Err(bad(
+            "too many volumes for RAR5 recovery volumes (data <= 10000, recovery <= 100)",
+        ));
     }
     let largest = sizes.iter().copied().max().unwrap_or(0);
-    let area = largest + (largest & 1);
+    let area = largest
+        .checked_add(largest & 1)
+        .ok_or_else(|| bad("volume too large for RAR5 recovery volumes"))?;
     for r in 0..count as usize {
         let out = rev_name(dir, stem, r);
         if fs::symlink_metadata(&out).is_ok() && !force() {
@@ -228,53 +237,111 @@ struct RarRev {
     data_off: u64,
 }
 
-fn parse(path: &Path) -> Option<RarRev> {
-    let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
+/// Strict RAR5 recovery-volume parse: checked caps (data
+/// volumes <= 10000, recovery volumes <= 100, total
+/// <= 10100), checked data-area size, header and data CRCs,
+/// and a filename whose part number equals the recovery
+/// index. Garbage is a named error.
+fn parse_strict(path: &Path) -> Result<RarRev, String> {
+    let garbage = |why: &str| -> String {
+        format!(
+            "{} is not a readable recovery volume ({why})",
+            path.display()
+        )
+    };
+    let mut file = File::open(path).map_err(|e| garbage(&format!("cannot open: {e}")))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| garbage(&format!("cannot inspect: {e}")))?
+        .len();
     if file_len < 16 {
-        return None;
+        return Err(garbage("truncated header"));
     }
     let mut head = [0u8; 16];
-    file.read_exact(&mut head).ok()?;
+    file.read_exact(&mut head)
+        .map_err(|e| garbage(&format!("cannot read header: {e}")))?;
     if &head[..8] != MARK {
-        return None;
+        return Err(garbage("bad RAR5 recovery mark"));
     }
-    let header_crc = u32::from_le_bytes(head[8..12].try_into().ok()?);
-    let header_size = u32::from_le_bytes(head[12..16].try_into().ok()?) as usize;
-    if header_size < 11 || (header_size - 11) % 12 != 0 || header_size > 12 * 65535 + 11 {
-        return None;
+    let header_crc = u32::from_le_bytes(head[8..12].try_into().unwrap());
+    let header_size = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
+    if header_size < 11 || (header_size - 11) % 12 != 0 {
+        return Err(garbage("bad header size"));
     }
     let data_count = (header_size - 11) / 12;
-    if data_count == 0 || 16 + header_size as u64 > file_len {
-        return None;
+    if data_count == 0 || data_count > 10000 {
+        return Err(garbage("data volume count outside 1-10000"));
+    }
+    if 16u64.checked_add(header_size as u64).is_none_or(|end| end > file_len) {
+        return Err(garbage("header past end of file"));
     }
     let mut header = vec![0u8; header_size];
-    file.read_exact(&mut header).ok()?;
+    file.read_exact(&mut header)
+        .map_err(|e| garbage(&format!("cannot read header: {e}")))?;
     let mut crc_input = Vec::with_capacity(4 + header_size);
     crc_input.extend_from_slice(&head[12..16]);
     crc_input.extend_from_slice(&header);
-    if crc32(&crc_input) != header_crc || header[0] != 1 {
-        return None;
+    if crc32(&crc_input) != header_crc {
+        return Err(garbage("header CRC mismatch"));
     }
-    let dc = u16::from_le_bytes(header[1..3].try_into().ok()?) as usize;
-    let rec_count = u16::from_le_bytes(header[3..5].try_into().ok()?) as usize;
-    let rec_num = u16::from_le_bytes(header[5..7].try_into().ok()?) as usize;
-    let data_crc = u32::from_le_bytes(header[7..11].try_into().ok()?);
-    if dc != data_count || rec_count == 0 || rec_num < dc || rec_num >= dc + rec_count {
-        return None;
+    if header[0] != 1 {
+        return Err(garbage("unsupported recovery volume version"));
+    }
+    let dc = u16::from_le_bytes(header[1..3].try_into().unwrap()) as usize;
+    let rec_count = u16::from_le_bytes(header[3..5].try_into().unwrap()) as usize;
+    let rec_num = u16::from_le_bytes(header[5..7].try_into().unwrap()) as usize;
+    let data_crc = u32::from_le_bytes(header[7..11].try_into().unwrap());
+    if dc != data_count {
+        return Err(garbage("data count does not match the header size"));
+    }
+    if rec_count == 0 || rec_count > 100 || dc + rec_count > 10100 {
+        return Err(garbage("recovery count outside 1-100"));
+    }
+    if rec_num < dc || rec_num >= dc + rec_count {
+        return Err(garbage("recovery number outside the recovery count"));
+    }
+    // Strict filename: stem.part<N>.rev with
+    // N = rec_num - data_count + 1 (the recovery index).
+    let rec_index = rec_num - dc + 1;
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = fname.to_lowercase();
+    let name_ok = lower.rsplit_once(".part").is_some_and(|(stem, rest)| {
+        !stem.is_empty()
+            && rest
+                .strip_suffix(".rev")
+                .is_some_and(|d| {
+                    !d.is_empty()
+                        && d.bytes().all(|b| b.is_ascii_digit())
+                        && d.parse::<usize>() == Ok(rec_index)
+                })
+    });
+    if !name_ok {
+        return Err(garbage(&format!(
+            "filename does not match recovery index {rec_index} (expected stem.part{rec_index}.rev)"
+        )));
     }
     let mut sizes = Vec::new();
     let mut vol_crcs = Vec::new();
     for i in 0..data_count {
         let off = 11 + 12 * i;
-        sizes.push(u64::from_le_bytes(header[off..off + 8].try_into().ok()?));
-        vol_crcs.push(u32::from_le_bytes(header[off + 8..off + 12].try_into().ok()?));
+        sizes.push(u64::from_le_bytes(header[off..off + 8].try_into().unwrap()));
+        vol_crcs.push(u32::from_le_bytes(
+            header[off + 8..off + 12].try_into().unwrap(),
+        ));
     }
     let largest = sizes.iter().copied().max().unwrap_or(0);
-    let area = largest + (largest & 1);
+    if largest == 0 {
+        return Err(garbage("all data volumes are empty"));
+    }
+    let area = largest
+        .checked_add(largest & 1)
+        .ok_or_else(|| garbage("data area size overflow"))?;
     let data_off = 16 + header_size as u64;
-    if file_len - data_off != area {
-        return None;
+    if file_len.checked_sub(data_off) != Some(area) {
+        return Err(garbage("data area size does not match the header"));
     }
     // Data-area CRC, streamed.
     let mut state = 0xFFFF_FFFFu32;
@@ -282,17 +349,18 @@ fn parse(path: &Path) -> Option<RarRev> {
     let mut buf = vec![0u8; 256 * 1024];
     while pos < file_len {
         if crate::cancel_requested() {
-            return None;
+            return Err(garbage("cancelled while verifying data area"));
         }
         let want = ((file_len - pos).min(buf.len() as u64)) as usize;
-        read_exact_at(&mut file, pos, &mut buf[..want]).ok()?;
+        read_exact_at(&mut file, pos, &mut buf[..want])
+            .map_err(|e| garbage(&format!("cannot read data area: {e}")))?;
         state = crc32_update(state, &buf[..want]);
         pos += want as u64;
     }
     if state ^ 0xFFFF_FFFF != data_crc {
-        return None;
+        return Err(garbage("data area CRC mismatch"));
     }
-    Some(RarRev {
+    Ok(RarRev {
         rec_num,
         data_count,
         rec_count,
@@ -304,6 +372,11 @@ fn parse(path: &Path) -> Option<RarRev> {
     })
 }
 
+/// Validated recovery volume, when the file is one.
+fn parse(path: &Path) -> Option<RarRev> {
+    parse_strict(path).ok()
+}
+
 /// Sizes/CRCs recorded in a RAR5 recovery volume, when the
 /// file parses as one. Lets callers tell a stale recovery
 /// volume for the current set from an unrelated one.
@@ -311,14 +384,225 @@ pub fn rev_file_info(path: &Path) -> Option<(Vec<u64>, Vec<u32>)> {
     parse(path).map(|info| (info.sizes, info.vol_crcs))
 }
 
-/// Volume file names for a set, in volume order. The naming
-/// scheme comes from surviving siblings first, then from the
-/// name rc was invoked with (`hint`), which is the only signal
-/// left when the first volume itself is the missing one: an
-/// SFX first volume rebuilt as `.rar`, or an old-naming set
-/// rebuilt under part names, would not be the set that was
-/// lost even though the bytes are right.
+/// Validate the naming markers around a set before choosing
+/// a scheme: competing schemes (part vs old vs split),
+/// duplicate numbers, part0 or out-of-range markers, mixed
+/// padding, competing first-volume forms, and unreadable
+/// marker files all refuse. The hint is a marker too, and
+/// a volume-like hint must end up naming a volume of the
+/// generated set: a hint that is present is a survivor, a
+/// hint used as the sole scheme signal must be the missing
+/// volume it names.
+fn validate_volume_naming(
+    dir: &Path,
+    stem: &str,
+    data_count: usize,
+    hint: Option<&str>,
+) -> Result<(), String> {
+    let scan_dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let rd = fs::read_dir(scan_dir).map_err(|e| {
+        format!(
+            "cannot inspect sibling volumes in {}: {e}",
+            scan_dir.display()
+        )
+    })?;
+    let stem_l = stem.to_lowercase();
+    // (scheme, number, digits, name, present)
+    let mut markers: Vec<(&str, u32, String, String, bool)> = Vec::new();
+    let mut first_forms: Vec<String> = Vec::new();
+    let mut classify = |name: &str,
+                        present: bool,
+                        markers: &mut Vec<(&str, u32, String, String, bool)>,
+                        first_forms: &mut Vec<String>|
+     -> Result<(), String> {
+        let lower = name.to_lowercase();
+        if lower == format!("{stem_l}.rar") || lower == format!("{stem_l}.exe") {
+            first_forms.push(lower);
+            return Ok(());
+        }
+        let mut push = |scheme: &'static str,
+                        digits: &str,
+                        number: u32,
+                        markers: &mut Vec<(&str, u32, String, String, bool)>| {
+            markers.push((scheme, number, digits.to_string(), name.to_string(), present));
+        };
+        if let Some(digits) = lower
+            .strip_prefix(&format!("{stem_l}.part"))
+            .and_then(|rest| rest.strip_suffix(".rar").or_else(|| rest.strip_suffix(".exe")))
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let number = digits
+                .parse::<u32>()
+                .map_err(|_| format!("invalid volume name {name}"))?;
+            push("part naming", digits, number, markers);
+        } else if let Some(digits) = lower
+            .strip_prefix(&format!("{stem_l}.rar."))
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let number = digits
+                .parse::<u32>()
+                .map_err(|_| format!("invalid volume name {name}"))?;
+            push("split naming", digits, number, markers);
+        } else if let Some(digits) = lower
+            .strip_prefix(&format!("{stem_l}.r"))
+            .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        {
+            if digits.len() < 2 {
+                return Err(format!("invalid volume name {name}"));
+            }
+            let number = digits
+                .parse::<u32>()
+                .map_err(|_| format!("invalid volume name {name}"))?
+                + 2;
+            push("old naming", digits, number, markers);
+        }
+        Ok(())
+    };
+    let mut sibling_names: Vec<String> = Vec::new();
+    for entry in rd {
+        let entry =
+            entry.map_err(|e| format!("cannot inspect a sibling volume: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        sibling_names.push(name.clone());
+        let before = markers.len() + first_forms.len();
+        classify(&name, true, &mut markers, &mut first_forms)?;
+        if markers.len() + first_forms.len() > before {
+            match fs::symlink_metadata(entry.path()) {
+                Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
+                _ => {
+                    return Err(format!(
+                        "sibling volume {name} is unreadable or not a regular file"
+                    ))
+                }
+            }
+        }
+    }
+    // The hint counts as a marker; when it is not among the
+    // siblings it must be the missing volume it names.
+    let hint_present = hint.is_some_and(|h| {
+        sibling_names.iter().any(|s| s.eq_ignore_ascii_case(h))
+    });
+    if let Some(h) = hint {
+        if !hint_present {
+            classify(h, false, &mut markers, &mut first_forms)?;
+        }
+    }
+    let schemes: Vec<&str> = {
+        let mut seen: Vec<&str> = Vec::new();
+        for (scheme, _, _, _, _) in &markers {
+            if !seen.contains(scheme) {
+                seen.push(scheme);
+            }
+        }
+        seen
+    };
+    if schemes.len() > 1 {
+        return Err(format!(
+            "competing volume naming schemes for {stem} ({}); cannot tell which set the recovery volumes belong to",
+            schemes.join(" and ")
+        ));
+    }
+    for (scheme, number, _, name, _) in &markers {
+        if *number == 0 || *number as usize > data_count {
+            return Err(format!(
+                "volume marker {name} is outside the {data_count}-volume set ({scheme})"
+            ));
+        }
+    }
+    let mut numbers: Vec<u32> = markers.iter().map(|(_, n, _, _, _)| *n).collect();
+    numbers.sort_unstable();
+    if let Some(dup) = numbers.windows(2).find(|w| w[0] == w[1]).map(|w| w[0]) {
+        return Err(format!("duplicate volume {dup} for {stem}"));
+    }
+    // Padding: all canonical unpadded, or all one width.
+    if schemes.first().is_some_and(|s| *s != "old naming") && markers.len() > 1 {
+        let canonical = markers
+            .iter()
+            .all(|(_, n, digits, _, _)| *digits == n.to_string());
+        let widths: Vec<usize> = markers.iter().map(|(_, _, d, _, _)| d.len()).collect();
+        if !canonical && widths.iter().any(|w| *w != widths[0]) {
+            return Err(format!(
+                "competing volume number padding for {stem}; cannot tell which naming the set uses"
+            ));
+        }
+    }
+    let plain_rar = first_forms.iter().any(|f| *f == format!("{stem_l}.rar"));
+    let plain_exe = first_forms.iter().any(|f| *f == format!("{stem_l}.exe"));
+    match schemes.first().copied() {
+        Some("part naming") if plain_rar || plain_exe => {
+            return Err(format!(
+                "duplicate first volume for {stem} (plain name beside part naming)"
+            ));
+        }
+        Some("split naming") if plain_rar || plain_exe => {
+            return Err(format!(
+                "competing first volume for {stem} (plain name beside split naming)"
+            ));
+        }
+        Some("old naming") if plain_exe => {
+            return Err(format!(
+                "competing first volumes for {stem} (.rar old naming beside .exe)"
+            ));
+        }
+        None if data_count > 1 && plain_rar && plain_exe => {
+            return Err(format!(
+                "competing first volumes for {stem} (.rar beside .exe with no later parts)"
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Volume file names for a set, in volume order, after
+/// validating the naming markers and the hint.
 fn volume_names(
+    dir: &Path,
+    stem: &str,
+    data_count: usize,
+    hint: Option<&str>,
+) -> Result<Vec<String>, String> {
+    validate_volume_naming(dir, stem, data_count, hint)?;
+    let names = volume_names_inner(dir, stem, data_count, hint);
+    // A volume-like hint must name a volume of this set.
+    if let Some(h) = hint {
+        let lower = h.to_lowercase();
+        let stem_l = stem.to_lowercase();
+        let volume_like = lower == format!("{stem_l}.rar")
+            || lower == format!("{stem_l}.exe")
+            || lower
+                .strip_prefix(&format!("{stem_l}.part"))
+                .is_some_and(|rest| {
+                    rest.strip_suffix(".rar")
+                        .or_else(|| rest.strip_suffix(".exe"))
+                        .is_some_and(|d| {
+                            !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+            || lower
+                .strip_prefix(&format!("{stem_l}.rar."))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            || lower
+                .strip_prefix(&format!("{stem_l}.r"))
+                .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()));
+        if volume_like && !names.iter().any(|n| n.eq_ignore_ascii_case(h)) {
+            return Err(format!(
+                "invoked name {h} is not a volume of the {stem} set ({}); refusing to guess the naming",
+                names.join(", ")
+            ));
+        }
+    }
+    Ok(names)
+}
+
+/// Naming-scheme selection from surviving siblings first,
+/// then from the name rc was invoked with (`hint`), which
+/// is the only signal left when the first volume itself is
+/// the missing one: an SFX first volume rebuilt as `.rar`,
+/// or an old-naming set rebuilt under part names, would not
+/// be the set that was lost even though the bytes are right.
+/// Callers validate competing markers first.
+fn volume_names_inner(
     dir: &Path,
     stem: &str,
     data_count: usize,
@@ -494,33 +778,91 @@ fn volume_names(
 pub fn try_rc(dir: &Path, stem: &str, hint: Option<&str>) -> Option<io::Result<()>> {
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
     let mut revs: Vec<RarRev> = Vec::new();
-    if let Ok(rd) = fs::read_dir(&scan) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let lower = name.to_lowercase();
-            if lower.starts_with(&format!("{}.part", stem.to_lowercase()))
-                && lower.ends_with(".rev")
-            {
-                if let Some(info) = parse(&e.path()) {
-                    revs.push(info);
+    let mut garbage: Vec<String> = Vec::new();
+    match fs::read_dir(&scan) {
+        Ok(rd) => {
+            for entry in rd {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        garbage.push(format!("cannot inspect a sibling volume: {e}"));
+                        continue;
+                    }
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_lowercase();
+                if lower.starts_with(&format!("{}.part", stem.to_lowercase()))
+                    && lower.ends_with(".rev")
+                {
+                    match fs::symlink_metadata(entry.path()) {
+                        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
+                        _ => {
+                            garbage.push(format!(
+                                "{} is not a readable recovery volume (not a regular file)",
+                                entry.path().display()
+                            ));
+                            continue;
+                        }
+                    }
+                    match parse_strict(&entry.path()) {
+                        Ok(info) => revs.push(info),
+                        Err(msg) => garbage.push(msg),
+                    }
                 }
             }
         }
+        Err(e) => {
+            // An unreadable directory cannot prove there is
+            // no RAR recovery set; only fall back when the
+            // hint itself is not a RAR recovery name.
+            let hint_is_rev = hint.is_some_and(|h| {
+                let lower = h.to_lowercase();
+                lower.starts_with(&format!("{}.part", stem.to_lowercase()))
+                    && lower.ends_with(".rev")
+            });
+            if hint_is_rev {
+                return Some(Err(bad(&format!(
+                    "cannot inspect sibling volumes in {}: {e}",
+                    scan.display()
+                ))));
+            }
+            return None;
+        }
+    }
+    if !garbage.is_empty() {
+        return Some(Err(bad(&garbage.join("; "))));
     }
     if revs.is_empty() {
         return None;
     }
+    // A hint naming a recovery volume must name one that
+    // exists in the set; rc on a missing stem.part9.rev is
+    // not a signal to rebuild from part1.rev.
+    if let Some(h) = hint {
+        let lower = h.to_lowercase();
+        if lower.starts_with(&format!("{}.part", stem.to_lowercase()))
+            && lower.ends_with(".rev")
+            && !revs.iter().any(|r| {
+                r.path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(h))
+            })
+        {
+            return Some(Err(bad(&format!(
+                "recovery volume {h} does not exist for {stem}; refusing to guess"
+            ))));
+        }
+    }
     // Group by the volume set each recovery volume describes.
-    // Stale files from a previous set (a sequential tail left
-    // by a larger rv, or a duplicate under a padded name)
-    // must not poison reconstruction: pick the group whose
-    // recorded sizes/CRCs match the surviving volumes, with
-    // the most distinct recovery numbers, newest on a tie,
-    // and keep one file per recovery number.
+    // The group whose recorded sizes/CRCs match the most
+    // surviving volumes wins; a tie (including several
+    // groups matching nothing) is ambiguous and refuses
+    // instead of guessing by recency.
     let mut groups: Vec<Vec<RarRev>> = Vec::new();
     for rev in revs {
         match groups.iter_mut().find(|g| {
             g[0].data_count == rev.data_count
+                && g[0].rec_count == rev.rec_count
                 && g[0].sizes == rev.sizes
                 && g[0].vol_crcs == rev.vol_crcs
                 && g[0].area == rev.area
@@ -529,8 +871,14 @@ pub fn try_rc(dir: &Path, stem: &str, hint: Option<&str>) -> Option<io::Result<(
             None => groups.push(vec![rev]),
         }
     }
-    let score = |group: &[RarRev]| -> (usize, usize, std::time::SystemTime) {
-        let names = volume_names(dir, stem, group[0].data_count, hint);
+    // Naming validation is part of scoring: competing
+    // markers refuse before any group is chosen.
+    let mut scored: Vec<(usize, Vec<RarRev>)> = Vec::new();
+    for group in groups {
+        let names = match volume_names(dir, stem, group[0].data_count, hint) {
+            Ok(names) => names,
+            Err(msg) => return Some(Err(bad(&msg))),
+        };
         let matching = names
             .iter()
             .enumerate()
@@ -540,37 +888,40 @@ pub fn try_rc(dir: &Path, stem: &str, hint: Option<&str>) -> Option<io::Result<(
                     && file_crc32(&p).is_ok_and(|crc| crc == group[0].vol_crcs[*i])
             })
             .count();
-        let mut rec_nums: Vec<usize> = group.iter().map(|r| r.rec_num).collect();
-        rec_nums.sort_unstable();
-        rec_nums.dedup();
-        let newest = group
+        scored.push((matching, group));
+    }
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    if scored.len() > 1 && scored[0].0 == scored[1].0 {
+        let tied: Vec<&(usize, Vec<RarRev>)> = scored
             .iter()
-            .filter_map(|r| fs::metadata(&r.path).and_then(|m| m.modified()).ok())
-            .max()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        (matching, rec_nums.len(), newest)
-    };
-    groups.sort_by_key(|g| score(g));
-    let mut group = groups.pop().unwrap();
-    group.sort_by(|a, b| {
-        a.rec_num.cmp(&b.rec_num).then_with(|| {
-            // Prefer the canonical partN.rev name for a number.
-            let canonical = |r: &RarRev| {
-                r.path
-                    .file_name()
-                    .map(|n| {
-                        n.to_string_lossy().to_lowercase()
-                            == format!(
-                                "{}.part{}.rev",
-                                stem.to_lowercase(),
-                                r.rec_num - r.data_count + 1
-                            )
-                    })
-                    .unwrap_or(false)
-            };
-            canonical(b).cmp(&canonical(a))
-        })
-    });
+            .take_while(|(score, _)| *score == scored[0].0)
+            .collect();
+        let names: Vec<String> = tied
+            .iter()
+            .flat_map(|(_, g)| g.iter().map(|r| r.path.display().to_string()))
+            .collect();
+        return Some(Err(bad(&format!(
+            "ambiguous recovery volumes for {stem}: {} sets match {} surviving volume(s) equally ({}); remove the set that does not belong",
+            tied.len(),
+            scored[0].0,
+            names.join(", ")
+        ))));
+    }
+    let mut group = scored.into_iter().next().unwrap().1;
+    group.sort_by_key(|r| r.rec_num);
+    // Duplicate recovery numbers must be byte-identical
+    // copies; different parity for one number is ambiguous.
+    for pair in group.windows(2) {
+        if pair[0].rec_num == pair[1].rec_num
+            && file_crc32(&pair[0].path).ok() != file_crc32(&pair[1].path).ok()
+        {
+            return Some(Err(bad(&format!(
+                "ambiguous recovery volumes {} and {}: same recovery number, different parity",
+                pair[0].path.display(),
+                pair[1].path.display()
+            ))));
+        }
+    }
     group.dedup_by_key(|r| r.rec_num);
     Some(reconstruct(dir, stem, group, hint))
 }
@@ -587,11 +938,15 @@ fn reconstruct(
     let (data_count, sizes, vol_crcs, area) =
         (first.data_count, first.sizes.clone(), first.vol_crcs.clone(), first.area);
     if revs.iter().any(|r| {
-        r.data_count != data_count || r.sizes != sizes || r.vol_crcs != vol_crcs || r.area != area
+        r.data_count != data_count
+            || r.rec_count != first.rec_count
+            || r.sizes != sizes
+            || r.vol_crcs != vol_crcs
+            || r.area != area
     }) {
         return Err(bad("recovery volumes do not belong to the same volume set"));
     }
-    let names = volume_names(dir, stem, data_count, hint);
+    let names = volume_names(dir, stem, data_count, hint).map_err(|msg| bad(&msg))?;
     let mut present: Vec<Option<PathBuf>> = Vec::new();
     let mut missing: Vec<usize> = Vec::new();
     let mut damaged: Vec<usize> = Vec::new();
@@ -815,6 +1170,46 @@ mod tests {
                 assert_eq!(gf_mul(coeff(rec_num, j), (rec_num ^ j) as u16), 1);
             }
         }
+    }
+
+    #[test]
+    fn parse_strict_filename_caps_and_garbage() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustrar-rev-strict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let vols = vec![dir.join("set.part1.rar"), dir.join("set.part2.rar")];
+        fs::write(&vols[0], vec![b'A'; 50]).unwrap();
+        fs::write(&vols[1], vec![b'B'; 40]).unwrap();
+        create(&dir, "set", &vols, &[50, 40], 1).unwrap();
+        // Renamed recovery volume: filename number must equal
+        // the recovery index.
+        fs::copy(dir.join("set.part1.rev"), dir.join("set.part2.rev")).unwrap();
+        let err = parse_strict(&dir.join("set.part2.rev")).unwrap_err();
+        assert!(err.contains("set.part2.rev"), "{err}");
+        assert!(parse(&dir.join("set.part2.rev")).is_none());
+        // Garbage is named.
+        fs::write(dir.join("set.part3.rev"), b"garbage").unwrap();
+        let err = parse_strict(&dir.join("set.part3.rev")).unwrap_err();
+        assert!(err.contains("set.part3.rev"), "{err}");
+        // Caps: recovery count above 100 refuses at create.
+        assert!(create(&dir, "set", &vols, &[50, 40], 101).is_err());
+        // Competing naming markers and a hint that is not a
+        // volume of the set refuse.
+        fs::write(dir.join("set.r00"), vec![b'B'; 40]).unwrap();
+        assert!(volume_names(&dir, "set", 2, Some("set.part1.rar")).is_err());
+        fs::remove_file(dir.join("set.r00")).unwrap();
+        assert!(volume_names(&dir, "set", 2, Some("set.rar")).is_err());
+        assert_eq!(
+            volume_names(&dir, "set", 2, Some("set.part1.rar")).unwrap(),
+            vec!["set.part1.rar".to_string(), "set.part2.rar".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // Spec conformance against the published RAR5 recovery-volume
