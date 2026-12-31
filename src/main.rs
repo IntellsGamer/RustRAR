@@ -1060,6 +1060,55 @@ fn carried_env_value(key: &str, value: &str) -> String {
     value.to_string()
 }
 
+/// Ini switches carried into a child process (elevated copy
+/// or background child) as exact tokens. Joining them with
+/// spaces into RARINISWITCHES split any token containing a
+/// space (a mapped path, a separate switch value) into two
+/// switches, so the elevated context carries one ini_arg=
+/// line per token and the background child one escaped token
+/// per line in this variable.
+const CARRIED_INI_SWITCHES_ENV: &str = "RUSTAR_INI_SWITCHES_CARRIED";
+
+static CARRIED_INI_SWITCHES: std::sync::Mutex<Option<Vec<String>>> =
+    std::sync::Mutex::new(None);
+
+fn encode_carried_ini_switches(switches: &[String]) -> String {
+    switches
+        .iter()
+        .map(|s| context_escape(s))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_carried_ini_switches(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split('\n').map(context_unescape).collect()
+}
+
+/// The carried ini switches, when a parent process supplied
+/// them: the elevated context's ini_arg= lines (held in
+/// memory, never re-split) or the background child's
+/// one-token-per-line environment value.
+fn carried_ini_switches() -> Option<Vec<String>> {
+    if let Ok(slot) = CARRIED_INI_SWITCHES.lock() {
+        if let Some(switches) = &*slot {
+            return Some(switches.clone());
+        }
+    }
+    env::var(CARRIED_INI_SWITCHES_ENV)
+        .ok()
+        .map(|text| decode_carried_ini_switches(&text))
+}
+
+fn ini_arg_context_lines(switches: &[String]) -> String {
+    switches
+        .iter()
+        .map(|s| format!("ini_arg={}\n", context_escape(s)))
+        .collect()
+}
+
 /// ini default switches carried into the elevated copy, with
 /// mapped drives in switch values rewritten like argv switches.
 /// Separate switch values and anything after the literal
@@ -1155,15 +1204,15 @@ fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedCon
     ));
     // The same ini switches the parser applied (a switch-position
     // -cfg- in the arguments suppresses them here too), with
-    // mapped drives rewritten like argv switch values.
+    // mapped drives rewritten like argv switch values. One
+    // ini_arg= line per token, never a space-joined value a
+    // token containing a space would not survive. The carried
+    // marker is written even when the list is empty, so the
+    // elevated copy never substitutes its own ini switches
+    // for the (possibly suppressed) list decided here.
     let ini_switches = mapped_ini_switches(&ini_default_switches(args));
-    if !ini_switches.is_empty() {
-        text.push_str(&format!(
-            "env:RARINISWITCHES={}\n",
-            context_escape(&ini_switches.join(" "))
-        ));
-        text.push_str("env:RUSTAR_INI_CARRIED=1\n");
-    }
+    text.push_str(&ini_arg_context_lines(&ini_switches));
+    text.push_str("env:RUSTAR_INI_CARRIED=1\n");
     for (key, value) in env::vars_os() {
         let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
             continue;
@@ -1179,6 +1228,11 @@ fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedCon
             && key != "RUSTAR_CONFIG"
             && key != "RARINISWITCHES"
             && key != "RUSTAR_INI_CARRIED"
+            && key != CARRIED_INI_SWITCHES_ENV
+            // Internal byte-exact comment restore file: an
+            // ambient value must never splice a comment into
+            // the elevated copy's archive.
+            && key != "RUSTAR_COMMENT_BYTES_FILE"
         {
             let carried_value = carried_env_value(&key, &value);
             text.push_str(&format!(
@@ -1342,6 +1396,8 @@ fn apply_elevated_context(path: &Path) -> io::Result<Vec<String>> {
     })?;
     let _ = fs::remove_file(path);
     let mut carried_args: Vec<String> = Vec::new();
+    let mut carried_ini: Vec<String> = Vec::new();
+    let mut ini_carried = false;
     let mut materialized: Option<PathBuf> = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
@@ -1421,6 +1477,10 @@ fn apply_elevated_context(path: &Path) -> io::Result<Vec<String>> {
         let value = context_unescape(value);
         match key {
             "arg" => carried_args.push(value),
+            "ini_arg" => {
+                ini_carried = true;
+                carried_ini.push(value);
+            }
             "cwd" => {
                 env::set_current_dir(&value).map_err(|e| {
                     bad_write(format!(
@@ -1443,6 +1503,9 @@ fn apply_elevated_context(path: &Path) -> io::Result<Vec<String>> {
             }
             _ => {
                 if let Some(name) = key.strip_prefix("env:") {
+                    if name == "RUSTAR_INI_CARRIED" && value == "1" {
+                        ini_carried = true;
+                    }
                     if (name.starts_with("RUSTAR_") || name.starts_with("RAR"))
                         && materialized.is_none()
                     {
@@ -1459,6 +1522,17 @@ fn apply_elevated_context(path: &Path) -> io::Result<Vec<String>> {
                 }
             }
         }
+    }
+    if ini_carried {
+        // The ini_arg= tokens are authoritative, including an
+        // empty list: no space-split RARINISWITCHES value and
+        // no ini file of the elevated account may add to them.
+        if let Ok(mut slot) = CARRIED_INI_SWITCHES.lock() {
+            *slot = Some(carried_ini);
+        }
+        env::remove_var("RARINISWITCHES");
+        env::remove_var(CARRIED_INI_SWITCHES_ENV);
+        env::set_var("RUSTAR_INI_CARRIED", "1");
     }
     Ok(carried_args)
 }
@@ -2561,6 +2635,20 @@ fn ibck_position(args: &[String]) -> Option<usize> {
     None
 }
 
+/// Decide background mode on the effective ini-plus-argv
+/// sequence the parser will see. An ini token can consume the
+/// argv -ibck as a separate switch value, put it after the
+/// literal separator, or shift the command/operand positions
+/// that decide whether it is in switch position at all, so
+/// classifying ini and argv separately gives the wrong answer
+/// in each of those cases. The outer Option is the trigger;
+/// the inner one is the argv index to remove for the child
+/// (None when the triggering token came from the ini switches,
+/// which the child receives again as carried switches).
+fn ibck_decision(ini_len: usize, effective: &[String]) -> Option<Option<usize>> {
+    ibck_position(effective).map(|pos| pos.checked_sub(ini_len))
+}
+
 /// Effective switch tokens (ini defaults plus argv) that read
 /// stdin or write stdout, for background/elevation decisions.
 /// Literal operands and separate switch values never count;
@@ -2652,13 +2740,11 @@ fn main() -> ExitCode {
     let mut elev_args = ini_switches.clone();
     elev_args.extend(args.iter().cloned());
     // -ibck in switch position only (a literal operand after
-    // -- stays), and never under the dry seam: a background
+    // -- stays), decided on the effective ini-plus-argv
+    // sequence, and never under the dry seam: a background
     // child would swallow the elevation report and exit 0.
-    let ibck_pos = ibck_position(&args);
-    let ibck_ini = switch_token_indices(&elev_args)
-        .iter()
-        .any(|&i| i < ini_switches.len() && elev_args[i] == "-ibck");
-    if ibck_pos.is_some() || ibck_ini {
+    let ibck = ibck_decision(ini_switches.len(), &elev_args);
+    if let Some(ibck_argv_pos) = ibck {
         // The background child has no stdin/stdout: stdin-fed
         // or stdout-producing switches would fail silently
         // while the parent reports success.
@@ -2666,7 +2752,6 @@ fn main() -> ExitCode {
             eprintln!("rustrar: -ibck cannot be combined with -si, -so, -pm, or bare -p/-hp/-z (background process has no stdin/stdout)");
             return ExitCode::from(7);
         }
-        let pos = ibck_pos.unwrap_or(usize::MAX);
         if env::var("RUSTAR_IBCK_CHILD").is_err()
             && !env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1")
         {
@@ -2677,13 +2762,23 @@ fn main() -> ExitCode {
             child_args.extend(
                 args.iter()
                     .enumerate()
-                    .filter(|(i, _)| *i != pos)
+                    .filter(|(i, _)| Some(*i) != ibck_argv_pos)
                     .map(|(_, a)| a.clone()),
             );
         match env::current_exe().and_then(|exe| {
             std::process::Command::new(exe)
                 .args(&child_args)
                 .env("RUSTAR_IBCK_CHILD", "1")
+                // The exact ini switches this decision used,
+                // one escaped token per line: the child must
+                // not re-read a possibly different ini (or lose
+                // switches carried into an elevated copy, whose
+                // tokens may contain spaces).
+                .env(
+                    CARRIED_INI_SWITCHES_ENV,
+                    encode_carried_ini_switches(&ini_switches),
+                )
+                .env("RUSTAR_INI_CARRIED", "1")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -6052,6 +6147,13 @@ fn ini_default_switches(raw_args: &[String]) -> Vec<String> {
     {
         return out;
     }
+    // Exact tokens carried from the parent process win over
+    // every re-read source: they already reflect the ini file,
+    // RARINISWITCHES, mapped-drive rewriting, and -cfg-
+    // suppression the parent decided on.
+    if let Some(carried) = carried_ini_switches() {
+        return carried;
+    }
     if let Ok(s) = env::var("RARINISWITCHES") {
         out.extend(s.split_whitespace().map(str::to_string));
     }
@@ -6084,6 +6186,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         "RUSTAR_COMMENT_FILE",
         "RUSTAR_COMMENT_STDIN",
         "RUSTAR_COMMENT_TEXT",
+        // Internal byte-exact comment restore, set only by
+        // the repack path itself after this scrub: an ambient
+        // value would splice an arbitrary file's bytes into
+        // the next created RAR archive's comment.
+        "RUSTAR_COMMENT_BYTES_FILE",
     ] {
         env::remove_var(key);
     }
@@ -7811,6 +7918,7 @@ struct ZipEocd {
     cd_off: u64,          // relative to payload start
     cd_size: u64,
     comment: Vec<u8>,
+    zip64_locator: bool,  // a ZIP64 locator/record precedes the EOCD
 }
 
 /// Parse the ZIP end-of-central-directory (incl. ZIP64 locator/record
@@ -7846,21 +7954,25 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
                 let total16 = u16::from_le_bytes([tail[i + 10], tail[i + 11]]);
                 let cd_size32 = u32::from_le_bytes(tail[i + 12..i + 16].try_into().unwrap()) as u64;
                 let cd_off32 = u32::from_le_bytes(tail[i + 16..i + 20].try_into().unwrap()) as u64;
-                let sentinel = total16 == 0xFFFF || cd_size32 == 0xFFFF_FFFF || cd_off32 == 0xFFFF_FFFF;
-                if !sentinel {
-                    let offset = eocd_abs.checked_sub(cd_size32 + cd_off32)?;
-                    return Some(ZipEocd {
-                        offset,
-                        total: Some(total16 as u64),
-                        cd_off: cd_off32,
-                        cd_size: cd_size32,
-                        comment,
-                    });
-                }
-                // ZIP64: locator (20 bytes) sits right before the EOCD,
-                // the ZIP64 EOCD record right before the locator.
+                // Locator first: a ZIP64 locator immediately
+                // before the EOCD decides the parse whether or
+                // not the plain fields hold sentinels (writers
+                // may emit ZIP64 records for values that fit).
+                // Ignoring it when the plain fields fit counted
+                // the record+locator as stub bytes and pointed
+                // the CD read past the real directory; falling
+                // back to the plain fields when it is corrupt
+                // listed a broken archive as clean. A present
+                // locator must therefore validate fully or the
+                // archive fails closed.
                 if i >= 20 && &tail[i - 20..i - 16] == b"PK\x06\x07" {
                     let loc_abs = eocd_abs - 20;
+                    let loc_disk = u32::from_le_bytes(tail[i - 16..i - 12].try_into().unwrap());
+                    let loc_offset = u64::from_le_bytes(tail[i - 12..i - 4].try_into().unwrap());
+                    let loc_total_disks = u32::from_le_bytes(tail[i - 4..i].try_into().unwrap());
+                    if loc_disk != 0 || loc_total_disks > 1 {
+                        return None;
+                    }
                     // Scan backwards for the ZIP64 record signature; a
                     // valid record ends exactly where the locator begins.
                     let mut j = i - 20;
@@ -7870,29 +7982,43 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
                             if rec + 56 <= tail.len() {
                                 let rec_size = u64::from_le_bytes(tail[rec + 4..rec + 12].try_into().unwrap());
                                 let rec_abs = tail_start + rec as u64;
-                                if rec_abs + 12 + rec_size == loc_abs {
-                                    // Multi-disk ZIP64: locator and
-                                    // record disk fields must say
-                                    // single-disk, like the plain EOCD.
-                                    let loc_disk = u32::from_le_bytes(tail[i - 16..i - 12].try_into().unwrap());
-                                    let loc_total_disks = u32::from_le_bytes(tail[i - 4..i].try_into().unwrap());
+                                let rec_end = rec_abs
+                                    .checked_add(12)
+                                    .and_then(|v| v.checked_add(rec_size));
+                                if rec_size >= 44 && rec_end == Some(loc_abs) {
+                                    // Multi-disk ZIP64: record disk
+                                    // fields must say single-disk,
+                                    // like the plain EOCD.
                                     let rec_disk = u32::from_le_bytes(tail[rec + 16..rec + 20].try_into().unwrap());
                                     let rec_cd_disk = u32::from_le_bytes(tail[rec + 20..rec + 24].try_into().unwrap());
                                     let rec_entries_disk = u64::from_le_bytes(tail[rec + 24..rec + 32].try_into().unwrap());
                                     let total = u64::from_le_bytes(tail[rec + 32..rec + 40].try_into().unwrap());
-                                    if loc_disk != 0 || loc_total_disks > 1 || rec_disk != 0 || rec_cd_disk != 0 || rec_entries_disk != total {
-                                        return None;
-                                    }
                                     let cd_size = u64::from_le_bytes(tail[rec + 40..rec + 48].try_into().unwrap());
                                     let cd_off = u64::from_le_bytes(tail[rec + 48..rec + 56].try_into().unwrap());
-                                    // CD ends where the ZIP64 record begins.
-                                    let offset = rec_abs.checked_sub(cd_off.checked_add(cd_size)?)?;
+                                    // The locator must point at this
+                                    // record (its offset is the CD
+                                    // end, relative to the payload),
+                                    // and every plain field that is
+                                    // not a sentinel must agree with
+                                    // the record it shadows.
+                                    if rec_disk != 0
+                                        || rec_cd_disk != 0
+                                        || rec_entries_disk != total
+                                        || cd_off.checked_add(cd_size) != Some(loc_offset)
+                                        || (total16 != 0xFFFF && total16 as u64 != total)
+                                        || (cd_size32 != 0xFFFF_FFFF && cd_size32 != cd_size)
+                                        || (cd_off32 != 0xFFFF_FFFF && cd_off32 != cd_off)
+                                    {
+                                        return None;
+                                    }
+                                    let offset = rec_abs.checked_sub(loc_offset)?;
                                     return Some(ZipEocd {
                                         offset,
                                         total: Some(total),
                                         cd_off,
                                         cd_size,
                                         comment,
+                                        zip64_locator: true,
                                     });
                                 }
                             }
@@ -7902,18 +8028,33 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
                         }
                         j -= 1;
                     }
+                    return None;
                 }
-                // Sentinel count but no ZIP64 record (exactly 65535
-                // entries written without ZIP64): CD bounds are still
-                // in the EOCD; the count is derived while parsing.
+                let sentinel = total16 == 0xFFFF || cd_size32 == 0xFFFF_FFFF || cd_off32 == 0xFFFF_FFFF;
+                if !sentinel {
+                    let offset = eocd_abs.checked_sub(cd_size32.checked_add(cd_off32)?)?;
+                    return Some(ZipEocd {
+                        offset,
+                        total: Some(total16 as u64),
+                        cd_off: cd_off32,
+                        cd_size: cd_size32,
+                        comment,
+                        zip64_locator: false,
+                    });
+                }
+                // Sentinel count but no ZIP64 locator (exactly
+                // 65535 entries written without ZIP64): CD
+                // bounds are still in the EOCD; the count is
+                // derived while parsing.
                 if cd_size32 != 0xFFFF_FFFF && cd_off32 != 0xFFFF_FFFF {
-                    let offset = eocd_abs.checked_sub(cd_size32 + cd_off32)?;
+                    let offset = eocd_abs.checked_sub(cd_size32.checked_add(cd_off32)?)?;
                     return Some(ZipEocd {
                         offset,
                         total: None,
                         cd_off: cd_off32,
                         cd_size: cd_size32,
                         comment,
+                        zip64_locator: false,
                     });
                 }
                 return None;
@@ -12606,17 +12747,8 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         // its current comment; refuse before the update when
         // that would overflow the ZIP comment limit.
         if let Some(eocd) = parse_zip_eocd(archive) {
-            let already = String::from_utf8_lossy(&eocd.comment)
-                .lines()
-                .any(|l| l.trim() == LOCK_MARKER);
-            let total = eocd.comment.len()
-                + LOCK_MARKER.len()
-                + usize::from(!eocd.comment.is_empty() && !eocd.comment.ends_with(b"\n"));
-            if !already && total > 0xFFFF {
-                return Err(bad(&format!(
-                    "ZIP archive comment is {} bytes; locking would exceed the 65535-byte format limit",
-                    eocd.comment.len()
-                )));
+            if !zip_comment_is_locked(&eocd.comment) {
+                validate_zip_lock_fits(eocd.comment.len())?;
             }
         }
     }
@@ -18587,6 +18719,30 @@ fn sfx_temp_dir() -> io::Result<PathBuf> {
     Err(bad("cannot create a temporary folder for SFX TempMode"))
 }
 
+/// True when a raw central-directory record carries a ZIP64
+/// extra field (tag 0x0001), however stale or redundant.
+fn cd_has_zip64_extra(cd: &[u8]) -> bool {
+    if cd.len() < 46 {
+        return false;
+    }
+    let name_len = u16le(cd, 28) as usize;
+    let extra_len = u16le(cd, 30) as usize;
+    let mut e = 46 + name_len;
+    let extra_end = (e + extra_len).min(cd.len());
+    while e + 4 <= extra_end {
+        let tag = u16le(cd, e);
+        let sz = u16le(cd, e + 2) as usize;
+        if tag == 0x0001 {
+            return true;
+        }
+        if e + 4 + sz > extra_end {
+            return false;
+        }
+        e += 4 + sz;
+    }
+    false
+}
+
 /// Whether the small dedicated stub (rustrar-sfx, shipped next
 /// to the main executable) can extract this payload exactly:
 /// ZIP, stored/deflate entries only, unencrypted, no links, and
@@ -18615,10 +18771,20 @@ fn small_sfx_stub_eligible(format: Format, payload: Option<&Path>) -> bool {
     // An existing payload script with Shortcut=/Icon= needs
     // the full stub; the small stub ignores both.
     if let Some(eocd) = parse_zip_eocd(payload) {
+        // The small stub reads the classic EOCD only: a ZIP64
+        // locator/record before it (even when every value
+        // fits the plain fields) shifts its CD read by the
+        // record+locator length, so such payloads keep the
+        // full stub.
+        if eocd.zip64_locator {
+            return false;
+        }
         let script = SfxOptions::parse(&decode_raw_name(&eocd.comment));
         if !script.shortcuts.is_empty() || script.icon.is_some() {
             return false;
         }
+    } else {
+        return false;
     }
     // The small stub reads the classic end-of-central-directory
     // only, so ZIP64-sized payloads keep the full stub.
@@ -18639,6 +18805,11 @@ fn small_sfx_stub_eligible(format: Format, payload: Option<&Path>) -> bool {
                 && r.flags & 0x2041 == 0
                 && r.comp < 0xFFFF_FFFF
                 && r.uncomp < 0xFFFF_FFFF
+                && r.local_off < 0xFFFF_FFFF
+                // No ZIP64 extra in the CD record either: the
+                // classic reader would take sentinel plain
+                // fields at face value.
+                && !cd_has_zip64_extra(&r.raw_cd)
                 && r.uid.is_none()
                 && r.gid.is_none()
                 && matches!(r.mode & 0o170000, 0 | 0o100000 | 0o040000)
@@ -21491,13 +21662,73 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
 
 const LOCK_MARKER: &str = "RUSTAR-LOCKED";
 
+/// One comment line is the lock marker when its trimmed
+/// content is exactly the marker. Works on raw bytes so a
+/// non-UTF-8 comment is judged (and preserved) byte for byte;
+/// only the marker line itself is decoded, lossily.
+fn zip_comment_line_is_lock_marker(line: &[u8]) -> bool {
+    String::from_utf8_lossy(line).trim() == LOCK_MARKER
+}
+
+fn zip_comment_is_locked(comment: &[u8]) -> bool {
+    comment
+        .split(|&b| b == b'\n')
+        .any(zip_comment_line_is_lock_marker)
+}
+
+/// Remove every lock-marker line from a ZIP comment, keeping
+/// every other byte exactly as stored. A marker line in the
+/// middle goes with its terminator; a marker as the final
+/// line also takes the single separator newline before it,
+/// which is exactly what the lock step appended (so a comment
+/// that itself ended in a newline round-trips, and a comment
+/// ending in a bare carriage return keeps it). Stripping only
+/// the final marker left earlier marker lines behind and the
+/// archive still locked after a reported unlock.
+fn strip_zip_lock_marker_lines(comment: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(comment.len());
+    let mut lines = comment.split_inclusive(|&b| b == b'\n').peekable();
+    let mut final_line_was_marker = false;
+    while let Some(line) = lines.next() {
+        let is_final = lines.peek().is_none();
+        final_line_was_marker = is_final && zip_comment_line_is_lock_marker(line);
+        if !zip_comment_line_is_lock_marker(line) {
+            out.extend_from_slice(line);
+        }
+    }
+    if final_line_was_marker && out.ends_with(b"\n") {
+        out.pop();
+    }
+    out
+}
+
+/// Length of a comment once the lock step appends its marker:
+/// the marker alone on an empty comment, otherwise one
+/// separator newline plus the marker, even when the comment
+/// already ends in a newline (that separator is what makes
+/// the unlock strip byte-exact). Every gate that prevalidates
+/// a lock (create, ch, the lock itself) must use this one
+/// helper: gates that skipped the separator for a
+/// newline-ending comment admitted 65522 bytes and then the
+/// lock step failed after the archive was already modified.
+fn zip_locked_comment_len(comment_len: usize) -> usize {
+    comment_len + LOCK_MARKER.len() + usize::from(comment_len > 0)
+}
+
+fn validate_zip_lock_fits(comment_len: usize) -> io::Result<()> {
+    if zip_locked_comment_len(comment_len) > 0xFFFF {
+        return Err(bad(&format!(
+            "ZIP archive comment is {comment_len} bytes; locking would exceed the 65535-byte format limit"
+        )));
+    }
+    Ok(())
+}
+
 pub fn zip_is_locked(path: &Path) -> bool {
     // Parse the EOCD directly: works for duplicate/legacy entries
     // and SFX payloads where the zip crate index may diverge.
     match parse_zip_eocd(path) {
-        Some(eocd) => String::from_utf8_lossy(&eocd.comment)
-            .lines()
-            .any(|l| l.trim() == LOCK_MARKER),
+        Some(eocd) => zip_comment_is_locked(&eocd.comment),
         None => false,
     }
 }
@@ -21519,7 +21750,7 @@ fn ensure_unlocked(path: &Path) -> io::Result<()> {
 /// entry points refuse it; the marker is written only by the
 /// lock operation itself.
 fn comment_has_lock_marker(text: &str) -> bool {
-    text.lines().any(|l| l.trim() == LOCK_MARKER)
+    zip_comment_is_locked(text.as_bytes())
 }
 
 /// Validate a user ZIP comment before any archive is created
@@ -21534,12 +21765,11 @@ fn validate_zip_user_comment(text: &str, lock_after: bool) -> io::Result<()> {
             "ZIP archive comment cannot contain the lock marker line; use k to lock the archive",
         ));
     }
-    let total = text.len()
-        + if lock_after {
-            LOCK_MARKER.len() + usize::from(!text.is_empty())
-        } else {
-            0
-        };
+    let total = if lock_after {
+        zip_locked_comment_len(text.len())
+    } else {
+        text.len()
+    };
     if total > 0xFFFF {
         return Err(bad(&format!(
             "ZIP archive comment is {} bytes; the format limit is 65535 bytes{}",
@@ -21593,9 +21823,7 @@ fn lock_archive_inner(path: &Path, lock: bool, display: &Path) -> io::Result<()>
     let current = parse_zip_eocd(path)
         .ok_or_else(|| bad("not a readable ZIP archive"))?
         .comment;
-    let already = String::from_utf8_lossy(&current)
-        .lines()
-        .any(|l| l.trim() == LOCK_MARKER);
+    let already = zip_comment_is_locked(&current);
     if lock && already {
         println!("{} is already locked", display.display());
         return Ok(());
@@ -21605,41 +21833,15 @@ fn lock_archive_inner(path: &Path, lock: bool, display: &Path) -> io::Result<()>
         return Ok(());
     }
     let new_comment: Vec<u8> = if lock {
-        let total = current.len()
-            + LOCK_MARKER.len()
-            + usize::from(!current.is_empty());
-        if total > 0xFFFF {
-            return Err(bad(&format!(
-                "ZIP archive comment is {} bytes; locking would exceed the 65535-byte format limit",
-                current.len()
-            )));
-        }
+        validate_zip_lock_fits(current.len())?;
         let mut out = current.clone();
         if !out.is_empty() {
             out.push(b'\n');
         }
         out.extend_from_slice(LOCK_MARKER.as_bytes());
         out
-    } else if current == LOCK_MARKER.as_bytes() {
-        Vec::new()
-    } else if current.ends_with(LOCK_MARKER.as_bytes())
-        && current[..current.len() - LOCK_MARKER.len()].ends_with(b"\n")
-    {
-        // The lock step appended exactly "\n" + marker, so
-        // removing both restores the comment byte for byte,
-        // including a comment that itself ended in a newline.
-        current[..current.len() - LOCK_MARKER.len() - 1].to_vec()
     } else {
-        // Marker elsewhere (hand-edited comment): drop marker
-        // lines, keeping every other byte exactly as stored.
-        let mut out = Vec::with_capacity(current.len());
-        for line in current.split_inclusive(|&b| b == b'\n') {
-            let text = String::from_utf8_lossy(line);
-            if text.trim() != LOCK_MARKER {
-                out.extend_from_slice(line);
-            }
-        }
-        out
+        strip_zip_lock_marker_lines(&current)
     };
     set_zip_comment_bytes(path, &new_comment)?;
     println!("{} {}", if lock { "locked" } else { "unlocked" }, display.display());
@@ -21708,6 +21910,103 @@ enum ZipKeep {
     Keep,
     Rename(String),
     Drop,
+}
+
+/// Canonicalize a central-directory record's ZIP64 state for
+/// the values it will carry after a rewrite: exactly one
+/// ZIP64 extra body, holding one slot per field whose plain
+/// form is the sentinel (uncompressed size, compressed size,
+/// local offset, in that order), no slot for a value that
+/// fits the plain field, disk-start reset to the single disk
+/// the rewrite produces, and version-needed at least 45 when
+/// a body remains. Duplicate ZIP64 extras and stale slots
+/// (values for non-sentinel fields, trailing values past the
+/// sentinel fields, a second body shadowing the first) are
+/// dropped: readers disagree on which body wins, so keeping
+/// any of them risks a stale size or offset being followed.
+/// Other extra fields keep their bytes and order, with the
+/// canonical body at the first ZIP64 field's position.
+fn canonicalize_zip64_cd(
+    cd: &mut Vec<u8>,
+    uncomp: u64,
+    comp: u64,
+    new_local_off: u64,
+) -> io::Result<()> {
+    if cd.len() < 46 {
+        return Err(bad("corrupt ZIP central directory record"));
+    }
+    let name_len = u16le(cd, 28) as usize;
+    let extra_len = u16le(cd, 30) as usize;
+    let extra_start = 46 + name_len;
+    let extra_end = extra_start + extra_len;
+    if extra_end > cd.len() {
+        return Err(bad("corrupt ZIP central directory record"));
+    }
+    // The one canonical body: a slot only where the plain
+    // field must hold the sentinel.
+    let mut body: Vec<u8> = Vec::new();
+    for value in [uncomp, comp, new_local_off] {
+        if value >= 0xFFFF_FFFF {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let plain = |value: u64| -> u32 {
+        if value >= 0xFFFF_FFFF {
+            0xFFFF_FFFF
+        } else {
+            value as u32
+        }
+    };
+    cd[20..24].copy_from_slice(&plain(comp).to_le_bytes());
+    cd[24..28].copy_from_slice(&plain(uncomp).to_le_bytes());
+    cd[34..36].copy_from_slice(&0u16.to_le_bytes());
+    cd[42..46].copy_from_slice(&plain(new_local_off).to_le_bytes());
+    if !body.is_empty() && u16le(cd, 6) < 45 {
+        cd[6..8].copy_from_slice(&45u16.to_le_bytes());
+    }
+    // Rebuild the extra block without any ZIP64 field, then
+    // insert the canonical one where the first removed field
+    // sat (or at the end when there was none).
+    let mut extra: Vec<u8> = Vec::with_capacity(extra_len + 4 + body.len());
+    let mut insert_at: Option<usize> = None;
+    let mut e = extra_start;
+    while e < extra_end {
+        if e + 4 > extra_end {
+            return Err(bad("corrupt ZIP extra field"));
+        }
+        let tag = u16le(cd, e);
+        let sz = u16le(cd, e + 2) as usize;
+        if e + 4 + sz > extra_end {
+            return Err(bad("corrupt ZIP extra field"));
+        }
+        if tag == 0x0001 {
+            if insert_at.is_none() {
+                insert_at = Some(extra.len());
+            }
+        } else {
+            extra.extend_from_slice(&cd[e..e + 4 + sz]);
+        }
+        e += 4 + sz;
+    }
+    if !body.is_empty() {
+        let mut field = Vec::with_capacity(4 + body.len());
+        field.extend_from_slice(&0x0001u16.to_le_bytes());
+        field.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        field.extend_from_slice(&body);
+        let at = insert_at.unwrap_or(extra.len());
+        extra.splice(at..at, field);
+    }
+    if extra.len() > 0xFFFF {
+        return Err(bad(
+            "central directory extra field too large for ZIP64 conversion",
+        ));
+    }
+    let tail = cd[extra_end..].to_vec();
+    cd.truncate(extra_start);
+    cd.extend_from_slice(&extra);
+    cd.extend_from_slice(&tail);
+    cd[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+    Ok(())
 }
 
 /// Copy one local record verbatim (optionally renamed), returning the
@@ -21804,101 +22103,10 @@ fn copy_zip_local_record(
         cd.extend_from_slice(new_name.as_bytes());
         cd.extend_from_slice(&tail);
     }
-    // Local offset: plain u32 field, ZIP64 extra slot, or
-    // both. Some writers store the offset slot in the ZIP64
-    // extra even when the plain field is not the sentinel;
-    // that slot must move with the record or readers that
-    // prefer the extra follow a stale offset. A rewrite that
-    // pushes a record past the plain field's range converts
-    // the record to the sentinel-plus-extra form.
-    let cd_local = u32le(&cd, 42);
-    let need_zip64_off = new_local_off > 0xFFFF_FFFE;
-    let name_len = u16le(&cd, 28) as usize;
-    let extra_len = u16le(&cd, 30) as usize;
-    let extra_start = 46 + name_len;
-    let extra_end = extra_start + extra_len;
-    // ZIP64 extra values appear in uncompressed-size,
-    // compressed-size, local-offset order, one per sentinel
-    // field; the offset slot follows the size slots.
-    let slot_rel = [u32le(&cd, 24), u32le(&cd, 20)]
-        .iter()
-        .filter(|&&v| v == 0xFFFF_FFFF)
-        .count()
-        * 8;
-    let mut zip64_field: Option<(usize, usize)> = None; // (field start, body size)
-    let mut e = extra_start;
-    while e + 4 <= extra_end.min(cd.len()) {
-        let tag = u16le(&cd, e);
-        let sz = u16le(&cd, e + 2) as usize;
-        if e + 4 + sz > extra_end {
-            break;
-        }
-        if tag == 0x0001 && zip64_field.is_none() {
-            zip64_field = Some((e, sz));
-        }
-        e += 4 + sz;
-    }
-    let slot_pos = zip64_field.and_then(|(field, sz)| {
-        let q = field + 4 + slot_rel;
-        (slot_rel + 8 <= sz && q + 8 <= cd.len()).then_some(q)
-    });
-    // With a plain (non-sentinel) offset field, an extra slot
-    // is only unambiguous when the extra body ends right
-    // after it (optionally followed by the disk field); a
-    // longer body carries size values in that position.
-    let slot_matches = slot_pos.is_some_and(|q| {
-        zip64_field.is_some_and(|(_, sz)| sz == slot_rel + 8 || sz == slot_rel + 12)
-            && u64::from_le_bytes(cd[q..q + 8].try_into().unwrap()) == rec.local_off
-    });
-    if cd_local == 0xFFFF_FFFF {
-        let Some(q) = slot_pos else {
-            return Err(bad("corrupt ZIP64 extra field (local offset)"));
-        };
-        cd[q..q + 8].copy_from_slice(&new_local_off.to_le_bytes());
-    } else if slot_matches {
-        let q = slot_pos.unwrap();
-        cd[q..q + 8].copy_from_slice(&new_local_off.to_le_bytes());
-        if need_zip64_off {
-            cd[42..46].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        } else {
-            cd[42..46].copy_from_slice(&(new_local_off as u32).to_le_bytes());
-        }
-    } else if need_zip64_off {
-        // Convert: sentinel plain field plus an offset slot
-        // inserted into (or appended as) the ZIP64 extra.
-        let grow = if zip64_field.is_some() { 8 } else { 12 };
-        if extra_len + grow > 0xFFFF {
-            return Err(bad(
-                "central directory extra field too large for ZIP64 conversion",
-            ));
-        }
-        match zip64_field {
-            Some((field, sz)) => {
-                if slot_rel > sz {
-                    return Err(bad("corrupt ZIP64 extra field (local offset)"));
-                }
-                let q = field + 4 + slot_rel;
-                cd.splice(q..q, new_local_off.to_le_bytes());
-                cd[field + 2..field + 4]
-                    .copy_from_slice(&((sz + 8) as u16).to_le_bytes());
-            }
-            None => {
-                let mut field = Vec::with_capacity(12);
-                field.extend_from_slice(&0x0001u16.to_le_bytes());
-                field.extend_from_slice(&8u16.to_le_bytes());
-                field.extend_from_slice(&new_local_off.to_le_bytes());
-                cd.splice(extra_end..extra_end, field);
-            }
-        }
-        cd[30..32].copy_from_slice(&((extra_len + grow) as u16).to_le_bytes());
-        cd[42..46].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        // Version needed to extract: at least 4.5 for ZIP64.
-        if u16le(&cd, 6) < 45 {
-            cd[6..8].copy_from_slice(&45u16.to_le_bytes());
-        }
-    } else {
-        cd[42..46].copy_from_slice(&(new_local_off as u32).to_le_bytes());
-    }
+    // Sizes and the new local offset in canonical ZIP64 form:
+    // one extra body, sentinel plain fields exactly where a
+    // slot exists, version-needed 45 when a body remains.
+    canonicalize_zip64_cd(&mut cd, rec.uncomp, rec.comp, new_local_off)?;
     Ok(cd)
 }
 
@@ -27174,19 +27382,8 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             Some(text) => validate_zip_user_comment(text, want_lock)?,
             None if want_lock => {
                 if let Some(eocd) = parse_zip_eocd(archive) {
-                    let already = String::from_utf8_lossy(&eocd.comment)
-                        .lines()
-                        .any(|l| l.trim() == LOCK_MARKER);
-                    let total = eocd.comment.len()
-                        + LOCK_MARKER.len()
-                        + usize::from(
-                            !eocd.comment.is_empty() && !eocd.comment.ends_with(b"\n"),
-                        );
-                    if !already && total > 0xFFFF {
-                        return Err(bad(&format!(
-                            "ZIP archive comment is {} bytes; locking would exceed the 65535-byte format limit",
-                            eocd.comment.len()
-                        )));
+                    if !zip_comment_is_locked(&eocd.comment) {
+                        validate_zip_lock_fits(eocd.comment.len())?;
                     }
                 }
             }
@@ -27467,12 +27664,10 @@ fn get_comment(path: &Path) -> io::Result<Option<String>> {
         Format::Zip => {
             let eocd = parse_zip_eocd(path)
                 .ok_or_else(|| bad("not a readable ZIP archive"))?;
-            let raw = decode_raw_name(&eocd.comment);
-            let text = raw
-                .lines()
-                .filter(|l| l.trim() != LOCK_MARKER)
-                .collect::<Vec<_>>()
-                .join("\n");
+            // Hide every lock-marker line, preserving the
+            // remaining comment bytes (CRLF, trailing newline)
+            // exactly instead of re-joining lines.
+            let text = decode_raw_name(&strip_zip_lock_marker_lines(&eocd.comment));
             Ok(if text.is_empty() { None } else { Some(text) })
         }
         Format::Rar => rar_get_comment(path),
@@ -33900,6 +34095,62 @@ mod tests {
             parse_zip_eocd(&arc).unwrap().comment,
             b"hello\r\nworld".to_vec()
         );
+        // Unlock strips every marker line, not only the final
+        // one, preserving all other bytes exactly (including
+        // non-UTF-8 bytes and CRLF line endings).
+        assert_eq!(strip_zip_lock_marker_lines(b"RUSTAR-LOCKED"), b"".to_vec());
+        assert_eq!(
+            strip_zip_lock_marker_lines(b"hello\n\nRUSTAR-LOCKED"),
+            b"hello\n".to_vec()
+        );
+        assert_eq!(
+            strip_zip_lock_marker_lines(b"hello\r\nRUSTAR-LOCKED"),
+            b"hello\r".to_vec()
+        );
+        set_zip_comment_bytes(
+            &arc,
+            b"RUSTAR-LOCKED\nhello\xff\r\n  RUSTAR-LOCKED  \nworld\r\nRUSTAR-LOCKED",
+        )
+        .unwrap();
+        assert!(zip_is_locked(&arc));
+        lock_archive(&arc, false).unwrap();
+        assert!(!zip_is_locked(&arc));
+        assert_eq!(
+            parse_zip_eocd(&arc).unwrap().comment,
+            b"hello\xff\r\nworld\r".to_vec()
+        );
+        // A 65522-byte comment ending in a newline cannot lock
+        // (separator plus marker makes 65536): create, ch, and
+        // lock itself all refuse before modifying anything.
+        // 65521 bytes is the largest lockable comment and
+        // round-trips at exactly the 65535 limit.
+        let too_long = format!("{}\n", "x".repeat(65521));
+        assert_eq!(too_long.len(), 65522);
+        set_comment_dispatch(&arc, &too_long).unwrap();
+        let before = fs::read(&arc).unwrap();
+        env::set_var("RUSTAR_LOCK", "1");
+        let create_gate = validate_create_switches(&arc);
+        env::remove_var("RUSTAR_LOCK");
+        assert!(create_gate.is_err());
+        assert_eq!(fs::read(&arc).unwrap(), before);
+        let ch_gate = ch_cmd(&[
+            "ch".into(),
+            arc.to_string_lossy().into_owned(),
+            "-k".into(),
+        ]);
+        env::remove_var("RUSTAR_LOCK");
+        assert!(ch_gate.is_err());
+        assert_eq!(fs::read(&arc).unwrap(), before);
+        assert!(lock_archive(&arc, true).is_err());
+        assert_eq!(fs::read(&arc).unwrap(), before);
+        let fits = format!("{}\n", "x".repeat(65520));
+        assert_eq!(fits.len(), 65521);
+        set_comment_dispatch(&arc, &fits).unwrap();
+        lock_archive(&arc, true).unwrap();
+        assert_eq!(parse_zip_eocd(&arc).unwrap().comment.len(), 65535);
+        lock_archive(&arc, false).unwrap();
+        assert_eq!(parse_zip_eocd(&arc).unwrap().comment, fits.as_bytes());
+        set_comment_dispatch(&arc, "hello\r\nworld").unwrap();
 
         // ZIP SFX: lock/unlock/comment refuse and leave the
         // stub and payload byte-identical.
@@ -34115,18 +34366,17 @@ mod tests {
             let mut out = Vec::new();
             copy_zip_local_record(&mut src, 0, rec, None, &mut out, new_off).unwrap()
         };
-        // Offset slot stored beside a plain offset field
-        // moves with the record instead of going stale.
+        // A stale offset slot beside a plain offset field is
+        // dropped: the plain field carries the new offset and
+        // no ZIP64 body remains for a reader to prefer.
         let mut extra = Vec::new();
         extra.extend_from_slice(&0x0001u16.to_le_bytes());
         extra.extend_from_slice(&8u16.to_le_bytes());
         extra.extend_from_slice(&0u64.to_le_bytes());
         let cd = copy(&make_rec(&extra, false), 123);
         assert_eq!(u32le(&cd, 42), 123);
-        assert_eq!(
-            u64::from_le_bytes(cd[55..63].try_into().unwrap()),
-            123
-        );
+        assert_eq!(u16le(&cd, 30), 0);
+        assert!(!cd_has_zip64_extra(&cd));
         // A record pushed past the plain field's range
         // converts to sentinel plus ZIP64 extra.
         let cd = copy(&make_rec(&[], false), 0x1_0000_0005);
@@ -34138,20 +34388,134 @@ mod tests {
             u64::from_le_bytes(cd[55..63].try_into().unwrap()),
             0x1_0000_0005
         );
-        // Conversion with sentinel sizes already in the extra
-        // inserts the offset slot after the size values.
+        // Sentinel sizes whose actual values fit are
+        // canonicalized back to plain fields; the one body
+        // then holds only the offset slot.
         let mut extra = Vec::new();
         extra.extend_from_slice(&0x0001u16.to_le_bytes());
         extra.extend_from_slice(&16u16.to_le_bytes());
         extra.extend_from_slice(&2u64.to_le_bytes());
         extra.extend_from_slice(&2u64.to_le_bytes());
         let cd = copy(&make_rec(&extra, true), 0x1_0000_0005);
+        assert_eq!(u32le(&cd, 20), 2);
+        assert_eq!(u32le(&cd, 24), 2);
         assert_eq!(u32le(&cd, 42), 0xFFFF_FFFF);
-        assert_eq!(u16le(&cd, 53), 24);
+        assert_eq!(u16le(&cd, 6), 45);
+        assert_eq!(u16le(&cd, 30), 12);
+        assert_eq!(u16le(&cd, 53), 8);
         assert_eq!(
-            u64::from_le_bytes(cd[71..79].try_into().unwrap()),
+            u64::from_le_bytes(cd[55..63].try_into().unwrap()),
             0x1_0000_0005
         );
+        // Duplicate ZIP64 bodies, stale values, and a sentinel
+        // disk-start all collapse to the canonical form; other
+        // extra fields survive untouched.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x5455u16.to_le_bytes());
+        extra.extend_from_slice(&1u16.to_le_bytes());
+        extra.push(0);
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&24u16.to_le_bytes());
+        extra.extend_from_slice(&999u64.to_le_bytes());
+        extra.extend_from_slice(&999u64.to_le_bytes());
+        extra.extend_from_slice(&999u64.to_le_bytes());
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&8u16.to_le_bytes());
+        extra.extend_from_slice(&777u64.to_le_bytes());
+        let mut rec = make_rec(&extra, true);
+        rec.raw_cd[34..36].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let cd = copy(&rec, 123);
+        assert_eq!(u32le(&cd, 20), 2);
+        assert_eq!(u32le(&cd, 24), 2);
+        assert_eq!(u32le(&cd, 42), 123);
+        assert_eq!(u16le(&cd, 34), 0);
+        assert_eq!(u16le(&cd, 30), 5);
+        assert_eq!(u16le(&cd, 51), 0x5455);
+        assert!(!cd_has_zip64_extra(&cd));
+        // Values at or past the sentinel keep sentinel plain
+        // fields with slots in uncomp, comp, offset order and
+        // version-needed 45.
+        let mut cd = make_rec(&[], false).raw_cd;
+        canonicalize_zip64_cd(&mut cd, 0x1_0000_0002, 0xFFFF_FFFF, 7).unwrap();
+        assert_eq!(u32le(&cd, 20), 0xFFFF_FFFF);
+        assert_eq!(u32le(&cd, 24), 0xFFFF_FFFF);
+        assert_eq!(u32le(&cd, 42), 7);
+        assert_eq!(u16le(&cd, 6), 45);
+        assert_eq!(u16le(&cd, 30), 20);
+        assert_eq!(u16le(&cd, 53), 16);
+        assert_eq!(
+            u64::from_le_bytes(cd[55..63].try_into().unwrap()),
+            0x1_0000_0002
+        );
+        assert_eq!(
+            u64::from_le_bytes(cd[63..71].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip64_eocd_locator_first_fail_closed_and_small_stub() {
+        let dir = unique_temp_dir("rustrar-zip64-eocd").unwrap();
+        let a = dir.join("a.txt");
+        fs::write(&a, b"alpha").unwrap();
+        let arc = dir.join("arc.zip");
+        create_archive(&arc, &[a.to_string_lossy().into_owned()]).unwrap();
+        let plain = fs::read(&arc).unwrap();
+        let eocd = parse_zip_eocd(&arc).unwrap();
+        assert!(!eocd.zip64_locator);
+        assert!(small_sfx_stub_eligible(Format::Zip, Some(&arc)));
+        // Insert a ZIP64 record+locator before the EOCD with
+        // plain fields that still fit: the locator decides,
+        // the CD is found at its real offset, and the small
+        // classic-only stub is ineligible for the payload.
+        let mut record = Vec::new();
+        record.extend_from_slice(b"PK\x06\x06");
+        record.extend_from_slice(&44u64.to_le_bytes());
+        record.extend_from_slice(&45u16.to_le_bytes());
+        record.extend_from_slice(&45u16.to_le_bytes());
+        record.extend_from_slice(&0u32.to_le_bytes());
+        record.extend_from_slice(&0u32.to_le_bytes());
+        record.extend_from_slice(&1u64.to_le_bytes());
+        record.extend_from_slice(&1u64.to_le_bytes());
+        record.extend_from_slice(&eocd.cd_size.to_le_bytes());
+        record.extend_from_slice(&eocd.cd_off.to_le_bytes());
+        let mut locator = Vec::new();
+        locator.extend_from_slice(b"PK\x06\x07");
+        locator.extend_from_slice(&0u32.to_le_bytes());
+        locator.extend_from_slice(&(eocd.cd_off + eocd.cd_size).to_le_bytes());
+        locator.extend_from_slice(&1u32.to_le_bytes());
+        let split = plain.len() - 22;
+        let mut with_locator = plain[..split].to_vec();
+        with_locator.extend_from_slice(&record);
+        with_locator.extend_from_slice(&locator);
+        with_locator.extend_from_slice(&plain[split..]);
+        let z64 = dir.join("z64.zip");
+        fs::write(&z64, &with_locator).unwrap();
+        let parsed = parse_zip_eocd(&z64).unwrap();
+        assert!(parsed.zip64_locator);
+        assert_eq!(parsed.offset, 0);
+        assert_eq!(parsed.total, Some(1));
+        assert_eq!(parsed.cd_off, eocd.cd_off);
+        assert_eq!(parsed.cd_size, eocd.cd_size);
+        assert_eq!(zip_cd_records(&z64).unwrap().len(), 1);
+        assert!(!small_sfx_stub_eligible(Format::Zip, Some(&z64)));
+        // A locator pointing elsewhere fails closed even
+        // though the plain EOCD fields fit and would parse.
+        let mut corrupt = with_locator.clone();
+        let loc_at = split + record.len();
+        corrupt[loc_at + 8..loc_at + 16].copy_from_slice(&0u64.to_le_bytes());
+        fs::write(&z64, &corrupt).unwrap();
+        assert!(parse_zip_eocd(&z64).is_none());
+        assert!(!small_sfx_stub_eligible(Format::Zip, Some(&z64)));
+        // A sentinel count with a corrupt locator does not
+        // fall back to the exactly-65535 plain parse.
+        let mut sentinel = corrupt;
+        let eocd_at = sentinel.len() - 22;
+        sentinel[eocd_at + 8..eocd_at + 10].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        sentinel[eocd_at + 10..eocd_at + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        fs::write(&z64, &sentinel).unwrap();
+        assert!(parse_zip_eocd(&z64).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -35470,6 +35834,51 @@ mod tests {
         assert_eq!(mapped[2], "Z:foo");
         assert_eq!(mapped[4], "-opZ:dest");
         assert_eq!(carried_env_value("RUSTAR_COMMENT_TEXT", "Z:foo"), "Z:foo");
+        // -ibck is decided on the effective ini-plus-argv
+        // sequence, with removal mapped back to argv: an ini
+        // separate-value switch consumes the argv token, an
+        // ini command/operands shift it out of switch
+        // position, an ini -ibck triggers with no argv token
+        // to remove, and a plain argv -ibck maps to its index.
+        assert_eq!(
+            ibck_decision(1, &v(&["--method", "-ibck", "a", "a.rar"])),
+            None
+        );
+        assert_eq!(
+            ibck_decision(2, &v(&["a", "x.rar", "f.txt", "-ibck"])),
+            None
+        );
+        assert_eq!(
+            ibck_decision(1, &v(&["-ibck", "d", "a.rar", "entry"])),
+            Some(None)
+        );
+        assert_eq!(
+            ibck_decision(1, &v(&["-r", "a", "a.rar", "-ibck"])),
+            Some(Some(2))
+        );
+        assert_eq!(
+            ibck_decision(1, &v(&["--", "-ibck", "a", "a.rar"])),
+            None
+        );
+        // Carried ini switches keep exact tokens: one ini_arg=
+        // context line per token (never space-joined), and the
+        // background-child encoding round-trips spaces and
+        // newlines inside a token.
+        let carried = v(&["-opC:\\My Dir\\dest", "--method", "a b\nc"]);
+        assert_eq!(
+            ini_arg_context_lines(&carried),
+            "ini_arg=-opC:\\\\My Dir\\\\dest\nini_arg=--method\nini_arg=a b\\nc\n"
+        );
+        assert_eq!(
+            decode_carried_ini_switches(&encode_carried_ini_switches(&carried)),
+            carried
+        );
+        assert_eq!(decode_carried_ini_switches(""), Vec::<String>::new());
+        // An ambient comment-bytes file is scrubbed by the CLI
+        // entry before any command runs.
+        env::set_var("RUSTAR_COMMENT_BYTES_FILE", "ambient.bin");
+        assert!(run(&v(&["definitely-unknown-command"])).is_err());
+        assert!(env::var("RUSTAR_COMMENT_BYTES_FILE").is_err());
         // Snapshot: bare -ilog records the default log, a
         // literal -ilog entry name records nothing, and a
         // truncated or hash-incomplete snapshot cannot prove
