@@ -36393,6 +36393,7 @@ mod tests {
     // are process-global, so parallel tests would race each other.
     #[test]
     fn cancel_password_and_duplicate_index() {
+        for k in ["RUSTAR_FORCE", "RUSTAR_OVERWRITE", "RUSTAR_EP", "RUSTAR_EP4", "RUSTAR_PASSWORD", "RUSTAR_IBCK_CHILD"] { env::remove_var(k); }
         // Profile save switches: -m5 -s must capture level 9 +
         // solid, not file defaults (level 5 = -m3, solid=false).
         let mut ps = Settings::default();
@@ -41083,6 +41084,7 @@ mod tests {
 
     #[test]
     fn elevation_decision_matrix() {
+        for k in ["RUSTAR_FORCE", "RUSTAR_OVERWRITE", "RUSTAR_EP", "RUSTAR_EP4", "RUSTAR_PASSWORD", "RUSTAR_IBCK_CHILD"] { env::remove_var(k); }
         // Denied + not elevated + first attempt: elevate.
         assert!(should_elevate(true, false, false));
         // Already elevated: never re-prompt.
@@ -43500,6 +43502,7 @@ mod tests {
 
     #[test]
     fn brace_remainder_sminus_inner_hp_footer_probe_layers() {
+        for k in ["RUSTAR_FORCE", "RUSTAR_OVERWRITE", "RUSTAR_EP", "RUSTAR_EP4", "RUSTAR_PASSWORD", "RUSTAR_IBCK_CHILD"] { env::remove_var(k); }
         // A remainder after a brace block on the same line is
         // not a script line: it must not inject commands.
         let opts = SfxOptions::parse(
