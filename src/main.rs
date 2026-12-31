@@ -8042,11 +8042,14 @@ fn collect_volume_markers(path: &Path, stem: &str) -> Result<VolumeMarkers, Stri
         {
             matched = true;
             // Old naming: .r00 is volume 2; .r0/.r1 are not
-            // valid volume names at all.
+            // valid volume names at all, and .r000 is a
+            // padding variant of .r00, not a volume name.
             if digits.len() >= 2 {
                 match parse_num(digits) {
-                    Some(n) => markers.old.push((n + 2, name.clone())),
-                    None => markers.invalid.push(name.clone()),
+                    Some(n) if digits.len() == format!("{n:02}").len() => {
+                        markers.old.push((n + 2, name.clone()))
+                    }
+                    _ => markers.invalid.push(name.clone()),
                 }
             } else {
                 markers.invalid.push(name.clone());
@@ -8070,6 +8073,39 @@ fn collect_volume_markers(path: &Path, stem: &str) -> Result<VolumeMarkers, Stri
                 markers
                     .generic
                     .push((prefix.to_lowercase(), suffix.to_lowercase(), num, name.clone()));
+            }
+        } else if let Some(rest) = lower.strip_prefix(&format!("{stem_l}.")) {
+            // Padding variants of split naming with a short
+            // number (stem.zip.01 beside stem.zip.001) are
+            // the same volume under another width; the
+            // general volume-name parser only accepts the
+            // three-digit form, so collect the short form
+            // here for duplicate detection.
+            let split = rest
+                .rsplit_once('.')
+                .filter(|(ext, digits)| {
+                    !digits.is_empty()
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                        && matches!(
+                            *ext,
+                            "zip" | "7z" | "tar" | "tgz" | "tbz2" | "txz" | "tzst"
+                                | "rar" | "exe" | "jar" | "epub" | "docx" | "apk"
+                                | "tar.gz" | "tar.bz2" | "tar.xz" | "tar.zst"
+                        )
+                })
+                .map(|(ext, digits)| (format!("{stem_l}.{ext}."), digits))
+                .or_else(|| {
+                    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| (format!("{stem_l}."), rest))
+                });
+            if let Some((prefix, digits)) = split {
+                matched = true;
+                match parse_num(digits) {
+                    Some(n) => markers
+                        .generic
+                        .push((prefix, String::new(), n, name.clone())),
+                    None => markers.invalid.push(name.clone()),
+                }
             }
         }
         if lower == format!("{stem_l}.rar")
@@ -8254,6 +8290,24 @@ fn volume_marker_conflict(
     let plain_rar = has(&format!("{stem_l}.rar"));
     let plain_exe = has(&format!("{stem_l}.exe"));
     let plain_zip = has(&format!("{stem_l}.zip"));
+    // Case variants of one plain name (stem.rar beside
+    // STEM.RAR) are two candidates for the first volume
+    // whenever volume markers make the plain name part of
+    // a set. Without markers they are separate archives
+    // that merely share a stem.
+    let duplicate_plain = ["rar", "exe", "zip"].iter().any(|ext| {
+        markers
+            .first_forms
+            .iter()
+            .filter(|f| *f == &format!("{stem_l}.{ext}"))
+            .count()
+            > 1
+    });
+    if duplicate_plain && !schemes.is_empty() {
+        return Some(format!(
+            "duplicate first volume for {stem} (case variants of the plain name beside volume markers)"
+        ));
+    }
     match family {
         VolumeFamily::Rar => {
             // A plain first volume beside part2+ is the
@@ -18586,20 +18640,7 @@ fn protect_inner(
     match volume_state_for_trailer(path) {
         VolumeState::Single => {}
         VolumeState::HeaderEncrypted if password().is_some() => {
-            let (tmp, tmp_file) = sibling_temp_file(path)?;
-            let proof = decrypt_rar5_headers(path, tmp_file).and_then(|_| {
-                match rar_payload_volume_state(&tmp) {
-                    PayloadVolume::Single => Ok(()),
-                    PayloadVolume::Volume => Err(bad(
-                        "protect (rr) does not support volume sets; use recovery volumes (rv) for the set",
-                    )),
-                    _ => Err(bad(
-                        "protect (rr) cannot prove the header-encrypted archive is a single archive; refusing",
-                    )),
-                }
-            });
-            let _ = fs::remove_file(&tmp);
-            proof?;
+            prove_header_encrypted_single(path, "protect (rr)")?;
         }
         _ => ensure_single_for_trailer(path, "protect (rr)")?,
     }
@@ -25468,18 +25509,169 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
 /// Inverse of fmt_unix_time ("YYYY-MM-DD HH:MM", UTC); 0 if unparsable.
 
 
+/// Prove a header-encrypted RAR5 archive is a single,
+/// unlocked archive by decrypting its headers with the
+/// supplied password into a sibling temp. Password presence
+/// alone proves nothing: a wrong password, a volume part,
+/// and a locked archive all refuse here, before any edit.
+/// Returns whether the decrypted archive carries a native
+/// recovery record.
+fn prove_header_encrypted_single(path: &Path, what: &str) -> io::Result<bool> {
+    let (tmp, tmp_file) = sibling_temp_file(path)?;
+    let tmp_id = stable_file_identity(&tmp);
+    let proof = decrypt_rar5_headers(path, tmp_file).and_then(|_| {
+        match rar_payload_volume_state(&tmp) {
+            PayloadVolume::Single => {}
+            PayloadVolume::Volume => {
+                return Err(bad(&format!(
+                    "{what} does not support volume sets; use recovery volumes (rv) for the set"
+                )));
+            }
+            _ => {
+                return Err(bad(&format!(
+                    "{what} cannot prove the header-encrypted archive is a single archive; refusing"
+                )));
+            }
+        }
+        let info = rar5_service::service_info(&tmp);
+        if info.main_flags & 0x0010 != 0 {
+            return Err(bad(&format!(
+                "{} is locked (rustrar unlock to modify)",
+                path.display()
+            )));
+        }
+        Ok(info.rr_percent.is_some())
+    });
+    let _ = remove_staged_file_id(&tmp, tmp_id);
+    proof
+}
+
+/// True when a parity trailer verifies end to end: the
+/// trailer CRC over the parity and block-CRC regions, and
+/// every block CRC over the archive prefix it covers. A
+/// footer with valid geometry alone could be archive data;
+/// a fully verifying trailer is the record it claims to be,
+/// so removing it leaves the covered prefix byte-identical.
+fn recovery_trailer_fully_valid(path: &Path, info: &RecoveryInfo) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if info.orig_len.checked_add(info.trailer_len()) != Some(file_len) {
+        return false;
+    }
+    let mut state = 0xFFFF_FFFFu32;
+    let mut pos = info.orig_len;
+    let end = file_len - RECOVERY_FOOTER as u64;
+    let mut buf = vec![0u8; 256 * 1024];
+    while pos < end {
+        let want = ((end - pos).min(buf.len() as u64)) as usize;
+        if read_exact_at(&mut file, pos, &mut buf[..want]).is_err() {
+            return false;
+        }
+        state = crc32_update(state, &buf[..want]);
+        pos += want as u64;
+    }
+    if state ^ 0xFFFF_FFFF != info.trailer_crc {
+        return false;
+    }
+    let crc_off = info.orig_len + info.num_parity as u64 * info.block_size as u64;
+    let block_size = info.block_size as usize;
+    let mut block = vec![0u8; block_size];
+    for i in 0..info.num_blocks as u64 {
+        let start = i * info.block_size as u64;
+        let want = ((info.orig_len - start).min(info.block_size as u64)) as usize;
+        block.fill(0);
+        if read_exact_at(&mut file, start, &mut block[..want]).is_err() {
+            return false;
+        }
+        let mut raw = [0u8; 4];
+        if read_exact_at(&mut file, crc_off + i * 4, &mut raw).is_err()
+            || crc32(&block) != u32::from_le_bytes(raw)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// rr0 on a header-encrypted RAR5 archive. A native record
+/// inside the encrypted headers cannot be edited in place,
+/// but the parity trailer outside them can be removed. With
+/// a password, the decrypt proof decides first, so a wrong
+/// password leaves the archive byte-identical and a proven
+/// record-free archive is a no-op. Without a password, only
+/// a fully verifying trailer is removed; anything else
+/// needs the password to tell a record from archive data.
+fn rr0_header_encrypted(path: &Path) -> io::Result<()> {
+    ensure_unlocked(path)?;
+    ensure_not_sfx(path, "rr0")?;
+    let file_len = fs::metadata(path)?.len();
+    let layers = trailer_layers(path);
+    let sign_at = layers
+        .iter()
+        .position(|layer| matches!(layer, TrailerLayer::Sign(_)));
+    if sign_at.is_some_and(|at| {
+        layers[at + 1..]
+            .iter()
+            .any(|layer| matches!(layer, TrailerLayer::Recovery(_)))
+    }) {
+        return Err(bad(
+            "recovery record is under a signature trailer; re-sign after removing it is not possible without dropping the signature",
+        ));
+    }
+    let info = recovery_info_at(path, file_len);
+    if password().is_some() {
+        let native = prove_header_encrypted_single(path, "rr0")?;
+        if let Some(info) = info {
+            truncate_file_to(path, info.orig_len)?;
+            if native {
+                eprintln!(
+                    "warning: parity trailer removed from {}; a native recovery record inside the encrypted headers remains",
+                    path.display()
+                );
+            }
+            println!("recovery record removed from {}", path.display());
+            return Ok(());
+        }
+        if native {
+            return Err(bad(
+                "removing a native recovery record from a header-encrypted archive is not supported; the archive is unchanged",
+            ));
+        }
+        println!("{} has no recovery record", path.display());
+        return Ok(());
+    }
+    if let Some(info) = info {
+        if recovery_trailer_fully_valid(path, &info) {
+            truncate_file_to(path, info.orig_len)?;
+            eprintln!(
+                "warning: parity trailer removed from {} without a password; a native recovery record inside the encrypted headers, if present, remains",
+                path.display()
+            );
+            println!("recovery record removed from {}", path.display());
+            return Ok(());
+        }
+        return Err(bad(
+            "the parity trailer does not verify; supply the password to prove it is a recovery record before removing it; the archive is unchanged",
+        ));
+    }
+    Err(bad_password(
+        "headers are encrypted; checking for a native recovery record needs the password (-p<password>); the archive is unchanged",
+    ))
+}
+
 /// rr[N] command / protect: add a recovery record; rr0 removes it.
 fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
     if percent > 1000 {
         return Err(bad("rr percent must be 0-1000"));
     }
     if percent == 0 {
-        // Tri-state like protect: header-encrypted RAR5
-        // proceeds only with a password proving it is a
-        // single archive, not a volume part.
         match volume_state_for_trailer(path) {
             VolumeState::Single => {}
-            VolumeState::HeaderEncrypted if password().is_some() => {}
+            VolumeState::HeaderEncrypted => return rr0_header_encrypted(path),
             _ => ensure_single_for_trailer(path, "rr0")?,
         }
         ensure_unlocked(path)?;
@@ -26007,18 +26199,29 @@ fn rollback_staged(backups: &[StagedBackup]) -> Vec<String> {
                     out.display(),
                     backup.display()
                 ));
-            } else if stable_file_identity(backup) != entry.original_id {
-                failures.push(format!(
-                    "backup of {} at {} changed; refusing to restore it",
-                    out.display(),
-                    backup.display()
-                ));
             } else if let Err(e) = rename_no_replace(backup, out) {
                 failures.push(format!(
                     "cannot restore {} (original kept at {}: {e})",
                     out.display(),
                     backup.display()
                 ));
+            } else if stable_file_identity(out) != entry.original_id {
+                // The backup was swapped between the identity
+                // check and the rename; the restored file is
+                // not the original, so move it back to the
+                // backup name instead of leaving it installed.
+                match rename_no_replace(out, backup) {
+                    Ok(()) => failures.push(format!(
+                        "backup of {} changed during rollback; refusing to restore it (kept at {})",
+                        out.display(),
+                        backup.display()
+                    )),
+                    Err(e) => failures.push(format!(
+                        "backup of {} changed during rollback and the changed file could not be moved back from {} ({e})",
+                        out.display(),
+                        out.display()
+                    )),
+                }
             }
         }
     }
@@ -26274,7 +26477,15 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
                         out.display()
                     )));
                 }
-                rename_no_replace(out, &backup)
+                rename_no_replace(out, &backup)?;
+                if stable_file_identity(&backup) != plan.target_id {
+                    return Err(bad(&format!(
+                        "{} changed during the staged install; the file that appeared there is kept at {}",
+                        out.display(),
+                        backup.display()
+                    )));
+                }
+                Ok(())
             });
         if let Err(e) = prepared {
             // If the rename itself failed the original may
@@ -30705,23 +30916,29 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     }
 }
 
+/// One damaged volume renamed aside: (original, .bad,
+/// identity of the damaged file as measured). Rollback
+/// restores only that exact file.
+pub type DamagedBadPair = (PathBuf, PathBuf, Option<(u64, u64)>);
+
 /// Rename damaged volumes aside to `<name>.bad` before
 /// recovery-volume reconstruction, so the damaged bytes are
 /// preserved and never overwritten by the rebuilt volume.
-/// An existing `.bad` file is never replaced: reconstruction
-/// refuses until it is moved away. Returns
-/// (original, .bad) pairs for rollback.
+/// An existing `.bad` file is never replaced, including
+/// one that appears after the preflight check, and a
+/// damaged volume swapped since it was measured is put
+/// back instead of being renamed aside as if it were the
+/// damaged original.
 pub fn rename_damaged_volumes_bad(
     damaged: &[PathBuf],
-) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+) -> io::Result<Vec<DamagedBadPair>> {
+    let mut pairs: Vec<DamagedBadPair> = Vec::new();
     for path in damaged {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let bad_path = path.with_file_name(format!("{name}.bad"));
         match fs::symlink_metadata(path) {
             Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
             _ => {
-                rollback_damaged_volumes_bad(&pairs);
                 return Err(bad(&format!(
                     "damaged volume {} is not a regular file; refusing to rename it aside",
                     path.display()
@@ -30729,17 +30946,23 @@ pub fn rename_damaged_volumes_bad(
             }
         }
         if fs::symlink_metadata(&bad_path).is_ok() {
-            rollback_damaged_volumes_bad(&pairs);
             return Err(bad(&format!(
                 "{} already exists; move it away before reconstruction so the damaged volume can be renamed aside",
                 bad_path.display()
             )));
         }
-        pairs.push((path.clone(), bad_path));
+        pairs.push((path.clone(), bad_path, stable_file_identity(path)));
     }
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (path, bad_path) in pairs {
-        if let Err(e) = fs::rename(&path, &bad_path) {
+    let mut done: Vec<DamagedBadPair> = Vec::new();
+    for (path, bad_path, id) in pairs {
+        if id.is_some() && stable_file_identity(&path) != id {
+            rollback_damaged_volumes_bad(&done);
+            return Err(bad(&format!(
+                "damaged volume {} changed during reconstruction; refusing to rename it aside",
+                path.display()
+            )));
+        }
+        if let Err(e) = rename_no_replace(&path, &bad_path) {
             rollback_damaged_volumes_bad(&done);
             return Err(bad(&format!(
                 "cannot rename damaged volume {} to {} ({e})",
@@ -30747,27 +30970,186 @@ pub fn rename_damaged_volumes_bad(
                 bad_path.display()
             )));
         }
+        if id.is_some() && stable_file_identity(&bad_path) != id {
+            // The file moved aside is not the measured
+            // damaged volume; put it back where it was.
+            let restored = rename_no_replace(&bad_path, &path);
+            rollback_damaged_volumes_bad(&done);
+            return Err(bad(&format!(
+                "damaged volume {} changed during reconstruction; refusing to rename it aside{}",
+                path.display(),
+                match restored {
+                    Ok(()) => String::new(),
+                    Err(e) => format!(
+                        " (the file that appeared there is kept at {}: {e})",
+                        bad_path.display()
+                    ),
+                }
+            )));
+        }
         println!(
             "damaged volume renamed {} -> {}",
             path.display(),
             bad_path.display()
         );
-        done.push((path, bad_path));
+        done.push((path, bad_path, id));
     }
     Ok(done)
 }
 
 /// Best-effort undo of `rename_damaged_volumes_bad` after a
-/// failed reconstruction: a `.bad` file returns to its
-/// original name only while that name is still absent, so a
-/// rebuilt volume already installed is never displaced.
-pub fn rollback_damaged_volumes_bad(pairs: &[(PathBuf, PathBuf)]) {
-    for (path, bad_path) in pairs.iter().rev() {
-        if fs::symlink_metadata(path).is_err()
-            && fs::symlink_metadata(bad_path).is_ok()
+/// failed reconstruction: the exact `.bad` file that was
+/// renamed aside returns to its original name only while
+/// that name is still absent, so a rebuilt volume already
+/// installed is never displaced and a swapped `.bad` file
+/// is never installed as the volume.
+pub fn rollback_damaged_volumes_bad(pairs: &[DamagedBadPair]) {
+    for (path, bad_path, id) in pairs.iter().rev() {
+        if fs::symlink_metadata(path).is_ok()
+            || fs::symlink_metadata(bad_path).is_err()
         {
-            let _ = fs::rename(bad_path, path);
+            continue;
         }
+        if id.is_some() && stable_file_identity(bad_path) != *id {
+            continue;
+        }
+        if rename_no_replace(bad_path, path).is_ok()
+            && id.is_some()
+            && stable_file_identity(path) != *id
+        {
+            // Not the measured file after all; move it back
+            // to the .bad name rather than leave it installed
+            // as the volume.
+            let _ = rename_no_replace(path, bad_path);
+        }
+    }
+}
+
+/// Best survivor match among the RUSTAR recovery sets for
+/// a stem: (volumes matching a set's recorded size and CRC,
+/// that set's volume count). None when no readable recovery
+/// volume for the stem exists.
+fn rustar_best_survivor_match(path: &Path, stem: &str) -> Option<(usize, usize)> {
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem_l = stem.to_lowercase();
+    let mut revs: Vec<RevInfo> = Vec::new();
+    for (fname, p) in sibling_entries(path) {
+        let lower = fname.to_lowercase();
+        let is_rev_name = lower
+            .strip_prefix(&stem_l)
+            .and_then(|rest| rest.strip_suffix(".rev"))
+            .is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()));
+        if !is_rev_name {
+            continue;
+        }
+        let info = parse_rev_file(&p)?;
+        if info
+            .names
+            .first()
+            .is_some_and(|n| archive_stem(n).eq_ignore_ascii_case(stem))
+        {
+            revs.push(info);
+        }
+    }
+    if revs.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<Vec<RevInfo>> = Vec::new();
+    for rev in revs {
+        match groups.iter_mut().find(|g| {
+            g[0].names == rev.names
+                && g[0].sizes == rev.sizes
+                && g[0].padded == rev.padded
+                && g[0].vol_crcs == rev.vol_crcs
+                && g[0].count == rev.count
+        }) {
+            Some(group) => group.push(rev),
+            None => groups.push(vec![rev]),
+        }
+    }
+    let mut best: Option<(usize, bool, usize)> = None;
+    for group in groups {
+        let matching = group[0]
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(i, name)| {
+                let p = dir.join(name);
+                fs::metadata(&p).is_ok_and(|m| m.len() == group[0].sizes[*i])
+                    && group[0].vol_crcs.get(*i).is_none_or(|&want| {
+                        file_crc32(&p).is_ok_and(|crc| crc == want)
+                    })
+            })
+            .count();
+        let complete = (0..group[0].count).all(|i| group.iter().any(|r| r.index == i));
+        let candidate = (matching, complete, group[0].names.len());
+        if best.is_none_or(|b| candidate > b) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(matching, _, total)| (matching, total))
+}
+
+/// Duplicate identity of a volume name for a stem: the
+/// archive family and volume number, ignoring case, number
+/// padding, and which naming scheme carries the number.
+/// stem.zip.001, stem.zip.01, STEM.ZIP.001, stem.part1.zip,
+/// stem.z01, and plain stem.zip are all volume one of the
+/// ZIP family; old naming stem.r00 is volume two of the
+/// RAR family. None for names that are not volumes of the
+/// stem.
+fn volume_duplicate_key(name: &str, stem: &str) -> Option<(String, u32)> {
+    let lower = name.to_lowercase();
+    let stem_l = stem.to_lowercase();
+    let rest = lower.strip_prefix(&format!("{stem_l}."))?;
+    let family = |ext: &str| -> String {
+        match ext {
+            "rar" | "exe" => "rar".to_string(),
+            other => other.to_string(),
+        }
+    };
+    let digits = |s: &str| -> Option<u32> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    if let Some(part) = rest.strip_prefix("part") {
+        if let Some((num, ext)) = part.split_once('.') {
+            return Some((family(ext), digits(num)?));
+        }
+        return Some((String::new(), digits(part)?));
+    }
+    if let Some(num) = rest
+        .strip_prefix('r')
+        .filter(|d| d.len() >= 2)
+        .and_then(digits)
+    {
+        return Some(("rar".to_string(), num + 2));
+    }
+    if let Some(num) = rest
+        .strip_prefix('z')
+        .filter(|d| d.len() >= 2)
+        .and_then(digits)
+    {
+        return Some(("zip".to_string(), num));
+    }
+    if let Some((ext, num)) = rest.rsplit_once('.') {
+        if let Some(num) = digits(num) {
+            return Some((family(ext), num));
+        }
+    }
+    if let Some(num) = digits(rest) {
+        return Some((String::new(), num));
+    }
+    // A plain archive name is volume one of its family.
+    // Names with a further dotted suffix (stem.zip.bad,
+    // stem.tar.gz is one extension) stay distinct unless
+    // the whole suffix is a known archive extension.
+    match rest {
+        "zip" | "7z" | "tar" | "tgz" | "tbz2" | "txz" | "tzst" | "rar" | "exe"
+        | "jar" | "epub" | "docx" | "apk" | "tar.gz" | "tar.bz2" | "tar.xz"
+        | "tar.zst" => Some((family(rest), 1)),
+        _ => None,
     }
 }
 
@@ -30849,67 +31231,76 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
                 if belongs {
                     rustar_rev = true;
                 }
-            } else if lower == format!("{stem_l}.rar")
-                || lower == format!("{stem_l}.exe")
-                || lower
-                    .strip_prefix(&format!("{stem_l}.part"))
-                    .is_some_and(|rest| {
-                        rest.strip_suffix(".rar")
-                            .or_else(|| rest.strip_suffix(".exe"))
-                            .is_some_and(|d| {
-                                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-                            })
-                    })
-                || lower
-                    .strip_prefix(&format!("{stem_l}.r"))
-                    .is_some_and(|d| {
-                        d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
-                    })
-                || lower
-                    .strip_prefix(&format!("{stem_l}.rar."))
-                    .is_some_and(|d| {
-                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-                    })
-            {
-                rar_volumes = true;
-            } else if lower == format!("{stem_l}.zip")
-                || lower == format!("{stem_l}.7z")
-                || lower == format!("{stem_l}.tar")
-                || lower
-                    .strip_prefix(&format!("{stem_l}.zip."))
-                    .is_some_and(|d| {
-                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-                    })
-                || lower
-                    .strip_prefix(&format!("{stem_l}.part"))
-                    .is_some_and(|rest| {
-                        [".zip", ".7z", ".tar"].iter().any(|ext| {
-                            rest.strip_suffix(ext).is_some_and(|d| {
-                                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-                            })
-                        })
-                    })
-                || lower
-                    .strip_prefix(&format!("{stem_l}.z"))
-                    .is_some_and(|d| {
-                        d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
-                    })
-            {
-                other_volumes = true;
-            }
-        }
-        if rar_rev && rustar_rev {
-            match (rar_volumes, other_volumes) {
-                (true, false) => true,
-                (false, true) => false,
-                _ => {
-                    return Err(bad(&format!(
-                        "ambiguous recovery volumes for {stem}: both RAR and non-RAR recovery files are present and the surviving volumes do not decide between them; invoke rc with a volume name instead of the bare stem"
-                    )));
+            } else if let Some((family, _)) = volume_duplicate_key(&fname, &stem) {
+                // Every volume naming of the stem counts as a
+                // surviving volume of its family: plain,
+                // part, split, old, and spanned forms alike.
+                if family == "rar" {
+                    rar_volumes = true;
+                } else if family != "rev" {
+                    other_volumes = true;
                 }
             }
+        }
+        // A bare stem carries no format signal, so a
+        // recovery set is only chosen when the surviving
+        // volumes support it. A lone recovery set beside
+        // volumes of the other family is stale until proven
+        // otherwise: rebuilding from it would resurrect the
+        // replaced set beside the current one. With both
+        // formats present, survivor matching decides; a
+        // complete set beside the other format's recovery
+        // files proves nothing about a lost set of that
+        // format, so that stays ambiguous too.
+        let ambiguous = |stem: &str| {
+            bad(&format!(
+                "ambiguous recovery volumes for {stem}: the surviving volumes do not decide which recovery set belongs to them; invoke rc with a volume name instead of the bare stem"
+            ))
+        };
+        if rar_rev && rustar_rev {
+            let rar_score = rev_rar5::best_survivor_match(&dir, &stem, Some(&file_name));
+            let rustar_score = rustar_best_survivor_match(path, &stem);
+            match (rar_volumes, other_volumes) {
+                (true, false) => match rar_score {
+                    Some((matching, total)) if matching == 0 || matching == total => {
+                        return Err(ambiguous(&stem));
+                    }
+                    _ => true,
+                },
+                (false, true) => match rustar_score {
+                    Some((matching, total)) if matching == 0 || matching == total => {
+                        return Err(ambiguous(&stem));
+                    }
+                    _ => false,
+                },
+                _ => {
+                    if rar_score.is_some_and(|(m, _)| m > 0)
+                        && rustar_score.is_some_and(|(m, _)| m == 0)
+                        && other_volumes
+                    {
+                        true
+                    } else if rustar_score.is_some_and(|(m, _)| m > 0)
+                        && rar_score.is_some_and(|(m, _)| m == 0)
+                        && rar_volumes
+                    {
+                        false
+                    } else {
+                        return Err(ambiguous(&stem));
+                    }
+                }
+            }
+        } else if rar_rev {
+            if other_volumes {
+                return Err(ambiguous(&stem));
+            }
+            true
+        } else if rustar_rev {
+            if rar_volumes {
+                return Err(ambiguous(&stem));
+            }
+            false
         } else {
-            rar_rev
+            false
         }
     } else {
         false
@@ -31180,37 +31571,25 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         first.padded,
         first.vol_crcs.clone(),
     );
-    // A plain first-volume name beside the recorded later
-    // volumes is a second candidate for volume one: the
-    // recorded set and the plain file cannot both head it,
-    // so refuse instead of rebuilding beside the duplicate.
-    if names.len() > 1 {
-        let plain_exts: &[&str] = if names.iter().any(|n| {
-            let lower = n.to_lowercase();
-            lower.contains(".zip") || lower.rsplit_once(".z").is_some_and(|(_, d)| {
-                d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
-            })
-        }) {
-            &["zip"]
-        } else if names.iter().any(|n| {
-            let lower = n.to_lowercase();
-            lower.contains(".rar") || lower.ends_with(".exe")
-        }) {
-            &["rar", "exe"]
-        } else if names.iter().any(|n| n.to_lowercase().contains(".7z")) {
-            &["7z"]
-        } else if names.iter().any(|n| n.to_lowercase().contains(".tar")) {
-            &["tar"]
-        } else {
-            &[]
-        };
-        for ext in plain_exts {
-            let plain = format!("{stem}.{ext}");
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(&plain))
-                && dir.join(&plain).is_file()
-            {
+    // A sibling that is the same volume under another
+    // case, padding, or naming scheme (VOL.ZIP.001,
+    // vol.zip.01, vol.part1.zip, or plain vol.zip beside
+    // the recorded split set) is a second candidate for
+    // that volume, single-volume sets included: refuse
+    // instead of rebuilding beside the duplicate.
+    let recorded_keys: Vec<Option<(String, u32)>> = names
+        .iter()
+        .map(|n| volume_duplicate_key(n, &stem))
+        .collect();
+    for (fname, _) in sibling_entries(path) {
+        if names.iter().any(|n| n == &fname) {
+            continue;
+        }
+        if let Some(key) = volume_duplicate_key(&fname, &stem) {
+            if let Some(at) = recorded_keys.iter().position(|k| k.as_ref() == Some(&key)) {
                 return Err(bad(&format!(
-                    "duplicate first volume for {stem} (plain {plain} beside the recorded volume set); refusing to guess which heads the set"
+                    "duplicate volume {} for {stem} ({fname} beside the recorded {}); refusing to guess which belongs to the set",
+                    key.1, names[at]
                 )));
             }
         }
@@ -35511,6 +35890,293 @@ mod tests {
         let tampered = text.replacen("count=1\n", "count=101\n", 1);
         fs::write(&rev, tampered.as_bytes()).unwrap();
         assert!(parse_rev_file_strict(&rev).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rr0_header_encrypted_password_proof_and_trailer() {
+        let dir = unique_temp_dir("rustrar-rr0-hp").unwrap();
+        let file = dir.join("a.txt");
+        fs::write(&file, "header encryption recovery\n".repeat(80)).unwrap();
+        let input = vec![file.to_string_lossy().into_owned()];
+        // Trailer on a header-encrypted archive: a wrong
+        // password refuses byte-identical, no password
+        // removes only the fully verifying trailer.
+        set_password(Some("correct-pw".to_string()));
+        env::set_var("RUSTAR_HP", "1");
+        let hp = dir.join("hp.rar");
+        create_archive(&hp, &input).unwrap();
+        env::remove_var("RUSTAR_HP");
+        assert!(rar5_service::service_info(&hp).header_encrypted);
+        set_password(Some("wrong-pw".to_string()));
+        assert!(protect(&hp, 10).is_err());
+        assert_eq!(trailer_recovery_percent(&hp), None);
+        set_password(Some("correct-pw".to_string()));
+        protect(&hp, 10).unwrap();
+        assert_eq!(trailer_recovery_percent(&hp), Some(10));
+        let before = fs::read(&hp).unwrap();
+        set_password(Some("wrong-pw".to_string()));
+        assert!(rr_cmd(&hp, 0).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), before);
+        set_password(None);
+        rr_cmd(&hp, 0).unwrap();
+        assert_eq!(trailer_recovery_percent(&hp), None);
+        assert!(fs::metadata(&hp).unwrap().len() < before.len() as u64);
+        // No record at all: the correct password proves it
+        // and rr0 is a no-op; wrong or missing passwords
+        // refuse instead of guessing.
+        set_password(Some("correct-pw".to_string()));
+        env::set_var("RUSTAR_HP", "1");
+        let clean = dir.join("clean.rar");
+        create_archive(&clean, &input).unwrap();
+        env::remove_var("RUSTAR_HP");
+        let before = fs::read(&clean).unwrap();
+        rr_cmd(&clean, 0).unwrap();
+        assert_eq!(fs::read(&clean).unwrap(), before);
+        set_password(Some("wrong-pw".to_string()));
+        assert!(rr_cmd(&clean, 0).is_err());
+        assert_eq!(fs::read(&clean).unwrap(), before);
+        set_password(None);
+        assert!(rr_cmd(&clean, 0).is_err());
+        assert_eq!(fs::read(&clean).unwrap(), before);
+        // A damaged trailer does not verify, so removing it
+        // without a password refuses; the correct password
+        // proves the archive and the trailer comes off.
+        set_password(Some("correct-pw".to_string()));
+        let orig_len = before.len();
+        protect(&clean, 10).unwrap();
+        let mut damaged = fs::read(&clean).unwrap();
+        damaged[orig_len + 5] ^= 0xff;
+        fs::write(&clean, &damaged).unwrap();
+        set_password(None);
+        assert!(rr_cmd(&clean, 0).is_err());
+        assert_eq!(fs::read(&clean).unwrap(), damaged);
+        set_password(Some("correct-pw".to_string()));
+        rr_cmd(&clean, 0).unwrap();
+        assert_eq!(trailer_recovery_percent(&clean), None);
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_rc_stale_sets_and_duplicate_volumes() {
+        let dir = unique_temp_dir("rustrar-bare-dup").unwrap();
+        let sub = |name: &str| {
+            let d = dir.join(name);
+            fs::create_dir(&d).unwrap();
+            d
+        };
+        // Stale RAR recovery volumes beside a current ZIP
+        // set: bare rc refuses instead of resurrecting the
+        // RAR set, even with enough parity to rebuild it.
+        let d = sub("bare-rar-stale");
+        fs::write(d.join("mix.part1.rar"), vec![b'C'; 120]).unwrap();
+        fs::write(d.join("mix.part2.rar"), vec![b'D'; 110]).unwrap();
+        rv_cmd(&d.join("mix.part1.rar"), 2).unwrap();
+        fs::remove_file(d.join("mix.part1.rar")).unwrap();
+        fs::remove_file(d.join("mix.part2.rar")).unwrap();
+        fs::write(d.join("mix.zip.001"), vec![b'E'; 50]).unwrap();
+        fs::write(d.join("mix.zip.002"), vec![b'F'; 40]).unwrap();
+        assert!(rc_cmd(&d.join("mix")).is_err());
+        assert!(!d.join("mix.part1.rar").exists());
+        assert_eq!(fs::read(d.join("mix.zip.001")).unwrap(), vec![b'E'; 50]);
+        // The mirror image: stale RUSTAR recovery beside a
+        // current RAR volume.
+        let d = sub("bare-zip-stale");
+        fs::write(d.join("mix.zip.001"), vec![b'E'; 50]).unwrap();
+        fs::write(d.join("mix.zip.002"), vec![b'F'; 40]).unwrap();
+        rv_cmd(&d.join("mix.zip.001"), 2).unwrap();
+        fs::remove_file(d.join("mix.zip.001")).unwrap();
+        fs::remove_file(d.join("mix.zip.002")).unwrap();
+        fs::write(d.join("mix.part1.rar"), vec![b'C'; 120]).unwrap();
+        assert!(rc_cmd(&d.join("mix")).is_err());
+        assert!(!d.join("mix.zip.001").exists());
+        // Both recovery formats, ZIP volumes lost and the
+        // RAR set complete: bare rc cannot tell a lost ZIP
+        // set from a stale ZIP recovery file, so it refuses
+        // instead of reporting nothing to do.
+        let d = sub("bare-both-complete");
+        fs::write(d.join("mix.part1.rar"), vec![b'C'; 120]).unwrap();
+        fs::write(d.join("mix.part2.rar"), vec![b'D'; 110]).unwrap();
+        rv_cmd(&d.join("mix.part1.rar"), 1).unwrap();
+        fs::write(d.join("mix.zip.001"), vec![b'E'; 50]).unwrap();
+        fs::write(d.join("mix.zip.002"), vec![b'F'; 40]).unwrap();
+        rv_cmd(&d.join("mix.zip.001"), 1).unwrap();
+        fs::remove_file(d.join("mix.zip.001")).unwrap();
+        fs::remove_file(d.join("mix.zip.002")).unwrap();
+        assert!(rc_cmd(&d.join("mix")).is_err());
+        assert!(!d.join("mix.zip.001").exists());
+        // Both formats, the present set incomplete and
+        // matching its recovery volumes: bare rc rebuilds
+        // the present set.
+        fs::remove_file(d.join("mix.part2.rar")).unwrap();
+        rc_cmd(&d.join("mix")).unwrap();
+        assert_eq!(fs::read(d.join("mix.part2.rar")).unwrap(), vec![b'D'; 110]);
+        // A bare stem in another case rebuilds under the
+        // set's own case, never a case-variant duplicate.
+        let d = sub("bare-case");
+        fs::write(d.join("set.part1.rar"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("set.part2.rar"), vec![b'B'; 90]).unwrap();
+        rv_cmd(&d.join("set.part1.rar"), 1).unwrap();
+        fs::remove_file(d.join("set.part2.rar")).unwrap();
+        rc_cmd(&d.join("SET")).unwrap();
+        assert_eq!(fs::read(d.join("set.part2.rar")).unwrap(), vec![b'B'; 90]);
+        assert!(!d.join("SET.part2.rar").exists());
+        // Every volume lost and one recovery set present:
+        // bare rc still rebuilds the set.
+        let d = sub("bare-all-lost");
+        fs::write(d.join("set.part1.rar"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("set.part2.rar"), vec![b'B'; 90]).unwrap();
+        rv_cmd(&d.join("set.part1.rar"), 2).unwrap();
+        fs::remove_file(d.join("set.part1.rar")).unwrap();
+        fs::remove_file(d.join("set.part2.rar")).unwrap();
+        rc_cmd(&d.join("set")).unwrap();
+        assert_eq!(fs::read(d.join("set.part1.rar")).unwrap(), vec![b'A'; 100]);
+
+        // Duplicate volumes by case, padding, plain form,
+        // and alternate naming refuse rc and rv, leaving
+        // the damaged or missing volume untouched.
+        let d = sub("dup-single-case");
+        fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
+        rv_cmd(&d.join("set.rar"), 1).unwrap();
+        fs::write(d.join("SET.RAR"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("set.rar"), vec![b'X'; 100]).unwrap();
+        assert!(rc_cmd(&d.join("set.rar")).is_err());
+        assert_eq!(fs::read(d.join("set.rar")).unwrap(), vec![b'X'; 100]);
+
+        let d = sub("dup-single-exe");
+        fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
+        rv_cmd(&d.join("set.rar"), 1).unwrap();
+        fs::write(d.join("set.exe"), vec![b'E'; 100]).unwrap();
+        fs::write(d.join("set.rar"), vec![b'X'; 100]).unwrap();
+        assert!(rc_cmd(&d.join("set.rar")).is_err());
+        assert_eq!(fs::read(d.join("set.rar")).unwrap(), vec![b'X'; 100]);
+
+        let d = sub("dup-multi-case");
+        fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("set.part2.rar"), vec![b'B'; 90]).unwrap();
+        rv_cmd(&d.join("set.rar"), 1).unwrap();
+        fs::write(d.join("SET.RAR"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("set.rar"), vec![b'X'; 100]).unwrap();
+        assert!(rc_cmd(&d.join("set.rar")).is_err());
+        assert_eq!(fs::read(d.join("set.rar")).unwrap(), vec![b'X'; 100]);
+
+        let d = sub("dup-padding-part");
+        fs::write(d.join("set.part1.rar"), vec![b'A'; 100]).unwrap();
+        rv_cmd(&d.join("set.part1.rar"), 1).unwrap();
+        fs::write(d.join("set.part01.rar"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("set.part1.rar"), vec![b'X'; 100]).unwrap();
+        assert!(rc_cmd(&d.join("set.part1.rar")).is_err());
+        assert_eq!(fs::read(d.join("set.part1.rar")).unwrap(), vec![b'X'; 100]);
+
+        let d = sub("dup-rustar-case");
+        fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("vol.zip.002"), vec![b'B'; 90]).unwrap();
+        rv_cmd(&d.join("vol.zip.001"), 1).unwrap();
+        fs::write(d.join("VOL.ZIP.001"), vec![b'A'; 100]).unwrap();
+        fs::remove_file(d.join("vol.zip.002")).unwrap();
+        assert!(rc_cmd(&d.join("vol.zip.001")).is_err());
+        assert!(!d.join("vol.zip.002").exists());
+
+        let d = sub("dup-rustar-padding");
+        fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("vol.zip.002"), vec![b'B'; 90]).unwrap();
+        rv_cmd(&d.join("vol.zip.001"), 1).unwrap();
+        fs::write(d.join("vol.zip.01"), vec![b'A'; 100]).unwrap();
+        fs::remove_file(d.join("vol.zip.002")).unwrap();
+        assert!(rc_cmd(&d.join("vol.zip.001")).is_err());
+        assert!(!d.join("vol.zip.002").exists());
+
+        let d = sub("dup-single-zip-case");
+        fs::write(d.join("vol.zip"), vec![b'A'; 100]).unwrap();
+        rv_cmd(&d.join("vol.zip"), 1).unwrap();
+        fs::write(d.join("VOL.ZIP"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("vol.zip"), vec![b'X'; 100]).unwrap();
+        assert!(rc_cmd(&d.join("vol.zip")).is_err());
+        assert_eq!(fs::read(d.join("vol.zip")).unwrap(), vec![b'X'; 100]);
+
+        let d = sub("dup-single-split-plain");
+        fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
+        rv_cmd(&d.join("vol.zip.001"), 1).unwrap();
+        fs::write(d.join("vol.zip"), vec![b'P'; 100]).unwrap();
+        fs::write(d.join("vol.zip.001"), vec![b'X'; 100]).unwrap();
+        assert!(rc_cmd(&d.join("vol.zip.001")).is_err());
+        assert_eq!(fs::read(d.join("vol.zip.001")).unwrap(), vec![b'X'; 100]);
+
+        let d = sub("dup-old-padding");
+        fs::write(d.join("old.rar"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("old.r00"), vec![b'B'; 90]).unwrap();
+        rv_cmd(&d.join("old.rar"), 1).unwrap();
+        fs::write(d.join("old.r000"), vec![b'B'; 90]).unwrap();
+        fs::remove_file(d.join("old.r00")).unwrap();
+        assert!(rc_cmd(&d.join("old.rar")).is_err());
+        assert!(!d.join("old.r00").exists());
+
+        let d = sub("dup-rv-case");
+        fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("SET.RAR"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("set.part2.rar"), vec![b'B'; 90]).unwrap();
+        assert!(rv_cmd(&d.join("set.rar"), 1).is_err());
+        assert!(!d.join("set.part1.rev").exists());
+
+        let d = sub("dup-rv-padding");
+        fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("vol.zip.01"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("vol.zip.002"), vec![b'B'; 90]).unwrap();
+        assert!(rv_cmd(&d.join("vol.zip.001"), 1).is_err());
+        assert!(!d.join("vol.rev").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bad_rename_and_rollback_identity() {
+        let dir = unique_temp_dir("rustrar-bad-identity").unwrap();
+        // Rename aside and roll back the exact file.
+        let vol = dir.join("vol.zip.001");
+        fs::write(&vol, b"damaged").unwrap();
+        let pairs = rename_damaged_volumes_bad(std::slice::from_ref(&vol)).unwrap();
+        assert!(!vol.exists());
+        assert_eq!(fs::read(dir.join("vol.zip.001.bad")).unwrap(), b"damaged");
+        rollback_damaged_volumes_bad(&pairs);
+        assert_eq!(fs::read(&vol).unwrap(), b"damaged");
+        assert!(!dir.join("vol.zip.001.bad").exists());
+        // An existing .bad file is never replaced.
+        fs::write(dir.join("vol.zip.001.bad"), b"appeared").unwrap();
+        assert!(rename_damaged_volumes_bad(std::slice::from_ref(&vol)).is_err());
+        assert_eq!(fs::read(&vol).unwrap(), b"damaged");
+        assert_eq!(fs::read(dir.join("vol.zip.001.bad")).unwrap(), b"appeared");
+        // A swapped .bad file is not rolled back as the
+        // volume; it stays under the .bad name.
+        let orig = dir.join("set.part1.rar");
+        let bad_path = dir.join("set.part1.rar.bad");
+        fs::write(&bad_path, b"damaged").unwrap();
+        let bad_id = stable_file_identity(&bad_path);
+        fs::hard_link(&bad_path, dir.join("keep-damaged")).unwrap();
+        fs::remove_file(&bad_path).unwrap();
+        fs::write(&bad_path, b"swapped").unwrap();
+        rollback_damaged_volumes_bad(&[(orig.clone(), bad_path.clone(), bad_id)]);
+        assert!(!orig.exists());
+        assert_eq!(fs::read(&bad_path).unwrap(), b"swapped");
+        // A swapped staged backup is not restored as the
+        // original target.
+        let out = dir.join("out.rev");
+        let backup = dir.join(".out.backup");
+        fs::write(&backup, b"original").unwrap();
+        let backup_id = stable_file_identity(&backup);
+        fs::hard_link(&backup, dir.join("keep-original")).unwrap();
+        fs::remove_file(&backup).unwrap();
+        fs::write(&backup, b"swapped").unwrap();
+        let failures = rollback_staged(&[StagedBackup {
+            out: out.clone(),
+            backup: Some(backup.clone()),
+            original_id: backup_id,
+            installed: false,
+            installed_id: None,
+        }]);
+        assert!(!failures.is_empty());
+        assert!(!out.exists());
+        assert_eq!(fs::read(&backup).unwrap(), b"swapped");
         let _ = fs::remove_dir_all(&dir);
     }
 
