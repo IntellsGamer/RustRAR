@@ -186,7 +186,8 @@ pub fn quiet_level() -> u8 {
 
 fn init_quiet_level(args: &[String]) {
     let mut level = quiet_level();
-    for a in args {
+    for i in switch_token_indices(args) {
+        let a = &args[i];
         if a == "-inul" {
             level = 2;
         } else if let Some(flags) = a.strip_prefix("-id") {
@@ -532,21 +533,148 @@ pub fn gui_should_offer_elevation(msg: &str) -> bool {
     )
 }
 
-/// The parsed command token: switches may precede it.
-fn parsed_command(args: &[String]) -> Option<(usize, &str)> {
-    let mut i = 0;
+/// Commands whose operands after the archive are literal entry
+/// names or text, never switches.
+fn literal_command(cmd: &str) -> bool {
+    matches!(
+        cmd.to_ascii_lowercase().as_str(),
+        "c" | "comment" | "rn" | "rename" | "d" | "delete" | "cat" | "p" | "find" | "i"
+            | "config" | "profile" | "cw"
+    )
+}
+
+/// Switch shapes the parser still honours after the archive
+/// operand (`a archive.zip -r files`). Anything else after the
+/// archive is an operand, even when it starts with '-'.
+fn is_after_archive_switch(a: &str) -> bool {
+    matches!(
+        a,
+        "-p" | "-f" | "--force" | "--method" | "--threads" | "--open" | "--solid"
+            | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
+            | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
+            | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
+            | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
+            | "-ol" | "-ola" | "-ol-" | "-oh" | "-os" | "-ow" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc" | "-mes" | "-ibck" | "-mlp"
+    ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-rv", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se", "-ai", "-as", "-ds", "-oi", "-pm", "-ad", "-ed", "-tk", "-ep4", "-ht", "-lim", "-log", "-mc", "-me", "-om", "-af", "-cp", "-ma", "-qo", "-r0", "-sv", "-da", "-oni", "-vd", "-am", "-e", "--sfx-"]
+        .iter()
+        .any(|p| a.starts_with(p))
+        || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
+        || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+        || (a.starts_with("-m") && a.len() == 3 && a[2..].chars().all(|c| c.is_ascii_digit()))
+        || (a.starts_with("-p") && a.len() > 2)
+}
+
+/// -mc/-me/-mlp are recorded so the unsupported-switch check can
+/// refuse them clearly. They must be recognised before the
+/// generic -m<level> branch, which would otherwise reject them
+/// as a bad compression level (or, after the archive, leave
+/// -mlp to be read as an input file). Bare forms record a
+/// sentinel so they are refused instead of silently ignored.
+fn unsupported_m_switch(a: &str) -> Option<(&'static str, String)> {
+    if a == "-mlp" {
+        Some(("RUSTAR_MLP", "1".to_string()))
+    } else if let Some(v) = a.strip_prefix("-mc") {
+        Some((
+            "RUSTAR_MC",
+            if v.is_empty() { "<bare>".to_string() } else { v.to_string() },
+        ))
+    } else if a != "-mes" {
+        a.strip_prefix("-me").map(|v| {
+            (
+                "RUSTAR_ME",
+                if v.is_empty() { "<bare>".to_string() } else { v.to_string() },
+            )
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArgRole {
+    Switch,
+    Command,
+    Operand,
+    SwitchValue,
+    Separator,
+}
+
+/// Classify every token the way the parser does, so pre-parse
+/// scans (background mode, logging, stdin use, elevation) never
+/// mistake a literal operand, an entry name, comment text, or a
+/// separate switch value for a switch.
+fn arg_roles(args: &[String]) -> Vec<ArgRole> {
+    let mut roles = Vec::with_capacity(args.len());
+    let mut owned = 0usize;
+    let mut literal_cmd = false;
+    let mut switches_done = false;
+    let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
-        if matches!(a.as_str(), "--method" | "--threads" | "--volume" | "--open") {
-            i += 2;
+        if !switches_done && (a == "--" || a == "-") {
+            roles.push(ArgRole::Separator);
+            switches_done = true;
+            i += 1;
             continue;
         }
-        if !a.starts_with('-') || a.len() == 1 {
-            return Some((i, a.as_str()));
+        if switches_done || (owned >= 2 && (literal_cmd || !is_after_archive_switch(a))) {
+            if owned == 0 {
+                literal_cmd = literal_command(a);
+                roles.push(ArgRole::Command);
+            } else {
+                roles.push(ArgRole::Operand);
+            }
+            owned += 1;
+            i += 1;
+            continue;
         }
+        if matches!(a.as_str(), "--method" | "--threads" | "--volume") {
+            roles.push(ArgRole::Switch);
+            if i + 1 < args.len() {
+                roles.push(ArgRole::SwitchValue);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            roles.push(ArgRole::Switch);
+            i += 1;
+            continue;
+        }
+        if owned == 0 {
+            literal_cmd = literal_command(a);
+            roles.push(ArgRole::Command);
+        } else {
+            roles.push(ArgRole::Operand);
+        }
+        owned += 1;
         i += 1;
     }
-    None
+    roles
+}
+
+fn has_switch_token(args: &[String], pred: impl Fn(&str) -> bool) -> bool {
+    switch_token_indices(args)
+        .iter()
+        .any(|&i| pred(&args[i]))
+}
+
+fn switch_token_indices(args: &[String]) -> Vec<usize> {
+    arg_roles(args)
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| (*r == ArgRole::Switch).then_some(i))
+        .collect()
+}
+
+/// The parsed command token: switches may precede it.
+fn parsed_command(args: &[String]) -> Option<(usize, &str)> {
+    arg_roles(args)
+        .iter()
+        .position(|r| *r == ArgRole::Command)
+        .map(|i| (i, args[i].as_str()))
 }
 
 /// Only write commands prompt for elevation. Read-only
@@ -565,9 +693,7 @@ fn elevation_applies(args: &[String]) -> bool {
             if matches!(cmd, "c" | "comment") {
                 // Display only with just an archive; a text
                 // operand or -z switch writes.
-                return args[cmd_idx + 1..]
-                    .iter()
-                    .any(|a| a.starts_with("-z"))
+                return has_switch_token(args, |a| a.starts_with("-z"))
                     || args.len() > cmd_idx + 2;
             }
             if cmd == "cw" {
@@ -702,11 +828,89 @@ fn context_unescape(s: &str) -> String {
     out
 }
 
+fn is_drive_path(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Drive-relative form (`Z:foo`, `Z:`): relative to the current
+/// directory on that drive, not to its root.
+#[allow(dead_code)]
+fn is_drive_relative(arg: &str) -> bool {
+    is_drive_path(arg)
+        && (arg.len() == 2 || !matches!(arg.as_bytes()[2], b'\\' | b'/'))
+}
+
+/// Resolve a drive-relative path against the per-drive current
+/// directory (or the process directory when it is on the same
+/// drive, else the drive root, which is the default when no
+/// per-drive directory was ever set).
+#[allow(dead_code)]
+fn drive_relative_resolved(
+    arg: &str,
+    per_drive_cwd: Option<&str>,
+    cwd: Option<&str>,
+) -> Option<String> {
+    if !is_drive_relative(arg) {
+        return None;
+    }
+    let drive = arg.as_bytes()[0].to_ascii_uppercase();
+    let base = [per_drive_cwd, cwd]
+        .into_iter()
+        .flatten()
+        .find(|base| {
+            is_drive_path(base)
+                && base.as_bytes()[0].to_ascii_uppercase() == drive
+                && base.len() > 2
+                && matches!(base.as_bytes()[2], b'\\' | b'/')
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}:\\", drive as char));
+    let rest = &arg[2..];
+    if rest.is_empty() {
+        Some(base)
+    } else {
+        Some(format!("{}\\{}", base.trim_end_matches(['\\', '/']), rest))
+    }
+}
+
 /// Rewrite a mapped-drive path (Z:\...) to its UNC form so the
 /// elevated copy, which has no drive mappings, finds it.
 fn unc_rewrite(arg: &str) -> String {
     #[cfg(windows)]
     {
+        // Drive-relative paths resolve against the per-drive
+        // current directory first; treating Z:foo as Z:\foo
+        // points the elevated copy at a different file.
+        if is_drive_relative(arg) {
+            extern "system" {
+                fn GetFullPathNameW(
+                    file: *const u16,
+                    len: u32,
+                    buffer: *mut u16,
+                    file_part: *mut *mut u16,
+                ) -> u32;
+            }
+            let wide_arg: Vec<u16> = arg.encode_utf16().chain([0]).collect();
+            let mut buf = vec![0u16; 32768];
+            let got = unsafe {
+                GetFullPathNameW(
+                    wide_arg.as_ptr(),
+                    buf.len() as u32,
+                    buf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if got > 0 && (got as usize) < buf.len() {
+                let full = String::from_utf16_lossy(&buf[..got as usize]);
+                if !is_drive_relative(&full) {
+                    return unc_rewrite(&full);
+                }
+            }
+            // Resolution failed: leave the path unchanged rather
+            // than silently retargeting it at the drive root.
+            return arg.to_string();
+        }
         let bytes = arg.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             extern "system" {
@@ -777,8 +981,11 @@ fn unc_rewrite_arg(arg: &str) -> String {
         "-op",
         "-w",
         "-z",
+        "-ilog=",
         "-ilog",
+        "-log=",
         "-log",
+        "-ep4",
         "@",
         "-x@",
         "-n@",
@@ -796,6 +1003,86 @@ fn unc_rewrite_arg(arg: &str) -> String {
         }
     }
     unc_rewrite(arg)
+}
+
+/// Environment values carried into the elevated copy: path-valued
+/// entries get the mapped-drive rewrite, including drive-relative
+/// forms (`Z:foo`) that contain no `:\` to spot. Text values that
+/// merely look like a drive path travel verbatim.
+fn carried_env_value(key: &str, value: &str) -> String {
+    if matches!(
+        key,
+        "RUSTAR_COMMENT_TEXT"
+            | "RUSTAR_SFX_TEXT"
+            | "RUSTAR_SFX_TITLE"
+            | "RUSTAR_SFX_LICENSE"
+            | "RUSTAR_SFX_LICENSE_TITLE"
+            | "RUSTAR_SFX_SETUP"
+            | "RUSTAR_SFX_PATH"
+            | "RUSTAR_AP"
+            | "RUSTAR_SI"
+            | "RUSTAR_CP"
+            | "RUSTAR_AG"
+            | "RUSTAR_MS"
+    ) {
+        return value.to_string();
+    }
+    if matches!(
+        key,
+        "RUSTAR_OP"
+            | "RUSTAR_WORKDIR"
+            | "RUSTAR_ILOG"
+            | "RUSTAR_LOG"
+            | "RUSTAR_COMMENT_FILE"
+            | "RUSTAR_SFX_ICON"
+            | "RUSTAR_IICON"
+            | "RUSTAR_IIMG"
+            | "RUSTAR_EP4"
+            | "RUSTAR_CONFIG"
+    ) {
+        return unc_rewrite(value);
+    }
+    if matches!(key, "RUSTAR_XCL" | "RUSTAR_INCL") {
+        // Mask lines: only an @listfile path is a filesystem
+        // path; the masks themselves match stored names.
+        return value
+            .split('\n')
+            .map(|line| match line.strip_prefix('@') {
+                Some(rest) if is_drive_path(rest) => format!("@{}", unc_rewrite(rest)),
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if is_drive_path(value) {
+        return unc_rewrite(value);
+    }
+    value.to_string()
+}
+
+/// ini default switches carried into the elevated copy, with
+/// mapped drives in switch values rewritten like argv switches.
+/// Separate switch values and anything after the literal
+/// separator travel verbatim.
+fn mapped_ini_switches(switches: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(switches.len());
+    let mut literal = false;
+    let mut separate_value = false;
+    for token in switches {
+        if literal || separate_value {
+            separate_value = false;
+            out.push(token.clone());
+            continue;
+        }
+        if token == "--" || token == "-" {
+            literal = true;
+            out.push(token.clone());
+            continue;
+        }
+        separate_value = matches!(token.as_str(), "--method" | "--threads" | "--volume");
+        out.push(unc_rewrite_arg(token));
+    }
+    out
 }
 
 struct ElevatedContext {
@@ -823,25 +1110,30 @@ fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedCon
     // Literal-operand commands (rename entry names, comment
     // text, find patterns): only the archive operand and
     // switches are paths; the rest must travel verbatim.
-    let literal_cmd = parsed_command(args).is_some_and(|(_, cmd)| {
-        matches!(
-            cmd.to_ascii_lowercase().as_str(),
-            "c" | "comment" | "rn" | "rename" | "d" | "delete" | "cat" | "p" | "find"
-                | "i" | "config" | "profile" | "cw"
-        )
-    });
+    let literal_cmd = parsed_command(args).is_some_and(|(_, cmd)| literal_command(cmd));
+    let roles = arg_roles(args);
     let mut operands_seen = 0usize;
-    for arg in args {
-        let is_operand = !arg.starts_with('-');
-        if is_operand {
-            operands_seen += 1;
-        }
-        // operands_seen counts the command itself as first.
-        let verbatim = literal_cmd && is_operand && operands_seen > 2;
-        let carried = if verbatim {
-            arg.clone()
-        } else {
-            unc_rewrite_arg(arg)
+    for (arg, role) in args.iter().zip(&roles) {
+        let carried = match role {
+            ArgRole::Switch => unc_rewrite_arg(arg),
+            ArgRole::Command => {
+                // A bare archive path is a path; a command word
+                // is not, even when it contains a colon.
+                if is_drive_path(arg) || arg.contains(['/', '\\']) {
+                    unc_rewrite_arg(arg)
+                } else {
+                    arg.clone()
+                }
+            }
+            ArgRole::Operand => {
+                operands_seen += 1;
+                if literal_cmd && operands_seen > 1 {
+                    arg.clone()
+                } else {
+                    unc_rewrite_arg(arg)
+                }
+            }
+            ArgRole::SwitchValue | ArgRole::Separator => arg.clone(),
         };
         text.push_str(&format!("arg={}\n", context_escape(&carried)));
     }
@@ -861,7 +1153,10 @@ fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedCon
         "env:RUSTAR_CONFIG={}\n",
         context_escape(&unc_rewrite(&config.to_string_lossy()))
     ));
-    let ini_switches = ini_default_switches(&[]);
+    // The same ini switches the parser applied (a switch-position
+    // -cfg- in the arguments suppresses them here too), with
+    // mapped drives rewritten like argv switch values.
+    let ini_switches = mapped_ini_switches(&ini_default_switches(args));
     if !ini_switches.is_empty() {
         text.push_str(&format!(
             "env:RARINISWITCHES={}\n",
@@ -885,12 +1180,7 @@ fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedCon
             && key != "RARINISWITCHES"
             && key != "RUSTAR_INI_CARRIED"
         {
-            let carried_value =
-                if value.contains(":\\") || value.contains(":/") {
-                    unc_rewrite_arg(&value)
-                } else {
-                    value
-                };
+            let carried_value = carried_env_value(&key, &value);
             text.push_str(&format!(
                 "env:{key}={}\n",
                 context_escape(&carried_value)
@@ -903,7 +1193,7 @@ fn write_elevated_context(wait: bool, args: &[String]) -> io::Result<ElevatedCon
                 Some(value) => {
                     text.push_str(&format!(
                         "env:{key}={}\n",
-                        context_escape(&unc_rewrite_arg(value))
+                        context_escape(&carried_env_value(key, value))
                     ));
                 }
                 // An option the operation cleared must stay
@@ -1380,18 +1670,29 @@ fn command_operands(args: &[String]) -> Vec<PathBuf> {
 
 /// Attached or separate value of a switch (`-opdest`, `-op dest`).
 fn switch_value(args: &[String], name: &str) -> Option<String> {
-    // Attached values only, last one wins, `--` ends switches:
-    // matching the real parser.
+    // Attached values only, last one wins, switch position only:
+    // matching the real parser, so a literal operand or entry
+    // name that looks like the switch never supplies a value.
     let mut found = None;
-    for a in args {
-        if a == "--" || a == "-" {
-            break;
-        }
-        if let Some(v) = a.strip_prefix(name) {
+    for i in switch_token_indices(args) {
+        if let Some(v) = args[i].strip_prefix(name) {
             let v = v.strip_prefix('=').unwrap_or(v);
             if !v.is_empty() {
                 found = Some(v.to_string());
             }
+        }
+    }
+    found
+}
+
+/// Like `switch_value`, but a bare switch supplies `default`
+/// and still wins over an earlier attached value.
+fn switch_value_or_default(args: &[String], name: &str, default: &str) -> Option<String> {
+    let mut found = None;
+    for i in switch_token_indices(args) {
+        if let Some(v) = args[i].strip_prefix(name) {
+            let v = v.strip_prefix('=').unwrap_or(v);
+            found = Some(if v.is_empty() { default.to_string() } else { v.to_string() });
         }
     }
     found
@@ -1425,7 +1726,7 @@ fn elevation_outputs(args: &[String]) -> Vec<PathBuf> {
         "a" | "add" | "f" | "freshen" | "u" | "update" | "m" | "mf" | "move" | "d" | "delete"
         | "rn" | "rename" | "ch" | "c" | "comment" | "k" | "lock" | "unlock" | "rr" | "rv"
         | "protect" | "sign" | "add-to" | "sfx" => {
-            if args.iter().any(|a| a.starts_with("-ag")) {
+            if has_switch_token(args, |a| a.starts_with("-ag")) {
                 first.map(|p| ag_folder(&p)).into_iter().collect()
             } else {
                 first.into_iter().collect()
@@ -1487,7 +1788,7 @@ fn elevation_outputs(args: &[String]) -> Vec<PathBuf> {
         // -op<path> overrides the destination directory and -ad
         // appends the archive name as a subdirectory.
         "x" | "e" | "extract" => {
-            if args.iter().any(|a| a == "-so") {
+            if has_switch_token(args, |a| a == "-so") {
                 Vec::new()
             } else {
                 // A lone second operand may be an entry filter
@@ -1507,7 +1808,7 @@ fn elevation_outputs(args: &[String]) -> Vec<PathBuf> {
                     .map(PathBuf::from)
                     .or_else(|| claimed.cloned())
                     .unwrap_or_else(|| PathBuf::from("."));
-                if args.iter().any(|a| a == "-ad" || a == "-ad1") {
+                if has_switch_token(args, |a| a == "-ad" || a == "-ad1") {
                     if let Some(archive) = &first {
                         dest = dest.join(archive_dest_name(archive));
                     }
@@ -1713,12 +2014,17 @@ struct SnapshotState {
 struct ElevationSnapshot {
     entries: Vec<(PathBuf, Option<SnapshotState>)>,
     truncated: bool,
+    /// A predicted output file was not hashed in full (budget
+    /// exhausted, sampled, or unreadable), so a same-size,
+    /// same-mtime change to it cannot be ruled out.
+    hash_incomplete: bool,
 }
 
 fn snapshot_state(
     path: &Path,
     hash_content: bool,
     hash_budget: &mut u64,
+    hash_incomplete: &mut bool,
 ) -> Option<SnapshotState> {
     let meta = fs::symlink_metadata(long_path(path)).ok()?;
     let ft = meta.file_type();
@@ -1736,14 +2042,22 @@ fn snapshot_state(
     // files past the budget are sampled (length plus first and
     // last MiB) instead of skipped, so a large pre-existing
     // output changed in place is still detected. Streamed,
-    // never whole-file.
+    // never whole-file. Anything short of a full hash marks the
+    // snapshot incomplete: the comparison then reports the
+    // state as unverified instead of unchanged.
+    if hash_content && kind == 0 && *hash_budget == 0 {
+        *hash_incomplete = true;
+    }
     let hash = if hash_content && kind == 0 && *hash_budget > 0 {
         use sha2::Digest;
         let len = meta.len();
         let full = len <= *hash_budget;
+        if !full {
+            *hash_incomplete = true;
+        }
         let cost = if full { len } else { 2 * 1024 * 1024 };
         *hash_budget = hash_budget.saturating_sub(cost);
-        File::open(long_path(path)).ok().and_then(|mut f| {
+        let hashed = File::open(long_path(path)).ok().and_then(|mut f| {
             let mut hasher = sha2::Sha256::new();
             hasher.update(len.to_le_bytes());
             let mut buf = vec![0u8; 256 * 1024];
@@ -1759,6 +2073,9 @@ fn snapshot_state(
                     Err(_) => return None,
                 }
             }
+            if take > 0 {
+                return None;
+            }
             if !full && len > 1024 * 1024 {
                 f.seek(SeekFrom::Start(len - 1024 * 1024)).ok()?;
                 let mut take = 1024 * 1024u64;
@@ -1773,9 +2090,16 @@ fn snapshot_state(
                         Err(_) => return None,
                     }
                 }
+                if take > 0 {
+                    return None;
+                }
             }
             Some(hasher.finalize().into())
-        })
+        });
+        if hashed.is_none() {
+            *hash_incomplete = true;
+        }
+        hashed
     } else {
         None
     };
@@ -1787,14 +2111,17 @@ fn snapshot_state(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn snapshot_path(
     entries: &mut Vec<(PathBuf, Option<SnapshotState>)>,
     seen: &mut HashSet<PathBuf>,
     truncated: &mut bool,
     hash_budget: &mut u64,
+    hash_incomplete: &mut bool,
     path: &Path,
     depth: usize,
     recurse: bool,
+    hash_content: bool,
 ) {
     if entries.len() >= 50_000 {
         *truncated = true;
@@ -1803,7 +2130,7 @@ fn snapshot_path(
     if !seen.insert(path.to_path_buf()) {
         return;
     }
-    let state = snapshot_state(path, true, hash_budget);
+    let state = snapshot_state(path, hash_content, hash_budget, hash_incomplete);
     // Recurse only into real directories: following a symlinked
     // directory would snapshot files outside the destination.
     let is_dir = state.as_ref().is_some_and(|s| s.kind == 1);
@@ -1821,9 +2148,11 @@ fn snapshot_path(
                         seen,
                         truncated,
                         hash_budget,
+                        hash_incomplete,
                         &entry.path(),
                         depth + 1,
                         true,
+                        hash_content,
                     );
                 }
             }
@@ -1836,36 +2165,26 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut truncated = false;
+    let mut hash_incomplete = false;
     // One hash budget for the whole snapshot, not per file.
+    // Predicted outputs are hashed first: switch-derived paths
+    // (log files, the work directory) must not spend the budget
+    // before the outputs the comparison exists to verify.
     let mut hash_budget: u64 = 64 * 1024 * 1024;
     // Parent directory listings are cached: many outputs in one
     // folder must not each rescan it (quadratic on big folders).
     let mut listings: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
     let outputs = elevation_outputs(args);
-    // Log files are outputs; the -w work directory is not: only
-    // its own state is recorded, never a recursive walk of a
-    // possibly huge temp tree.
-    for name in ["-ilog", "-log", "-w"] {
-        if let Some(value) = switch_value(args, name) {
-            snapshot_path(
-                &mut entries,
-                &mut seen,
-                &mut truncated,
-                &mut hash_budget,
-                &PathBuf::from(value),
-                0,
-                false,
-            );
-        }
-    }
     for output in outputs {
         snapshot_path(
             &mut entries,
             &mut seen,
             &mut truncated,
             &mut hash_budget,
+            &mut hash_incomplete,
             &output,
             0,
+            true,
             true,
         );
         // Volume and recovery siblings of an archive output.
@@ -1875,9 +2194,11 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
                 &mut seen,
                 &mut truncated,
                 &mut hash_budget,
+                &mut hash_incomplete,
                 &part,
                 0,
                 false,
+                true,
             );
         }
         snapshot_path(
@@ -1885,9 +2206,11 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
             &mut seen,
             &mut truncated,
             &mut hash_budget,
+            &mut hash_incomplete,
             &output.with_extension("exe"),
             0,
             false,
+            true,
         );
         if let Some(parent) = output
             .parent()
@@ -1939,9 +2262,11 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
                                 &mut seen,
                                 &mut truncated,
                                 &mut hash_budget,
+                                &mut hash_incomplete,
                                 &entry_path,
                                 0,
                                 false,
+                                true,
                             );
                         }
                     }
@@ -1949,7 +2274,30 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
             }
         }
     }
-    ElevationSnapshot { entries, truncated }
+    // Log files are outputs; the -w work directory is not: only
+    // its own state is recorded, never a recursive walk of a
+    // possibly huge temp tree. Switch-derived paths are recorded
+    // without a content hash and after the predicted outputs, so
+    // a large log cannot starve the output hash budget, and a
+    // switch-shaped literal operand never becomes a path here.
+    for (name, default) in [("-ilog", "rar.log"), ("-log", "rustrar.log"), ("-w", "")] {
+        if let Some(value) = switch_value_or_default(args, name, default)
+            .filter(|v| !v.is_empty())
+        {
+            snapshot_path(
+                &mut entries,
+                &mut seen,
+                &mut truncated,
+                &mut hash_budget,
+                &mut hash_incomplete,
+                &PathBuf::from(value),
+                0,
+                false,
+                false,
+            );
+        }
+    }
+    ElevationSnapshot { entries, truncated, hash_incomplete }
 }
 
 /// Compare the snapshot with the current candidate set.
@@ -1962,9 +2310,15 @@ fn elevation_snapshot(args: &[String]) -> ElevationSnapshot {
 /// output is reported, never removed by guesswork.
 fn elevation_partial_state(snapshot: &ElevationSnapshot, args: &[String]) -> (bool, bool) {
     let after = elevation_snapshot(args);
-    // Truncation alone is not partial output.
+    // A truncated walk or an incomplete hash cannot prove the
+    // destination is unchanged, so it reports as modified: the
+    // elevated rerun is blocked with an honest message instead
+    // of running over unverified partial output.
     let mut appeared = false;
-    let mut modified = false;
+    let mut modified = snapshot.truncated
+        || after.truncated
+        || snapshot.hash_incomplete
+        || after.hash_incomplete;
     let before_map: HashMap<&PathBuf, &Option<SnapshotState>> =
         snapshot.entries.iter().map(|(p, s)| (p, s)).collect();
     let after_paths: HashSet<&PathBuf> =
@@ -2190,31 +2544,44 @@ fn write_ilog(args: &[String], result: &io::Result<()>) {
 /// never trigger background mode.
 fn ibck_position(args: &[String]) -> Option<usize> {
     let (cmd_idx, cmd) = parsed_command(args)?;
-    let literal_cmd = matches!(
-        cmd.to_ascii_lowercase().as_str(),
-        "c" | "comment" | "rn" | "rename" | "d" | "delete" | "cat" | "p" | "find" | "i"
-            | "config" | "profile" | "cw"
-    );
+    let literal_cmd = literal_command(cmd);
+    let roles = arg_roles(args);
     let mut operands = 0usize;
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--" || a == "-" {
-            break;
-        }
-        if matches!(a.as_str(), "--method" | "--threads" | "--volume") {
-            i += 2;
-            continue;
-        }
-        if a == "-ibck" && (i < cmd_idx || (!literal_cmd && operands <= 1)) {
+    for (i, (a, role)) in args.iter().zip(&roles).enumerate() {
+        if a == "-ibck"
+            && *role == ArgRole::Switch
+            && (i < cmd_idx || (!literal_cmd && operands <= 1))
+        {
             return Some(i);
         }
-        if i > cmd_idx && !a.starts_with('-') {
+        if *role == ArgRole::Operand {
             operands += 1;
         }
-        i += 1;
     }
     None
+}
+
+/// Effective switch tokens (ini defaults plus argv) that read
+/// stdin or write stdout, for background/elevation decisions.
+/// Literal operands and separate switch values never count;
+/// ini switches do.
+fn stdin_stdout_switch(args: &[String]) -> bool {
+    switch_token_indices(args).iter().any(|&i| {
+        let a = &args[i];
+        a.starts_with("-si")
+            || a == "-so"
+            || a == "-p"
+            || a == "-hp"
+            || a == "-z"
+            || a.starts_with("-pm")
+    })
+}
+
+fn stdin_switch(args: &[String]) -> bool {
+    switch_token_indices(args).iter().any(|&i| {
+        let a = &args[i];
+        a.starts_with("-si") || a == "-z" || a == "-p" || a == "-hp" || a.starts_with("-pm")
+    })
 }
 
 fn main() -> ExitCode {
@@ -2276,19 +2643,27 @@ fn main() -> ExitCode {
         }
     }
     init_quiet_level(&args);
+    // Effective switches (ini defaults plus argv) for every
+    // pre-parse decision, classified by switch position: a
+    // literal operand, entry name, or separate switch value
+    // never triggers background mode, logging, or the stdin
+    // guards, and an ini switch always counts.
+    let ini_switches = ini_default_switches(&args);
+    let mut elev_args = ini_switches.clone();
+    elev_args.extend(args.iter().cloned());
     // -ibck in switch position only (a literal operand after
     // -- stays), and never under the dry seam: a background
     // child would swallow the elevation report and exit 0.
     let ibck_pos = ibck_position(&args);
-    let ibck_ini = ini_default_switches(&args).iter().any(|a| a == "-ibck");
+    let ibck_ini = switch_token_indices(&elev_args)
+        .iter()
+        .any(|&i| i < ini_switches.len() && elev_args[i] == "-ibck");
     if ibck_pos.is_some() || ibck_ini {
         // The background child has no stdin/stdout: stdin-fed
         // or stdout-producing switches would fail silently
         // while the parent reports success.
-        if args.iter().any(|a| {
-            a.starts_with("-si") || a == "-so" || a == "-p" || a == "-hp" || a == "-z"
-        }) {
-            eprintln!("rustrar: -ibck cannot be combined with -si, -so, or bare -p/-hp/-z (background process has no stdin/stdout)");
+        if stdin_stdout_switch(&elev_args) {
+            eprintln!("rustrar: -ibck cannot be combined with -si, -so, -pm, or bare -p/-hp/-z (background process has no stdin/stdout)");
             return ExitCode::from(7);
         }
         let pos = ibck_pos.unwrap_or(usize::MAX);
@@ -2328,32 +2703,12 @@ fn main() -> ExitCode {
     }
     let dry = env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1");
     let elev_guard = env::var("RUSTAR_ELEVATED_RETRY").is_ok();
-    // Elevation decisions see the same effective switches as
-    // the operation (rar.ini defaults included).
-    let mut elev_args = ini_default_switches(&args);
-    elev_args.extend(args.iter().cloned());
-    let stdin_fed = elev_args.iter().any(|a| {
-        a.starts_with("-si")
-            || a == "-z"
-            || a == "-p"
-            || a == "-hp"
-            || a.starts_with("-pm")
-    });
+    let stdin_fed = stdin_switch(&elev_args);
     // -ilog (argv or ini) must be known before preflight
     // returns, or declined/readonly runs log nothing.
     // Last -ilog wins, bare or with file, matching the parser.
-    for a in &elev_args {
-        if a == "--" {
-            break;
-        }
-        if a == "-ilog" {
-            env::set_var("RUSTAR_ILOG", "rar.log");
-        } else if let Some(file) = a.strip_prefix("-ilog") {
-            let file = file.strip_prefix('=').unwrap_or(file);
-            if !file.is_empty() {
-                env::set_var("RUSTAR_ILOG", file);
-            }
-        }
+    if let Some(file) = switch_value_or_default(&elev_args, "-ilog", "rar.log") {
+        env::set_var("RUSTAR_ILOG", file);
     }
     // Preflight: a privileged destination prompts before any
     // work, so declining truly writes nothing and no partial
@@ -2448,7 +2803,7 @@ fn main() -> ExitCode {
             if appeared || modified {
                 eprintln!("rustrar: {e}");
                 eprintln!(
-                    "rustrar: partial output from the unelevated attempt remains and was not removed; remove or rename it, then re-run elevated"
+                    "rustrar: partial output from the unelevated attempt may remain and was not removed; remove or rename it, then re-run elevated"
                 );
                 write_ilog(&args, &Err(bad_write(e.to_string())));
                 return ExitCode::from(exit_code_for(e));
@@ -2470,7 +2825,11 @@ fn main() -> ExitCode {
             eprintln!("rustrar: {e}");
         }
     }
-    if result.is_ok() && args.iter().any(|a| a == "-isnd") {
+    if result.is_ok()
+        && switch_token_indices(&elev_args)
+            .iter()
+            .any(|&i| elev_args[i] == "-isnd")
+    {
         play_done_sound();
     }
     write_ilog(&args, &result);
@@ -5401,7 +5760,10 @@ fn profile_save_switches(s: &mut Settings, args: &[String]) -> io::Result<()> {
             "-o+" => s.overwrite_mode = "overwrite".into(),
             "-o-" => s.overwrite_mode = "skip".into(),
             "-or" => s.overwrite_mode = "rename".into(),
-            _ if a.starts_with("-m") && a.len() == 3 => {
+            _ if a.starts_with("-m")
+                && a.len() == 3
+                && a[2..].chars().all(|c| c.is_ascii_digit()) =>
+            {
                 s.level = match &a[2..] {
                     "0" => 0, "1" => 1, "2" => 3, "3" => 5, "4" => 7, "5" => 9,
                     _ => return Err(bad(&format!("bad compression level {a} (use -m0..-m5)"))),
@@ -5682,7 +6044,12 @@ pub fn unique_out(mut out: PathBuf) -> PathBuf {
 /// different administrator does not need to read the ini file.
 fn ini_default_switches(raw_args: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if raw_args.iter().any(|a| a == "-cfg-") {
+    // Only a switch-position -cfg- suppresses the defaults; a
+    // literal operand or entry name with that text does not.
+    if switch_token_indices(raw_args)
+        .iter()
+        .any(|&i| raw_args[i] == "-cfg-")
+    {
         return out;
     }
     if let Ok(s) = env::var("RARINISWITCHES") {
@@ -5742,26 +6109,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             // Commands whose operands are literal entry names / text
             // keep everything literal; use '-' to stop switch scanning
             // for input files whose names look like switches.
-            let literal_cmd = matches!(
-                owned[0].as_str(),
-                "c" | "comment" | "rn" | "rename" | "d" | "delete" | "cat" | "p" | "find"
-                    | "i" | "config" | "profile" | "cw"
-            );
-            let is_switch = matches!(
-                a.as_str(),
-                "-p" | "-f" | "--force" | "--method" | "--threads" | "--open" | "--solid"
-                    | "--no-solid" | "-v" | "--volume" | "-r" | "-R" | "-r+" | "-r-" | "-y"
-                    | "-kb" | "-k" | "-t" | "-u" | "-s" | "-s-" | "-ep" | "-ep0" | "-ep1"
-                    | "-ep2" | "-ep3" | "-o" | "-o+" | "-o-" | "-or" | "-ed" | "-tl"
-                    | "-df" | "-dr" | "-dw" | "-cl" | "-cu" | "-tk" | "-cfg-" | "-inul" | "-c-" | "-so"
-                    | "-ol" | "-ola" | "-ol-" | "-oh" | "-os" | "-ow" | "-ad" | "-ver" | "-en" | "-vp" | "-vn" | "-isnd" | "-ac" | "-ao" | "-dh" | "-oc" | "-mes" | "-ibck"
-            ) || ["--method=", "--threads=", "--volume=", "-mt", "-md", "-ms", "-rr", "-rv", "-sfx", "-z", "-hp", "-s=", "-ag", "-x", "-n", "-ap", "-sl", "-sm", "-ta", "-tb", "-tn", "-to", "-ts", "-id", "-ilog", "-ieml", "-ierr", "-ri", "-w", "-si", "-op", "-sc", "-se", "-ai", "-as", "-ds", "-oi", "-pm", "-ad", "-ed", "-tk", "-ep4", "-ht", "-lim", "-log", "-mc", "-me", "-om", "-af", "-cp", "-ma", "-qo", "-r0", "-sv", "-da", "-oni", "-vd", "-am", "-e", "--sfx-"]
-                .iter()
-                .any(|p| a.starts_with(p))
-                || (a.starts_with("-ver") && a.len() > 4 && a[4..].chars().all(|c| c.is_ascii_digit()))
-                || (a.starts_with("-v") && a.len() > 2 && a[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
-                || (a.starts_with("-m") && a.len() == 3 && a[2..].chars().all(|c| c.is_ascii_digit()))
-                || (a.starts_with("-p") && a.len() > 2);
+            let literal_cmd = literal_command(&owned[0]);
+            let is_switch = is_after_archive_switch(a);
             // After the archive, a password-shaped token that is an
             // existing file (`a arc.zip -psecret normal`) is that
             // file, archived like any other input; it must never be
@@ -5984,6 +6333,8 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 return Err(bad("-ma must be -ma4 or -ma5"));
             }
             env::set_var("RUSTAR_MA", if v.is_empty() { "5" } else { v });
+        } else if let Some((key, value)) = unsupported_m_switch(a) {
+            env::set_var(key, value);
         } else if a.starts_with("-m") {
             // RAR -m0..-m5 -> level 0,1,3,5,7,9; anything else is an error.
             let rest = &a[2..];
@@ -6030,8 +6381,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
         } else if a == "-ibck" {
             // Reaching the parser means it was not in background
-            // switch position (or this is the background child).
-            if env::var("RUSTAR_IBCK_CHILD").is_err() {
+            // switch position, this is the background child, or
+            // the dry seam suppressed the background spawn.
+            if env::var("RUSTAR_IBCK_CHILD").is_err()
+                && !env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1")
+            {
                 return Err(bad("-ibck must come before the archive operands"));
             }
         } else if a == "-ierr" {
@@ -6277,12 +6631,6 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             env::set_var("RUSTAR_LIM", v);
         } else if let Some(v) = a.strip_prefix("-log") {
             env::set_var("RUSTAR_LOG", v.trim_start_matches('='));
-        } else if let Some(v) = a.strip_prefix("-mc") {
-            env::set_var("RUSTAR_MC", v);
-        } else if let Some(v) = a.strip_prefix("-me") {
-            env::set_var("RUSTAR_ME", v);
-        } else if a == "-mlp" {
-            env::set_var("RUSTAR_MLP", "1");
         } else if let Some(v) = a.strip_prefix("-om") {
             env::set_var("RUSTAR_OM", v);
         } else if a == "-oni" {
@@ -10511,6 +10859,41 @@ fn canonical_or_abs(p: &Path) -> PathBuf {
     out
 }
 
+/// -ep4<prefix>: exclude that leading path prefix from a stored
+/// name, on a component boundary, case-insensitively. Compared
+/// component by component: lowercasing can change byte length
+/// (the Kelvin sign folds to a one-byte k), so an index taken
+/// from the prefix must never slice the name.
+fn ep4_strip(name: &str, prefix: &str) -> String {
+    let prefix = prefix.replace('\\', "/");
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return name.to_string();
+    }
+    let trailing_slash = name.ends_with('/');
+    let body = name.trim_end_matches('/');
+    let name_parts: Vec<&str> = body.split('/').collect();
+    let prefix_parts: Vec<&str> = prefix.split('/').collect();
+    let matches = name_parts.len() >= prefix_parts.len()
+        && name_parts[..prefix_parts.len()]
+            .iter()
+            .zip(&prefix_parts)
+            .all(|(part, want)| part.to_lowercase() == want.to_lowercase());
+    if !matches {
+        return name.to_string();
+    }
+    let rest = if name_parts.len() == prefix_parts.len() {
+        name_parts.last().copied().unwrap_or(body).to_string()
+    } else {
+        name_parts[prefix_parts.len()..].join("/")
+    };
+    if trailing_slash && !rest.ends_with('/') {
+        format!("{rest}/")
+    } else {
+        rest
+    }
+}
+
 /// Validate inputs and collect the full entry list BEFORE creating any
 /// output file, so failures never leave an empty archive behind.
 fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectEntry>> {
@@ -10579,19 +10962,7 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         // -ep4<prefix>: exclude that leading path prefix from
         // stored names (component boundary only).
         let name = match env::var("RUSTAR_EP4") {
-            Ok(prefix) if !prefix.is_empty() => {
-                let p = prefix.replace('\\', "/");
-                let p = p.trim_matches('/');
-                let lower = name.to_lowercase();
-                let pl = p.to_lowercase();
-                if lower == pl {
-                    name.rsplit('/').next().unwrap_or(&name).to_string()
-                } else if lower.starts_with(&format!("{pl}/")) {
-                    name[p.len() + 1..].to_string()
-                } else {
-                    name
-                }
-            }
+            Ok(prefix) if !prefix.is_empty() => ep4_strip(&name, &prefix),
             _ => name,
         };
         // -cl/-cu: convert the stored name's case (the -ap prefix
@@ -30647,6 +31018,115 @@ mod tests {
         assert!(ibck_position(&["a".into(), "x.rar".into(), "f.txt".into(), "-ibck".into()]).is_none());
         assert!(!elevation_applies(&["c".into(), "a.rar".into()]));
         assert!(elevation_applies(&["config".into()]));
+    }
+
+    #[test]
+    fn cli_switch_operand_parsing_regressions() {
+        let v = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // -ep4 with a Kelvin sign: lowercasing changes byte
+        // length, so prefix indices must never slice the name.
+        assert_eq!(ep4_strip("\u{212A}/file.txt", "k"), "file.txt");
+        assert_eq!(ep4_strip("k/file.txt", "\u{212A}"), "file.txt");
+        assert_eq!(ep4_strip("Docs/Sub/file.txt", "docs"), "Sub/file.txt");
+        assert_eq!(ep4_strip("docs/", "docs"), "docs/");
+        assert_eq!(ep4_strip("kelvin/file.txt", "k"), "kelvin/file.txt");
+        assert_eq!(ep4_strip("other/file.txt", "docs"), "other/file.txt");
+        // Literal operands, entry names, and separate switch
+        // values are never switches; ini switches always are.
+        assert!(switch_token_indices(&v(&["d", "a.rar", "-ilogx", "-ibck", "-si"])).is_empty());
+        assert!(switch_token_indices(&v(&["D", "a.rar", "-ilogx"])).is_empty());
+        assert!(switch_token_indices(&v(&["c", "a.rar", "-ztext"])).is_empty());
+        assert_eq!(
+            switch_value(&v(&["--method", "-ilogx", "a", "a.rar"]), "-ilog"),
+            None
+        );
+        assert_eq!(
+            switch_value_or_default(&v(&["a", "-ilogone.log", "-ilog", "a.rar"]), "-ilog", "rar.log"),
+            Some("rar.log".to_string())
+        );
+        assert!(stdin_stdout_switch(&v(&["-si", "-ibck", "a", "a.rar"])));
+        assert!(!stdin_stdout_switch(&v(&["-ibck", "d", "a.rar", "-si"])));
+        assert!(stdin_switch(&v(&["-pmwork", "a", "a.rar"])));
+        assert!(ibck_position(&v(&["d", "a.rar", "-ibck"])).is_none());
+        assert!(ibck_position(&v(&["a", "a.rar", "-ibck"])).is_some());
+        assert!(ibck_position(&v(&["--method", "-ibck", "a", "a.rar"])).is_none());
+        assert_eq!(
+            parsed_command(&v(&["--open", "a", "a.rar"])),
+            Some((1, "a"))
+        );
+        assert_eq!(
+            parsed_command(&v(&["--", "d", "a.rar", "-ibck"])),
+            Some((1, "d"))
+        );
+        assert!(switch_token_indices(&v(&["--", "d", "a.rar", "-ibck"])).is_empty());
+        // -mlp/-mc/-me reach the unsupported-switch refusal,
+        // bare forms included; -mes and levels do not.
+        for (token, needle) in [
+            ("-mlp", "-mlp"),
+            ("-mc", "-mc"),
+            ("-mcpar", "-mcpar"),
+            ("-me", "-me"),
+            ("-mepar", "-mepar"),
+        ] {
+            let (key, value) = unsupported_m_switch(token).unwrap();
+            let message = batch2::unsupported_switch(&|k| {
+                (k == key).then(|| value.clone())
+            })
+            .unwrap();
+            assert!(message.contains(needle), "{token}: {message}");
+        }
+        assert!(unsupported_m_switch("-mes").is_none());
+        assert!(unsupported_m_switch("-m5").is_none());
+        assert!(is_after_archive_switch("-mlp"));
+        // Drive-relative paths resolve against the per-drive
+        // directory, not the drive root.
+        assert!(is_drive_relative("Z:foo"));
+        assert!(is_drive_relative("Z:"));
+        assert!(!is_drive_relative("Z:\\foo"));
+        assert_eq!(
+            drive_relative_resolved("Z:foo", Some("Z:\\work"), None).as_deref(),
+            Some("Z:\\work\\foo")
+        );
+        assert_eq!(
+            drive_relative_resolved("Z:", None, Some("z:\\here")).as_deref(),
+            Some("z:\\here")
+        );
+        assert_eq!(
+            drive_relative_resolved("Z:foo", None, Some("C:\\here")).as_deref(),
+            Some("Z:\\foo")
+        );
+        assert_eq!(drive_relative_resolved("Z:\\foo", None, None), None);
+        // Separate values and literal tokens travel verbatim;
+        // only the switch-position value is rewritten.
+        let mapped = mapped_ini_switches(&v(&[
+            "-opZ:dest",
+            "--method",
+            "Z:foo",
+            "--",
+            "-opZ:dest",
+        ]));
+        assert_eq!(mapped[2], "Z:foo");
+        assert_eq!(mapped[4], "-opZ:dest");
+        assert_eq!(carried_env_value("RUSTAR_COMMENT_TEXT", "Z:foo"), "Z:foo");
+        // Snapshot: bare -ilog records the default log, a
+        // literal -ilog entry name records nothing, and a
+        // truncated or hash-incomplete snapshot cannot prove
+        // the destination unchanged.
+        let snap = elevation_snapshot(&v(&["a", "-ilog", "out.rar", "f.txt"]));
+        assert!(snap.entries.iter().any(|(p, _)| p == &PathBuf::from("rar.log")));
+        let snap = elevation_snapshot(&v(&["d", "a.rar", "-ilogevil"]));
+        assert!(!snap.entries.iter().any(|(p, _)| p == &PathBuf::from("evil")));
+        let dir = std::env::temp_dir().join(format!("rustrar-snap-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let xargs = v(&["x", "a.rar", dir.to_string_lossy().as_ref()]);
+        for snapshot in [
+            ElevationSnapshot { entries: Vec::new(), truncated: true, hash_incomplete: false },
+            ElevationSnapshot { entries: Vec::new(), truncated: false, hash_incomplete: true },
+        ] {
+            let (_, modified) = elevation_partial_state(&snapshot, &xargs);
+            assert!(modified);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Build one RAR4 volume file: signature, main header, one
