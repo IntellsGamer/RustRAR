@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.41-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.42-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -52,7 +52,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.41 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.42 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -60,9 +60,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.41-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.41/RustRAR-10.8.41-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.41-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.41/RustRAR-10.8.41-Portable.zip) |
-| **Source** | [RustRAR-10.8.41-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.41/RustRAR-10.8.41-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.42-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.42/RustRAR-10.8.42-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.42-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.42/RustRAR-10.8.42-Portable.zip) |
+| **Source** | [RustRAR-10.8.42-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.42/RustRAR-10.8.42-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -73,6 +73,45 @@ context-menu cascade, and claims archive defaults outright when you select
 the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.42
+
+- **Appended data is never dropped silently.** Editing,
+  converting or rebuilding an archive refuses when bytes
+  after its logical end (a concatenated second archive,
+  junk, a tar or 7z layer after the first) would be lost,
+  and listing, testing and extracting warn instead.
+  Prefixed payloads and layered ZIP/RAR combinations
+  refuse the same way, in the main program and both
+  stubs.
+- **SFX, confined.** Shortcut fields are strict,
+  space-padded fields round-trip, and shortcut targets
+  stay inside their known folders. `TempMode=false`
+  disables the mode instead of enabling it, a silent
+  script stays silent through the elevation probe even
+  with ini defaults present, bare stems resolve for `s`
+  and `s-` (ambiguity refuses), and the small stub
+  refuses reserved device names, ADS colons, trailing
+  dots and symlink escapes like the full stub.
+- **Environment and elevation hygiene.** Setup, scanner,
+  viewer and other external programs inherit none of
+  this program's variables; a relaunched copy keeps only
+  its configuration. Secrets never travel into an
+  elevated copy, mapped-drive substitution cycles refuse
+  clearly, and a file merely named like an access denial
+  no longer offers elevation.
+- **Config and format exactness.** Non-UTF-8 and UTF-16
+  config and ini files decode instead of dropping their
+  switches, quoted ini values keep their spaces in one
+  switch, and `-af` decides the created format,
+  volume structure and SFX payload consistently, with
+  unknown formats refusing before anything is created.
+- **Writer and rename strictness.** Renames onto an
+  existing file refuse atomically on every platform,
+  over-long entry name components refuse, and writer
+  output round-trips through the strict readers
+  (ZIP64 fields, descriptors and layered archives
+  included).
 
 ## What's new in 10.8.41
 
@@ -111,33 +150,6 @@ the file-associations component. Windows 11 may still show its one-time
   (`.tgz`, `.tbz`, `.txz`, `.tzst`, bare `.gz`) to their
   own set, and elevation carrying distinguishes archive
   entry masks from filesystem paths.
-
-## What's new in 10.8.40
-
-- **SFX Silent, exactly.** Only `Silent=1`, `Silent=true`
-  and `Silent=2` suppress start prompts in both stubs;
-  `false`, `yes` or garbage prompt normally. Level 1 is
-  fully quiet, level 2 keeps progress and errors. Setup
-  runs at most once and only after successful extraction,
-  damaged payload footers and trailing junk refuse before
-  Setup, and script brace content round-trips without
-  leaking into commands.
-- **Elevation carries its settings.** Ini-file switches
-  travel to the elevated copy by reference (secrets never
-  enter the command line), mapped-drive paths resolve to
-  UNC or refuse clearly, and a denied subfolder inside a
-  writable destination still offers elevation. Read-only
-  verification never prompts.
-- **Recovery proof.** Removing protection from a header-
-  encrypted archive verifies the password first; a bare
-  reconstruct stem refuses stale or ambiguous recovery
-  sets, and duplicate volumes under case or padding
-  variants refuse.
-- **Fail-closed metadata.** Security and unknown extended
-  attributes must read back exactly or the install
-  refuses, ZIP64 data-descriptor widths are strict, Info
-  cannot be forged by an appended foreign structure, and
-  `-oi` identical-file references are implemented.
 
 ## Screenshots
 
@@ -687,4 +699,4 @@ open sibling RAR volumes by itself (the cross-check feeds it the
 concatenated volume stream, which it extracts byte-identical;
 7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.41.
+Version 10.8.42.
