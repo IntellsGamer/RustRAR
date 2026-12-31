@@ -521,7 +521,10 @@ fn validate_volume_naming(
             if digits.len() != format!("{parsed:02}").len() {
                 return Err(format!("invalid volume name {name}"));
             }
-            push("old naming", digits, parsed + 2, markers);
+            let number = parsed
+                .checked_add(2)
+                .ok_or_else(|| format!("invalid volume name {name}"))?;
+            push("old naming", digits, number, markers);
         }
         Ok(())
     };
