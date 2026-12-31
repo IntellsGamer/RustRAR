@@ -7765,7 +7765,7 @@ fn is_tar(f: Format) -> bool {
 const RECOVERY_MAGIC: &[u8; 16] = b"RUSTAR-RECOVERY!";
 const RECOVERY_FOOTER: usize = 64;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct RecoveryInfo {
     percent: u32,
     orig_len: u64,
