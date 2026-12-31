@@ -410,15 +410,18 @@ fn validate_volume_naming(
     let stem_l = stem.to_lowercase();
     // (scheme, number, digits, name, present)
     let mut markers: Vec<(&str, u32, String, String, bool)> = Vec::new();
-    let mut first_forms: Vec<String> = Vec::new();
+    // (name, present): a missing plain first volume named by
+    // the hint is the renamed first volume to rebuild, not a
+    // duplicate beside the later parts.
+    let mut first_forms: Vec<(String, bool)> = Vec::new();
     let mut classify = |name: &str,
                         present: bool,
                         markers: &mut Vec<(&str, u32, String, String, bool)>,
-                        first_forms: &mut Vec<String>|
+                        first_forms: &mut Vec<(String, bool)>|
      -> Result<(), String> {
         let lower = name.to_lowercase();
         if lower == format!("{stem_l}.rar") || lower == format!("{stem_l}.exe") {
-            first_forms.push(lower);
+            first_forms.push((lower, present));
             return Ok(());
         }
         let mut push = |scheme: &'static str,
@@ -527,20 +530,30 @@ fn validate_volume_naming(
             ));
         }
     }
-    let plain_rar = first_forms.iter().any(|f| *f == format!("{stem_l}.rar"));
-    let plain_exe = first_forms.iter().any(|f| *f == format!("{stem_l}.exe"));
+    let plain_rar = first_forms
+        .iter()
+        .any(|(f, present)| *present && *f == format!("{stem_l}.rar"));
+    let plain_exe = first_forms
+        .iter()
+        .any(|(f, present)| *present && *f == format!("{stem_l}.exe"));
+    let first_marker = markers.iter().any(|(_, n, _, _, _)| *n == 1);
     match schemes.first().copied() {
-        Some("part naming") if plain_rar || plain_exe => {
+        // A plain first volume beside part2+ is the renamed
+        // first form; only a part1 marker beside a present
+        // plain file duplicates volume one.
+        Some("part naming") if (plain_rar || plain_exe) && first_marker => {
             return Err(format!(
                 "duplicate first volume for {stem} (plain name beside part naming)"
             ));
         }
-        Some("split naming") if plain_rar || plain_exe => {
+        Some("split naming") if (plain_rar || plain_exe) && first_marker => {
             return Err(format!(
                 "competing first volume for {stem} (plain name beside split naming)"
             ));
         }
-        Some("old naming") if plain_exe => {
+        // Old naming with an .exe first volume is the SFX
+        // form; only both plain forms present compete.
+        Some("old naming") if plain_exe && plain_rar => {
             return Err(format!(
                 "competing first volumes for {stem} (.rar old naming beside .exe)"
             ));

@@ -18758,6 +18758,14 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
 /// under a record that was never checked. No record = nothing
 /// to verify; entry checksums still guard extraction itself.
 fn verify_sfx_recovery(exe: &Path) -> io::Result<()> {
+    // Trailers recorded against the plain payload are
+    // invisible to the whole-file walk once a stub is
+    // prepended; a signature there fails closed the same way.
+    if sfx_payload_trailers(exe).contains(&"signature") {
+        return Err(bad(
+            "SFX archive carries a signature trailer the stub cannot verify; refusing to extract (verify and unsign it with RustRAR first)",
+        ));
+    }
     // Trailer parity over the whole executable, any layer.
     let file_len = fs::metadata(exe)?.len();
     let mut len = file_len;
@@ -19742,6 +19750,76 @@ fn trailer_layers_at(path: &Path, mut len: u64) -> Vec<TrailerLayer> {
         }
     }
     layers
+}
+
+/// Trailer kinds appended after an SFX payload, outermost
+/// first. A trailer written for the plain archive records
+/// payload-relative lengths, so with a stub prepended the
+/// whole-file walk cannot see it; each layer is accepted
+/// only when its recorded length plus the payload offset
+/// lands exactly on the current end.
+fn sfx_payload_trailers(path: &Path) -> Vec<&'static str> {
+    let offset = zip_offset(path)
+        .filter(|&o| o > 0)
+        .or_else(|| rar_offset(path).filter(|&o| o > 0));
+    let Some(offset) = offset else {
+        return Vec::new();
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return Vec::new();
+    };
+    let mut len = meta.len();
+    let mut kinds = Vec::new();
+    loop {
+        if len < offset + SIGN_FOOTER as u64 {
+            break;
+        }
+        let Ok(mut f) = File::open(path) else { break };
+        let mut footer = [0u8; RECOVERY_FOOTER];
+        if read_exact_at(&mut f, len - RECOVERY_FOOTER as u64, &mut footer).is_err() {
+            break;
+        }
+        if &footer[..16] == RECOVERY_MAGIC && u32le(&footer, 16) == 1 {
+            let info = RecoveryInfo {
+                percent: u32le(&footer, 20),
+                orig_len: u64::from_le_bytes(footer[24..32].try_into().unwrap()),
+                block_size: u32le(&footer, 32),
+                num_blocks: u32le(&footer, 36),
+                num_parity: u32le(&footer, 40),
+                trailer_crc: u32le(&footer, 44),
+            };
+            if info.orig_len > 0
+                && info
+                    .orig_len
+                    .checked_add(info.trailer_len())
+                    .and_then(|n| n.checked_add(offset))
+                    == Some(len)
+            {
+                kinds.push("recovery");
+                len = offset + info.orig_len;
+                continue;
+            }
+        }
+        let mut sign_footer = [0u8; SIGN_FOOTER];
+        if read_exact_at(&mut f, len - SIGN_FOOTER as u64, &mut sign_footer).is_err() {
+            break;
+        }
+        if &sign_footer[..16] == SIGN_MAGIC {
+            let orig = u64::from_le_bytes(sign_footer[16..24].try_into().unwrap());
+            if orig > 0
+                && orig
+                    .checked_add(SIGN_FOOTER as u64)
+                    .and_then(|n| n.checked_add(offset))
+                    == Some(len)
+            {
+                kinds.push("signature");
+                len = offset + orig;
+                continue;
+            }
+        }
+        break;
+    }
+    kinds
 }
 
 fn has_sign_trailer(path: &Path) -> bool {
@@ -29189,7 +29267,7 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
     }
     // Stripping must not silently drop a signature/recovery
     // trailer appended after the payload, at any stack depth.
-    if !trailer_layers(path).is_empty() {
+    if !trailer_layers(path).is_empty() || !sfx_payload_trailers(path).is_empty() {
         return Err(bad(
             "SFX archive carries a signature or recovery trailer; remove it before s- conversion",
         ));
