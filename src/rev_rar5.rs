@@ -539,14 +539,23 @@ fn validate_volume_naming(
     let first_marker = markers.iter().any(|(_, n, _, _, _)| *n == 1);
     match schemes.first().copied() {
         // A plain first volume beside part2+ is the renamed
-        // first form; only a part1 marker beside a present
-        // plain file duplicates volume one.
-        Some("part naming") if (plain_rar || plain_exe) && first_marker => {
+        // first form; a part1 marker beside a present plain
+        // file duplicates volume one, and so do both plain
+        // forms beside later parts: two candidates for the
+        // first volume, with no way to tell which belongs
+        // to the set.
+        Some("part naming")
+            if ((plain_rar || plain_exe) && first_marker)
+                || (plain_rar && plain_exe) =>
+        {
             return Err(format!(
                 "duplicate first volume for {stem} (plain name beside part naming)"
             ));
         }
-        Some("split naming") if (plain_rar || plain_exe) && first_marker => {
+        Some("split naming")
+            if ((plain_rar || plain_exe) && first_marker)
+                || (plain_rar && plain_exe) =>
+        {
             return Err(format!(
                 "competing first volume for {stem} (plain name beside split naming)"
             ));
@@ -893,8 +902,12 @@ pub fn try_rc(dir: &Path, stem: &str, hint: Option<&str>) -> Option<io::Result<(
         }
     }
     // Naming validation is part of scoring: competing
-    // markers refuse before any group is chosen.
-    let mut scored: Vec<(usize, Vec<RarRev>)> = Vec::new();
+    // markers refuse before any group is chosen. A complete
+    // recovery set (every recorded index present) outranks
+    // a fragment at the same survivor match: a stale tail
+    // left by a replaced set is exactly such a fragment,
+    // its first indexes overwritten by the newer set.
+    let mut scored: Vec<(usize, bool, Vec<RarRev>)> = Vec::new();
     for group in groups {
         let names = match volume_names(dir, stem, group[0].data_count, hint) {
             Ok(names) => names,
@@ -909,17 +922,19 @@ pub fn try_rc(dir: &Path, stem: &str, hint: Option<&str>) -> Option<io::Result<(
                     && file_crc32(&p).is_ok_and(|crc| crc == group[0].vol_crcs[*i])
             })
             .count();
-        scored.push((matching, group));
+        let complete = (group[0].data_count..group[0].data_count + group[0].rec_count)
+            .all(|n| group.iter().any(|r| r.rec_num == n));
+        scored.push((matching, complete, group));
     }
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    if scored.len() > 1 && scored[0].0 == scored[1].0 {
-        let tied: Vec<&(usize, Vec<RarRev>)> = scored
+    scored.sort_by_key(|(score, complete, _)| std::cmp::Reverse((*score, *complete)));
+    if scored.len() > 1 && scored[0].0 == scored[1].0 && scored[0].1 == scored[1].1 {
+        let tied: Vec<&(usize, bool, Vec<RarRev>)> = scored
             .iter()
-            .take_while(|(score, _)| *score == scored[0].0)
+            .take_while(|(score, complete, _)| *score == scored[0].0 && *complete == scored[0].1)
             .collect();
         let names: Vec<String> = tied
             .iter()
-            .flat_map(|(_, g)| g.iter().map(|r| r.path.display().to_string()))
+            .flat_map(|(_, _, g)| g.iter().map(|r| r.path.display().to_string()))
             .collect();
         return Some(Err(bad(&format!(
             "ambiguous recovery volumes for {stem}: {} sets match {} surviving volume(s) equally ({}); remove the set that does not belong",
@@ -928,7 +943,7 @@ pub fn try_rc(dir: &Path, stem: &str, hint: Option<&str>) -> Option<io::Result<(
             names.join(", ")
         ))));
     }
-    let mut group = scored.into_iter().next().unwrap().1;
+    let mut group = scored.into_iter().next().unwrap().2;
     group.sort_by_key(|r| r.rec_num);
     // Duplicate recovery numbers must be byte-identical
     // copies; different parity for one number is ambiguous.

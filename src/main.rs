@@ -8022,6 +8022,28 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
     let mut tail = vec![0u8; tail_len as usize];
     f.read_exact(&mut tail).ok()?;
     let tail_start = len - tail_len;
+    // ZIP64 records by the absolute position they end at,
+    // nearest record winning. Built in one pass so a tail
+    // full of forged end-record and locator signatures
+    // cannot turn the search quadratic: each candidate
+    // below is one map lookup, not a fresh backward scan.
+    let mut zip64_records: HashMap<u64, usize> = HashMap::new();
+    if tail.len() >= 56 {
+        for rec in 0..=tail.len() - 56 {
+            if &tail[rec..rec + 4] == b"PK\x06\x06" {
+                let rec_size =
+                    u64::from_le_bytes(tail[rec + 4..rec + 12].try_into().unwrap());
+                if rec_size >= 44 {
+                    if let Some(rec_end) = (tail_start + rec as u64)
+                        .checked_add(12)
+                        .and_then(|v| v.checked_add(rec_size))
+                    {
+                        zip64_records.insert(rec_end, rec);
+                    }
+                }
+            }
+        }
+    }
     let mut i = tail.len() - 22;
     loop {
         if &tail[i..i + 4] == b"PK\x05\x06" {
@@ -8059,62 +8081,44 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
                     if loc_disk != 0 || loc_total_disks > 1 {
                         return None;
                     }
-                    // Scan backwards for the ZIP64 record signature; a
-                    // valid record ends exactly where the locator begins.
-                    let mut j = i - 20;
-                    loop {
-                        if j >= 4 && &tail[j - 4..j] == b"PK\x06\x06" {
-                            let rec = j - 4;
-                            if rec + 56 <= tail.len() {
-                                let rec_size = u64::from_le_bytes(tail[rec + 4..rec + 12].try_into().unwrap());
-                                let rec_abs = tail_start + rec as u64;
-                                let rec_end = rec_abs
-                                    .checked_add(12)
-                                    .and_then(|v| v.checked_add(rec_size));
-                                if rec_size >= 44 && rec_end == Some(loc_abs) {
-                                    // Multi-disk ZIP64: record disk
-                                    // fields must say single-disk,
-                                    // like the plain EOCD.
-                                    let rec_disk = u32::from_le_bytes(tail[rec + 16..rec + 20].try_into().unwrap());
-                                    let rec_cd_disk = u32::from_le_bytes(tail[rec + 20..rec + 24].try_into().unwrap());
-                                    let rec_entries_disk = u64::from_le_bytes(tail[rec + 24..rec + 32].try_into().unwrap());
-                                    let total = u64::from_le_bytes(tail[rec + 32..rec + 40].try_into().unwrap());
-                                    let cd_size = u64::from_le_bytes(tail[rec + 40..rec + 48].try_into().unwrap());
-                                    let cd_off = u64::from_le_bytes(tail[rec + 48..rec + 56].try_into().unwrap());
-                                    // The locator must point at this
-                                    // record (its offset is the CD
-                                    // end, relative to the payload),
-                                    // and every plain field that is
-                                    // not a sentinel must agree with
-                                    // the record it shadows.
-                                    if rec_disk != 0
-                                        || rec_cd_disk != 0
-                                        || rec_entries_disk != total
-                                        || cd_off.checked_add(cd_size) != Some(loc_offset)
-                                        || (total16 != 0xFFFF && total16 as u64 != total)
-                                        || (cd_size32 != 0xFFFF_FFFF && cd_size32 != cd_size)
-                                        || (cd_off32 != 0xFFFF_FFFF && cd_off32 != cd_off)
-                                    {
-                                        return None;
-                                    }
-                                    let offset = rec_abs.checked_sub(loc_offset)?;
-                                    return Some(ZipEocd {
-                                        offset,
-                                        total: Some(total),
-                                        cd_off,
-                                        cd_size,
-                                        comment,
-                                        zip64_locator: true,
-                                    });
-                                }
-                            }
-                        }
-                        if j == 0 {
-                            break;
-                        }
-                        j -= 1;
+                    // A valid ZIP64 record ends exactly where
+                    // the locator begins.
+                    let Some(&rec) = zip64_records.get(&loc_abs) else {
+                        return None;
+                    };
+                    let rec_abs = tail_start + rec as u64;
+                    // Multi-disk ZIP64: record disk fields
+                    // must say single-disk, like the plain EOCD.
+                    let rec_disk = u32::from_le_bytes(tail[rec + 16..rec + 20].try_into().unwrap());
+                    let rec_cd_disk = u32::from_le_bytes(tail[rec + 20..rec + 24].try_into().unwrap());
+                    let rec_entries_disk = u64::from_le_bytes(tail[rec + 24..rec + 32].try_into().unwrap());
+                    let total = u64::from_le_bytes(tail[rec + 32..rec + 40].try_into().unwrap());
+                    let cd_size = u64::from_le_bytes(tail[rec + 40..rec + 48].try_into().unwrap());
+                    let cd_off = u64::from_le_bytes(tail[rec + 48..rec + 56].try_into().unwrap());
+                    // The locator must point at this record
+                    // (its offset is the CD end, relative to
+                    // the payload), and every plain field that
+                    // is not a sentinel must agree with the
+                    // record it shadows.
+                    if rec_disk != 0
+                        || rec_cd_disk != 0
+                        || rec_entries_disk != total
+                        || cd_off.checked_add(cd_size) != Some(loc_offset)
+                        || (total16 != 0xFFFF && total16 as u64 != total)
+                        || (cd_size32 != 0xFFFF_FFFF && cd_size32 != cd_size)
+                        || (cd_off32 != 0xFFFF_FFFF && cd_off32 != cd_off)
+                    {
+                        return None;
                     }
-                    return None;
+                    let offset = rec_abs.checked_sub(loc_offset)?;
+                    return Some(ZipEocd {
+                        offset,
+                        total: Some(total),
+                        cd_off,
+                        cd_size,
+                        comment,
+                        zip64_locator: true,
+                    });
                 }
                 let sentinel = total16 == 0xFFFF || cd_size32 == 0xFFFF_FFFF || cd_off32 == 0xFFFF_FFFF;
                 if !sentinel {
@@ -9407,9 +9411,19 @@ fn volume_marker_conflict(
                     "duplicate first volume for {stem} (plain name beside part naming)"
                 ));
             }
-            if !markers.old.is_empty() && plain_exe && plain_rar {
+            // Both plain forms beside later parts are two
+            // candidates for volume one, whichever naming the
+            // later parts use: picking the invoked one and
+            // ignoring the other protects or rebuilds a set
+            // that may not be the one on disk.
+            if plain_exe
+                && plain_rar
+                && (!markers.old.is_empty()
+                    || markers.native.iter().any(|(n, _)| *n > 1)
+                    || generic_rar.iter().any(|(_, _, n, _)| *n > 1))
+            {
                 return Some(format!(
-                    "competing first volumes for {stem} (.rar old naming beside .exe)"
+                    "duplicate first volume for {stem} (both .rar and .exe plain names beside later volumes)"
                 ));
             }
             if generic_rar.iter().any(|(_, _, n, _)| *n == 1) && (plain_rar || plain_exe) {
@@ -9419,9 +9433,13 @@ fn volume_marker_conflict(
             }
         }
         VolumeFamily::Zip => {
-            if generic_zip.iter().any(|(_, _, n, _)| *n == 1) && plain_zip {
+            // A plain .zip beside split parts is a second
+            // candidate for the first volume (or a complete
+            // archive beside a stale tail); either way the
+            // set is ambiguous, at part1 and at part2 alike.
+            if !generic_zip.is_empty() && plain_zip {
                 return Some(format!(
-                    "competing first volume for {stem} (plain .zip beside split naming)"
+                    "duplicate first volume for {stem} (plain .zip beside split naming)"
                 ));
             }
         }
@@ -12649,13 +12667,26 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
     env::remove_var("RUSTAR_POST_ACTIVE");
     env::remove_var("RUSTAR_HENC_PLAIN_TMP");
     restore_tsp_sources();
-    built?;
+    if let Err(e) = built {
+        // The payload sibling did not exist before this
+        // call; a failed build or conversion must not leave
+        // it beside the untouched .exe target.
+        if sfx_exe_target {
+            let _ = fs::remove_file(archive);
+        }
+        return Err(e);
+    }
     if henc_service {
         env::set_var("RUSTAR_HENC_ENCRYPT_AFTER_POST", "1");
     }
     let posted = post_create(archive);
     env::remove_var("RUSTAR_HENC_ENCRYPT_AFTER_POST");
-    posted?;
+    if let Err(e) = posted {
+        if sfx_exe_target {
+            let _ = fs::remove_file(archive);
+        }
+        return Err(e);
+    }
     // -tl: archive time = latest archived file time. With an SFX
     // .exe target the payload zip was converted; stamp the .exe too.
     if env::var("RUSTAR_TL").is_ok_and(|v| v == "1") && !env::var("RUSTAR_DA").is_ok_and(|v| v == "1") {
@@ -13401,12 +13432,16 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
                     Some(set) if is_rar => {
                         return append_rar_repack_gated(&set, inputs, Some(freshen));
                     }
-                    Some(_) => {
+                    Some(set) => {
                         // Byte-split set (ZIP/7z/TAR .001...):
                         // reassemble, gated-update, resplit at
                         // the requested size, stale tail removed.
                         // Refusing here left .zip.001-.011 stale
-                        // with rc7 on every -u/-f shrink.
+                        // with rc7 on every -u/-f shrink. A
+                        // renamed SFX archive is not a set to
+                        // resplit: rebuilding it would strip
+                        // the stub.
+                        ensure_not_sfx(&set, "update")?;
                         return update_split_volume_set(archive, inputs, freshen);
                     }
                     None if freshen => {
@@ -13414,6 +13449,18 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
                     }
                     None => {}
                 }
+            }
+            // Plain add with volumes onto an existing SFX
+            // archive is still an add, not a recreate: the
+            // volume writer would replace it and strip the
+            // stub. A direct create may replace it.
+            if archive.is_file()
+                && (env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1")
+                    || env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1")
+                    || env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1")
+                    || as_active())
+            {
+                ensure_not_sfx(archive, "update")?;
             }
             return create_volumes(archive, inputs, &volume_sizes());
         }
@@ -13489,15 +13536,14 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             || (!af.is_empty() && detect_mismatch));
     // Add/update onto an SFX archive would rebuild the
     // payload at offset 0 and silently strip the stub, for
-    // RAR as much as ZIP. A deliberate recreate stays
-    // allowed: direct create (force overwrites, without
-    // force the target check refuses), -af format recreate,
-    // and the format-mismatch fresh build above.
-    if archive.is_file()
-        && !format_mismatch
-        && af.is_empty()
-        && (update_mode || cli_add || as_active())
-    {
+    // RAR as much as ZIP. That holds when the file was
+    // renamed across formats (a ZIP payload in a .rar name)
+    // and under an explicit -af format: the format-mismatch
+    // fresh build below would destroy the stub and every
+    // existing entry instead of adding to them. Only a
+    // direct create, which is a deliberate recreate, may
+    // replace an SFX archive.
+    if archive.is_file() && (update_mode || cli_add || as_active()) {
         ensure_not_sfx(archive, "update")?;
     }
     // Appending to a header-encrypted archive without the
@@ -18298,9 +18344,11 @@ impl SfxOptions {
             let value = value.trim().to_string();
             // Brace blocks: License=<title>{ ... } and Text={ ... },
             // the block may start on the same line and ends at a
-            // lone } (or a trailing } on the last text line).
-            if (key.eq_ignore_ascii_case("License") || key.eq_ignore_ascii_case("Text"))
-                && value.contains('{')
+            // lone } (or a trailing } on the last text line). A
+            // brace later in a plain Text value is dialog text,
+            // not a block opener that swallows following commands.
+            if (key.eq_ignore_ascii_case("License") && value.contains('{'))
+                || (key.eq_ignore_ascii_case("Text") && value.starts_with('{'))
             {
                 let (head, rest) = value.split_once('{').unwrap();
                 let mut body: Vec<String> = Vec::new();
@@ -18529,16 +18577,52 @@ fn sfx_script_preflight(
     }
     let opts = SfxOptions::from_env();
     if let Some(license) = &opts.license {
-        // The brace block ends at the first line ending in
-        // '}': such a license line would truncate the
-        // license and leak the rest into the script.
-        if license
-            .replace('\r', "")
-            .lines()
-            .any(|line| line.trim_end().ends_with('}'))
-        {
+        // Readers end the license brace block at a closing
+        // brace, and not all of them require it to end the
+        // line: any '}' in the text can truncate the license
+        // and turn the following license lines into script
+        // commands. Refuse it instead of generating a script
+        // whose meaning depends on the reader.
+        if license.contains('}') {
             return Err(bad(
-                "SFX license text contains a line ending in '}': the license brace block would end there and truncate the license; reword that line",
+                "SFX license text contains '}': the license brace block would end there and the following lines would be read as script commands; reword the license text",
+            ));
+        }
+    }
+    if let Some(text) = &opts.text {
+        // A '{' opens a brace block in some readers and
+        // swallows the commands after Text= until a closing
+        // brace. Dialog text has no escaped form for it.
+        if text.contains('{') {
+            return Err(bad(
+                "SFX dialog text contains '{': it would open a brace block and swallow the following script commands; reword the dialog text",
+            ));
+        }
+    }
+    if let Some(overwrite) = &opts.overwrite {
+        // Written verbatim as one script line, so only the
+        // documented modes may pass; anything else (a newline
+        // above all) would inject further script lines.
+        if !matches!(
+            overwrite.to_ascii_lowercase().as_str(),
+            "ask" | "overwrite" | "skip" | "0" | "1" | "2"
+        ) {
+            return Err(bad(
+                "SFX overwrite mode must be ask, overwrite or skip",
+            ));
+        }
+    }
+    for shortcut in &opts.shortcuts {
+        let fields = [
+            &shortcut.src,
+            &shortcut.dest_folder,
+            &shortcut.description,
+            &shortcut.name,
+            &shortcut.icon,
+        ];
+        if fields.iter().any(|f| f.contains(['\n', '\r'])) {
+            return Err(bad(
+                "SFX shortcut fields cannot contain line breaks; they would inject further script lines",
             ));
         }
     }
@@ -18758,16 +18842,58 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
 /// under a record that was never checked. No record = nothing
 /// to verify; entry checksums still guard extraction itself.
 fn verify_sfx_recovery(exe: &Path) -> io::Result<()> {
+    let file_len = fs::metadata(exe)?.len();
     // Trailers recorded against the plain payload are
     // invisible to the whole-file walk once a stub is
-    // prepended; a signature there fails closed the same way.
-    if sfx_payload_trailers(exe).contains(&"signature") {
-        return Err(bad(
-            "SFX archive carries a signature trailer the stub cannot verify; refusing to extract (verify and unsign it with RustRAR first)",
-        ));
+    // prepended. Verify them on a private payload copy,
+    // for a RAR payload exactly as for a ZIP payload: a
+    // signature there fails closed, and recovery parity
+    // must check out before anything extracts or runs.
+    if let Some((offset, layers)) = sfx_payload_trailer_layers(exe) {
+        if !layers.is_empty() {
+            if layers
+                .iter()
+                .any(|layer| matches!(layer, TrailerLayer::Sign(_)))
+            {
+                return Err(bad(
+                    "SFX archive carries a signature trailer the stub cannot verify; refusing to extract (verify and unsign it with RustRAR first)",
+                ));
+            }
+            let (payload_tmp, payload_file) = sibling_temp_file(exe)?;
+            let result = (|| -> io::Result<()> {
+                let mut writer = io::BufWriter::new(payload_file);
+                let mut src = File::open(exe)?;
+                copy_range(&mut src, offset, file_len - offset, &mut writer)?;
+                writer.flush()?;
+                drop(writer);
+                let mut len = file_len - offset;
+                for layer in &layers {
+                    if let TrailerLayer::Recovery(_) = layer {
+                        match recovery_reconstruct_stream(&payload_tmp, len, exe)? {
+                            Some((tmp, bad_blocks)) => {
+                                let _ = fs::remove_file(&tmp);
+                                if bad_blocks > 0 {
+                                    return Err(bad(
+                                        "SFX archive is damaged (recovery record check failed); refusing to extract",
+                                    ));
+                                }
+                            }
+                            None => {
+                                return Err(bad(
+                                    "SFX recovery record cannot verify this archive; refusing to extract",
+                                ));
+                            }
+                        }
+                    }
+                    len = layer.orig_len();
+                }
+                Ok(())
+            })();
+            let _ = fs::remove_file(&payload_tmp);
+            result?;
+        }
     }
     // Trailer parity over the whole executable, any layer.
-    let file_len = fs::metadata(exe)?.len();
     let mut len = file_len;
     for layer in trailer_layers(exe) {
         // A signature layer fails closed: the stub has no
@@ -18810,6 +18936,17 @@ fn verify_sfx_recovery(exe: &Path) -> io::Result<()> {
                 writer.flush()?;
                 drop(writer);
                 if !rar5_service::has_native_rr(&payload_tmp) {
+                    // A record the headers indicate but that
+                    // cannot be located (a hybrid service
+                    // layout, an impossible percent, a dead
+                    // locator) is unverified, not absent:
+                    // refuse instead of extracting under it.
+                    let info = rar5_service::service_info(&payload_tmp);
+                    if info.rr_percent.is_some() || info.rr_offset > 0 {
+                        return Err(bad(
+                            "SFX archive carries a recovery record that cannot be verified; refusing to extract",
+                        ));
+                    }
                     return Ok(());
                 }
                 let (repaired_tmp, repaired_file) = sibling_temp_file(exe)?;
@@ -19551,7 +19688,7 @@ fn protect_inner(
     if n == 0 {
         return Err(bad("cannot protect an empty archive"));
     }
-    let block_size: usize = if n <= 64 * 1024 { 512 } else if n <= 16 * 1024 * 1024 { 4096 } else { 16384 };
+    let block_size: usize = recovery_block_size(n) as usize;
     let num_blocks = (n as usize).div_ceil(block_size);
     let num_parity = ((num_blocks as u64 * percent as u64).div_ceil(100) as usize).max(1);
     // Parity in a temp file (random-access XOR), CRCs streamed.
@@ -19641,51 +19778,86 @@ fn read_exact_at(file: &mut File, pos: u64, buf: &mut [u8]) -> io::Result<()> {
     file.read_exact(buf)
 }
 
+/// Block size the recovery writer chooses for an original
+/// of `orig_len` bytes. A footer claiming any other size
+/// was not written by the writer, however well its lengths
+/// add up.
+fn recovery_block_size(orig_len: u64) -> u32 {
+    if orig_len <= 64 * 1024 {
+        512
+    } else if orig_len <= 16 * 1024 * 1024 {
+        4096
+    } else {
+        16384
+    }
+}
+
+/// Exact recovery-trailer geometry: percent, block size,
+/// block count, and parity count must agree with each
+/// other and with the total length, not merely stay under
+/// generous caps. A forged footer inside archive data must
+/// not read as a recovery record and strip real bytes.
+fn recovery_geometry_valid(info: &RecoveryInfo, total_len: u64) -> bool {
+    info.percent >= 1
+        && info.percent <= 1000
+        && info.orig_len > 0
+        && info.block_size == recovery_block_size(info.orig_len)
+        && info.num_blocks as u64
+            == info.orig_len.div_ceil(info.block_size as u64)
+        && info.num_parity as u64
+            == ((info.num_blocks as u64 * info.percent as u64).div_ceil(100)).max(1)
+        && info.orig_len.checked_add(info.trailer_len()) == Some(total_len)
+}
+
+fn recovery_info_from_footer(footer: &[u8; RECOVERY_FOOTER]) -> Option<RecoveryInfo> {
+    if &footer[..16] != RECOVERY_MAGIC || u32le(footer, 16) != 1 {
+        return None;
+    }
+    // Reserved footer bytes are written zero.
+    if footer[48..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some(RecoveryInfo {
+        percent: u32le(footer, 20),
+        orig_len: u64::from_le_bytes(footer[24..32].try_into().ok()?),
+        block_size: u32le(footer, 32),
+        num_blocks: u32le(footer, 36),
+        num_parity: u32le(footer, 40),
+        trailer_crc: u32le(footer, 44),
+    })
+}
+
 /// Recovery-record footer at the end of the first `len` bytes, if any.
-/// Sanity caps are generous (streaming makes RAM a non-issue) but keep
-/// a forged footer from claiming absurd block geometry.
 fn recovery_info_at(path: &Path, len: u64) -> Option<RecoveryInfo> {
     if len < RECOVERY_FOOTER as u64 {
         return None;
     }
     let mut f = File::open(path).ok()?;
+    recovery_info_in(&mut f, len)
+}
+
+fn recovery_info_in(file: &mut File, len: u64) -> Option<RecoveryInfo> {
+    if len < RECOVERY_FOOTER as u64 {
+        return None;
+    }
     let mut footer = [0u8; RECOVERY_FOOTER];
-    read_exact_at(&mut f, len - RECOVERY_FOOTER as u64, &mut footer).ok()?;
-    if &footer[..16] != RECOVERY_MAGIC || u32le(&footer, 16) != 1 {
-        return None;
-    }
-    let info = RecoveryInfo {
-        percent: u32le(&footer, 20),
-        orig_len: u64::from_le_bytes(footer[24..32].try_into().ok()?),
-        block_size: u32le(&footer, 32),
-        num_blocks: u32le(&footer, 36),
-        num_parity: u32le(&footer, 40),
-        trailer_crc: u32le(&footer, 44),
-    };
-    if info.percent == 0
-        || info.percent > 1000
-        || info.block_size == 0
-        || info.block_size > 16 * 1024 * 1024
-        || info.num_blocks == 0
-        || info.num_parity == 0
-        || info.num_parity as u64 > info.num_blocks as u64 * 10
-        || info.orig_len == 0
-        || info.orig_len.checked_add(info.trailer_len()) != Some(len)
-        || info.num_blocks as u64 != info.orig_len.div_ceil(info.block_size as u64)
-    {
-        return None;
-    }
-    Some(info)
+    read_exact_at(file, len - RECOVERY_FOOTER as u64, &mut footer).ok()?;
+    let info = recovery_info_from_footer(&footer)?;
+    recovery_geometry_valid(&info, len).then_some(info)
 }
 
 /// Original length if a signature trailer ends at `len`, else None.
 fn sign_orig_len_at(path: &Path, len: u64) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    sign_orig_len_in(&mut f, len)
+}
+
+fn sign_orig_len_in(file: &mut File, len: u64) -> Option<u64> {
     if len < SIGN_FOOTER as u64 {
         return None;
     }
-    let mut f = File::open(path).ok()?;
     let mut footer = [0u8; SIGN_FOOTER];
-    read_exact_at(&mut f, len - SIGN_FOOTER as u64, &mut footer).ok()?;
+    read_exact_at(file, len - SIGN_FOOTER as u64, &mut footer).ok()?;
     if &footer[..16] != SIGN_MAGIC {
         return None;
     }
@@ -19731,15 +19903,20 @@ fn trailer_layers(path: &Path) -> Vec<TrailerLayer> {
 /// made deep stacks read as a shorter archive to one caller
 /// and as signed/protected to another.
 fn trailer_layers_at(path: &Path, mut len: u64) -> Vec<TrailerLayer> {
+    // One open for the whole walk: a deep stack must not
+    // cost a fresh open and seek per layer.
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
     let mut layers = Vec::new();
     loop {
-        if let Some(orig) = sign_orig_len_at(path, len) {
+        if let Some(orig) = sign_orig_len_in(&mut file, len) {
             if orig >= len {
                 break;
             }
             layers.push(TrailerLayer::Sign(orig));
             len = orig;
-        } else if let Some(info) = recovery_info_at(path, len) {
+        } else if let Some(info) = recovery_info_in(&mut file, len) {
             if info.orig_len >= len {
                 break;
             }
@@ -19778,7 +19955,19 @@ fn zip_payload_offset_loose(path: &Path) -> Option<u64> {
         if &tail[i..i + 4] == b"PK\x05\x06" {
             let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as u64;
             let eocd_abs = tail_start + i as u64;
-            if eocd_abs + 22 + comment_len <= file_len {
+            // Single-disk markers and a count that can fit
+            // the declared directory: a forged end record in
+            // trailer or entry data must not derive a payload
+            // offset from geometry no writer produces.
+            let disk = u16::from_le_bytes([tail[i + 4], tail[i + 5]]);
+            let cd_disk = u16::from_le_bytes([tail[i + 6], tail[i + 7]]);
+            let entries_disk = u16::from_le_bytes([tail[i + 8], tail[i + 9]]);
+            let total = u16::from_le_bytes([tail[i + 10], tail[i + 11]]);
+            if disk == 0
+                && cd_disk == 0
+                && entries_disk == total
+                && eocd_abs + 22 + comment_len <= file_len
+            {
                 let cd_size =
                     u32::from_le_bytes(tail[i + 12..i + 16].try_into().ok()?) as u64;
                 let cd_off =
@@ -19788,11 +19977,44 @@ fn zip_payload_offset_loose(path: &Path) -> Option<u64> {
                         .checked_sub(cd_size)
                         .and_then(|n| n.checked_sub(cd_off))
                     {
-                        let mut sig = [0u8; 4];
-                        if read_exact_at(&mut f, offset + cd_off, &mut sig).is_ok()
-                            && &sig == b"PK\x01\x02"
-                        {
+                        if total == 0 && cd_size == 0 && cd_off == 0 {
                             return Some(offset);
+                        }
+                        if total > 0
+                            && cd_size >= 46
+                            && (total == 0xFFFF
+                                || total as u64 <= cd_size / 47 + 1)
+                        {
+                            // First central record, from the
+                            // tail buffer when it lies there.
+                            let cd_abs = offset + cd_off;
+                            let mut head = [0u8; 46];
+                            let head_ok = if cd_abs >= tail_start
+                                && (cd_abs - tail_start) as usize + 46 <= tail.len()
+                            {
+                                let at = (cd_abs - tail_start) as usize;
+                                head.copy_from_slice(&tail[at..at + 46]);
+                                true
+                            } else {
+                                read_exact_at(&mut f, cd_abs, &mut head).is_ok()
+                            };
+                            if head_ok && &head[..4] == b"PK\x01\x02" {
+                                let name_len = u16le(&head, 28) as u64;
+                                let extra_len = u16le(&head, 30) as u64;
+                                let entry_comment_len = u16le(&head, 32) as u64;
+                                let flags = u16le(&head, 8);
+                                let disk_start = u16le(&head, 34);
+                                if head[4] <= 63
+                                    && u16le(&head, 6) <= 63
+                                    && flags & 0xD780 == 0
+                                    && (disk_start == 0 || disk_start == 0xFFFF)
+                                    && name_len > 0
+                                    && 46 + name_len + extra_len + entry_comment_len
+                                        <= cd_size
+                                {
+                                    return Some(offset);
+                                }
+                            }
                         }
                     }
                 }
@@ -19805,51 +20027,36 @@ fn zip_payload_offset_loose(path: &Path) -> Option<u64> {
     }
 }
 
-fn sfx_payload_trailers(path: &Path) -> Vec<&'static str> {
+/// Payload offset and trailer layers after an SFX payload,
+/// outermost first, with payload-relative lengths. Each
+/// layer must satisfy the same exact geometry as a
+/// whole-file trailer; a forged footer in entry data is
+/// not a recovery record.
+fn sfx_payload_trailer_layers(path: &Path) -> Option<(u64, Vec<TrailerLayer>)> {
     let offset = zip_offset(path)
         .filter(|&o| o > 0)
         .or_else(|| zip_payload_offset_loose(path).filter(|&o| o > 0))
-        .or_else(|| rar_offset(path).filter(|&o| o > 0));
-    let Some(offset) = offset else {
-        return Vec::new();
-    };
-    let Ok(meta) = fs::metadata(path) else {
-        return Vec::new();
-    };
+        .or_else(|| rar_offset(path).filter(|&o| o > 0))?;
+    let meta = fs::metadata(path).ok()?;
     let mut len = meta.len();
-    let mut kinds = Vec::new();
+    let mut file = File::open(path).ok()?;
+    let mut layers = Vec::new();
     loop {
         if len < offset + SIGN_FOOTER as u64 {
             break;
         }
-        let Ok(mut f) = File::open(path) else { break };
         let mut footer = [0u8; RECOVERY_FOOTER];
-        if read_exact_at(&mut f, len - RECOVERY_FOOTER as u64, &mut footer).is_err() {
-            break;
-        }
-        if &footer[..16] == RECOVERY_MAGIC && u32le(&footer, 16) == 1 {
-            let info = RecoveryInfo {
-                percent: u32le(&footer, 20),
-                orig_len: u64::from_le_bytes(footer[24..32].try_into().unwrap()),
-                block_size: u32le(&footer, 32),
-                num_blocks: u32le(&footer, 36),
-                num_parity: u32le(&footer, 40),
-                trailer_crc: u32le(&footer, 44),
-            };
-            if info.orig_len > 0
-                && info
-                    .orig_len
-                    .checked_add(info.trailer_len())
-                    .and_then(|n| n.checked_add(offset))
-                    == Some(len)
-            {
-                kinds.push("recovery");
-                len = offset + info.orig_len;
-                continue;
+        if read_exact_at(&mut file, len - RECOVERY_FOOTER as u64, &mut footer).is_ok() {
+            if let Some(info) = recovery_info_from_footer(&footer) {
+                if recovery_geometry_valid(&info, len - offset) {
+                    layers.push(TrailerLayer::Recovery(info));
+                    len = offset + info.orig_len;
+                    continue;
+                }
             }
         }
         let mut sign_footer = [0u8; SIGN_FOOTER];
-        if read_exact_at(&mut f, len - SIGN_FOOTER as u64, &mut sign_footer).is_err() {
+        if read_exact_at(&mut file, len - SIGN_FOOTER as u64, &mut sign_footer).is_err() {
             break;
         }
         if &sign_footer[..16] == SIGN_MAGIC {
@@ -19860,14 +20067,27 @@ fn sfx_payload_trailers(path: &Path) -> Vec<&'static str> {
                     .and_then(|n| n.checked_add(offset))
                     == Some(len)
             {
-                kinds.push("signature");
+                layers.push(TrailerLayer::Sign(orig));
                 len = offset + orig;
                 continue;
             }
         }
         break;
     }
-    kinds
+    Some((offset, layers))
+}
+
+fn sfx_payload_trailers(path: &Path) -> Vec<&'static str> {
+    match sfx_payload_trailer_layers(path) {
+        Some((_, layers)) => layers
+            .iter()
+            .map(|layer| match layer {
+                TrailerLayer::Sign(_) => "signature",
+                TrailerLayer::Recovery(_) => "recovery",
+            })
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 fn has_sign_trailer(path: &Path) -> bool {
@@ -24150,6 +24370,18 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     ensure_not_sfx(path, "sign")?;
     ensure_single_for_trailer(path, "sign")?;
     ensure_unlocked(path)?;
+    // A signature vouches for an archive, so the archive
+    // must parse as one first: a ZIP signature followed by
+    // garbage, or a forged end record, is refused instead
+    // of being signed into apparent authenticity. Existing
+    // trailers are stripped by the effective-length walk
+    // inside the central-directory parse.
+    zip_cd_records(path).map_err(|e| {
+        bad_archive(format!(
+            "refusing to sign {}: not a readable ZIP archive ({e})",
+            path.display()
+        ))
+    })?;
     let file_len = fs::metadata(path)?.len();
     // Re-signing replaces only an outermost signature. A
     // signature under a recovery record cannot be replaced
@@ -25722,6 +25954,13 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     } else {
         archive
     };
+    // Every update route rebuilds the payload at offset 0,
+    // so an SFX archive (renamed across formats included)
+    // refuses here instead of losing its stub on whichever
+    // route its name and payload happen to select.
+    if archive.is_file() {
+        ensure_not_sfx(archive, "update")?;
+    }
     let updated = if archive.is_file()
         && matches!(detect(archive), Ok(Format::Rar))
         && (is_volume_set(archive)
@@ -25803,11 +26042,10 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     }
     // Updating an SFX payload in place would rebuild it at
     // offset 0 and silently strip the stub. An explicit
-    // -af<format> recreate below is the deliberate exception:
-    // it replaces the whole file with a fresh archive.
-    if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
-        ensure_not_sfx(archive, "update")?;
-    }
+    // -af<format> does not change that: update with a format
+    // override onto a renamed SFX archive would destroy the
+    // stub and every existing entry instead of updating.
+    ensure_not_sfx(archive, "update")?;
     ensure_unlocked(archive)?;
     if is_volume_set(archive) {
         return Err(bad("cannot update a volume set in place; reassemble it first"));
@@ -29257,53 +29495,67 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
             false,
         )?;
     }
-    // Stub (and its icon replacement) first: if that fails, the
-    // source archive's comment has not been touched yet.
-    let (stub, stub_tmp) = sfx_stub_source(format, Some(archive))?;
-    if let Err(e) = apply_sfx_options(archive) {
+    // Stage the payload and apply the script there: every
+    // failure before the finished SFX is installed (script
+    // merge, stub choice, icon replacement, assembly,
+    // verification, replacing an existing output under -y)
+    // leaves the source archive and any existing output
+    // byte-identical instead of half-applying the script
+    // to the source and then failing.
+    let (staged, staged_file) = staged_edit_file(archive)?;
+    let result = (|| -> io::Result<()> {
+        {
+            let mut writer = io::BufWriter::new(staged_file);
+            copy_cancel(&mut File::open(archive)?, &mut writer)?;
+            writer.flush()?;
+        }
+        apply_sfx_options(&staged)?;
+        let (stub, stub_tmp) = sfx_stub_source(format, Some(&staged))?;
+        let payload_len = match format {
+            Format::Zip => {
+                effective_zip_len(&staged, fs::metadata(&staged)?.len())
+            }
+            _ => fs::metadata(&staged)?.len(),
+        };
+        let (tmp, tmp_file) = sibling_temp_file(&out)?;
+        let assembled = (|| -> io::Result<()> {
+            let mut f = io::BufWriter::new(tmp_file);
+            copy_cancel(&mut File::open(&stub)?, &mut f)?;
+            copy_file_prefix(&staged, payload_len, &mut f)?;
+            f.flush()
+        })();
         if let Some(t) = &stub_tmp {
             let _ = fs::remove_file(t);
         }
-        return Err(e);
-    }
-    let payload_len = match format {
-        Format::Zip => effective_zip_len(archive, fs::metadata(archive)?.len()),
-        _ => fs::metadata(archive)?.len(),
-    };
-    let (tmp, tmp_file) = sibling_temp_file(&out)?;
-    let result = (|| -> io::Result<()> {
-        let mut f = io::BufWriter::new(tmp_file);
-        copy_cancel(&mut File::open(&stub)?, &mut f)?;
-        copy_file_prefix(archive, payload_len, &mut f)?;
-        f.flush()
+        if let Err(e) = assembled {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+        }
+        // Verify the SFX payload parses before installing it
+        // or deleting the source.
+        if !verify_sfx_payload(&tmp, format) {
+            let _ = fs::remove_file(&tmp);
+            return Err(bad("SFX conversion failed verification; source kept"));
+        }
+        rename_preserving_mode(&tmp, &out)?;
+        // The rename helper gives a brand-new target the
+        // default file mode, which would undo the executable
+        // bit set on the staging file: an SFX must stay
+        // executable on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
+        }
+        fs::remove_file(archive)
     })();
-    if let Some(t) = &stub_tmp {
-        let _ = fs::remove_file(t);
-    }
-    if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-    }
-    // Verify the SFX payload parses before deleting the source.
-    if !verify_sfx_payload(&tmp, format) {
-        let _ = fs::remove_file(&tmp);
-        return Err(bad("SFX conversion failed verification; source kept"));
-    }
-    rename_preserving_mode(&tmp, &out)?;
-    // The rename helper gives a brand-new target the default
-    // file mode, which would undo the executable bit set on
-    // the staging file: an SFX must stay executable on Unix.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
-    }
-    fs::remove_file(archive)?;
+    let _ = fs::remove_file(&staged);
+    result?;
     println!("converted {} -> {}", archive.display(), out.display());
     Ok(out)
 }
@@ -30867,26 +31119,15 @@ fn rv_cmd_spec(path: &Path, spec: &str) -> io::Result<()> {
     rv_cmd(path, rv_count(spec, volumes)?)
 }
 
-/// Existing recovery volumes that belong to this set, in
-/// either format: the sequential tail of a previous larger
-/// rv, or the other format's files for the same volumes.
-/// Only validated files count: a file must parse strictly
-/// (filename index included) and describe exactly these
-/// volumes (names, sizes, and CRCs). Garbage or another
-/// set's recovery volumes are neither blocking nor deleted.
-fn existing_rev_files(
-    dir: &Path,
-    stem: &str,
-    volumes: &[PathBuf],
-    sizes: &[u64],
-    rar_format: bool,
-) -> Vec<PathBuf> {
+/// Existing recovery volumes in this set's format and stem
+/// namespace: the sequential tail of a previous larger rv,
+/// including one written for a different volume count or
+/// volume naming. Only validated files count: a file must
+/// parse strictly, filename index included. Garbage, the
+/// other format's files, and a longer stem's files are
+/// neither blocking nor deleted.
+fn existing_rev_files(dir: &Path, stem: &str, rar_format: bool) -> Vec<PathBuf> {
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
-    let volume_names: Vec<String> = volumes
-        .iter()
-        .map(|v| v.file_name().unwrap_or_default().to_string_lossy().into_owned())
-        .collect();
-    let mut vol_crcs: Option<Vec<u32>> = None;
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(&scan) {
         for e in rd.flatten() {
@@ -30904,33 +31145,29 @@ fn existing_rev_files(
             if !rar_rev && !rustar_rev {
                 continue;
             }
-            let _ = rar_format;
-            let mut actual_crcs = |vol_crcs: &mut Option<Vec<u32>>| -> Option<Vec<u32>> {
-                if vol_crcs.is_none() {
-                    *vol_crcs = volumes
-                        .iter()
-                        .map(|v| file_crc32(v).ok())
-                        .collect::<Option<Vec<_>>>();
-                }
-                vol_crcs.clone()
-            };
-            // A previous set for this stem and volume count is
-            // stale once the volumes change size or content:
-            // relevance is the set identity, not byte equality
-            // with the current volumes, or a resized set leaves
-            // its sequential tail behind to mix with new parity.
-            let _ = &mut actual_crcs;
-            // The other format's recovery files for the same
-            // stem belong to a different set and neither block
-            // nor get cleaned up here.
+            // Recovery files for one stem share one filename
+            // namespace per format, so a validated file in
+            // this format for this stem is the previous set
+            // whatever volume count or volume names it
+            // records: when the set changes shape (a volume
+            // added or renamed) and fewer recovery volumes
+            // are written, its sequential tail must be
+            // cleaned up with the rest, not left to mix with
+            // the new parity at reconstruction time. The
+            // other format's files belong to a different set
+            // and neither block nor get cleaned up here. A
+            // sequential name may belong to a longer stem
+            // (vol2.rev for stem vol2), so the recorded
+            // volume names must carry this stem.
             let relevant = if rar_rev {
-                rar_format
-                    && rev_rar5::rev_file_info(&e.path())
-                        .is_some_and(|(rev_sizes, _)| rev_sizes.len() == sizes.len())
+                rar_format && rev_rar5::rev_file_info(&e.path()).is_some()
             } else {
                 !rar_format
-                    && parse_rev_file(&e.path())
-                        .is_some_and(|info| info.names == volume_names)
+                    && parse_rev_file(&e.path()).is_some_and(|info| {
+                        info.names.first().is_some_and(|n| {
+                            archive_stem(n).eq_ignore_ascii_case(stem)
+                        })
+                    })
             };
             if relevant {
                 out.push(e.path());
@@ -30973,7 +31210,7 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     // set left a stale sequential tail that rc then mixed
     // with the new parity, and the other format's files for
     // the same volumes resurfaced the same way.
-    let existing_revs = existing_rev_files(&dir, &stem, &volumes, &sizes, rar_format);
+    let existing_revs = existing_rev_files(&dir, &stem, rar_format);
     if !force() {
         if let Some(existing) = existing_revs.first() {
             return Err(bad(&format!(
@@ -31156,15 +31393,133 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         } else {
             base.to_string()
         }
-    } else {
+    } else if [
+        ".rar", ".exe", ".zip", ".7z", ".tar", ".tgz", ".tbz2", ".txz",
+        ".tzst", ".jar", ".epub", ".docx", ".apk",
+    ]
+    .iter()
+    .any(|ext| lower_name.ends_with(ext))
+        || is_old_volume_part(&file_name)
+        || parse_volume_name(&file_name).is_some()
+        || lower_name.rsplit_once(".z").is_some_and(|(_, d)| {
+            d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
         archive_stem(&file_name)
+    } else {
+        // A bare stem name, dots included: it carries no
+        // format signal of its own.
+        file_name.clone()
+    };
+    // A bare stem invocation must not default to the RAR
+    // recovery format: a stale RAR recovery volume beside a
+    // ZIP set would hijack the reconstruction. With both
+    // formats' recovery files present, the surviving
+    // volumes decide; when they cannot, the set is
+    // ambiguous and refuses instead of guessing.
+    let bare_stem = file_name.eq_ignore_ascii_case(&stem)
+        && !lower_name.ends_with(".rev");
+    let bare_rar = if bare_stem {
+        let stem_l = stem.to_lowercase();
+        let mut rar_rev = false;
+        let mut rustar_rev = false;
+        let mut rar_volumes = false;
+        let mut other_volumes = false;
+        for (fname, p) in sibling_entries(path) {
+            let lower = fname.to_lowercase();
+            if lower
+                .strip_prefix(&format!("{stem_l}.part"))
+                .and_then(|rest| rest.strip_suffix(".rev"))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            {
+                rar_rev = true;
+            } else if lower
+                .strip_prefix(&stem_l)
+                .and_then(|rest| rest.strip_suffix(".rev"))
+                .is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()))
+            {
+                // stem2.rev may belong to stem2; a validated
+                // file for another stem is not this set's.
+                let belongs = parse_rev_file(&p).is_none_or(|info| {
+                    info.names.first().is_some_and(|n| {
+                        archive_stem(n).eq_ignore_ascii_case(&stem)
+                    })
+                });
+                if belongs {
+                    rustar_rev = true;
+                }
+            } else if lower == format!("{stem_l}.rar")
+                || lower == format!("{stem_l}.exe")
+                || lower
+                    .strip_prefix(&format!("{stem_l}.part"))
+                    .is_some_and(|rest| {
+                        rest.strip_suffix(".rar")
+                            .or_else(|| rest.strip_suffix(".exe"))
+                            .is_some_and(|d| {
+                                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
+                || lower
+                    .strip_prefix(&format!("{stem_l}.r"))
+                    .is_some_and(|d| {
+                        d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
+                    })
+                || lower
+                    .strip_prefix(&format!("{stem_l}.rar."))
+                    .is_some_and(|d| {
+                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                    })
+            {
+                rar_volumes = true;
+            } else if lower == format!("{stem_l}.zip")
+                || lower == format!("{stem_l}.7z")
+                || lower == format!("{stem_l}.tar")
+                || lower
+                    .strip_prefix(&format!("{stem_l}.zip."))
+                    .is_some_and(|d| {
+                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                    })
+                || lower
+                    .strip_prefix(&format!("{stem_l}.part"))
+                    .is_some_and(|rest| {
+                        [".zip", ".7z", ".tar"].iter().any(|ext| {
+                            rest.strip_suffix(ext).is_some_and(|d| {
+                                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        })
+                    })
+                || lower
+                    .strip_prefix(&format!("{stem_l}.z"))
+                    .is_some_and(|d| {
+                        d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
+                    })
+            {
+                other_volumes = true;
+            }
+        }
+        if rar_rev && rustar_rev {
+            match (rar_volumes, other_volumes) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => {
+                    return Err(bad(&format!(
+                        "ambiguous recovery volumes for {stem}: both RAR and non-RAR recovery files are present and the surviving volumes do not decide between them; invoke rc with a volume name instead of the bare stem"
+                    )));
+                }
+            }
+        } else {
+            rar_rev
+        }
+    } else {
+        false
     };
     // RAR5-compatible .rev files first (stem.partN.rev), but
     // only when the invoked name is a RAR set: a stale RAR
     // recovery volume beside a ZIP set must not hijack its
     // reconstruction, and invoking rc on a RUSTAR .rev file
     // means that format.
-    let rar_invoked = lower_name.ends_with(".rar")
+    let rar_invoked = bare_rar
+        || lower_name.ends_with(".rar")
         || lower_name.ends_with(".exe")
         || is_old_volume_part(&file_name)
         || (lower_name.ends_with(".rev")
@@ -31173,8 +31528,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
             suffix.eq_ignore_ascii_case(".rar")
                 || suffix.eq_ignore_ascii_case(".exe")
                 || base.to_lowercase().ends_with(".rar")
-        })
-        || !file_name.contains('.');
+        });
     if rar_invoked {
         if let Some(result) = rev_rar5::try_rc(&dir, &stem, Some(&file_name)) {
             return result;
@@ -31319,14 +31673,27 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
             })
             .count()
     };
-    let mut scored: Vec<(usize, Vec<RevInfo>)> =
-        groups.into_iter().map(|g| (matching(&g), g)).collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    if scored.len() > 1 && scored[0].0 == scored[1].0 {
+    // A complete recovery set (every recorded index
+    // present) outranks a fragment at the same survivor
+    // match: a stale tail left by a replaced set is exactly
+    // such a fragment, its first indexes overwritten by
+    // the newer set.
+    let mut scored: Vec<(usize, bool, Vec<RevInfo>)> = groups
+        .into_iter()
+        .map(|g| {
+            let complete =
+                (0..g[0].count).all(|i| g.iter().any(|r| r.index == i));
+            (matching(&g), complete, g)
+        })
+        .collect();
+    scored.sort_by_key(|(score, complete, _)| std::cmp::Reverse((*score, *complete)));
+    if scored.len() > 1 && scored[0].0 == scored[1].0 && scored[0].1 == scored[1].1 {
         let names: Vec<String> = scored
             .iter()
-            .take_while(|(score, _)| *score == scored[0].0)
-            .flat_map(|(_, g)| {
+            .take_while(|(score, complete, _)| {
+                *score == scored[0].0 && *complete == scored[0].1
+            })
+            .flat_map(|(_, _, g)| {
                 g.iter().map(|r| r.parity_path.display().to_string())
             })
             .collect();
@@ -31334,13 +31701,15 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
             "ambiguous recovery volumes for {stem}: {} sets match {} surviving volume(s) equally ({}); remove the set that does not belong",
             scored
                 .iter()
-                .take_while(|(score, _)| *score == scored[0].0)
+                .take_while(|(score, complete, _)| {
+                    *score == scored[0].0 && *complete == scored[0].1
+                })
                 .count(),
             scored[0].0,
             names.join(", ")
         )));
     }
-    let mut revs = scored.into_iter().next().unwrap().1;
+    let mut revs = scored.into_iter().next().unwrap().2;
     revs.sort_by_key(|r| r.index);
     // Duplicate indexes must be byte-identical copies; two
     // different parities for one index are ambiguous.
@@ -31364,6 +31733,41 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         first.padded,
         first.vol_crcs.clone(),
     );
+    // A plain first-volume name beside the recorded later
+    // volumes is a second candidate for volume one: the
+    // recorded set and the plain file cannot both head it,
+    // so refuse instead of rebuilding beside the duplicate.
+    if names.len() > 1 {
+        let plain_exts: &[&str] = if names.iter().any(|n| {
+            let lower = n.to_lowercase();
+            lower.contains(".zip") || lower.rsplit_once(".z").is_some_and(|(_, d)| {
+                d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
+            })
+        }) {
+            &["zip"]
+        } else if names.iter().any(|n| {
+            let lower = n.to_lowercase();
+            lower.contains(".rar") || lower.ends_with(".exe")
+        }) {
+            &["rar", "exe"]
+        } else if names.iter().any(|n| n.to_lowercase().contains(".7z")) {
+            &["7z"]
+        } else if names.iter().any(|n| n.to_lowercase().contains(".tar")) {
+            &["tar"]
+        } else {
+            &[]
+        };
+        for ext in plain_exts {
+            let plain = format!("{stem}.{ext}");
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&plain))
+                && dir.join(&plain).is_file()
+            {
+                return Err(bad(&format!(
+                    "duplicate first volume for {stem} (plain {plain} beside the recorded volume set); refusing to guess which heads the set"
+                )));
+            }
+        }
+    }
     // Present volumes are streamed chunk-wise; only paths are kept.
     // A volume with the wrong size, or a CRC mismatch when volcrc is
     // recorded, counts as damaged: it is excluded from the parity
@@ -36943,6 +37347,270 @@ mod tests {
         env::remove_var("RUSTAR_SFX_TITLE");
         assert!(refused.is_err());
         assert_eq!(fs::read(&zip3).unwrap(), zip3_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfx_script_recovery_trailer_safety() {
+        let dir = unique_temp_dir("rustrar-sfx-rec").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        fs::write(&b, vec![b'B'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        let b_in = b.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_RR", "RUSTAR_SFX", "RUSTAR_HP", "RUSTAR_LOCK", "RUSTAR_QO",
+            "RUSTAR_AF", "RUSTAR_FORCE", "RUSTAR_CLI_ADD", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_AS", "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT",
+            "RUSTAR_SFX_LICENSE", "RUSTAR_SFX_OVERWRITE", "RUSTAR_SFX_SHORTCUTS",
+            "RUSTAR_SFX_ICON", "RUSTAR_SFX_CLEAR", "RUSTAR_SFX_FORMAT",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+
+        // Script generation refuses content that breaks out
+        // of a brace block or swallows following commands,
+        // in either stub's reading of the script.
+        env::set_var(
+            "RUSTAR_SFX_LICENSE",
+            "terms } more\nSilent=1\nSetup=evil.exe",
+        );
+        assert!(sfx_script_preflight(true, None, None, false).is_err());
+        assert!(sfx_script_preflight(false, None, None, false).is_err());
+        env::remove_var("RUSTAR_SFX_LICENSE");
+        env::set_var("RUSTAR_SFX_TEXT", "{hello\nSilent=1");
+        assert!(sfx_script_preflight(true, None, None, false).is_err());
+        env::set_var("RUSTAR_SFX_TEXT", "hello {world");
+        assert!(sfx_script_preflight(false, None, None, false).is_err());
+        env::remove_var("RUSTAR_SFX_TEXT");
+        env::set_var("RUSTAR_SFX_OVERWRITE", "overwrite\nSilent=1");
+        assert!(sfx_script_preflight(true, None, None, false).is_err());
+        env::remove_var("RUSTAR_SFX_OVERWRITE");
+
+        // Add/update onto a renamed cross-format SFX archive
+        // refuses and leaves it byte-identical, plain and
+        // under an explicit format override.
+        let plain_zip = dir.join("plain.zip");
+        create_archive(&plain_zip, &[a_in.clone()]).unwrap();
+        let renamed_rar = dir.join("renamed.rar");
+        let mut bytes = b"MZ-stub-padding".to_vec();
+        bytes.extend_from_slice(&fs::read(&plain_zip).unwrap());
+        fs::write(&renamed_rar, &bytes).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        assert!(create_archive_inner(&renamed_rar, &[b_in.clone()]).is_err());
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert_eq!(fs::read(&renamed_rar).unwrap(), bytes);
+        env::set_var("RUSTAR_AF", "rar");
+        assert!(update_archive(&renamed_rar, &[b_in.clone()], false).is_err());
+        env::remove_var("RUSTAR_AF");
+        assert_eq!(fs::read(&renamed_rar).unwrap(), bytes);
+        let plain_rar = dir.join("plain.rar");
+        create_archive(&plain_rar, &[a_in.clone()]).unwrap();
+        let renamed_zip = dir.join("renamed.zip");
+        let mut bytes = b"MZ-stub-padding".to_vec();
+        bytes.extend_from_slice(&fs::read(&plain_rar).unwrap());
+        fs::write(&renamed_zip, &bytes).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        assert!(create_archive_inner(&renamed_zip, &[b_in.clone()]).is_err());
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert_eq!(fs::read(&renamed_zip).unwrap(), bytes);
+        env::set_var("RUSTAR_AF", "zip");
+        assert!(update_archive(&renamed_zip, &[b_in.clone()], false).is_err());
+        env::remove_var("RUSTAR_AF");
+        assert_eq!(fs::read(&renamed_zip).unwrap(), bytes);
+
+        // Duplicate plain first volumes beside part2 refuse
+        // in rv and rc instead of picking one silently.
+        fs::write(dir.join("dup.rar"), vec![b'D'; 100]).unwrap();
+        fs::write(dir.join("dup.exe"), vec![b'E'; 100]).unwrap();
+        fs::write(dir.join("dup.part2.rar"), vec![b'F'; 80]).unwrap();
+        assert!(rv_cmd(&dir.join("dup.rar"), 1).is_err());
+        assert!(rv_cmd(&dir.join("dup.part2.rar"), 1).is_err());
+        fs::write(dir.join("rcdup.part1.rar"), vec![b'G'; 110]).unwrap();
+        fs::write(dir.join("rcdup.part2.rar"), vec![b'H'; 90]).unwrap();
+        rv_cmd(&dir.join("rcdup.part1.rar"), 1).unwrap();
+        fs::remove_file(dir.join("rcdup.part1.rar")).unwrap();
+        fs::write(dir.join("rcdup.rar"), vec![b'G'; 110]).unwrap();
+        fs::write(dir.join("rcdup.exe"), vec![b'G'; 110]).unwrap();
+        assert!(rc_cmd(&dir.join("rcdup.part2.rar")).is_err());
+        assert!(!dir.join("rcdup.part1.rar").exists());
+        fs::write(dir.join("zipdup.zip"), vec![b'I'; 100]).unwrap();
+        fs::write(dir.join("zipdup.part2.zip"), vec![b'J'; 80]).unwrap();
+        assert!(rv_cmd(&dir.join("zipdup.zip"), 1).is_err());
+
+        // A replaced recovery set leaves no stale tail when
+        // the volume count or the volume naming changed.
+        fs::write(dir.join("tail.part1.rar"), vec![b'K'; 120]).unwrap();
+        fs::write(dir.join("tail.part2.rar"), vec![b'L'; 100]).unwrap();
+        rv_cmd(&dir.join("tail.part1.rar"), 2).unwrap();
+        fs::write(dir.join("tail.part3.rar"), vec![b'M'; 90]).unwrap();
+        env::set_var("RUSTAR_FORCE", "1");
+        let forced = rv_cmd(&dir.join("tail.part1.rar"), 1);
+        env::remove_var("RUSTAR_FORCE");
+        forced.unwrap();
+        assert!(dir.join("tail.part1.rev").is_file());
+        assert!(!dir.join("tail.part2.rev").exists());
+        fs::write(dir.join("names.zip.001"), vec![b'N'; 110]).unwrap();
+        fs::write(dir.join("names.zip.002"), vec![b'O'; 95]).unwrap();
+        rv_cmd(&dir.join("names.zip.001"), 2).unwrap();
+        fs::rename(dir.join("names.zip.001"), dir.join("names.part1.zip")).unwrap();
+        fs::rename(dir.join("names.zip.002"), dir.join("names.part2.zip")).unwrap();
+        env::set_var("RUSTAR_FORCE", "1");
+        let forced = rv_cmd(&dir.join("names.part1.zip"), 1);
+        env::remove_var("RUSTAR_FORCE");
+        forced.unwrap();
+        assert!(dir.join("names.rev").is_file());
+        assert!(!dir.join("names2.rev").exists());
+        // A stale tail already on disk does not make rc
+        // ambiguous when the current set is complete.
+        fs::write(dir.join("stale.part1.rar"), vec![b'P'; 120]).unwrap();
+        fs::write(dir.join("stale.part2.rar"), vec![b'Q'; 100]).unwrap();
+        rv_cmd(&dir.join("stale.part1.rar"), 2).unwrap();
+        let stale_tail = fs::read(dir.join("stale.part2.rev")).unwrap();
+        fs::write(dir.join("stale.part3.rar"), vec![b'R'; 90]).unwrap();
+        env::set_var("RUSTAR_FORCE", "1");
+        let forced = rv_cmd(&dir.join("stale.part1.rar"), 1);
+        env::remove_var("RUSTAR_FORCE");
+        forced.unwrap();
+        fs::write(dir.join("stale.part2.rev"), &stale_tail).unwrap();
+        fs::remove_file(dir.join("stale.part3.rar")).unwrap();
+        rc_cmd(&dir.join("stale.part1.rar")).unwrap();
+        assert_eq!(fs::read(dir.join("stale.part3.rar")).unwrap(), vec![b'R'; 90]);
+
+        // Bare-stem rc follows the surviving volumes, not a
+        // stale other-format recovery file, and refuses when
+        // nothing decides between the formats.
+        fs::write(dir.join("mix.zip.001"), vec![b'S'; 105]).unwrap();
+        fs::write(dir.join("mix.zip.002"), vec![b'T'; 85]).unwrap();
+        rv_cmd(&dir.join("mix.zip.001"), 1).unwrap();
+        let other = unique_temp_dir("rustrar-bare-stem").unwrap();
+        fs::write(other.join("mix.part1.rar"), vec![b'U'; 105]).unwrap();
+        fs::write(other.join("mix.part2.rar"), vec![b'V'; 85]).unwrap();
+        rv_cmd(&other.join("mix.part1.rar"), 1).unwrap();
+        fs::copy(other.join("mix.part1.rev"), dir.join("mix.part1.rev")).unwrap();
+        fs::remove_file(dir.join("mix.zip.002")).unwrap();
+        rc_cmd(&dir.join("mix")).unwrap();
+        assert_eq!(fs::read(dir.join("mix.zip.002")).unwrap(), vec![b'T'; 85]);
+        assert!(!dir.join("mix.part1.rar").exists());
+        fs::write(dir.join("amb.zip.001"), vec![b'W'; 105]).unwrap();
+        fs::write(dir.join("amb.zip.002"), vec![b'X'; 85]).unwrap();
+        rv_cmd(&dir.join("amb.zip.001"), 1).unwrap();
+        fs::write(other.join("amb.part1.rar"), vec![b'Y'; 105]).unwrap();
+        fs::write(other.join("amb.part2.rar"), vec![b'Z'; 85]).unwrap();
+        rv_cmd(&other.join("amb.part1.rar"), 1).unwrap();
+        fs::copy(other.join("amb.part1.rev"), dir.join("amb.part1.rev")).unwrap();
+        fs::remove_file(dir.join("amb.zip.001")).unwrap();
+        fs::remove_file(dir.join("amb.zip.002")).unwrap();
+        let err = rc_cmd(&dir.join("amb")).unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+        let _ = fs::remove_dir_all(&other);
+
+        // Payload trailer recovery is verified before the
+        // stub extracts, for RAR and ZIP payloads alike.
+        let trailer_rar = dir.join("trailer.rar");
+        create_archive(&trailer_rar, &[a_in.clone()]).unwrap();
+        protect_trailer(&trailer_rar, 10).unwrap();
+        let exe = dir.join("trailer.exe");
+        let mut exe_bytes = b"MZ-stub-padding".to_vec();
+        let offset = exe_bytes.len();
+        exe_bytes.extend_from_slice(&fs::read(&trailer_rar).unwrap());
+        fs::write(&exe, &exe_bytes).unwrap();
+        verify_sfx_recovery(&exe).unwrap();
+        let mut damaged = exe_bytes.clone();
+        damaged[offset + 120] ^= 0xff;
+        fs::write(&exe, &damaged).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err());
+        let trailer_zip = dir.join("trailer.zip");
+        create_archive(&trailer_zip, &[a_in.clone()]).unwrap();
+        protect(&trailer_zip, 10).unwrap();
+        let mut exe_bytes = b"MZ-stub-padding".to_vec();
+        let offset = exe_bytes.len();
+        exe_bytes.extend_from_slice(&fs::read(&trailer_zip).unwrap());
+        fs::write(&exe, &exe_bytes).unwrap();
+        verify_sfx_recovery(&exe).unwrap();
+        let mut damaged = exe_bytes.clone();
+        damaged[offset + 40] ^= 0xff;
+        fs::write(&exe, &damaged).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err());
+
+        // Signing refuses garbage and truncated ZIP data.
+        let garbage = dir.join("garbage.zip");
+        let mut garbage_bytes = b"PK\x03\x04".to_vec();
+        garbage_bytes.extend_from_slice(&[0x5a; 200]);
+        fs::write(&garbage, &garbage_bytes).unwrap();
+        set_password(Some("pw".to_string()));
+        assert!(sign_archive(&garbage).is_err());
+        assert_eq!(fs::read(&garbage).unwrap(), garbage_bytes);
+        let truncated = dir.join("truncated.zip");
+        let zip_bytes = fs::read(&plain_zip).unwrap();
+        fs::write(&truncated, &zip_bytes[..zip_bytes.len() / 2]).unwrap();
+        assert!(sign_archive(&truncated).is_err());
+        set_password(None);
+
+        // SFX conversion under -y is atomic: a failure to
+        // install over the existing output leaves the source
+        // archive and the output untouched.
+        let conv = dir.join("conv.zip");
+        create_archive(&conv, &[a_in.clone()]).unwrap();
+        let conv_bytes = fs::read(&conv).unwrap();
+        fs::create_dir(dir.join("conv.exe")).unwrap();
+        env::set_var("RUSTAR_FORCE", "1");
+        env::set_var("RUSTAR_SFX_TITLE", "App");
+        assert!(convert_to_sfx(&conv).is_err());
+        env::remove_var("RUSTAR_SFX_TITLE");
+        assert_eq!(fs::read(&conv).unwrap(), conv_bytes);
+        assert!(dir.join("conv.exe").is_dir());
+        // Creating straight to an .exe target that cannot be
+        // installed leaves no payload sibling behind.
+        fs::create_dir(dir.join("target.exe")).unwrap();
+        env::set_var("RUSTAR_SFX", "1");
+        assert!(create_archive(&dir.join("target.exe"), &[a_in.clone()]).is_err());
+        env::remove_var("RUSTAR_SFX");
+        env::remove_var("RUSTAR_FORCE");
+        assert!(!dir.join("target.rar").exists());
+        assert!(dir.join("target.exe").is_dir());
+
+        // Forged recovery geometry is not a recovery record,
+        // whole-file or after an SFX payload.
+        let forged = dir.join("forged.zip");
+        create_archive(&forged, &[a_in.clone()]).unwrap();
+        let orig_len = fs::metadata(&forged).unwrap().len();
+        let num_blocks = orig_len.div_ceil(512) as u32;
+        let mut forged_bytes = fs::read(&forged).unwrap();
+        forged_bytes.extend_from_slice(&vec![0u8; 2 * 512 + num_blocks as usize * 4]);
+        let mut footer = [0u8; RECOVERY_FOOTER];
+        footer[..16].copy_from_slice(RECOVERY_MAGIC);
+        footer[16..20].copy_from_slice(&1u32.to_le_bytes());
+        footer[20..24].copy_from_slice(&5u32.to_le_bytes());
+        footer[24..32].copy_from_slice(&orig_len.to_le_bytes());
+        footer[32..36].copy_from_slice(&512u32.to_le_bytes());
+        footer[36..40].copy_from_slice(&num_blocks.to_le_bytes());
+        // Five percent of these blocks is one parity block,
+        // not two: the geometry does not agree.
+        footer[40..44].copy_from_slice(&2u32.to_le_bytes());
+        forged_bytes.extend_from_slice(&footer);
+        fs::write(&forged, &forged_bytes).unwrap();
+        assert!(trailer_layers(&forged).is_empty());
+        let mut exe_bytes = b"MZ-stub-padding".to_vec();
+        exe_bytes.extend_from_slice(&forged_bytes);
+        fs::write(&exe, &exe_bytes).unwrap();
+        assert!(sfx_payload_trailers(&exe).is_empty());
+
+        // A tail full of forged ZIP64 locator and end-record
+        // signatures parses as no archive, in one pass.
+        let mut tail = Vec::new();
+        for _ in 0..2000 {
+            tail.extend_from_slice(b"PK\x06\x07");
+            tail.extend_from_slice(&[0u8; 16]);
+            tail.extend_from_slice(b"PK\x05\x06");
+            tail.extend_from_slice(&[0u8; 18]);
+        }
+        let forged_tail = dir.join("tail.zip");
+        fs::write(&forged_tail, &tail).unwrap();
+        assert!(parse_zip_eocd(&forged_tail).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
