@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.37-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.38-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.37 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.38 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.37-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.37/RustRAR-10.8.37-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.37-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.37/RustRAR-10.8.37-Portable.zip) |
-| **Source** | [RustRAR-10.8.37-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.37/RustRAR-10.8.37-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.38-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.38/RustRAR-10.8.38-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.38-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.38/RustRAR-10.8.38-Portable.zip) |
+| **Source** | [RustRAR-10.8.38-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.38/RustRAR-10.8.38-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -71,25 +71,27 @@ the file-associations component. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
 
-## What's new in 10.8.36
+## What's new in 10.8.38
 
-- **Recovery and header encryption.** Header-encrypted
-  archives carrying a parity trailer can be edited again
-  (comment, quick-open removal, `-rr0`), a damaged end
-  header is regenerated instead of reported intact, an
-  embedded fake recovery record cannot shadow the real one,
-  and a derived recovery percent is labelled as derived.
-- **Volumes and SFX.** Mixed-suffix and spanned volume sets
-  are recognised by every mutator, multi-disk ZIP64 fields
-  are validated, SFX stripping refuses volume sets and
-  trailers, and rename/delete/comment refuse SFX payloads
-  instead of destroying the stub. Recovery-volume installs
-  refuse hard-linked, symlinked, or directory targets.
-- **GUI, shell, switches.** GUI operations run under one
-  canonical cleared option set with settings deferred during
-  operations, Explorer shell paths survive non-UTF-8 names,
-  and `-ma`, `-ep4`, `-ilog`, and `-ibck` behave as
-  documented.
+- **SFX, trailers, signatures.** Recovery plus SFX is
+  refused up front where it cannot be carried, add/update
+  refuse SFX payloads instead of stripping the stub, failed
+  lock/comment/header-encryption edits leave the archive
+  byte-identical, the whole trailer stack is walked without
+  a layer cap, signing refuses SFX, and `unsign` removes a
+  signature after password verification.
+- **Staged installs, volumes, recovery volumes.** Metadata
+  preservation failures refuse before anything moves,
+  rollback never deletes a file that appeared meanwhile,
+  ambiguous volume sets refuse trailer operations, and
+  stale or mixed recovery-volume sets refuse instead of
+  rebuilding the wrong files.
+- **ZIP, switches, GUI.** Unlock removes every lock marker,
+  comment limits are checked before mutation, `-ibck` and
+  mapped ini paths survive elevation exactly, ZIP64 records
+  are canonicalised, duplicate quick-open/locator state
+  cannot hybridise, and GUI additional switches that are
+  unsupported refuse instead of being ignored.
 
 ## What's new in 10.8.37
 
@@ -625,4 +627,4 @@ open sibling RAR volumes by itself (the cross-check feeds it the
 concatenated volume stream, which it extracts byte-identical;
 7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.37.
+Version 10.8.38.
