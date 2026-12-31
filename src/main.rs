@@ -470,7 +470,7 @@ fn ini_snapshot_matches(token: Option<&str>, switches: &[String]) -> bool {
         return false;
     };
     let decode = |hex: &str| -> Option<Vec<u8>> {
-        if hex.len() % 2 != 0 {
+        if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         (0..hex.len())
@@ -1761,6 +1761,16 @@ fn elevation_params_with_ini(
 /// prompting, so automated checks never wait on a consent
 /// dialog.
 pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
+    // A background child has no console and its parent has
+    // already reported success: prompting from it would hang
+    // unseen or elevate an operation nobody is watching. It
+    // fails clearly instead; re-running in the foreground or
+    // already elevated is the way through.
+    if env::var_os("RUSTAR_IBCK_CHILD").is_some() {
+        return Err(bad_write(
+            "access denied: the target needs administrator rights, and a background process cannot prompt for elevation; re-run in the foreground or elevated",
+        ));
+    }
     // Validate the carried arguments first, even under the
     // dry seam: a relaunch that cannot carry its ini switches
     // or mapped-drive paths faithfully refuses here, before
@@ -2366,7 +2376,12 @@ fn parse_volume_size(s: &str) -> io::Result<u64> {
 }
 
 fn split_time_selector(s: &str) -> (&str, &str) {
-    if s.len() > 1 && matches!(&s[..1], "m"|"c"|"a"|"o") && s[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    // Byte checks first: a multibyte first character is not a
+    // selector and must not be sliced as one.
+    if s.len() > 1
+        && matches!(s.as_bytes()[0], b'm' | b'c' | b'a' | b'o')
+        && s.as_bytes()[1].is_ascii_digit()
+    {
         (&s[..1], &s[1..])
     } else { ("m", s) }
 }
@@ -2448,6 +2463,34 @@ pub fn work_dir() -> PathBuf {
     }
 }
 
+/// Arguments as they may appear in a log file: password
+/// switch values never appear, attached or spaced, and line
+/// breaks are flattened so one operation stays one line.
+fn mask_log_args(args: &[String]) -> Vec<String> {
+    let mut shown = Vec::with_capacity(args.len());
+    let mut mask_next = false;
+    for a in args {
+        if mask_next {
+            shown.push("***".to_string());
+            mask_next = false;
+            continue;
+        }
+        if matches!(a.as_str(), "-p" | "-hp" | "-pm") {
+            mask_next = true;
+            shown.push(a.clone());
+        } else if a.starts_with("-hp") && a.len() > 3 {
+            shown.push("-hp***".to_string());
+        } else if a.starts_with("-pm") && a.len() > 3 {
+            shown.push("-pm***".to_string());
+        } else if a.starts_with("-p") && a.len() > 2 {
+            shown.push("-p***".to_string());
+        } else {
+            shown.push(a.replace(['\n', '\r'], " "));
+        }
+    }
+    shown
+}
+
 /// Append one result line to the -ilog<file> log, if requested.
 /// Log failures never fail the operation itself.
 fn write_ilog(args: &[String], result: &io::Result<()>) {
@@ -2459,20 +2502,7 @@ fn write_ilog(args: &[String], result: &io::Result<()>) {
         Ok(()) => "ok".to_string(),
         Err(e) => format!("error: {e}"),
     };
-    // Never log a password switch value.
-    let shown: Vec<String> = args
-        .iter()
-        .map(|a| {
-            let masked = if a.starts_with("-hp") && a.len() > 3 {
-                format!("-hp***")
-            } else if (a.starts_with("-p") || a.starts_with("-pm")) && a.len() > 2 {
-                format!("{}***", &a[..2])
-            } else {
-                a.clone()
-            };
-            masked.replace(['\n', '\r'], " ")
-        })
-        .collect();
+    let shown = mask_log_args(args);
     let line = format!("{} rustrar {} -> {status}\n", now_unix(), shown.join(" "));
     if fs::symlink_metadata(&path)
         .is_ok_and(|m| m.file_type().is_symlink())
@@ -6809,7 +6839,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         } else if let Some(v) = a.strip_prefix("-ioff") {
             env::set_var("RUSTAR_IOFF", if v.is_empty() { "1" } else { v });
         } else if let Some(v) = a.strip_prefix("-lim") {
-            if v.len() < 2 || !matches!(&v[..1], "d"|"m"|"t") { return Err(bad("-lim needs d|m|t<size>, e.g. -limm100m")); }
+            if v.len() < 2 || !matches!(v.as_bytes()[0], b'd' | b'm' | b't') { return Err(bad("-lim needs d|m|t<size>, e.g. -limm100m")); }
             env::set_var("RUSTAR_LIM", v);
         } else if let Some(v) = a.strip_prefix("-log") {
             env::set_var("RUSTAR_LOG", v.trim_start_matches('='));
@@ -6955,7 +6985,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     if let Ok(log) = env::var("RUSTAR_LOG") {
         let path = if log.is_empty() { "rustrar.log".to_string() } else { log };
         let _ = fs::OpenOptions::new().create(true).append(true).open(&path)
-            .and_then(|mut f| { use std::io::Write as _; writeln!(f, "rustrar {} {}", VERSION, owned.join(" ")) });
+            .and_then(|mut f| { use std::io::Write as _; writeln!(f, "rustrar {} {}", VERSION, mask_log_args(&owned).join(" ")) });
     }
     // Commands case-insensitive (original).
     if !owned.is_empty() && owned[0].len() <= 3 && !owned[0].starts_with('-') {
@@ -36506,6 +36536,21 @@ mod tests {
         assert_eq!(parse_dict_size("64").unwrap(), 64*1024*1024);
         assert!(parse_id_flags("n").is_ok());
         assert_eq!(split_time_selector("c20260101"), ("c", "20260101"));
+        // Multibyte grammar input is a value, never a panic.
+        assert_eq!(split_time_selector("é20260101"), ("m", "é20260101"));
+        assert!(!ini_snapshot_matches(
+            Some("€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€.00"),
+            &[]
+        ));
+        let masked = mask_log_args(&[
+            "a".into(), "-hp".into(), "secret".into(),
+            "-pother".into(), "-pm".into(), "saved".into(),
+            "x.rar".into(),
+        ]);
+        assert_eq!(
+            masked,
+            ["a", "-hp", "***", "-p***", "-pm", "***", "x.rar"]
+        );
         // Printed version always matches Cargo.toml (was hardcoded
         // 1.6.0 through 1.8.0).
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
