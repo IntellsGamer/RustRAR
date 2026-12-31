@@ -61,7 +61,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::{
-    bad, check_cancel, crc32, read_exact_at, rename_preserving_mode, sibling_temp_file,
+    bad, check_cancel, crc32, read_exact_at, remove_staged_file_id,
+    rename_preserving_mode, sibling_temp_file, stable_file_identity,
 };
 
 // ----------------------------------------------------------------
@@ -1780,6 +1781,7 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
     );
     let file_len = fs::metadata(path)?.len();
     let (tmp, tmp_file) = sibling_temp_file(path)?;
+    let tmp_id = stable_file_identity(&tmp);
     let result = (|| -> io::Result<ServiceOutcome> {
         let mut out = io::BufWriter::new(tmp_file);
         out.write_all(b"Rar!\x1a\x07\x01\x00")?;
@@ -1841,7 +1843,7 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
             Ok(outcome)
         }
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_staged_file_id(&tmp, tmp_id);
             Err(e)
         }
     }
@@ -2347,6 +2349,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             }
         };
         let (tmp, tmp_file) = sibling_temp_file(out_path)?;
+        let tmp_id = stable_file_identity(&tmp);
         let write = (|| -> io::Result<()> {
             let mut out = io::BufWriter::new(tmp_file);
             let mut src = File::open(path)?;
@@ -2360,11 +2363,11 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             out.flush()
         })();
         if let Err(e) = write {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_staged_file_id(&tmp, tmp_id);
             return Err(e);
         }
         if crate::test(&tmp).is_err() {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_staged_file_id(&tmp, tmp_id);
             return Ok(None);
         }
         // Regenerate only the RR block over the verified
@@ -2381,7 +2384,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             false,
         );
         if let Err(e) = append {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_staged_file_id(&tmp, tmp_id);
             return Err(e);
         }
         rename_preserving_mode(&tmp, out_path)?;
@@ -2449,6 +2452,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
     // Repaired protected bytes go to a temp file first; only a
     // fully repaired archive replaces the output.
     let (tmp, tmp_file) = sibling_temp_file(out_path)?;
+    let tmp_id = stable_file_identity(&tmp);
     let result = (|| -> io::Result<RepairOutcome> {
         let mut out = io::BufWriter::new(tmp_file);
         // Start from a verbatim copy of the protected region
@@ -2655,7 +2659,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
         Ok(outcome) => {
             if outcome.unverified_ranges == 0 {
                 if let Err(e) = crate::test(&tmp) {
-                    let _ = fs::remove_file(&tmp);
+                    let _ = remove_staged_file_id(&tmp, tmp_id);
                     return Err(bad(&format!(
                         "repaired archive still fails its test: {e}"
                     )));
@@ -2663,7 +2667,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             } else if fs::symlink_metadata(out_path).is_ok() {
                 // Unverified repair must not destroy a
                 // pre-existing output.
-                let _ = fs::remove_file(&tmp);
+                let _ = remove_staged_file_id(&tmp, tmp_id);
                 return Err(bad(
                     "repair incomplete: some recovery-record ranges could not be verified; existing output left untouched",
                 ));
@@ -2672,7 +2676,7 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             Ok(Some(outcome))
         }
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_staged_file_id(&tmp, tmp_id);
             Err(e)
         }
     }
