@@ -18295,7 +18295,7 @@ impl SfxOptions {
             let title = self
                 .license_title
                 .as_deref()
-                .unwrap_or("License")
+                .unwrap_or("")
                 .replace(['\n', '\r', '{', '}'], " ");
             lines.push(format!("License={title}{{"));
             for l in v.replace('\r', "").split('\n') {
