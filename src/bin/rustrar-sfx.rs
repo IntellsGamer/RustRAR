@@ -54,18 +54,28 @@ fn parse_script(comment: &str) -> Script {
                 }
             }
             None => {
-                if let Some(open) = line.find("={") {
-                    let (head, rest) = line.split_at(open + 2);
-                    if let Some(end) = rest.find('}') {
-                        lines.push(format!("{head}{}", &rest[..end]));
-                    } else {
-                        pending = Some(format!("{head}{rest}\n"));
-                    }
-                } else if line.contains("={") {
-                    lines.push(line.to_string());
-                } else {
-                    // License=title{body} form.
-                    if let Some(eq) = line.find('=') {
+                // Only Text={...} and License=title{...} are
+                // brace blocks. A brace in any other value
+                // (a Setup command, a title) is plain text and
+                // must not swallow the following script lines.
+                let key = line
+                    .split_once('=')
+                    .map(|(k, _)| k.trim().to_ascii_lowercase());
+                let value = line.split_once('=').map(|(_, v)| v.trim_start());
+                let brace_block = match (key.as_deref(), value) {
+                    (Some("text"), Some(v)) => v.starts_with('{'),
+                    (Some("license"), Some(v)) => v.contains('{'),
+                    _ => false,
+                };
+                if brace_block {
+                    if let Some(open) = line.find("={") {
+                        let (head, rest) = line.split_at(open + 2);
+                        if let Some(end) = rest.find('}') {
+                            lines.push(format!("{head}{}", &rest[..end]));
+                        } else {
+                            pending = Some(format!("{head}{rest}\n"));
+                        }
+                    } else if let Some(eq) = line.find('=') {
                         let value = &line[eq + 1..];
                         if let Some(open) = value.find('{') {
                             if !value[open..].contains('}') {
@@ -73,7 +83,11 @@ fn parse_script(comment: &str) -> Script {
                                 continue;
                             }
                         }
+                        lines.push(line.to_string());
+                    } else {
+                        lines.push(line.to_string());
                     }
+                } else {
                     lines.push(line.to_string());
                 }
             }
@@ -745,6 +759,18 @@ mod tests {
         let s = parse_script("Text={braced\nblock}\nSilent=1\n");
         assert_eq!(s.text.as_deref(), Some("braced\nblock"));
         assert!(s.silent);
+        // Braces outside Text/License are plain values and
+        // never swallow the commands after them.
+        let s = parse_script(
+            "Title={App\nSetup=run {now\nSilent=1\nPath=C:\\app\n",
+        );
+        assert_eq!(s.title.as_deref(), Some("App"));
+        assert_eq!(s.setup.as_deref(), Some("run {now"));
+        assert!(s.silent);
+        assert_eq!(s.path.as_deref(), Some("C:\\app"));
+        let s = parse_script("Text=plain {text\nSetup=setup.exe\n");
+        assert_eq!(s.text.as_deref(), Some("plain {text"));
+        assert_eq!(s.setup.as_deref(), Some("setup.exe"));
     }
 
     #[test]
