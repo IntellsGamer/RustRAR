@@ -66,6 +66,25 @@ jobs:
           if (-not (Test-Path LICENSE)) { throw "LICENSE missing" }
       - name: Build release
         run: cargo build --release
+      - name: Unit tests (Windows implementation)
+        # The Win32 front end is cfg(windows): only this job
+        # compiles its unit tests, so they must run here, not
+        # just build. The list check proves the Win32 tests
+        # are in the test binary before running it. Serial
+        # for the same process-global env reason as the
+        # crosscheck job.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $listed = cargo test --release -- --list 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed: $LASTEXITCODE" }
+          foreach ($name in 'additional_switches_accept_mlp_mc_me', 'elevation_replays_recorded_action_for_same_archive') {
+            if ($listed -notmatch [regex]::Escape($name)) {
+              throw "Win32 unit test $name missing from the Windows test binary"
+            }
+          }
+          cargo test --release -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed: $LASTEXITCODE" }
       - name: Build shell extension DLL
         run: cargo build --release -p rustrar-shell
       - name: Shell crate tests (Windows implementation)

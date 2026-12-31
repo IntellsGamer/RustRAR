@@ -774,6 +774,61 @@ pub static LAST_OPERATION_PASSWORD: std::sync::Mutex<Option<String>> =
 pub static OPERATION_RECORDED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Every operation variable the core reads, cleared before each
+/// GUI operation and restored afterwards. A leaked session value
+/// (an -ep4 prefix, large-memory-pages, rar-filters opt-out, a
+/// stale limit, carried ini switches, ...) must never resurrect
+/// into a GUI operation; the operation's own values are layered
+/// on top of the cleared state. One definition for both GUI
+/// front ends, so the cleared set cannot drift between them.
+/// Process-role markers (config location, elevation/ibck
+/// guards) are not operation options and are not cleared.
+pub(crate) const CANONICAL_OP_ENV: &[&str] = &[
+    "RUSTAR_LEVEL", "RUSTAR_METHOD", "RUSTAR_SOLID", "RUSTAR_OVERWRITE",
+    "RUSTAR_DICTIONARY", "RUSTAR_NAME_ENCODING", "RUSTAR_FORCE", "RUSTAR_SFX",
+    "RUSTAR_KB", "RUSTAR_HP", "RUSTAR_VOLUME", "RUSTAR_THREADS",
+    "RUSTAR_EP", "RUSTAR_AG", "RUSTAR_RECURSE", "RUSTAR_WILDCARD_INPUTS",
+    "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL", "RUSTAR_SM",
+    "RUSTAR_TA", "RUSTAR_TB", "RUSTAR_AP", "RUSTAR_ED",
+    "RUSTAR_TL", "RUSTAR_DF", "RUSTAR_CASE", "RUSTAR_TK",
+    "RUSTAR_MS", "RUSTAR_CFG_OFF", "RUSTAR_QUIET", "RUSTAR_INUL",
+    "RUSTAR_IDC", "RUSTAR_ILOG", "RUSTAR_WORKDIR", "RUSTAR_RI",
+    "RUSTAR_RI_SLEEP", "RUSTAR_SI", "RUSTAR_SO", "RUSTAR_C_OFF",
+    "RUSTAR_OL", "RUSTAR_OP", "RUSTAR_OH", "RUSTAR_AD",
+    "RUSTAR_AS", "RUSTAR_AI", "RUSTAR_DS", "RUSTAR_VER",
+    "RUSTAR_TS", "RUSTAR_DELETE_MODE", "RUSTAR_SC_G", "RUSTAR_SC_L",
+    "RUSTAR_SC_C", "RUSTAR_EN", "RUSTAR_RV", "RUSTAR_RR",
+    "RUSTAR_HT", "RUSTAR_QO", "RUSTAR_SOLID_PAR", "RUSTAR_VP",
+    "RUSTAR_VN", "RUSTAR_ISND", "RUSTAR_AC", "RUSTAR_AO",
+    "RUSTAR_DH", "RUSTAR_OC", "RUSTAR_IEML", "RUSTAR_SE",
+    "RUSTAR_IERR", "RUSTAR_OI", "RUSTAR_OS", "RUSTAR_OW",
+    "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_PATH", "RUSTAR_SFX_SETUP",
+    "RUSTAR_SFX_SILENT", "RUSTAR_SFX_OVERWRITE", "RUSTAR_SFX_LICENSE", "RUSTAR_SFX_LICENSE_TITLE",
+    "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON", "RUSTAR_SFX_TEMPMODE", "RUSTAR_SFX_TEMP_QUESTION",
+    "RUSTAR_SFX_TEMP_TITLE", "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_CLEAR", "RUSTAR_AF",
+    "RUSTAR_COMMENT_TEXT", "RUSTAR_COMMENT_FILE", "RUSTAR_COMMENT_STDIN",
+    "RUSTAR_COMMENT_BYTES_FILE", "RUSTAR_LOCK",
+    "RUSTAR_TEST_AFTER", "RUSTAR_UPDATE", "RUSTAR_FRESHEN", "RUSTAR_EXTRACT_GATE",
+    "RUSTAR_AG_BEFORE", "RUSTAR_AM", "RUSTAR_CLI_ADD", "RUSTAR_CP",
+    "RUSTAR_DA", "RUSTAR_DICT", "RUSTAR_DICT_X", "RUSTAR_DICT_X_LIMIT",
+    "RUSTAR_EATTR", "RUSTAR_FILES_ONLY", "RUSTAR_FORCE_ADD", "RUSTAR_FRESHEN_ADD",
+    "RUSTAR_HENC_ENCRYPT_AFTER_POST", "RUSTAR_HENC_PLAIN_TMP", "RUSTAR_IADM", "RUSTAR_IDN",
+    "RUSTAR_IERR_STDERR", "RUSTAR_IICON", "RUSTAR_IIMG", "RUSTAR_INI_CARRIED",
+    "RUSTAR_INI_SWITCHES_CARRIED",
+    "RUSTAR_IOFF", "RUSTAR_IVER", "RUSTAR_LIM", "RUSTAR_LIM_DEADLINE",
+    "RUSTAR_LIM_DISK", "RUSTAR_LIM_MEM", "RUSTAR_LISTFILES", "RUSTAR_LOG",
+    "RUSTAR_MA", "RUSTAR_MAX_DICT_EXTRACT_GB", "RUSTAR_MAX_TOTAL_BYTES", "RUSTAR_MC",
+    "RUSTAR_ME", "RUSTAR_MES", "RUSTAR_MLP", "RUSTAR_MOTW_MODE",
+    "RUSTAR_MOTW_TYPES", "RUSTAR_MOTW_ZONE_ONLY", "RUSTAR_NOPE_X", "RUSTAR_OI_MIN",
+    "RUSTAR_OI_MODE", "RUSTAR_OM", "RUSTAR_ONI", "RUSTAR_OPEN",
+    "RUSTAR_POST_ACTIVE", "RUSTAR_POST_DONE", "RUSTAR_PRESERVE_QO", "RUSTAR_PRESERVE_RR",
+    "RUSTAR_PROHIBITED_ENABLED", "RUSTAR_PROHIBITED_TYPES", "RUSTAR_SFX_ADMIN", "RUSTAR_SFX_MODULE",
+    "RUSTAR_SV", "RUSTAR_TIME_SEL", "RUSTAR_TK_DATE", "RUSTAR_TL_MTIME",
+    "RUSTAR_VD", "RUSTAR_VD_ACTIVE", "RUSTAR_VOLUME_ACTIVE", "RUSTAR_VOLUME_AUTO",
+    "RUSTAR_VOLUME_LIST", "RUSTAR_VOLUME_TMP_POST", "RUSTAR_EP4", "RUSTAR_LARGE_MEMORY_PAGES",
+    "RUSTAR_RAR_FILTERS",
+];
+
 /// Clear recorded operation state at the start of a new GUI
 /// operation so a previous operation's options/password can
 /// never resurrect into a later elevation relaunch.
@@ -10061,9 +10116,17 @@ fn dos_to_unix(time: u16, date: u16) -> i64 {
 
 /// Parse a ZIP extra-field block exactly: no leftover bytes, ZIP64
 /// size matches the sentinel fields it must carry, WinZip AES extra
-/// is well-formed. Returns the AES actual method when present.
-fn validate_zip_extra(extra: &[u8], zip64_fields: usize) -> io::Result<Option<u16>> {
+/// is well-formed. A second ZIP64 or AES field is ambiguous (which
+/// copy carries the sizes/method depends on the reader), so
+/// duplicates are corrupt, never last-wins. Returns the AES
+/// actual method when present.
+fn validate_zip_extra(
+    extra: &[u8],
+    zip64_fields: usize,
+    require_zip64: bool,
+) -> io::Result<Option<u16>> {
     let mut aes_method = None;
+    let mut zip64_seen = false;
     let mut e = 0usize;
     while e < extra.len() {
         if e + 4 > extra.len() {
@@ -10079,11 +10142,18 @@ fn validate_zip_extra(extra: &[u8], zip64_fields: usize) -> io::Result<Option<u1
             0x0001 => {
                 // One u64 per sentinel field (local headers carry both
                 // sizes; some writers emit all three), optional u32 disk.
+                if zip64_seen {
+                    return Err(bad("corrupt ZIP: duplicate ZIP64 extra field"));
+                }
+                zip64_seen = true;
                 if sz < zip64_fields * 8 || sz > 28 || (sz % 8 != 0 && sz % 8 != 4) {
                     return Err(bad("corrupt ZIP64 extra field size"));
                 }
             }
             0x9901 => {
+                if aes_method.is_some() {
+                    return Err(bad("corrupt ZIP: duplicate AES extra field"));
+                }
                 if sz != 7
                     || !(1..=2).contains(&u16le(body, 0))
                     || &body[2..4] != b"AE"
@@ -10096,6 +10166,11 @@ fn validate_zip_extra(extra: &[u8], zip64_fields: usize) -> io::Result<Option<u1
             _ => {}
         }
         e += 4 + sz;
+    }
+    if require_zip64 && zip64_fields > 0 && !zip64_seen {
+        return Err(bad(
+            "corrupt ZIP: sentinel size/offset without a ZIP64 extra field",
+        ));
     }
     Ok(aes_method)
 }
@@ -10174,7 +10249,7 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             .iter()
             .filter(|&&v| v == 0xFFFF_FFFF)
             .count();
-        let aes_method = validate_zip_extra(extra, zip64_fields)?;
+        let aes_method = validate_zip_extra(extra, zip64_fields, true)?;
         if name_bytes.is_empty() || name_bytes.contains(&0) {
             return Err(bad("corrupt ZIP: empty or NUL entry name"));
         }
@@ -10351,9 +10426,52 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             .iter()
             .filter(|&&v| v == 0xFFFF_FFFF)
             .count();
-        let local_aes = validate_zip_extra(&lextra, local_zip64_fields)?;
+        // Descriptor-streamed entries may carry sentinel local
+        // sizes with the real values only in the descriptor
+        // (checked below against the central record); every
+        // other local sentinel needs its ZIP64 extra, and the
+        // values in it must agree with the central record, or
+        // readers that trust the local header see other sizes.
+        let local_aes =
+            validate_zip_extra(&lextra, local_zip64_fields, lflags & 0x08 == 0)?;
         if (rec.method == 99) != local_aes.is_some() {
             return Err(bad("corrupt ZIP: local AES method/extra mismatch"));
+        }
+        if lflags & 0x08 == 0 {
+            let mut e = 0usize;
+            while e + 4 <= lextra.len() {
+                let tag = u16le(&lextra, e);
+                let sz = u16le(&lextra, e + 2) as usize;
+                if e + 4 + sz > lextra.len() {
+                    break;
+                }
+                if tag == 0x0001 {
+                    let body = &lextra[e + 4..e + 4 + sz];
+                    let value = |at: usize| {
+                        u64::from_le_bytes(body[at..at + 8].try_into().unwrap())
+                    };
+                    let mismatch = if sz >= 16 {
+                        value(0) != rec.uncomp || value(8) != rec.comp
+                    } else if sz >= 8 {
+                        // Single-value form: the sentinel field.
+                        if luncomp == 0xFFFF_FFFF {
+                            value(0) != rec.uncomp
+                        } else if lcomp == 0xFFFF_FFFF {
+                            value(0) != rec.comp
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if mismatch {
+                        return Err(bad(
+                            "corrupt ZIP: local ZIP64 sizes differ from central directory",
+                        ));
+                    }
+                }
+                e += 4 + sz;
+            }
         }
         let mut ts = (None, None, None);
         let mut e = 0usize;
@@ -12006,9 +12124,50 @@ fn canonical_or_abs(p: &Path) -> PathBuf {
     out
 }
 
+/// Unicode case folding for case-insensitive component
+/// comparison. Lowercasing is not folding: the Kelvin sign
+/// and Angstrom sign fold to k/å, ß and ẞ fold to ss, final
+/// sigma folds to σ, µ folds to μ, long s folds to s, and
+/// the Latin/Armenian ligatures fold to their letters, while
+/// lowercasing leaves most of those unchanged, so a prefix
+/// spelled with one form would miss a component spelled with
+/// the other.
+fn case_fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{00df}' | '\u{1e9e}' => out.push_str("ss"),
+            '\u{03c2}' => out.push('\u{03c3}'),
+            '\u{00b5}' => out.push('\u{03bc}'),
+            '\u{017f}' => out.push('s'),
+            '\u{0345}' => out.push('\u{03b9}'),
+            '\u{03d0}' => out.push('\u{03b2}'),
+            '\u{03d1}' | '\u{03f4}' => out.push('\u{03b8}'),
+            '\u{03d5}' => out.push('\u{03c6}'),
+            '\u{03d6}' => out.push('\u{03c0}'),
+            '\u{03f0}' => out.push('\u{03ba}'),
+            '\u{03f1}' => out.push('\u{03c1}'),
+            '\u{03f5}' => out.push('\u{03b5}'),
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+            '\u{fb13}' => out.push_str("\u{0574}\u{0576}"),
+            '\u{fb14}' => out.push_str("\u{0574}\u{0565}"),
+            '\u{fb15}' => out.push_str("\u{0574}\u{056b}"),
+            '\u{fb16}' => out.push_str("\u{057e}\u{0576}"),
+            '\u{fb17}' => out.push_str("\u{0574}\u{056d}"),
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
 /// -ep4<prefix>: exclude that leading path prefix from a stored
 /// name, on a component boundary, case-insensitively. Compared
-/// component by component: lowercasing can change byte length
+/// component by component: folding can change byte length
 /// (the Kelvin sign folds to a one-byte k), so an index taken
 /// from the prefix must never slice the name.
 ///
@@ -12102,7 +12261,7 @@ fn ep4_strip(name: &str, prefix: &str) -> String {
                 } else {
                     want
                 };
-                part.to_lowercase() == want.to_lowercase()
+                case_fold(part) == case_fold(want)
             },
         ) {
             matched = Some(name_skip + want.len());
@@ -21602,10 +21761,20 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
         if zip64_sentinel {
             let extra = &name_extra[name_len..];
             let mut e = 0;
+            let mut zip64_seen = false;
             while e + 4 <= extra.len() {
                 let tag = u16le(extra, e);
                 let sz = u16le(extra, e + 2) as usize;
+                if tag == 0x0001 && zip64_seen {
+                    // Duplicate ZIP64 fields are ambiguous;
+                    // skip the entry instead of trusting the
+                    // last copy's sizes.
+                    uncomp_size = 0xFFFF_FFFF;
+                    comp_size = 0xFFFF_FFFF;
+                    break;
+                }
                 if tag == 0x0001 {
+                    zip64_seen = true;
                     let p = e + 4;
                     if sz >= 16 && p + 16 <= extra.len() {
                         uncomp_size =
@@ -36254,6 +36423,143 @@ mod tests {
     }
 
     #[test]
+    fn canonical_op_env_and_zip64_extra_guards() {
+        // One cleared set for both front ends: no duplicates,
+        // and every option key a dialog can produce (Add
+        // additional switches, SFX script options) is in it,
+        // so a dialog value can never survive into the next
+        // operation through a missing cleared key.
+        let mut seen = std::collections::HashSet::new();
+        for key in CANONICAL_OP_ENV {
+            assert!(seen.insert(key), "duplicate cleared key {key}");
+            assert!(key.starts_with("RUSTAR_"), "unexpected cleared key {key}");
+        }
+        assert!(CANONICAL_OP_ENV.len() >= 160);
+        let switches = parse_additional_switches(
+            "-m5 -md32m -mlp -mc1 -me1 -v10m -s -ep1 -x*.tmp -n*.txt -mszip \
+             -oi1:1024 -os -ow -ol -oh -ao -ac -dh -dr -qo -htb -en -ed \
+             -tl -tk -tsm -rr5 -rv2 -vp -vn -k -t -mt4 -iemla@b.c",
+        )
+        .unwrap();
+        for (key, _) in &switches {
+            assert!(
+                CANONICAL_OP_ENV.contains(&key.as_str()),
+                "additional-switch key {key} is not cleared between operations"
+            );
+        }
+        for (key, _) in SfxOptions::default().env_pairs() {
+            assert!(
+                CANONICAL_OP_ENV.contains(&key),
+                "SFX option key {key} is not cleared between operations"
+            );
+        }
+        for key in SFX_ENV_KEYS {
+            assert!(
+                CANONICAL_OP_ENV.contains(&key),
+                "SFX env key {key} is not cleared between operations"
+            );
+        }
+        // Duplicate ZIP64/AES extra fields are ambiguous and
+        // corrupt; a sentinel without its ZIP64 field is too.
+        let zip64 = |values: &[u64]| {
+            let mut extra = Vec::new();
+            extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra.extend_from_slice(&((values.len() * 8) as u16).to_le_bytes());
+            for v in values {
+                extra.extend_from_slice(&v.to_le_bytes());
+            }
+            extra
+        };
+        let mut dup = zip64(&[2, 2]);
+        dup.extend_from_slice(&zip64(&[9, 9]));
+        assert!(validate_zip_extra(&dup, 2, true).is_err());
+        assert!(validate_zip_extra(&zip64(&[2, 2]), 2, true).is_ok());
+        assert!(validate_zip_extra(&[], 1, true).is_err());
+        assert!(validate_zip_extra(&[], 1, false).is_ok());
+        let aes = |method: u16| {
+            let mut extra = Vec::new();
+            extra.extend_from_slice(&0x9901u16.to_le_bytes());
+            extra.extend_from_slice(&7u16.to_le_bytes());
+            extra.extend_from_slice(&2u16.to_le_bytes());
+            extra.extend_from_slice(b"AE");
+            extra.push(3);
+            extra.extend_from_slice(&method.to_le_bytes());
+            extra
+        };
+        let mut dup_aes = aes(8);
+        dup_aes.extend_from_slice(&aes(0));
+        assert!(validate_zip_extra(&dup_aes, 0, true).is_err());
+        // Local ZIP64 sizes must agree with the central
+        // record: a stored 2-byte entry whose local header
+        // claims other sizes (or carries the field twice)
+        // does not list.
+        let build = |local_extra: &[u8]| -> Vec<u8> {
+            let name = b"a.txt";
+            let data = b"hi";
+            let mut out = Vec::new();
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comp
+            out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // uncomp
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(local_extra);
+            out.extend_from_slice(data);
+            let cd_off = out.len() as u32;
+            out.extend_from_slice(b"PK\x01\x02");
+            out.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&2u32.to_le_bytes()); // comp
+            out.extend_from_slice(&2u32.to_le_bytes()); // uncomp
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk
+            out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            out.extend_from_slice(&0u32.to_le_bytes()); // local offset
+            out.extend_from_slice(name);
+            let cd_size = out.len() as u32 - cd_off;
+            out.extend_from_slice(b"PK\x05\x06");
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+        let dir = std::env::temp_dir()
+            .join(format!("rustrar-zip64-local-test-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let arc = dir.join("a.zip");
+        fs::write(&arc, build(&zip64(&[2, 2]))).unwrap();
+        assert_eq!(zip_cd_records(&arc).unwrap().len(), 1);
+        fs::write(&arc, build(&zip64(&[9, 9]))).unwrap();
+        assert!(zip_cd_records(&arc).is_err(), "local ZIP64 mismatch listed");
+        fs::write(&arc, build(&dup)).unwrap();
+        assert!(zip_cd_records(&arc).is_err(), "duplicate local ZIP64 listed");
+        fs::write(&arc, build(&[])).unwrap();
+        assert!(
+            zip_cd_records(&arc).is_err(),
+            "local sentinel without ZIP64 extra listed"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cli_switch_operand_parsing_regressions() {
         let v = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // -ep4 with a Kelvin sign: lowercasing changes byte
@@ -36263,6 +36569,16 @@ mod tests {
         assert_eq!(ep4_strip("Docs/Sub/file.txt", "docs"), "Sub/file.txt");
         assert_eq!(ep4_strip("docs/", "docs"), "docs/");
         assert_eq!(ep4_strip("kelvin/file.txt", "k"), "kelvin/file.txt");
+        // Case folding, not lowercasing: ß/ss, final sigma,
+        // micro sign/mu, long s, and ligatures compare equal
+        // in both directions.
+        assert_eq!(ep4_strip("straße/file.txt", "STRASSE"), "file.txt");
+        assert_eq!(ep4_strip("STRASSE/file.txt", "straße"), "file.txt");
+        assert_eq!(ep4_strip("οδος/file.txt", "ΟΔΟΣ"), "file.txt");
+        assert_eq!(ep4_strip("\u{00b5}m/file.txt", "\u{039c}M"), "file.txt");
+        assert_eq!(ep4_strip("\u{017f}ecret/file.txt", "SECRET"), "file.txt");
+        assert_eq!(ep4_strip("\u{fb00}oo/file.txt", "FFOO"), "file.txt");
+        assert_eq!(ep4_strip("strasse/file.txt", "strass"), "strasse/file.txt");
         assert_eq!(ep4_strip("other/file.txt", "docs"), "other/file.txt");
         // Verbatim Windows prefixes name the same components
         // as the stored drive/UNC spellings, in both
