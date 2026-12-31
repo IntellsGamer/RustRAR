@@ -483,7 +483,11 @@ fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
             keys.push(k);
         }
     }
-    keys.push("RUSTAR_PASSWORD");
+    for k in crate::CREDENTIAL_ENV_VARS {
+        if !keys.contains(k) {
+            keys.push(k);
+        }
+    }
     let saved: Vec<(&str, Option<std::ffi::OsString>)> =
         keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
     for k in CANONICAL_OP_ENV {
@@ -506,9 +510,16 @@ fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
             None => std::env::remove_var(k),
         }
     }
-    // The password must not ride the environment (child processes and
-    // /proc would expose it); scrub any inherited value for the run.
-    std::env::remove_var("RUSTAR_PASSWORD");
+    // Credentials must not ride the environment (child
+    // processes and /proc would expose them); scrub any
+    // inherited values for the run. RARINISWITCHES stays:
+    // it is configuration the operation itself reads for
+    // its ini defaults, and child launches scrub it.
+    for k in crate::CREDENTIAL_ENV_VARS {
+        if *k != "RARINISWITCHES" {
+            std::env::remove_var(k);
+        }
+    }
     let previous_password = crate::password();
     crate::set_password(env.password.clone());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
@@ -516,9 +527,12 @@ fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
         crate::set_password(previous_password);
     }
     for (k, v) in saved {
-        // The password never goes back into the environment, even if
-        // it was inherited there: children must not inherit it.
-        if k == "RUSTAR_PASSWORD" {
+        // Credentials never go back into the environment,
+        // even if inherited there: children must not inherit
+        // them. RARINISWITCHES is configuration this process
+        // still needs (an elevation relaunch captures it), so
+        // it alone is restored; child launches scrub it.
+        if k != "RARINISWITCHES" && crate::CREDENTIAL_ENV_VARS.contains(&k) {
             std::env::remove_var(k);
             continue;
         }
@@ -726,45 +740,12 @@ fn unique_target(target: &Path) -> PathBuf {
     }
     target.to_path_buf()
 }
-/// Overwrite a file with zeros (same length) before deleting it, for
-/// the wipe-temp-files setting. Best effort on locked files.
-fn wipe_and_remove(path: &Path) {
-    if let Ok(md) = std::fs::metadata(path) {
-        if md.is_file() && !is_reparse_point(&path.to_path_buf()) {
-            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
-                let zeros = vec![0u8; 64 * 1024];
-                let mut left = md.len();
-                while left > 0 {
-                    let want = left.min(zeros.len() as u64) as usize;
-                    if f.write_all(&zeros[..want]).is_err() {
-                        break;
-                    }
-                    left -= want as u64;
-                }
-                let _ = f.sync_all();
-            }
-        }
-    }
-    let _ = std::fs::remove_file(path);
-}
+/// Temp-tree removal lives in the core, shared by both
+/// front ends: bounded, link-safe, and a file still open in
+/// a viewer is marked for deletion instead of surviving as
+/// plaintext after this process exits.
 fn remove_temp_tree(dir: &Path, wipe: bool) {
-    if is_reparse_point(&dir.to_path_buf()) {
-        let _ = std::fs::remove_file(dir);
-        return;
-    }
-    if let Ok(read) = std::fs::read_dir(dir) {
-        for entry in read.flatten() {
-            let p = entry.path();
-            if p.is_dir() && !is_reparse_point(&p) {
-                remove_temp_tree(&p, wipe);
-            } else if wipe {
-                wipe_and_remove(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
-    let _ = std::fs::remove_dir(dir);
+    crate::remove_temp_tree(dir, wipe);
 }
 fn ensure_safe_parent(dest: &Path, target: &Path) -> Result<(), String> {
     let dest_canon = std::fs::canonicalize(dest).map_err(|e| e.to_string())?;
@@ -2154,9 +2135,9 @@ impl App {
                 // Real print via lpr, waited on. No opener fallback:
                 // opening a viewer is not printing, and claiming
                 // "Printed" for it would be fake success.
-                let status = std::process::Command::new("lpr")
+                let mut print_cmd = std::process::Command::new("lpr");
+                let status = crate::scrub_credential_env(&mut print_cmd)
                     .arg(&out)
-                    .env_remove("RUSTAR_PASSWORD")
                     .status()
                     .map_err(|e| {
                         format!("Print failed: cannot run lpr ({e}); install a print spooler or use View and print from there")
@@ -2170,9 +2151,10 @@ impl App {
                     format!("Printed {}", entry.name),
                 ))
             } else if open && !viewer.trim().is_empty() {
-                std::process::Command::new(viewer.trim())
+                let mut viewer_cmd =
+                    std::process::Command::new(viewer.trim());
+                crate::scrub_credential_env(&mut viewer_cmd)
                     .arg(&out)
-                    .env_remove("RUSTAR_PASSWORD")
                     .spawn()
                     .map_err(|e| format!("Cannot start viewer program: {e}"))?;
                 Ok(JobOutcome::View(
@@ -2325,7 +2307,7 @@ impl App {
                     }
                     _ => {}
                 }
-                cmd.env_remove("RUSTAR_PASSWORD")
+                crate::scrub_credential_env(&mut cmd)
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
@@ -2529,13 +2511,26 @@ impl App {
             self.status = "Already running with administrator rights".into();
             return;
         }
+        // Never relaunch out from under a running operation:
+        // exiting would kill its worker mid-write.
+        if self.busy() {
+            return;
+        }
         let args: Vec<String> = self
             .archive
             .as_ref()
             .map(|p| vec![p.to_string_lossy().into_owned()])
             .unwrap_or_default();
         match crate::relaunch_elevated(&args, false) {
-            Ok(_) => std::process::exit(0),
+            Ok(_) => {
+                // Decrypted view temps belong to this copy;
+                // remove them before exiting instead of
+                // leaving plaintext behind. Cleanup only
+                // runs after the elevated copy started, so
+                // a declined prompt keeps the viewer files.
+                self.cleanup_view_temps();
+                std::process::exit(0);
+            }
             Err(e) if crate::elevation_was_declined(&e) => {}
             Err(e) => self.status = e.to_string(),
         }
@@ -6540,6 +6535,7 @@ fn relaunch_with_mesa(archive: &Option<PathBuf>) -> bool {
         }
     }
     let mut cmd = std::process::Command::new(&staged_exe);
+    crate::scrub_credential_env(&mut cmd);
     cmd.env("RUSTRAR_MESA", "1").env("GALLIUM_DRIVER", "llvmpipe");
     if let Some(a) = archive {
         cmd.arg(a);

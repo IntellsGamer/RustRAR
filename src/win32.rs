@@ -1184,7 +1184,17 @@ fn err_box(owner: HWND, text: &str) {
                 let _ = ShowWindow(owner, SW_HIDE);
             }
             match crate::relaunch_elevated(&args, true) {
-                Ok(code) => std::process::exit(code as i32),
+                Ok(code) => {
+                    // Decrypted view temps belong to this
+                    // copy; remove them before exiting
+                    // instead of leaving plaintext behind.
+                    if !app.is_null() {
+                        unsafe {
+                            (*app).cleanup_view_temps();
+                        }
+                    }
+                    std::process::exit(code as i32);
+                }
                 Err(e) => {
                     // The offer stamp above also covers failure:
                     // a batch must not re-prompt per archive.
@@ -1212,6 +1222,15 @@ fn request_admin_access(app: *mut App) {
             );
             return;
         }
+        // Never relaunch out from under a modal operation:
+        // closing this copy would kill its worker mid-write.
+        if (*app).modal_depth > 0 {
+            info_box(
+                (*app).hwnd,
+                "Another operation is running; wait for it to finish before requesting administrative access.",
+            );
+            return;
+        }
         let recorded = crate::LAST_GUI_ACTION
             .lock()
             .ok()
@@ -1229,6 +1248,15 @@ fn request_admin_access(app: *mut App) {
         crate::strip_elevation_prefix(&mut args);
         match crate::relaunch_elevated(&args, false) {
             Ok(_) => {
+                // DestroyWindow bypasses the close handler,
+                // so do its cleanup here: decrypted view
+                // temps must not survive as plaintext, and
+                // the column layout is captured as on close.
+                // Only after the elevated copy started, so a
+                // declined prompt keeps the viewer files.
+                (*app).closing = true;
+                (*app).capture_column_layout();
+                (*app).cleanup_view_temps();
                 let _ = DestroyWindow((*app).hwnd);
             }
             Err(e) if crate::elevation_was_declined(&e) => {}
@@ -1531,9 +1559,16 @@ impl PasswordGuard {
     fn new(password: Option<String>) -> Self {
         let previous = crate::password();
         crate::set_password(password);
-        // Scrub any inherited env password so children/core fallback
-        // cannot resurrect it; the store is authoritative.
-        std::env::remove_var("RUSTAR_PASSWORD");
+        // Scrub inherited credential variables so children
+        // cannot inherit them and no fallback resurrects
+        // them; the store is authoritative. RARINISWITCHES
+        // stays: it is configuration an elevation relaunch
+        // still captures, and child launches scrub it.
+        for key in crate::CREDENTIAL_ENV_VARS {
+            if *key != "RARINISWITCHES" {
+                std::env::remove_var(key);
+            }
+        }
         PasswordGuard { previous, keep: false }
     }
 }
@@ -2025,43 +2060,12 @@ fn unique_suffix() -> String {
         .unwrap_or(0);
     format!("{}-{n}-{:x}", std::process::id(), nanos)
 }
-fn wipe_and_remove(path: &Path) {
-    if let Ok(md) = std::fs::metadata(path) {
-        if md.is_file() && !is_reparse_point(path) {
-            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
-                let zeros = vec![0u8; 64 * 1024];
-                let mut left = md.len();
-                while left > 0 {
-                    let want = left.min(zeros.len() as u64) as usize;
-                    if f.write_all(&zeros[..want]).is_err() {
-                        break;
-                    }
-                    left -= want as u64;
-                }
-                let _ = f.sync_all();
-            }
-        }
-    }
-    let _ = std::fs::remove_file(path);
-}
+/// Temp-tree removal lives in the core, shared by both
+/// front ends: bounded, link-safe, and a file still open in
+/// a viewer is marked for deletion instead of surviving as
+/// plaintext after this process exits.
 fn remove_temp_tree(dir: &Path, wipe: bool) {
-    if is_reparse_point(dir) {
-        let _ = std::fs::remove_file(dir);
-        return;
-    }
-    if let Ok(read) = std::fs::read_dir(dir) {
-        for entry in read.flatten() {
-            let p = entry.path();
-            if p.is_dir() && !is_reparse_point(&p) {
-                remove_temp_tree(&p, wipe);
-            } else if wipe {
-                wipe_and_remove(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
-    let _ = std::fs::remove_dir(dir);
+    crate::remove_temp_tree(dir, wipe);
 }
 /// Stream one entry by index to target via sibling temp + rename.
 fn stream_entry_to(
@@ -2325,7 +2329,7 @@ fn write_shell_registry_values() -> Result<(), String> {
         ("SfxCheckOther", item_flag("ctx_sfx_other", true)),
         ("SfxCheckCloud", item_flag("ctx_sfx_cloud", false)),
     ] {
-        let status = std::process::Command::new("reg.exe")
+        let status = reg_command()
             .args([
                 "add",
                 r"HKCU\Software\RustRAR\Shell",
@@ -2337,7 +2341,6 @@ fn write_shell_registry_values() -> Result<(), String> {
                 value,
                 "/f",
             ])
-            .env_remove("RUSTAR_PASSWORD")
             .status()
             .map_err(|e| format!("reg.exe failed: {e}"))?;
         if !status.success() {
@@ -2346,7 +2349,7 @@ fn write_shell_registry_values() -> Result<(), String> {
     }
     // "Always display archiving items for" masks (string value).
     let masks = extra_get("ctx_always_archiving").unwrap_or_else(|| "*.iso".into());
-    let status = std::process::Command::new("reg.exe")
+    let status = reg_command()
         .args([
             "add",
             r"HKCU\Software\RustRAR\Shell",
@@ -2358,7 +2361,6 @@ fn write_shell_registry_values() -> Result<(), String> {
             masks.trim(),
             "/f",
         ])
-        .env_remove("RUSTAR_PASSWORD")
         .status()
         .map_err(|e| format!("reg.exe failed: {e}"))?;
     if !status.success() {
@@ -2384,9 +2386,8 @@ fn write_shell_registry_values() -> Result<(), String> {
         }
     }
     for key in stale {
-        let _ = std::process::Command::new("reg.exe")
+        let _ = reg_command()
             .args(["delete", &key, "/f"])
-            .env_remove("RUSTAR_PASSWORD")
             .output();
     }
     Ok(())
@@ -2994,20 +2995,29 @@ fn browse_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
         }
     }
 }
+/// Registry helper command with no credential environment:
+/// a child process must never inherit a password variable.
+fn reg_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("reg.exe");
+    crate::scrub_credential_env(&mut cmd);
+    cmd
+}
 fn shell_open(owner: HWND, verb: &str, file: &Path) -> bool {
     let v = wide(verb);
     let f = path_wide(file);
-    unsafe {
-        let r = ShellExecuteW(
+    // ShellExecute inherits this process's environment, so
+    // credential variables are removed for the launch.
+    let r = crate::with_credential_env_scrubbed(|| unsafe {
+        ShellExecuteW(
             valid_owner(owner),
             pcw(&v),
             pcw(&f),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
-        );
-        (r.0 as isize) > 32
-    }
+        )
+    });
+    (r.0 as isize) > 32
 }
 fn shell_open_url(owner: HWND, url: &str) -> bool {
     shell_open(owner, "open", Path::new(url))
@@ -3016,17 +3026,17 @@ fn shell_execute_params(owner: HWND, program: &str, params: &str) -> bool {
     let verb = wide("open");
     let file = wide(program);
     let params_w = wide(params);
-    unsafe {
-        let r = ShellExecuteW(
+    let r = crate::with_credential_env_scrubbed(|| unsafe {
+        ShellExecuteW(
             valid_owner(owner),
             pcw(&verb),
             pcw(&file),
             pcw(&params_w),
             PCWSTR::null(),
             SW_SHOWNORMAL,
-        );
-        (r.0 as isize) > 32
-    }
+        )
+    });
+    (r.0 as isize) > 32
 }
 
 // ---------------------------------------------------------------------------
@@ -15954,7 +15964,7 @@ fn create_from_add(
                                         Ok(())
                                     }
                                 } else {
-                                    wipe_and_remove(input);
+                                    crate::wipe_and_remove_temp(input, true);
                                     if input.exists() {
                                         Err(io::Error::other("wipe failed"))
                                     } else {
@@ -16023,12 +16033,14 @@ fn when_done_action(owner: HWND, mode: usize) {
         }
         match mode {
             1 => {
-                let _ = std::process::Command::new("shutdown")
+                let mut cmd = std::process::Command::new("shutdown");
+                let _ = crate::scrub_credential_env(&mut cmd)
                     .args(["/s", "/t", "0"])
                     .spawn();
             }
             4 => {
-                let _ = std::process::Command::new("shutdown")
+                let mut cmd = std::process::Command::new("shutdown");
+                let _ = crate::scrub_credential_env(&mut cmd)
                     .args(["/r", "/t", "0"])
                     .spawn();
             }
@@ -17892,9 +17904,8 @@ fn integrate_shell(app: *mut App, assoc_checked: &[bool; 18], user_extensions: &
                 if !enabled {
                     // Unregister: drop our ProgId; clear .ext default
                     // only if it still points at us.
-                    let q = std::process::Command::new("reg.exe")
+                    let q = reg_command()
                         .args(["query", &format!(r"HKCU\Software\Classes\.{ext}"), "/ve"])
-                        .env_remove("RUSTAR_PASSWORD")
                         .output();
                     let ours = q
                         .map(|o| {
@@ -17918,10 +17929,7 @@ fn integrate_shell(app: *mut App, assoc_checked: &[bool; 18], user_extensions: &
                         ]);
                     }
                     for args in cmds {
-                        let _ = std::process::Command::new("reg.exe")
-                            .args(&args)
-                            .env_remove("RUSTAR_PASSWORD")
-                            .output();
+                        let _ = reg_command().args(&args).output();
                     }
                     continue;
                 }
@@ -17952,12 +17960,7 @@ fn integrate_shell(app: *mut App, assoc_checked: &[bool; 18], user_extensions: &
                     ],
                 ];
                 for args in commands {
-                    // Never leak the session password env to children.
-                    match std::process::Command::new("reg.exe")
-                        .args(&args)
-                        .env_remove("RUSTAR_PASSWORD")
-                        .output()
-                    {
+                    match reg_command().args(&args).output() {
                         Ok(out) if out.status.success() => {}
                         Ok(out) => failures.push(format!(
                             ".{ext}: {}",

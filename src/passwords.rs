@@ -270,13 +270,21 @@ pub fn vault_change_master(old: &str, new: &str) -> io::Result<()> {
     store(new, &entries)
 }
 
+/// Read a credential variable and remove it from the
+/// environment, so no child process started later inherits
+/// it. The value lives only in the caller's buffer.
+fn take_credential_env(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok().filter(|v| !v.is_empty());
+    std::env::remove_var(name);
+    value
+}
+
 /// Master password from RUSTAR_MASTER_PASSWORD, else one stdin line.
 /// Never echoed by us; set the env var to avoid terminal echo.
+/// The variable is removed from the environment once read.
 pub fn master_from_env_or_stdin() -> io::Result<String> {
-    if let Ok(pw) = std::env::var("RUSTAR_MASTER_PASSWORD") {
-        if !pw.is_empty() {
-            return Ok(pw);
-        }
+    if let Some(pw) = take_credential_env("RUSTAR_MASTER_PASSWORD") {
+        return Ok(pw);
     }
     eprint!("Master password: ");
     let mut line = String::new();
@@ -310,8 +318,8 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
                 return Err(bad("passwords add takes only a name; the password comes from RUSTAR_SAVED_PASSWORD or stdin, never argv"));
             }
             let master = master_from_env_or_stdin()?;
-            let saved = match std::env::var("RUSTAR_SAVED_PASSWORD") {
-                Ok(pw) if !pw.is_empty() => pw,
+            let saved = match take_credential_env("RUSTAR_SAVED_PASSWORD") {
+                Some(pw) => pw,
                 _ => {
                     eprint!("Password to save for {name:?}: ");
                     let mut line = String::new();
@@ -332,8 +340,8 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
         }
         "change-master" => {
             let old = master_from_env_or_stdin()?;
-            let new = match std::env::var("RUSTAR_NEW_MASTER_PASSWORD") {
-                Ok(pw) if !pw.is_empty() => pw,
+            let new = match take_credential_env("RUSTAR_NEW_MASTER_PASSWORD") {
+                Some(pw) => pw,
                 _ => {
                     eprint!("New master password: ");
                     let mut line = String::new();
