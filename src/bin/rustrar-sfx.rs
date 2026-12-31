@@ -231,6 +231,30 @@ fn parse_script(comment: &str) -> Script {
     s
 }
 
+/// True for an environment variable a script must never
+/// expand: credential carriers and secret-looking names.
+/// Expanding one into a Setup command line would hand the
+/// value to another program and to the process list; such
+/// references stay literal, like unknown names.
+fn var_is_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "RUSTAR_PASSWORD"
+            | "RUSTAR_MASTER_PASSWORD"
+            | "RUSTAR_NEW_MASTER_PASSWORD"
+            | "RUSTAR_SAVED_PASSWORD"
+            | "RARINISWITCHES"
+    ) || upper.starts_with("RUSTAR_")
+        || upper.starts_with("RARINI")
+        || [
+            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY", "APIKEY",
+            "PRIVATE_KEY", "CREDENTIAL", "AUTH_KEY", "ACCESS_KEY",
+        ]
+        .iter()
+        .any(|marker| upper.contains(marker))
+}
+
 fn expand_vars(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
@@ -240,7 +264,13 @@ fn expand_vars(value: &str) -> String {
         match after.find('%') {
             Some(end) if end > 0 => {
                 let name = &after[..end];
-                match env::var(name).or_else(|_| env::var(name.to_ascii_uppercase())) {
+                let found = if var_is_secret(name) {
+                    Err(env::VarError::NotPresent)
+                } else {
+                    env::var(name)
+                        .or_else(|_| env::var(name.to_ascii_uppercase()))
+                };
+                match found {
                     Ok(v) => out.push_str(&v),
                     Err(_) => {
                         out.push('%');
@@ -1268,16 +1298,116 @@ fn probe_writable(
 /// elevation is unavailable, already used, or declined. A
 /// declined prompt under Silent=1 stays quiet: main reads
 /// the silent level and shows no error dialog for it.
+/// Classic SFX command-line overrides: -s[1|2] silent,
+/// -d<path> destination, -o+ overwrite / -o- skip, -y
+/// assume yes. Anything else is refused before extraction:
+/// an unknown flag must never be silently ignored while
+/// Setup runs. The elevation guard is honoured only in
+/// the leading position the relaunch itself puts it in.
+#[derive(Default)]
+struct StubArgv {
+    silent: u8,
+    dest: Option<String>,
+    overwrite: Option<String>,
+}
+
+fn parse_stub_argv(
+    args: &[String],
+) -> io::Result<(bool, bool, StubArgv, Vec<String>)> {
+    let mut rest = args;
+    let mut elevated = false;
+    let mut elevated_retry = false;
+    if let Some(first) = rest.first() {
+        if first == ELEVATED_ARG {
+            elevated = true;
+            rest = &rest[1..];
+        } else if first == ELEVATED_RETRY_ARG {
+            elevated_retry = true;
+            rest = &rest[1..];
+        }
+    }
+    let mut out = StubArgv::default();
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        match a.as_str() {
+            "-s" | "-s1" => out.silent = out.silent.max(1),
+            "-s2" => out.silent = out.silent.max(2),
+            "-o+" => out.overwrite = Some("overwrite".into()),
+            "-o-" => out.overwrite = Some("skip".into()),
+            "-y" => {
+                out.overwrite = Some("overwrite".into());
+                out.silent = out.silent.max(2);
+            }
+            "-d" => {
+                i += 1;
+                let dest = rest.get(i).filter(|d| !d.is_empty()).ok_or_else(|| {
+                    bad("SFX -d needs a destination path")
+                })?;
+                out.dest = Some(dest.clone());
+            }
+            _ if a.starts_with("-d") && a.len() > 2 => {
+                out.dest = Some(a[2..].to_string());
+            }
+            _ => {
+                return Err(bad(
+                    "unsupported SFX argument (use -s, -d<path>, -o+, -o- or -y)",
+                ))
+            }
+        }
+        i += 1;
+    }
+    Ok((elevated, elevated_retry, out, rest.to_vec()))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
 fn elevate_once(
     exe: &Path,
     guard: &str,
+    carry: &[String],
     already: bool,
     denied: io::Error,
 ) -> io::Result<()> {
     #[cfg(windows)]
     {
         if !already && !win::is_elevated() {
-            match win::relaunch_elevated(exe, guard) {
+            // The guard leads; the SFX overrides follow, so
+            // the elevated copy installs to the same place
+            // with the same silence and overwrite mode.
+            let mut params = vec![guard.to_string()];
+            params.extend(carry.iter().cloned());
+            let params = params
+                .iter()
+                .map(|a| quote_arg(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            match win::relaunch_elevated(exe, &params) {
                 win::Elevation::Ran(code) => std::process::exit(code as i32),
                 win::Elevation::Declined => {
                     return Err(bad(
@@ -1290,18 +1420,33 @@ fn elevate_once(
     }
     #[cfg(not(windows))]
     {
-        let _ = (exe, guard, already);
+        let _ = (exe, guard, carry, already);
     }
     Err(denied)
 }
 
 fn run() -> io::Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let elevated = args.iter().any(|a| a == ELEVATED_ARG);
-    let elevated_retry = args.iter().any(|a| a == ELEVATED_RETRY_ARG);
+    // args_os: a non-UTF-8 argument must not panic the
+    // stub (env::args does); it simply matches no guard.
+    let args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let (elevated, elevated_retry, argv, carry) = parse_stub_argv(&args)?;
     let exe = env::current_exe()?;
     let (entries, comment, shift) = read_payload(&exe)?;
-    let script = parse_script(&comment);
+    let mut script = parse_script(&comment);
+    // Command-line overrides win over the script.
+    if argv.silent > 0 {
+        script.silent = script.silent.max(argv.silent);
+    }
+    if let Some(dest) = &argv.dest {
+        script.path = Some(dest.clone());
+        script.temp_mode = false;
+    }
+    if let Some(overwrite) = &argv.overwrite {
+        script.overwrite = Some(overwrite.clone());
+    }
     SILENT_LEVEL.store(script.silent, std::sync::atomic::Ordering::Relaxed);
     // A malformed script fails before prompts or extraction,
     // never after files are already written.
@@ -1424,6 +1569,7 @@ fn run() -> io::Result<()> {
                 return elevate_once(
                     &exe,
                     ELEVATED_ARG,
+                    &carry,
                     elevated || elevated_retry,
                     e,
                 );
@@ -1447,14 +1593,15 @@ fn run() -> io::Result<()> {
             #[cfg(not(windows))]
             eprintln!("{msg}");
         }
-        if let Some(setup) = &script.setup {
-            let setup = expand_vars(setup);
+        if let Some(script_setup) = &script.setup {
+            let setup = expand_vars(script_setup);
             let parts = setup_parts(&setup);
             let Some((program, args)) = parts.split_first() else {
                 return Err(bad("SFX Setup command is empty"));
             };
             if progress {
-                println!("Running setup: {setup}");
+                // Script text, not the expanded form.
+                println!("Running setup: {script_setup}");
             }
             let in_dest = dest.join(program);
             let program_path = if in_dest.is_file() {
@@ -1484,10 +1631,10 @@ fn run() -> io::Result<()> {
                 .env_remove("RUSTAR_SAVED_PASSWORD")
                 .env_remove("RUSTAR_NEW_MASTER_PASSWORD")
                 .status()
-                .map_err(|e| bad(&format!("SFX Setup {setup}: {e}")))?;
+                .map_err(|e| bad(&format!("SFX Setup {script_setup}: {e}")))?;
             if !status.success() {
                 return Err(bad(&format!(
-                    "SFX Setup {setup} exited with {status}"
+                    "SFX Setup {script_setup} exited with {status}"
                 )));
             }
         }
@@ -1510,6 +1657,7 @@ fn run() -> io::Result<()> {
             return elevate_once(
                 &exe,
                 ELEVATED_RETRY_ARG,
+                &carry,
                 elevated || elevated_retry,
                 e,
             );
@@ -1683,6 +1831,33 @@ mod tests {
             setup_parts("\"C:\\Program Files\\app.exe\" /quiet \"a b\""),
             ["C:\\Program Files\\app.exe", "/quiet", "a b"]
         );
+        // Credential and secret-looking variables never
+        // expand into a Setup command line.
+        env::set_var("RUSTAR_PASSWORD", "hunter2");
+        env::set_var("EXAMPLE_API_TOKEN", "hunter2");
+        assert_eq!(
+            expand_vars("setup.exe %RUSTAR_PASSWORD% %EXAMPLE_API_TOKEN%"),
+            "setup.exe %RUSTAR_PASSWORD% %EXAMPLE_API_TOKEN%"
+        );
+        env::remove_var("RUSTAR_PASSWORD");
+        env::remove_var("EXAMPLE_API_TOKEN");
+        // Classic argv overrides parse; the guard counts
+        // only leading; unknown arguments refuse.
+        let (elevated, retry, argv, carry) = parse_stub_argv(&[
+            ELEVATED_ARG.into(),
+            "-s".into(),
+            "-dC:\\My App".into(),
+            "-o+".into(),
+        ])
+        .unwrap();
+        assert!(elevated && !retry);
+        assert_eq!(argv.silent, 1);
+        assert_eq!(argv.dest.as_deref(), Some("C:\\My App"));
+        assert_eq!(argv.overwrite.as_deref(), Some("overwrite"));
+        assert_eq!(carry.len(), 3);
+        assert!(parse_stub_argv(&["--help".into()]).is_err());
+        assert!(parse_stub_argv(&["-s".into(), ELEVATED_ARG.into()]).is_err());
+        assert!(parse_stub_argv(&["-psecret".into()]).is_err());
     }
 
     fn zip_sfx(comment: &str, total: u16, junk: &[u8]) -> Vec<u8> {

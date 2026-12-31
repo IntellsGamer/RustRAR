@@ -158,7 +158,10 @@ fn extra_path() -> PathBuf {
 }
 fn load_extra() -> HashMap<String, String> {
     let mut map = HashMap::new();
-    if let Ok(text) = std::fs::read_to_string(extra_path()) {
+    // Legacy decode: one non-UTF-8 value must not drop
+    // every saved setting to defaults.
+    if let Ok(raw) = std::fs::read(extra_path()) {
+        let text = crate::decode_config_text(&raw);
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 map.insert(k.trim().to_string(), v.trim().to_string());
@@ -194,9 +197,10 @@ fn lines_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 fn load_lines(name: &str) -> Vec<String> {
-    std::fs::read_to_string(lines_path(name))
-        .map(|t| {
-            t.lines()
+    std::fs::read(lines_path(name))
+        .map(|raw| {
+            crate::decode_config_text(&raw)
+                .lines()
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect()

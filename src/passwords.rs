@@ -30,7 +30,14 @@ static CREDENTIAL_STORE: std::sync::Mutex<[Option<String>; 3]> =
 
 pub fn scrub_credential_env() {
     for (slot, key) in CREDENTIAL_ENV_KEYS.iter().enumerate() {
-        if let Ok(value) = std::env::var(key) {
+        // var_os, not var: a non-UTF-8 credential value is
+        // still a credential. Reading it with var() would
+        // both drop it (the operation then runs without it)
+        // and leave it in the environment for child
+        // processes to inherit. The legacy name decode is
+        // the same one non-UTF-8 argv gets.
+        if let Some(raw) = std::env::var_os(key) {
+            let value = crate::decode_raw_name(&crate::os_bytes(&raw));
             if !value.is_empty() {
                 if let Ok(mut store) = CREDENTIAL_STORE.lock() {
                     if store[slot].is_none() {
@@ -79,7 +86,9 @@ fn credential_env(key: &str) -> Option<String> {
 }
 
 pub fn vault_path() -> PathBuf {
-    if let Ok(p) = std::env::var("RUSTAR_VAULT") {
+    // var_os: a non-UTF-8 path is still the chosen vault;
+    // falling back to the default would silently swap it.
+    if let Some(p) = std::env::var_os("RUSTAR_VAULT") {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
