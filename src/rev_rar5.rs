@@ -1225,7 +1225,12 @@ mod tests {
         fs::write(dir.join("set.r00"), vec![b'B'; 40]).unwrap();
         assert!(volume_names(&dir, "set", 2, Some("set.part1.rar")).is_err());
         fs::remove_file(dir.join("set.r00")).unwrap();
-        assert!(volume_names(&dir, "set", 2, Some("set.rar")).is_err());
+        // A plain stem name invokes the set by its stem and
+        // aliases the first volume.
+        assert_eq!(
+            volume_names(&dir, "set", 2, Some("set.rar")).unwrap(),
+            vec!["set.part1.rar".to_string(), "set.part2.rar".to_string()]
+        );
         assert_eq!(
             volume_names(&dir, "set", 2, Some("set.part1.rar")).unwrap(),
             vec!["set.part1.rar".to_string(), "set.part2.rar".to_string()]
