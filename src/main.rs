@@ -406,16 +406,75 @@ const MAX_VOLUME_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
 /// Guard flag carried by the elevated relaunch.
 pub const ELEVATED_RETRY_ARG: &str = "--rustrar-elevated-retry";
 
+/// Ini switches travel to the elevated copy by reference: a
+/// file reference names the ini file to read the switches
+/// from, so a password switch inside it never appears in the
+/// elevated command line. Switches that came from the
+/// RARINISWITCHES environment variable have no file to name;
+/// non-secret ones travel as switch references, and a secret
+/// one refuses the relaunch instead of travelling visibly or
+/// being dropped. The references sit directly behind the
+/// loop guard, in the order the switches originally applied.
+const INI_FILE_ARG_PREFIX: &str = "--rustrar-ini-file=";
+const INI_SWITCH_ARG_PREFIX: &str = "--rustrar-ini-switch=";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IniRef {
+    File(PathBuf),
+    Switch(String),
+}
+
+/// Ini references carried by an elevated relaunch, recorded
+/// once at startup. Present (even when empty) only in the
+/// elevated copy: there the carried set is the whole ini
+/// switch set, and ambient environment or working-directory
+/// ini discovery must not add to or replace it.
+static CARRIED_INI: std::sync::OnceLock<Vec<IniRef>> =
+    std::sync::OnceLock::new();
+
 /// Remove the leading loop-guard flag an elevated relaunch
-/// prepends. Only the first argument counts: an operand that
-/// happens to share the name stays an operand.
-pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
-    if args.first().is_some_and(|a| a == ELEVATED_RETRY_ARG) {
-        args.remove(0);
-        true
-    } else {
-        false
+/// prepends, plus any ini references directly behind it,
+/// returning the references. Only the leading position
+/// counts: an operand that happens to share a name stays an
+/// operand.
+pub(crate) fn strip_elevation_prefix(args: &mut Vec<String>) -> Option<Vec<IniRef>> {
+    if !args.first().is_some_and(|a| a == ELEVATED_RETRY_ARG) {
+        return None;
     }
+    args.remove(0);
+    let mut refs = Vec::new();
+    while let Some(first) = args.first() {
+        if let Some(path) = first.strip_prefix(INI_FILE_ARG_PREFIX) {
+            refs.push(IniRef::File(PathBuf::from(path)));
+        } else if let Some(switch) = first.strip_prefix(INI_SWITCH_ARG_PREFIX) {
+            refs.push(IniRef::Switch(switch.to_string()));
+        } else {
+            break;
+        }
+        args.remove(0);
+    }
+    Some(refs)
+}
+
+/// Startup form: strip the prefix and record the carried ini
+/// set for the life of the process.
+pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
+    match strip_elevation_prefix(args) {
+        Some(refs) => {
+            let _ = CARRIED_INI.set(refs);
+            true
+        }
+        None => false,
+    }
+}
+
+/// True when a switch carries a secret value that must never
+/// appear in a relaunched command line: an attached password
+/// or header password. A saved-password name (-pm) is not a
+/// secret, and bare -p/-hp prompt instead of carrying one.
+fn switch_carries_secret(a: &str) -> bool {
+    (a.starts_with("-hp") && a.len() > 3)
+        || (a.starts_with("-p") && !a.starts_with("-pm") && a.len() > 2)
 }
 
 /// Silent level of the SFX stub running in this process:
@@ -750,7 +809,7 @@ fn elevation_applies(args: &[String]) -> bool {
                 | "gui-compress-email" | "gui-compress-rar-email" | "gui-convert" | "ch" | "s"
                 | "sfx" | "s-" | "split" | "join" | "r" | "repair" | "protect" | "rr" | "rv"
                 | "convert" | "cv" | "c" | "comment" | "cw" | "d" | "delete" | "rn" | "rename"
-                | "k" | "lock" | "unlock" | "sign" | "unsign" | "verify" | "rc"
+                | "k" | "lock" | "unlock" | "sign" | "unsign" | "rc"
             ) || cmd.contains('.')
                 || cmd.contains('/')
                 || cmd.contains('\\')
@@ -853,10 +912,32 @@ fn is_drive_relative(arg: &str) -> bool {
 }
 
 /// Rewrite a mapped-drive path (Z:\...) to its UNC form so the
-/// elevated copy, which has no drive mappings, finds it.
-fn unc_rewrite(arg: &str) -> String {
+/// elevated copy, which has no drive mappings, finds it. A
+/// drive whose mapping cannot be resolved is an error, never
+/// a pass-through: the same letter in the elevated copy is
+/// absent or points somewhere else, so carrying it unchanged
+/// would silently work on the wrong file.
+fn unc_rewrite_checked(arg: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
+        // Verbatim and device prefixes around a drive path:
+        // resolve the drive inside, then restore verbatim form
+        // when the result needs it.
+        for prefix in ["\\\\?\\", "\\\\.\\"] {
+            if let Some(inner) = arg.strip_prefix(prefix) {
+                if is_drive_path(inner) {
+                    let resolved = unc_rewrite_checked(inner)?;
+                    if resolved == inner {
+                        return Ok(arg.to_string());
+                    }
+                    return Ok(match resolved.strip_prefix("\\\\") {
+                        Some(unc) => format!("\\\\?\\UNC\\{unc}"),
+                        None => resolved,
+                    });
+                }
+                return Ok(arg.to_string());
+            }
+        }
         // Drive-relative paths resolve against the per-drive
         // current directory first; treating Z:foo as Z:\foo
         // points the elevated copy at a different file.
@@ -882,15 +963,14 @@ fn unc_rewrite(arg: &str) -> String {
             if got > 0 && (got as usize) < buf.len() {
                 let full = String::from_utf16_lossy(&buf[..got as usize]);
                 if !is_drive_relative(&full) {
-                    return unc_rewrite(&full);
+                    return unc_rewrite_checked(&full);
                 }
             }
-            // Resolution failed: leave the path unchanged rather
-            // than silently retargeting it at the drive root.
-            return arg.to_string();
+            return Err(format!(
+                "cannot resolve drive-relative path {arg} for an elevated relaunch; use a full path or re-run elevated"
+            ));
         }
-        let bytes = arg.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if is_drive_path(arg) {
             extern "system" {
                 fn WNetGetConnectionW(
                     local: *const u16,
@@ -903,7 +983,8 @@ fn unc_rewrite(arg: &str) -> String {
                     max: u32,
                 ) -> u32;
             }
-            let local: Vec<u16> = format!("{}:", bytes[0] as char)
+            let drive = arg.as_bytes()[0] as char;
+            let local: Vec<u16> = format!("{drive}:")
                 .encode_utf16()
                 .chain([0])
                 .collect();
@@ -927,34 +1008,84 @@ fn unc_rewrite(arg: &str) -> String {
                 let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                 let unc = String::from_utf16_lossy(&buf[..end]);
                 if unc.starts_with("\\\\") {
-                    return format!("{}{}", unc.trim_end_matches('\\'), suffix);
+                    return Ok(format!("{}{}", unc.trim_end_matches('\\'), suffix));
                 }
             }
-            // SUBST drives resolve through the DOS device map.
+            // The DOS device map separates the remaining cases:
+            // SUBST targets, network redirector targets (a
+            // remembered mapping WNet could not report, e.g.
+            // disconnected), and plain local volumes.
             let mut dev = vec![0u16; 32768];
             let got =
                 unsafe { QueryDosDeviceW(local.as_ptr(), dev.as_mut_ptr(), dev.len() as u32) };
-            if got > 0 {
-                let end = dev.iter().position(|&c| c == 0).unwrap_or(dev.len());
-                let target = String::from_utf16_lossy(&dev[..end]);
-                if let Some(path) = target.strip_prefix("\\??\\") {
-                    if path.len() >= 2 && path.as_bytes()[1] == b':' {
-                        return format!("{}{}", path.trim_end_matches('\\'), suffix);
-                    }
-                    if let Some(unc) = path.strip_prefix("UNC\\") {
-                        return format!("\\\\{}{}", unc.trim_end_matches('\\'), suffix);
-                    }
+            if got == 0 {
+                return Err(format!(
+                    "drive {drive}: is not present in this session, so {arg} cannot be carried into an elevated relaunch; use a UNC or local path or re-run elevated"
+                ));
+            }
+            let end = dev.iter().position(|&c| c == 0).unwrap_or(dev.len());
+            let target = String::from_utf16_lossy(&dev[..end]);
+            if let Some(path) = target.strip_prefix("\\??\\") {
+                if let Some(unc) = path.strip_prefix("UNC\\") {
+                    return Ok(format!("\\\\{}{}", unc.trim_end_matches('\\'), suffix));
+                }
+                if is_drive_path(path) {
+                    // SUBST target: it may itself sit on a
+                    // mapped drive, so resolve it the same way.
+                    let base = unc_rewrite_checked(path.trim_end_matches('\\'))?;
+                    return Ok(format!("{}{}", base.trim_end_matches('\\'), suffix));
                 }
             }
+            for redirector in ["\\Device\\LanmanRedirector\\", "\\Device\\Mup\\"] {
+                if let Some(rest) = target.strip_prefix(redirector) {
+                    // LanmanRedirector may carry a session tag
+                    // (";Z:0000...") before server\share.
+                    let rest = if let Some(tagged) = rest.strip_prefix(';') {
+                        tagged.split_once('\\').map(|(_, r)| r).unwrap_or("")
+                    } else {
+                        rest
+                    };
+                    let mut parts = rest.splitn(3, '\\');
+                    if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+                        if !server.is_empty() && !share.is_empty() {
+                            let tail = parts.next().unwrap_or("");
+                            let tail = if tail.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\\{}", tail.trim_end_matches('\\'))
+                            };
+                            return Ok(format!("\\\\{server}\\{share}{tail}{suffix}"));
+                        }
+                    }
+                    return Err(format!(
+                        "drive {drive}: is a network mapping whose UNC target cannot be determined, so {arg} cannot be carried into an elevated relaunch; use the UNC path or re-run elevated"
+                    ));
+                }
+            }
+            if target.starts_with("\\Device\\HarddiskVolume")
+                || target.starts_with("\\Device\\CdRom")
+                || target.starts_with("\\Device\\Floppy")
+                || target.starts_with("\\Device\\Ramdisk")
+                || target.starts_with("\\Device\\Vhd")
+            {
+                // Plain local volume: the letter means the
+                // same thing elevated.
+                return Ok(arg.to_string());
+            }
+            return Err(format!(
+                "drive {drive}: resolves to an unrecognised device ({target}), so {arg} cannot be carried into an elevated relaunch; use a UNC or local path or re-run elevated"
+            ));
         }
     }
-    arg.to_string()
+    Ok(arg.to_string())
 }
 
 /// UNC-rewrite mapped drives embedded in switch values
-/// (-opX:\dest, @X:\list, --sfx-path=X:\...) as well as whole
-/// path arguments.
-fn unc_rewrite_arg(arg: &str) -> String {
+/// (-opX:\dest, @X:\list, -sfxX:\module...) as well as whole
+/// path arguments. Exclude/include patterns (-x/-n) rewrite
+/// too: the input paths they match against arrive in UNC
+/// form, so a mapped-drive pattern would match nothing.
+fn unc_rewrite_arg(arg: &str) -> Result<String, String> {
     for prefix in [
         "-op",
         "-w",
@@ -967,6 +1098,9 @@ fn unc_rewrite_arg(arg: &str) -> String {
         "@",
         "-x@",
         "-n@",
+        "-x",
+        "-n",
+        "-sfx",
         // Not path-valued: -pm is a saved-password name and
         // --sfx-path/--sfx-license/--sfx-setup are target-machine
         // script text; rewriting them corrupts their meaning.
@@ -974,33 +1108,102 @@ fn unc_rewrite_arg(arg: &str) -> String {
         "--sfx-image=",
     ] {
         if let Some(rest) = arg.strip_prefix(prefix) {
-            let rewritten = unc_rewrite(rest);
+            let rewritten = unc_rewrite_checked(rest)?;
             if rewritten != rest {
-                return format!("{prefix}{rewritten}");
+                return Ok(format!("{prefix}{rewritten}"));
             }
         }
     }
-    unc_rewrite(arg)
+    unc_rewrite_checked(arg)
 }
 
-/// Arguments for the elevated copy: the loop guard plus the
-/// same arguments, with mapped-drive paths rewritten to UNC
-/// form (an elevated token has no drive mappings). Literal
-/// operands (entry names, comment text) travel verbatim.
-fn elevation_params(args: &[String]) -> Vec<String> {
+/// Arguments for the elevated copy: the loop guard, the ini
+/// references, then the same arguments, with mapped-drive
+/// paths rewritten to UNC form (an elevated token has no
+/// drive mappings). Literal operands (entry names, comment
+/// text) travel verbatim. Anything that cannot travel
+/// faithfully (a secret switch with no ini file to reference,
+/// a mapped drive with no resolvable UNC target) is an error
+/// here, before any prompt, never a silent change of meaning
+/// in the elevated copy.
+fn elevation_params(args: &[String]) -> Result<Vec<String>, String> {
+    let ini = ini_sources(args).map_err(|e| e.to_string())?;
+    elevation_params_with_ini(args, &ini)
+}
+
+fn elevation_params_with_ini(
+    args: &[String],
+    ini: &IniSources,
+) -> Result<Vec<String>, String> {
+    let mut out = vec![ELEVATED_RETRY_ARG.to_string()];
+    for ini_ref in &ini.refs {
+        match ini_ref {
+            IniRef::Switch(switch) => {
+                if switch_carries_secret(switch) {
+                    return Err(
+                        "a password switch from RARINISWITCHES cannot be carried into an elevated relaunch without exposing it in the command line; move it to rar.ini or re-run elevated"
+                            .to_string(),
+                    );
+                }
+                out.push(format!(
+                    "{INI_SWITCH_ARG_PREFIX}{}",
+                    unc_rewrite_arg(switch)?
+                ));
+            }
+            IniRef::File(path) => {
+                let switches = ini
+                    .file_switches
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_default();
+                // A mapped-drive path inside the ini file
+                // (-op, -w, -ilog, ...) would still name the
+                // absent mapping when the elevated copy reads
+                // the file. Carry such a file's switches
+                // explicitly, rewritten, instead of by
+                // reference; with a secret switch present
+                // neither route is safe, so refuse clearly.
+                let mut rewritten = Vec::with_capacity(switches.len());
+                let mut needs_rewrite = false;
+                for switch in &switches {
+                    let carried = unc_rewrite_arg(switch).map_err(|e| {
+                        format!("in ini file {}: {e}", path.display())
+                    })?;
+                    needs_rewrite |= carried != *switch;
+                    rewritten.push(carried);
+                }
+                if needs_rewrite {
+                    if switches.iter().any(|s| switch_carries_secret(s)) {
+                        return Err(format!(
+                            "ini file {} mixes a password switch with a mapped-drive path, so its switches cannot be carried into an elevated relaunch safely; use UNC paths in the ini file or re-run elevated",
+                            path.display()
+                        ));
+                    }
+                    for switch in rewritten {
+                        out.push(format!("{INI_SWITCH_ARG_PREFIX}{switch}"));
+                    }
+                } else {
+                    out.push(format!(
+                        "{INI_FILE_ARG_PREFIX}{}",
+                        unc_rewrite_checked(&path.to_string_lossy())?
+                    ));
+                }
+            }
+        }
+    }
     let literal_cmd =
         parsed_command(args).is_some_and(|(_, cmd)| literal_command(cmd));
     let roles = arg_roles(args);
     let mut operands_seen = 0usize;
-    let mut out = vec![ELEVATED_RETRY_ARG.to_string()];
     for (arg, role) in args.iter().zip(&roles) {
         let carried = match role {
-            ArgRole::Switch => unc_rewrite_arg(arg),
+            ArgRole::Switch => unc_rewrite_arg(arg)?,
             ArgRole::Command => {
                 // A bare archive path is a path; a command word
                 // is not, even when it contains a colon.
                 if is_drive_path(arg) || arg.contains(['/', '\\']) {
-                    unc_rewrite_arg(arg)
+                    unc_rewrite_arg(arg)?
                 } else {
                     arg.clone()
                 }
@@ -1010,14 +1213,14 @@ fn elevation_params(args: &[String]) -> Vec<String> {
                 if literal_cmd && operands_seen > 1 {
                     arg.clone()
                 } else {
-                    unc_rewrite_arg(arg)
+                    unc_rewrite_arg(arg)?
                 }
             }
             ArgRole::SwitchValue | ArgRole::Separator => arg.clone(),
         };
         out.push(carried);
     }
-    out
+    Ok(out)
 }
 
 /// Relaunch this executable elevated with the same arguments
@@ -1030,6 +1233,12 @@ fn elevation_params(args: &[String]) -> Vec<String> {
 /// prompting, so automated checks never wait on a consent
 /// dialog.
 pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
+    // Validate the carried arguments first, even under the
+    // dry seam: a relaunch that cannot carry its ini switches
+    // or mapped-drive paths faithfully refuses here, before
+    // any prompt, instead of running changed or unencrypted.
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let params = elevation_params(args).map_err(bad_write)?;
     if env::var("RUSTAR_ELEVATE_DRY").is_ok_and(|v| v == "1") {
         return Err(bad_write(
             "elevation required: the target needs administrator rights (dry run, no prompt shown)",
@@ -1064,17 +1273,23 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
         }
         let exe = env::current_exe()
             .map_err(|e| bad_write(format!("cannot locate own executable to elevate: {e}")))?;
-        let params = elevation_params(args)
+        // The executable and working directory may themselves
+        // sit on a mapped drive the elevated copy cannot see.
+        let exe = unc_rewrite_checked(&exe.to_string_lossy()).map_err(bad_write)?;
+        let params = params
             .iter()
             .map(|a| quote_windows_arg(a))
             .collect::<Vec<_>>()
             .join(" ");
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
         let verb = wide("runas");
-        let file = wide(&exe.to_string_lossy());
+        let file = wide(&exe);
         let parameters = wide(&params);
-        let cwd = env::current_dir().unwrap_or_default();
-        let directory = wide(&unc_rewrite(&cwd.to_string_lossy()));
+        let cwd = env::current_dir()
+            .map_err(|e| bad_write(format!("cannot determine working directory to elevate: {e}")))?;
+        let directory = wide(
+            &unc_rewrite_checked(&cwd.to_string_lossy()).map_err(bad_write)?,
+        );
         let mut info = ShellExecuteInfoW {
             cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
             f_mask: 0x0000_0040, // SEE_MASK_NOCLOSEPROCESS
@@ -1376,33 +1591,92 @@ fn elevation_probe(args: &[String]) -> ElevationProbe {
 
 fn probe_dir_writable(dir: &Path) -> io::Result<()> {
     let probe = dir.join(format!(".rustrar-elev-probe-{}", unique_suffix()));
-    let file = create_private_file(&probe)?;
-    drop(file);
-    fs::remove_file(long_path(&probe))
+    // The probe file removes itself: delete-on-close on
+    // Windows, unlink while open on Unix. A separate remove
+    // step could fail after a successful create (create
+    // allowed, delete denied), leaking the probe file into
+    // the destination and misreporting the folder as denied.
+    // Requiring delete access up front is also the honest
+    // test: staged output needs create and rename/delete
+    // rights in the destination folder.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            // GENERIC_WRITE | DELETE, FILE_FLAG_DELETE_ON_CLOSE.
+            .access_mode(0x4000_0000 | 0x0001_0000)
+            .custom_flags(0x0400_0000)
+            .share_mode(0x7)
+            .open(long_path(&probe))?;
+        drop(file);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(long_path(&probe))?;
+        let _ = fs::remove_file(long_path(&probe));
+        drop(file);
+        Ok(())
+    }
 }
 
-/// Post-error elevation decision: prompt only when the
-/// destination itself is denied, or when the command has no
-/// single obvious destination to probe (SFX stub, GUI). A
-/// denied source read with a writable destination, a read-only
-/// destination, stdin-fed input, an already-elevated process,
-/// and the elevated retry itself never prompt.
+/// Post-error elevation decision. A writable destination
+/// folder does not settle it: extraction into a writable
+/// folder can still be denied by a protected subfolder or
+/// file inside it, and that must offer elevation. What never
+/// prompts: a read-only destination (administrator rights do
+/// not clear the attribute), an error that clearly names
+/// reading a source operand, stdin-fed input, an
+/// already-elevated process, and the elevated retry itself.
 fn post_error_elevation(
     args: &[String],
+    err_msg: &str,
     denied: bool,
     elevated: bool,
     already_retried: bool,
     stdin_fed: bool,
 ) -> bool {
-    elevation_applies(args)
-        && !stdin_fed
-        && !sfx_setup_attempted()
-        && should_elevate(denied, elevated, already_retried)
-        && match elevation_probe(args) {
-            ElevationProbe::Denied => true,
-            ElevationProbe::ReadOnly(_) => false,
-            ElevationProbe::Writable => elevation_target(args).is_none(),
+    if !elevation_applies(args)
+        || stdin_fed
+        || sfx_setup_attempted()
+        || !should_elevate(denied, elevated, already_retried)
+    {
+        return false;
+    }
+    let msg = err_msg.to_ascii_lowercase();
+    if msg.contains("read-only") || msg.contains("readonly") {
+        return false;
+    }
+    match elevation_probe(args) {
+        ElevationProbe::Denied => true,
+        ElevationProbe::ReadOnly(_) => false,
+        ElevationProbe::Writable => {
+            // Suppress only a clear source-read denial: the
+            // message names a non-destination operand as the
+            // file that could not be opened or read, and does
+            // not name the destination. Anything else (a
+            // denied subfolder, an unnamed denial) offers.
+            let target = elevation_target(args)
+                .map(|p| p.to_string_lossy().to_ascii_lowercase());
+            let names_target = target
+                .as_deref()
+                .is_some_and(|t| t.len() > 1 && msg.contains(t));
+            let source_read = (msg.contains("cannot open")
+                || msg.contains("cannot read"))
+                && command_operands(args).iter().any(|operand| {
+                    let operand = operand.to_string_lossy().to_ascii_lowercase();
+                    operand.len() > 1
+                        && Some(operand.as_str()) != target.as_deref()
+                        && msg.contains(&operand)
+                });
+            names_target || !source_read
         }
+    }
 }
 
 /// RAR -v size: no unit=1000s, K=1000s,k=KiB,M=millions,m=MiB,
@@ -1703,7 +1977,13 @@ fn main() -> ExitCode {
     // literal operand, entry name, or separate switch value
     // never triggers background mode, logging, or the stdin
     // guards, and an ini switch always counts.
-    let ini_switches = ini_default_switches(&args);
+    let ini_switches = match ini_default_switches(&args) {
+        Ok(switches) => switches,
+        Err(e) => {
+            eprintln!("rustrar: {e}");
+            return ExitCode::from(5);
+        }
+    };
     let mut elev_args = ini_switches.clone();
     elev_args.extend(args.iter().cloned());
     // An SFX stub run (no arguments, payload appended) reads
@@ -1744,6 +2024,21 @@ fn main() -> ExitCode {
             let mut child_args: Vec<String> = Vec::new();
             if env::var("RUSTAR_ELEVATED_RETRY").is_ok() {
                 child_args.push(ELEVATED_RETRY_ARG.to_string());
+                // The carried ini set travels with the guard;
+                // without it the child would drop those
+                // switches (a dropped -hp encrypts nothing).
+                if let Some(carried) = CARRIED_INI.get() {
+                    for ini_ref in carried {
+                        child_args.push(match ini_ref {
+                            IniRef::File(path) => {
+                                format!("{INI_FILE_ARG_PREFIX}{}", path.display())
+                            }
+                            IniRef::Switch(switch) => {
+                                format!("{INI_SWITCH_ARG_PREFIX}{switch}")
+                            }
+                        });
+                    }
+                }
             }
             child_args.extend(
                 args.iter()
@@ -1848,6 +2143,7 @@ fn main() -> ExitCode {
     if let Err(e) = &result {
         if post_error_elevation(
             &elev_args,
+            &e.to_string(),
             is_access_denied(e),
             is_elevated() && !dry,
             elev_guard,
@@ -5137,30 +5433,96 @@ pub fn unique_out(mut out: PathBuf) -> PathBuf {
     out
 }
 
+/// Ini default switches with their sources, so an elevation
+/// relaunch can carry exactly this set (see IniRef).
+struct IniSources {
+    refs: Vec<IniRef>,
+    switches: Vec<String>,
+    file_switches: Vec<(PathBuf, Vec<String>)>,
+}
+
+fn ini_file_switches(path: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("switches=") {
+            out.extend(v.split_whitespace().map(str::to_string));
+        }
+    }
+    Some(out)
+}
+
 /// rar.ini switches= / RARINISWITCHES defaults (unless -cfg-).
-fn ini_default_switches(raw_args: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// In an elevated copy the carried references are the whole
+/// set: a referenced file that cannot be read, or no longer
+/// carries switches, is an error rather than a silent drop
+/// (a dropped -hp would produce an unencrypted archive).
+fn ini_sources(raw_args: &[String]) -> io::Result<IniSources> {
+    let mut sources = IniSources {
+        refs: Vec::new(),
+        switches: Vec::new(),
+        file_switches: Vec::new(),
+    };
     // Only a switch-position -cfg- suppresses the defaults; a
     // literal operand or entry name with that text does not.
     if switch_token_indices(raw_args)
         .iter()
         .any(|&i| raw_args[i] == "-cfg-")
     {
-        return out;
+        return Ok(sources);
     }
-    if let Ok(s) = env::var("RARINISWITCHES") {
-        out.extend(s.split_whitespace().map(str::to_string));
-    }
-    for ini in ["rar.ini", "rustrar.ini"] {
-        if let Ok(text) = fs::read_to_string(ini) {
-            for line in text.lines() {
-                if let Some(v) = line.trim().strip_prefix("switches=") {
-                    out.extend(v.split_whitespace().map(str::to_string));
+    if let Some(carried) = CARRIED_INI.get() {
+        for ini_ref in carried {
+            match ini_ref {
+                IniRef::Switch(switch) => {
+                    sources.refs.push(ini_ref.clone());
+                    sources.switches.push(switch.clone());
+                }
+                IniRef::File(path) => {
+                    let switches = ini_file_switches(path).ok_or_else(|| {
+                        bad_write(format!(
+                            "cannot read ini switches file {}; refusing to continue without the switches it carries",
+                            path.display()
+                        ))
+                    })?;
+                    if switches.is_empty() {
+                        return Err(bad_write(format!(
+                            "ini switches file {} no longer carries switches; refusing to continue without them",
+                            path.display()
+                        )));
+                    }
+                    sources.refs.push(ini_ref.clone());
+                    sources.switches.extend(switches.iter().cloned());
+                    sources.file_switches.push((path.clone(), switches));
                 }
             }
         }
+        return Ok(sources);
     }
-    out
+    if let Ok(s) = env::var("RARINISWITCHES") {
+        for switch in s.split_whitespace() {
+            sources.refs.push(IniRef::Switch(switch.to_string()));
+            sources.switches.push(switch.to_string());
+        }
+    }
+    for ini in ["rar.ini", "rustrar.ini"] {
+        if let Some(switches) = ini_file_switches(Path::new(ini)) {
+            if switches.is_empty() {
+                continue;
+            }
+            let path = env::current_dir()
+                .map(|cwd| cwd.join(ini))
+                .unwrap_or_else(|_| PathBuf::from(ini));
+            sources.refs.push(IniRef::File(path.clone()));
+            sources.switches.extend(switches.iter().cloned());
+            sources.file_switches.push((path, switches));
+        }
+    }
+    Ok(sources)
+}
+
+fn ini_default_switches(raw_args: &[String]) -> io::Result<Vec<String>> {
+    Ok(ini_sources(raw_args)?.switches)
 }
 
 fn run(raw_args: &[String]) -> io::Result<()> {
@@ -5185,7 +5547,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     ] {
         env::remove_var(key);
     }
-    let mut with_defaults: Vec<String> = ini_default_switches(raw_args);
+    let mut with_defaults: Vec<String> = ini_default_switches(raw_args)?;
     with_defaults.extend(raw_args.iter().cloned());
     let raw_args: &[String] = &with_defaults;
     let mut owned: Vec<String> = Vec::new();
@@ -36825,6 +37187,8 @@ mod tests {
         assert!(elevation_applies(&["rr5".into(), "a.rar".into()]));
         assert!(!elevation_applies(&["c".into(), "a.rar".into()]));
         assert!(elevation_applies(&["config".into()]));
+        // Verify only reads: a denial there never prompts.
+        assert!(!elevation_applies(&["verify".into(), "a.rar".into()]));
         // Windows argument quoting round-trips spaces/quotes.
         assert_eq!(quote_windows_arg("plain"), "plain");
         assert_eq!(quote_windows_arg("a b"), "\"a b\"");
@@ -36842,24 +37206,84 @@ mod tests {
             "a".into(),
             "my archive.rar".into(),
         ];
-        assert!(take_elevation_guard(&mut args));
+        assert_eq!(strip_elevation_prefix(&mut args), Some(Vec::new()));
         assert_eq!(args, vec!["a".to_string(), "my archive.rar".into()]);
         let mut operand = vec![
             "d".to_string(),
             "a.rar".into(),
             ELEVATED_RETRY_ARG.to_string(),
         ];
-        assert!(!take_elevation_guard(&mut operand));
+        assert_eq!(strip_elevation_prefix(&mut operand), None);
         assert_eq!(operand.len(), 3);
+        // Ini references behind the guard strip with it, in
+        // order; the same text later in argv stays an operand.
+        let mut carried = vec![
+            ELEVATED_RETRY_ARG.to_string(),
+            format!("{INI_SWITCH_ARG_PREFIX}-r"),
+            format!("{INI_FILE_ARG_PREFIX}C:\\work\\rar.ini"),
+            "a".into(),
+            "x.rar".into(),
+        ];
+        assert_eq!(
+            strip_elevation_prefix(&mut carried),
+            Some(vec![
+                IniRef::Switch("-r".to_string()),
+                IniRef::File(PathBuf::from("C:\\work\\rar.ini")),
+            ])
+        );
+        assert_eq!(carried, vec!["a".to_string(), "x.rar".into()]);
         // Relaunch parameters: guard first, then the same
         // arguments; literal entry names travel verbatim.
         let args: Vec<String> = ["rn", "a.rar", "old name.txt", "new name.txt"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let params = elevation_params(&args);
+        let no_ini = IniSources {
+            refs: Vec::new(),
+            switches: Vec::new(),
+            file_switches: Vec::new(),
+        };
+        let params = elevation_params_with_ini(&args, &no_ini).unwrap();
         assert_eq!(params[0], ELEVATED_RETRY_ARG);
         assert_eq!(&params[1..], &args[..]);
+        // Ini switches travel by file reference: the secret
+        // inside the file never appears in the parameters.
+        let ini_path = PathBuf::from("C:\\work\\rar.ini");
+        let file_ini = IniSources {
+            refs: vec![IniRef::File(ini_path.clone())],
+            switches: vec!["-hpsecret".into(), "-r".into()],
+            file_switches: vec![(
+                ini_path,
+                vec!["-hpsecret".into(), "-r".into()],
+            )],
+        };
+        let params =
+            elevation_params_with_ini(&["a".into(), "x.rar".into()], &file_ini)
+                .unwrap();
+        assert!(params.iter().all(|p| !p.contains("secret")));
+        assert!(params[1].starts_with(INI_FILE_ARG_PREFIX));
+        // A secret switch from the environment has no file to
+        // reference: the relaunch refuses, naming the source
+        // and never the secret. A plain switch carries.
+        let env_secret = IniSources {
+            refs: vec![IniRef::Switch("-hpsecret".into())],
+            switches: vec!["-hpsecret".into()],
+            file_switches: Vec::new(),
+        };
+        let refused =
+            elevation_params_with_ini(&["a".into(), "x.rar".into()], &env_secret)
+                .unwrap_err();
+        assert!(refused.contains("RARINISWITCHES"));
+        assert!(!refused.contains("secret"));
+        let env_plain = IniSources {
+            refs: vec![IniRef::Switch("-r".into())],
+            switches: vec!["-r".into()],
+            file_switches: Vec::new(),
+        };
+        let params =
+            elevation_params_with_ini(&["a".into(), "x.rar".into()], &env_plain)
+                .unwrap();
+        assert_eq!(params[1], format!("{INI_SWITCH_ARG_PREFIX}-r"));
         // Declined consent is classified apart from other
         // launch failures, so callers can stay quiet.
         assert!(elevation_was_declined(&elevation_launch_error(1223)));
@@ -36921,15 +37345,59 @@ mod tests {
             dir.to_string_lossy().into_owned(),
         ];
         assert!(matches!(elevation_probe(&xargs), ElevationProbe::Writable));
-        // Post-error: a denied source read with a writable
-        // destination never prompts; no obvious destination
-        // (SFX stub) prompts once; guard and stdin block it.
-        assert!(!post_error_elevation(&xargs, true, false, false, false));
-        assert!(post_error_elevation(&[], true, false, false, false));
-        assert!(!post_error_elevation(&[], true, false, true, false));
-        assert!(!post_error_elevation(&[], true, true, false, false));
-        assert!(!post_error_elevation(&[], true, false, false, true));
-        assert!(!post_error_elevation(&[], false, false, false, false));
+        // The probe leaves nothing behind in the destination.
+        assert!(fs::read_dir(&dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("rustrar-elev-probe")
+        }));
+        // Post-error: a denied subfolder inside a writable
+        // destination offers elevation; a denied source read
+        // and a read-only file inside it never prompt; no
+        // obvious destination (SFX stub) prompts once; guard
+        // and stdin block it.
+        let sub_denied = format!(
+            "cannot create destination {}/protected/file.txt: Access is denied. (os error 5)",
+            dir.display()
+        );
+        assert!(post_error_elevation(
+            &xargs,
+            &sub_denied,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!post_error_elevation(
+            &xargs,
+            "cannot open a.rar: Access is denied. (os error 5)",
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!post_error_elevation(
+            &xargs,
+            "cannot create destination file.txt: the file is read-only (os error 5)",
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(post_error_elevation(
+            &[],
+            "Access is denied. (os error 5)",
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!post_error_elevation(&[], "denied", true, false, true, false));
+        assert!(!post_error_elevation(&[], "denied", true, true, false, false));
+        assert!(!post_error_elevation(&[], "denied", true, false, false, true));
+        assert!(!post_error_elevation(&[], "denied", false, false, false, false));
         let _ = fs::remove_dir_all(&dir);
     }
 

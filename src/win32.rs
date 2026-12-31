@@ -1131,20 +1131,30 @@ fn elevation_args_choice(
 fn err_box(owner: HWND, text: &str) {
     log_line(&format!("Error: {text}"));
     // A privileged target folder asks for elevation instead of
-    // failing, like the original: offer it once per process,
-    // relaunch the same command elevated (the dialog reopens
-    // there), and close this copy. Declining shows the error.
-    static ELEVATION_OFFERED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    // failing, like the original: relaunch the same command
+    // elevated (the dialog reopens there) and close this copy.
+    // Declining shows the error. Offers are spaced, not
+    // once-per-process: a batch must not re-prompt for every
+    // remaining archive, but a later, separate operation in
+    // the same window must be offered again.
+    static ELEVATION_OFFERED_AT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last_offer = ELEVATION_OFFERED_AT.load(std::sync::atomic::Ordering::SeqCst);
     if crate::gui_should_offer_elevation(text)
-        && !ELEVATION_OFFERED.swap(true, std::sync::atomic::Ordering::SeqCst)
+        && now_ms.saturating_sub(last_offer) > 60_000
     {
+        ELEVATION_OFFERED_AT.store(now_ms, std::sync::atomic::Ordering::SeqCst);
         if !confirm(
             owner,
             "Access to the destination folder was denied. It needs administrator rights.\n\nRestart RustRAR as administrator and try again?",
         ) {
-            // Declining is remembered for this process: a batch
-            // must not re-prompt for every remaining archive.
+            // Declining is remembered briefly (see above): a
+            // batch must not re-prompt for every remaining
+            // archive.
         } else {
             let recorded = crate::LAST_GUI_ACTION
                 .lock()
@@ -1166,7 +1176,7 @@ fn err_box(owner: HWND, text: &str) {
                 current_archive.as_deref(),
                 argv,
             );
-            crate::take_elevation_guard(&mut args);
+            crate::strip_elevation_prefix(&mut args);
             // Wait for the elevated copy (hidden meanwhile) so
             // its failure is reported here instead of exiting 0
             // and masking it; its exit code becomes ours.
@@ -1176,7 +1186,7 @@ fn err_box(owner: HWND, text: &str) {
             match crate::relaunch_elevated(&args, true) {
                 Ok(code) => std::process::exit(code as i32),
                 Err(e) => {
-                    // Offered once per process, even on failure:
+                    // The offer stamp above also covers failure:
                     // a batch must not re-prompt per archive.
                     unsafe {
                         let _ = ShowWindow(owner, SW_SHOWNORMAL);
@@ -1216,7 +1226,7 @@ fn request_admin_access(app: *mut App) {
             .collect();
         let mut args =
             elevation_args_choice(recorded, current_archive.as_deref(), argv);
-        crate::take_elevation_guard(&mut args);
+        crate::strip_elevation_prefix(&mut args);
         match crate::relaunch_elevated(&args, false) {
             Ok(_) => {
                 let _ = DestroyWindow((*app).hwnd);
@@ -5800,6 +5810,21 @@ impl App {
                             },
                     );
                 }
+            }
+            // Already elevated: the request item greys out
+            // instead of offering a relaunch that can only
+            // report the current state.
+            unsafe {
+                let _ = EnableMenuItem(
+                    menu,
+                    cmd::REQUEST_ADMIN as u32,
+                    MF_BYCOMMAND
+                        | if crate::is_elevated() {
+                            MF_GRAYED
+                        } else {
+                            MENU_ITEM_FLAGS(0)
+                        },
+                );
             }
             // Checkmarks for toggles.
             let checks: &[(i32, bool)] = &[

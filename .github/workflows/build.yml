@@ -255,12 +255,26 @@ jobs:
             }
             Write-Host "manifest ok: $file"
           }
+          # asInvoker is load-bearing: elevation is requested
+          # per operation, never at launch. A manifest that
+          # demands administrator rights (or the highest
+          # available) would prompt on every start.
           Assert-Manifest 'target\release\rustrar.exe' @(
             'Microsoft.Windows.Common-Controls', 'PerMonitorV2',
-            'longPathAware', 'supportedOS')
+            'longPathAware', 'supportedOS', 'asInvoker')
           Assert-Manifest 'target\release\rustrar-sfx.exe' @(
             'Microsoft.Windows.Common-Controls', 'PerMonitorV2',
-            'longPathAware', 'supportedOS')
+            'longPathAware', 'supportedOS', 'asInvoker')
+          foreach ($file in 'target\release\rustrar.exe',
+                            'target\release\rustrar-sfx.exe') {
+            $text = [Text.Encoding]::ASCII.GetString(
+              [IO.File]::ReadAllBytes($file))
+            foreach ($n in 'requireAdministrator', 'highestAvailable') {
+              if ($text.Contains($n)) {
+                throw "$file manifest must stay asInvoker, found: $n"
+              }
+            }
+          }
           # Shell DLL deliberately has NO manifest (SxS activation
           # inside Explorer is a crash suspect; it creates no windows).
           $dll = [Text.Encoding]::ASCII.GetString(

@@ -3552,7 +3552,9 @@ impl eframe::App for App {
                         if ui.add_enabled(has_archive, egui::Button::new("Generate report\tAlt+G")).clicked() { ui.close_menu(); self.generate_report(); }
                         if ui.button("Benchmark\tAlt+B").clicked() { ui.close_menu(); self.benchmark(); }
                         ui.separator();
-                        if ui.button("Request administrative access").clicked() { ui.close_menu(); self.request_admin_access(); }
+                        if ui.button("Profiles...").clicked() { ui.close_menu(); self.show_settings = true; }
+                        ui.separator();
+                        if ui.add_enabled(!crate::is_elevated(), egui::Button::new("Request administrative access")).clicked() { ui.close_menu(); self.request_admin_access(); }
                     });
                     ui.menu_button("Favorites", |ui| {
                         if ui.add_enabled(has_archive, egui::Button::new("Add to favorites...\tCtrl+F")).clicked() { ui.close_menu(); self.add_favorite(); }
@@ -5093,10 +5095,21 @@ impl App {
             .max_height(900.0)
             .default_width(420.0)
             .show(ctx, |ui| {
-                ui.label(text);
-                if ui.button("OK").clicked() {
-                    self.message = None;
-                }
+                ui.label(&text);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        self.message = None;
+                    }
+                    // A denied destination offers the elevated
+                    // restart here, matching the native front
+                    // end; declining the consent prompt is quiet.
+                    if crate::gui_should_offer_elevation(&text)
+                        && ui.button("Restart as administrator").clicked()
+                    {
+                        self.message = None;
+                        self.request_admin_access();
+                    }
+                });
             });
         if !open {
             self.message = None;
