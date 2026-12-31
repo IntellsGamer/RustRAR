@@ -13365,10 +13365,12 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
         && env::var("RUSTAR_VOLUME_ACTIVE").is_err()
     {
         for p in existing_volume_files(archive) {
-            let _ = fs::remove_file(p);
+            let id = stable_file_identity(&p);
+            let _ = remove_staged_file_id(&p, id);
         }
         if archive.is_file() {
-            fs::remove_file(archive)?;
+            let id = stable_file_identity(archive);
+            remove_staged_file_id(archive, id)?;
         }
     }
     // Volume splitting: build the whole archive to a temp sibling,
@@ -13574,6 +13576,15 @@ fn create_volumes(archive: &Path, inputs: &[String], sizes: &[u64]) -> io::Resul
     // so recreating smaller never leaves a stale tail.
     let fname = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let existing_files = existing_volume_files(archive);
+    // Identities as scanned: the previous set is removed
+    // only after the new archive builds, and a part that
+    // was replaced meanwhile must not be deleted as stale.
+    let existing_ids: Vec<Option<(u64, u64)>> = existing_files
+        .iter()
+        .map(|p| stable_file_identity(p))
+        .collect();
+    let archive_existed = fs::symlink_metadata(archive).is_ok();
+    let archive_id = stable_file_identity(archive);
     if !existing_files.is_empty() && !user_force {
         return Err(bad(&format!(
             "volume parts already exist for {} (e.g. {}; use --force to overwrite the whole set)",
@@ -13655,15 +13666,43 @@ fn create_volumes(archive: &Path, inputs: &[String], sizes: &[u64]) -> io::Resul
     if user_force {
         // Actual scanned paths, every naming scheme: removing
         // reconstructed names in the current scheme left the
-        // previous scheme's parts stale.
-        for p in &existing_files {
-            let _ = fs::remove_file(p);
+        // previous scheme's parts stale. Removal is
+        // identity-checked; a part replaced during the build
+        // aborts the recreate instead of being deleted or
+        // left to mix with the new set.
+        let mut stale_failures = Vec::new();
+        for (p, id) in existing_files.iter().zip(&existing_ids) {
+            if let Err(e) = remove_staged_file_id(p, *id) {
+                if fs::symlink_metadata(p).is_ok() {
+                    stale_failures.push(format!("{} ({e})", p.display()));
+                }
+            }
         }
         // The set replaces the plain archive name in every
         // scheme: a stale plain vol.zip beside new .zip.001
         // parts (or name.rar beside partN, ambiguous for .rev
         // discovery) would shadow the recreated smaller set.
-        let _ = fs::remove_file(archive);
+        if !existing_files.iter().any(|p| same_path(p, archive)) {
+            if archive_existed {
+                if let Err(e) = remove_staged_file_id(archive, archive_id) {
+                    if fs::symlink_metadata(archive).is_ok() {
+                        stale_failures.push(format!("{} ({e})", archive.display()));
+                    }
+                }
+            } else if fs::symlink_metadata(archive).is_ok() {
+                stale_failures.push(format!(
+                    "{} appeared during the build",
+                    archive.display()
+                ));
+            }
+        }
+        if !stale_failures.is_empty() {
+            let _ = fs::remove_file(&tmp);
+            return Err(bad(&format!(
+                "previous volume set changed during the build; refusing to recreate over it: {}",
+                stale_failures.join("; ")
+            )));
+        }
     }
     if native {
         let result = write_native_rar_volumes(&tmp, archive, sizes);
@@ -19232,13 +19271,15 @@ fn split(path: &Path, size: u64) -> io::Result<()> {
     // the new set is written, so no stale tail survives.
     let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let base_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let mut existing_parts: Vec<PathBuf> = Vec::new();
+    let mut existing_parts: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
     if let Ok(rd) = fs::read_dir(if parent.as_os_str().is_empty() { Path::new(".") } else { &parent }) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             if let Some(rest) = n.strip_prefix(&format!("{base_name}.part")) {
                 if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-                    existing_parts.push(e.path());
+                    let p = e.path();
+                    let id = stable_file_identity(&p);
+                    existing_parts.push((p, id));
                 }
             }
         }
@@ -19246,7 +19287,7 @@ fn split(path: &Path, size: u64) -> io::Result<()> {
     if !existing_parts.is_empty() && !force() {
         return Err(bad(&format!(
             "split parts already exist ({}); use --force to overwrite the whole set",
-            existing_parts[0].display()
+            existing_parts[0].0.display()
         )));
     }
     let mut input = File::open(path)?;
@@ -19274,13 +19315,27 @@ fn split(path: &Path, size: u64) -> io::Result<()> {
         part += 1;
         if filled < size { break; }
     }
-    // Remove stale parts from a previous larger split.
-    for old in &existing_parts {
+    // Remove stale parts from a previous larger split,
+    // identity-checked: a part replaced while writing is
+    // left and reported, never deleted as stale.
+    let mut stale_failures = Vec::new();
+    for (old, old_id) in &existing_parts {
         if !written_parts.contains(old) {
-            let _ = fs::remove_file(old);
+            if let Err(e) = remove_staged_file_id(old, *old_id) {
+                if fs::symlink_metadata(old).is_ok() {
+                    stale_failures.push(format!("{} ({e})", old.display()));
+                }
+            }
         }
     }
-    Ok(())
+    if stale_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(bad(&format!(
+            "split written, but stale cleanup failed: {}",
+            stale_failures.join("; ")
+        )))
+    }
 }
 
 fn join(first: &Path) -> io::Result<()> {
@@ -20871,6 +20926,7 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
     if stage_dir.as_os_str().is_empty() {
         return Err(bad("cannot create a unique repair staging directory"));
     }
+    let stage_dir_id = stable_file_identity(&stage_dir);
     let mut written: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut total_rebuilt = 0usize;
     let mut total_regenerated = 0usize;
@@ -20930,11 +20986,14 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
                 "recovery record rebuilt {total_rebuilt} sector(s) but the repaired archive still fails its test: {e}"
             ))
         })?;
-        // Preflight every commit target before the first rename,
-        // and back up pre-existing outputs so a mid-commit
-        // failure rolls the whole set back instead of leaving
-        // a mixed old/new set.
-        for (_, out_part) in &written {
+        // Commit as one staged set: pre-existing outputs
+        // are backed up by identity and restored on any
+        // failure, an output that appeared meanwhile is
+        // never deleted or overwritten, and leftover stages
+        // are removed. A brand-new output gets the default
+        // metadata first, since the staged install keeps a
+        // new target's staged metadata.
+        for (staged, out_part) in &written {
             if hard_link_count(out_part) > 1 {
                 return Err(bad(&format!(
                     "{} is hard-linked; refusing to replace it and split the link",
@@ -20947,47 +21006,29 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
                     out_part.display()
                 )));
             }
-        }
-        let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-        for (i, (_, out_part)) in written.iter().enumerate() {
-            if fs::symlink_metadata(out_part).is_ok() {
-                let backup = stage_dir.join(format!(".backup-{i}"));
-                let mut f = create_private_file(&backup)?;
-                copy_cancel(&mut File::open(out_part)?, &mut f)?;
-                f.flush()?;
-                drop(f);
-                backups.push((out_part.clone(), Some(backup)));
-            } else {
-                backups.push((out_part.clone(), None));
+            if let Some(parent) =
+                out_part.parent().filter(|p| !p.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent)?;
             }
-        }
-        let commit = (|| -> io::Result<()> {
-            for (staged, out_part) in &written {
-                if let Some(parent) =
-                    out_part.parent().filter(|p| !p.as_os_str().is_empty())
-                {
-                    fs::create_dir_all(parent)?;
+            match fs::symlink_metadata(out_part) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    apply_default_metadata(staged)?;
                 }
-                rename_preserving_mode(staged, out_part)?;
+                Ok(_) => {}
+                Err(e) => return Err(e),
             }
-            Ok(())
-        })();
-        if let Err(e) = commit {
-            for (out_part, backup) in &backups {
-                match backup {
-                    Some(backup) => {
-                        let _ = rename_preserving_mode_keep(backup, out_part);
-                    }
-                    None => {
-                        let _ = fs::remove_file(out_part);
-                    }
-                }
-            }
-            return Err(e);
         }
-        Ok(())
+        install_staged_set(&written)
     })();
-    let _ = fs::remove_dir_all(&stage_dir);
+    // Remove the staging directory only while it is still
+    // the directory created above, never a replacement.
+    if stable_file_identity(&stage_dir) == stage_dir_id
+        && fs::symlink_metadata(&stage_dir)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
     if let Err(e) = result {
         return Err(e);
     }
@@ -26366,30 +26407,96 @@ pub fn stable_file_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+        // The link itself, not its target: a path swapped for
+        // a symlink to the original file is a different file.
+        fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        #[repr(C)]
-        struct FileTime { lo: u32, hi: u32 }
-        #[repr(C)]
-        struct ByHandleInfo {
-            attrs: u32,
-            created: FileTime,
-            accessed: FileTime,
-            written: FileTime,
-            volume: u32,
-            size_hi: u32,
-            size_lo: u32,
-            links: u32,
-            index_hi: u32,
-            index_lo: u32,
+        windows_file_info(path).map(|info| {
+            (
+                info.volume as u64,
+                ((info.index_hi as u64) << 32) | info.index_lo as u64,
+            )
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// By-handle file information opened for attributes only.
+/// A plain read open fails on a file whose DACL denies data
+/// read (and on a reparse point it follows the link), which
+/// left identity unknown exactly where rollback needed it:
+/// the installed replacement could not be proven ours and
+/// stayed behind. FILE_READ_ATTRIBUTES with full sharing,
+/// backup semantics, and open-reparse-point identifies the
+/// file at the path itself without reading its contents.
+#[cfg(windows)]
+struct WindowsFileInfo {
+    volume: u32,
+    index_hi: u32,
+    index_lo: u32,
+    links: u32,
+}
+
+#[cfg(windows)]
+fn windows_file_info(path: &Path) -> Option<WindowsFileInfo> {
+    #[repr(C)]
+    struct FileTime { lo: u32, hi: u32 }
+    #[repr(C)]
+    struct ByHandleInfo {
+        attrs: u32,
+        created: FileTime,
+        accessed: FileTime,
+        written: FileTime,
+        volume: u32,
+        size_hi: u32,
+        size_lo: u32,
+        links: u32,
+        index_hi: u32,
+        index_lo: u32,
+    }
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            attrs: *mut u8,
+            disposition: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn GetFileInformationByHandle(handle: isize, info: *mut ByHandleInfo) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        long_path(path)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect()
+    };
+    unsafe {
+        // FILE_READ_ATTRIBUTES, share read/write/delete,
+        // OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+        // FILE_FLAG_OPEN_REPARSE_POINT.
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            0x0080,
+            0x7,
+            std::ptr::null_mut(),
+            3,
+            0x0200_0000 | 0x0020_0000,
+            0,
+        );
+        if handle == -1 {
+            return None;
         }
-        extern "system" {
-            fn GetFileInformationByHandle(handle: isize, info: *mut ByHandleInfo) -> i32;
-        }
-        let file = File::open(path).ok()?;
         let mut info = ByHandleInfo {
             attrs: 0,
             created: FileTime { lo: 0, hi: 0 },
@@ -26402,21 +26509,17 @@ pub fn stable_file_identity(path: &Path) -> Option<(u64, u64)> {
             index_hi: 0,
             index_lo: 0,
         };
-        let ok = unsafe {
-            GetFileInformationByHandle(file.as_raw_handle() as isize, &mut info)
-        };
+        let ok = GetFileInformationByHandle(handle, &mut info);
+        CloseHandle(handle);
         if ok == 0 {
             return None;
         }
-        Some((
-            info.volume as u64,
-            ((info.index_hi as u64) << 32) | info.index_lo as u64,
-        ))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        None
+        Some(WindowsFileInfo {
+            volume: info.volume,
+            index_hi: info.index_hi,
+            index_lo: info.index_lo,
+            links: info.links,
+        })
     }
 }
 
@@ -26431,42 +26534,7 @@ pub fn hard_link_count(path: &Path) -> u64 {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        #[repr(C)]
-        struct FileTime { lo: u32, hi: u32 }
-        #[repr(C)]
-        struct ByHandleInfo {
-            attrs: u32,
-            created: FileTime,
-            accessed: FileTime,
-            written: FileTime,
-            volume: u32,
-            size_hi: u32,
-            size_lo: u32,
-            links: u32,
-            index_hi: u32,
-            index_lo: u32,
-        }
-        extern "system" {
-            fn GetFileInformationByHandle(handle: isize, info: *mut ByHandleInfo) -> i32;
-        }
-        let Ok(file) = File::open(path) else { return 1 };
-        let mut info = ByHandleInfo {
-            attrs: 0,
-            created: FileTime { lo: 0, hi: 0 },
-            accessed: FileTime { lo: 0, hi: 0 },
-            written: FileTime { lo: 0, hi: 0 },
-            volume: 0,
-            size_hi: 0,
-            size_lo: 0,
-            links: 1,
-            index_hi: 0,
-            index_lo: 0,
-        };
-        let ok = unsafe {
-            GetFileInformationByHandle(file.as_raw_handle() as isize, &mut info)
-        };
-        if ok == 0 { 1 } else { info.links as u64 }
+        windows_file_info(path).map_or(1, |info| info.links as u64)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -26479,33 +26547,127 @@ pub fn hard_link_count(path: &Path) -> u64 {
 /// replacement, leftover stage), clearing a read-only
 /// attribute inherited from the original target first.
 fn remove_staged_file(path: &Path) -> io::Result<()> {
-    if let Ok(meta) = fs::metadata(path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
         let mut permissions = meta.permissions();
         if permissions.readonly() {
             permissions.set_readonly(false);
-            let _ = fs::set_permissions(path, permissions);
+            let _ = fs::set_permissions(long_path(path), permissions);
         }
     }
-    fs::remove_file(path)
+    fs::remove_file(long_path(path))
+}
+
+/// Rename without replacing an existing destination. Linux
+/// renameat2 with RENAME_NOREPLACE makes the check atomic;
+/// elsewhere the destination is rechecked immediately
+/// before the rename. A destination that appeared is an
+/// error, never overwritten.
+pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn renameat2(
+                olddirfd: i32,
+                oldpath: *const u8,
+                newdirfd: i32,
+                newpath: *const u8,
+                flags: u32,
+            ) -> i32;
+        }
+        let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains a NUL byte"))?;
+        let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains a NUL byte"))?;
+        // AT_FDCWD, RENAME_NOREPLACE.
+        let rc = unsafe {
+            renameat2(-100, from_c.as_ptr() as *const u8, -100, to_c.as_ptr() as *const u8, 1)
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // ENOSYS/EINVAL: filesystem or kernel without
+        // renameat2 support falls through to the recheck.
+        if !matches!(e.raw_os_error(), Some(38) | Some(22)) {
+            return Err(e);
+        }
+    }
+    match fs::symlink_metadata(to) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(bad(&format!(
+                "{} appeared during the staged install; refusing to overwrite it",
+                to.display()
+            )));
+        }
+        Err(e) => return Err(e),
+    }
+    fs::rename(long_path(from), long_path(to))
 }
 
 /// Remove only the exact file the staged install owns. A
-/// different file that appeared at the path is never deleted.
-fn remove_staged_file_id(path: &Path, want: Option<(u64, u64)>) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(bad(&format!(
+/// different file that appeared at the path is never
+/// deleted: the file is first renamed to a unique sibling
+/// name, its identity is rechecked there, and a mismatch
+/// (the path was swapped between the first check and the
+/// rename) is renamed back instead of removed.
+pub fn remove_staged_file_id(path: &Path, want: Option<(u64, u64)>) -> io::Result<()> {
+    let changed = || {
+        bad(&format!(
             "{} changed during the staged install; refusing to remove it",
             path.display()
+        ))
+    };
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() && !meta.file_type().is_symlink() {
+        return Err(changed());
+    }
+    let Some(want) = want else {
+        return Err(changed());
+    };
+    if stable_file_identity(path) != Some(want) {
+        return Err(changed());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut quarantine = PathBuf::new();
+    for _ in 0..100 {
+        let cand = parent.join(format!(".rustrar-remove-{}", unique_suffix()));
+        if fs::symlink_metadata(&cand).is_err() {
+            quarantine = cand;
+            break;
+        }
+    }
+    if quarantine.as_os_str().is_empty() {
+        return Err(bad("cannot create a unique removal name"));
+    }
+    rename_no_replace(path, &quarantine)?;
+    let owned = fs::symlink_metadata(&quarantine)
+        .is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+        && stable_file_identity(&quarantine) == Some(want);
+    if !owned {
+        // Put the appeared file back where it was; if its
+        // place was taken meanwhile, say where it is kept.
+        return match rename_no_replace(&quarantine, path) {
+            Ok(()) => Err(changed()),
+            Err(e) => Err(bad(&format!(
+                "{} changed during the staged install; the file that appeared there is kept at {} ({e})",
+                path.display(),
+                quarantine.display()
+            ))),
+        };
+    }
+    if stable_file_identity(&quarantine) != Some(want) {
+        return Err(bad(&format!(
+            "staged file kept at {}; refusing to remove it",
+            quarantine.display()
         )));
     }
-    match (want, stable_file_identity(path)) {
-        (Some(want), Some(got)) if want == got => remove_staged_file(path),
-        _ => Err(bad(&format!(
-            "{} changed during the staged install; refusing to remove it",
-            path.display()
-        ))),
-    }
+    remove_staged_file(&quarantine)
 }
 
 /// Canonical location of a path that may not exist yet: the
@@ -26612,7 +26774,13 @@ fn rollback_staged(backups: &[StagedBackup]) -> Vec<String> {
                     out.display(),
                     backup.display()
                 ));
-            } else if let Err(e) = fs::rename(backup, out) {
+            } else if stable_file_identity(backup) != entry.original_id {
+                failures.push(format!(
+                    "backup of {} at {} changed; refusing to restore it",
+                    out.display(),
+                    backup.display()
+                ));
+            } else if let Err(e) = rename_no_replace(backup, out) {
                 failures.push(format!(
                     "cannot restore {} (original kept at {}: {e})",
                     out.display(),
@@ -26629,7 +26797,7 @@ fn staged_install_error(error: io::Error, rollback_failures: Vec<String>) -> io:
         error
     } else {
         bad(&format!(
-            "{error}; rollback incomplete: {}",
+            "{error}; rollback/cleanup incomplete: {}",
             rollback_failures.join("; ")
         ))
     }
@@ -26718,21 +26886,60 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
                 )));
             }
         };
+        let stage_id = stable_file_identity(stage);
+        // Identity-aware rollback and cleanup need a proven
+        // identity for every stage and existing target. If
+        // the platform cannot provide one for a regular
+        // file, refuse before anything moves rather than
+        // risk deleting or overwriting an appeared file.
+        #[cfg(any(unix, windows))]
+        if stage_id.is_none() || (target_exists && target_id.is_none()) {
+            return Err(bad(&format!(
+                "cannot establish the identity of {}; refusing to install the set",
+                if stage_id.is_none() {
+                    stage.display()
+                } else {
+                    out.display()
+                }
+            )));
+        }
         plans.push(Plan {
-            stage_id: stable_file_identity(stage),
+            stage_id,
             target_id,
             target_exists,
         });
     }
+    // Leftover stages are removed on every failure path,
+    // identity-checked, so a metadata or backup failure
+    // never strands the staged payload. A stage that was
+    // replaced is left and named in the failure list.
+    let cleanup_stages = |from: usize| -> Vec<String> {
+        let mut failures = Vec::new();
+        for (k, (stage, _)) in staged.iter().enumerate().skip(from) {
+            if let Err(e) = remove_staged_file_id(stage, plans[k].stage_id) {
+                if fs::symlink_metadata(stage).is_ok() {
+                    failures.push(format!(
+                        "staged file kept at {} ({e})",
+                        stage.display()
+                    ));
+                }
+            }
+        }
+        failures
+    };
     // Metadata is applied (and verified) on every stage
-    // before anything moves: a mode/xattr/ACL failure here
-    // leaves the whole set untouched. A new target keeps the
-    // staged file's own metadata.
+    // before anything moves: a mode/owner/ACL failure here
+    // leaves the whole set untouched and removes the
+    // stages. A new target keeps the staged file's own
+    // metadata.
     for ((stage, out), plan) in staged.iter().zip(&plans) {
-        if plan.target_exists {
-            apply_preserved_metadata(Some(out), stage)?;
+        let applied = if plan.target_exists {
+            apply_preserved_metadata(Some(out), stage)
         } else {
-            apply_preserved_metadata(None, stage)?;
+            apply_preserved_metadata(None, stage)
+        };
+        if let Err(e) = applied {
+            return Err(staged_install_error(e, cleanup_stages(0)));
         }
     }
     let mut backups: Vec<StagedBackup> = Vec::new();
@@ -26787,7 +26994,9 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
                         installed_id: None,
                     });
                 }
-                return Err(staged_install_error(e, rollback_staged(&backups)));
+                let mut failures = rollback_staged(&backups);
+                failures.extend(cleanup_stages(0));
+                return Err(staged_install_error(e, failures));
             }
         };
         if !exists {
@@ -26806,7 +27015,9 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
         let (backup, backup_file) = match sibling_temp_file(out) {
             Ok(pair) => pair,
             Err(e) => {
-                return Err(staged_install_error(e, rollback_staged(&backups)));
+                let mut failures = rollback_staged(&backups);
+                failures.extend(cleanup_stages(0));
+                return Err(staged_install_error(e, failures));
             }
         };
         let placeholder_id = stable_file_identity(&backup);
@@ -26821,14 +27032,16 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
                 Err(e) => Err(e),
             })
             .and_then(|()| {
-                // Final recheck before the backup rename.
+                // Final recheck before the backup rename,
+                // which must not replace a file that appeared
+                // at the backup path.
                 if stable_file_identity(out) != plan.target_id {
                     return Err(bad(&format!(
                         "{} changed during the staged install; refusing to replace it",
                         out.display()
                     )));
                 }
-                fs::rename(out, &backup)
+                rename_no_replace(out, &backup)
             });
         if let Err(e) = prepared {
             // If the rename itself failed the original may
@@ -26850,18 +27063,24 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
             {
                 backups.push(StagedBackup {
                     out: out.clone(),
-                    backup: Some(backup),
-                    original_id: plan.target_id,
+                    backup: Some(backup.clone()),
+                    original_id: plan
+                        .target_id
+                        .or_else(|| stable_file_identity(&backup)),
                     installed: false,
                     installed_id: None,
                 });
             }
-            return Err(staged_install_error(e, rollback_staged(&backups)));
+            let mut failures = rollback_staged(&backups);
+            failures.extend(cleanup_stages(0));
+            return Err(staged_install_error(e, failures));
         }
         backups.push(StagedBackup {
             out: out.clone(),
+            original_id: plan
+                .target_id
+                .or_else(|| stable_file_identity(&backup)),
             backup: Some(backup),
-            original_id: plan.target_id,
             installed: false,
             installed_id: None,
         });
@@ -26899,17 +27118,21 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
             rename_preserving_mode_inner(stage, out, true, RenameMeta::Staged(backup))
         });
         match installed {
-            Ok(()) => {
+            Ok(installed_id) => {
                 backups[i].installed = true;
-                backups[i].installed_id = stable_file_identity(out);
+                // The rename reports the installed identity
+                // (the stage itself, or its cross-volume
+                // sibling copy), so rollback can prove the
+                // file at the target is the one installed
+                // here even when a fresh identity read fails.
+                backups[i].installed_id = installed_id
+                    .or_else(|| stable_file_identity(out))
+                    .or(plans[i].stage_id);
             }
             Err(e) => {
-                // Remove only leftover stages that are still
-                // the exact files preflight validated.
-                for (k, (s, _)) in staged.iter().enumerate().skip(i) {
-                    let _ = remove_staged_file_id(s, plans[k].stage_id);
-                }
-                return Err(staged_install_error(e, rollback_staged(&backups)));
+                let mut failures = rollback_staged(&backups);
+                failures.extend(cleanup_stages(i));
+                return Err(staged_install_error(e, failures));
             }
         }
     }
@@ -26937,17 +27160,87 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
     }
 }
 
+/// Extended-attribute policy for staged installs. Mode,
+/// owner, and DACL are essential and fail the install.
+/// Extended attributes are not: a system or security
+/// attribute the process may not remove or set (EPERM /
+/// EACCES), an attribute the filesystem does not support
+/// (ENOTSUP), or a name/value the kernel rejects for its
+/// namespace (EINVAL) must not fail the whole operation or
+/// strand the staged payload. Such attributes are skipped
+/// and excluded from verification; every other error
+/// (ENOSPC, EIO, ...) still propagates.
+fn xattr_error_skippable(error: &io::Error) -> bool {
+    // EPERM, EACCES, EINVAL, ENOTSUP (Linux 95, macOS 45).
+    matches!(error.raw_os_error(), Some(1) | Some(13) | Some(22) | Some(95) | Some(45))
+}
+
+/// Reconcile a staged file's extended attributes toward
+/// `want`: destination-only attributes are removed, wanted
+/// attributes are set. Returns the names skipped under the
+/// policy above. Split from the filesystem calls so the
+/// policy is testable with simulated refusals.
+fn reconcile_xattrs(
+    want: &[(Vec<u8>, Vec<u8>)],
+    have: &[(Vec<u8>, Vec<u8>)],
+    mut remove: impl FnMut(&[u8]) -> io::Result<()>,
+    mut set: impl FnMut(&[u8], &[u8]) -> io::Result<()>,
+) -> io::Result<HashSet<Vec<u8>>> {
+    let mut skipped = HashSet::new();
+    for (name, _) in have {
+        if !want.iter().any(|(n, _)| n == name) {
+            match remove(name) {
+                Ok(()) => {}
+                Err(e) if xattr_error_skippable(&e) => {
+                    skipped.insert(name.clone());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    for (name, value) in want {
+        match set(name, value) {
+            Ok(()) => {}
+            Err(e) if xattr_error_skippable(&e) => {
+                skipped.insert(name.clone());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(skipped)
+}
+
+/// True when the attributes read back match the wanted set
+/// once skipped names are excluded from both sides. An
+/// attribute that appeared meanwhile is not skipped and
+/// still fails the comparison.
+fn xattrs_match(
+    want: &[(Vec<u8>, Vec<u8>)],
+    got: &[(Vec<u8>, Vec<u8>)],
+    skipped: &HashSet<Vec<u8>>,
+) -> bool {
+    let filtered = |set: &[(Vec<u8>, Vec<u8>)]| {
+        set.iter()
+            .filter(|(name, _)| !skipped.contains(name))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    filtered(want) == filtered(got)
+}
+
 /// Apply preserved metadata to a staged replacement and
 /// verify it landed. `source` is the file being replaced;
 /// `None` keeps the staged file's own metadata (a genuinely
 /// new target in a staged install, owner-only for recovery
-/// data). Every failure propagates: silently keeping the
-/// staging mode/ACL would widen a restrictive original.
-/// Order matters: ownership first (chown clears setuid),
-/// then chmod, then xattrs (chmod clears capability xattrs,
-/// so they must be written after it). Destination-only
-/// xattrs are removed so the replacement carries exactly
-/// the source set, and mode/xattrs (Unix) or DACL protected
+/// data). Mode, owner, and DACL failures propagate:
+/// silently keeping the staging mode/ACL would widen a
+/// restrictive original. Extended attributes follow the
+/// skip policy above. Order matters: ownership first
+/// (chown clears setuid), then chmod, then xattrs (chmod
+/// clears capability xattrs, so they must be written after
+/// it). Destination-only xattrs are removed so the
+/// replacement carries the source set apart from skipped
+/// attributes, and mode/xattrs (Unix) or DACL protected
 /// flag + owner + DACL bytes (Windows) are verified after.
 pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result<()> {
     let dst_meta = fs::symlink_metadata(dst).map_err(|e| {
@@ -26988,15 +27281,24 @@ pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result
         })?;
         let want = read_xattrs(source)?;
         let have = read_xattrs(dst)?;
-        for (name, _) in &have {
-            if !want.iter().any(|(n, _)| n == name) {
-                remove_xattr(dst, name)?;
-            }
-        }
-        for (name, value) in &want {
-            set_xattr(dst, name, value)?;
-        }
-        // Verify mode, owner, and the exact xattr set.
+        // Attributes the system will not let this process
+        // remove or set are skipped, not fatal: the staged
+        // file may carry a system attribute, and the source
+        // may carry one only a privileged process can write.
+        let skipped = reconcile_xattrs(
+            &want,
+            &have,
+            |name| remove_xattr(dst, name),
+            |name, value| set_xattr(dst, name, value),
+        )
+        .map_err(|e| {
+            bad(&format!(
+                "cannot reconcile extended attributes on {}: {e}",
+                dst.display()
+            ))
+        })?;
+        // Verify mode, owner, and the xattr set apart from
+        // any skipped attributes.
         let got_meta = fs::symlink_metadata(dst)?;
         if got_meta.permissions().mode() & 0o7777
             != src_meta.permissions().mode() & 0o7777
@@ -27008,7 +27310,7 @@ pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result
                 dst.display()
             )));
         }
-        if read_xattrs(dst)? != want {
+        if !xattrs_match(&want, &read_xattrs(dst)?, &skipped) {
             return Err(bad(&format!(
                 "preserved extended attributes did not land on {}; refusing to install it",
                 dst.display()
@@ -27058,12 +27360,24 @@ fn apply_default_metadata(dst: &Path) -> io::Result<()> {
         fs::set_permissions(dst, fs::Permissions::from_mode(want_mode)).map_err(|e| {
             bad(&format!("cannot set mode on {}: {e}", dst.display()))
         })?;
-        for (name, _) in read_xattrs(dst)? {
-            remove_xattr(dst, &name)?;
-        }
+        // A system attribute that cannot be removed stays;
+        // it does not fail a brand-new target either.
+        let have = read_xattrs(dst)?;
+        let skipped = reconcile_xattrs(
+            &[],
+            &have,
+            |name| remove_xattr(dst, name),
+            |_, _| Ok(()),
+        )
+        .map_err(|e| {
+            bad(&format!(
+                "cannot remove extended attributes from {}: {e}",
+                dst.display()
+            ))
+        })?;
         let got = fs::symlink_metadata(dst)?;
         if got.permissions().mode() & 0o7777 != want_mode & 0o7777
-            || !read_xattrs(dst)?.is_empty()
+            || !xattrs_match(&[], &read_xattrs(dst)?, &skipped)
         {
             return Err(bad(&format!(
                 "default mode/xattrs did not land on {}; refusing to install it",
@@ -27088,13 +27402,13 @@ fn apply_default_metadata(dst: &Path) -> io::Result<()> {
 /// sibling temp on the destination volume first, so EXDEV
 /// never loses the staged result or truncates the target.
 pub fn rename_preserving_mode(tmp: &Path, target: &Path) -> io::Result<()> {
-    rename_preserving_mode_inner(tmp, target, true, RenameMeta::Target)
+    rename_preserving_mode_inner(tmp, target, true, RenameMeta::Target).map(|_| ())
 }
 
 /// Like rename_preserving_mode but keeps the staged file on
 /// failure (restore backups must survive a refused restore).
 pub fn rename_preserving_mode_keep(tmp: &Path, target: &Path) -> io::Result<()> {
-    rename_preserving_mode_inner(tmp, target, false, RenameMeta::Target)
+    rename_preserving_mode_inner(tmp, target, false, RenameMeta::Target).map(|_| ())
 }
 
 /// Where a rename takes the installed file's mode/ACL from.
@@ -27111,18 +27425,28 @@ enum RenameMeta<'a> {
     Staged(Option<&'a Path>),
 }
 
+/// Returns the installed file's identity, for rollback.
 fn rename_preserving_mode_inner(
     tmp: &Path,
     target: &Path,
     cleanup: bool,
     meta: RenameMeta<'_>,
-) -> io::Result<()> {
+) -> io::Result<Option<(u64, u64)>> {
     let tmp_id = stable_file_identity(tmp);
     let fail = |e: io::Error| -> io::Error {
         if cleanup {
             // Only the exact staged file is cleaned up; a
             // replacement that appeared at its path stays.
-            let _ = remove_staged_file_id(tmp, tmp_id);
+            // A staged payload that could not be removed is
+            // named in the error, never left silently.
+            if let Err(cleanup_err) = remove_staged_file_id(tmp, tmp_id) {
+                if fs::symlink_metadata(tmp).is_ok() {
+                    return bad(&format!(
+                        "{e}; staged file kept at {} ({cleanup_err})",
+                        tmp.display()
+                    ));
+                }
+            }
         }
         e
     };
@@ -27160,9 +27484,20 @@ fn rename_preserving_mode_inner(
         KeepStaged,
         Default,
     }
-    let meta_source = match meta {
+    // The target state the metadata decision was based on,
+    // rechecked immediately before the rename: a target
+    // that appeared, disappeared, or was replaced while
+    // metadata was applied is never overwritten.
+    #[derive(Clone, Copy, PartialEq)]
+    enum TargetState {
+        Absent,
+        Present(Option<(u64, u64)>),
+    }
+    let (meta_source, target_state) = match meta {
         RenameMeta::Target => match fs::symlink_metadata(target) {
-            Ok(m) if m.file_type().is_symlink() => MetaSource::Default,
+            Ok(m) if m.file_type().is_symlink() => {
+                (MetaSource::Default, TargetState::Present(stable_file_identity(target)))
+            }
             Ok(m) if m.is_file() => {
                 // Replacing a hard-linked target would split
                 // the link: the other path keeps old contents.
@@ -27172,7 +27507,10 @@ fn rename_preserving_mode_inner(
                         target.display()
                     ))));
                 }
-                MetaSource::Preserve(target)
+                (
+                    MetaSource::Preserve(target),
+                    TargetState::Present(stable_file_identity(target)),
+                )
             }
             Ok(_) => {
                 return Err(fail(bad(&format!(
@@ -27180,7 +27518,9 @@ fn rename_preserving_mode_inner(
                     target.display()
                 ))));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => MetaSource::Default,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                (MetaSource::Default, TargetState::Absent)
+            }
             Err(e) => {
                 return Err(fail(bad(&format!(
                     "cannot inspect {}: {e}; refusing to replace it",
@@ -27206,10 +27546,40 @@ fn rename_preserving_mode_inner(
                     ))));
                 }
             }
-            match backup {
+            let source = match backup {
                 Some(backup) => MetaSource::Preserve(backup),
                 None => MetaSource::KeepStaged,
+            };
+            (source, TargetState::Absent)
+        }
+    };
+    let recheck_target = |target_state: TargetState| -> io::Result<()> {
+        match (target_state, fs::symlink_metadata(target)) {
+            (TargetState::Absent, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            (TargetState::Absent, Ok(_)) => Err(bad(&format!(
+                "{} appeared during the staged install; refusing to overwrite it",
+                target.display()
+            ))),
+            (TargetState::Present(want), Ok(_)) => {
+                let got = stable_file_identity(target);
+                if want.is_some() && got != want {
+                    Err(bad(&format!(
+                        "{} changed during the staged install; refusing to replace it",
+                        target.display()
+                    )))
+                } else {
+                    Ok(())
+                }
             }
+            (TargetState::Present(_), Err(e))
+                if e.kind() == io::ErrorKind::NotFound =>
+            {
+                Err(bad(&format!(
+                    "{} disappeared during the staged install; refusing to install over it",
+                    target.display()
+                )))
+            }
+            (_, Err(e)) => Err(bad(&format!("cannot inspect {}: {e}", target.display()))),
         }
     };
     // Sync before metadata: a preserved read-only mode must
@@ -27236,8 +27606,27 @@ fn rename_preserving_mode_inner(
     let cross_device = |e: &io::Error| e.raw_os_error() == Some(17);
     #[cfg(not(any(unix, windows)))]
     let cross_device = |_e: &io::Error| false;
-    let renamed = match fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
+    // Final recheck of both sides immediately before the
+    // rename, after metadata application: the staged file
+    // must still be the validated file and the target must
+    // still be in the state the metadata came from.
+    if tmp_id.is_some() && stable_file_identity(tmp) != tmp_id {
+        return Err(fail(bad(&format!(
+            "staged file {} changed during the staged install; refusing to install it",
+            tmp.display()
+        ))));
+    }
+    if let Err(e) = recheck_target(target_state) {
+        return Err(fail(e));
+    }
+    let rename_into_place = |from: &Path| -> io::Result<()> {
+        match target_state {
+            TargetState::Absent => rename_no_replace(from, target),
+            TargetState::Present(_) => fs::rename(long_path(from), long_path(target)),
+        }
+    };
+    let renamed: io::Result<Option<(u64, u64)>> = match rename_into_place(tmp) {
+        Ok(()) => Ok(tmp_id.or_else(|| stable_file_identity(target))),
         Err(e) if cross_device(&e) => {
             // EXDEV / ERROR_NOT_SAME_DEVICE: stage beside target.
             let (stage, mut stage_file) =
@@ -27247,51 +27636,55 @@ fn rename_preserving_mode_inner(
                 .and_then(|mut f| copy_cancel(&mut f, &mut stage_file))
                 .and_then(|_| stage_file.sync_all());
             drop(stage_file);
+            let stage_fail = |err: io::Error| -> io::Error {
+                match remove_staged_file_id(&stage, stage_id) {
+                    Ok(()) => fail(err),
+                    Err(cleanup_err) if fs::symlink_metadata(&stage).is_ok() => {
+                        fail(bad(&format!(
+                            "{err}; staged copy kept at {} ({cleanup_err})",
+                            stage.display()
+                        )))
+                    }
+                    Err(_) => fail(err),
+                }
+            };
             if let Err(err) = copied {
-                let _ = remove_staged_file_id(&stage, stage_id);
-                return Err(fail(err));
+                return Err(stage_fail(err));
             }
             // The sibling copy carries the staged file's
             // already-preserved metadata exactly.
             if let Err(err) = apply_preserved_metadata(Some(tmp), &stage) {
-                let _ = remove_staged_file_id(&stage, stage_id);
-                return Err(fail(err));
+                return Err(stage_fail(err));
             }
-            // Recheck a staged target before the final rename.
-            if matches!(meta, RenameMeta::Staged(_)) {
-                match fs::symlink_metadata(target) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Ok(_) => {
-                        let _ = remove_staged_file_id(&stage, stage_id);
-                        return Err(fail(bad(&format!(
-                            "{} appeared during the staged install; refusing to overwrite it",
-                            target.display()
-                        ))));
-                    }
-                    Err(e) => {
-                        let _ = remove_staged_file_id(&stage, stage_id);
-                        return Err(fail(bad(&format!(
-                            "cannot inspect {}: {e}",
-                            target.display()
-                        ))));
-                    }
-                }
+            if stage_id.is_some() && stable_file_identity(&stage) != stage_id {
+                return Err(stage_fail(bad(&format!(
+                    "staged file {} changed during the staged install; refusing to install it",
+                    stage.display()
+                ))));
             }
-            match fs::rename(&stage, target) {
+            if let Err(err) = recheck_target(target_state) {
+                return Err(stage_fail(err));
+            }
+            match rename_into_place(&stage) {
                 Ok(()) => {
-                    let _ = remove_staged_file_id(tmp, tmp_id);
-                    Ok(())
+                    if let Err(cleanup_err) = remove_staged_file_id(tmp, tmp_id) {
+                        if fs::symlink_metadata(tmp).is_ok() {
+                            eprintln!(
+                                "warning: installed {}, but the staged copy is kept at {} ({cleanup_err})",
+                                target.display(),
+                                tmp.display()
+                            );
+                        }
+                    }
+                    Ok(stage_id.or_else(|| stable_file_identity(target)))
                 }
-                Err(err) => {
-                    let _ = remove_staged_file_id(&stage, stage_id);
-                    Err(err)
-                }
+                Err(err) => Err(stage_fail(err)),
             }
         }
-        Err(e) => Err(e),
+        Err(e) => Err(fail(e)),
     };
     match renamed {
-        Ok(()) => {
+        Ok(installed_id) => {
             // Metadata was applied and verified on the
             // staging file before the rename.
             #[cfg(unix)]
@@ -27300,9 +27693,9 @@ fn rename_preserving_mode_inner(
                     let _ = dir.sync_all();
                 }
             }
-            Ok(())
+            Ok(installed_id)
         }
-        Err(e) => Err(fail(e)),
+        Err(e) => Err(e),
     }
 }
 
@@ -27325,7 +27718,9 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         fn lgetxattr(path: *const u8, name: *const u8, value: *mut u8, size: usize) -> isize;
     }
     let path_c = xattr_path_c(path)?;
-    let unsupported = |e: &io::Error| matches!(e.raw_os_error(), Some(95) | Some(45));
+    // No xattr support, or a list this process may not see,
+    // reads as no readable attributes under the skip policy.
+    let unsupported = |e: &io::Error| xattr_error_skippable(e);
     let names = unsafe {
         let size = llistxattr(path_c.as_ptr() as *const u8, std::ptr::null_mut(), 0);
         if size < 0 {
@@ -27381,11 +27776,19 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
                 0,
             );
             if vsize < 0 {
+                let e = io::Error::last_os_error();
+                // An attribute this process may not read, or
+                // one removed between listing and reading
+                // (ENODATA), is skipped like an unwritable one.
+                if xattr_error_skippable(&e)
+                    || matches!(e.raw_os_error(), Some(61) | Some(93))
+                {
+                    continue;
+                }
                 return Err(bad(&format!(
-                    "cannot read extended attribute {} of {}: {}",
+                    "cannot read extended attribute {} of {}: {e}",
                     String::from_utf8_lossy(name),
-                    path.display(),
-                    io::Error::last_os_error()
+                    path.display()
                 )));
             }
             let mut cap = (vsize as usize).saturating_add(4096);
@@ -27406,12 +27809,17 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
                 );
                 if got >= 0 {
                     buf.truncate(got as usize);
-                    break buf;
+                    break Some(buf);
                 }
                 let e = io::Error::last_os_error();
                 if e.raw_os_error() == Some(34) {
                     cap = cap.saturating_mul(2);
                     continue;
+                }
+                if xattr_error_skippable(&e)
+                    || matches!(e.raw_os_error(), Some(61) | Some(93))
+                {
+                    break None;
                 }
                 return Err(bad(&format!(
                     "cannot read extended attribute {} of {}: {e}",
@@ -27420,7 +27828,9 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
                 )));
             }
         };
-        out.push((name.to_vec(), value));
+        if let Some(value) = value {
+            out.push((name.to_vec(), value));
+        }
     }
     out.sort();
     Ok(out)
@@ -27444,12 +27854,9 @@ fn set_xattr(path: &Path, name: &[u8], value: &[u8]) -> io::Result<()> {
         )
     };
     if rc != 0 {
-        return Err(bad(&format!(
-            "cannot set extended attribute {} on {}: {}",
-            String::from_utf8_lossy(name),
-            path.display(),
-            io::Error::last_os_error()
-        )));
+        // Raw OS error: the skip policy classifies by errno.
+        // Callers add context to errors that propagate.
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -27466,12 +27873,8 @@ fn remove_xattr(path: &Path, name: &[u8]) -> io::Result<()> {
         lremovexattr(path_c.as_ptr() as *const u8, name_c.as_ptr() as *const u8)
     };
     if rc != 0 {
-        return Err(bad(&format!(
-            "cannot remove extended attribute {} from {}: {}",
-            String::from_utf8_lossy(name),
-            path.display(),
-            io::Error::last_os_error()
-        )));
+        // Raw OS error, as in set_xattr.
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -27877,6 +28280,7 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
     // mutation and restore it if any later change fails, so a
     // combination never half-applies.
     let (backup, backup_file) = sibling_temp_file(archive)?;
+    let backup_id = stable_file_identity(&backup);
     {
         let mut writer = io::BufWriter::new(backup_file);
         // Synced before the first mutation: a crash mid-change
@@ -27886,15 +28290,23 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             .and_then(|_| writer.flush())
             .and_then(|_| writer.get_ref().sync_all());
         if let Err(e) = copied {
-            let _ = fs::remove_file(&backup);
+            let _ = remove_staged_file_id(&backup, backup_id);
             return Err(e);
         }
     }
     let result = ch_apply(archive, comment_text, &want_rr, &want_qo, want_lock, want_sfx);
     match result {
         Ok(()) => {
-            let _ = fs::remove_file(&backup);
-            Ok(())
+            // Only the exact backup file is removed; a
+            // replacement at its path is left and reported.
+            match remove_staged_file_id(&backup, backup_id) {
+                Ok(()) => Ok(()),
+                Err(e) if fs::symlink_metadata(&backup).is_ok() => Err(bad(&format!(
+                    "change applied, but the backup is kept at {} ({e})",
+                    backup.display()
+                ))),
+                Err(_) => Ok(()),
+            }
         }
         Err(e) => match rename_preserving_mode_keep(&backup, archive) {
             Ok(()) => Err(e),
@@ -29271,6 +29683,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         _ => fs::metadata(archive)?.len(),
     };
     let (tmp, tmp_file) = sibling_temp_file(&out)?;
+    let tmp_id = stable_file_identity(&tmp);
     let result = (|| -> io::Result<()> {
         let mut f = io::BufWriter::new(tmp_file);
         copy_cancel(&mut File::open(&stub)?, &mut f)?;
@@ -29281,7 +29694,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         let _ = fs::remove_file(t);
     }
     if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_staged_file_id(&tmp, tmp_id);
         return Err(e);
     }
     #[cfg(unix)]
@@ -29291,9 +29704,10 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     }
     // Verify the SFX payload parses before deleting the source.
     if !verify_sfx_payload(&tmp, format) {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_staged_file_id(&tmp, tmp_id);
         return Err(bad("SFX conversion failed verification; source kept"));
     }
+    let archive_id = stable_file_identity(archive);
     rename_preserving_mode(&tmp, &out)?;
     // The rename helper gives a brand-new target the default
     // file mode, which would undo the executable bit set on
@@ -29303,7 +29717,15 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
     }
-    fs::remove_file(archive)?;
+    // Only the exact source file is removed; one replaced
+    // during conversion is kept and reported.
+    remove_staged_file_id(archive, archive_id).map_err(|e| {
+        bad(&format!(
+            "converted to {}, but the source is kept at {} ({e})",
+            out.display(),
+            archive.display()
+        ))
+    })?;
     println!("converted {} -> {}", archive.display(), out.display());
     Ok(out)
 }
@@ -29350,6 +29772,7 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
         return Err(bad("corrupt SFX payload"));
     }
     let (tmp, tmp_file) = sibling_temp_file(&out)?;
+    let tmp_id = stable_file_identity(&tmp);
     let result = (|| -> io::Result<()> {
         let mut src = File::open(path)?;
         src.seek(SeekFrom::Start(offset))?;
@@ -29358,7 +29781,7 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
         writer.flush()
     })();
     if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_staged_file_id(&tmp, tmp_id);
         return Err(e);
     }
     let verified = match format {
@@ -29366,11 +29789,18 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
         _ => rar_check_complete(&tmp).is_ok(),
     };
     if !verified {
-        let _ = fs::remove_file(&tmp);
+        let _ = remove_staged_file_id(&tmp, tmp_id);
         return Err(bad("SFX extraction failed verification; source kept"));
     }
+    let source_id = stable_file_identity(path);
     rename_preserving_mode(&tmp, &out)?;
-    fs::remove_file(path)?;
+    remove_staged_file_id(path, source_id).map_err(|e| {
+        bad(&format!(
+            "converted to {}, but the source is kept at {} ({e})",
+            out.display(),
+            path.display()
+        ))
+    })?;
     println!("converted {} -> {}", path.display(), out.display());
     Ok(out)
 }
@@ -30874,13 +31304,16 @@ fn rv_cmd_spec(path: &Path, spec: &str) -> io::Result<()> {
 /// (filename index included) and describe exactly these
 /// volumes (names, sizes, and CRCs). Garbage or another
 /// set's recovery volumes are neither blocking nor deleted.
+/// Each path carries the identity it had when validated, so
+/// stale cleanup after creation removes only that exact
+/// file and never one that appeared at the path meanwhile.
 fn existing_rev_files(
     dir: &Path,
     stem: &str,
     volumes: &[PathBuf],
     sizes: &[u64],
     rar_format: bool,
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, Option<(u64, u64)>)> {
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
     let volume_names: Vec<String> = volumes
         .iter()
@@ -30933,7 +31366,9 @@ fn existing_rev_files(
                         .is_some_and(|info| info.names == volume_names)
             };
             if relevant {
-                out.push(e.path());
+                let path = e.path();
+                let id = stable_file_identity(&path);
+                out.push((path, id));
             }
         }
     }
@@ -30975,7 +31410,7 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     // the same volumes resurfaced the same way.
     let existing_revs = existing_rev_files(&dir, &stem, &volumes, &sizes, rar_format);
     if !force() {
-        if let Some(existing) = existing_revs.first() {
+        if let Some((existing, _)) = existing_revs.first() {
             return Err(bad(&format!(
                 "{} already exists (use -y to overwrite the whole recovery set)",
                 existing.display()
@@ -30985,7 +31420,7 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     let create_result = if rar_format {
         rev_rar5::create(&dir, &stem, &volumes, &sizes, count)
     } else {
-        (|| -> io::Result<()> {
+        (|| -> io::Result<Vec<PathBuf>> {
     for r in 0..count as usize {
         let out = rev_path(&dir, &stem, r);
         if fs::symlink_metadata(&out).is_ok() && !force() {
@@ -31007,6 +31442,7 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     // (written before the parity) carries the parity CRC.
     let anchor = rev_path(&dir, &stem, 0);
     let (parity_tmp_path, parity_tmp_file) = sibling_temp_file(&anchor)?;
+    let parity_tmp_id = stable_file_identity(&parity_tmp_path);
     drop(parity_tmp_file);
     // sibling_temp_file is write-only; parity needs read+write.
     let mut parity_tmp = OpenOptions::new()
@@ -31018,6 +31454,7 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     // failure midway must not leave a half-written set beside
     // (or replacing) the previous one.
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut stage_ids: Vec<Option<(u64, u64)>> = Vec::new();
     let rv_result = (|| -> io::Result<()> {
         let mut vol_files: Vec<File> = volumes
             .iter()
@@ -31061,6 +31498,7 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
             header.push('\n');
             let out = rev_path(&dir, &stem, r);
             let (tmp, tmp_file) = sibling_temp_file(&out)?;
+            let tmp_id = stable_file_identity(&tmp);
             let write_result = (|| -> io::Result<()> {
                 let mut f = io::BufWriter::new(tmp_file);
                 f.write_all(header.as_bytes())?;
@@ -31070,17 +31508,18 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
                 f.get_ref().sync_all()
             })();
             if let Err(e) = write_result {
-                let _ = fs::remove_file(&tmp);
+                let _ = remove_staged_file_id(&tmp, tmp_id);
                 return Err(e);
             }
             staged.push((tmp, out));
+            stage_ids.push(tmp_id);
         }
         Ok(())
     })();
-    let _ = fs::remove_file(&parity_tmp_path);
+    let _ = remove_staged_file_id(&parity_tmp_path, parity_tmp_id);
     if let Err(e) = rv_result {
-        for (tmp, _) in &staged {
-            let _ = fs::remove_file(tmp);
+        for ((tmp, _), tmp_id) in staged.iter().zip(&stage_ids) {
+            let _ = remove_staged_file_id(tmp, *tmp_id);
         }
         return Err(e);
     }
@@ -31094,27 +31533,20 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
         volumes.len(),
         count
     );
-    Ok(())
+    Ok(staged.into_iter().map(|(_, out)| out).collect())
         })()
     };
-    create_result?;
+    let new_revs = create_result?;
     // Remove the previous set's files that the new set does
-    // not replace (stale sequential tail, other format).
-    let new_revs: Vec<PathBuf> = (0..count as usize)
-        .map(|r| {
-            if rar_format {
-                dir.join(format!("{stem}.part{}.rev", r + 1))
-            } else {
-                rev_path(&dir, &stem, r)
-            }
-        })
-        .collect();
+    // not replace (stale sequential tail, other format),
+    // identity-checked against the validated files: one
+    // that was replaced meanwhile is left and reported.
     let mut cleanup_failures = Vec::new();
-    for existing in &existing_revs {
+    for (existing, existing_id) in &existing_revs {
         if new_revs.iter().any(|n| same_path(n, existing)) {
             continue;
         }
-        if let Err(e) = fs::remove_file(existing) {
+        if let Err(e) = remove_staged_file_id(existing, *existing_id) {
             if e.kind() != io::ErrorKind::NotFound {
                 cleanup_failures.push(format!(
                     "cannot remove stale recovery volume {} ({e})",
@@ -31371,6 +31803,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
     let mut present: Vec<Option<PathBuf>> = Vec::new();
     let mut missing: Vec<usize> = Vec::new();
     let mut damaged: Vec<usize> = Vec::new();
+    let mut damaged_ids: Vec<(usize, Option<(u64, u64)>)> = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let p = dir.join(name);
         match fs::symlink_metadata(&p) {
@@ -31399,6 +31832,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
                     present.push(None);
                     missing.push(i);
                     damaged.push(i);
+                    damaged_ids.push((i, stable_file_identity(&p)));
                 } else {
                     present.push(Some(p));
                 }
@@ -31469,11 +31903,18 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         .map(|rev| File::open(&rev.parity_path))
         .collect::<io::Result<Vec<_>>>()?;
     let mut out_temps: Vec<(PathBuf, File, PathBuf)> = Vec::new();
+    let mut temp_ids: Vec<Option<(u64, u64)>> = Vec::new();
     for &vol_idx in &missing {
         let out = dir.join(&names[vol_idx]);
         let (tmp, f) = sibling_temp_file(&out)?;
+        temp_ids.push(stable_file_identity(&tmp));
         out_temps.push((tmp, f, out));
     }
+    let cleanup_temps = |out_temps: &[(PathBuf, File, PathBuf)]| {
+        for ((tmp, _, _), id) in out_temps.iter().zip(&temp_ids) {
+            let _ = remove_staged_file_id(tmp, *id);
+        }
+    };
     let rc_result = (|| -> io::Result<()> {
         let mut chunk = vec![0u8; 256 * 1024];
         let mut rhs: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; 256 * 1024]).collect();
@@ -31522,9 +31963,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         Ok(())
     })();
     if let Err(e) = rc_result {
-        for (tmp, _, _) in &out_temps {
-            let _ = fs::remove_file(tmp);
-        }
+        cleanup_temps(&out_temps);
         return Err(e);
     }
     // Verify every rebuilt volume against its recorded size/CRC
@@ -31538,9 +31977,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
                 file_crc32(tmp).map(|got| got == want).unwrap_or(false)
             });
         if !ok {
-            for (t, _, _) in &out_temps {
-                let _ = fs::remove_file(t);
-            }
+            cleanup_temps(&out_temps);
             return Err(bad(&format!(
                 "reconstructed volume {} failed verification; recovery volumes may be corrupt",
                 names[vol_idx]
@@ -31557,13 +31994,17 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
                 !damaged.contains(&vol_idx)
                     || m.file_type().is_symlink()
                     || !m.is_file()
+                    || damaged_ids
+                        .iter()
+                        .find(|(i, _)| *i == vol_idx)
+                        .is_some_and(|(_, id)| {
+                            id.is_some() && stable_file_identity(out) != *id
+                        })
             }
             Err(e) => e.kind() != io::ErrorKind::NotFound,
         };
         if appeared {
-            for (tmp, _, _) in &out_temps {
-                let _ = fs::remove_file(tmp);
-            }
+            cleanup_temps(&out_temps);
             return Err(bad(&format!(
                 "{} appeared or changed during reconstruction; refusing to overwrite",
                 out.display()
@@ -35383,6 +35824,103 @@ mod tests {
         // A metadata error is not a default: a missing
         // source refuses instead of widening the stage.
         assert!(apply_preserved_metadata(Some(&dir.join("missing.bin")), &dst).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xattr_skip_policy_and_staged_cleanup() {
+        // Simulated refusals: a system attribute that cannot
+        // be removed and a security attribute that cannot be
+        // set are skipped, ordinary attributes still land,
+        // and verification ignores only the skipped names.
+        let want = vec![
+            (b"security.example".to_vec(), b"1".to_vec()),
+            (b"user.keep".to_vec(), b"yes".to_vec()),
+        ];
+        let have = vec![
+            (b"user.keep".to_vec(), b"old".to_vec()),
+            (b"user.system_taint".to_vec(), b"1".to_vec()),
+        ];
+        let mut removed = Vec::new();
+        let mut set = Vec::new();
+        let skipped = reconcile_xattrs(
+            &want,
+            &have,
+            |name| {
+                removed.push(name.to_vec());
+                Err(io::Error::from_raw_os_error(1))
+            },
+            |name, _| {
+                set.push(name.to_vec());
+                if name.starts_with(b"security.") {
+                    Err(io::Error::from_raw_os_error(1))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(removed, vec![b"user.system_taint".to_vec()]);
+        assert_eq!(set.len(), 2);
+        assert!(skipped.contains(&b"user.system_taint".to_vec()));
+        assert!(skipped.contains(&b"security.example".to_vec()));
+        let got = vec![
+            (b"user.keep".to_vec(), b"yes".to_vec()),
+            (b"user.system_taint".to_vec(), b"1".to_vec()),
+        ];
+        assert!(xattrs_match(&want, &got, &skipped));
+        // An attribute that appeared meanwhile is not
+        // skipped and fails verification.
+        let mut appeared = got.clone();
+        appeared.push((b"user.appeared".to_vec(), b"x".to_vec()));
+        assert!(!xattrs_match(&want, &appeared, &skipped));
+        // A real storage error still propagates.
+        let err = reconcile_xattrs(
+            &want,
+            &[],
+            |_| Ok(()),
+            |_, _| Err(io::Error::from_raw_os_error(28)),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(28));
+
+        let dir = unique_temp_dir("rustrar-staged-cleanup").unwrap();
+        // Identity-checked removal never deletes a file
+        // that replaced the owned one.
+        let owned = dir.join("owned.bin");
+        fs::write(&owned, b"owned").unwrap();
+        let owned_id = stable_file_identity(&owned);
+        // Keep the original inode alive so the replacement
+        // cannot reuse its identity.
+        fs::hard_link(&owned, dir.join("owned-link.bin")).unwrap();
+        fs::remove_file(&owned).unwrap();
+        fs::write(&owned, b"appeared").unwrap();
+        assert!(remove_staged_file_id(&owned, owned_id).is_err());
+        assert_eq!(fs::read(&owned).unwrap(), b"appeared");
+        // No-replace rename never overwrites an appeared
+        // destination and keeps the staged file.
+        let stage = dir.join(".stage");
+        fs::write(&stage, b"staged").unwrap();
+        assert!(rename_no_replace(&stage, &owned).is_err());
+        assert_eq!(fs::read(&owned).unwrap(), b"appeared");
+        assert_eq!(fs::read(&stage).unwrap(), b"staged");
+        // A failed staged install removes its leftover
+        // stages instead of stranding the payload, and
+        // restores the earlier target.
+        let out = dir.join("out.rev");
+        fs::write(&out, b"old").unwrap();
+        let stage1 = dir.join(".one.stage");
+        let stage2 = dir.join(".two.stage");
+        fs::write(&stage1, b"new").unwrap();
+        fs::write(&stage2, b"nowhere").unwrap();
+        assert!(install_staged_set(&[
+            (stage1.clone(), out.clone()),
+            (stage2.clone(), dir.join("missing-dir").join("x.rev")),
+        ])
+        .is_err());
+        assert_eq!(fs::read(&out).unwrap(), b"old");
+        assert!(!stage1.exists(), "leftover stage kept");
+        assert!(!stage2.exists(), "leftover stage kept");
         let _ = fs::remove_dir_all(&dir);
     }
 
