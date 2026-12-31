@@ -9399,24 +9399,27 @@ fn volume_marker_conflict(
     let plain_zip = has(&format!("{stem_l}.zip"));
     match family {
         VolumeFamily::Rar => {
-            if !markers.native.is_empty() && (plain_rar || plain_exe) {
+            // A plain first volume beside part2+ is the
+            // renamed-first form, not a duplicate; only a
+            // part1 file beside it duplicates volume one.
+            if markers.native.iter().any(|(n, _)| *n == 1) && (plain_rar || plain_exe) {
                 return Some(format!(
                     "duplicate first volume for {stem} (plain name beside part naming)"
                 ));
             }
-            if !markers.old.is_empty() && plain_exe {
+            if !markers.old.is_empty() && plain_exe && plain_rar {
                 return Some(format!(
                     "competing first volumes for {stem} (.rar old naming beside .exe)"
                 ));
             }
-            if !generic_rar.is_empty() && (plain_rar || plain_exe) {
+            if generic_rar.iter().any(|(_, _, n, _)| *n == 1) && (plain_rar || plain_exe) {
                 return Some(format!(
                     "competing first volume for {stem} (plain name beside split naming)"
                 ));
             }
         }
         VolumeFamily::Zip => {
-            if !generic_zip.is_empty() && plain_zip {
+            if generic_zip.iter().any(|(_, _, n, _)| *n == 1) && plain_zip {
                 return Some(format!(
                     "competing first volume for {stem} (plain .zip beside split naming)"
                 ));
@@ -23427,6 +23430,9 @@ fn rename_fold_key(name: &str, allow_incompatible: bool) -> String {
             };
             part.chars()
                 .map(|c| {
+                    if c == '\u{212a}' {
+                        return 'K';
+                    }
                     let mut upper = c.to_uppercase();
                     match (upper.next(), upper.next()) {
                         (Some(single), None) => single,
@@ -36726,7 +36732,9 @@ mod tests {
         // closed on a sign layer; a trailer payload is not
         // small-stub eligible.
         let zip2 = dir.join("arc2.zip");
+        set_password(None);
         create_archive(&zip2, &[a_in.clone()]).unwrap();
+        set_password(Some("pw".to_string()));
         let zip2_orig = fs::read(&zip2).unwrap();
         assert!(small_sfx_stub_eligible(Format::Zip, Some(&zip2)));
         let sfx_zip = dir.join("sfxzip.zip");
