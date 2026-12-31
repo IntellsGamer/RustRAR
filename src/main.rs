@@ -4857,7 +4857,7 @@ fn archive_dest_name(archive: &Path) -> String {
         .unwrap_or_else(|| "archive".to_string());
     let lower = name.to_lowercase();
     for ext in [
-        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz",
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".tbz", ".txz",
         ".tzst", ".tar", ".zip", ".jar", ".epub", ".docx", ".apk", ".7z", ".rar",
         ".gz", ".bz2", ".xz", ".zst", ".exe",
     ] {
@@ -5411,6 +5411,20 @@ pub fn add_format_index(setting: &str) -> usize {
 /// compound TAR extensions first.
 pub fn add_format_index_for_name(name: &str) -> Option<usize> {
     let lower = name.trim().trim_matches('"').to_ascii_lowercase();
+    // Alias extensions name the same format as their
+    // compound form; a bare .gz is a single compressed
+    // file, not a tar archive, and matches nothing here.
+    for (alias, canonical) in [
+        (".tgz", "tar.gz"),
+        (".tbz2", "tar.bz2"),
+        (".tbz", "tar.bz2"),
+        (".txz", "tar.xz"),
+        (".tzst", "tar.zst"),
+    ] {
+        if lower.ends_with(alias) {
+            return ADD_FORMATS.iter().position(|(_, ext, _)| *ext == canonical);
+        }
+    }
     ADD_FORMATS
         .iter()
         .enumerate()
@@ -5424,6 +5438,11 @@ pub fn add_format_index_for_name(name: &str) -> Option<usize> {
 pub fn with_add_format_extension(name: &str, format: usize) -> String {
     let ext = ADD_FORMATS[format.min(ADD_FORMATS.len() - 1)].1;
     let lower = name.to_ascii_lowercase();
+    for alias in [".tgz", ".tbz2", ".tbz", ".txz", ".tzst"] {
+        if lower.ends_with(alias) {
+            return format!("{}.{ext}", &name[..name.len() - alias.len()]);
+        }
+    }
     for (_, known, _) in ADD_FORMATS.iter().rev() {
         if lower.ends_with(&format!(".{known}")) {
             return format!("{}.{ext}", &name[..name.len() - known.len() - 1]);
@@ -6037,7 +6056,7 @@ pub fn shell_stem(p: &Path) -> String {
             && name.as_bytes()[name.len() - suf.len()..]
                 .eq_ignore_ascii_case(suf.as_bytes())
     };
-    for suf in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"] {
+    for suf in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".tbz", ".txz", ".tzst"] {
         if ends_ci(suf) { return name[..name.len() - suf.len()].to_string(); }
     }
     for ext in [".rar", ".rev"] {
@@ -7417,7 +7436,7 @@ fn is_zip_name(name: &str) -> bool {
 }
 
 fn is_tar_name(name: &str) -> bool {
-    [".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst"]
+    [".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".tbz", ".txz", ".tzst"]
         .iter()
         .any(|e| ends_with_ci(name, e))
 }
@@ -8162,7 +8181,10 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
                     let loc_disk = u32::from_le_bytes(tail[i - 16..i - 12].try_into().unwrap());
                     let loc_offset = u64::from_le_bytes(tail[i - 12..i - 4].try_into().unwrap());
                     let loc_total_disks = u32::from_le_bytes(tail[i - 4..i].try_into().unwrap());
-                    if loc_disk != 0 || loc_total_disks > 1 {
+                    // The locator counts the disks in the
+                    // set: exactly one. Zero is as much a
+                    // multi-disk lie as two.
+                    if loc_disk != 0 || loc_total_disks != 1 {
                         return None;
                     }
                     // A valid ZIP64 record ends exactly where
@@ -8186,6 +8208,7 @@ fn parse_zip_eocd(path: &Path) -> Option<ZipEocd> {
                     // record it shadows.
                     if rec_disk != 0
                         || rec_cd_disk != 0
+                        || u16::from_le_bytes(tail[rec + 14..rec + 16].try_into().unwrap()) > 63
                         || rec_entries_disk != total
                         || cd_off.checked_add(cd_size) != Some(loc_offset)
                         || (total16 != 0xFFFF && total16 as u64 != total)
@@ -8457,7 +8480,7 @@ fn detect(path: &Path) -> io::Result<Format> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let tar = name.ends_with(".tar") || name.ends_with(".tar.gz") || name.ends_with(".tar.bz2")
         || name.ends_with(".tar.xz") || name.ends_with(".tar.zst") || name.ends_with(".tgz")
-        || name.ends_with(".tbz2") || name.ends_with(".txz") || name.ends_with(".tzst");
+        || name.ends_with(".tbz2") || name.ends_with(".tbz") || name.ends_with(".txz") || name.ends_with(".tzst");
     if m.starts_with(&[0x1f, 0x8b]) {
         return Ok(if tar { Format::TarGz } else { Format::Gz });
     }
@@ -8906,9 +8929,11 @@ fn old_part_siblings(path: &Path, stem: &str) -> Vec<(u32, PathBuf)> {
         let lower = name.to_lowercase();
         if let Some(digits) = lower.strip_prefix(&prefix) {
             if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(n) = digits.parse::<u32>() {
-                    out.push((n + 2, p));
-                }
+                // Saturate rather than wrap or drop: a
+                // number past the volume range is a gap in
+                // the set, never volume one again.
+                let n = digits.parse::<u32>().unwrap_or(u32::MAX);
+                out.push((n.saturating_add(2), p));
             }
         }
     }
@@ -9292,7 +9317,10 @@ fn collect_volume_markers(path: &Path, stem: &str) -> Result<VolumeMarkers, Stri
             // padding variant of .r00, not a volume name.
             if digits.len() >= 2 {
                 match parse_num(digits) {
-                    Some(n) if digits.len() == format!("{n:02}").len() => {
+                    Some(n)
+                        if digits.len() == format!("{n:02}").len()
+                            && n.checked_add(2).is_some() =>
+                    {
                         markers.old.push((n + 2, name.clone()))
                     }
                     _ => markers.invalid.push(name.clone()),
@@ -9334,8 +9362,9 @@ fn collect_volume_markers(path: &Path, stem: &str) -> Result<VolumeMarkers, Stri
                         && digits.bytes().all(|b| b.is_ascii_digit())
                         && matches!(
                             *ext,
-                            "zip" | "7z" | "tar" | "tgz" | "tbz2" | "txz" | "tzst"
+                            "zip" | "7z" | "tar" | "tgz" | "tbz2" | "tbz" | "txz" | "tzst"
                                 | "rar" | "exe" | "jar" | "epub" | "docx" | "apk"
+                                | "gz" | "bz2" | "xz" | "zst"
                                 | "tar.gz" | "tar.bz2" | "tar.xz" | "tar.zst"
                         )
                 })
@@ -10491,7 +10520,11 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             }
             e += 4 + sz;
         }
-        if disk_start == 0xFFFF && !extra.windows(2).any(|w| w == [0x01, 0x00]) {
+        // A sentinel disk-start needs the ZIP64 field that
+        // carries the real disk number, found by walking
+        // the extra fields: searching the raw bytes for the
+        // tag lets any other field's body forge its presence.
+        if disk_start == 0xFFFF && zip64_extra_body(extra).is_none() {
             return Err(bad("corrupt ZIP: multi-disk entry"));
         }
         // Stored entries carry identical sizes (AES adds salt+verifier
@@ -10700,6 +10733,7 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
             let zip64 = lcomp == 0xFFFF_FFFF
                 || luncomp == 0xFFFF_FFFF
                 || local_zip64.is_some()
+                || cd_has_zip64_extra(&rec.raw_cd)
                 || rec.comp >= 0xFFFF_FFFF
                 || rec.uncomp >= 0xFFFF_FFFF;
             let desc_len =
@@ -11297,14 +11331,15 @@ fn claim_target(seen: &mut HashSet<u64>, target: &Path, name: &str) -> bool {
 /// Claim without the warning; parallel extraction replays
 /// duplicate warnings in archive order after workers join.
 fn claim_target_quiet(seen: &mut HashSet<u64>, target: &Path) -> bool {
-    // Hash the lowercased path streaming, no allocation per entry.
+    // Fold case and Unicode normalization, as the
+    // filesystems extraction may land on do: a duplicate
+    // spelled with a precomposed character and one spelled
+    // decomposed are one target on APFS, and plain
+    // lowercasing misses fold variants (Kelvin sign,
+    // final sigma) on case-insensitive volumes.
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for ch in target.to_string_lossy().chars() {
-        for lower in ch.to_lowercase() {
-            lower.hash(&mut hasher);
-        }
-    }
+    case_fold(&decompose_fold(&target.to_string_lossy())).hash(&mut hasher);
     seen.insert(hasher.finish())
 }
 
@@ -12431,6 +12466,133 @@ fn case_fold(text: &str) -> String {
         }
     }
     out
+}
+
+/// Canonical decomposition for name-equivalence keys.
+/// Normalization-insensitive filesystems (APFS in its
+/// default form) treat a precomposed character and its
+/// decomposed spelling as one name, so a key built only
+/// from case folding misses that alias: two staged targets
+/// or extracted entries spelled the two ways are one file
+/// there. Latin, Greek, and Cyrillic precomposed forms are
+/// tabled, Hangul syllables decompose algorithmically, and
+/// adjacent combining marks are put in canonical order for
+/// the common classes. Other scripts keep their spelling;
+/// an existing file is still caught by identity comparison.
+fn decompose_fold(text: &str) -> String {
+    fn decompose_char(c: char, out: &mut Vec<char>) {
+        // Hangul syllable: lead, vowel, optional tail jamo.
+        let code = c as u32;
+        if (0xac00..0xd7a4).contains(&code) {
+            let s = code - 0xac00;
+            out.push(char::from_u32(0x1100 + s / 588).unwrap_or(c));
+            out.push(char::from_u32(0x1161 + (s % 588) / 28).unwrap_or(c));
+            if s % 28 != 0 {
+                out.push(char::from_u32(0x11a7 + s % 28).unwrap_or(c));
+            }
+            return;
+        }
+        let decomposed = match c {
+            '\u{c0}' => "\u{41}\u{300}", '\u{c1}' => "\u{41}\u{301}", '\u{c2}' => "\u{41}\u{302}", '\u{c3}' => "\u{41}\u{303}",
+            '\u{c4}' => "\u{41}\u{308}", '\u{c5}' => "\u{41}\u{30a}", '\u{c7}' => "\u{43}\u{327}", '\u{c8}' => "\u{45}\u{300}",
+            '\u{c9}' => "\u{45}\u{301}", '\u{ca}' => "\u{45}\u{302}", '\u{cb}' => "\u{45}\u{308}", '\u{cc}' => "\u{49}\u{300}",
+            '\u{cd}' => "\u{49}\u{301}", '\u{ce}' => "\u{49}\u{302}", '\u{cf}' => "\u{49}\u{308}", '\u{d1}' => "\u{4e}\u{303}",
+            '\u{d2}' => "\u{4f}\u{300}", '\u{d3}' => "\u{4f}\u{301}", '\u{d4}' => "\u{4f}\u{302}", '\u{d5}' => "\u{4f}\u{303}",
+            '\u{d6}' => "\u{4f}\u{308}", '\u{d9}' => "\u{55}\u{300}", '\u{da}' => "\u{55}\u{301}", '\u{db}' => "\u{55}\u{302}",
+            '\u{dc}' => "\u{55}\u{308}", '\u{dd}' => "\u{59}\u{301}", '\u{e0}' => "\u{61}\u{300}", '\u{e1}' => "\u{61}\u{301}",
+            '\u{e2}' => "\u{61}\u{302}", '\u{e3}' => "\u{61}\u{303}", '\u{e4}' => "\u{61}\u{308}", '\u{e5}' => "\u{61}\u{30a}",
+            '\u{e7}' => "\u{63}\u{327}", '\u{e8}' => "\u{65}\u{300}", '\u{e9}' => "\u{65}\u{301}", '\u{ea}' => "\u{65}\u{302}",
+            '\u{eb}' => "\u{65}\u{308}", '\u{ec}' => "\u{69}\u{300}", '\u{ed}' => "\u{69}\u{301}", '\u{ee}' => "\u{69}\u{302}",
+            '\u{ef}' => "\u{69}\u{308}", '\u{f1}' => "\u{6e}\u{303}", '\u{f2}' => "\u{6f}\u{300}", '\u{f3}' => "\u{6f}\u{301}",
+            '\u{f4}' => "\u{6f}\u{302}", '\u{f5}' => "\u{6f}\u{303}", '\u{f6}' => "\u{6f}\u{308}", '\u{f9}' => "\u{75}\u{300}",
+            '\u{fa}' => "\u{75}\u{301}", '\u{fb}' => "\u{75}\u{302}", '\u{fc}' => "\u{75}\u{308}", '\u{fd}' => "\u{79}\u{301}",
+            '\u{ff}' => "\u{79}\u{308}", '\u{100}' => "\u{41}\u{304}", '\u{101}' => "\u{61}\u{304}", '\u{102}' => "\u{41}\u{306}",
+            '\u{103}' => "\u{61}\u{306}", '\u{104}' => "\u{41}\u{328}", '\u{105}' => "\u{61}\u{328}", '\u{106}' => "\u{43}\u{301}",
+            '\u{107}' => "\u{63}\u{301}", '\u{108}' => "\u{43}\u{302}", '\u{109}' => "\u{63}\u{302}", '\u{10a}' => "\u{43}\u{307}",
+            '\u{10b}' => "\u{63}\u{307}", '\u{10c}' => "\u{43}\u{30c}", '\u{10d}' => "\u{63}\u{30c}", '\u{10e}' => "\u{44}\u{30c}",
+            '\u{10f}' => "\u{64}\u{30c}", '\u{112}' => "\u{45}\u{304}", '\u{113}' => "\u{65}\u{304}", '\u{114}' => "\u{45}\u{306}",
+            '\u{115}' => "\u{65}\u{306}", '\u{116}' => "\u{45}\u{307}", '\u{117}' => "\u{65}\u{307}", '\u{118}' => "\u{45}\u{328}",
+            '\u{119}' => "\u{65}\u{328}", '\u{11a}' => "\u{45}\u{30c}", '\u{11b}' => "\u{65}\u{30c}", '\u{11c}' => "\u{47}\u{302}",
+            '\u{11d}' => "\u{67}\u{302}", '\u{11e}' => "\u{47}\u{306}", '\u{11f}' => "\u{67}\u{306}", '\u{120}' => "\u{47}\u{307}",
+            '\u{121}' => "\u{67}\u{307}", '\u{122}' => "\u{47}\u{327}", '\u{123}' => "\u{67}\u{327}", '\u{124}' => "\u{48}\u{302}",
+            '\u{125}' => "\u{68}\u{302}", '\u{128}' => "\u{49}\u{303}", '\u{129}' => "\u{69}\u{303}", '\u{12a}' => "\u{49}\u{304}",
+            '\u{12b}' => "\u{69}\u{304}", '\u{12c}' => "\u{49}\u{306}", '\u{12d}' => "\u{69}\u{306}", '\u{12e}' => "\u{49}\u{328}",
+            '\u{12f}' => "\u{69}\u{328}", '\u{130}' => "\u{49}\u{307}", '\u{134}' => "\u{4a}\u{302}", '\u{135}' => "\u{6a}\u{302}",
+            '\u{136}' => "\u{4b}\u{327}", '\u{137}' => "\u{6b}\u{327}", '\u{139}' => "\u{4c}\u{301}", '\u{13a}' => "\u{6c}\u{301}",
+            '\u{13b}' => "\u{4c}\u{327}", '\u{13c}' => "\u{6c}\u{327}", '\u{13d}' => "\u{4c}\u{30c}", '\u{13e}' => "\u{6c}\u{30c}",
+            '\u{143}' => "\u{4e}\u{301}", '\u{144}' => "\u{6e}\u{301}", '\u{145}' => "\u{4e}\u{327}", '\u{146}' => "\u{6e}\u{327}",
+            '\u{147}' => "\u{4e}\u{30c}", '\u{148}' => "\u{6e}\u{30c}", '\u{14c}' => "\u{4f}\u{304}", '\u{14d}' => "\u{6f}\u{304}",
+            '\u{14e}' => "\u{4f}\u{306}", '\u{14f}' => "\u{6f}\u{306}", '\u{150}' => "\u{4f}\u{30b}", '\u{151}' => "\u{6f}\u{30b}",
+            '\u{154}' => "\u{52}\u{301}", '\u{155}' => "\u{72}\u{301}", '\u{156}' => "\u{52}\u{327}", '\u{157}' => "\u{72}\u{327}",
+            '\u{158}' => "\u{52}\u{30c}", '\u{159}' => "\u{72}\u{30c}", '\u{15a}' => "\u{53}\u{301}", '\u{15b}' => "\u{73}\u{301}",
+            '\u{15c}' => "\u{53}\u{302}", '\u{15d}' => "\u{73}\u{302}", '\u{15e}' => "\u{53}\u{327}", '\u{15f}' => "\u{73}\u{327}",
+            '\u{160}' => "\u{53}\u{30c}", '\u{161}' => "\u{73}\u{30c}", '\u{162}' => "\u{54}\u{327}", '\u{163}' => "\u{74}\u{327}",
+            '\u{164}' => "\u{54}\u{30c}", '\u{165}' => "\u{74}\u{30c}", '\u{168}' => "\u{55}\u{303}", '\u{169}' => "\u{75}\u{303}",
+            '\u{16a}' => "\u{55}\u{304}", '\u{16b}' => "\u{75}\u{304}", '\u{16c}' => "\u{55}\u{306}", '\u{16d}' => "\u{75}\u{306}",
+            '\u{16e}' => "\u{55}\u{30a}", '\u{16f}' => "\u{75}\u{30a}", '\u{170}' => "\u{55}\u{30b}", '\u{171}' => "\u{75}\u{30b}",
+            '\u{172}' => "\u{55}\u{328}", '\u{173}' => "\u{75}\u{328}", '\u{174}' => "\u{57}\u{302}", '\u{175}' => "\u{77}\u{302}",
+            '\u{176}' => "\u{59}\u{302}", '\u{177}' => "\u{79}\u{302}", '\u{178}' => "\u{59}\u{308}", '\u{179}' => "\u{5a}\u{301}",
+            '\u{17a}' => "\u{7a}\u{301}", '\u{17b}' => "\u{5a}\u{307}", '\u{17c}' => "\u{7a}\u{307}", '\u{17d}' => "\u{5a}\u{30c}",
+            '\u{17e}' => "\u{7a}\u{30c}", '\u{374}' => "\u{2b9}", '\u{37e}' => "\u{3b}", '\u{385}' => "\u{a8}\u{301}",
+            '\u{386}' => "\u{391}\u{301}", '\u{387}' => "\u{b7}", '\u{388}' => "\u{395}\u{301}", '\u{389}' => "\u{397}\u{301}",
+            '\u{38a}' => "\u{399}\u{301}", '\u{38c}' => "\u{39f}\u{301}", '\u{38e}' => "\u{3a5}\u{301}", '\u{38f}' => "\u{3a9}\u{301}",
+            '\u{390}' => "\u{3ca}\u{301}", '\u{3aa}' => "\u{399}\u{308}", '\u{3ab}' => "\u{3a5}\u{308}", '\u{3ac}' => "\u{3b1}\u{301}",
+            '\u{3ad}' => "\u{3b5}\u{301}", '\u{3ae}' => "\u{3b7}\u{301}", '\u{3af}' => "\u{3b9}\u{301}", '\u{3b0}' => "\u{3cb}\u{301}",
+            '\u{3ca}' => "\u{3b9}\u{308}", '\u{3cb}' => "\u{3c5}\u{308}", '\u{3cc}' => "\u{3bf}\u{301}", '\u{3cd}' => "\u{3c5}\u{301}",
+            '\u{3ce}' => "\u{3c9}\u{301}", '\u{3d3}' => "\u{3d2}\u{301}", '\u{3d4}' => "\u{3d2}\u{308}", '\u{400}' => "\u{415}\u{300}",
+            '\u{401}' => "\u{415}\u{308}", '\u{403}' => "\u{413}\u{301}", '\u{407}' => "\u{406}\u{308}", '\u{40c}' => "\u{41a}\u{301}",
+            '\u{40d}' => "\u{418}\u{300}", '\u{40e}' => "\u{423}\u{306}", '\u{419}' => "\u{418}\u{306}", '\u{439}' => "\u{438}\u{306}",
+            '\u{450}' => "\u{435}\u{300}", '\u{451}' => "\u{435}\u{308}", '\u{453}' => "\u{433}\u{301}", '\u{457}' => "\u{456}\u{308}",
+            '\u{45c}' => "\u{43a}\u{301}", '\u{45d}' => "\u{438}\u{300}", '\u{45e}' => "\u{443}\u{306}", '\u{476}' => "\u{474}\u{30f}",
+            '\u{477}' => "\u{475}\u{30f}", '\u{4c1}' => "\u{416}\u{306}", '\u{4c2}' => "\u{436}\u{306}", '\u{4d0}' => "\u{410}\u{306}",
+            '\u{4d1}' => "\u{430}\u{306}", '\u{4d2}' => "\u{410}\u{308}", '\u{4d3}' => "\u{430}\u{308}", '\u{4d6}' => "\u{415}\u{306}",
+            '\u{4d7}' => "\u{435}\u{306}", '\u{4da}' => "\u{4d8}\u{308}", '\u{4db}' => "\u{4d9}\u{308}", '\u{4dc}' => "\u{416}\u{308}",
+            '\u{4dd}' => "\u{436}\u{308}", '\u{4de}' => "\u{417}\u{308}", '\u{4df}' => "\u{437}\u{308}", '\u{4e2}' => "\u{418}\u{304}",
+            '\u{4e3}' => "\u{438}\u{304}", '\u{4e4}' => "\u{418}\u{308}", '\u{4e5}' => "\u{438}\u{308}", '\u{4e6}' => "\u{41e}\u{308}",
+            '\u{4e7}' => "\u{43e}\u{308}", '\u{4ea}' => "\u{4e8}\u{308}", '\u{4eb}' => "\u{4e9}\u{308}", '\u{4ec}' => "\u{42d}\u{308}",
+            '\u{4ed}' => "\u{44d}\u{308}", '\u{4ee}' => "\u{423}\u{304}", '\u{4ef}' => "\u{443}\u{304}", '\u{4f0}' => "\u{423}\u{308}",
+            '\u{4f1}' => "\u{443}\u{308}", '\u{4f2}' => "\u{423}\u{30b}", '\u{4f3}' => "\u{443}\u{30b}", '\u{4f4}' => "\u{427}\u{308}",
+            '\u{4f5}' => "\u{447}\u{308}", '\u{4f8}' => "\u{42b}\u{308}", '\u{4f9}' => "\u{44b}\u{308}",
+            _ => {
+                out.push(c);
+                return;
+            }
+        };
+        for part in decomposed.chars() {
+            decompose_char(part, out);
+        }
+    }
+    fn combining_class(c: char) -> u16 {
+        match c {
+            '\u{327}' | '\u{328}' => 202,
+            '\u{31b}' => 216,
+            '\u{345}' => 240,
+            '\u{300}'..='\u{36f}' => 230,
+            _ => 0,
+        }
+    }
+    let mut chars: Vec<char> = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        decompose_char(c, &mut chars);
+    }
+    // Canonical ordering: a combining mark moves left past
+    // marks of a higher class, never past a starter.
+    for i in 1..chars.len() {
+        let class = combining_class(chars[i]);
+        if class == 0 {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 {
+            let prev = combining_class(chars[j - 1]);
+            if prev == 0 || prev <= class {
+                break;
+            }
+            chars.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    chars.into_iter().collect()
 }
 
 /// -ep4<prefix>: exclude that leading path prefix from a stored
@@ -13857,7 +14019,7 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     let is_7z = af == "7z" || (af.is_empty() && ends_with_ci(&name, ".7z"));
     let is_zip = af == "zip" || (af.is_empty() && is_zip_name(&name));
     if !is_zip && !is_7z && !is_rar && !tar_name {
-        return Err(bad("unknown archive extension (use .zip/.jar/.epub/.docx/.apk, .7z, .rar, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz, .tar.zst)"));
+        return Err(bad("unknown archive extension (use .zip/.jar/.epub/.docx/.apk, .7z, .rar, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2/.tbz, .tar.xz/.txz, .tar.zst/.tzst)"));
     }
     validate_create_switches(archive)?;
     // Add/update onto an existing file (or volume set named
@@ -16519,7 +16681,7 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
     // compression extension when the name carries one.
     let ext_method = if name.ends_with(".gz") || name.ends_with(".tgz") {
         Some("deflate")
-    } else if name.ends_with(".bz2") || name.ends_with(".tbz2") {
+    } else if name.ends_with(".bz2") || name.ends_with(".tbz2") || name.ends_with(".tbz") {
         Some("bzip2")
     } else if name.ends_with(".xz") || name.ends_with(".txz") {
         Some("xz")
@@ -18515,6 +18677,11 @@ fn info(path: &Path) -> io::Result<()> {
     if archive_locked(path) {
         out.push_str("Locked: yes\n");
     }
+    if hybrid_sfx_layers(path) {
+        out.push_str(
+            "Hybrid: both ZIP and RAR payload layers are present; the values above describe the detected layer only\n",
+        );
+    }
     let service = if format == Format::Rar {
         rar5_service::service_info(path)
     } else {
@@ -20109,6 +20276,11 @@ fn run_sfx_stub(exe: &Path) -> io::Result<()> {
 }
 
 fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
+    if hybrid_sfx_layers(exe) {
+        return Err(bad(
+            "this file carries both ZIP and RAR payload layers; refusing to extract one layer as if it were the whole archive",
+        ));
+    }
     // A malformed script fails before prompts or extraction,
     // never after files are already written.
     if let Some(setup) = &opts.setup {
@@ -20229,6 +20401,18 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
                     continue;
                 }
                 let target = dest.join(info.name.replace('\\', "/"));
+                // An entry landing on the running SFX file
+                // itself is never extracted over it, whatever
+                // the overwrite mode: replacing the archive
+                // mid-extraction destroys the payload source
+                // and the program being run.
+                if paths_alias(&target, exe) {
+                    return Err(bad(&format!(
+                        "entry {} would overwrite the running SFX archive {}; refusing to extract it",
+                        info.name,
+                        exe.display()
+                    )));
+                }
                 if !target.starts_with(&dest)
                     || ensure_no_symlink_escape(&dest, &target).is_err()
                 {
@@ -20535,10 +20719,19 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     if inputs.is_empty() { return Err(bad("sfx needs files to pack")); }
     check_create_target(out)?;
     let exe = env::current_exe()?;
-    if fs::canonicalize(out).ok().is_some()
-        && fs::canonicalize(out).ok() == fs::canonicalize(&exe).ok()
-    {
+    if paths_alias(out, &exe) {
         return Err(bad("refusing to overwrite the running executable"));
+    }
+    // Packing a file into an SFX archive at its own name
+    // (or a case/normalization variant of it) destroys the
+    // input at install time, force or not.
+    for input in inputs {
+        if paths_alias(out, Path::new(input)) {
+            return Err(bad(&format!(
+                "SFX output {} is also an input file; refusing to overwrite it",
+                out.display()
+            )));
+        }
     }
     let rar_payload = sfx_rar_payload();
     let format = if rar_payload { Format::Rar } else { Format::Zip };
@@ -23479,7 +23672,8 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                 || local_zip64_extra
                 || comp_size >= 0xFFFF_FFFF
                 || uncomp_size >= 0xFFFF_FFFF
-                || consumed >= 0xFFFF_FFFF;
+                || consumed >= 0xFFFF_FFFF
+                || content_info.is_some_and(|(len, _)| len >= 0xFFFF_FFFF);
             let mut peek = [0u8; 24];
             let want = ((limit - next).min(24)) as usize;
             if read_exact_at(&mut src, next, &mut peek[..want]).is_ok() {
@@ -24121,6 +24315,7 @@ fn copy_zip_local_record(
         let zip64 = u32le(&hdr, 18) == 0xFFFF_FFFF
             || u32le(&hdr, 22) == 0xFFFF_FFFF
             || zip64_extra_body(extra).is_some()
+            || cd_has_zip64_extra(&rec.raw_cd)
             || rec.comp >= 0xFFFF_FFFF
             || rec.uncomp >= 0xFFFF_FFFF;
         let desc_len = zip_descriptor_len(peek, rec.crc, rec.comp, rec.uncomp, zip64)
@@ -25547,7 +25742,12 @@ fn rename_fold_key(name: &str, allow_incompatible: bool) -> String {
             } else {
                 part.trim_end_matches(['.', ' '])
             };
-            part.chars()
+            // Normalization-insensitive filesystems also
+            // equate precomposed and decomposed spellings;
+            // a rename onto such a variant collides there
+            // exactly as a case variant does.
+            decompose_fold(part)
+                .chars()
                 .map(|c| {
                     if c == '\u{212a}' {
                         return 'K';
@@ -28809,7 +29009,11 @@ fn canonical_location(path: &Path) -> PathBuf {
 fn alias_location_key(path: &Path, case_insensitive: bool) -> String {
     let location = canonical_location(path).to_string_lossy().into_owned();
     if case_insensitive {
-        case_fold(&location)
+        // Case-insensitive filesystems of the APFS kind are
+        // also normalization-insensitive: a precomposed and
+        // a decomposed spelling are one location there even
+        // when neither path exists yet.
+        case_fold(&decompose_fold(&location))
     } else {
         location
     }
@@ -29365,16 +29569,111 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
 /// the source refuses the install. Every other error
 /// (ENOSPC, EIO, ...) propagates immediately.
 fn xattr_error_skippable(error: &io::Error) -> bool {
-    // EPERM, EACCES, EINVAL, ENOTSUP (Linux 95, macOS 45).
-    matches!(error.raw_os_error(), Some(1) | Some(13) | Some(22) | Some(95) | Some(45))
+    // EPERM, EACCES, EINVAL, and the platform ENOTSUP /
+    // EOPNOTSUPP. Errno values are not portable: 45 is
+    // ENOTSUP on macOS and FreeBSD but an unrelated error
+    // on Linux, and 95 is ENOTSUP on Linux but unrelated
+    // on macOS, so each value is accepted only where it
+    // carries that meaning.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let unsupported = matches!(error.raw_os_error(), Some(95));
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let unsupported = matches!(error.raw_os_error(), Some(45) | Some(102));
+    #[cfg(target_os = "freebsd")]
+    let unsupported = matches!(error.raw_os_error(), Some(45));
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    let unsupported = false;
+    unsupported || matches!(error.raw_os_error(), Some(1) | Some(13) | Some(22))
+}
+
+/// True when an errno means the filesystem has no extended
+/// attribute support at all, on the platform that assigns
+/// it that meaning.
+fn xattr_unsupported_errno(error: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        matches!(error.raw_os_error(), Some(95))
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        matches!(error.raw_os_error(), Some(45) | Some(102))
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        matches!(error.raw_os_error(), Some(45))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// True when an errno means the attribute was removed
+/// between listing and reading (ENODATA / ENOATTR), with
+/// the value the platform assigns it. The same numbers
+/// are unrelated errors elsewhere and must propagate.
+fn xattr_removed_errno(error: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        matches!(error.raw_os_error(), Some(61))
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        matches!(error.raw_os_error(), Some(93))
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        matches!(error.raw_os_error(), Some(87))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 /// Attributes whose refused set/remove may be skipped in
-/// verification. Only the user namespace is benign; all
-/// other namespaces carry security or system meaning, or
-/// are unknown and must be treated as if they do.
+/// verification. The user namespace is benign, and so are
+/// the named system-managed macOS attributes a process may
+/// not copy (quarantine, provenance, Finder metadata):
+/// macOS has no user namespace, so treating every
+/// com.apple name as security data would refuse every
+/// staged install of a downloaded file there. The list is
+/// exact, not a prefix: other com.apple names carry file
+/// data (the resource fork, transparent compression),
+/// access policy, or the ACL, and unknown names in any
+/// namespace must be treated as if they do.
 fn xattr_benign(name: &[u8]) -> bool {
     name.starts_with(b"user.")
+        || matches!(
+            name,
+            b"com.apple.quarantine"
+                | b"com.apple.provenance"
+                | b"com.apple.FinderInfo"
+                | b"com.apple.TextEncoding"
+                | b"com.apple.lastuseddate#PS"
+                | b"com.apple.metadata:kMDItemWhereFroms"
+                | b"com.apple.metadata:_kMDItemUserTags"
+        )
 }
 
 /// Reconcile a staged file's extended attributes toward
@@ -29436,6 +29735,147 @@ fn xattrs_match(
     filtered(want) == filtered(got)
 }
 
+/// The macOS ACL backing attribute is managed through the
+/// ACL calls below, not the xattr calls: setting or
+/// removing it as an attribute is refused, and treating it
+/// as an ordinary security attribute would refuse every
+/// staged install of a file that carries an ACL. It is
+/// excluded from xattr reconciliation on macOS and iOS,
+/// where the ACL itself is copied and verified instead.
+fn without_acl_xattrs(
+    list: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        list.into_iter()
+            .filter(|(name, _)| name != b"com.apple.system.Security")
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        list
+    }
+}
+
+/// Entry lines of an ACL in text form. The text form
+/// carries a header line even for an empty ACL, and may
+/// carry a trailing NUL from the C string length, so
+/// neither counts as an entry: a header-only text is no
+/// ACL, and comparing raw text would refuse every install
+/// whose ACL was cleared to empty.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn mac_acl_entries(text: &str) -> Vec<String> {
+    text.trim_end_matches('\0')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("!#acl"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Extended ACL of a file in text form, or None when it
+/// carries none. macOS and iOS only; other platforms
+/// carry ACLs in the mode and attribute sets already
+/// reconciled.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn mac_acl_text(path: &Path) -> io::Result<Option<String>> {
+    extern "C" {
+        fn acl_get_file(path: *const u8, acl_type: i32) -> *mut u8;
+        fn acl_to_text(acl: *mut u8, len: *mut isize) -> *mut u8;
+        fn acl_free(ptr: *mut u8) -> i32;
+    }
+    let path_c = xattr_path_c(path)?;
+    // ACL_TYPE_EXTENDED.
+    let acl = unsafe { acl_get_file(path_c.as_ptr() as *const u8, 0x100) };
+    if acl.is_null() {
+        let e = io::Error::last_os_error();
+        // No ACL is reported as ENOENT on some releases
+        // and as an empty ACL on others.
+        if e.raw_os_error() == Some(2) {
+            return Ok(None);
+        }
+        return Err(bad(&format!(
+            "cannot read ACL of {}: {e}",
+            path.display()
+        )));
+    }
+    let mut len: isize = 0;
+    let text_ptr = unsafe { acl_to_text(acl, &mut len) };
+    let text = if text_ptr.is_null() {
+        None
+    } else {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(text_ptr, len.max(0) as usize)
+        };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    };
+    unsafe {
+        if !text_ptr.is_null() {
+            acl_free(text_ptr);
+        }
+        acl_free(acl);
+    }
+    match text {
+        Some(text) if !mac_acl_entries(&text).is_empty() => Ok(Some(text)),
+        _ => Ok(None),
+    }
+}
+
+/// Set a file's extended ACL from text form (None clears
+/// it) and verify it reads back as set. An ACL is access
+/// control, so a refusal propagates like a mode failure:
+/// installing without the source ACL, or with a staged
+/// file's ACL left in place, changes who can read it.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn mac_acl_apply(want: Option<&str>, dst: &Path) -> io::Result<()> {
+    extern "C" {
+        fn acl_from_text(text: *const u8) -> *mut u8;
+        fn acl_init(count: i32) -> *mut u8;
+        fn acl_set_file(path: *const u8, acl_type: i32, acl: *mut u8) -> i32;
+        fn acl_free(ptr: *mut u8) -> i32;
+    }
+    let path_c = xattr_path_c(dst)?;
+    let acl = match want {
+        Some(text) => {
+            let text_c = std::ffi::CString::new(text)
+                .map_err(|_| bad("ACL text contains a NUL byte"))?;
+            unsafe { acl_from_text(text_c.as_ptr() as *const u8) }
+        }
+        None => unsafe { acl_init(0) },
+    };
+    if acl.is_null() {
+        return Err(bad(&format!(
+            "cannot prepare ACL for {}: {}",
+            dst.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    let rc = unsafe {
+        acl_set_file(path_c.as_ptr() as *const u8, 0x100, acl)
+    };
+    let set_error = if rc != 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe { acl_free(acl) };
+    if let Some(e) = set_error {
+        return Err(bad(&format!(
+            "cannot set ACL on {}: {e}; refusing to install it",
+            dst.display()
+        )));
+    }
+    let got = mac_acl_text(dst)?;
+    let entries = |text: Option<&str>| text.map(mac_acl_entries).unwrap_or_default();
+    if entries(got.as_deref()) != entries(want) {
+        return Err(bad(&format!(
+            "preserved ACL did not land on {}; refusing to install it",
+            dst.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Apply preserved metadata to a staged replacement and
 /// verify it landed. `source` is the file being replaced;
 /// `None` keeps the staged file's own metadata (a genuinely
@@ -29487,8 +29927,8 @@ pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result
         fs::set_permissions(dst, src_meta.permissions()).map_err(|e| {
             bad(&format!("cannot set mode on {}: {e}", dst.display()))
         })?;
-        let want = read_xattrs(source)?;
-        let have = read_xattrs(dst)?;
+        let want = without_acl_xattrs(read_xattrs(source)?);
+        let have = without_acl_xattrs(read_xattrs(dst)?);
         // Benign attributes the system will not let this
         // process remove or set are skipped; security and
         // unknown attributes must read back exactly below.
@@ -29517,12 +29957,17 @@ pub fn apply_preserved_metadata(source: Option<&Path>, dst: &Path) -> io::Result
                 dst.display()
             )));
         }
-        if !xattrs_match(&want, &read_xattrs(dst)?, &skipped) {
+        if !xattrs_match(&want, &without_acl_xattrs(read_xattrs(dst)?), &skipped) {
             return Err(bad(&format!(
                 "preserved extended attributes did not land on {} (security and unknown attributes must match exactly); refusing to install it",
                 dst.display()
             )));
         }
+        // The ACL is copied after the mode: chmod rewrites
+        // the ACL mask on some systems, so applying the
+        // source ACL last keeps it exact.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        mac_acl_apply(mac_acl_text(source)?.as_deref(), dst)?;
     }
     #[cfg(windows)]
     {
@@ -29570,7 +30015,7 @@ fn apply_default_metadata(dst: &Path) -> io::Result<()> {
         // A benign attribute that cannot be removed stays;
         // a security or unknown attribute that cannot be
         // removed refuses the install at verification.
-        let have = read_xattrs(dst)?;
+        let have = without_acl_xattrs(read_xattrs(dst)?);
         let skipped = reconcile_xattrs(
             &[],
             &have,
@@ -29585,13 +30030,17 @@ fn apply_default_metadata(dst: &Path) -> io::Result<()> {
         })?;
         let got = fs::symlink_metadata(dst)?;
         if got.permissions().mode() & 0o7777 != want_mode & 0o7777
-            || !xattrs_match(&[], &read_xattrs(dst)?, &skipped)
+            || !xattrs_match(&[], &without_acl_xattrs(read_xattrs(dst)?), &skipped)
         {
             return Err(bad(&format!(
                 "default mode/xattrs did not land on {}; refusing to install it",
                 dst.display()
             )));
         }
+        // A brand-new file carries no ACL of its own; a
+        // staged file's ACL must not survive into it.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        mac_acl_apply(None, dst)?;
     }
     #[cfg(windows)]
     {
@@ -30241,10 +30690,9 @@ fn xattr_platform_supported() -> io::Result<()> {
 fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     xattr_platform_supported()?;
     let path_c = xattr_path_c(path)?;
-    // Only ENOTSUP (Linux 95, macOS/FreeBSD 45) reads as no
-    // attributes; EPERM/EACCES/EINVAL propagate.
-    let unsupported =
-        |e: &io::Error| matches!(e.raw_os_error(), Some(95) | Some(45));
+    // Only ENOTSUP, at the value this platform assigns it,
+    // reads as no attributes; EPERM/EACCES/EINVAL propagate.
+    let unsupported = xattr_unsupported_errno;
     let names = unsafe {
         let size = raw_llistxattr(path_c.as_ptr() as *const u8, std::ptr::null_mut(), 0);
         if size < 0 {
@@ -30305,7 +30753,7 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
                 // and reading (ENODATA/ENOATTR) is skipped; an
                 // attribute this process may not read cannot
                 // be verified and propagates.
-                if matches!(e.raw_os_error(), Some(61) | Some(93) | Some(87)) {
+                if xattr_removed_errno(&e) {
                     continue;
                 }
                 return Err(bad(&format!(
@@ -30339,7 +30787,7 @@ fn read_xattrs(path: &Path) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
                     cap = cap.saturating_mul(2);
                     continue;
                 }
-                if matches!(e.raw_os_error(), Some(61) | Some(93) | Some(87)) {
+                if xattr_removed_errno(&e) {
                     break None;
                 }
                 return Err(bad(&format!(
@@ -32080,6 +32528,11 @@ fn rar_set_locked(path: &Path, lock: bool, display: &Path) -> io::Result<()> {
 /// instead of being dropped, an existing RAR4 comment script
 /// converts as stored).
 fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
+    if hybrid_sfx_layers(archive) {
+        return Err(bad(
+            "archive carries both ZIP and RAR payload layers; adding an SFX module would strand one layer inside the other",
+        ));
+    }
     if volume_parts(archive).is_some() || is_volume_set(archive) {
         return Err(bad("s conversion does not support volumes"));
     }
@@ -32104,7 +32557,11 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         ));
     }
     let out = archive.with_extension("exe");
-    if out == archive {
+    if out == archive || paths_alias(&out, archive) {
+        // A case or normalization variant of the source
+        // name is the source file itself on the filesystems
+        // that equate them: installing over it and then
+        // removing the source would delete the result.
         return Err(bad("archive already has an .exe name"));
     }
     if fs::symlink_metadata(&out).is_ok() && !force() {
@@ -32219,6 +32676,11 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
     if is_volume_set(path) {
         return Err(bad("s- conversion does not support volumes"));
     }
+    if hybrid_sfx_layers(path) {
+        return Err(bad(
+            "archive carries both ZIP and RAR payload layers; removing one module would silently drop the other layer",
+        ));
+    }
     // Stripping must not silently drop a signature/recovery
     // trailer appended after the payload, at any stack depth.
     if damaged_trailer_footer(path) {
@@ -32268,7 +32730,12 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
         Format::Rar => "rar",
         _ => "zip",
     });
-    if out == path {
+    if out == path || paths_alias(&out, path) {
+        // A case or normalization variant of the source
+        // name is the source file itself where the
+        // filesystem equates them; copying the payload
+        // over it would destroy the SFX original this
+        // conversion promises to keep.
         return Err(bad("SFX archive already has an archive name"));
     }
     if fs::symlink_metadata(&out).is_ok() && !force() {
@@ -33358,7 +33825,7 @@ fn archive_stem(name: &str) -> String {
             base = name[..idx].to_string();
         }
     }
-    for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".zip", ".rar", ".7z", ".tar", ".tgz", ".tbz2", ".txz", ".tzst", ".exe", ".jar", ".epub", ".docx", ".apk"] {
+    for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".zip", ".rar", ".7z", ".tar", ".tgz", ".tbz2", ".tbz", ".txz", ".tzst", ".exe", ".jar", ".epub", ".docx", ".apk"] {
         if ends_with_ci(&base, ext) {
             return base[..base.len() - ext.len()].to_string();
         }
@@ -33666,6 +34133,42 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
         return Err(bad(&format!(
             "{conflict}; rv needs one unambiguous volume set"
         )));
+    }
+    // Two plain spellings of volume one (case variants, the
+    // .rar/.exe pair, alias extensions such as .tgz beside
+    // .tar.gz) share one recovery namespace even with no
+    // numbered parts beside them: parity written for one
+    // spelling is ambiguous at reconstruction, which
+    // refuses the duplicate, so rv refuses it up front.
+    let plain_family = |candidate: &str| -> Option<String> {
+        let lower = candidate.to_lowercase();
+        let rest = lower.strip_prefix(&format!("{}.", stem.to_lowercase()))?;
+        let numbered = (rest.starts_with('z') || rest.starts_with('r'))
+            && rest.len() >= 3
+            && rest[1..].bytes().all(|b| b.is_ascii_digit());
+        let plain = !rest.contains(".part")
+            && !numbered
+            && volume_duplicate_key(candidate, &stem)
+                .is_some_and(|(_, num)| num == 1)
+            && !rest
+                .rsplit_once('.')
+                .is_some_and(|(_, tail)| {
+                    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+                });
+        plain.then(|| volume_duplicate_key(candidate, &stem).map(|(f, _)| f))?
+    };
+    if let Some(invoked_family) = plain_family(&name) {
+        let duplicates: Vec<String> = sibling_entries(path)
+            .into_iter()
+            .map(|(fname, _)| fname)
+            .filter(|fname| plain_family(fname).as_deref() == Some(&invoked_family))
+            .collect();
+        if duplicates.len() > 1 {
+            return Err(bad(&format!(
+                "duplicate first volume for {stem} ({}); rv needs one file per volume",
+                duplicates.join(", ")
+            )));
+        }
     }
     let explicit_part = is_rar_volume_name(&name);
     let explicit_old = is_old_volume_part(&name);
@@ -34243,8 +34746,15 @@ fn volume_duplicate_key(name: &str, stem: &str) -> Option<(String, u32)> {
     let stem_l = stem.to_lowercase();
     let rest = lower.strip_prefix(&format!("{stem_l}."))?;
     let family = |ext: &str| -> String {
+        // Alias extensions are one family: stem.tgz and
+        // stem.tar.gz are two spellings of the same first
+        // volume, as stem.rar and stem.exe are.
         match ext {
             "rar" | "exe" => "rar".to_string(),
+            "tgz" => "tar.gz".to_string(),
+            "tbz2" | "tbz" => "tar.bz2".to_string(),
+            "txz" => "tar.xz".to_string(),
+            "tzst" => "tar.zst".to_string(),
             other => other.to_string(),
         }
     };
@@ -34264,7 +34774,9 @@ fn volume_duplicate_key(name: &str, stem: &str) -> Option<(String, u32)> {
         .filter(|d| d.len() >= 2)
         .and_then(digits)
     {
-        return Some(("rar".to_string(), num + 2));
+        // A number at the top of the range has no volume
+        // number past it; wrapping would alias volume one.
+        return num.checked_add(2).map(|n| ("rar".to_string(), n));
     }
     if let Some(num) = rest
         .strip_prefix('z')
@@ -34286,9 +34798,15 @@ fn volume_duplicate_key(name: &str, stem: &str) -> Option<(String, u32)> {
     // stem.tar.gz is one extension) stay distinct unless
     // the whole suffix is a known archive extension.
     match rest {
-        "zip" | "7z" | "tar" | "tgz" | "tbz2" | "txz" | "tzst" | "rar" | "exe"
-        | "jar" | "epub" | "docx" | "apk" | "tar.gz" | "tar.bz2" | "tar.xz"
-        | "tar.zst" => Some((family(rest), 1)),
+        // Bare single-file compression names count too: a
+        // stem.gz beside a stale recovery set is a surviving
+        // volume of its own family, and leaving it invisible
+        // lets the other format's set claim the bare stem.
+        "zip" | "7z" | "tar" | "tgz" | "tbz2" | "tbz" | "txz" | "tzst" | "rar"
+        | "exe" | "jar" | "epub" | "docx" | "apk" | "gz" | "bz2" | "xz"
+        | "zst" | "tar.gz" | "tar.bz2" | "tar.xz" | "tar.zst" => {
+            Some((family(rest), 1))
+        }
         _ => None,
     }
 }
@@ -34317,8 +34835,14 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
             base.to_string()
         }
     } else if [
-        ".rar", ".exe", ".zip", ".7z", ".tar", ".tgz", ".tbz2", ".txz",
-        ".tzst", ".jar", ".epub", ".docx", ".apk",
+        // Compound tar names and bare compression names
+        // carry a format signal too: treating backup.tar.gz
+        // or backup.gz as a bare stem looks for recovery
+        // volumes under the wrong stem and can claim a set
+        // that belongs to another archive.
+        ".rar", ".exe", ".zip", ".7z", ".tar", ".tgz", ".tbz2", ".tbz", ".txz",
+        ".tzst", ".jar", ".epub", ".docx", ".apk", ".tar.gz", ".tar.bz2",
+        ".tar.xz", ".tar.zst", ".gz", ".bz2", ".xz", ".zst",
     ]
     .iter()
     .any(|ext| lower_name.ends_with(ext))
@@ -35168,6 +35692,38 @@ pub struct ArchiveMeta {
     pub recovery_percent: Option<u32>,
     pub locked: bool,
     pub has_comment: bool,
+    /// Both a ZIP and a RAR payload layer are present in
+    /// sequence: the file is not one SFX archive with one
+    /// module, and module add/remove must not pick a layer.
+    pub hybrid_sfx: bool,
+}
+
+/// True when a file carries both payload layers in
+/// sequence: a validated RAR payload before the ZIP
+/// payload begins, or a validated RAR payload starting in
+/// or after the ZIP central directory (the end-record
+/// comment region a forged comment length can stretch
+/// over it). A RAR archive stored as a ZIP entry sits
+/// inside the entry data, before the directory, and is
+/// not a second layer; a signature literal in a stub does
+/// not validate as a payload.
+pub fn hybrid_sfx_layers(path: &Path) -> bool {
+    let (Some(zip_off), Some(rar_off)) = (zip_offset(path), rar_offset(path))
+    else {
+        return false;
+    };
+    if rar_off < zip_off {
+        return true;
+    }
+    if rar_off == zip_off {
+        return false;
+    }
+    match parse_zip_eocd(path) {
+        Some(eocd) => {
+            rar_off >= zip_off + eocd.cd_off + eocd.cd_size
+        }
+        None => false,
+    }
 }
 
 /// Archive metadata from the archive's own format layer
@@ -35184,6 +35740,7 @@ pub fn archive_meta(path: &Path) -> ArchiveMeta {
     let format = detect(path);
     if format.is_ok() {
         meta.recovery_percent = trailer_recovery_percent(path);
+        meta.hybrid_sfx = hybrid_sfx_layers(path);
     }
     match format {
         Ok(Format::Zip) => {
@@ -35251,6 +35808,12 @@ pub fn archive_meta(path: &Path) -> ArchiveMeta {
             meta.sfx_size = 0;
         }
         _ => {}
+    }
+    if meta.hybrid_sfx {
+        // Neither layer is the module of the other; a size
+        // read from one layer would let module removal
+        // strip the file down to that layer alone.
+        meta.sfx_size = 0;
     }
     meta
 }
@@ -35357,7 +35920,7 @@ fn find_is_archive_name(path: &Path) -> bool {
         .to_lowercase();
     [
         ".zip", ".jar", ".epub", ".docx", ".xlsx", ".pptx", ".apk", ".rar", ".7z",
-        ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
+        ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz",
         ".tar.zst", ".tzst", ".gz", ".bz2", ".xz", ".zst",
     ]
     .iter()
@@ -39236,7 +39799,9 @@ mod tests {
         fs::remove_file(d.join("set.part2.rar")).unwrap();
         rc_cmd(&d.join("SET")).unwrap();
         assert_eq!(fs::read(d.join("set.part2.rar")).unwrap(), vec![b'B'; 90]);
-        #[cfg(not(windows))]
+        // Case-variant spellings are one file on Windows
+        // and on the default case-insensitive APFS volumes.
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
         assert!(!d.join("SET.part2.rar").exists());
         // Every volume lost and one recovery set present:
         // bare rc still rebuilds the set.
@@ -39252,7 +39817,7 @@ mod tests {
         // Duplicate volumes by case, padding, plain form,
         // and alternate naming refuse rc and rv, leaving
         // the damaged or missing volume untouched.
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
         {
         let d = sub("dup-single-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
@@ -39271,7 +39836,7 @@ mod tests {
         assert!(rc_cmd(&d.join("set.rar")).is_err());
         assert_eq!(fs::read(d.join("set.rar")).unwrap(), vec![b'X'; 100]);
 
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
         {
         let d = sub("dup-multi-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
@@ -39291,7 +39856,7 @@ mod tests {
         assert!(rc_cmd(&d.join("set.part1.rar")).is_err());
         assert_eq!(fs::read(d.join("set.part1.rar")).unwrap(), vec![b'X'; 100]);
 
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
         {
         let d = sub("dup-rustar-case");
         fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
@@ -39312,7 +39877,7 @@ mod tests {
         assert!(rc_cmd(&d.join("vol.zip.001")).is_err());
         assert!(!d.join("vol.zip.002").exists());
 
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
         {
         let d = sub("dup-single-zip-case");
         fs::write(d.join("vol.zip"), vec![b'A'; 100]).unwrap();
@@ -39340,7 +39905,7 @@ mod tests {
         assert!(rc_cmd(&d.join("old.rar")).is_err());
         assert!(!d.join("old.r00").exists());
 
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
         {
         let d = sub("dup-rv-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
@@ -39356,6 +39921,281 @@ mod tests {
         fs::write(d.join("vol.zip.002"), vec![b'B'; 90]).unwrap();
         assert!(rv_cmd(&d.join("vol.zip.001"), 1).is_err());
         assert!(!d.join("vol.rev").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_xattr_zip64_and_recovery_slice() {
+        // Normalization variants are one location where the
+        // filesystem equates them, distinct where it does not.
+        let nfc = "caf\u{00e9}.txt";
+        let nfd = "cafe\u{0301}.txt";
+        assert_eq!(
+            alias_location_key(Path::new(nfc), true),
+            alias_location_key(Path::new(nfd), true)
+        );
+        assert_ne!(
+            alias_location_key(Path::new(nfc), false),
+            alias_location_key(Path::new(nfd), false)
+        );
+        // Hangul syllable and its jamo sequence.
+        assert_eq!(
+            alias_location_key(Path::new("\u{ac01}"), true),
+            alias_location_key(Path::new("\u{1100}\u{1161}\u{11a8}"), true)
+        );
+        assert_eq!(rename_fold_key(nfc, false), rename_fold_key(nfd, false));
+        // Extraction claims collide across spellings.
+        let mut claimed: HashSet<u64> = HashSet::new();
+        assert!(claim_target_quiet(&mut claimed, Path::new(nfc)));
+        assert!(!claim_target_quiet(&mut claimed, Path::new(nfd)));
+
+        // Benign xattr namespaces: system-managed macOS
+        // attributes may be skipped; data and ACL carriers
+        // and unknown namespaces may not.
+        assert!(xattr_benign(b"user.comment"));
+        assert!(xattr_benign(b"com.apple.quarantine"));
+        assert!(xattr_benign(b"com.apple.FinderInfo"));
+        assert!(!xattr_benign(b"com.apple.ResourceFork"));
+        assert!(!xattr_benign(b"com.apple.decmpfs"));
+        assert!(!xattr_benign(b"com.apple.macl"));
+        assert!(!xattr_benign(b"com.apple.system.Security"));
+        assert!(!xattr_benign(b"security.capability"));
+        assert!(!xattr_benign(b"trusted.example"));
+        // A header-only ACL text is an empty ACL.
+        assert!(mac_acl_entries("!#acl 1\n").is_empty());
+        assert!(mac_acl_entries("!#acl 1\n\0").is_empty());
+        assert_eq!(
+            mac_acl_entries("!#acl 1\nuser:root:allow read\n"),
+            vec!["user:root:allow read".to_string()]
+        );
+        // Unsupported/removal errnos are platform values,
+        // not whichever number another platform assigns.
+        let errno = io::Error::from_raw_os_error;
+        #[cfg(target_os = "linux")]
+        {
+            assert!(xattr_unsupported_errno(&errno(95)));
+            assert!(!xattr_unsupported_errno(&errno(45)));
+            assert!(xattr_removed_errno(&errno(61)));
+            assert!(!xattr_removed_errno(&errno(93)));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(xattr_unsupported_errno(&errno(45)));
+            assert!(xattr_unsupported_errno(&errno(102)));
+            assert!(!xattr_unsupported_errno(&errno(95)));
+            assert!(xattr_removed_errno(&errno(93)));
+            assert!(!xattr_removed_errno(&errno(61)));
+        }
+
+        // Alias extensions share one duplicate family, and
+        // bare compression names are plain volumes.
+        assert_eq!(
+            volume_duplicate_key("a.tgz", "a"),
+            volume_duplicate_key("a.tar.gz", "a")
+        );
+        assert_eq!(
+            volume_duplicate_key("a.tbz", "a"),
+            volume_duplicate_key("a.tar.bz2", "a")
+        );
+        assert_eq!(
+            volume_duplicate_key("a.gz", "a"),
+            Some(("gz".to_string(), 1))
+        );
+        assert_eq!(archive_stem("a.tbz"), "a");
+        assert_eq!(add_format_index_for_name("a.tgz"), add_format_index_for_name("a.tar.gz"));
+        assert_eq!(add_format_index_for_name("a.gz"), None);
+        assert_eq!(with_add_format_extension("a.tgz", 0), "a.rar");
+        // Old-naming numbers past the range do not wrap to
+        // volume one.
+        assert_eq!(volume_duplicate_key("a.r4294967295", "a"), None);
+
+        let dir = unique_temp_dir("rustrar-slice-d").unwrap();
+        let sub = |name: &str| {
+            let d = dir.join(name);
+            fs::create_dir_all(&d).unwrap();
+            d
+        };
+        // rv refuses two plain spellings of volume one.
+        let d = sub("rv-plain-pair");
+        fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("set.exe"), vec![b'E'; 100]).unwrap();
+        assert!(rv_cmd(&d.join("set.rar"), 1).is_err());
+        assert!(!d.join("set.rev").exists());
+        let d = sub("rv-alias-pair");
+        fs::write(d.join("vol.tgz"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("vol.tar.gz"), vec![b'B'; 100]).unwrap();
+        assert!(rv_cmd(&d.join("vol.tgz"), 1).is_err());
+        // rc through a compound or bare name finds the set
+        // rv wrote for that archive.
+        let d = sub("rc-compound");
+        fs::write(d.join("backup.tar.gz"), vec![b'A'; 100]).unwrap();
+        rv_cmd(&d.join("backup.tar.gz"), 1).unwrap();
+        assert!(d.join("backup.rev").exists());
+        fs::write(d.join("backup.tar.gz"), vec![b'X'; 100]).unwrap();
+        rc_cmd(&d.join("backup.tar.gz")).unwrap();
+        assert_eq!(fs::read(d.join("backup.tar.gz")).unwrap(), vec![b'A'; 100]);
+        let d = sub("rc-bare-gz");
+        fs::write(d.join("backup.gz"), vec![b'A'; 100]).unwrap();
+        rv_cmd(&d.join("backup.gz"), 1).unwrap();
+        fs::write(d.join("backup.gz"), vec![b'X'; 100]).unwrap();
+        rc_cmd(&d.join("backup.gz")).unwrap();
+        assert_eq!(fs::read(d.join("backup.gz")).unwrap(), vec![b'A'; 100]);
+        // A bare stem beside a surviving .gz volume does
+        // not claim a stale RAR recovery set.
+        let d = sub("bare-gz-hijack");
+        fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
+        rv_cmd(&d.join("set.rar"), 1).unwrap();
+        fs::remove_file(d.join("set.rar")).unwrap();
+        fs::write(d.join("set.gz"), vec![b'G'; 100]).unwrap();
+        assert!(rc_cmd(&d.join("set")).is_err());
+        assert!(!d.join("set.rar").exists());
+        // Huge old-naming sibling is invalid, not wrapped.
+        let d = sub("old-wrap");
+        fs::write(d.join("old.rar"), vec![b'A'; 100]).unwrap();
+        fs::write(d.join("old.r4294967295"), vec![b'B'; 90]).unwrap();
+        assert!(rv_cmd(&d.join("old.rar"), 1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip64_disk_and_hybrid_slice() {
+        let dir = unique_temp_dir("rustrar-zip64-slice").unwrap();
+        // One stored entry, ZIP64 end record and locator.
+        let build = |locator_disks: u32, record_vneed: u16| -> Vec<u8> {
+            let name = b"a.txt";
+            let data = b"hello";
+            let crc = crc32(data);
+            let mut out = Vec::new();
+            let put16 = |out: &mut Vec<u8>, v: u16| out.extend(v.to_le_bytes());
+            let put32 = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
+            let put64 = |out: &mut Vec<u8>, v: u64| out.extend(v.to_le_bytes());
+            out.extend(b"PK\x03\x04");
+            put16(&mut out, 45);
+            put16(&mut out, 0x800);
+            put16(&mut out, 0);
+            put16(&mut out, 0);
+            put16(&mut out, 0x21);
+            put32(&mut out, crc);
+            put32(&mut out, 5);
+            put32(&mut out, 5);
+            put16(&mut out, name.len() as u16);
+            put16(&mut out, 0);
+            out.extend(name);
+            out.extend(data);
+            let cd_off = out.len() as u64;
+            out.extend(b"PK\x01\x02");
+            put16(&mut out, 45);
+            put16(&mut out, 45);
+            put16(&mut out, 0x800);
+            put16(&mut out, 0);
+            put16(&mut out, 0);
+            put16(&mut out, 0x21);
+            put32(&mut out, crc);
+            put32(&mut out, 5);
+            put32(&mut out, 5);
+            put16(&mut out, name.len() as u16);
+            put16(&mut out, 0);
+            put16(&mut out, 0);
+            put16(&mut out, 0);
+            put16(&mut out, 0);
+            put32(&mut out, 0);
+            put32(&mut out, 0);
+            out.extend(name);
+            let cd_size = out.len() as u64 - cd_off;
+            let rec_off = out.len() as u64;
+            out.extend(b"PK\x06\x06");
+            put64(&mut out, 44);
+            put16(&mut out, 45);
+            put16(&mut out, record_vneed);
+            put32(&mut out, 0);
+            put32(&mut out, 0);
+            put64(&mut out, 1);
+            put64(&mut out, 1);
+            put64(&mut out, cd_size);
+            put64(&mut out, cd_off);
+            out.extend(b"PK\x06\x07");
+            put32(&mut out, 0);
+            put64(&mut out, rec_off);
+            put32(&mut out, locator_disks);
+            out.extend(b"PK\x05\x06");
+            put16(&mut out, 0);
+            put16(&mut out, 0);
+            put16(&mut out, 0xFFFF);
+            put16(&mut out, 0xFFFF);
+            put32(&mut out, 0xFFFF_FFFF);
+            put32(&mut out, 0xFFFF_FFFF);
+            put16(&mut out, 0);
+            out
+        };
+        let good = dir.join("good.zip");
+        fs::write(&good, build(1, 45)).unwrap();
+        assert!(parse_zip_eocd(&good).is_some());
+        assert_eq!(list_entry_infos(&good).unwrap().len(), 1);
+        // Zero total disks and an out-of-range record
+        // version are damage, not values to accept.
+        let zero_disks = dir.join("zero.zip");
+        fs::write(&zero_disks, build(0, 45)).unwrap();
+        assert!(parse_zip_eocd(&zero_disks).is_none());
+        let bad_version = dir.join("version.zip");
+        fs::write(&bad_version, build(1, 0xFFFF)).unwrap();
+        assert!(parse_zip_eocd(&bad_version).is_none());
+
+        // A sentinel disk-start whose only "01 00" bytes
+        // sit inside another extra field's body has no
+        // ZIP64 field carrying the disk number.
+        let mut forged = build(1, 45);
+        let cd = forged
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        forged[cd + 34] = 0xFF;
+        forged[cd + 35] = 0xFF;
+        // Extra length at +30: tag 0x9999, body 01 00.
+        forged[cd + 30] = 6;
+        let name_end = cd + 46 + 5;
+        forged.splice(name_end..name_end, [0x99, 0x99, 2, 0, 1, 0]);
+        let forged_path = dir.join("forged.zip");
+        fs::write(&forged_path, &forged).unwrap();
+        assert!(list_entry_infos(&forged_path).is_err());
+
+        // Hybrid layers: stub + RAR payload + ZIP payload
+        // is neither one SFX module nor removable as one.
+        let input = dir.join("input.txt");
+        fs::write(&input, b"payload").unwrap();
+        let rar_path = dir.join("layer.rar");
+        create_archive(&rar_path, &[input.to_string_lossy().into_owned()])
+            .unwrap();
+        let zip_path = dir.join("layer.zip");
+        create_zip(&zip_path, &[input.to_string_lossy().into_owned()])
+            .unwrap();
+        let mut hybrid = b"MZ".to_vec();
+        hybrid.extend(vec![0u8; 62]);
+        hybrid.extend(fs::read(&rar_path).unwrap());
+        hybrid.extend(fs::read(&zip_path).unwrap());
+        let hybrid_path = dir.join("hybrid.exe");
+        fs::write(&hybrid_path, &hybrid).unwrap();
+        assert!(hybrid_sfx_layers(&hybrid_path));
+        let meta = archive_meta(&hybrid_path);
+        assert!(meta.hybrid_sfx);
+        assert_eq!(meta.sfx_size, 0);
+        assert!(convert_from_sfx(&hybrid_path).is_err());
+        assert_eq!(fs::read(&hybrid_path).unwrap(), hybrid);
+        // Adding a module to a hybrid under an archive name
+        // refuses too, leaving the file and no output behind.
+        let hybrid_add = dir.join("hybrid-add.zip");
+        fs::write(&hybrid_add, &hybrid).unwrap();
+        assert!(convert_to_sfx(&hybrid_add).is_err());
+        assert_eq!(fs::read(&hybrid_add).unwrap(), hybrid);
+        assert!(!dir.join("hybrid-add.exe").exists());
+        // A RAR archive stored as a ZIP entry is content,
+        // not a second layer.
+        let container = dir.join("container.zip");
+        create_zip(
+            &container,
+            &[rar_path.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        assert!(!hybrid_sfx_layers(&container));
         let _ = fs::remove_dir_all(&dir);
     }
 

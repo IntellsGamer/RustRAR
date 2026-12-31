@@ -2371,8 +2371,8 @@ fn write_shell_registry_values() -> Result<(), String> {
     // only picks submenu vs flat items inside it. Delete any
     // flat-verb keys older builds wrote per-user so they
     // cannot duplicate the handler menu.
-    const EXTS: [&str; 22] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
-        "iso","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","txz","tzst"];
+    const EXTS: [&str; 23] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
+        "iso","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","tbz","txz","tzst"];
     let mut stale: Vec<String> = Vec::new();
     for ext in EXTS {
         for verb in ["RustRAR","RustRAR.Open","RustRAR.ExtractHere","RustRAR.ExtractTo",
@@ -2775,7 +2775,7 @@ fn filter_wide(pairs: &[(&str, &str)]) -> Vec<u16> {
 const ARCHIVE_FILTER: &[(&str, &str)] = &[
     (
         "Archives",
-        "*.zip;*.7z;*.rar;*.tar;*.gz;*.bz2;*.xz;*.zst;*.tgz;*.tbz2;*.txz;*.tzst;*.cab;*.arj;*.lzh;*.lha;*.lz;*.uue;*.uu;*.z;*.iso;*.exe",
+        "*.zip;*.7z;*.rar;*.tar;*.gz;*.bz2;*.xz;*.zst;*.tgz;*.tbz2;*.tbz;*.txz;*.tzst;*.cab;*.arj;*.lzh;*.lha;*.lz;*.uue;*.uu;*.z;*.iso;*.exe",
     ),
     ("All files", "*.*"),
 ];
@@ -8517,7 +8517,7 @@ fn handle_dropped(app: *mut App, files: Vec<PathBuf>) {
                     matches!(
                         e.to_string_lossy().to_lowercase().as_str(),
                         "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz"
-                            | "tbz2" | "txz" | "tzst"
+                            | "tbz2" | "tbz" | "txz" | "tzst"
                     )
                 })
                 .unwrap_or(false)
@@ -12949,7 +12949,15 @@ fn info_dialog(app: *mut App) {
         info_row(&mut controls, 83, "Ratio", ratio);
         controls.push(ctl(0, 0, CtlKind::Etched, 51, 97, 170, 1, ""));
         controls.push(label(0, 51, 104, 104, "SFX module size"));
-        controls.push(value_label(0, 155, 104, 65, &thousands(meta.sfx_size)));
+        // A hybrid file has no single module size: naming
+        // the layers keeps a forced zero from reading as a
+        // plain archive with no module to remove.
+        let sfx_size_text = if meta.hybrid_sfx {
+            "ZIP+RAR layers".to_string()
+        } else {
+            thousands(meta.sfx_size)
+        };
+        controls.push(value_label(0, 155, 104, 65, &sfx_size_text));
         info_row(
             &mut controls,
             113,
@@ -13172,6 +13180,7 @@ fn info_dialog(app: *mut App) {
         ]);
         spec.controls = controls;
         let sfx_size = meta.sfx_size;
+        let hybrid_sfx = meta.hybrid_sfx;
         spec.validate = Some(Box::new(move |ctx| {
             let percent: u32 = match ctx.get(4101).trim().parse() {
                 Ok(p) => p,
@@ -13197,6 +13206,13 @@ fn info_dialog(app: *mut App) {
                     err_box(ctx.hwnd, "Enter 0-100 recovery volumes.");
                     return false;
                 }
+            }
+            if hybrid_sfx && (ctx.checked(5105) || ctx.checked(5106)) {
+                err_box(
+                    ctx.hwnd,
+                    "This file carries both ZIP and RAR payload layers; its SFX module cannot be added or removed as one archive.",
+                );
+                return false;
             }
             if ctx.checked(5105) && sfx_size > 0 {
                 err_box(ctx.hwnd, "This archive already has an SFX module.");

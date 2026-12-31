@@ -265,6 +265,7 @@ struct Entry {
     uncomp: u64,
     local_off: u64,
     mode: u32,
+    cd_zip64: bool,
 }
 
 fn u16le(b: &[u8], at: usize) -> u16 {
@@ -350,6 +351,14 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
         let name_len = u16le(&cd, pos + 28) as usize;
         let extra_len = u16le(&cd, pos + 30) as usize;
         let entry_comment_len = u16le(&cd, pos + 32) as usize;
+        // Single-disk only, like the footer: a disk-start
+        // naming another disk (or the ZIP64 sentinel with
+        // no field carrying the real disk, checked below)
+        // is damage, not a value to ignore.
+        let disk_start = u16le(&cd, pos + 34);
+        if disk_start != 0 && disk_start != 0xFFFF {
+            return Err(bad("corrupt ZIP payload (multi-disk entry)"));
+        }
         let mode = u32le(&cd, pos + 38) >> 16;
         let mut local_off = u32le(&cd, pos + 42) as u64;
         let name_start = pos + 46;
@@ -365,6 +374,7 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
         // carry, is damage, not a value to guess at.
         let extra = &cd[extra_start..extra_start + extra_len];
         let mut ep = 0usize;
+        let mut zip64_seen = false;
         while ep < extra.len() {
             if ep + 4 > extra.len() {
                 return Err(bad("corrupt ZIP payload (extra field)"));
@@ -376,6 +386,27 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
             }
             let body = &extra[ep + 4..ep + 4 + size];
             if tag == 0x0001 {
+                // A second ZIP64 field is ambiguous: which
+                // copy carries the sizes depends on the
+                // reader, so it is damage, never last-wins.
+                if zip64_seen {
+                    return Err(bad("corrupt ZIP payload (duplicate ZIP64 extra field)"));
+                }
+                zip64_seen = true;
+                if body.len() > 28 || (body.len() % 8 != 0 && body.len() % 8 != 4) {
+                    return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
+                }
+                // A trailing four bytes are the disk number;
+                // only disk zero is a single-file payload,
+                // and a sentinel disk-start without one has
+                // no disk number at all.
+                if body.len() % 8 == 4 {
+                    if u32le(body, body.len() - 4) != 0 {
+                        return Err(bad("corrupt ZIP payload (multi-disk entry)"));
+                    }
+                } else if disk_start == 0xFFFF {
+                    return Err(bad("corrupt ZIP payload (multi-disk entry)"));
+                }
                 let mut bp = 0usize;
                 let mut take = |bp: &mut usize| -> io::Result<u64> {
                     if *bp + 8 <= body.len() {
@@ -388,17 +419,39 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
                         Err(bad("corrupt ZIP payload (ZIP64 extra field)"))
                     }
                 };
-                if uncomp == 0xFFFF_FFFF {
-                    uncomp = take(&mut bp)?;
+                // Sentinel fields consume values first, in
+                // spec order; values beyond those slots are
+                // stale copies of the remaining fields and
+                // must agree with them, or a reader that
+                // trusts the extra field sees other sizes.
+                let fields = [
+                    uncomp == 0xFFFF_FFFF,
+                    comp == 0xFFFF_FFFF,
+                    local_off == 0xFFFF_FFFF,
+                ];
+                let mut order: Vec<usize> = (0..3).filter(|&i| fields[i]).collect();
+                order.extend((0..3).filter(|&i| !fields[i]));
+                let mut resolved = [uncomp, comp, local_off];
+                for &field in &order {
+                    if bp + 8 > body.len() {
+                        if fields[field] {
+                            return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
+                        }
+                        break;
+                    }
+                    let value = take(&mut bp)?;
+                    if fields[field] {
+                        resolved[field] = value;
+                    } else if resolved[field] != value {
+                        return Err(bad("corrupt ZIP payload (stale ZIP64 extra values)"));
+                    }
                 }
-                if comp == 0xFFFF_FFFF {
-                    comp = take(&mut bp)?;
-                }
-                if local_off == 0xFFFF_FFFF {
-                    local_off = take(&mut bp)?;
-                }
+                [uncomp, comp, local_off] = resolved;
             }
             ep += 4 + size;
+        }
+        if disk_start == 0xFFFF && !zip64_seen {
+            return Err(bad("corrupt ZIP payload (multi-disk entry)"));
         }
         // Names this stub cannot decode exactly belong to
         // the full stub; a lossy name could extract to a
@@ -429,6 +482,7 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
             uncomp,
             local_off,
             mode,
+            cd_zip64: zip64_seen,
         });
         pos = end;
     }
@@ -479,6 +533,72 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
             .collect();
         if lname != entry.name.as_bytes() {
             return Err(bad("corrupt ZIP payload (local header name)"));
+        }
+        // Data descriptor (bit 3) must repeat the central
+        // CRC and sizes at the width the entry's ZIP64
+        // state dictates, and fit before the directory:
+        // a descriptor of the other width is where two
+        // readers disagree about the next record.
+        if entry.flags & 0x08 != 0 {
+            let mut lextra = vec![0u8; lextra_len as usize];
+            f.read_exact(&mut lextra)
+                .map_err(|_| bad("corrupt ZIP payload (local header)"))?;
+            let mut local_zip64 = false;
+            let mut ep = 0usize;
+            while ep < lextra.len() {
+                if ep + 4 > lextra.len() {
+                    return Err(bad("corrupt ZIP payload (extra field)"));
+                }
+                let tag = u16le(&lextra, ep);
+                let size = u16le(&lextra, ep + 2) as usize;
+                if ep + 4 + size > lextra.len() {
+                    return Err(bad("corrupt ZIP payload (extra field)"));
+                }
+                if tag == 0x0001 {
+                    if local_zip64 {
+                        return Err(bad("corrupt ZIP payload (duplicate ZIP64 extra field)"));
+                    }
+                    local_zip64 = true;
+                    let body = &lextra[ep + 4..ep + 4 + size];
+                    if body.len() > 28
+                        || (body.len() % 8 != 0 && body.len() % 8 != 4)
+                        || (body.len() % 8 == 4 && u32le(body, body.len() - 4) != 0)
+                    {
+                        return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
+                    }
+                }
+                ep += 4 + size;
+            }
+            let zip64 = u32le(&head, 18) == 0xFFFF_FFFF
+                || u32le(&head, 22) == 0xFFFF_FFFF
+                || local_zip64
+                || entry.cd_zip64
+                || entry.comp >= 0xFFFF_FFFF
+                || entry.uncomp >= 0xFFFF_FFFF;
+            let mut peek = [0u8; 24];
+            f.seek(SeekFrom::Start(shift + data_end))?;
+            let got = f.read(&mut peek)?;
+            let peek = &peek[..got];
+            let (body, sig) = if peek.starts_with(b"PK\x07\x08") {
+                (&peek[4..], 4u64)
+            } else {
+                (peek, 0u64)
+            };
+            let matches = if zip64 {
+                body.len() >= 20
+                    && u32le(body, 0) == entry.crc
+                    && u64::from_le_bytes(body[4..12].try_into().unwrap()) == entry.comp
+                    && u64::from_le_bytes(body[12..20].try_into().unwrap()) == entry.uncomp
+            } else {
+                body.len() >= 12
+                    && u32le(body, 0) == entry.crc
+                    && u32le(body, 4) as u64 == entry.comp
+                    && u32le(body, 8) as u64 == entry.uncomp
+            };
+            let desc_len = sig + if zip64 { 20 } else { 12 };
+            if !matches || data_end + desc_len > cd_off {
+                return Err(bad("corrupt ZIP payload (data descriptor)"));
+            }
         }
     }
     Ok((entries, comment, shift))
@@ -555,10 +675,28 @@ fn extract(
         if safe_join(dest, &entry.name).is_none() {
             return Err(bad(&format!("unsafe path in payload: {}", entry.name)));
         }
+        // An entry landing on the running SFX file itself
+        // is never extracted over it, whatever the
+        // overwrite mode.
+        if let Some(target) = safe_join(dest, &entry.name) {
+            if fs::canonicalize(&target).is_ok()
+                && fs::canonicalize(&target).ok() == fs::canonicalize(exe).ok()
+            {
+                return Err(bad(&format!(
+                    "entry {} would overwrite the running SFX archive; refusing to extract it",
+                    entry.name
+                )));
+            }
+        }
     }
     let mut skipped = 0usize;
     let mut seen: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    // Canonical targets already extracted: a duplicate
+    // spelled as a case or normalization variant is one
+    // file on the filesystems that equate them, and the
+    // name key alone would let it overwrite the first.
+    let mut extracted: Vec<PathBuf> = Vec::new();
     let mut f = File::open(exe)?;
     for entry in entries {
         // First duplicate wins, later ones are skipped, the
@@ -574,6 +712,12 @@ fn extract(
         };
         if entry.name.ends_with('/') {
             fs::create_dir_all(&target)?;
+            continue;
+        }
+        if fs::canonicalize(&target)
+            .is_ok_and(|canon| extracted.contains(&canon))
+        {
+            skipped += 1;
             continue;
         }
         if target.exists() && !overwrite {
@@ -641,6 +785,9 @@ fn extract(
         if written != entry.uncomp || crc.finish() != entry.crc {
             let _ = fs::remove_file(&target);
             return Err(bad(&format!("CRC error in {}", entry.name)));
+        }
+        if let Ok(canon) = fs::canonicalize(&target) {
+            extracted.push(canon);
         }
         if progress {
             println!("{}", target.display());
