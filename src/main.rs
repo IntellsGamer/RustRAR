@@ -19027,49 +19027,119 @@ fn zip_payload_offset_loose(path: &Path) -> Option<u64> {
 /// layer must satisfy the same exact geometry as a
 /// whole-file trailer; a forged footer in entry data is
 /// not a recovery record.
+///
+/// The offset a payload-format scan derives is not trusted
+/// on its own: parity is a copy of the archive, so a scan
+/// can land on the copy inside the parity block (a ZIP end
+/// record there derives the parity start, not the payload
+/// start) and the layer walk at that offset finds nothing.
+/// A trailer footer at the end of the file records the
+/// payload-relative total, so the payload offset follows
+/// from the footer geometry directly; format-scan offsets
+/// are tried as well, and the first offset whose walk
+/// actually finds layers wins. An offset that finds no
+/// layers never masks a trailer another offset can see.
 fn sfx_payload_trailer_layers(path: &Path) -> Option<(u64, Vec<TrailerLayer>)> {
-    let offset = zip_offset(path)
-        .filter(|&o| o > 0)
-        .or_else(|| zip_payload_offset_loose(path).filter(|&o| o > 0))
-        .or_else(|| rar_offset(path).filter(|&o| o > 0))?;
     let meta = fs::metadata(path).ok()?;
-    let mut len = meta.len();
+    let file_len = meta.len();
     let mut file = File::open(path).ok()?;
-    let mut layers = Vec::new();
-    loop {
-        if len < offset + SIGN_FOOTER as u64 {
-            break;
+    let mut candidates: Vec<u64> = Vec::new();
+    let mut push_candidate = |offset: u64| {
+        if offset > 0 && offset < file_len && !candidates.contains(&offset) {
+            candidates.push(offset);
         }
+    };
+    // Footer-derived offsets: a recovery or signature
+    // footer ending at the end of the file whose recorded
+    // total is shorter than the file leaves exactly the
+    // stub length in front of the payload.
+    if file_len >= RECOVERY_FOOTER as u64 {
         let mut footer = [0u8; RECOVERY_FOOTER];
-        if read_exact_at(&mut file, len - RECOVERY_FOOTER as u64, &mut footer).is_ok() {
+        if read_exact_at(&mut file, file_len - RECOVERY_FOOTER as u64, &mut footer).is_ok() {
             if let Some(info) = recovery_info_from_footer(&footer) {
-                if recovery_geometry_valid(&info, len - offset) {
-                    layers.push(TrailerLayer::Recovery(info));
-                    len = offset + info.orig_len;
-                    continue;
+                if let Some(total) = info.orig_len.checked_add(info.trailer_len()) {
+                    if recovery_geometry_valid(&info, total) && total < file_len {
+                        push_candidate(file_len - total);
+                    }
                 }
             }
         }
+    }
+    if file_len >= SIGN_FOOTER as u64 {
         let mut sign_footer = [0u8; SIGN_FOOTER];
-        if read_exact_at(&mut file, len - SIGN_FOOTER as u64, &mut sign_footer).is_err() {
-            break;
-        }
-        if &sign_footer[..16] == SIGN_MAGIC {
+        if read_exact_at(&mut file, file_len - SIGN_FOOTER as u64, &mut sign_footer).is_ok()
+            && &sign_footer[..16] == SIGN_MAGIC
+        {
             let orig = u64::from_le_bytes(sign_footer[16..24].try_into().unwrap());
-            if orig > 0
-                && orig
-                    .checked_add(SIGN_FOOTER as u64)
-                    .and_then(|n| n.checked_add(offset))
-                    == Some(len)
-            {
-                layers.push(TrailerLayer::Sign(orig));
-                len = offset + orig;
-                continue;
+            if let Some(total) = orig.checked_add(SIGN_FOOTER as u64) {
+                if orig > 0 && total < file_len {
+                    push_candidate(file_len - total);
+                }
             }
         }
-        break;
     }
-    Some((offset, layers))
+    for offset in [
+        zip_offset(path),
+        zip_payload_offset_loose(path),
+        rar_offset(path),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_candidate(offset);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    fn walk(file: &mut File, offset: u64, file_len: u64) -> Vec<TrailerLayer> {
+        let mut len = file_len;
+        let mut layers = Vec::new();
+        loop {
+            if len < offset + SIGN_FOOTER as u64 {
+                break;
+            }
+            let mut footer = [0u8; RECOVERY_FOOTER];
+            if read_exact_at(file, len - RECOVERY_FOOTER as u64, &mut footer).is_ok() {
+                if let Some(info) = recovery_info_from_footer(&footer) {
+                    if recovery_geometry_valid(&info, len - offset) {
+                        layers.push(TrailerLayer::Recovery(info));
+                        len = offset + info.orig_len;
+                        continue;
+                    }
+                }
+            }
+            let mut sign_footer = [0u8; SIGN_FOOTER];
+            if read_exact_at(file, len - SIGN_FOOTER as u64, &mut sign_footer).is_err() {
+                break;
+            }
+            if &sign_footer[..16] == SIGN_MAGIC {
+                let orig = u64::from_le_bytes(sign_footer[16..24].try_into().unwrap());
+                if orig > 0
+                    && orig
+                        .checked_add(SIGN_FOOTER as u64)
+                        .and_then(|n| n.checked_add(offset))
+                        == Some(len)
+                {
+                    layers.push(TrailerLayer::Sign(orig));
+                    len = offset + orig;
+                    continue;
+                }
+            }
+            break;
+        }
+        layers
+    }
+    let mut empty: Option<(u64, Vec<TrailerLayer>)> = None;
+    for offset in candidates {
+        let layers = walk(&mut file, offset, file_len);
+        if !layers.is_empty() {
+            return Some((offset, layers));
+        }
+        if empty.is_none() {
+            empty = Some((offset, layers));
+        }
+    }
+    empty
 }
 
 fn sfx_payload_trailers(path: &Path) -> Vec<&'static str> {
@@ -37118,6 +37188,12 @@ mod tests {
 
         // Payload trailer recovery is verified before the
         // stub extracts, for RAR and ZIP payloads alike.
+        // The layer must be found at the stub offset (parity
+        // holds a copy of the archive, which a payload scan
+        // can mistake for the payload itself), and damage
+        // is placed on a covered byte taken from the
+        // trailer geometry: the middle of the protected
+        // payload, then the first parity byte.
         let trailer_rar = dir.join("trailer.rar");
         create_archive(&trailer_rar, &[a_in.clone()]).unwrap();
         protect_trailer(&trailer_rar, 10).unwrap();
@@ -37127,8 +37203,18 @@ mod tests {
         exe_bytes.extend_from_slice(&fs::read(&trailer_rar).unwrap());
         fs::write(&exe, &exe_bytes).unwrap();
         verify_sfx_recovery(&exe).unwrap();
+        let (payload_offset, layers) = sfx_payload_trailer_layers(&exe).unwrap();
+        assert_eq!(payload_offset, offset as u64);
+        let orig_len = match layers.first() {
+            Some(TrailerLayer::Recovery(info)) => info.orig_len,
+            other => panic!("expected a recovery layer, got {other:?}"),
+        };
         let mut damaged = exe_bytes.clone();
-        damaged[offset + 120] ^= 0xff;
+        damaged[offset + (orig_len / 2) as usize] ^= 0xff;
+        fs::write(&exe, &damaged).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err());
+        let mut damaged = exe_bytes.clone();
+        damaged[offset + orig_len as usize] ^= 0xff;
         fs::write(&exe, &damaged).unwrap();
         assert!(verify_sfx_recovery(&exe).is_err());
         let trailer_zip = dir.join("trailer.zip");
@@ -37139,8 +37225,18 @@ mod tests {
         exe_bytes.extend_from_slice(&fs::read(&trailer_zip).unwrap());
         fs::write(&exe, &exe_bytes).unwrap();
         verify_sfx_recovery(&exe).unwrap();
+        let (payload_offset, layers) = sfx_payload_trailer_layers(&exe).unwrap();
+        assert_eq!(payload_offset, offset as u64);
+        let orig_len = match layers.first() {
+            Some(TrailerLayer::Recovery(info)) => info.orig_len,
+            other => panic!("expected a recovery layer, got {other:?}"),
+        };
         let mut damaged = exe_bytes.clone();
-        damaged[offset + 40] ^= 0xff;
+        damaged[offset + (orig_len / 2) as usize] ^= 0xff;
+        fs::write(&exe, &damaged).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err());
+        let mut damaged = exe_bytes.clone();
+        damaged[offset + orig_len as usize] ^= 0xff;
         fs::write(&exe, &damaged).unwrap();
         assert!(verify_sfx_recovery(&exe).is_err());
 

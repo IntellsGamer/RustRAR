@@ -1223,7 +1223,7 @@ fn request_admin_access(app: *mut App) {
             }
             Err(e) if crate::elevation_was_declined(&e) => {}
             Err(e) => {
-                msg_box((*app).hwnd, &e.to_string(), "RustRAR", MB_OK | MB_ICONERROR)
+                msg_box((*app).hwnd, &e.to_string(), "RustRAR", MB_OK | MB_ICONERROR);
             }
         }
     }
