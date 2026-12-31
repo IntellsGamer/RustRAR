@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     bad, check_cancel, crc32, crc32_update, file_crc32, force,
-    install_staged_set, read_exact_at, rename_preserving_mode, sibling_temp_file,
+    install_staged_set, read_exact_at, sibling_temp_file,
 };
 
 const MARK: &[u8; 8] = b"Rar!\x1aRev";
@@ -58,15 +58,23 @@ fn coeff(rec_num: usize, j: usize) -> u16 {
 }
 
 pub fn is_rar_set(volumes: &[PathBuf]) -> bool {
-    // stem.partN.rar, stem.rar, RustRAR split naming
-    // stem.rar.001, and an SFX first part stem.part1.exe.
+    // stem.partN.rar, stem.rar, split naming stem.rar.001,
+    // old naming stem.rar + stem.r00..., and an SFX first
+    // volume (stem.part1.exe, or a renamed stem.exe heading a
+    // multi-volume set).
     !volumes.is_empty()
         && volumes.iter().enumerate().all(|(i, v)| {
             v.file_name()
                 .map(|n| {
                     let n = n.to_string_lossy().to_lowercase();
+                    let old_part = i > 0
+                        && n.rsplit_once(".r").is_some_and(|(_, d)| {
+                            d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
+                        });
                     n.ends_with(".rar")
                         || (i == 0 && n.ends_with(".part1.exe"))
+                        || (i == 0 && volumes.len() > 1 && n.ends_with(".exe"))
+                        || old_part
                         || n.rsplit_once(".rar.").is_some_and(|(_, d)| {
                             !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
                         })
@@ -296,33 +304,105 @@ fn parse(path: &Path) -> Option<RarRev> {
     })
 }
 
-/// Volume file names for a set: stem.partN.rar with width inferred
-/// from surviving parts, else stem.rar for a one-volume set when
-/// that name is in play, else unpadded part names.
-fn volume_names(dir: &Path, stem: &str, data_count: usize) -> Vec<String> {
+/// Sizes/CRCs recorded in a RAR5 recovery volume, when the
+/// file parses as one. Lets callers tell a stale recovery
+/// volume for the current set from an unrelated one.
+pub fn rev_file_info(path: &Path) -> Option<(Vec<u64>, Vec<u32>)> {
+    parse(path).map(|info| (info.sizes, info.vol_crcs))
+}
+
+/// Volume file names for a set, in volume order. The naming
+/// scheme comes from surviving siblings first, then from the
+/// name rc was invoked with (`hint`), which is the only signal
+/// left when the first volume itself is the missing one: an
+/// SFX first volume rebuilt as `.rar`, or an old-naming set
+/// rebuilt under part names, would not be the set that was
+/// lost even though the bytes are right.
+fn volume_names(
+    dir: &Path,
+    stem: &str,
+    data_count: usize,
+    hint: Option<&str>,
+) -> Vec<String> {
+    let scan_dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let mut siblings: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(scan_dir) {
+        for e in rd.flatten() {
+            siblings.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let has = |name: &str| {
+        siblings
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name))
+    };
+    let mut known_names = siblings.clone();
+    if let Some(h) = hint {
+        known_names.push(h.to_string());
+    }
+    let stem_l = stem.to_lowercase();
+    let hint_l = hint.map(|h| h.to_lowercase());
+    // Split naming stem.rar.001, from a survivor or the hint.
+    let split_width = known_names
+        .iter()
+        .find_map(|name| {
+            let lower = name.to_lowercase();
+            lower
+                .strip_prefix(&format!("{stem_l}.rar."))
+                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                .map(|d| d.len())
+        });
+    if let Some(width) = split_width {
+        return (1..=data_count)
+            .map(|n| format!("{stem}.rar.{n:0width$}"))
+            .collect();
+    }
+    // Old naming stem.rar + stem.r00..., from a surviving
+    // .rNN part or an old-style hint name.
+    let old_survivor = siblings.iter().any(|name| {
+        let lower = name.to_lowercase();
+        lower
+            .strip_prefix(&format!("{stem_l}.r"))
+            .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let old_hint = hint_l.as_deref().is_some_and(|h| {
+        h.strip_prefix(&format!("{stem_l}.r"))
+            .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if data_count > 1 && (old_survivor || old_hint) {
+        return (1..=data_count)
+            .map(|n| {
+                if n == 1 {
+                    format!("{stem}.rar")
+                } else {
+                    format!("{stem}.r{:02}", n - 2)
+                }
+            })
+            .collect();
+    }
     if data_count == 1 {
+        // The invoked name wins when it names this stem: a
+        // missing SFX volume is rebuilt as .exe, not .rar.
+        if let Some(h) = hint {
+            let hl = h.to_lowercase();
+            if hl == format!("{stem_l}.exe")
+                || hl == format!("{stem_l}.rar")
+                || (hl.starts_with(&format!("{stem_l}.part"))
+                    && (hl.ends_with(".rar") || hl.ends_with(".exe")))
+            {
+                return vec![h.to_string()];
+            }
+        }
         let single = format!("{stem}.rar");
         let part = format!("{stem}.part1.rar");
-        if dir.join(&single).exists() || !dir.join(&part).exists() {
+        let exe = format!("{stem}.exe");
+        if has(&exe) && !has(&single) && !has(&part) {
+            return vec![exe];
+        }
+        if has(&single) || !has(&part) {
             return vec![single];
         }
         return vec![part];
-    }
-    // RustRAR split naming stem.rar.001 takes precedence when present.
-    let scan_dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    if let Ok(rd) = fs::read_dir(scan_dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let lower = name.to_lowercase();
-            if let Some(rest) = lower.strip_prefix(&format!("{}.rar.", stem.to_lowercase())) {
-                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-                    let width = rest.len();
-                    return (1..=data_count)
-                        .map(|n| format!("{stem}.rar.{n:0width$}"))
-                        .collect();
-                }
-            }
-        }
     }
     // Width: unpadded part1/part10 sets (what RustRAR writes)
     // must not be read as padded just because part10 has two
@@ -330,19 +410,21 @@ fn volume_names(dir: &Path, stem: &str, data_count: usize) -> Vec<String> {
     // number proves unpadded; only a leading zero proves padding.
     let mut width = 1usize;
     let mut unpadded = false;
-    if let Ok(rd) = fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let lower = name.to_lowercase();
-            let prefix = format!("{}.part", stem.to_lowercase());
-            if let Some(rest) = lower.strip_prefix(&prefix) {
-                if let Some(digits) = rest.strip_suffix(".rar") {
-                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                        if digits.len() > 1 && digits.starts_with('0') {
-                            width = digits.len();
-                        } else if digits.parse::<usize>().is_ok_and(|n| digits == n.to_string()) {
-                            unpadded = true;
-                        }
+    let mut part_survivor = false;
+    for name in &known_names {
+        let lower = name.to_lowercase();
+        let prefix = format!("{stem_l}.part");
+        if let Some(rest) = lower.strip_prefix(&prefix) {
+            if let Some(digits) = rest
+                .strip_suffix(".rar")
+                .or_else(|| rest.strip_suffix(".exe"))
+            {
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    part_survivor = true;
+                    if digits.len() > 1 && digits.starts_with('0') {
+                        width = digits.len();
+                    } else if digits.parse::<usize>().is_ok_and(|n| digits == n.to_string()) {
+                        unpadded = true;
                     }
                 }
             }
@@ -351,11 +433,36 @@ fn volume_names(dir: &Path, stem: &str, data_count: usize) -> Vec<String> {
     if unpadded {
         width = 1;
     }
-    let sfx_first = dir.join(format!("{stem}.part1.exe")).exists();
+    // First-volume form: part1.exe, a renamed stem.exe /
+    // stem.rar heading partN siblings, or the hinted name
+    // when the first volume is missing.
+    let first = if has(&format!("{stem}.part1.exe"))
+        || hint_l.as_deref().is_some_and(|h| {
+            h.strip_prefix(&format!("{stem_l}.part"))
+                .and_then(|rest| rest.strip_suffix(".exe"))
+                .is_some_and(|d| d.parse::<usize>() == Ok(1))
+        }) {
+        format!("{stem}.part{:0width$}.exe", 1)
+    } else if has(&format!("{stem}.exe"))
+        || hint_l.as_deref() == Some(format!("{stem_l}.exe").as_str())
+    {
+        format!("{stem}.exe")
+    } else if (has(&format!("{stem}.rar"))
+        || hint_l.as_deref() == Some(format!("{stem_l}.rar").as_str()))
+        && (part_survivor || hint_l.is_some())
+        && !has(&format!("{stem}.part1.rar"))
+    {
+        // Renamed first volume. With no part survivor and no
+        // hint this would be ambiguous with old naming, which
+        // the survivor check above already claimed.
+        format!("{stem}.rar")
+    } else {
+        format!("{stem}.part{:0width$}.rar", 1)
+    };
     (1..=data_count)
         .map(|n| {
-            if n == 1 && sfx_first {
-                format!("{stem}.part1.exe")
+            if n == 1 {
+                first.clone()
             } else {
                 format!("{stem}.part{n:0width$}.rar")
             }
@@ -365,7 +472,8 @@ fn volume_names(dir: &Path, stem: &str, data_count: usize) -> Vec<String> {
 
 /// rc for RAR5 .rev files. Returns None when no RAR5 recovery volume
 /// for this stem exists, so the caller falls back to RUSTAR-REV1.
-pub fn try_rc(dir: &Path, stem: &str) -> Option<io::Result<()>> {
+/// `hint` is the file name rc was invoked with.
+pub fn try_rc(dir: &Path, stem: &str, hint: Option<&str>) -> Option<io::Result<()>> {
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
     let mut revs: Vec<RarRev> = Vec::new();
     if let Ok(rd) = fs::read_dir(&scan) {
@@ -384,11 +492,79 @@ pub fn try_rc(dir: &Path, stem: &str) -> Option<io::Result<()>> {
     if revs.is_empty() {
         return None;
     }
-    Some(reconstruct(dir, stem, revs))
+    // Group by the volume set each recovery volume describes.
+    // Stale files from a previous set (a sequential tail left
+    // by a larger rv, or a duplicate under a padded name)
+    // must not poison reconstruction: pick the group whose
+    // recorded sizes/CRCs match the surviving volumes, with
+    // the most distinct recovery numbers, newest on a tie,
+    // and keep one file per recovery number.
+    let mut groups: Vec<Vec<RarRev>> = Vec::new();
+    for rev in revs {
+        match groups.iter_mut().find(|g| {
+            g[0].data_count == rev.data_count
+                && g[0].sizes == rev.sizes
+                && g[0].vol_crcs == rev.vol_crcs
+                && g[0].area == rev.area
+        }) {
+            Some(group) => group.push(rev),
+            None => groups.push(vec![rev]),
+        }
+    }
+    let score = |group: &[RarRev]| -> (usize, usize, std::time::SystemTime) {
+        let names = volume_names(dir, stem, group[0].data_count, hint);
+        let matching = names
+            .iter()
+            .enumerate()
+            .filter(|(i, name)| {
+                let p = dir.join(name);
+                fs::metadata(&p).is_ok_and(|m| m.len() == group[0].sizes[*i])
+                    && file_crc32(&p).is_ok_and(|crc| crc == group[0].vol_crcs[*i])
+            })
+            .count();
+        let mut rec_nums: Vec<usize> = group.iter().map(|r| r.rec_num).collect();
+        rec_nums.sort_unstable();
+        rec_nums.dedup();
+        let newest = group
+            .iter()
+            .filter_map(|r| fs::metadata(&r.path).and_then(|m| m.modified()).ok())
+            .max()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        (matching, rec_nums.len(), newest)
+    };
+    groups.sort_by_key(|g| score(g));
+    let mut group = groups.pop().unwrap();
+    group.sort_by(|a, b| {
+        a.rec_num.cmp(&b.rec_num).then_with(|| {
+            // Prefer the canonical partN.rev name for a number.
+            let canonical = |r: &RarRev| {
+                r.path
+                    .file_name()
+                    .map(|n| {
+                        n.to_string_lossy().to_lowercase()
+                            == format!(
+                                "{}.part{}.rev",
+                                stem.to_lowercase(),
+                                r.rec_num - r.data_count + 1
+                            )
+                    })
+                    .unwrap_or(false)
+            };
+            canonical(b).cmp(&canonical(a))
+        })
+    });
+    group.dedup_by_key(|r| r.rec_num);
+    Some(reconstruct(dir, stem, group, hint))
 }
 
-fn reconstruct(dir: &Path, stem: &str, mut revs: Vec<RarRev>) -> io::Result<()> {
+fn reconstruct(
+    dir: &Path,
+    stem: &str,
+    mut revs: Vec<RarRev>,
+    hint: Option<&str>,
+) -> io::Result<()> {
     revs.sort_by_key(|r| r.rec_num);
+    revs.dedup_by_key(|r| r.rec_num);
     let first = &revs[0];
     let (data_count, sizes, vol_crcs, area) =
         (first.data_count, first.sizes.clone(), first.vol_crcs.clone(), first.area);
@@ -397,9 +573,10 @@ fn reconstruct(dir: &Path, stem: &str, mut revs: Vec<RarRev>) -> io::Result<()> 
     }) {
         return Err(bad("recovery volumes do not belong to the same volume set"));
     }
-    let names = volume_names(dir, stem, data_count);
+    let names = volume_names(dir, stem, data_count, hint);
     let mut present: Vec<Option<PathBuf>> = Vec::new();
     let mut missing: Vec<usize> = Vec::new();
+    let mut damaged: Vec<usize> = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let p = dir.join(name);
         match fs::symlink_metadata(&p) {
@@ -418,6 +595,7 @@ fn reconstruct(dir: &Path, stem: &str, mut revs: Vec<RarRev>) -> io::Result<()> 
                     );
                     present.push(None);
                     missing.push(i);
+                    damaged.push(i);
                 } else {
                     present.push(Some(p));
                 }
@@ -548,7 +726,6 @@ fn reconstruct(dir: &Path, stem: &str, mut revs: Vec<RarRev>) -> io::Result<()> 
         }
         return Err(e);
     }
-    drop(out_temps.iter_mut().map(|(_, f, _)| f).collect::<Vec<_>>());
     // Verify rebuilt CRCs before replacing anything.
     for (k, &vol_idx) in missing.iter().enumerate() {
         let got = file_crc32(&out_temps[k].0)?;
@@ -562,8 +739,42 @@ fn reconstruct(dir: &Path, stem: &str, mut revs: Vec<RarRev>) -> io::Result<()> 
             )));
         }
     }
-    for (tmp, _f, out) in &out_temps {
-        rename_preserving_mode(tmp, out)?;
+    // A volume that appeared while rebuilding is not ours to
+    // overwrite; a damaged volume swapped for a symlink or a
+    // directory is refused the same way.
+    for (k, &vol_idx) in missing.iter().enumerate() {
+        let out = &out_temps[k].2;
+        let appeared = match fs::symlink_metadata(out) {
+            Ok(m) => {
+                !damaged.contains(&vol_idx)
+                    || m.file_type().is_symlink()
+                    || !m.is_file()
+            }
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        };
+        if appeared {
+            for (tmp, _, _) in &out_temps {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(bad(&format!(
+                "{} appeared or changed during reconstruction; refusing to overwrite",
+                out.display()
+            )));
+        }
+    }
+    // Install the rebuilt set all-or-nothing: sequential
+    // renames left a half-rebuilt set when a later rename
+    // failed, and could not replace a damaged volume at all
+    // where rename refuses an existing destination.
+    let staged: Vec<(PathBuf, PathBuf)> = out_temps
+        .into_iter()
+        .map(|(tmp, f, out)| {
+            drop(f);
+            (tmp, out)
+        })
+        .collect();
+    install_staged_set(&staged)?;
+    for (_, out) in &staged {
         println!("rebuilt volume {}", out.display());
     }
     println!("reconstructed {} volume(s) from recovery volumes", missing.len());
@@ -696,7 +907,7 @@ mod tests {
         // Rebuild two missing volumes from the two recovery volumes.
         fs::remove_file(dir.join("set.part1.rar")).unwrap();
         fs::remove_file(dir.join("set.part3.rar")).unwrap();
-        try_rc(&dir, "set").unwrap().unwrap();
+        try_rc(&dir, "set", Some("set.part1.rar")).unwrap().unwrap();
         assert_eq!(fs::read(dir.join("set.part1.rar")).unwrap(), vols[0]);
         assert_eq!(fs::read(dir.join("set.part3.rar")).unwrap(), vols[2]);
         // Same-size corruption and truncation also rebuild byte-exact.
@@ -704,7 +915,7 @@ mod tests {
         bad[10] ^= 0xff;
         fs::write(dir.join("set.part2.rar"), &bad).unwrap();
         fs::write(dir.join("set.part3.rar"), &vols[2][..10]).unwrap();
-        try_rc(&dir, "set").unwrap().unwrap();
+        try_rc(&dir, "set", Some("set.part1.rar")).unwrap().unwrap();
         assert_eq!(fs::read(dir.join("set.part2.rar")).unwrap(), vols[1]);
         assert_eq!(fs::read(dir.join("set.part3.rar")).unwrap(), vols[2]);
         let _ = fs::remove_dir_all(&dir);
