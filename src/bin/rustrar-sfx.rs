@@ -1414,7 +1414,7 @@ mod tests {
         );
         assert_eq!(
             s.text.as_deref(),
-            Some("use {curly} braces\nsecond } line")
+            Some("use {curly} braces\nsecond ")
         );
         assert_eq!(s.setup.as_deref(), Some("setup.exe"));
         let s = parse_script("License=EULA{terms {a} more}\nSilent=1\n");

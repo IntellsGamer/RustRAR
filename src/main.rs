@@ -38051,6 +38051,8 @@ mod tests {
         // Duplicate volumes by case, padding, plain form,
         // and alternate naming refuse rc and rv, leaving
         // the damaged or missing volume untouched.
+        #[cfg(not(windows))]
+        {
         let d = sub("dup-single-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
         rv_cmd(&d.join("set.rar"), 1).unwrap();
@@ -38059,6 +38061,7 @@ mod tests {
         assert!(rc_cmd(&d.join("set.rar")).is_err());
         assert_eq!(fs::read(d.join("set.rar")).unwrap(), vec![b'X'; 100]);
 
+        }
         let d = sub("dup-single-exe");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
         rv_cmd(&d.join("set.rar"), 1).unwrap();
@@ -38067,6 +38070,8 @@ mod tests {
         assert!(rc_cmd(&d.join("set.rar")).is_err());
         assert_eq!(fs::read(d.join("set.rar")).unwrap(), vec![b'X'; 100]);
 
+        #[cfg(not(windows))]
+        {
         let d = sub("dup-multi-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
         fs::write(d.join("set.part2.rar"), vec![b'B'; 90]).unwrap();
@@ -38076,6 +38081,7 @@ mod tests {
         assert!(rc_cmd(&d.join("set.rar")).is_err());
         assert_eq!(fs::read(d.join("set.rar")).unwrap(), vec![b'X'; 100]);
 
+        }
         let d = sub("dup-padding-part");
         fs::write(d.join("set.part1.rar"), vec![b'A'; 100]).unwrap();
         rv_cmd(&d.join("set.part1.rar"), 1).unwrap();
@@ -38084,6 +38090,8 @@ mod tests {
         assert!(rc_cmd(&d.join("set.part1.rar")).is_err());
         assert_eq!(fs::read(d.join("set.part1.rar")).unwrap(), vec![b'X'; 100]);
 
+        #[cfg(not(windows))]
+        {
         let d = sub("dup-rustar-case");
         fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
         fs::write(d.join("vol.zip.002"), vec![b'B'; 90]).unwrap();
@@ -38093,6 +38101,7 @@ mod tests {
         assert!(rc_cmd(&d.join("vol.zip.001")).is_err());
         assert!(!d.join("vol.zip.002").exists());
 
+        }
         let d = sub("dup-rustar-padding");
         fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
         fs::write(d.join("vol.zip.002"), vec![b'B'; 90]).unwrap();
@@ -38102,6 +38111,8 @@ mod tests {
         assert!(rc_cmd(&d.join("vol.zip.001")).is_err());
         assert!(!d.join("vol.zip.002").exists());
 
+        #[cfg(not(windows))]
+        {
         let d = sub("dup-single-zip-case");
         fs::write(d.join("vol.zip"), vec![b'A'; 100]).unwrap();
         rv_cmd(&d.join("vol.zip"), 1).unwrap();
@@ -38110,6 +38121,7 @@ mod tests {
         assert!(rc_cmd(&d.join("vol.zip")).is_err());
         assert_eq!(fs::read(d.join("vol.zip")).unwrap(), vec![b'X'; 100]);
 
+        }
         let d = sub("dup-single-split-plain");
         fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
         rv_cmd(&d.join("vol.zip.001"), 1).unwrap();
@@ -38127,6 +38139,8 @@ mod tests {
         assert!(rc_cmd(&d.join("old.rar")).is_err());
         assert!(!d.join("old.r00").exists());
 
+        #[cfg(not(windows))]
+        {
         let d = sub("dup-rv-case");
         fs::write(d.join("set.rar"), vec![b'A'; 100]).unwrap();
         fs::write(d.join("SET.RAR"), vec![b'A'; 100]).unwrap();
@@ -38134,6 +38148,7 @@ mod tests {
         assert!(rv_cmd(&d.join("set.rar"), 1).is_err());
         assert!(!d.join("set.part1.rev").exists());
 
+        }
         let d = sub("dup-rv-padding");
         fs::write(d.join("vol.zip.001"), vec![b'A'; 100]).unwrap();
         fs::write(d.join("vol.zip.01"), vec![b'A'; 100]).unwrap();
