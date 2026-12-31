@@ -594,11 +594,34 @@ fn is_access_denied(e: &io::Error) -> bool {
 /// wording never counts.
 pub fn access_denied_message(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
-    // A path containing "locked" or "passwords" is still a
-    // real denial; only password-failure wording is excluded.
+    // A path containing "locked" or "wrong password" is
+    // still a real denial; only a password-failure message
+    // itself is excluded, and those never carry denial
+    // wording outside a path.
     (m.contains("access is denied") || m.contains("permission denied"))
-        && !m.contains("wrong password")
-        && !m.contains("password is incorrect")
+        && !m.starts_with("wrong password")
+        && !m.starts_with("password is incorrect")
+}
+
+/// True for the read-only-attribute error wording, as
+/// opposed to a path that merely contains "read-only".
+/// The wording ends the clause ("is read-only; clear...",
+/// "is read-only (os error 5)"); a folder named
+/// "is read-only-backup" continues it instead.
+fn read_only_message(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    ["is read-only", "is readonly"].iter().any(|phrase| {
+        m.match_indices(phrase).any(|(at, _)| {
+            let after = at + phrase.len();
+            after == m.len()
+                || matches!(
+                    m.as_bytes()[after],
+                    b';' | b':' | b'(' | b'.' | b'\n'
+                )
+                || (m.as_bytes()[after] == b' '
+                    && m[after..].starts_with(" ("))
+        })
+    })
 }
 
 /// Elevation decision, kept pure for unit tests: elevate only
@@ -615,12 +638,10 @@ pub fn gui_should_offer_elevation(msg: &str) -> bool {
     // A read-only destination never offers: administrator rights
     // do not clear the read-only attribute, so prompting would
     // only fail again elevated.
-    let m = msg.to_ascii_lowercase();
     should_elevate(
         access_denied_message(msg)
             && !sfx_setup_attempted()
-            && !m.contains("read-only")
-            && !m.contains("readonly"),
+            && !read_only_message(msg),
         is_elevated(),
         env::var("RUSTAR_ELEVATED_RETRY").is_ok(),
     )
@@ -1171,8 +1192,15 @@ fn unc_rewrite_checked(arg: &str) -> Result<String, String> {
 /// path arguments. Exclude/include patterns (-x/-n) rewrite
 /// too: the input paths they match against arrive in UNC
 /// form, so a mapped-drive pattern would match nothing.
-fn unc_rewrite_arg(arg: &str) -> Result<String, String> {
-    for prefix in [
+/// Switch prefixes whose attached value is a filesystem
+/// path on this machine, so a mapped drive in it must be
+/// rewritten for an elevated relaunch. Not path-valued:
+/// -pm is a saved-password name, -ap/-si name entries
+/// inside the archive, and --sfx-path/--sfx-license/
+/// --sfx-setup/--sfx-shortcut are target-machine script
+/// text; rewriting any of those corrupts their meaning.
+fn unc_rewrite_prefixes() -> &'static [&'static str] {
+    &[
         "-op",
         "-w",
         "-z",
@@ -1180,6 +1208,7 @@ fn unc_rewrite_arg(arg: &str) -> Result<String, String> {
         "-ilog",
         "-log=",
         "-log",
+        "-ep4=",
         "-ep4",
         "@",
         "-x@",
@@ -1187,12 +1216,30 @@ fn unc_rewrite_arg(arg: &str) -> Result<String, String> {
         "-x",
         "-n",
         "-sfx",
-        // Not path-valued: -pm is a saved-password name and
-        // --sfx-path/--sfx-license/--sfx-setup are target-machine
-        // script text; rewriting them corrupts their meaning.
+        "-iicon",
+        "-iimg",
+        "-ag+",
+        "-ag",
         "--sfx-icon=",
         "--sfx-image=",
-    ] {
+    ]
+}
+
+fn unc_rewrite_arg(arg: &str) -> Result<String, String> {
+    unc_rewrite_arg_for(arg, false)
+}
+
+/// As `unc_rewrite_arg`, with the command context that
+/// decides whether -x/-n patterns name files on disk
+/// (archiving: the inputs arrive in UNC form, so the
+/// patterns must too) or entries inside the archive
+/// (extraction: entry names travel verbatim). List-file
+/// forms (-x@/-n@) name a file either way.
+fn unc_rewrite_arg_for(arg: &str, extract_cmd: bool) -> Result<String, String> {
+    for prefix in unc_rewrite_prefixes() {
+        if extract_cmd && matches!(*prefix, "-x" | "-n") {
+            continue;
+        }
         if let Some(rest) = arg.strip_prefix(prefix) {
             let rewritten = unc_rewrite_checked(rest)?;
             if rewritten != rest {
@@ -1201,6 +1248,24 @@ fn unc_rewrite_arg(arg: &str) -> Result<String, String> {
         }
     }
     unc_rewrite_checked(arg)
+}
+
+/// Whether operand `index` (0-based) names a filesystem
+/// path for an elevated relaunch, as opposed to an entry
+/// name or literal text. Extraction operands are archive,
+/// destination, then entry masks, so only the first two
+/// are paths; a lone second operand is the destination
+/// form (an entry mask there is still carried verbatim
+/// when it names no mapped drive).
+fn operand_is_path(cmd: &str, index: usize) -> bool {
+    let cmd = cmd.to_ascii_lowercase();
+    if literal_command(&cmd) {
+        return index == 0;
+    }
+    if matches!(cmd.as_str(), "x" | "e" | "extract") {
+        return index <= 1;
+    }
+    true
 }
 
 /// Arguments for the elevated copy: the loop guard, the ini
@@ -1221,6 +1286,10 @@ fn elevation_params_with_ini(
     args: &[String],
     ini: &IniSources,
 ) -> Result<Vec<String>, String> {
+    let cmd = parsed_command(args)
+        .map(|(_, cmd)| cmd.to_ascii_lowercase())
+        .unwrap_or_default();
+    let extract_cmd = matches!(cmd.as_str(), "x" | "e" | "extract");
     let mut out = vec![ELEVATED_RETRY_ARG.to_string()];
     for ini_ref in &ini.refs {
         match ini_ref {
@@ -1233,7 +1302,7 @@ fn elevation_params_with_ini(
                 }
                 out.push(format!(
                     "{INI_SWITCH_ARG_PREFIX}{}",
-                    unc_rewrite_arg(switch)?
+                    unc_rewrite_arg_for(switch, extract_cmd)?
                 ));
             }
             IniRef::File(path) => {
@@ -1253,9 +1322,10 @@ fn elevation_params_with_ini(
                 let mut rewritten = Vec::with_capacity(switches.len());
                 let mut needs_rewrite = false;
                 for switch in &switches {
-                    let carried = unc_rewrite_arg(switch).map_err(|e| {
-                        format!("in ini file {}: {e}", path.display())
-                    })?;
+                    let carried = unc_rewrite_arg_for(switch, extract_cmd)
+                        .map_err(|e| {
+                            format!("in ini file {}: {e}", path.display())
+                        })?;
                     needs_rewrite |= carried != *switch;
                     rewritten.push(carried);
                 }
@@ -1278,13 +1348,24 @@ fn elevation_params_with_ini(
             }
         }
     }
-    let literal_cmd =
-        parsed_command(args).is_some_and(|(_, cmd)| literal_command(cmd));
     let roles = arg_roles(args);
+    // With -op carrying the destination, or -so sending
+    // output to stdout, every extraction operand after
+    // the archive is an entry mask. A mask operand in
+    // @listfile form still names a file on disk, unless
+    // -@- turned list files off.
+    let mask_operands = extract_cmd
+        && (switch_value(args, "-op").is_some()
+            || has_switch_token(args, |a| a == "-so")
+            || ini.switches.iter().any(|s| {
+                (s.starts_with("-op") && s.len() > 3) || s == "-so"
+            }));
+    let listfiles_off = has_switch_token(args, |a| a == "-@-")
+        || ini.switches.iter().any(|s| s == "-@-");
     let mut operands_seen = 0usize;
     for (arg, role) in args.iter().zip(&roles) {
         let carried = match role {
-            ArgRole::Switch => unc_rewrite_arg(arg)?,
+            ArgRole::Switch => unc_rewrite_arg_for(arg, extract_cmd)?,
             ArgRole::Command => {
                 // A bare archive path is a path; a command word
                 // is not, even when it contains a colon.
@@ -1295,11 +1376,20 @@ fn elevation_params_with_ini(
                 }
             }
             ArgRole::Operand => {
+                let index = operands_seen;
                 operands_seen += 1;
-                if literal_cmd && operands_seen > 1 {
-                    arg.clone()
-                } else {
+                let listfile = extract_cmd
+                    && index > 0
+                    && !listfiles_off
+                    && arg.starts_with('@')
+                    && arg.len() > 1;
+                if listfile
+                    || (operand_is_path(&cmd, index)
+                        && !(mask_operands && index > 0))
+                {
                     unc_rewrite_arg(arg)?
+                } else {
+                    arg.clone()
                 }
             }
             ArgRole::SwitchValue | ArgRole::Separator => arg.clone(),
@@ -1619,6 +1709,27 @@ enum ElevationProbe {
     ReadOnly(PathBuf),
 }
 
+/// Whether the probed destination must be a folder
+/// (extraction destinations and parent folders) rather
+/// than an output file.
+fn elevation_target_is_dir(args: &[String]) -> bool {
+    let Some((_, cmd_raw)) = parsed_command(args) else {
+        return false;
+    };
+    match cmd_raw.to_ascii_lowercase().as_str() {
+        "x" | "e" | "extract" | "extract-here" | "extract-here-batch"
+        | "gui-extract-here" | "extract-to" | "extract-each"
+        | "gui-extract-to" | "gui-extract-each" | "add-to" | "add-to-zip"
+        | "add-to-rar" | "compress-email" | "compress-rar-email"
+        | "gui-add-to-zip" | "gui-add-to-rar" | "gui-compress-email"
+        | "gui-compress-rar-email" | "rc" | "split" | "join" => true,
+        // Repair without an output operand probes the
+        // source folder; with one it probes the file.
+        "r" | "repair" => command_operands(args).len() < 2,
+        _ => false,
+    }
+}
+
 /// Probe the one obvious destination without modifying
 /// anything that matters: a read-only existing output fails
 /// even elevated (administrator rights do not clear the
@@ -1630,6 +1741,13 @@ fn elevation_probe(args: &[String]) -> ElevationProbe {
         return ElevationProbe::Writable;
     };
     if let Ok(meta) = fs::metadata(long_path(&target)) {
+        // An existing destination of the wrong kind (a file
+        // where extraction needs a folder, a folder where
+        // an output file goes) fails the same elevated:
+        // no prompt, the real error surfaces.
+        if meta.is_dir() != elevation_target_is_dir(args) {
+            return ElevationProbe::Writable;
+        }
         if meta.is_file() {
             if meta.permissions().readonly() {
                 return ElevationProbe::ReadOnly(target);
@@ -1660,6 +1778,11 @@ fn elevation_probe(args: &[String]) -> ElevationProbe {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     while !dir.is_dir() {
+        if dir.exists() {
+            // A file where a folder component must be:
+            // invalid destination, not a privileged one.
+            return ElevationProbe::Writable;
+        }
         match dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(up) => dir = up.to_path_buf(),
             None => {
@@ -1705,9 +1828,13 @@ fn probe_dir_writable(dir: &Path) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .open(long_path(&probe))?;
-        let _ = fs::remove_file(long_path(&probe));
+        // Delete rights are part of the verdict, as on
+        // Windows: a folder that allows create but denies
+        // delete (a sticky folder owned by someone else)
+        // cannot take staged output either.
+        let removed = fs::remove_file(long_path(&probe));
         drop(file);
-        Ok(())
+        removed
     }
 }
 
@@ -1735,7 +1862,7 @@ fn post_error_elevation(
         return false;
     }
     let msg = err_msg.to_ascii_lowercase();
-    if msg.contains("read-only") || msg.contains("readonly") {
+    if read_only_message(err_msg) {
         return false;
     }
     match elevation_probe(args) {
@@ -1749,16 +1876,54 @@ fn post_error_elevation(
             // denied subfolder, an unnamed denial) offers.
             let target = elevation_target(args)
                 .map(|p| p.to_string_lossy().to_ascii_lowercase());
+            // Whole-path matches only: a destination named
+            // "out" is not named by "cannot open out.rar",
+            // and a source named "a.rar" is not named by a
+            // destination path that contains it.
+            fn names_path(msg: &str, path: &str) -> bool {
+                // A destination operand often ends in a
+                // separator the message path continues past.
+                let path = path.trim_end_matches(['/', '\\']);
+                if path.len() <= 1 {
+                    return false;
+                }
+                let mut from = 0;
+                while let Some(at) = msg[from..].find(path) {
+                    let at = from + at;
+                    let before_ok = at == 0
+                        || matches!(
+                            msg.as_bytes()[at - 1],
+                            b' ' | b'\t' | b'\n' | b':' | b'@' | b'"'
+                                | b'\'' | b'(' | b'[' | b'='
+                        );
+                    let after = at + path.len();
+                    let after_ok = after == msg.len()
+                        || matches!(
+                            msg.as_bytes()[after],
+                            b' ' | b'\t' | b'\n' | b':' | b';' | b','
+                                | b'/' | b'\\' | b'"' | b'\'' | b')'
+                                | b']'
+                        );
+                    if before_ok && after_ok {
+                        return true;
+                    }
+                    from = at
+                        + msg[at..]
+                            .chars()
+                            .next()
+                            .map_or(1, |c| c.len_utf8());
+                }
+                false
+            }
             let names_target = target
                 .as_deref()
-                .is_some_and(|t| t.len() > 1 && msg.contains(t));
+                .is_some_and(|t| names_path(&msg, t));
             let source_read = (msg.contains("cannot open")
                 || msg.contains("cannot read"))
                 && command_operands(args).iter().any(|operand| {
                     let operand = operand.to_string_lossy().to_ascii_lowercase();
-                    operand.len() > 1
-                        && Some(operand.as_str()) != target.as_deref()
-                        && msg.contains(&operand)
+                    Some(operand.as_str()) != target.as_deref()
+                        && names_path(&msg, &operand)
                 });
             names_target || !source_read
         }
@@ -7562,6 +7727,13 @@ fn zip_offset(path: &Path) -> Option<u64> {
 /// in its code, so a bare signature search would match the stub
 /// long before the real payload. Scans chunk-wise, never whole.
 fn rar_offset(path: &Path) -> Option<u64> {
+    rar_offset_before(path, u64::MAX)
+}
+
+/// RAR payload offset strictly before `limit`, for deciding
+/// which payload starts first without scanning the whole
+/// archive a ZIP payload already accounts for.
+fn rar_offset_before(path: &Path, limit: u64) -> Option<u64> {
     if rar_header_valid_at(path, 0) {
         return Some(0);
     }
@@ -7569,7 +7741,7 @@ fn rar_offset(path: &Path) -> Option<u64> {
     let file_len = file.metadata().ok()?.len();
     // A stub is an executable (tens of MB at most); a signature
     // deeper than this is payload data, not a payload start.
-    let scan_len = file_len.min(512 * 1024 * 1024);
+    let scan_len = file_len.min(512 * 1024 * 1024).min(limit);
     let mut chunk = vec![0u8; 1024 * 1024];
     let mut base: u64 = 0;
     let mut tail: Vec<u8> = Vec::new();
@@ -7776,13 +7948,11 @@ fn detect(path: &Path) -> io::Result<Format> {
     if name.ends_with(".tar") {
         return Ok(Format::Tar);
     }
-    // SFX / prepended ZIP: EOCD present near the end
-    if zip_offset(path).is_some() {
-        return Ok(Format::Zip);
-    }
-    // SFX / prepended RAR: an executable stub (MZ/ELF/Mach-O)
-    // carrying a validated RAR payload. Gated on the executable
-    // magic so arbitrary unknown files are not scanned whole.
+    // SFX / prepended payloads: the payload that starts
+    // first is the archive. A RAR payload containing a ZIP
+    // entry whose end record reaches EOF (a patched
+    // comment length) must not detect as that inner ZIP,
+    // and a ZIP payload containing a RAR entry stays ZIP.
     let exe_like = m.starts_with(b"MZ")
         || m.starts_with(&[0x7f, b'E', b'L', b'F'])
         || m.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
@@ -7791,10 +7961,20 @@ fn detect(path: &Path) -> io::Result<Format> {
     // Garbage-prepended RAR (interop wild prepend): the original
     // scans for a validated payload in any .rar/.exe-named file,
     // not only executable-magic stubs.
-    if (exe_like || name.ends_with(".rar") || name.ends_with(".exe"))
-        && rar_offset(path).is_some_and(|o| o > 0)
-    {
-        return Ok(Format::Rar);
+    let zip_off = zip_offset(path);
+    if exe_like || name.ends_with(".rar") || name.ends_with(".exe") {
+        let rar_off = match zip_off {
+            Some(off) if off > 0 => rar_offset_before(path, off),
+            _ => rar_offset(path),
+        };
+        if rar_off.is_some_and(|o| o > 0)
+            && zip_off.is_none_or(|z| rar_off.unwrap() < z)
+        {
+            return Ok(Format::Rar);
+        }
+    }
+    if zip_off.is_some() {
+        return Ok(Format::Zip);
     }
     // Unpack-only legacy containers, sniffed by content first.
     if let Some(kind) = legacy::sniff(path, m) {
@@ -11109,6 +11289,18 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
         return with_archive(path, |p| extract(p, dest.clone(), keep_paths));
     }
     let format = detect(path)?;
+    // An SFX payload must end exactly where the file (or
+    // its trailer stack) ends, on every extraction path:
+    // the stub checks this before its dialog, and the GUI
+    // and CLI extraction of the same file must not extract
+    // past a damaged footer or trailing junk the stub
+    // would refuse. Plain archives keep their tolerance
+    // for trailing data.
+    if matches!(format, Format::Zip | Format::Rar)
+        && sfx_offset_of(path) > 0
+    {
+        verify_sfx_payload_end(path, fs::metadata(path)?.len())?;
+    }
     fs::create_dir_all(&dest)
         .map_err(|e| bad_create(format!("cannot create destination {}: {e}", dest.display())))?;
     let mut stats = Stats::default();
@@ -18194,11 +18386,14 @@ impl SfxOptions {
         self.title.is_some()
             || self.text.is_some()
             || self.license.is_some()
+            || self.license_title.is_some()
             || self.path.is_some()
             || self.setup.is_some()
             || self.silent
             || self.overwrite.is_some()
             || self.temp_mode
+            || self.temp_question.is_some()
+            || self.temp_title.is_some()
             || !self.shortcuts.is_empty()
             || self.icon.is_some()
     }
@@ -18341,21 +18536,8 @@ impl SfxOptions {
     fn parse(comment: &str) -> SfxOptions {
         let mut opts = SfxOptions::default();
         let mut lines = comment.lines();
-        // A remainder after a brace block is its own script line.
-        let mut queued: std::collections::VecDeque<String> =
-            std::collections::VecDeque::new();
         loop {
-            let owned;
-            let raw = match queued.pop_front() {
-                Some(line) => {
-                    owned = line;
-                    &owned
-                }
-                None => match lines.next() {
-                    Some(line) => line,
-                    None => break,
-                },
-            };
+            let Some(raw) = lines.next() else { break };
             let line = raw.trim();
             if line.eq_ignore_ascii_case("TempMode") {
                 opts.temp_mode = true;
@@ -18372,7 +18554,11 @@ impl SfxOptions {
             if (key.eq_ignore_ascii_case("License") && value.contains('{'))
                 || (key.eq_ignore_ascii_case("Text") && value.starts_with('{'))
             {
-                let (head, content, remainder) =
+                // A remainder after the matching brace on
+                // the same line is not a script line: queueing
+                // it would let license or dialog text inject
+                // commands (Silent=, Setup=) into the script.
+                let (head, content, _remainder) =
                     read_sfx_brace_block(&value, &mut lines);
                 if key.eq_ignore_ascii_case("License") {
                     let head = head.trim();
@@ -18382,9 +18568,6 @@ impl SfxOptions {
                     opts.license = Some(content);
                 } else {
                     opts.text = Some(content);
-                }
-                if !remainder.is_empty() {
-                    queued.push_back(remainder);
                 }
                 continue;
             }
@@ -18609,6 +18792,37 @@ fn sfx_script_preflight(
                 "SFX license text contains '}': the license brace block would end there and the following lines would be read as script commands; reword the license text",
             ));
         }
+        // An opening brace is the mirror image: it nests
+        // inside the generated block, so the block's own
+        // closing brace closes the nested one and every
+        // script line after the license is swallowed as
+        // license text.
+        if license.contains('{') {
+            return Err(bad(
+                "SFX license text contains '{': it would nest inside the license brace block and swallow the following script commands; reword the license text",
+            ));
+        }
+    }
+    // Orphan values the script form cannot carry alone
+    // refuse instead of being silently dropped.
+    if opts.license_title.is_some() && opts.license.is_none() {
+        return Err(bad(
+            "SFX license title needs license text; set both or neither",
+        ));
+    }
+    if !opts.temp_mode
+        && (opts.temp_question.is_some() || opts.temp_title.is_some())
+    {
+        return Err(bad(
+            "SFX TempMode question/title need TempMode enabled",
+        ));
+    }
+    // The script form is TempMode=<question>,<title>: a
+    // title with no question has no line to ride on.
+    if opts.temp_title.is_some() && opts.temp_question.is_none() {
+        return Err(bad(
+            "SFX TempMode title needs a TempMode question; set both or neither",
+        ));
     }
     if let Some(text) = &opts.text {
         // A '{' opens a brace block in some readers and
@@ -19102,8 +19316,17 @@ fn verify_sfx_payload_end(exe: &Path, file_len: u64) -> io::Result<()> {
         // Header-encrypted: the walk cannot prove the end.
         // A parsed trailer stack is still verified by the
         // caller; with no stack, extraction's own header
-        // decryption and entry checksums are the guard.
-        None => Ok(()),
+        // decryption and entry checksums are the guard. A
+        // trailer footer whose magic survives but whose
+        // geometry does not is damage the walk cannot see
+        // past, so it refuses here.
+        None => {
+            if damaged_trailer_footer(exe) {
+                Err(damaged())
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
@@ -19397,7 +19620,15 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
     // a fresh temp folder, which needs no probe.
     if !opts.temp_mode {
         let mut ancestor = dest.as_path();
+        let mut invalid_dest = false;
         while !ancestor.is_dir() {
+            if ancestor.exists() {
+                // A file where the destination or one of
+                // its folders must be: extraction reports
+                // it, elevation cannot fix it.
+                invalid_dest = true;
+                break;
+            }
             match ancestor.parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => {
                     ancestor = parent;
@@ -19408,9 +19639,11 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
                 }
             }
         }
-        if let Err(e) = probe_dir_writable(ancestor) {
-            if is_access_denied(&e) {
-                return Err(e);
+        if !invalid_dest {
+            if let Err(e) = probe_dir_writable(ancestor) {
+                if is_access_denied(&e) {
+                    return Err(e);
+                }
             }
         }
         // Existing folders an entry lands in, and existing
@@ -19420,14 +19653,24 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
         if let Ok(infos) = list_entry_infos(exe) {
             let mut probed: HashSet<PathBuf> = HashSet::new();
             for info in &infos {
-                if info
-                    .name
-                    .split(['/', '\\'])
-                    .any(|part| part == ".." || part.contains(':'))
+                // Absolute or escaping names are sanitized
+                // into the destination by extraction; the
+                // probe must never touch the outside path
+                // they name.
+                if info.name.starts_with(['/', '\\'])
+                    || info
+                        .name
+                        .split(['/', '\\'])
+                        .any(|part| part == ".." || part.contains(':'))
                 {
                     continue;
                 }
                 let target = dest.join(info.name.replace('\\', "/"));
+                if !target.starts_with(&dest)
+                    || ensure_no_symlink_escape(&dest, &target).is_err()
+                {
+                    continue;
+                }
                 let mut dir = target.parent().map(|p| p.to_path_buf());
                 while let Some(d) = dir {
                     if d == dest || !d.starts_with(&dest) {
@@ -19998,6 +20241,11 @@ fn protect_inner(
     if !(1..=1000).contains(&percent) {
         return Err(bad("percent must be 1-1000"));
     }
+    if damaged_trailer_footer(path) {
+        return Err(bad(
+            "the archive carries a damaged recovery or signature trailer footer; refusing to stack a new record over it (the archive is unchanged)",
+        ));
+    }
     let format = detect(path)?;
     if format != Format::Zip && format != Format::Rar {
         return Err(bad("protect (rr) only supports ZIP and RAR archives"));
@@ -20086,8 +20334,12 @@ fn protect_inner(
         }
     }
     let file_len = fs::metadata(path)?.len();
-    // Replace only an outermost recovery record.
-    let n = recovery_info_at(path, file_len).map_or(file_len, |i| i.orig_len);
+    // Replace every consecutive outermost recovery layer
+    // with the one new record; a signature under them
+    // stays and is covered by the new parity.
+    let n = consecutive_recovery_layers(path)
+        .last()
+        .map_or(file_len, |info| info.orig_len);
     if n < file_len {
         eprintln!("warning: existing recovery record replaced");
     }
@@ -20097,6 +20349,23 @@ fn protect_inner(
     if n == 0 {
         return Err(bad("cannot protect an empty archive"));
     }
+    let (num_parity, block_size, overhead) =
+        write_recovery_trailer(path, percent, n)?;
+    println!(
+        "recovery record added to {}: {percent}% parity, {num_parity} parity blocks of {block_size} bytes, {overhead} bytes overhead",
+        display.display()
+    );
+    Ok(())
+}
+
+/// Append one parity trailer over the first `n` bytes,
+/// atomically rewriting the file as that prefix plus the
+/// trailer. Returns (parity blocks, block size, overhead).
+fn write_recovery_trailer(
+    path: &Path,
+    percent: u32,
+    n: u64,
+) -> io::Result<(usize, usize, u64)> {
     let block_size: usize = recovery_block_size(n) as usize;
     let num_blocks = (n as usize).div_ceil(block_size);
     let num_parity = ((num_blocks as u64 * percent as u64).div_ceil(100) as usize).max(1);
@@ -20171,11 +20440,17 @@ fn protect_inner(
     })();
     let _ = fs::remove_file(&parity_path);
     let overhead = result?;
-    println!(
-        "recovery record added to {}: {percent}% parity, {num_parity} parity blocks of {block_size} bytes, {overhead} bytes overhead",
-        display.display()
-    );
-    Ok(())
+    Ok((num_parity, block_size, overhead))
+}
+
+/// Append a parity trailer over the whole current file,
+/// stacking it over any trailer already present. The
+/// protect path replaces consecutive recovery layers
+/// instead; this raw form exists for layer tests.
+#[cfg(test)]
+fn append_recovery_trailer(path: &Path, percent: u32) -> io::Result<()> {
+    let n = fs::metadata(path)?.len();
+    write_recovery_trailer(path, percent, n).map(|_| ())
 }
 
 /// If the file carries a recovery record, verify block CRCs and rebuild
@@ -20567,6 +20842,97 @@ fn sfx_payload_trailers(path: &Path) -> Vec<&'static str> {
             .collect(),
         None => Vec::new(),
     }
+}
+
+/// True when a trailer footer magic sits at the end of
+/// the file but its geometry does not parse, whole-file
+/// or payload-relative: a damaged trailer, as opposed to
+/// no trailer. Callers that cannot walk the payload to
+/// its end (header-encrypted RAR) or that would stack a
+/// new trailer over the damage fail closed on this
+/// instead of treating the bytes as archive data.
+fn damaged_trailer_footer(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if recovery_info_at(path, len).is_some()
+        || sign_orig_len_at(path, len).is_some()
+    {
+        return false;
+    }
+    // A payload-relative footer is only believable when
+    // the stub length it implies is the payload offset
+    // the archive itself derives; a signature footer
+    // claiming any shorter total is otherwise forgeable
+    // junk at the end of a plain archive.
+    let payload_relative = |total: u64| {
+        total < len
+            && [
+                zip_offset(path),
+                zip_payload_offset_loose(path),
+                rar_offset(path),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|offset| offset > 0 && offset + total == len)
+    };
+    if len >= RECOVERY_FOOTER as u64 {
+        let mut footer = [0u8; RECOVERY_FOOTER];
+        if read_exact_at(&mut file, len - RECOVERY_FOOTER as u64, &mut footer)
+            .is_ok()
+            && &footer[..16] == RECOVERY_MAGIC
+        {
+            let relative = recovery_info_from_footer(&footer)
+                .is_some_and(|info| {
+                    info.orig_len
+                        .checked_add(info.trailer_len())
+                        .is_some_and(|total| {
+                            recovery_geometry_valid(&info, total)
+                                && payload_relative(total)
+                        })
+                });
+            if !relative {
+                return true;
+            }
+        }
+    }
+    if len >= SIGN_FOOTER as u64 {
+        let mut footer = [0u8; SIGN_FOOTER];
+        if read_exact_at(&mut file, len - SIGN_FOOTER as u64, &mut footer)
+            .is_ok()
+            && &footer[..16] == SIGN_MAGIC
+        {
+            let orig =
+                u64::from_le_bytes(footer[16..24].try_into().unwrap());
+            let relative = orig > 0
+                && orig
+                    .checked_add(SIGN_FOOTER as u64)
+                    .is_some_and(payload_relative);
+            if !relative {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Consecutive outermost recovery layers, outermost
+/// first, stopping at a signature layer. rr0 removes
+/// all of them and protect replaces all of them, so a
+/// stacked duplicate never survives either operation
+/// while the message claims the record is gone.
+fn consecutive_recovery_layers(path: &Path) -> Vec<RecoveryInfo> {
+    let mut infos = Vec::new();
+    for layer in trailer_layers(path) {
+        match layer {
+            TrailerLayer::Recovery(info) => infos.push(info),
+            TrailerLayer::Sign(_) => break,
+        }
+    }
+    infos
 }
 
 fn has_sign_trailer(path: &Path) -> bool {
@@ -25011,6 +25377,11 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     ensure_not_sfx(path, "sign")?;
     ensure_single_for_trailer(path, "sign")?;
     ensure_unlocked(path)?;
+    if damaged_trailer_footer(path) {
+        return Err(bad(
+            "the archive carries a damaged recovery or signature trailer footer; refusing to stack a signature over it (the archive is unchanged)",
+        ));
+    }
     // A signature vouches for an archive, so the archive
     // must parse as one first: a ZIP signature followed by
     // garbage, or a forged end record, is refused instead
@@ -27063,11 +27434,12 @@ fn prove_header_encrypted_single(path: &Path, what: &str) -> io::Result<bool> {
 /// footer with valid geometry alone could be archive data;
 /// a fully verifying trailer is the record it claims to be,
 /// so removing it leaves the covered prefix byte-identical.
-fn recovery_trailer_fully_valid(path: &Path, info: &RecoveryInfo) -> bool {
+fn recovery_trailer_fully_valid_at(
+    path: &Path,
+    info: &RecoveryInfo,
+    file_len: u64,
+) -> bool {
     let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
         return false;
     };
     if info.orig_len.checked_add(info.trailer_len()) != Some(file_len) {
@@ -27119,6 +27491,11 @@ fn recovery_trailer_fully_valid(path: &Path, info: &RecoveryInfo) -> bool {
 fn rr0_header_encrypted(path: &Path) -> io::Result<()> {
     ensure_unlocked(path)?;
     ensure_not_sfx(path, "rr0")?;
+    if damaged_trailer_footer(path) {
+        return Err(bad(
+            "the archive carries a damaged recovery or signature trailer footer; it cannot be told from archive data, so nothing was removed and the archive is unchanged",
+        ));
+    }
     let file_len = fs::metadata(path)?.len();
     let layers = trailer_layers(path);
     let sign_at = layers
@@ -27133,10 +27510,10 @@ fn rr0_header_encrypted(path: &Path) -> io::Result<()> {
             "recovery record is under a signature trailer; re-sign after removing it is not possible without dropping the signature",
         ));
     }
-    let info = recovery_info_at(path, file_len);
+    let infos = consecutive_recovery_layers(path);
     if password().is_some() {
         let native = prove_header_encrypted_single(path, "rr0")?;
-        if let Some(info) = info {
+        if let Some(info) = infos.last() {
             truncate_file_to(path, info.orig_len)?;
             if native {
                 eprintln!(
@@ -27155,8 +27532,17 @@ fn rr0_header_encrypted(path: &Path) -> io::Result<()> {
         println!("{} has no recovery record", path.display());
         return Ok(());
     }
-    if let Some(info) = info {
-        if recovery_trailer_fully_valid(path, &info) {
+    if let Some(info) = infos.last() {
+        // Every layer must verify end to end before any
+        // is removed without a password.
+        let mut total = file_len;
+        let all_valid = infos.iter().all(|layer| {
+            let valid =
+                recovery_trailer_fully_valid_at(path, layer, total);
+            total = layer.orig_len;
+            valid
+        });
+        if all_valid {
             truncate_file_to(path, info.orig_len)?;
             eprintln!(
                 "warning: parity trailer removed from {} without a password; a native recovery record inside the encrypted headers, if present, remains",
@@ -27190,6 +27576,11 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
         // offset 0; reporting "no recovery record" would be
         // false. Refuse clearly instead.
         ensure_not_sfx(path, "rr0")?;
+        if damaged_trailer_footer(path) {
+            return Err(bad(
+                "the archive carries a damaged recovery or signature trailer footer; it cannot be told from archive data, so nothing was removed and the archive is unchanged",
+            ));
+        }
         // Native RAR5 RR block first (quick-open is preserved and
         // regenerated so its offsets stay true).
         let service = rar5_service::service_info(path);
@@ -27235,13 +27626,14 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
             println!("recovery record removed from {}", path.display());
             return Ok(());
         }
-        let file_len = fs::metadata(path)?.len();
-        // Remove only an outermost trailer recovery record. A
-        // signature over a recovery record covers it, so removing
-        // the record would silently invalidate/drop the
-        // signature: refuse clearly. A signature under the
-        // record stays valid once the record is gone.
-        let Some(info) = recovery_info_at(path, file_len) else {
+        // Remove every consecutive outermost trailer
+        // recovery layer. A signature over a recovery
+        // record covers it, so removing the record would
+        // silently invalidate/drop the signature: refuse
+        // clearly. A signature under the layers stays
+        // valid once they are gone.
+        let infos = consecutive_recovery_layers(path);
+        let Some(info) = infos.last() else {
             let layers = trailer_layers(path);
             let sign_at = layers
                 .iter()
@@ -31046,23 +31438,49 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
     }
     // Stripping must not silently drop a signature/recovery
     // trailer appended after the payload, at any stack depth.
+    if damaged_trailer_footer(path) {
+        return Err(bad(
+            "SFX archive carries a damaged signature or recovery trailer footer; refusing to strip it",
+        ));
+    }
     if !trailer_layers(path).is_empty() || !sfx_payload_trailers(path).is_empty() {
         return Err(bad(
             "SFX archive carries a signature or recovery trailer; remove it before s- conversion",
         ));
     }
-    let (offset, format) = match zip_offset(path).filter(|&o| o > 0) {
-        Some(o) => (o, Format::Zip),
-        None => match rar_offset(path).filter(|&o| o > 0) {
-            Some(o) => (o, Format::Rar),
-            None => {
-                return Err(bad(&format!(
-                    "{} is not an SFX archive (no appended ZIP or RAR payload)",
-                    path.display()
-                )))
-            }
-        },
+    // The payload that starts first is the SFX payload: a
+    // RAR payload containing a ZIP entry (or a ZIP payload
+    // containing a RAR entry) strips to the outer archive,
+    // never to the inner one, and a plain archive at
+    // offset 0 is not an SFX whatever it contains.
+    let zip_off = zip_offset(path);
+    let rar_off = match zip_off {
+        // No RAR payload before the ZIP means the ZIP is
+        // the payload, even if a RAR entry sits inside it.
+        Some(off) if off > 0 => rar_offset_before(path, off),
+        _ => rar_offset(path),
     };
+    let (offset, format) = match (zip_off, rar_off) {
+        (Some(0), _) | (_, Some(0)) => {
+            return Err(bad(&format!(
+                "{} is not an SFX archive (no appended ZIP or RAR payload)",
+                path.display()
+            )))
+        }
+        (Some(z), Some(r)) if r < z => (r, Format::Rar),
+        (Some(z), _) => (z, Format::Zip),
+        (None, Some(r)) => (r, Format::Rar),
+        (None, None) => {
+            return Err(bad(&format!(
+                "{} is not an SFX archive (no appended ZIP or RAR payload)",
+                path.display()
+            )))
+        }
+    };
+    // A damaged payload footer or junk after the payload
+    // refuses instead of being copied into the stripped
+    // archive as if it were payload bytes.
+    verify_sfx_payload_end(path, fs::metadata(path)?.len())?;
     let out = path.with_extension(match format {
         Format::Rar => "rar",
         _ => "zip",
@@ -40564,6 +40982,272 @@ mod tests {
             let refused = run_sfx_stub(&exe);
             assert!(refused.is_err());
             assert!(!dest.join("a.txt").exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brace_remainder_sminus_inner_hp_footer_probe_layers() {
+        // A remainder after a brace block on the same line is
+        // not a script line: it must not inject commands.
+        let opts = SfxOptions::parse(
+            "License=EULA{terms} Silent=1\nText={hi} Setup=evil.exe\nPath=C:\\app\n",
+        );
+        assert_eq!(opts.license.as_deref(), Some("terms"));
+        assert_eq!(opts.text.as_deref(), Some("hi"));
+        assert_eq!(opts.silent_level, 0);
+        assert_eq!(opts.setup, None);
+        let opts = SfxOptions::parse(
+            "License=EULA{\nterms\n} Silent=1\nSetup=setup.exe\n",
+        );
+        assert_eq!(opts.silent_level, 0);
+        assert_eq!(opts.setup.as_deref(), Some("setup.exe"));
+        // Generation refuses an unbalanced license brace and
+        // orphan license-title / TempMode question values
+        // instead of silently dropping or swallowing lines.
+        for (key, value) in [
+            ("RUSTAR_SFX_LICENSE", "terms {open"),
+            ("RUSTAR_SFX_LICENSE_TITLE", "EULA"),
+            ("RUSTAR_SFX_TEMP_QUESTION", "Install?"),
+            ("RUSTAR_SFX_TEMP_TITLE", "Setup"),
+        ] {
+            env::set_var(key, value);
+            let refused = sfx_script_preflight(false, None, None, false);
+            env::remove_var(key);
+            assert!(refused.is_err(), "{key} alone must refuse");
+        }
+        // A TempMode title with TempMode on but no question
+        // has no script line to ride on either.
+        env::set_var("RUSTAR_SFX_TEMPMODE", "1");
+        env::set_var("RUSTAR_SFX_TEMP_TITLE", "Setup");
+        let refused = sfx_script_preflight(false, None, None, false);
+        env::remove_var("RUSTAR_SFX_TEMPMODE");
+        env::remove_var("RUSTAR_SFX_TEMP_TITLE");
+        assert!(refused.is_err(), "TempMode title alone must refuse");
+
+        let dir = unique_temp_dir("rustrar-brace-layers").unwrap();
+        let a = dir.join("a.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_LICENSE",
+            "RUSTAR_SFX_LICENSE_TITLE", "RUSTAR_SFX_SETUP", "RUSTAR_SFX_SILENT",
+            "RUSTAR_SFX_CLEAR", "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_CLI_ADD",
+            "RUSTAR_HP", "RUSTAR_LEVEL", "RUSTAR_OVERWRITE",
+            "RUSTAR_SFX_PATH", "RUSTAR_SFX_TEMPMODE",
+            "RUSTAR_SFX_TEMP_QUESTION", "RUSTAR_SFX_TEMP_TITLE",
+            "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON",
+            "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_MODULE", "RUSTAR_SFX",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+
+        // s- strips the outer payload, never an inner ZIP
+        // entry whose end record was patched to reach EOF,
+        // and a plain archive containing one is not an SFX.
+        let inner = dir.join("inner.zip");
+        create_archive(&inner, &[a_in.clone()]).unwrap();
+        env::set_var("RUSTAR_LEVEL", "0");
+        let container = dir.join("container.rar");
+        let created = create_archive(
+            &container,
+            &[inner.to_string_lossy().into_owned()],
+        );
+        env::remove_var("RUSTAR_LEVEL");
+        created.unwrap();
+        let mut payload = fs::read(&container).unwrap();
+        let eocd = payload
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .unwrap();
+        let comment_len = payload.len() - (eocd + 22);
+        payload[eocd + 20..eocd + 22]
+            .copy_from_slice(&(comment_len as u16).to_le_bytes());
+        fs::write(&container, &payload).unwrap();
+        assert!(convert_from_sfx(&container).is_err(), "plain RAR is not SFX");
+        let exe = dir.join("outer.exe");
+        let mut exe_bytes = b"MZ-stub-padding".to_vec();
+        exe_bytes.extend_from_slice(&payload);
+        fs::write(&exe, &exe_bytes).unwrap();
+        let stripped = convert_from_sfx(&exe).unwrap();
+        assert_eq!(stripped.extension().unwrap(), "rar");
+        assert_eq!(fs::read(&stripped).unwrap(), payload);
+        // Junk after an SFX payload refuses extraction on
+        // every path (the GUI calls extract directly).
+        let plain_rar = dir.join("plain.rar");
+        create_archive(&plain_rar, &[a_in.clone()]).unwrap();
+        let mut junked = b"MZ-stub-padding".to_vec();
+        junked.extend_from_slice(&fs::read(&plain_rar).unwrap());
+        junked.extend_from_slice(b"junk");
+        fs::write(&exe, &junked).unwrap();
+        let dest = dir.join("gui-out");
+        assert!(extract(&exe, dest.clone(), true).is_err());
+        assert!(!dest.join("a.txt").exists());
+
+        // Header-encrypted payload with a damaged trailer
+        // footer fails closed in the stub and in rr0, with
+        // and without the password, byte-identical.
+        let hp = dir.join("hp.rar");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("hppw".to_string()));
+        let created = create_archive(&hp, &[a_in.clone()]);
+        env::remove_var("RUSTAR_HP");
+        created.unwrap();
+        protect(&hp, 10).unwrap();
+        let mut hp_bytes = fs::read(&hp).unwrap();
+        *hp_bytes.last_mut().unwrap() ^= 0xff;
+        fs::write(&hp, &hp_bytes).unwrap();
+        let err = rr_cmd(&hp, 0).unwrap_err();
+        assert!(err.to_string().contains("damaged"), "{err}");
+        assert_eq!(fs::read(&hp).unwrap(), hp_bytes);
+        set_password(None);
+        let err = rr_cmd(&hp, 0).unwrap_err();
+        assert!(err.to_string().contains("damaged"), "{err}");
+        assert_eq!(fs::read(&hp).unwrap(), hp_bytes);
+        let mut hp_exe = b"MZ-stub-padding".to_vec();
+        hp_exe.extend_from_slice(&hp_bytes);
+        fs::write(&exe, &hp_exe).unwrap();
+        assert!(verify_sfx_recovery(&exe).is_err(), "HP damaged trailer");
+
+        // rr0 removes every consecutive recovery layer, and
+        // protect replaces them with one record.
+        let zip = dir.join("layers.zip");
+        create_archive(&zip, &[a_in.clone()]).unwrap();
+        let zip_orig = fs::read(&zip).unwrap();
+        protect(&zip, 10).unwrap();
+        append_recovery_trailer(&zip, 5).unwrap();
+        assert_eq!(trailer_layers(&zip).len(), 2);
+        rr_cmd(&zip, 0).unwrap();
+        assert_eq!(fs::read(&zip).unwrap(), zip_orig);
+        protect(&zip, 10).unwrap();
+        append_recovery_trailer(&zip, 5).unwrap();
+        protect(&zip, 7).unwrap();
+        assert_eq!(trailer_layers(&zip).len(), 1);
+        assert_eq!(trailer_recovery_percent(&zip), Some(7));
+        // A damaged footer on a plain archive fails closed
+        // in rr0 too, never "no recovery record".
+        let mut zip_bytes = fs::read(&zip).unwrap();
+        *zip_bytes.last_mut().unwrap() ^= 0xff;
+        fs::write(&zip, &zip_bytes).unwrap();
+        let err = rr_cmd(&zip, 0).unwrap_err();
+        assert!(err.to_string().contains("damaged"), "{err}");
+        assert_eq!(fs::read(&zip).unwrap(), zip_bytes);
+
+        // Probe validation: an extraction destination that
+        // is an existing read-only file is an invalid
+        // destination, not an elevation prompt.
+        let ro = dir.join("ro-file");
+        fs::write(&ro, b"x").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        let xargs = vec![
+            "x".to_string(),
+            "a.rar".into(),
+            ro.to_string_lossy().into_owned(),
+            "mask.txt".into(),
+        ];
+        assert!(matches!(elevation_probe(&xargs), ElevationProbe::Writable));
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&ro, perms).unwrap();
+
+        // Post-error text: a read-only folder name is not a
+        // read-only attribute, and a source name that merely
+        // contains the destination name is still a source.
+        let xargs = vec!["x".to_string(), "out.rar".into(), "out".into()];
+        assert!(!post_error_elevation(
+            &xargs,
+            "cannot open out.rar: Access is denied. (os error 5)",
+            true,
+            false,
+            false,
+            false,
+        ));
+        let ro_dest = dir.join("read-only-backup");
+        fs::create_dir_all(&ro_dest).unwrap();
+        let xargs = vec![
+            "x".to_string(),
+            "a.rar".into(),
+            ro_dest.to_string_lossy().into_owned(),
+        ];
+        let denied = format!(
+            "cannot create destination {}/file.txt: Access is denied. (os error 5)",
+            ro_dest.display()
+        );
+        assert!(post_error_elevation(
+            &xargs, &denied, true, false, false, false
+        ));
+        assert!(access_denied_message(
+            "cannot create wrong password/file.txt: Access is denied. (os error 5)"
+        ));
+        // The read-only phrase inside a folder name is not
+        // the attribute wording; the wording itself is.
+        assert!(!read_only_message(
+            "cannot create is read-only-backup/file.txt: Access is denied"
+        ));
+        assert!(read_only_message(
+            "cannot create file.txt: the file is read-only (os error 5)"
+        ));
+        assert!(read_only_message(
+            "out.rar is read-only; clear the read-only attribute first"
+        ));
+
+        // Mapped-drive carrying: extraction operands are
+        // archive, destination, then entry masks, and
+        // icon/image/archive-name switches are path-valued.
+        assert!(operand_is_path("x", 0));
+        assert!(operand_is_path("x", 1));
+        assert!(!operand_is_path("x", 2));
+        assert!(operand_is_path("a", 1));
+        for prefix in ["-iicon", "-iimg", "-ag", "-ep4="] {
+            assert!(
+                unc_rewrite_prefixes().contains(&prefix),
+                "{prefix} must carry mapped drives"
+            );
+        }
+
+        // The SFX destination probe never touches a file
+        // outside the destination named by an absolute entry
+        // name; extraction sanitizes the name into dest.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.txt");
+            fs::write(&outside, b"keep").unwrap();
+            let mut perms = fs::metadata(&outside).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&outside, perms).unwrap();
+            let abs_zip = dir.join("abs.zip");
+            {
+                let file = fs::File::create(&abs_zip).unwrap();
+                let mut zw = zip::ZipWriter::new(file);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                zw.start_file(outside.to_string_lossy(), opts).unwrap();
+                zw.write_all(b"new").unwrap();
+                zw.finish().unwrap();
+            }
+            let dest = dir.join("abs-out");
+            set_zip_comment(
+                &abs_zip,
+                &format!(
+                    "Silent=1\nPath={}\nOverwrite=1\n",
+                    dest.display()
+                ),
+            )
+            .unwrap();
+            let mut bytes = b"MZ-stub-padding".to_vec();
+            bytes.extend_from_slice(&fs::read(&abs_zip).unwrap());
+            fs::write(&exe, &bytes).unwrap();
+            run_sfx_stub(&exe).unwrap();
+            env::remove_var("RUSTAR_FORCE");
+            env::remove_var("RUSTAR_OVERWRITE");
+            assert_eq!(fs::read(&outside).unwrap(), b"keep");
+            let mut perms = fs::metadata(&outside).unwrap().permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&outside, perms).unwrap();
         }
 
         let _ = fs::remove_dir_all(&dir);

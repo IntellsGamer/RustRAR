@@ -143,22 +143,9 @@ fn read_brace_block<'a>(
 
 fn parse_script(comment: &str) -> Script {
     let mut s = Script::default();
-    let mut lines = comment.lines().peekable();
-    // A remainder after a brace block is its own script line.
-    let mut queued: std::collections::VecDeque<String> =
-        std::collections::VecDeque::new();
+    let mut lines = comment.lines();
     loop {
-        let owned;
-        let raw = match queued.pop_front() {
-            Some(line) => {
-                owned = line;
-                &owned
-            }
-            None => match lines.next() {
-                Some(line) => line,
-                None => break,
-            },
-        };
+        let Some(raw) = lines.next() else { break };
         let line = raw.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
@@ -180,7 +167,12 @@ fn parse_script(comment: &str) -> Script {
             _ => false,
         };
         if brace_block {
-            let (head, content, remainder) = read_brace_block(value, &mut lines);
+            // A remainder after the matching brace on the
+            // same line is not a script line: queueing it
+            // would let license or dialog text inject
+            // commands (Silent=, Setup=) into the script.
+            let (head, content, _remainder) =
+                read_brace_block(value, &mut lines);
             if key == "license" {
                 let title = head.trim();
                 if !title.is_empty() {
@@ -189,9 +181,6 @@ fn parse_script(comment: &str) -> Script {
                 s.license = Some(content);
             } else {
                 s.text = Some(content);
-            }
-            if !remainder.is_empty() {
-                queued.push_back(remainder);
             }
             continue;
         }
@@ -1434,6 +1423,15 @@ mod tests {
         assert_eq!(s.path.as_deref(), Some("C:\\app"));
         // An unterminated block consumes the rest as content.
         let s = parse_script("Text={hello\nSilent=1\nSetup=evil.exe\n");
+        assert_eq!(s.silent, 0);
+        assert_eq!(s.setup, None);
+        // A remainder after the matching brace on the same
+        // line is not a script line and cannot inject one.
+        let s = parse_script(
+            "License=EULA{terms} Silent=1\nText={hi} Setup=evil.exe\n",
+        );
+        assert_eq!(s.license.as_deref(), Some("terms"));
+        assert_eq!(s.text.as_deref(), Some("hi"));
         assert_eq!(s.silent, 0);
         assert_eq!(s.setup, None);
         // Plain values keep braces and literal backslashes.
