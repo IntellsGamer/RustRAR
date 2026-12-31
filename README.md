@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.36-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.37-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -49,7 +49,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.36 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.37 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -57,9 +57,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.36-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.36/RustRAR-10.8.36-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.36-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.36/RustRAR-10.8.36-Portable.zip) |
-| **Source** | [RustRAR-10.8.36-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.36/RustRAR-10.8.36-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.37-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.37/RustRAR-10.8.37-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.37-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.37/RustRAR-10.8.37-Portable.zip) |
+| **Source** | [RustRAR-10.8.37-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.37/RustRAR-10.8.37-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -91,25 +91,33 @@ the file-associations component. Windows 11 may still show its one-time
   and `-ma`, `-ep4`, `-ilog`, and `-ibck` behave as
   documented.
 
-## What's new in 10.8.35
+## What's new in 10.8.37
 
-- **No silent data loss.** ZIP comments over the 65535-byte
-  format limit are refused instead of truncated, renaming
-  onto an existing entry (including case variants) is a
-  collision, and header-encrypted comment/quick-open edits
-  keep the strongest recovery protection and refuse to drop
-  a signature trailer. `-rr0` now removes a native recovery
-  record inside header-encrypted archives too.
-- **Repair and volumes.** A damaged recovery-record locator
-  or end header is recovered from the parity records
-  themselves, SFX volume sets are handled as sets (recovery
-  volumes included), recovery-volume sets install
-  all-or-nothing, and `ch` refuses in-place edits of SFX
-  payloads instead of corrupting offsets.
-- **GUI and switches.** GUI operations clear every leaked
-  session option before running, partial switch spellings
-  are rejected, and mapped-drive paths in more switch values
-  survive an administrator retry.
+- **Trailers and signatures.** The full trailer stack is
+  inspected before any edit: a signature in any layer blocks
+  edits that would invalidate it, recovery layers are
+  re-applied at their original percent over edited bytes,
+  and SFX stubs verify recovery before extracting or running
+  Setup. Duplicate recovery records and fake end anchors no
+  longer shadow the real record.
+- **SFX, ZIP rename, comments.** Lock/unlock and comment
+  refuse SFX payloads instead of stripping the stub, ZIP
+  renames refuse names over the 65535-byte field limit,
+  multi-pair renames validate the whole final namespace
+  before touching the archive, and lock-marker spoofing in
+  user comments is refused.
+- **Staged installs and volumes.** Recovery-volume installs
+  preserve the original file mode and ACL, roll back fully
+  on any failure, and surface rollback errors. Renamed,
+  gapped, old-naming, and header-encrypted volume sets are
+  recognised by every mutator.
+- **GUI, shell, switches.** Info no longer races a running
+  operation, rename no longer inherits Add-dialog options,
+  elevation replays the archive on screen, the shell reports
+  its registered class and decodes legacy comments without
+  replacement characters, and `-ep4`, `-ilog`, `-ibck`,
+  `-mlp`, `-mc`, `-me`, and drive-relative paths behave as
+  documented.
 
 ## Screenshots
 
@@ -616,4 +624,4 @@ open sibling RAR volumes by itself (the cross-check feeds it the
 concatenated volume stream, which it extracts byte-identical;
 7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.36.
+Version 10.8.37.
