@@ -21,7 +21,7 @@
 ; with Cargo.toml, shell/Cargo.toml and README.md.
 Unicode True
 !ifndef VERSION
-  !define VERSION "10.8.39"
+  !define VERSION "10.8.40"
 !endif
 Name "RustRAR"
 OutFile "RustRAR-Setup.exe"
