@@ -60,6 +60,17 @@ fn silent_level(value: &str) -> u8 {
     }
 }
 
+/// An explicit false value for TempMode: the script form is
+/// TempMode[=<question>,<title>], so a whole value that
+/// plainly says false disables the mode instead of becoming
+/// the question text of an enabled one.
+fn tempmode_false(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "false" | "0" | "no" | "off"
+    )
+}
+
 /// Plain Text/License values carry line breaks as \n and a
 /// literal backslash as \\; every other backslash is plain
 /// text. Braces in a plain value are plain text too.
@@ -210,8 +221,16 @@ fn parse_script(comment: &str) -> Script {
                 }
             }
             "tempmode" => {
-                s.temp_mode = true;
-                if !value.is_empty() {
+                if tempmode_false(value) {
+                    s.temp_mode = false;
+                    s.temp_question = None;
+                    s.temp_title = None;
+                } else {
+                    s.temp_mode = true;
+                    s.temp_question = None;
+                    s.temp_title = None;
+                }
+                if s.temp_mode && !value.is_empty() {
                     // TempMode=<question>,<title>: the title
                     // is the short tail after the last comma.
                     match value.rsplit_once(',') {
@@ -429,7 +448,11 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
                     return Err(bad("corrupt ZIP payload (duplicate ZIP64 extra field)"));
                 }
                 zip64_seen = true;
-                if body.len() > 28 || (body.len() % 8 != 0 && body.len() % 8 != 4) {
+                if body.is_empty()
+                    || body.len() > 28
+                    || (body.len() % 8 != 0 && body.len() % 8 != 4)
+                    || (body.len() == 4 && disk_start != 0xFFFF)
+                {
                     return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
                 }
                 // A trailing four bytes are the disk number;
@@ -603,14 +626,64 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
                     }
                     local_zip64 = true;
                     let body = &lextra[ep + 4..ep + 4 + size];
-                    if body.len() > 28
+                    if body.is_empty()
+                        || body.len() > 28
                         || (body.len() % 8 != 0 && body.len() % 8 != 4)
                         || (body.len() % 8 == 4 && u32le(body, body.len() - 4) != 0)
                     {
                         return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
                     }
+                    // Local ZIP64 values are positional
+                    // (uncomp, comp, then offset copies some
+                    // writers add) and must agree with the
+                    // central record, as in the full reader:
+                    // a reader trusting the local header must
+                    // not see other sizes. Under bit 3 a zero
+                    // is a placeholder the descriptor fills
+                    // in. A body holding only a disk number
+                    // carries no sizes at all.
+                    let values: Vec<u64> = body
+                        .chunks_exact(8)
+                        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    if values.is_empty() || values.len() > 3 {
+                        return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
+                    }
+                    let expect: &[u64] = if values.len() == 1
+                        && u32le(&head, 22) != 0xFFFF_FFFF
+                        && u32le(&head, 18) == 0xFFFF_FFFF
+                    {
+                        &[entry.comp]
+                    } else {
+                        &[entry.uncomp, entry.comp, entry.local_off]
+                    };
+                    for (value, &want) in values.iter().zip(expect.iter()) {
+                        if *value != want && !(bit3 && *value == 0) {
+                            return Err(bad(
+                                "corrupt ZIP payload (local ZIP64 sizes differ from central directory)",
+                            ));
+                        }
+                    }
+                    // A sentinel local size needs the values
+                    // that carry it, descriptor or not.
+                    let sentinel_fields = [u32le(&head, 22), u32le(&head, 18)]
+                        .iter()
+                        .filter(|&&v| v == 0xFFFF_FFFF)
+                        .count();
+                    if !bit3 && values.len() < sentinel_fields {
+                        return Err(bad("corrupt ZIP payload (ZIP64 extra field)"));
+                    }
                 }
                 ep += 4 + size;
+            }
+            if !bit3
+                && !local_zip64
+                && (u32le(&head, 18) == 0xFFFF_FFFF
+                    || u32le(&head, 22) == 0xFFFF_FFFF)
+            {
+                return Err(bad(
+                    "corrupt ZIP payload (sentinel size without a ZIP64 extra field)",
+                ));
             }
             // The descriptor after the data must repeat the
             // central CRC/sizes at the ZIP64 width the
@@ -647,6 +720,29 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
                         "corrupt ZIP payload (data descriptor)",
                     ));
                 }
+            } else if data_end < cd_off {
+                // No bit 3, yet a descriptor repeating this
+                // entry's CRC and sizes sits right after its
+                // data, at either width: readers disagree
+                // about where the next record begins.
+                let mut peek = [0u8; 24];
+                f.seek(SeekFrom::Start(shift + data_end))?;
+                let got = f.read(&mut peek)?;
+                let stray = [false, true].iter().any(|&zip64| {
+                    descriptor_len(
+                        &peek[..got],
+                        entry.crc,
+                        entry.comp,
+                        entry.uncomp,
+                        zip64,
+                    )
+                    .is_some_and(|len| data_end + len as u64 <= cd_off)
+                });
+                if stray {
+                    return Err(bad(
+                        "corrupt ZIP payload (data descriptor without the descriptor flag)",
+                    ));
+                }
             }
             intervals.push((entry.local_off, rec_end));
         }
@@ -654,6 +750,9 @@ fn read_payload(exe: &Path) -> io::Result<(Vec<Entry>, String, u64)> {
     intervals.sort_unstable();
     if intervals.windows(2).any(|w| w[1].0 < w[0].1) {
         return Err(bad("corrupt ZIP payload (overlapping entries)"));
+    }
+    if entries.is_empty() && cd_off != 0 {
+        return Err(bad("corrupt ZIP payload (gap before central directory)"));
     }
     Ok((entries, comment, shift))
 }
@@ -1608,6 +1707,15 @@ mod tests {
             parse_script("Overwrite=2\n").overwrite.as_deref(),
             Some("skip")
         );
+        // TempMode=false disables the mode instead of
+        // enabling it with "false" as the question.
+        for value in ["false", "FALSE", "0", "no", "off"] {
+            let s = parse_script(&format!("TempMode={value}\n"));
+            assert!(!s.temp_mode, "TempMode={value}");
+            assert_eq!(s.temp_question, None);
+        }
+        assert!(!parse_script("TempMode\nTempMode=false\n").temp_mode);
+        assert!(parse_script("TempMode=false\nTempMode\n").temp_mode);
         // The TempMode title is the tail after the last comma.
         let s = parse_script("TempMode=Install, really?,Setup title\n");
         assert_eq!(s.temp_question.as_deref(), Some("Install, really?"));
@@ -1769,6 +1877,30 @@ mod tests {
         let eocd = bytes.len() - 22 - "Setup=setup.exe\n".len();
         bytes[eocd + 12] ^= 0xff;
         fs::write(&exe, &bytes).unwrap();
+        assert!(read_payload(&exe).is_err());
+        // A descriptor after an entry without bit 3 is a
+        // second account of where the next record begins.
+        let bytes = zip_sfx("Setup=setup.exe\n", 1, b"");
+        let cd_at = bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        let mut crc = Crc32::new();
+        crc.update(b"hello");
+        let mut desc = b"PK\x07\x08".to_vec();
+        desc.extend_from_slice(&crc.finish().to_le_bytes());
+        desc.extend_from_slice(&5u32.to_le_bytes());
+        desc.extend_from_slice(&5u32.to_le_bytes());
+        let mut stray = bytes[..cd_at].to_vec();
+        stray.extend_from_slice(&desc);
+        stray.extend_from_slice(&bytes[cd_at..]);
+        let eocd = stray.len() - 22 - "Setup=setup.exe\n".len();
+        let cd_off = u32::from_le_bytes(
+            stray[eocd + 16..eocd + 20].try_into().unwrap(),
+        ) + desc.len() as u32;
+        stray[eocd + 16..eocd + 20]
+            .copy_from_slice(&cd_off.to_le_bytes());
+        fs::write(&exe, &stray).unwrap();
         assert!(read_payload(&exe).is_err());
         let _ = fs::remove_dir_all(&dir);
     }

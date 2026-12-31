@@ -14,6 +14,7 @@ mod rar5_compress;
 mod rar5_decode;
 mod rar5_service;
 mod rev_rar5;
+mod unicode_fold;
 mod wizard_settings;
 pub use passwords::{
     master_from_env_or_stdin, passwords_cmd, vault_add, vault_change_master, vault_delete,
@@ -6799,7 +6800,16 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             .strip_prefix("--sfx-tempmode=")
             .or_else(|| a.strip_prefix("--sfx-temp-mode="))
         {
+            if sfx_tempmode_false(v) {
+                env::remove_var("RUSTAR_SFX_TEMPMODE");
+                env::remove_var("RUSTAR_SFX_TEMP_QUESTION");
+                env::remove_var("RUSTAR_SFX_TEMP_TITLE");
+                env::set_var("RUSTAR_SFX", "1");
+                continue;
+            }
             env::set_var("RUSTAR_SFX_TEMPMODE", "1");
+            env::remove_var("RUSTAR_SFX_TEMP_QUESTION");
+            env::remove_var("RUSTAR_SFX_TEMP_TITLE");
             if !v.is_empty() {
                 match v.rsplit_once(',') {
                     Some((q, t)) if !q.trim().is_empty() && !t.trim().is_empty() => {
@@ -8982,10 +8992,10 @@ fn sibling_entries(path: &Path) -> Vec<(String, PathBuf)> {
 /// path) for every `stem.partN.rar` / `stem.partN.exe`,
 /// duplicates included so callers can refuse ambiguous sets.
 fn rar_part_siblings(path: &Path, stem: &str) -> Vec<(u32, PathBuf)> {
-    let prefix = format!("{}.part", stem.to_lowercase());
+    let prefix = format!("{}.part", fold_key(stem));
     let mut out = Vec::new();
     for (name, p) in sibling_entries(path) {
-        let lower = name.to_lowercase();
+        let lower = fold_key(&name);
         if let Some(digits) = lower.strip_prefix(&prefix).and_then(|rest| {
             rest.strip_suffix(".rar").or_else(|| rest.strip_suffix(".exe"))
         }) {
@@ -9004,10 +9014,10 @@ fn rar_part_siblings(path: &Path, stem: &str) -> Vec<(u32, PathBuf)> {
 /// path) for every `stem.rNN` (`.r00` is volume 2), duplicates
 /// and gaps included.
 fn old_part_siblings(path: &Path, stem: &str) -> Vec<(u32, PathBuf)> {
-    let prefix = format!("{}.r", stem.to_lowercase());
+    let prefix = format!("{}.r", fold_key(stem));
     let mut out = Vec::new();
     for (name, p) in sibling_entries(path) {
-        let lower = name.to_lowercase();
+        let lower = fold_key(&name);
         if let Some(digits) = lower.strip_prefix(&prefix) {
             if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
                 // Saturate rather than wrap or drop: a
@@ -9368,12 +9378,16 @@ fn collect_volume_markers(path: &Path, stem: &str) -> Result<VolumeMarkers, Stri
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let stem_l = stem.to_lowercase();
+    // Sibling names compare by fold key, not lowercasing:
+    // a part spelled with a precomposed character beside a
+    // stem spelled decomposed is the same set on a
+    // normalization-insensitive filesystem.
+    let stem_l = fold_key(stem);
     let mut markers = VolumeMarkers::default();
     for entry in rd {
         let entry = entry.map_err(|e| format!("cannot inspect a sibling volume: {e}"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let lower = name.to_lowercase();
+        let lower = fold_key(&name);
         let mut matched = false;
         let mut parse_num = |digits: &str| -> Option<u32> {
             digits.parse::<u32>().ok()
@@ -9423,11 +9437,11 @@ fn collect_volume_markers(path: &Path, stem: &str) -> Result<VolumeMarkers, Stri
                 markers.invalid.push(name.clone());
             }
         } else if let Some((prefix, num, _width, suffix, _base)) = parse_volume_name(&name) {
-            if archive_stem(&name).eq_ignore_ascii_case(stem) {
+            if fold_key(&archive_stem(&name)) == stem_l {
                 matched = true;
                 markers
                     .generic
-                    .push((prefix.to_lowercase(), suffix.to_lowercase(), num, name.clone()));
+                    .push((fold_key(&prefix), fold_key(&suffix), num, name.clone()));
             }
         } else if let Some(rest) = lower.strip_prefix(&format!("{stem_l}.")) {
             // Padding variants of split naming with a short
@@ -9471,7 +9485,7 @@ fn collect_volume_markers(path: &Path, stem: &str) -> Result<VolumeMarkers, Stri
             matched = true;
             markers.first_forms.push(lower.clone());
         }
-        if matched && !name.eq_ignore_ascii_case(&invoked) {
+        if matched && fold_key(&name) != fold_key(&invoked) {
             match fs::symlink_metadata(entry.path()) {
                 Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
                 Ok(_) => markers.unreadable.push(name.clone()),
@@ -9641,7 +9655,7 @@ fn volume_marker_conflict(
     // Competing first-volume forms beside volume markers:
     // stem.rar beside stem.part1.rar, stem.exe beside an
     // old-naming set, a plain stem.zip beside split parts.
-    let stem_l = stem.to_lowercase();
+    let stem_l = fold_key(stem);
     let has = |form: &str| markers.first_forms.iter().any(|f| f == form);
     let plain_rar = has(&format!("{stem_l}.rar"));
     let plain_exe = has(&format!("{stem_l}.exe"));
@@ -10372,7 +10386,16 @@ fn validate_zip_extra(
                     return Err(bad("corrupt ZIP: duplicate ZIP64 extra field"));
                 }
                 zip64_seen = true;
-                if sz < zip64_fields * 8 || sz > 28 || (sz % 8 != 0 && sz % 8 != 4) {
+                // An empty ZIP64 field carries no values yet
+                // still marks the entry as ZIP64 form for
+                // descriptor-width purposes: readers that key
+                // the width on the values disagree with readers
+                // that key it on the field's presence.
+                if sz == 0
+                    || sz < zip64_fields * 8
+                    || sz > 28
+                    || (sz % 8 != 0 && sz % 8 != 4)
+                {
                     return Err(bad("corrupt ZIP64 extra field size"));
                 }
             }
@@ -10605,12 +10628,17 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
                 }
                 [uncomp, comp, local_off] = resolved;
                 // A trailing u32 is the disk number; only disk 0
-                // is a single-file archive.
+                // is a single-file archive. A disk number with
+                // no size values belongs only to a sentinel
+                // disk-start; otherwise it is a ZIP64 marker
+                // carrying nothing a reader can agree on.
                 if sz % 8 == 4 {
                     let disk = u32::from_le_bytes(
                         body[sz - 4..].try_into().unwrap(),
                     );
-                    if disk != 0 {
+                    if disk != 0
+                        || (values.is_empty() && disk_start != 0xFFFF)
+                    {
                         return Err(bad("corrupt ZIP: multi-disk entry"));
                     }
                 } else if disk_start == 0xFFFF {
@@ -10776,7 +10804,10 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
                 .chunks_exact(8)
                 .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            if values.len() > 3 {
+            // A local header has no disk field, so a body
+            // holding only a disk number carries no sizes at
+            // all: a ZIP64 marker with nothing to agree on.
+            if values.len() > 3 || values.is_empty() {
                 return Err(bad("corrupt ZIP64 extra field size"));
             }
             let expect: &[u64] = if values.len() == 1
@@ -10844,12 +10875,38 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
                 return Err(bad("corrupt ZIP: bad data descriptor"));
             }
             rec_end = data_end + desc_len as u64;
+        } else if data_end < eocd.cd_off {
+            // No bit 3, yet a descriptor repeating this
+            // entry's CRC and sizes sits right after its
+            // data: a streaming reader that trusts the
+            // descriptor and a directory reader disagree
+            // about where the next record begins, at either
+            // descriptor width.
+            let mut peek = [0u8; 24];
+            f.seek(SeekFrom::Start(eocd.offset + data_end))?;
+            let got = f.read(&mut peek)?;
+            let peek = &peek[..got];
+            let stray = [false, true].iter().any(|&zip64| {
+                zip_descriptor_len(peek, rec.crc, rec.comp, rec.uncomp, zip64)
+                    .is_some_and(|len| data_end + len as u64 <= eocd.cd_off)
+            });
+            if stray {
+                return Err(bad(
+                    "corrupt ZIP: data descriptor without the descriptor flag",
+                ));
+            }
         }
         intervals.push((rec.local_off, rec_end));
     }
     intervals.sort_unstable();
     if intervals.windows(2).any(|w| w[1].0 < w[0].1) {
         return Err(bad("corrupt ZIP: overlapping entry records"));
+    }
+    // An empty archive has no records and its directory
+    // starts at the payload start; bytes before it are an
+    // unaccounted layer, not an empty archive.
+    if intervals.is_empty() && eocd.cd_off != 0 {
+        return Err(bad("corrupt ZIP: gap before central directory"));
     }
     for (rec, ts) in out.iter_mut().zip(local_ts.iter()) {
         if rec.atime == 0 {
@@ -12575,11 +12632,10 @@ fn case_fold(text: &str) -> String {
 /// decomposed spelling as one name, so a key built only
 /// from case folding misses that alias: two staged targets
 /// or extracted entries spelled the two ways are one file
-/// there. Latin, Greek, and Cyrillic precomposed forms are
-/// tabled, Hangul syllables decompose algorithmically, and
-/// adjacent combining marks are put in canonical order for
-/// the common classes. Other scripts keep their spelling;
-/// an existing file is still caught by identity comparison.
+/// there. Every canonical mapping is tabled, Hangul
+/// syllables decompose algorithmically, and adjacent
+/// combining marks are put in canonical order by their
+/// combining class.
 fn decompose_fold(text: &str) -> String {
     fn decompose_char(c: char, out: &mut Vec<char>) {
         // Hangul syllable: lead, vowel, optional tail jamo.
@@ -12655,7 +12711,30 @@ fn decompose_fold(text: &str) -> String {
             '\u{4f1}' => "\u{443}\u{308}", '\u{4f2}' => "\u{423}\u{30b}", '\u{4f3}' => "\u{443}\u{30b}", '\u{4f4}' => "\u{427}\u{308}",
             '\u{4f5}' => "\u{447}\u{308}", '\u{4f8}' => "\u{42b}\u{308}", '\u{4f9}' => "\u{44b}\u{308}",
             _ => {
-                out.push(c);
+                // Every remaining canonical mapping, from
+                // the full table: a precomposed form in any
+                // script (Latin Extended Additional, Greek
+                // Extended, Hebrew, Arabic, Indic, CJK
+                // compatibility ideographs, the Angstrom and
+                // Ohm signs) decomposes exactly like the
+                // common forms above.
+                match unicode_fold::CANONICAL_DECOMPOSE
+                    .binary_search_by_key(&code, |&(ch, _, _)| ch)
+                {
+                    Ok(at) => {
+                        let (_, first, second) =
+                            unicode_fold::CANONICAL_DECOMPOSE[at];
+                        if let Some(part) = char::from_u32(first) {
+                            decompose_char(part, out);
+                        }
+                        if second != 0 {
+                            if let Some(part) = char::from_u32(second) {
+                                decompose_char(part, out);
+                            }
+                        }
+                    }
+                    Err(_) => out.push(c),
+                }
                 return;
             }
         };
@@ -12664,12 +12743,19 @@ fn decompose_fold(text: &str) -> String {
         }
     }
     fn combining_class(c: char) -> u16 {
-        match c {
-            '\u{327}' | '\u{328}' => 202,
-            '\u{31b}' => 216,
-            '\u{345}' => 240,
-            '\u{300}'..='\u{36f}' => 230,
-            _ => 0,
+        let code = c as u32;
+        match unicode_fold::COMBINING_CLASS
+            .binary_search_by(|&(first, last, _)| {
+                if code < first {
+                    std::cmp::Ordering::Greater
+                } else if code > last {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            }) {
+            Ok(at) => unicode_fold::COMBINING_CLASS[at].2,
+            Err(_) => 0,
         }
     }
     let mut chars: Vec<char> = Vec::with_capacity(text.len());
@@ -12694,6 +12780,17 @@ fn decompose_fold(text: &str) -> String {
         }
     }
     chars.into_iter().collect()
+}
+
+/// Name-equivalence key: canonical decomposition plus full
+/// case folding, the equivalence normalization- and
+/// case-insensitive filesystems apply. Plain lowercasing
+/// misses both halves (a precomposed/decomposed pair, the
+/// Kelvin sign, final sigma), so sibling-name comparisons
+/// that decide whether two files are one volume or one
+/// recovery set use this key.
+fn fold_key(text: &str) -> String {
+    case_fold(&decompose_fold(text))
 }
 
 /// -ep4<prefix>: exclude that leading path prefix from a stored
@@ -13321,14 +13418,54 @@ fn check_create_target(archive: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Explicit SFX payload format choice, from --sfx-format or
+/// -af<format> (the GUI passes its radio choice as the
+/// former). Both switches name the same choice, so a
+/// disagreement, an unknown format, or a format the stub
+/// cannot extract (7z) refuses instead of silently building
+/// the other payload.
+fn explicit_sfx_format() -> io::Result<Option<Format>> {
+    let mut chosen: Option<Format> = None;
+    for (label, value) in [
+        ("--sfx-format", env::var("RUSTAR_SFX_FORMAT").unwrap_or_default()),
+        ("-af", env::var("RUSTAR_AF").unwrap_or_default()),
+    ] {
+        if value.is_empty() {
+            continue;
+        }
+        let format = match value.to_ascii_lowercase().as_str() {
+            "zip" => Format::Zip,
+            "rar" => Format::Rar,
+            "7z" => {
+                return Err(bad(
+                    "-af7z cannot be an SFX payload: the built-in stub extracts a ZIP or RAR payload (use -afzip or -afrar)",
+                ))
+            }
+            other => {
+                return Err(bad(&format!(
+                    "unknown {label} format {other} (zip|rar for an SFX payload)"
+                )))
+            }
+        };
+        if let Some(prev) = chosen {
+            if prev != format {
+                return Err(bad(
+                    "--sfx-format and -af disagree on the SFX payload format; give only one",
+                ));
+            }
+        }
+        chosen = Some(format);
+    }
+    Ok(chosen)
+}
+
 /// SFX payload format: RAR unless ZIP was explicitly chosen
 /// (--sfx-format=zip / -afzip; the GUI passes its radio choice).
 /// The original's SFX payload is RAR, so a ZIP default made
 /// original extraction of our .exe fail (interop sfx rc3) and
 /// broke -sfx -s solid.
-fn sfx_rar_payload() -> bool {
-    !env::var("RUSTAR_SFX_FORMAT").is_ok_and(|v| v == "zip")
-        && !env::var("RUSTAR_AF").is_ok_and(|v| v == "zip")
+fn sfx_payload_format() -> io::Result<Format> {
+    Ok(explicit_sfx_format()?.unwrap_or(Format::Rar))
 }
 
 pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
@@ -13350,7 +13487,7 @@ pub fn create_archive(archive: &Path, inputs: &[String]) -> io::Result<()> {
         if fs::symlink_metadata(archive).is_ok() && !force() {
             return Err(bad(&format!("{} already exists (use -y to overwrite)", archive.display())));
         }
-        let rar_payload = sfx_rar_payload();
+        let rar_payload = sfx_payload_format()? == Format::Rar;
         build_path = archive.with_extension(if rar_payload { "rar" } else { "zip" });
         // The payload is built at the .zip/.rar sibling and then
         // converted (which deletes it): never merge into, or
@@ -13532,6 +13669,19 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
         if !is_zip && !is_rar {
             return Err(bad("-sfx conversion is only supported for ZIP and RAR archives (the built-in stub extracts a ZIP or RAR payload)"));
+        }
+        // An explicit payload format must name the archive
+        // being built, before anything is created: a
+        // mismatch discovered at conversion time would
+        // leave a built archive of the other format behind.
+        if let Some(chosen) = explicit_sfx_format()? {
+            if (chosen == Format::Zip && !is_zip)
+                || (chosen == Format::Rar && !is_rar)
+            {
+                return Err(bad(
+                    "the requested SFX payload format does not match the archive format being created",
+                ));
+            }
         }
         if volume_size().is_some() && !native_rar_volumes(archive) {
             return Err(bad("-sfx cannot be combined with volumes (-v)"));
@@ -19091,6 +19241,18 @@ fn sfx_silent_level(value: &str) -> u8 {
     }
 }
 
+/// An explicit false value for TempMode. The script form is
+/// TempMode[=<question>,<title>], so any other value is a
+/// question and enables the mode; a whole value that plainly
+/// says false must disable it instead of becoming the
+/// question text of an enabled mode.
+fn sfx_tempmode_false(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "false" | "0" | "no" | "off"
+    )
+}
+
 /// Plain Text/License values carry line breaks as \n and a
 /// literal backslash as \\; every other backslash is plain
 /// text. Braces in a plain value are plain text too.
@@ -19433,8 +19595,16 @@ impl SfxOptions {
                     }
                 }
                 _ if key.eq_ignore_ascii_case("TempMode") => {
-                    opts.temp_mode = true;
-                    if !value.is_empty() {
+                    if sfx_tempmode_false(&value) {
+                        opts.temp_mode = false;
+                        opts.temp_question = None;
+                        opts.temp_title = None;
+                    } else {
+                        opts.temp_mode = true;
+                        opts.temp_question = None;
+                        opts.temp_title = None;
+                    }
+                    if opts.temp_mode && !value.is_empty() {
                         // TempMode=<question>,<title>: the title is
                         // the short tail after the last comma.
                         match value.rsplit_once(',') {
@@ -20880,8 +21050,8 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
             )));
         }
     }
-    let rar_payload = sfx_rar_payload();
-    let format = if rar_payload { Format::Rar } else { Format::Zip };
+    let format = sfx_payload_format()?;
+    let rar_payload = format == Format::Rar;
     // Script preflight before packing anything.
     sfx_script_preflight(format == Format::Zip, None, None, false)?;
     let entries = collect_entries(out, inputs)?;
@@ -32716,6 +32886,18 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     if !matches!(format, Format::Zip | Format::Rar) {
         return Err(bad("s conversion is only supported for ZIP and RAR archives (the built-in stub extracts a ZIP or RAR payload)"));
     }
+    // An explicit payload format names the product, and
+    // prepending a stub cannot change the payload format:
+    // -afzip on a RAR archive (or -af7z anywhere) refuses
+    // instead of silently converting the format that is
+    // already there.
+    if let Some(chosen) = explicit_sfx_format()? {
+        if chosen != format {
+            return Err(bad(
+                "the requested SFX payload format does not match this archive; s conversion keeps the payload format (convert the archive first, or create the SFX from files)",
+            ));
+        }
+    }
     let offset = match format {
         Format::Zip => zip_offset(archive).ok_or_else(|| bad("not a readable ZIP archive"))?,
         _ => rar_offset(archive).ok_or_else(|| bad("not a readable RAR archive"))?,
@@ -32731,6 +32913,21 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
         return Err(bad(
             "archive carries a signature/recovery trailer; remove it before SFX conversion",
         ));
+    }
+    // A second RAR archive appended after the first is a
+    // layer, not payload data: converting would strand it
+    // behind the first archive's end block. A header-
+    // encrypted payload cannot be walked to its end, so it
+    // keeps converting as before.
+    if format == Format::Rar {
+        let file_len = fs::metadata(archive)?.len();
+        if let Ok(Some(end)) = rar_payload_end(archive, 0, file_len) {
+            if end != file_len {
+                return Err(bad(
+                    "archive carries data after the RAR payload (a second layer); refusing to convert it to SFX",
+                ));
+            }
+        }
     }
     let out = archive.with_extension("exe");
     if out == archive || paths_alias(&out, archive) {
@@ -32846,6 +33043,44 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
+/// True when the bytes before a ZIP payload themselves end
+/// with a complete ZIP archive: two ZIP layers in sequence
+/// (plain ZIP + ZIP, or stub + ZIP + ZIP). The end record
+/// of the outer payload accounts only for the last layer,
+/// so stripping the whole prefix as one module would
+/// silently drop the first archive. A stub alone carries
+/// no end record ending exactly where the payload begins.
+fn prefix_has_zip_layer(path: &Path, offset: u64) -> io::Result<bool> {
+    if offset < 22 {
+        return Ok(false);
+    }
+    let tail_len = offset.min(22 + 65535 + 20 + 4096);
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset - tail_len))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    file.read_exact(&mut tail)?;
+    let candidate = (0..=tail.len() - 22).rev().any(|i| {
+        &tail[i..i + 4] == b"PK\x05\x06"
+            && i + 22 + u16le(&tail, i + 20) as usize == tail.len()
+    });
+    if !candidate {
+        return Ok(false);
+    }
+    // Validate the prefix as an archive in its own right on
+    // a private copy cut at the payload boundary.
+    let (tmp, tmp_file) = unique_temp_file("rustrar-sfx-prefix", ".zip")?;
+    let result = (|| -> io::Result<bool> {
+        let mut writer = io::BufWriter::new(tmp_file);
+        let mut src = File::open(path)?;
+        copy_range(&mut src, 0, offset, &mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        Ok(parse_zip_eocd(&tmp).is_some() && zip_cd_records(&tmp).is_ok())
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
 /// s-: copy the plain ZIP or RAR payload out of an SFX
 /// archive, leaving the SFX original untouched.
 fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
@@ -32898,6 +33133,14 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
             )))
         }
     };
+    // Two ZIP layers in sequence are not one module plus a
+    // payload: stripping the prefix would drop the first
+    // archive whole.
+    if format == Format::Zip && prefix_has_zip_layer(path, offset)? {
+        return Err(bad(
+            "archive carries two ZIP payload layers; removing one module would silently drop the other layer",
+        ));
+    }
     // A damaged payload footer or junk after the payload
     // refuses instead of being copied into the stripped
     // archive as if it were payload bytes.
@@ -34299,6 +34542,15 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let stem = archive_stem(&name);
+    // A name that is only an extension (.zip, .part1.rar)
+    // has no stem to name recovery volumes after; the
+    // empty stem would claim every .rev beside it.
+    if stem.trim().is_empty() {
+        return Err(bad(&format!(
+            "{} has no archive stem to name recovery volumes after",
+            path.display()
+        )));
+    }
     // Part0, duplicate, mixed/competing naming schemes, and
     // unreadable siblings refuse whichever part rv was
     // invoked through: protecting one scheme while another
@@ -34316,9 +34568,32 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
     // numbered parts beside them: parity written for one
     // spelling is ambiguous at reconstruction, which
     // refuses the duplicate, so rv refuses it up front.
-    let plain_family = |candidate: &str| -> Option<String> {
-        let lower = candidate.to_lowercase();
-        let rest = lower.strip_prefix(&format!("{}.", stem.to_lowercase()))?;
+    let plain_family = |candidate: &str, candidate_path: &Path| -> Option<String> {
+        // The bare stem itself is a plain spelling too: a
+        // ZIP archive named just `vol` beside `vol.zip`
+        // shares the recovery namespace, and its family is
+        // the format its contents declare. Trailing dots
+        // and spaces are the same bare name on the
+        // filesystems that strip them.
+        if fold_key(candidate.trim_end_matches(['.', ' '])) == fold_key(&stem) {
+            return match detect(candidate_path) {
+                Ok(Format::Zip) => Some("zip".to_string()),
+                Ok(Format::Rar) => Some("rar".to_string()),
+                Ok(Format::SevenZ) => Some("7z".to_string()),
+                Ok(Format::Tar) => Some("tar".to_string()),
+                Ok(Format::TarGz) => Some("tar.gz".to_string()),
+                Ok(Format::TarBz2) => Some("tar.bz2".to_string()),
+                Ok(Format::TarXz) => Some("tar.xz".to_string()),
+                Ok(Format::TarZst) => Some("tar.zst".to_string()),
+                Ok(Format::Gz) => Some("gz".to_string()),
+                Ok(Format::Bz2) => Some("bz2".to_string()),
+                Ok(Format::Xz) => Some("xz".to_string()),
+                Ok(Format::Zst) => Some("zst".to_string()),
+                _ => None,
+            };
+        }
+        let lower = fold_key(candidate);
+        let rest = lower.strip_prefix(&format!("{}.", fold_key(&stem)))?;
         let numbered = (rest.starts_with('z') || rest.starts_with('r'))
             && rest.len() >= 3
             && rest[1..].bytes().all(|b| b.is_ascii_digit());
@@ -34333,11 +34608,13 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
                 });
         plain.then(|| volume_duplicate_key(candidate, &stem).map(|(f, _)| f))?
     };
-    if let Some(invoked_family) = plain_family(&name) {
+    if let Some(invoked_family) = plain_family(&name, path) {
         let duplicates: Vec<String> = sibling_entries(path)
             .into_iter()
+            .filter(|(fname, fpath)| {
+                plain_family(fname, fpath).as_deref() == Some(&invoked_family)
+            })
             .map(|(fname, _)| fname)
-            .filter(|fname| plain_family(fname).as_deref() == Some(&invoked_family))
             .collect();
         if duplicates.len() > 1 {
             return Err(bad(&format!(
@@ -34409,10 +34686,10 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
         None
     };
     if let Some(zip_stem) = zip_stem {
-        let prefix = format!("{}.z", zip_stem.to_lowercase());
+        let prefix = format!("{}.z", fold_key(&zip_stem));
         let mut numbered: Vec<(u32, PathBuf)> = Vec::new();
         for (fname, p) in sibling_entries(path) {
-            let lower = fname.to_lowercase();
+            let lower = fold_key(&fname);
             if let Some(digits) = lower.strip_prefix(&prefix) {
                 if digits.len() >= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(n) = digits.parse::<u32>() {
@@ -34441,8 +34718,8 @@ fn volume_set_files(path: &Path) -> io::Result<Vec<PathBuf>> {
         let mut numbered: Vec<(u32, PathBuf)> = Vec::new();
         for (fname, p) in sibling_entries(path) {
             if let Some((p_prefix, p_num, _, p_suffix, _)) = parse_volume_name(&fname) {
-                if p_prefix.eq_ignore_ascii_case(&prefix)
-                    && p_suffix.eq_ignore_ascii_case(&suffix)
+                if fold_key(&p_prefix) == fold_key(&prefix)
+                    && fold_key(&p_suffix) == fold_key(&suffix)
                 {
                     numbered.push((p_num, p));
                 }
@@ -34498,8 +34775,8 @@ fn existing_rev_files(
     if let Ok(rd) = fs::read_dir(&scan) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let lower = name.to_lowercase();
-            let stem_l = stem.to_lowercase();
+            let lower = fold_key(&name);
+            let stem_l = fold_key(stem);
             let rar_rev = lower
                 .strip_prefix(&format!("{stem_l}.part"))
                 .and_then(|rest| rest.strip_suffix(".rev"))
@@ -34531,7 +34808,7 @@ fn existing_rev_files(
                 !rar_format
                     && parse_rev_file(&e.path()).is_some_and(|info| {
                         info.names.first().is_some_and(|n| {
-                            archive_stem(n).eq_ignore_ascii_case(stem)
+                            fold_key(&archive_stem(n)) == fold_key(stem)
                         })
                     })
             };
@@ -34965,8 +35242,8 @@ fn rustar_best_survivor_match(path: &Path, stem: &str) -> Option<(usize, usize)>
 /// RAR family. None for names that are not volumes of the
 /// stem.
 fn volume_duplicate_key(name: &str, stem: &str) -> Option<(String, u32)> {
-    let lower = name.to_lowercase();
-    let stem_l = stem.to_lowercase();
+    let lower = fold_key(name);
+    let stem_l = fold_key(stem);
     let rest = lower.strip_prefix(&format!("{stem_l}."))?;
     let family = |ext: &str| -> String {
         // Alias extensions are one family: stem.tgz and
@@ -35081,6 +35358,12 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         // format signal of its own.
         file_name.clone()
     };
+    if stem.trim().is_empty() {
+        return Err(bad(&format!(
+            "{} has no archive stem to name recovery volumes after",
+            path.display()
+        )));
+    }
     // A bare stem invocation must not default to the RAR
     // recovery format: a stale RAR recovery volume beside a
     // ZIP set would hijack the reconstruction. With both
@@ -35090,13 +35373,13 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
     let bare_stem = file_name.eq_ignore_ascii_case(&stem)
         && !lower_name.ends_with(".rev");
     let bare_rar = if bare_stem {
-        let stem_l = stem.to_lowercase();
+        let stem_l = fold_key(&stem);
         let mut rar_rev = false;
         let mut rustar_rev = false;
         let mut rar_volumes = false;
         let mut other_volumes = false;
         for (fname, p) in sibling_entries(path) {
-            let lower = fname.to_lowercase();
+            let lower = fold_key(&fname);
             if lower
                 .strip_prefix(&format!("{stem_l}.part"))
                 .and_then(|rest| rest.strip_suffix(".rev"))
@@ -35112,7 +35395,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
                 // file for another stem is not this set's.
                 let belongs = parse_rev_file(&p).is_none_or(|info| {
                     info.names.first().is_some_and(|n| {
-                        archive_stem(n).eq_ignore_ascii_case(&stem)
+                        fold_key(&archive_stem(n)) == fold_key(&stem)
                     })
                 });
                 if belongs {
@@ -35220,8 +35503,8 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
     let mut revs: Vec<RevInfo> = Vec::new();
     let mut corrupt_revs: Vec<String> = Vec::new();
     for (fname, p) in sibling_entries(path) {
-        let lower = fname.to_lowercase();
-        let stem_l = stem.to_lowercase();
+        let lower = fold_key(&fname);
+        let stem_l = fold_key(&stem);
         let is_rev_name = lower
             .strip_prefix(&stem_l)
             .and_then(|rest| rest.strip_suffix(".rev"))
@@ -35246,7 +35529,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
                 if info
                     .names
                     .first()
-                    .is_some_and(|n| archive_stem(n).eq_ignore_ascii_case(&stem))
+                    .is_some_and(|n| fold_key(&archive_stem(n)) == fold_key(&stem))
                 {
                     revs.push(info);
                 }
@@ -38275,6 +38558,114 @@ mod tests {
         let kept = strip_sfx_script(&format!("keep me\n{script}\nand me"));
         assert_eq!(kept, ["keep me".to_string(), "and me".to_string()]);
         assert_eq!(expand_sfx_vars("%RUSTAR_NOPE_X%/a"), "%RUSTAR_NOPE_X%/a");
+    }
+
+    #[test]
+    fn tempmode_false_af_sfx_bare_stem_layers_and_fold() {
+        // TempMode=false (and its false spellings) disables
+        // the mode instead of enabling it with "false" as
+        // the question; a later line wins in both directions.
+        for value in ["false", "FALSE", "0", "no", "off", " false "] {
+            let opts = SfxOptions::parse(&format!("TempMode={value}\n"));
+            assert!(!opts.temp_mode, "TempMode={value}");
+            assert_eq!(opts.temp_question, None);
+        }
+        assert!(!SfxOptions::parse("TempMode\nTempMode=false\n").temp_mode);
+        assert!(SfxOptions::parse("TempMode=false\nTempMode\n").temp_mode);
+        let opts = SfxOptions::parse("TempMode=Install?,Setup\n");
+        assert!(opts.temp_mode);
+        assert_eq!(opts.temp_question.as_deref(), Some("Install?"));
+        // -af names the SFX payload format: 7z and unknown
+        // formats refuse, --sfx-format/-af disagreement
+        // refuses, and a matching choice resolves.
+        env::remove_var("RUSTAR_SFX_FORMAT");
+        env::set_var("RUSTAR_AF", "7z");
+        assert!(explicit_sfx_format().is_err());
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_SFX_FORMAT", "rar");
+        assert!(explicit_sfx_format().is_err());
+        env::set_var("RUSTAR_SFX_FORMAT", "zip");
+        assert_eq!(explicit_sfx_format().unwrap(), Some(Format::Zip));
+        env::remove_var("RUSTAR_AF");
+        env::remove_var("RUSTAR_SFX_FORMAT");
+        // Fold keys equate canonical spellings in every
+        // script, not only the common Latin forms.
+        assert_eq!(fold_key("\u{1ebf}"), fold_key("e\u{302}\u{301}"));
+        assert_eq!(fold_key("\u{212b}"), fold_key("A\u{30a}"));
+        assert_eq!(fold_key("\u{2126}"), fold_key("\u{3c9}"));
+        assert_eq!(fold_key("a\u{315}\u{300}"), fold_key("a\u{300}\u{315}"));
+        assert_eq!(fold_key("\u{ac01}"), fold_key("\u{1100}\u{1161}\u{11a8}"));
+
+        let dir = unique_temp_dir("rustrar-sfx-alias-test").unwrap();
+        let src = dir.join("a.txt");
+        fs::write(&src, b"hello").unwrap();
+        let inputs = vec![src.to_string_lossy().into_owned()];
+        // sfx creation with -af7z refuses before writing.
+        env::set_var("RUSTAR_AF", "7z");
+        let refused = sfx(&dir.join("out.exe"), &inputs);
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err());
+        assert!(!dir.join("out.exe").exists());
+        // s conversion with a mismatched -af refuses and
+        // keeps the archive.
+        let plain = dir.join("plain.zip");
+        create_archive(&plain, &inputs).unwrap();
+        let plain_bytes = fs::read(&plain).unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        let refused = convert_to_sfx(&plain);
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&plain).unwrap(), plain_bytes);
+        // A bare-stem archive beside its .zip spelling is a
+        // duplicate first volume for rv, from either name.
+        let vol_zip = dir.join("vol.zip");
+        create_archive(&vol_zip, &inputs).unwrap();
+        fs::copy(&vol_zip, dir.join("vol")).unwrap();
+        assert!(rv_cmd(&dir.join("vol"), 1).is_err());
+        assert!(rv_cmd(&vol_zip, 1).is_err());
+        fs::remove_file(dir.join("vol")).unwrap();
+        rv_cmd(&vol_zip, 1).unwrap();
+        assert!(dir.join("vol.rev").is_file());
+        // The same alias spelled precomposed beside
+        // decomposed is one stem.
+        let nfd_zip = dir.join("cafe\u{301}.zip");
+        create_archive(&nfd_zip, &inputs).unwrap();
+        fs::copy(&nfd_zip, dir.join("caf\u{e9}")).unwrap();
+        assert!(rv_cmd(&nfd_zip, 1).is_err());
+        // Two ZIP layers are not a module plus a payload:
+        // s- refuses instead of dropping the first archive.
+        let other = dir.join("other.zip");
+        create_archive(&other, &inputs).unwrap();
+        let mut layered = fs::read(&plain).unwrap();
+        layered.extend_from_slice(&fs::read(&other).unwrap());
+        let layered_exe = dir.join("layered.exe");
+        fs::write(&layered_exe, &layered).unwrap();
+        assert!(convert_from_sfx(&layered_exe).is_err());
+        assert!(!dir.join("layered.zip").exists());
+        // A descriptor after an entry without bit 3, and an
+        // empty ZIP64 extra field, are corrupt.
+        let records = zip_cd_records(&plain).unwrap();
+        let rec = &records[0];
+        let mut desc = b"PK\x07\x08".to_vec();
+        desc.extend_from_slice(&rec.crc.to_le_bytes());
+        desc.extend_from_slice(&(rec.comp as u32).to_le_bytes());
+        desc.extend_from_slice(&(rec.uncomp as u32).to_le_bytes());
+        let eocd = parse_zip_eocd(&plain).unwrap();
+        let mut stray = plain_bytes[..eocd.cd_off as usize].to_vec();
+        stray.extend_from_slice(&desc);
+        stray.extend_from_slice(&plain_bytes[eocd.cd_off as usize..]);
+        let eocd_at = stray.len() - 22;
+        let cd_off = (eocd.cd_off + desc.len() as u64) as u32;
+        stray[eocd_at + 16..eocd_at + 20].copy_from_slice(&cd_off.to_le_bytes());
+        let stray_zip = dir.join("stray.zip");
+        fs::write(&stray_zip, &stray).unwrap();
+        assert!(zip_cd_records(&stray_zip).is_err());
+        let mut empty_extra = vec![1u8, 0, 0, 0];
+        assert!(validate_zip_extra(&empty_extra, 0, true).is_err());
+        empty_extra[2] = 4;
+        empty_extra.extend_from_slice(&0u32.to_le_bytes());
+        assert!(validate_zip_extra(&empty_extra, 0, true).is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
