@@ -14,8 +14,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    bad, check_cancel, crc32, crc32_update, file_crc32, force,
-    install_staged_set, read_exact_at, sibling_temp_file,
+    bad, check_cancel, crc32, crc32_update, file_crc32, force, install_staged_set, read_exact_at,
+    rename_damaged_volumes_bad, rollback_damaged_volumes_bad, sibling_temp_file,
 };
 
 const MARK: &[u8; 8] = b"Rar!\x1aRev";
@@ -1049,11 +1049,25 @@ fn reconstruct(
         .collect::<io::Result<Vec<_>>>()?;
     let mut rev_files: Vec<File> =
         used.iter().map(|rev| File::open(&rev.path)).collect::<io::Result<Vec<_>>>()?;
+    // Damaged volumes move aside to <name>.bad before any
+    // reconstruction writes; a failure below rolls them back
+    // to their original names.
+    let bad_pairs = rename_damaged_volumes_bad(
+        &damaged.iter().map(|&i| dir.join(&names[i])).collect::<Vec<_>>(),
+    )?;
     let mut out_temps: Vec<(PathBuf, File, PathBuf)> = Vec::new();
     for &vol_idx in &missing {
         let out = dir.join(&names[vol_idx]);
-        let (tmp, f) = sibling_temp_file(&out)?;
-        out_temps.push((tmp, f, out));
+        match sibling_temp_file(&out) {
+            Ok((tmp, f)) => out_temps.push((tmp, f, out)),
+            Err(e) => {
+                for (tmp, _, _) in &out_temps {
+                    let _ = fs::remove_file(tmp);
+                }
+                rollback_damaged_volumes_bad(&bad_pairs);
+                return Err(e);
+            }
+        }
     }
     let result = (|| -> io::Result<()> {
         let mut chunk = vec![0u8; 256 * 1024];
@@ -1118,48 +1132,55 @@ fn reconstruct(
         for (tmp, _, _) in &out_temps {
             let _ = fs::remove_file(tmp);
         }
+        rollback_damaged_volumes_bad(&bad_pairs);
         return Err(e);
     }
-    // Verify rebuilt CRCs before replacing anything.
+    // Verify rebuilt CRCs before installing anything.
     for (k, &vol_idx) in missing.iter().enumerate() {
-        let got = file_crc32(&out_temps[k].0)?;
+        let got = match file_crc32(&out_temps[k].0) {
+            Ok(got) => got,
+            Err(e) => {
+                for (tmp, _, _) in &out_temps {
+                    let _ = fs::remove_file(tmp);
+                }
+                rollback_damaged_volumes_bad(&bad_pairs);
+                return Err(e);
+            }
+        };
         if got != vol_crcs[vol_idx] {
             for (tmp, _, _) in &out_temps {
                 let _ = fs::remove_file(tmp);
             }
+            rollback_damaged_volumes_bad(&bad_pairs);
             return Err(bad(&format!(
-                "rebuilt volume {} failed its CRC check; not replacing the original",
+                "rebuilt volume {} failed its CRC check; not installing it",
                 names[vol_idx]
             )));
         }
     }
     // A volume that appeared while rebuilding is not ours to
-    // overwrite; a damaged volume swapped for a symlink or a
-    // directory is refused the same way.
-    for (k, &vol_idx) in missing.iter().enumerate() {
+    // overwrite. Damaged volumes were renamed to .bad before
+    // reconstruction, so every target must still be absent.
+    for (k, _vol_idx) in missing.iter().enumerate() {
         let out = &out_temps[k].2;
         let appeared = match fs::symlink_metadata(out) {
-            Ok(m) => {
-                !damaged.contains(&vol_idx)
-                    || m.file_type().is_symlink()
-                    || !m.is_file()
-            }
+            Ok(_) => true,
             Err(e) => e.kind() != io::ErrorKind::NotFound,
         };
         if appeared {
             for (tmp, _, _) in &out_temps {
                 let _ = fs::remove_file(tmp);
             }
+            rollback_damaged_volumes_bad(&bad_pairs);
             return Err(bad(&format!(
                 "{} appeared or changed during reconstruction; refusing to overwrite",
                 out.display()
             )));
         }
     }
-    // Install the rebuilt set all-or-nothing: sequential
+    // Install the rebuilt set all-or-nothing; sequential
     // renames left a half-rebuilt set when a later rename
-    // failed, and could not replace a damaged volume at all
-    // where rename refuses an existing destination.
+    // failed.
     let staged: Vec<(PathBuf, PathBuf)> = out_temps
         .into_iter()
         .map(|(tmp, f, out)| {
@@ -1167,7 +1188,10 @@ fn reconstruct(
             (tmp, out)
         })
         .collect();
-    install_staged_set(&staged)?;
+    if let Err(e) = install_staged_set(&staged) {
+        rollback_damaged_volumes_bad(&bad_pairs);
+        return Err(e);
+    }
     for (_, out) in &staged {
         println!("rebuilt volume {}", out.display());
     }
@@ -1357,6 +1381,12 @@ mod tests {
         try_rc(&dir, "set", Some("set.part1.rar")).unwrap().unwrap();
         assert_eq!(fs::read(dir.join("set.part2.rar")).unwrap(), vols[1]);
         assert_eq!(fs::read(dir.join("set.part3.rar")).unwrap(), vols[2]);
+        // Damaged volumes were renamed aside, not overwritten.
+        assert_eq!(fs::read(dir.join("set.part2.rar.bad")).unwrap(), bad);
+        assert_eq!(
+            fs::read(dir.join("set.part3.rar.bad")).unwrap(),
+            vols[2][..10]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

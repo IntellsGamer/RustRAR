@@ -1872,6 +1872,13 @@ pub struct RepairOutcome {
     /// not). Callers must not present a derived percent as the
     /// archive's original recovery percent.
     pub percent_derived: bool,
+    /// Protected data sectors in the record geometry (nd).
+    /// The percent is a creation-time size hint; these counts
+    /// are the capability the record actually carries.
+    pub protected_sectors: usize,
+    /// Parity sectors in the record geometry (np): up to this
+    /// many damaged data sectors per piece range rebuild.
+    pub parity_sectors: usize,
 }
 
 struct RrRecord {
@@ -2394,6 +2401,8 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             // Read from the trusted RR header; no surviving
             // record geometry exists to derive it from.
             percent_derived: false,
+            protected_sectors: layout.nd,
+            parity_sectors: layout.np,
         }));
     };
     if layout.protected != rr_block.start {
@@ -2649,6 +2658,8 @@ pub fn repair_rr(path: &Path, out_path: &Path) -> io::Result<Option<RepairOutcom
             dropped_records,
             percent,
             percent_derived,
+            protected_sectors: layout.nd,
+            parity_sectors: layout.np,
         })
     })();
     match result {
@@ -3379,6 +3390,10 @@ mod tests {
         let repaired = dir.join("fixed.rar");
         let outcome = repair_rr(&path, &repaired).unwrap().expect("rr repair");
         assert!(outcome.damaged_sectors > 0);
+        // Capability is reported from the record geometry,
+        // not as a bare percent.
+        assert!(outcome.protected_sectors > 0, "{outcome:?}");
+        assert!(outcome.parity_sectors > 0, "{outcome:?}");
         assert_eq!(fs::read(&repaired).unwrap(), intact);
         // Damage beyond parity is an error, not a silent salvage.
         let mut wrecked = intact.clone();
@@ -3428,6 +3443,44 @@ mod tests {
         let info = service_info(&path);
         assert!(!info.qo_present && info.qo_offset == 0);
         assert!(qo_entries(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_qo_falls_back_to_local_headers() {
+        let dir = crate::unique_temp_dir("rustrar-qo-damaged-test").unwrap();
+        let payload: Vec<u8> =
+            (0..2_000u32).map(|i| ((i * 13 + i / 3) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "a.rar", &payload);
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(true),
+                rr: Some(None),
+                comment: None,
+                lock: None,
+            },
+        )
+        .unwrap();
+        assert!(qo_entries(&path).is_some());
+        // Flip a byte inside the QO data: the cache is
+        // unusable, listing must fall back to the local
+        // headers instead of failing or inventing entries.
+        let s = scan(&path).unwrap();
+        let qo = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("QO"))
+            .unwrap()
+            .clone();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[qo.header_end as usize + 2] ^= 0xff;
+        fs::write(&path, &bytes).unwrap();
+        assert!(qo_entries(&path).is_none());
+        let infos = crate::list_entry_infos(&path).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].name, "data.bin");
+        crate::test(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1891,7 +1891,8 @@ fn elevation_outputs(args: &[String]) -> Vec<PathBuf> {
             }
         }
         // Convert/repair write their second operand; repair
-        // without one writes a fixed./-repaired sibling.
+        // without one writes a fixed.<name> sibling for exact
+        // reconstruction or rebuilt.<stem>.zip for salvage.
         "convert" | "cv" => operands.get(1).cloned().into_iter().collect(),
         "r" | "repair" => match operands.get(1) {
             Some(out) => vec![out.clone()],
@@ -1899,8 +1900,7 @@ fn elevation_outputs(args: &[String]) -> Vec<PathBuf> {
                 Some(input) => {
                     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
                     vec![
-                        input.with_file_name(format!("{stem}-repaired.rar")),
-                        input.with_file_name(format!("{stem}-repaired.zip")),
+                        input.with_file_name(format!("rebuilt.{stem}.zip")),
                         input.with_file_name(format!(
                             "fixed.{}",
                             input.file_name().unwrap_or_default().to_string_lossy()
@@ -19395,11 +19395,6 @@ pub fn protect(path: &Path, percent: u32) -> io::Result<()> {
     protect_inner(path, percent, false, false, path)
 }
 
-/// `protect` on a staged copy, reporting the real name.
-fn protect_as(path: &Path, percent: u32, display: &Path) -> io::Result<()> {
-    protect_inner(path, percent, false, false, display)
-}
-
 /// Re-apply the parity-trailer form specifically, restoring a
 /// trailer an edit stripped. The native-block form would
 /// change the protection form (and percent) of an archive
@@ -19412,21 +19407,6 @@ fn protect_trailer(path: &Path, percent: u32) -> io::Result<()> {
 /// archive name the staged file will be renamed over.
 fn protect_trailer_as(path: &Path, percent: u32, display: &Path) -> io::Result<()> {
     protect_inner(path, percent, true, true, display)
-}
-
-/// Recovery-record percent currently protecting `path`, from the
-/// native RAR5 block or the parity trailer, whichever is
-/// present. Header-encryption round-trips (comment, quick-open
-/// removal) drop both forms, so callers capture this first and
-/// re-protect afterwards instead of silently losing recovery.
-fn archive_rr_percent(path: &Path) -> Option<u32> {
-    if let Some(pct) = rar5_service::service_info(path)
-        .rr_percent
-        .filter(|p| (1..=1000).contains(p))
-    {
-        return Some(pct);
-    }
-    trailer_recovery_percent(path)
 }
 
 fn protect_inner(
@@ -20820,6 +20800,23 @@ fn rar_repair_out_name(part: &Path, out: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Default output for exact reconstruction from a recovery
+/// record: `fixed.` prefixed to the full input name. Repair
+/// never overwrites its input; an explicit output equal to
+/// the input is refused by the caller.
+fn fixed_repair_name(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("fixed.{name}"))
+}
+
+/// Default output for salvage repair, which rebuilds the
+/// entries that still decode into a new ZIP:
+/// `rebuilt.<stem>.zip` beside the input.
+fn rebuilt_repair_name(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("rebuilt.{stem}.zip"))
+}
+
 /// Repair a RAR4 archive or volume set from the per-volume
 /// recovery records. Returns true when a record was found and
 /// the repaired set written and verified by testing it.
@@ -20880,10 +20877,7 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
                 match out {
                     Some(out) if !out.is_dir() => out.to_path_buf(),
                     Some(out) => rar_repair_out_name(part, Some(out)),
-                    None => {
-                        let stem = part.file_stem().unwrap_or_default().to_string_lossy();
-                        part.with_file_name(format!("{stem}-repaired.rar"))
-                    }
+                    None => rar_repair_out_name(part, None)
                 }
             } else {
                 rar_repair_out_name(part, out)
@@ -21395,20 +21389,15 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     let mut out_path: PathBuf = match out {
         Some(p) => p.to_path_buf(),
         None => {
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            // Exact reconstruction keeps the input format/name;
-            // salvage fallback retargets to .zip below.
+            // Exact reconstruction keeps the input format/name
+            // under a fixed. prefix; the salvage fallback
+            // retargets to rebuilt.<stem>.zip below.
             if recovery_info_at(path, effective_len).is_some()
                 || matches!(detect(path), Ok(Format::Rar))
             {
-                let ext = path
-                    .extension()
-                    .map(|e| e.to_string_lossy().into_owned())
-                    .filter(|e| !e.is_empty())
-                    .unwrap_or_else(|| "rar".to_string());
-                path.with_file_name(format!("{stem}-repaired.{ext}"))
+                fixed_repair_name(path)
             } else {
-                path.with_file_name(format!("{stem}-repaired.zip"))
+                rebuilt_repair_name(path)
             }
         }
     };
@@ -21431,10 +21420,7 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     if matches!(detect(path), Ok(Format::Rar)) {
         let rar_out: PathBuf = match out {
             Some(p) => p.to_path_buf(),
-            None => {
-                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                path.with_file_name(format!("{stem}-repaired.rar"))
-            }
+            None => fixed_repair_name(path),
         };
         match repair_rar5_sfx_rr(path, &rar_out) {
             Ok(true) => return Ok(()),
@@ -21469,22 +21455,29 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                     // checked out, RR block regenerated. Never
                     // report this as "intact".
                     println!(
-                        "repaired {} -> {} ({} damaged recovery-record(s) regenerated from the {}% native recovery record; data sectors verified)",
+                        "repaired {} -> {} ({} damaged recovery-record(s) regenerated; record geometry {} parity sector(s) for {} protected sector(s){}; data sectors verified)",
                         path.display(),
                         rar_out.display(),
                         outcome.dropped_records,
-                        outcome.percent
+                        outcome.parity_sectors,
+                        outcome.protected_sectors,
+                        if outcome.percent_derived {
+                            "; original percent unrecoverable, not reported"
+                        } else {
+                            ""
+                        }
                     );
                 } else {
                     println!(
-                        "repaired {} -> {} ({} damaged sector(s) in {} range(s) rebuilt from the {}% native recovery record{})",
+                        "repaired {} -> {} ({} damaged sector(s) in {} range(s) rebuilt; record geometry {} parity sector(s) for {} protected sector(s){})",
                         path.display(),
                         rar_out.display(),
                         outcome.damaged_sectors,
                         outcome.repaired_ranges,
-                        outcome.percent,
+                        outcome.parity_sectors,
+                        outcome.protected_sectors,
                         if outcome.percent_derived {
-                            "; percent derived from record geometry, original percent unrecoverable"
+                            "; original percent unrecoverable, not reported"
                         } else {
                             ""
                         }
@@ -21516,15 +21509,17 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                 println!("recovery record: all blocks intact, wrote clean copy {} -> {}",
                     path.display(), out_path.display());
             } else {
-                println!("repaired {} -> {} ({bad_blocks} corrupted block(s) rebuilt from parity)",
-                    path.display(), out_path.display());
+                println!("repaired {} -> {} ({bad_blocks} corrupted block(s) rebuilt; record geometry {} parity block(s) for {} protected block(s))",
+                    path.display(), out_path.display(), info.num_parity, info.num_blocks);
             }
             return Ok(());
         }
         println!("recovery record present but damage exceeds parity; falling back to header scan");
     }
     if !explicit_out {
-        out_path = out_path.with_extension("zip");
+        // Salvage rebuilds into a new ZIP, whatever the input
+        // format was.
+        out_path = rebuilt_repair_name(path);
     }
     // Header-encrypted with no usable recovery record and no
     // password: say so, instead of blaming header damage.
@@ -22272,18 +22267,6 @@ fn comment_cmd(path: &Path, text: Option<&str>) -> io::Result<()> {
 
 // ---- v0.5: delete / rename / update / freshen / find / cat ----
 
-/// Modifying a ZIP invalidates sign/recovery trailers; warn loudly
-/// instead of silently stripping them.
-fn warn_trailer_strip(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        if effective_zip_len(path, meta.len()) < meta.len() {
-            eprintln!("warning: modifying {} removes its signature/recovery trailer (it would no longer be valid)", path.display());
-        }
-    }
-}
-
-
-
 enum ZipKeep {
     Keep,
     Rename(String),
@@ -22551,7 +22534,34 @@ fn rewrite_zip_manual(
     rewrite_zip_manual_inner(path, decide, comment_override, append, false)
 }
 
+/// Appended-trailer matrix for ZIP edits: a recovery trailer
+/// is preserved by re-protecting the edited bytes at its
+/// percent, a signature trailer refuses the edit (it would
+/// be invalidated), and a failure at any point leaves the
+/// archive byte-identical. This wraps every manual ZIP
+/// rewrite (add/update/delete/rename/comment/lock), so no
+/// edit path strips a trailer with only a warning.
 fn rewrite_zip_manual_inner(
+    path: &Path,
+    decide: impl FnMut(&ZipCdRecord) -> ZipKeep,
+    comment_override: Option<&[u8]>,
+    append: &[&CollectEntry],
+    allow_locked: bool,
+) -> io::Result<(usize, usize)> {
+    if detect(path)? != Format::Zip {
+        return Err(bad("only ZIP archives can be modified in place"));
+    }
+    if is_volume_set(path) {
+        return Err(bad("cannot modify a volume set in place; reassemble it first"));
+    }
+    ensure_not_sfx(path, "archive modification")?;
+    let mut decide = decide;
+    staged_trailer_preserved_edit(path, "modifying the archive", |staged| {
+        rewrite_zip_manual_raw(staged, &mut decide, comment_override, append, allow_locked)
+    })
+}
+
+fn rewrite_zip_manual_raw(
     path: &Path,
     mut decide: impl FnMut(&ZipCdRecord) -> ZipKeep,
     comment_override: Option<&[u8]>,
@@ -22578,7 +22588,6 @@ fn rewrite_zip_manual_inner(
             comment_override.unwrap().len()
         )));
     }
-    warn_trailer_strip(path);
     let eocd = parse_zip_eocd(path).ok_or_else(|| bad("corrupt ZIP (no end of central directory)"))?;
     let records = zip_cd_records(path)?;
     let comment: Vec<u8> = comment_override.map(|c| c.to_vec()).unwrap_or(eocd.comment.clone());
@@ -23999,10 +24008,13 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
                 "cannot update this ZIP with a password/method change: it contains duplicate or legacy-encoded entries that would be lost",
             ));
         }
-        warn_trailer_strip(path);
-        let mut src = open_zip(path)?;
+        // Same appended-trailer matrix as the manual rewrite:
+        // recovery preserved, signature refuses, failure
+        // leaves the archive byte-identical.
+        staged_trailer_preserved_edit(path, "modifying the archive", |staged| {
+        let mut src = open_zip(staged)?;
         let comment = src.comment().to_vec();
-        let (tmp, tmp_file) = sibling_temp_file(path)?;
+        let (tmp, tmp_file) = sibling_temp_file(staged)?;
         let base_options = zip_base_options()?;
         let pw = password();
         let base_options = match pw.as_deref() {
@@ -24040,7 +24052,8 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        rename_preserving_mode(&tmp, path)?;
+        rename_preserving_mode(&tmp, staged)
+        })?;
     }
     if !stale.is_empty() {
         println!("synchronized: removed {} stale entries from {}", stale.len(), path.display());
@@ -26143,8 +26156,8 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
     }
     if percent == 0 {
         // Tri-state like protect: header-encrypted RAR5
-        // proceeds only with a password, and the decrypted
-        // temp must prove single before anything installs.
+        // proceeds only with a password proving it is a
+        // single archive, not a volume part.
         match volume_state_for_trailer(path) {
             VolumeState::Single => {}
             VolumeState::HeaderEncrypted if password().is_some() => {}
@@ -26158,76 +26171,19 @@ fn rr_cmd(path: &Path, percent: u32) -> io::Result<()> {
         // Native RAR5 RR block first (quick-open is preserved and
         // regenerated so its offsets stay true).
         let service = rar5_service::service_info(path);
-        if service.header_encrypted {
-            // Remove both forms: decrypt to a private temp,
-            // drop the native block there (comment/quick-open
-            // preserved), re-encrypt. Removing only the parity
-            // trailer left a native record inside the encrypted
-            // headers while reporting success.
-            if has_sign_trailer(path) {
-                return Err(bad(
-                    "archive carries a signature trailer; removing the recovery record would invalidate it (remove the signature first)",
-                ));
-            }
-            let comment = get_comment_bytes(path)?;
-            let (tmp, tmp_file) = sibling_temp_file(path)?;
-            let result = (|| -> io::Result<bool> {
-                let qo_present = decrypt_rar5_headers(path, tmp_file)?;
-                // The decrypted headers must prove a single
-                // archive; a volume's native record is not
-                // rr0's to remove.
-                match rar_payload_volume_state(&tmp) {
-                    PayloadVolume::Single => {}
-                    PayloadVolume::Volume => {
-                        return Err(bad(
-                            "rr0 does not support volume sets; recovery volumes handle the set",
-                        ));
-                    }
-                    _ => {
-                        return Err(bad(
-                            "rr0 cannot prove the header-encrypted archive is a single archive; refusing",
-                        ));
-                    }
-                }
-                let had_native = rar5_service::service_info(&tmp).rr_percent.is_some();
-                if let Some(bytes) = &comment {
-                    splice_rar_comment_bytes(&tmp, bytes)?;
-                }
-                rar5_service::rebuild(
-                    &tmp,
-                    &rar5_service::ServicePlan {
-                        qo: Some(qo_present),
-                        rr: Some(None),
-                        comment: None,
-                        lock: None,
-                    },
-                )?;
-                let prev_hp = env::var("RUSTAR_HP").ok();
-                env::set_var("RUSTAR_HP", "1");
-                let encrypted = encrypt_rar5_headers(&tmp);
-                match prev_hp {
-                    Some(v) => env::set_var("RUSTAR_HP", v),
-                    None => env::remove_var("RUSTAR_HP"),
-                }
-                encrypted?;
-                Ok(had_native)
-            })();
-            return match result {
-                Ok(had_native) => {
-                    let had_trailer = trailer_recovery_percent(path).is_some();
-                    rename_preserving_mode(&tmp, path)?;
-                    if had_native || had_trailer {
-                        println!("recovery record removed from {}", path.display());
-                    } else {
-                        println!("{} has no recovery record", path.display());
-                    }
-                    Ok(())
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    Err(e)
-                }
-            };
+        if service.header_encrypted && trailer_recovery_percent(path).is_none() {
+            // A native record inside the encrypted headers is
+            // a service-block edit inside the encrypted header
+            // structure, which is not implemented; decrypting
+            // the headers to edit them plain and re-encrypting
+            // is not an acceptable substitute. With a parity
+            // trailer present, the trailer removal below is
+            // reachable without touching the encrypted headers
+            // and warns that a native record, if present,
+            // remains.
+            return Err(bad(
+                "removing a native recovery record from a header-encrypted archive is not supported; the archive is unchanged",
+            ));
         }
         let mut removed_native = false;
         if service.is_rar5 && service.rr_percent.is_some() {
@@ -26324,8 +26280,7 @@ fn get_comment_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Splice raw comment bytes into a plain-header RAR5 archive,
-/// replacing any existing CMT block. Used on decrypted temps
-/// where QO is already dropped and RR is dropped on encrypt.
+/// replacing any existing CMT block.
 fn splice_rar_comment_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let headers = rar5_headers_file(path);
     let Some(end) = headers.iter().find(|h| h.htype == 5) else {
@@ -27800,10 +27755,12 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
                 "-qo quick-open information is only supported for RAR5 archives",
             ));
         }
-        if qo == "1" && service.is_rar5 && service.header_encrypted {
-            return Err(bad(
-                "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names; remove header encryption first, or use -qo- to remove quick-open",
-            ));
+        if service.is_rar5 && service.header_encrypted {
+            return Err(bad(if qo == "1" {
+                "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names"
+            } else {
+                "removing quick-open from a header-encrypted archive is not supported; the archive is unchanged"
+            }));
         }
     }
     if want_sfx && !matches!(detect(archive)?, Format::Zip | Format::Rar) {
@@ -27933,65 +27890,17 @@ fn ch_apply(
         if service.is_rar5 && service.header_encrypted {
             // Adding quick-open here would store cached plain
             // headers beside encrypted ones, leaking exactly
-            // what -hp protects: refuse clearly. Removing it
-            // decrypts to a private temp (dropping the QO
-            // block), restores the comment, and re-encrypts.
-            if qo == "1" {
-                return Err(bad(
-                    "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names; remove header encryption first, or use -qo- to remove quick-open",
-                ));
-            }
-            if has_sign_trailer(archive) {
-                return Err(bad(
-                    "archive carries a signature trailer; removing quick-open would invalidate it (remove the signature first)",
-                ));
-            }
-            let comment = get_comment_bytes(archive)?;
-            // A parity trailer (including one just written by an
-            // earlier -rr in this same ch) is dropped by the
-            // round-trip too; capture it so the requested
-            // percent survives instead of the old native one.
-            let trailer_percent = archive_rr_percent(archive);
-            let (tmp, tmp_file) = sibling_temp_file(archive)?;
-            let result = (|| -> io::Result<Option<u32>> {
-                decrypt_rar5_headers(archive, tmp_file)?;
-                let native_percent =
-                    checked_rr_percent(rar5_service::service_info(&tmp).rr_percent)?;
-                // An explicit -rr in this same ch wins; otherwise
-                // keep the stronger of native/trailer protection.
-                let requested = want_rr
-                    .as_deref()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .filter(|&p| p > 0);
-                let rr_percent = requested.or(match (native_percent, trailer_percent) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                });
-                if let Some(bytes) = &comment {
-                    splice_rar_comment_bytes(&tmp, bytes)?;
-                }
-                let prev_hp = env::var("RUSTAR_HP").ok();
-                env::set_var("RUSTAR_HP", "1");
-                let encrypted = encrypt_rar5_headers(&tmp);
-                match prev_hp {
-                    Some(v) => env::set_var("RUSTAR_HP", v),
-                    None => env::remove_var("RUSTAR_HP"),
-                }
-                encrypted?;
-                Ok(rr_percent)
-            })();
-            match result {
-                Ok(rr_percent) => {
-                    rename_preserving_mode(&tmp, archive)?;
-                    if let Some(pct) = rr_percent.filter(|&p| p > 0) {
-                        protect(archive, pct)?;
-                    }
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-            }
+            // what header encryption protects. Removing it is
+            // a service-block edit inside the encrypted header
+            // structure, which is not implemented; decrypting
+            // the headers to edit them plain and re-encrypting
+            // is not an acceptable substitute. Both refuse
+            // clearly and leave the archive untouched.
+            return Err(bad(if qo == "1" {
+                "quick-open cannot be added to a header-encrypted archive: its cached headers would be stored plain and leak the encrypted names"
+            } else {
+                "removing quick-open from a header-encrypted archive is not supported; the archive is unchanged"
+            }));
         } else {
             staged_trailer_preserved_edit(archive, "changing quick-open", |staged| {
                 rar5_service::rebuild(
@@ -28888,7 +28797,7 @@ fn rar_set_comment(path: &Path, text: &str) -> io::Result<()> {
     })
 }
 
-fn rar_set_comment_inner(path: &Path, text: &str, display: &Path) -> io::Result<()> {
+fn rar_set_comment_inner(path: &Path, text: &str, _display: &Path) -> io::Result<()> {
     let mut sig = [0u8; 8];
     if File::open(path).and_then(|mut f| f.read_exact(&mut sig)).is_ok()
         && &sig[..7] == b"Rar!\x1a\x07\x00"
@@ -28900,68 +28809,17 @@ fn rar_set_comment_inner(path: &Path, text: &str, display: &Path) -> io::Result<
     // they are regenerated over the new bytes.
     let service = rar5_service::service_info(path);
     if service.is_rar5 && service.header_encrypted {
-        // Plain CMT splice into encrypted headers would corrupt
-        // the archive and leak the comment. Decrypt headers to a
-        // private temp, set the comment there, re-encrypt.
-        // The decrypt/re-encrypt round-trip drops the native
-        // recovery block and any parity trailer. Capture the
-        // protecting percent (trailer here, native from the
-        // decrypted temp) and re-protect after the rename:
-        // setting a comment must never silently strip recovery.
-        if has_sign_trailer(path) {
-            return Err(bad(
-                "archive carries a signature trailer; setting a comment would invalidate it (remove the signature first)",
-            ));
-        }
-        let trailer_percent = archive_rr_percent(path);
-        let (tmp, tmp_file) = sibling_temp_file(path)?;
-        let result = (|| -> io::Result<Option<u32>> {
-            let qo_present = decrypt_rar5_headers(path, tmp_file)?;
-            let native_percent =
-                checked_rr_percent(rar5_service::service_info(&tmp).rr_percent)?;
-            rar_set_comment(&tmp, text)?;
-            if qo_present {
-                // Decryption dropped the QO block; regenerate it
-                // over the new bytes instead of silently losing
-                // quick-open by setting a comment.
-                rar5_service::rebuild(
-                    &tmp,
-                    &rar5_service::ServicePlan {
-                        qo: Some(true),
-                        rr: None,
-                        comment: None,
-                        lock: None,
-                    },
-                )?;
-            }
-            let prev_hp = env::var("RUSTAR_HP").ok();
-            env::set_var("RUSTAR_HP", "1");
-            let encrypted = encrypt_rar5_headers(&tmp);
-            match prev_hp {
-                Some(v) => env::set_var("RUSTAR_HP", v),
-                None => env::remove_var("RUSTAR_HP"),
-            }
-            encrypted?;
-            // Both forms may protect the archive at different
-            // percents; keep the stronger protection.
-            Ok(match (native_percent, trailer_percent) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            })
-        })();
-        return match result {
-            Ok(rr_percent) => {
-                rename_preserving_mode(&tmp, path)?;
-                if let Some(pct) = rr_percent {
-                    protect_as(path, pct, display)?;
-                }
-                Ok(())
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e)
-            }
-        };
+        // Service-block edits inside the encrypted header
+        // structure are not implemented, and decrypting the
+        // headers to edit them plain and re-encrypting is not
+        // an acceptable substitute: it rewrites every header
+        // and drops native service state. Refuse clearly and
+        // leave the archive untouched. A comment can be set
+        // when the archive is created, before header
+        // encryption is applied.
+        return Err(bad(
+            "setting a comment on a header-encrypted archive is not supported; the archive is unchanged (set the comment at creation time)",
+        ));
     } else if service.is_rar5
         && (service.qo_present || service.qo_hybrid || service.rr_percent.is_some())
     {
@@ -29127,6 +28985,14 @@ fn rar_set_locked(path: &Path, lock: bool, display: &Path) -> io::Result<()> {
     }
     if !data.starts_with(b"Rar!\x1a\x07\x01\x00") {
         return Err(bad("not a RAR archive"));
+    }
+    if rar5_service::service_info(path).header_encrypted {
+        // The lock bit sits in the encrypted main header;
+        // toggling it inside the encrypted structure is not
+        // implemented.
+        return Err(bad(
+            "locking or unlocking a header-encrypted archive is not supported; the archive is unchanged",
+        ));
     }
     let already = rar_is_locked(path);
     if lock == already {
@@ -29308,7 +29174,8 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-/// s-: remove the SFX stub, leaving the plain ZIP or RAR archive.
+/// s-: copy the plain ZIP or RAR payload out of an SFX
+/// archive, leaving the SFX original untouched.
 fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
     if is_volume_set(path) {
         return Err(bad("s- conversion does not support volumes"));
@@ -29370,8 +29237,8 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
         return Err(bad("SFX extraction failed verification; source kept"));
     }
     rename_preserving_mode(&tmp, &out)?;
-    fs::remove_file(path)?;
-    println!("converted {} -> {}", path.display(), out.display());
+    // Copy-out only: the SFX original is left untouched.
+    println!("converted {} -> {} (original kept)", path.display(), out.display());
     Ok(out)
 }
 
@@ -31133,6 +31000,72 @@ fn rv_cmd(path: &Path, count: u32) -> io::Result<()> {
     }
 }
 
+/// Rename damaged volumes aside to `<name>.bad` before
+/// recovery-volume reconstruction, so the damaged bytes are
+/// preserved and never overwritten by the rebuilt volume.
+/// An existing `.bad` file is never replaced: reconstruction
+/// refuses until it is moved away. Returns
+/// (original, .bad) pairs for rollback.
+pub fn rename_damaged_volumes_bad(
+    damaged: &[PathBuf],
+) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for path in damaged {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let bad_path = path.with_file_name(format!("{name}.bad"));
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
+            _ => {
+                rollback_damaged_volumes_bad(&pairs);
+                return Err(bad(&format!(
+                    "damaged volume {} is not a regular file; refusing to rename it aside",
+                    path.display()
+                )));
+            }
+        }
+        if fs::symlink_metadata(&bad_path).is_ok() {
+            rollback_damaged_volumes_bad(&pairs);
+            return Err(bad(&format!(
+                "{} already exists; move it away before reconstruction so the damaged volume can be renamed aside",
+                bad_path.display()
+            )));
+        }
+        pairs.push((path.clone(), bad_path));
+    }
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (path, bad_path) in pairs {
+        if let Err(e) = fs::rename(&path, &bad_path) {
+            rollback_damaged_volumes_bad(&done);
+            return Err(bad(&format!(
+                "cannot rename damaged volume {} to {} ({e})",
+                path.display(),
+                bad_path.display()
+            )));
+        }
+        println!(
+            "damaged volume renamed {} -> {}",
+            path.display(),
+            bad_path.display()
+        );
+        done.push((path, bad_path));
+    }
+    Ok(done)
+}
+
+/// Best-effort undo of `rename_damaged_volumes_bad` after a
+/// failed reconstruction: a `.bad` file returns to its
+/// original name only while that name is still absent, so a
+/// rebuilt volume already installed is never displaced.
+pub fn rollback_damaged_volumes_bad(pairs: &[(PathBuf, PathBuf)]) {
+    for (path, bad_path) in pairs.iter().rev() {
+        if fs::symlink_metadata(path).is_err()
+            && fs::symlink_metadata(bad_path).is_ok()
+        {
+            let _ = fs::rename(bad_path, path);
+        }
+    }
+}
+
 fn rc_cmd(path: &Path) -> io::Result<()> {
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let file_name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -31226,27 +31159,54 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
     }
     if revs.is_empty() {
         // No recovery volumes: a recovery record can repair
-        // damaged blocks in place, but cannot rebuild a missing
-        // volume. Native RAR5 RR first, then the trailer form.
+        // damaged blocks, but cannot rebuild a missing volume.
+        // Native RAR5 RR first, then the trailer form. Repair
+        // output is fixed.<name>; the input is never
+        // overwritten, and a fully verified record writes
+        // nothing at all.
         if path.is_file() && rar5_service::has_native_rr(path) {
+            let out = fixed_repair_name(path);
             let (tmp, tmp_file) = sibling_temp_file(path)?;
             drop(tmp_file);
             let _ = fs::remove_file(&tmp);
             match rar5_service::repair_rr(path, &tmp) {
                 Ok(Some(outcome)) => {
-                    if let Err(e) = rename_preserving_mode(&tmp, path) {
+                    let verified_intact = outcome.repaired_ranges == 0
+                        && outcome.damaged_sectors == 0
+                        && outcome.dropped_records == 0
+                        && outcome.unverified_ranges == 0;
+                    if verified_intact {
+                        let _ = fs::remove_file(&tmp);
+                        println!(
+                            "{}: recovery record verified intact ({} parity sector(s) for {} protected sector(s)), no missing volumes",
+                            path.display(),
+                            outcome.parity_sectors,
+                            outcome.protected_sectors
+                        );
+                        return Ok(());
+                    }
+                    if let Err(e) = check_create_target(&out) {
                         let _ = fs::remove_file(&tmp);
                         return Err(e);
                     }
-                    if outcome.repaired_ranges == 0 {
-                        println!("{}: recovery record intact, no missing volumes", path.display());
-                    } else {
-                        println!(
-                            "{}: rebuilt {} damaged sector(s) from the native recovery record",
-                            path.display(),
-                            outcome.damaged_sectors
-                        );
+                    if let Err(e) = rename_preserving_mode(&tmp, &out) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
                     }
+                    println!(
+                        "{}: rebuilt {} damaged sector(s) and {} damaged recovery-record piece(s) into {} (record geometry {} parity sector(s) for {} protected sector(s){})",
+                        path.display(),
+                        outcome.damaged_sectors,
+                        outcome.dropped_records,
+                        out.display(),
+                        outcome.parity_sectors,
+                        outcome.protected_sectors,
+                        if outcome.percent_derived {
+                            "; original percent unrecoverable, not reported"
+                        } else {
+                            ""
+                        }
+                    );
                     return Ok(());
                 }
                 Ok(None) => {}
@@ -31256,19 +31216,38 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         if path.is_file() {
             let file_len = fs::metadata(path)?.len();
             let effective_len = sign_orig_len_at(path, file_len).unwrap_or(file_len);
-            if recovery_info_at(path, effective_len).is_some() {
+            if let Some(info) = recovery_info_at(path, effective_len) {
+                let out = fixed_repair_name(path);
                 return match recovery_reconstruct_stream(path, effective_len, path)? {
                     Some((tmp, bad_blocks)) => {
-                        // Atomic in-place replace via sibling temp.
-                        if let Err(e) = rename_preserving_mode(&tmp, path) {
+                        if bad_blocks == 0 {
+                            // Trailer CRC and every block CRC
+                            // verified: leave the archive, and
+                            // its recovery trailer, untouched.
+                            let _ = fs::remove_file(&tmp);
+                            println!(
+                                "{}: recovery record verified intact ({} parity block(s) for {} protected block(s)), no missing volumes",
+                                path.display(),
+                                info.num_parity,
+                                info.num_blocks
+                            );
+                            return Ok(());
+                        }
+                        if let Err(e) = check_create_target(&out) {
                             let _ = fs::remove_file(&tmp);
                             return Err(e);
                         }
-                        if bad_blocks == 0 {
-                            println!("{}: recovery record intact, no missing volumes", path.display());
-                        } else {
-                            println!("{}: rebuilt {bad_blocks} damaged block(s) from the recovery record", path.display());
+                        if let Err(e) = rename_preserving_mode(&tmp, &out) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(e);
                         }
+                        println!(
+                            "{}: rebuilt {bad_blocks} damaged block(s) into {} (record geometry {} parity block(s) for {} protected block(s))",
+                            path.display(),
+                            out.display(),
+                            info.num_parity,
+                            info.num_blocks
+                        );
                         Ok(())
                     }
                     None => Err(bad(&format!(
@@ -31468,11 +31447,25 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         .iter()
         .map(|rev| File::open(&rev.parity_path))
         .collect::<io::Result<Vec<_>>>()?;
+    // Damaged volumes move aside to <name>.bad before any
+    // reconstruction writes; a failure below rolls them back
+    // to their original names.
+    let bad_pairs = rename_damaged_volumes_bad(
+        &damaged.iter().map(|&i| dir.join(&names[i])).collect::<Vec<_>>(),
+    )?;
     let mut out_temps: Vec<(PathBuf, File, PathBuf)> = Vec::new();
     for &vol_idx in &missing {
         let out = dir.join(&names[vol_idx]);
-        let (tmp, f) = sibling_temp_file(&out)?;
-        out_temps.push((tmp, f, out));
+        match sibling_temp_file(&out) {
+            Ok((tmp, f)) => out_temps.push((tmp, f, out)),
+            Err(e) => {
+                for (tmp, _, _) in &out_temps {
+                    let _ = fs::remove_file(tmp);
+                }
+                rollback_damaged_volumes_bad(&bad_pairs);
+                return Err(e);
+            }
+        }
     }
     let rc_result = (|| -> io::Result<()> {
         let mut chunk = vec![0u8; 256 * 1024];
@@ -31525,12 +31518,12 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         for (tmp, _, _) in &out_temps {
             let _ = fs::remove_file(tmp);
         }
+        rollback_damaged_volumes_bad(&bad_pairs);
         return Err(e);
     }
     // Verify every rebuilt volume against its recorded size/CRC
-    // before replacing anything: parity from a mismatched or
-    // corrupt recovery set must never overwrite a damaged volume
-    // with wrong bytes.
+    // before installing anything: parity from a mismatched or
+    // corrupt recovery set must never install wrong bytes.
     for (k, (tmp, _, _)) in out_temps.iter().enumerate() {
         let vol_idx = missing[k];
         let ok = fs::metadata(tmp).map(|md| md.len() == sizes[vol_idx]).unwrap_or(false)
@@ -31541,6 +31534,7 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
             for (t, _, _) in &out_temps {
                 let _ = fs::remove_file(t);
             }
+            rollback_damaged_volumes_bad(&bad_pairs);
             return Err(bad(&format!(
                 "reconstructed volume {} failed verification; recovery volumes may be corrupt",
                 names[vol_idx]
@@ -31548,32 +31542,27 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
         }
     }
     // A volume that appeared while rebuilding is not ours to
-    // overwrite; a damaged volume swapped for a symlink or a
-    // directory is refused the same way.
-    for (k, &vol_idx) in missing.iter().enumerate() {
+    // overwrite. Damaged volumes were renamed to .bad before
+    // reconstruction, so every target must still be absent.
+    for (k, _vol_idx) in missing.iter().enumerate() {
         let out = &out_temps[k].2;
         let appeared = match fs::symlink_metadata(out) {
-            Ok(m) => {
-                !damaged.contains(&vol_idx)
-                    || m.file_type().is_symlink()
-                    || !m.is_file()
-            }
+            Ok(_) => true,
             Err(e) => e.kind() != io::ErrorKind::NotFound,
         };
         if appeared {
             for (tmp, _, _) in &out_temps {
                 let _ = fs::remove_file(tmp);
             }
+            rollback_damaged_volumes_bad(&bad_pairs);
             return Err(bad(&format!(
                 "{} appeared or changed during reconstruction; refusing to overwrite",
                 out.display()
             )));
         }
     }
-    // Install the rebuilt set all-or-nothing. Sequential
-    // renames left a half-rebuilt set on a later failure, and
-    // removing a damaged volume before its rename widened
-    // its mode/ACL to the new-file default.
+    // Install the rebuilt set all-or-nothing; sequential
+    // renames left a half-rebuilt set on a later failure.
     let staged: Vec<(PathBuf, PathBuf)> = out_temps
         .into_iter()
         .map(|(tmp, f, out)| {
@@ -31581,7 +31570,10 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
             (tmp, out)
         })
         .collect();
-    install_staged_set(&staged)?;
+    if let Err(e) = install_staged_set(&staged) {
+        rollback_damaged_volumes_bad(&bad_pairs);
+        return Err(e);
+    }
     for (k, (_, out)) in staged.iter().enumerate() {
         if damaged.contains(&missing[k]) {
             println!("reconstructed damaged volume {}", out.display());
@@ -33414,30 +33406,22 @@ mod tests {
         let mut archive = archive;
         let entry = archive.next_entry().unwrap().unwrap();
         assert_eq!(entry.dictionary_size, 8u64 << 30);
-        // Comment on a header-encrypted archive: decrypt, set,
-        // re-encrypt; comment must not leak in plain bytes and
-        // must read back with the password.
+        // Comment edit on a header-encrypted archive refuses
+        // clearly instead of decrypting the headers, editing
+        // them plain, and re-encrypting; the archive stays
+        // byte-identical and readable.
         set_password(Some("hp-comment-pw".to_string()));
         env::set_var("RUSTAR_HP", "1");
         let hp = dir.join("hp.rar");
         create_archive(&hp, &input).unwrap();
         env::remove_var("RUSTAR_HP");
         assert!(rar5_service::service_info(&hp).header_encrypted);
-        rar_set_comment(&hp, "secret comment text").unwrap();
-        assert!(rar5_service::service_info(&hp).header_encrypted);
-        let raw = fs::read(&hp).unwrap();
-        assert!(
-            !raw.windows(6).any(|w| w == b"secret"),
-            "comment leaked into header-encrypted archive bytes"
-        );
-        assert_eq!(rar_get_comment(&hp).unwrap().as_deref(), Some("secret comment text"));
+        let before = fs::read(&hp).unwrap();
+        let err = rar_set_comment(&hp, "secret comment text").unwrap_err();
+        assert!(err.to_string().contains("header-encrypted"), "{err}");
+        assert_eq!(fs::read(&hp).unwrap(), before);
         let infos = list_entry_infos(&hp).unwrap();
         assert_eq!(infos.len(), 1);
-        // Wrong password refuses and leaves the archive untouched.
-        let before = fs::read(&hp).unwrap();
-        set_password(Some("wrong".to_string()));
-        assert!(rar_set_comment(&hp, "nope").is_err());
-        assert_eq!(fs::read(&hp).unwrap(), before);
         set_password(None);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -33464,10 +33448,16 @@ mod tests {
         rc_cmd(&dir.join("vol.zip.001")).unwrap();
         assert_eq!(fs::read(dir.join("vol.zip.002")).unwrap(), parts[1]);
         assert_eq!(fs::read(dir.join("vol.zip.003")).unwrap(), parts[2]);
-        // Truncated part also rebuilds.
+        // The damaged volume was renamed aside, not overwritten.
+        assert_eq!(fs::read(dir.join("vol.zip.002.bad")).unwrap(), bad2);
+        // Truncated part also rebuilds, likewise renamed aside.
         fs::write(dir.join("vol.zip.001"), &parts[0][..100]).unwrap();
         rc_cmd(&dir.join("vol.zip.002")).unwrap();
         assert_eq!(fs::read(dir.join("vol.zip.001")).unwrap(), parts[0]);
+        assert_eq!(
+            fs::read(dir.join("vol.zip.001.bad")).unwrap(),
+            parts[0][..100]
+        );
         // More missing than recovery volumes: clear error, no
         // partial replacement.
         fs::remove_file(dir.join("vol.zip.001")).unwrap();
@@ -33475,6 +33465,63 @@ mod tests {
         fs::remove_file(dir.join("vol.zip.003")).unwrap();
         assert!(rc_cmd(&dir.join("vol.zip.001")).is_err());
         assert!(!dir.join("vol.zip.001").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_shape_trailer_matrix_naming_and_sfx_strip() {
+        let dir = unique_temp_dir("rustrar-recovery-shape-test").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 4000]).unwrap();
+        fs::write(&b, vec![b'B'; 4000]).unwrap();
+        let inputs = vec![
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ];
+        // ZIP edit with a recovery trailer: preserved by
+        // re-protecting the edited bytes at the same percent.
+        let zip = dir.join("keep.zip");
+        create_archive(&zip, &inputs).unwrap();
+        protect(&zip, 10).unwrap();
+        assert_eq!(trailer_recovery_percent(&zip), Some(10));
+        delete_entries(&zip, &["b.txt".to_string()]).unwrap();
+        assert_eq!(trailer_recovery_percent(&zip), Some(10));
+        assert_eq!(list_entry_infos(&zip).unwrap().len(), 1);
+        // ZIP edit with a signature trailer: refused, untouched.
+        let signed = dir.join("signed.zip");
+        create_archive(&signed, &inputs).unwrap();
+        set_password(Some("sign-pw".to_string()));
+        sign_archive(&signed).unwrap();
+        set_password(None);
+        let before = fs::read(&signed).unwrap();
+        assert!(delete_entries(&signed, &["b.txt".to_string()]).is_err());
+        assert_eq!(fs::read(&signed).unwrap(), before);
+        // Repair naming: exact reconstruction is fixed.<name>,
+        // salvage is rebuilt.<stem>.zip, input never overwritten.
+        let mut damaged = fs::read(&zip).unwrap();
+        damaged[40] ^= 0xff;
+        fs::write(&zip, &damaged).unwrap();
+        repair(&zip, None).unwrap();
+        assert!(dir.join("fixed.keep.zip").is_file());
+        assert_eq!(fs::read(&zip).unwrap(), damaged);
+        let broken = dir.join("broken.zip");
+        create_archive(&broken, &inputs).unwrap();
+        let mut bytes = fs::read(&broken).unwrap();
+        let eocd = bytes.len() - 22;
+        bytes[eocd..eocd + 4].copy_from_slice(b"XXXX");
+        fs::write(&broken, &bytes).unwrap();
+        repair(&broken, None).unwrap();
+        assert!(dir.join("rebuilt.broken.zip").is_file());
+        assert_eq!(fs::read(&broken).unwrap(), bytes);
+        // s- copies the payload out and keeps the SFX original.
+        let plain = dir.join("plain.zip");
+        create_archive(&plain, &inputs).unwrap();
+        let exe = convert_to_sfx(&plain).unwrap();
+        let exe_bytes = fs::read(&exe).unwrap();
+        let out = convert_from_sfx(&exe).unwrap();
+        assert!(out.is_file());
+        assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -36671,7 +36718,7 @@ mod tests {
     }
 
     #[test]
-    fn hp_quick_open_add_refused_remove_works() {
+    fn hp_quick_open_add_and_remove_refused() {
         let dir = env::temp_dir().join(format!("rustrar-hpqo-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
         let src = dir.join("f.txt");
@@ -36688,11 +36735,15 @@ mod tests {
         let err = ch_cmd(&["ch".into(), arc.to_string_lossy().into_owned()]).unwrap_err();
         env::remove_var("RUSTAR_QO");
         assert!(err.to_string().contains("leak"), "{err}");
-        // Removing quick-open works with the password and the
-        // archive stays header-encrypted and readable.
+        // Removing quick-open also refuses clearly instead of
+        // a decrypt/edit/re-encrypt round-trip; the archive
+        // stays byte-identical, header-encrypted and readable.
+        let before = fs::read(&arc).unwrap();
         env::set_var("RUSTAR_QO", "0");
-        ch_cmd(&["ch".into(), arc.to_string_lossy().into_owned()]).unwrap();
+        let err = ch_cmd(&["ch".into(), arc.to_string_lossy().into_owned()]).unwrap_err();
         env::remove_var("RUSTAR_QO");
+        assert!(err.to_string().contains("header-encrypted"), "{err}");
+        assert_eq!(fs::read(&arc).unwrap(), before);
         assert!(rar5_service::service_info(&arc).header_encrypted);
         test(&arc).unwrap();
         set_password(None);

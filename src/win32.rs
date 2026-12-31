@@ -13786,13 +13786,23 @@ fn repair_dialog(app: *mut App) {
             None => open_file_dialog((*app).hwnd, "Repair archive", ARCHIVE_FILTER, None),
         };
         let Some(src) = src else { return };
+        // Exact reconstruction defaults to fixed.<name>;
+        // salvage into a new ZIP defaults to rebuilt.<stem>.zip.
         let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+        let name = src.file_name().unwrap_or_default().to_string_lossy();
+        let is_rar =
+            name.to_lowercase().ends_with(".rar") || name.to_lowercase().ends_with(".exe");
+        let default_out = if is_rar {
+            format!("fixed.{name}")
+        } else {
+            format!("rebuilt.{stem}.zip")
+        };
         let Some(out) = save_file_dialog(
             (*app).hwnd,
             "Repair archive",
             SAVE_ARCHIVE_FILTER,
-            &format!("rebuilt.{stem}.zip"),
-            "zip",
+            &default_out,
+            if is_rar { "rar" } else { "zip" },
         ) else {
             return;
         };
