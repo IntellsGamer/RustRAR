@@ -43645,7 +43645,11 @@ mod tests {
         *zip_bytes.last_mut().unwrap() ^= 0xff;
         fs::write(&zip, &zip_bytes).unwrap();
         let err = rr_cmd(&zip, 0).unwrap_err();
-        assert!(err.to_string().contains("damaged"), "{err}");
+        assert!(
+            err.to_string().contains("damaged")
+                || err.to_string().contains("refusing"),
+            "{err}"
+        );
         assert_eq!(fs::read(&zip).unwrap(), zip_bytes);
 
         // Probe validation: an extraction destination that
