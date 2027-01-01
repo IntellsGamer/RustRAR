@@ -429,6 +429,11 @@ const INI_FILE_ARG_PREFIX: &str = "--rustrar-ini-file=";
 const INI_SWITCH_ARG_PREFIX: &str = "--rustrar-ini-switch=";
 const ENV_CONFIG_ARG_PREFIX: &str = "--rustrar-env-config=";
 const ENV_VAULT_ARG_PREFIX: &str = "--rustrar-env-vault=";
+/// One ambient operation variable, as `KEY=value`, carried
+/// the same way. Only keys from the operation and settings
+/// tables are accepted back, so the prefix cannot be used
+/// to set an unrelated variable in the elevated copy.
+const ENV_OP_ARG_PREFIX: &str = "--rustrar-env-op=";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum IniRef {
@@ -589,6 +594,70 @@ fn external_env_keys() -> Vec<&'static str> {
     keys
 }
 
+/// The one lock for process-environment mutation. Operation
+/// workers hold it for the whole operation (their options
+/// live in the environment), and every other path that
+/// removes or restores variables around a launch takes the
+/// same lock, so a scrub on one thread can never clear a
+/// running worker's options or restore a stale snapshot
+/// over the values it set since. Reentrant per thread: an
+/// operation that launches a helper itself already holds
+/// the lock and must not wait on itself.
+static ENV_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    static ENV_LOCK_DEPTH: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static ENV_LOCK_HELD: std::cell::RefCell<
+        Option<std::sync::MutexGuard<'static, ()>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct EnvLockGuard {
+    _private: (),
+}
+
+pub(crate) fn env_lock() -> EnvLockGuard {
+    if ENV_LOCK_DEPTH.with(|d| d.get()) == 0 {
+        let guard = ENV_MUTATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ENV_LOCK_HELD.with(|held| *held.borrow_mut() = Some(guard));
+    }
+    ENV_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+    EnvLockGuard { _private: () }
+}
+
+/// Non-blocking form, for paths that must not freeze the
+/// interface behind a running operation: the caller fails
+/// closed instead of mutating the environment unlocked.
+pub(crate) fn env_try_lock() -> Option<EnvLockGuard> {
+    if ENV_LOCK_DEPTH.with(|d| d.get()) == 0 {
+        let guard = match ENV_MUTATION_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        ENV_LOCK_HELD.with(|held| *held.borrow_mut() = Some(guard));
+    }
+    ENV_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+    Some(EnvLockGuard { _private: () })
+}
+
+impl Drop for EnvLockGuard {
+    fn drop(&mut self) {
+        let depth = ENV_LOCK_DEPTH.with(|d| {
+            let depth = d.get().saturating_sub(1);
+            d.set(depth);
+            depth
+        });
+        if depth == 0 {
+            ENV_LOCK_HELD.with(|held| {
+                let _ = held.borrow_mut().take();
+            });
+        }
+    }
+}
+
 /// Run `work` with every variable this program uses for
 /// itself removed from this process's environment, for
 /// launches that inherit the environment implicitly and
@@ -598,8 +667,16 @@ fn external_env_keys() -> Vec<&'static str> {
 /// config/vault locations. Everything except credential
 /// variables is restored afterwards; RARINISWITCHES is
 /// configuration the process still needs, while a
-/// password variable removed here stays removed.
-pub(crate) fn with_credential_env_scrubbed<T>(work: impl FnOnce() -> T) -> T {
+/// password variable removed here stays removed. Returns
+/// None without running `work` when another thread's
+/// operation holds the environment: scrubbing under it
+/// would clear its options mid-run and restoring would
+/// overwrite the values it set since, so the launch is
+/// refused instead of racing the worker.
+pub(crate) fn with_credential_env_scrubbed<T>(
+    work: impl FnOnce() -> T,
+) -> Option<T> {
+    let _lock = env_try_lock()?;
     let keys = external_env_keys();
     let saved: Vec<(&str, Option<std::ffi::OsString>)> =
         keys.iter().map(|k| (*k, env::var_os(k))).collect();
@@ -618,9 +695,55 @@ pub(crate) fn with_credential_env_scrubbed<T>(work: impl FnOnce() -> T) -> T {
         }
     }
     match result {
-        Ok(value) => value,
+        Ok(value) => Some(value),
         Err(payload) => std::panic::resume_unwind(payload),
     }
+}
+
+/// Ambient operation variables: the operation and settings
+/// keys present in the environment at startup, before
+/// switch parsing or a dialog guard rewrites them. A
+/// command-line operation reads them as defaults under its
+/// switches, so an elevated relaunch, which inherits none
+/// of them, carries this snapshot by reference instead of
+/// silently running with different defaults. Captured
+/// once; later environment writes are operation state, not
+/// ambient configuration, and never enter the snapshot.
+/// The second field records a non-UTF-8 value, which
+/// cannot travel in a command line without mangling.
+static AMBIENT_OP_ENV: std::sync::OnceLock<(Vec<(String, String)>, bool)> =
+    std::sync::OnceLock::new();
+
+fn ambient_op_env_keys() -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = CANONICAL_OP_ENV.to_vec();
+    for (_, env_key) in SETTINGS_ENV_PROJECTION {
+        if !keys.contains(env_key) {
+            keys.push(env_key);
+        }
+    }
+    keys
+}
+
+fn capture_ambient_op_env() {
+    let _ = AMBIENT_OP_ENV.get_or_init(|| {
+        let mut pairs = Vec::new();
+        let mut uncarryable = false;
+        for key in ambient_op_env_keys() {
+            if let Some(value) = env::var_os(key) {
+                match value.to_str() {
+                    Some(text) => {
+                        pairs.push((key.to_string(), text.to_string()))
+                    }
+                    None => uncarryable = true,
+                }
+            }
+        }
+        (pairs, uncarryable)
+    });
+}
+
+fn ambient_op_env() -> (Vec<(String, String)>, bool) {
+    AMBIENT_OP_ENV.get().cloned().unwrap_or_default()
 }
 
 /// Ini references carried by an elevated relaunch, recorded
@@ -668,6 +791,21 @@ pub(crate) fn strip_elevation_prefix(
             carried_env.push(("RUSTAR_CONFIG", path.to_string()));
         } else if let Some(path) = first.strip_prefix(ENV_VAULT_ARG_PREFIX) {
             carried_env.push(("RUSTAR_VAULT", path.to_string()));
+        } else if let Some(pair) = first.strip_prefix(ENV_OP_ARG_PREFIX) {
+            // `KEY=value` with a key from the operation or
+            // settings tables only; anything else is not a
+            // carried reference and stays an argument, where
+            // the switch parser refuses it.
+            let Some((key, value)) = pair.split_once('=') else {
+                break;
+            };
+            let Some(key) = ambient_op_env_keys()
+                .into_iter()
+                .find(|known| *known == key)
+            else {
+                break;
+            };
+            carried_env.push((key, value.to_string()));
         } else {
             break;
         }
@@ -678,16 +816,22 @@ pub(crate) fn strip_elevation_prefix(
 
 /// Startup form: strip the prefix, record the carried ini
 /// set for the life of the process, and restore the carried
-/// config / vault locations into the environment (the
-/// elevated process did not inherit them).
+/// config / vault locations and ambient operation variables
+/// into the environment (the elevated process did not
+/// inherit them). An empty ambient value is restored as
+/// empty: present-but-empty and absent read differently.
 pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
     match strip_elevation_prefix(args) {
         Some((refs, carried_env)) => {
             let _ = CARRIED_INI.set(refs);
+            let _lock = env_lock();
             for (key, value) in carried_env {
-                if !value.is_empty() {
-                    env::set_var(key, value);
+                if value.is_empty()
+                    && matches!(key, "RUSTAR_CONFIG" | "RUSTAR_VAULT")
+                {
+                    continue;
                 }
+                env::set_var(key, value);
             }
             true
         }
@@ -1108,7 +1252,9 @@ fn elevation_applies(args: &[String]) -> bool {
 }
 
 fn quote_windows_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+    // Any whitespace delimits on a Windows command line,
+    // including the line breaks in a carried list value.
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\r', '"']) {
         return arg.to_string();
     }
     let mut out = String::from("\"");
@@ -1718,6 +1864,10 @@ struct ElevationEnv {
     saved_password: bool,
     new_master_password: bool,
     store_password: bool,
+    /// Ambient operation variables captured at startup, and
+    /// whether one of them cannot travel (non-UTF-8).
+    ambient: Vec<(String, String)>,
+    ambient_uncarryable: bool,
 }
 
 fn elevation_env() -> ElevationEnv {
@@ -1749,6 +1899,7 @@ fn elevation_env() -> ElevationEnv {
     };
     let (config, config_uncarryable) = location(config_path());
     let (vault, vault_uncarryable) = location(vault_path());
+    let (ambient, ambient_uncarryable) = ambient_op_env();
     ElevationEnv {
         config,
         vault,
@@ -1758,6 +1909,8 @@ fn elevation_env() -> ElevationEnv {
         saved_password: credential("RUSTAR_SAVED_PASSWORD"),
         new_master_password: credential("RUSTAR_NEW_MASTER_PASSWORD"),
         store_password: password().is_some(),
+        ambient,
+        ambient_uncarryable,
     }
 }
 
@@ -1766,8 +1919,12 @@ fn elevation_env() -> ElevationEnv {
 /// dialog or bare-archive relaunch is not refused for a
 /// store password: no operation runs there until the user
 /// acts in the elevated window, where the empty password
-/// field is visible. An operation that executes on launch
-/// (a CLI write command, an immediate shell action) is.
+/// field is visible. An environment password has no such
+/// visible field, so dropping it would silently change
+/// the operation the dialog then runs; it refuses even
+/// for a dialog. An operation that executes on launch
+/// (a CLI write command, an immediate shell action)
+/// refuses for either.
 fn elevation_credential_refusal(
     args: &[String],
     ini: &IniSources,
@@ -1855,7 +2012,31 @@ fn elevation_credential_refusal(
     // An SFX stub run has no command token but executes on
     // launch, so it is not a dialog relaunch.
     let sfx_stub = SFX_STUB_RAN.load(std::sync::atomic::Ordering::Relaxed);
-    if (dialog && !sfx_stub) || saved_name {
+    if saved_name {
+        // The saved password itself is re-read from the
+        // vault in the elevated copy; with no master
+        // password in the environment it prompts there.
+        return None;
+    }
+    if dialog && !sfx_stub {
+        // A dialog that will run an archive operation
+        // still refuses an environment password (above);
+        // config/profile editing and read-only commands
+        // never consume one.
+        let archive_dialog = matches!(
+            cmd.as_str(),
+            "" | "gui-add" | "gui-extract" | "gui-convert" | "gui-test"
+        ) || cmd.contains(['/', '\\'])
+            || is_drive_path(&cmd);
+        if archive_dialog
+            && carried.env_password
+            && !carried.store_password
+        {
+            return Some(
+                "the password from RUSTAR_PASSWORD cannot be carried into an elevated relaunch without exposing it, and dropping it would run the operation without that password; re-run elevated"
+                    .to_string(),
+            );
+        }
         return None;
     }
     if carried.env_password {
@@ -1953,6 +2134,59 @@ fn elevation_params_with_ini(
             "{ENV_VAULT_ARG_PREFIX}{}",
             unc_rewrite_checked(vault)?
         ));
+    }
+    // Ambient operation variables travel for a command
+    // that executes on launch: they are the defaults under
+    // its switches, and the elevated copy inherits none of
+    // them. A dialog or bare-archive relaunch does not
+    // carry them: the window re-derives its operation
+    // state from the settings file, and a dialog guard
+    // clears the ambient set before any operation runs.
+    let sfx_stub = SFX_STUB_RAN.load(std::sync::atomic::Ordering::Relaxed);
+    let carry_ambient = sfx_stub
+        || (!cmd.is_empty()
+            && !cmd.starts_with("gui-")
+            && !matches!(cmd.as_str(), "config" | "profile" | "passwords")
+            && !cmd.contains(['/', '\\'])
+            && !is_drive_path(&cmd)
+            && elevation_applies(args));
+    if carry_ambient {
+        if carried.ambient_uncarryable {
+            return Err(
+                "an ambient operation variable cannot be carried into an elevated relaunch without mangling it; re-run elevated"
+                    .to_string(),
+            );
+        }
+        for (key, value) in &carried.ambient {
+            // A mapped-drive path in the value (a work
+            // folder, a log file, a pattern list) rewrites
+            // like a path argument; other values travel
+            // verbatim, empty included.
+            let mut lines = Vec::new();
+            for line in value.split('\n') {
+                if is_drive_path(line) {
+                    lines.push(unc_rewrite_checked(line)?);
+                } else {
+                    lines.push(line.to_string());
+                }
+            }
+            out.push(format!(
+                "{ENV_OP_ARG_PREFIX}{key}={}",
+                lines.join("\n")
+            ));
+        }
+        // The whole parameter string must fit a Windows
+        // command line; refuse here, before the prompt,
+        // instead of failing the launch opaquely.
+        let total: usize =
+            out.iter().map(|a| a.len() + 3).sum::<usize>()
+                + args.iter().map(|a| a.len() + 3).sum::<usize>();
+        if total > 30_000 {
+            return Err(
+                "the ambient operation environment is too large to carry into an elevated relaunch; re-run elevated"
+                    .to_string(),
+            );
+        }
     }
     for (index, ini_ref) in ini.refs.iter().enumerate() {
         match ini_ref {
@@ -2171,24 +2405,19 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
             icon_or_monitor: std::ptr::null_mut(),
             process: std::ptr::null_mut(),
         };
-        // The elevated copy is this same executable repeating
-        // the operation, so stored credentials are supplied
-        // through its environment for the launch only and
-        // removed again immediately after; they never enter
-        // the command line.
-        let credential_pairs = passwords::credential_env_pairs();
-        for (key, value) in &credential_pairs {
-            env::set_var(key, value);
-        }
+        // No credential is supplied through the environment
+        // for the launch: an elevated process does not
+        // inherit this process's environment, so a value
+        // set here would not reach it, and while set it
+        // would be visible to every concurrent child launch
+        // and worker. An operation that needs a credential
+        // refused earlier, before the prompt.
         let launched = unsafe { ShellExecuteExW(&mut info) };
         let launch_error = if launched == 0 {
             unsafe { GetLastError() }
         } else {
             0
         };
-        for (key, _) in &credential_pairs {
-            env::remove_var(key);
-        }
         if launched == 0 {
             return Err(elevation_launch_error(launch_error));
         }
@@ -2946,12 +3175,18 @@ fn main() -> ExitCode {
     // prompt on its own.
     env::remove_var("RUSTAR_ELEVATED_RETRY");
     // Credential carriers move into memory before any child
-    // process can inherit them; relaunching this executable
-    // re-supplies them explicitly (see credential_env_pairs).
+    // process can inherit them. They are never re-supplied
+    // to a relaunched copy through the environment: an
+    // operation that needs one refuses elevation instead.
     passwords::scrub_credential_env();
     if take_elevation_guard(&mut args) {
         env::set_var("RUSTAR_ELEVATED_RETRY", "1");
     }
+    // Ambient operation variables, captured before switch
+    // parsing or a dialog guard rewrites them (and after an
+    // elevated relaunch restored the carried set, so the
+    // snapshot is the same one the first copy carried).
+    capture_ambient_op_env();
     init_quiet_level(&args);
     // Effective switches (ini defaults plus argv) for every
     // pre-parse decision, classified by switch position: a
@@ -3713,6 +3948,7 @@ pub fn password() -> Option<String> {
 /// and scrub it from the environment so child processes never inherit
 /// it. Called once at run() startup.
 fn scrub_env_password() {
+    let _lock = env_lock();
     // var_os, not var: a non-UTF-8 password value is still
     // a password. Reading it with var() would both drop it
     // (an archive then created unencrypted) and leave it in
@@ -14814,7 +15050,7 @@ fn send_error_email(addr: &str, error: &str) -> io::Result<()> {
             let launched = with_credential_env_scrubbed(|| {
                 ShellExecuteW(std::ptr::null_mut(), open.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
             });
-            if launched <= 32 {
+            if launched.is_none_or(|code| code <= 32) {
                 return Err(bad("could not open mail client for -ierr"));
             }
         }
@@ -14842,7 +15078,7 @@ pub fn send_archive_email(archive: &Path, addr: &str) -> io::Result<()> {
             let r = with_credential_env_scrubbed(|| {
                 ShellExecuteW(std::ptr::null_mut(), open.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
             });
-            if r <= 32 { return Err(bad("could not open the default mail client for -ieml")); }
+            if r.is_none_or(|code| code <= 32) { return Err(bad("could not open the default mail client for -ieml")); }
         }
     }
     #[cfg(not(windows))]
@@ -43855,17 +44091,26 @@ mod tests {
         }
         // A password that only exists in the environment or
         // the store refuses an executing operation instead of
-        // dropping to an unencrypted success; a dialog
-        // relaunch is not refused for it.
-        for carried in [
-            ElevationEnv {
-                env_password: true,
-                ..ElevationEnv::default()
-            },
-            ElevationEnv {
-                store_password: true,
-                ..ElevationEnv::default()
-            },
+        // dropping to an unencrypted success. A dialog
+        // relaunch refuses the environment password too (it
+        // has no visible field to re-enter in the elevated
+        // window), but not a store password, whose empty
+        // field is visible there.
+        for (carried, dialog_refused) in [
+            (
+                ElevationEnv {
+                    env_password: true,
+                    ..ElevationEnv::default()
+                },
+                true,
+            ),
+            (
+                ElevationEnv {
+                    store_password: true,
+                    ..ElevationEnv::default()
+                },
+                false,
+            ),
         ] {
             let refused = elevation_params_with_ini(
                 &["a".into(), "x.rar".into(), "f.txt".into()],
@@ -43874,12 +44119,131 @@ mod tests {
             )
             .unwrap_err();
             assert!(refused.contains("cannot be carried"), "{refused}");
-            assert!(elevation_params_with_ini(
+            let dialog = elevation_params_with_ini(
                 &["gui-add".into(), "f.txt".into()],
                 &no_ini,
                 &carried,
-            )
-            .is_ok());
+            );
+            assert_eq!(dialog.is_err(), dialog_refused, "{dialog:?}");
+        }
+        // Ambient operation variables travel for an
+        // executing command and strip back out behind the
+        // guard, empty values included; a dialog relaunch
+        // does not carry them, and a non-UTF-8 ambient
+        // value refuses instead of being dropped.
+        let ambient_env = ElevationEnv {
+            ambient: vec![
+                ("RUSTAR_OVERWRITE".into(), "skip".into()),
+                ("RUSTAR_WORKDIR".into(), "C:\\work".into()),
+                ("RUSTAR_QUIET".into(), String::new()),
+            ],
+            ..ElevationEnv::default()
+        };
+        let params = elevation_params_with_ini(
+            &["a".into(), "x.rar".into(), "f.txt".into()],
+            &no_ini,
+            &ambient_env,
+        )
+        .unwrap();
+        let mut roundtrip = params.clone();
+        let (_, stripped_env) =
+            strip_elevation_prefix(&mut roundtrip).unwrap();
+        assert_eq!(
+            stripped_env,
+            vec![
+                ("RUSTAR_OVERWRITE", "skip".to_string()),
+                ("RUSTAR_WORKDIR", "C:\\work".to_string()),
+                ("RUSTAR_QUIET", String::new()),
+            ]
+        );
+        assert_eq!(
+            roundtrip,
+            vec!["a".to_string(), "x.rar".into(), "f.txt".into()]
+        );
+        let dialog_params = elevation_params_with_ini(
+            &["gui-add".into(), "f.txt".into()],
+            &no_ini,
+            &ambient_env,
+        )
+        .unwrap();
+        assert!(
+            !dialog_params
+                .iter()
+                .any(|a| a.starts_with(ENV_OP_ARG_PREFIX)),
+            "{dialog_params:?}"
+        );
+        // An unknown key behind the ambient prefix is not a
+        // carried reference and stays an argument.
+        let mut forged = vec![
+            ELEVATED_RETRY_ARG.to_string(),
+            format!("{ENV_OP_ARG_PREFIX}PATH=C:\\evil"),
+            "a".into(),
+        ];
+        let (_, stripped_env) =
+            strip_elevation_prefix(&mut forged).unwrap();
+        assert!(stripped_env.is_empty());
+        assert_eq!(forged.len(), 2);
+        let uncarryable = ElevationEnv {
+            ambient_uncarryable: true,
+            ..ElevationEnv::default()
+        };
+        let refused = elevation_params_with_ini(
+            &["a".into(), "x.rar".into()],
+            &no_ini,
+            &uncarryable,
+        )
+        .unwrap_err();
+        assert!(refused.contains("ambient"), "{refused}");
+        // Environment scrubbing for an implicit-inheritance
+        // launch refuses while another thread holds the
+        // environment, instead of clearing a running
+        // worker's options; on the holding thread it runs,
+        // removes credentials for the launch, and restores
+        // the rest exactly.
+        {
+            let prev_ilog = env::var_os("RUSTAR_ILOG");
+            let prev_ini = env::var_os("RARINISWITCHES");
+            env::set_var("RUSTAR_ILOG", "worker.log");
+            env::set_var("RARINISWITCHES", "-r");
+            env::set_var("RUSTAR_PASSWORD", "hunter2");
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let _lock = env_lock();
+                let _ = ready_tx.send(());
+                let _ = done_rx.recv();
+            });
+            ready_rx.recv().unwrap();
+            assert!(with_credential_env_scrubbed(|| ()).is_none());
+            assert_eq!(env::var("RUSTAR_ILOG").unwrap(), "worker.log");
+            let _ = done_tx.send(());
+            holder.join().unwrap();
+            let seen = with_credential_env_scrubbed(|| {
+                (
+                    env::var_os("RUSTAR_ILOG"),
+                    env::var_os("RARINISWITCHES"),
+                    env::var_os("RUSTAR_PASSWORD"),
+                )
+            })
+            .unwrap();
+            assert_eq!(seen, (None, None, None));
+            assert_eq!(env::var("RUSTAR_ILOG").unwrap(), "worker.log");
+            assert_eq!(env::var("RARINISWITCHES").unwrap(), "-r");
+            assert!(env::var_os("RUSTAR_PASSWORD").is_none());
+            // Reentrant on the holding thread: an operation
+            // launching its own helper does not wait on
+            // itself.
+            let _lock = env_lock();
+            assert!(with_credential_env_scrubbed(|| ()).is_some());
+            drop(_lock);
+            match prev_ilog {
+                Some(value) => env::set_var("RUSTAR_ILOG", value),
+                None => env::remove_var("RUSTAR_ILOG"),
+            }
+            match prev_ini {
+                Some(value) => env::set_var("RARINISWITCHES", value),
+                None => env::remove_var("RARINISWITCHES"),
+            }
         }
         // A saved-password operation with the master password
         // in the environment, and a passwords command with a

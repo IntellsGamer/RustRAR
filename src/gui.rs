@@ -427,11 +427,12 @@ enum JobOutcome {
 }
 
 /// Process-global env vars the crate operations read. Every operation
-/// runs under this lock with an explicit snapshot applied, and the
-/// previous values are restored afterwards, so a password / FORCE flag
-/// set for one operation can never leak into the next one, and editing
-/// settings in the UI while a worker runs cannot change the env under it.
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// runs under the shared environment lock (crate::env_lock, the same
+/// lock launch-time scrubbing takes) with an explicit snapshot
+/// applied, and the previous values are restored afterwards, so a
+/// password / FORCE flag set for one operation can never leak into
+/// the next one, and editing settings in the UI while a worker runs
+/// cannot change the env under it.
 
 type EnvSnapshot = Vec<(&'static str, Option<String>)>;
 
@@ -471,7 +472,7 @@ fn neutral_op_env(password: Option<String>, keep_password: bool) -> OpEnv {
 use crate::{CANONICAL_OP_ENV, SETTINGS_ENV_PROJECTION};
 
 fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::env_lock();
     // Save the canonical set, the settings projection keys,
     // and anything the snapshot adds, so even a default OpEnv
     // (profile use) runs on cleared state and every prior
@@ -2510,15 +2511,23 @@ impl App {
             )))
         });
     }
-    fn request_admin_access(&mut self) {
+    /// True when the request was acted on (relaunched, or
+    /// declined at the consent prompt); false when it was
+    /// refused here, so a caller showing an error keeps
+    /// showing it instead of clearing it for a relaunch
+    /// that never happened.
+    fn request_admin_access(&mut self) -> bool {
         if crate::is_elevated() {
             self.status = "Already running with administrator rights".into();
-            return;
+            return false;
         }
         // Never relaunch out from under a running operation:
         // exiting would kill its worker mid-write.
         if self.busy() {
-            return;
+            self.status =
+                "Another operation is running; wait for it to finish before requesting administrative access."
+                    .into();
+            return false;
         }
         let args: Vec<String> = self
             .archive
@@ -2535,8 +2544,11 @@ impl App {
                 self.cleanup_view_temps();
                 std::process::exit(0);
             }
-            Err(e) if crate::elevation_was_declined(&e) => {}
-            Err(e) => self.status = e.to_string(),
+            Err(e) if crate::elevation_was_declined(&e) => true,
+            Err(e) => {
+                self.status = e.to_string();
+                false
+            }
         }
     }
     fn convert_to_sfx(&mut self) {
@@ -5168,9 +5180,9 @@ impl App {
                     // end; declining the consent prompt is quiet.
                     if crate::gui_should_offer_elevation(&text)
                         && ui.button("Restart as administrator").clicked()
+                        && self.request_admin_access()
                     {
                         self.message = None;
-                        self.request_admin_access();
                     }
                 });
             });
