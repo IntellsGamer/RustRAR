@@ -2629,7 +2629,9 @@ impl App {
         // A full bundle also carries [extra] and
         // [favorites]; applying only the core values would
         // silently drop them on import.
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(text) =
+            std::fs::read(&path).map(|raw| crate::decode_config_text(&raw))
+        {
             if text.contains("[extra]") || text.contains("[favorites]") {
                 if let Ok(bundle) = crate::batch2::bundle_decode(&text) {
                     if let Some(extra) = bundle.get("extra") {

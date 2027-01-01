@@ -19343,22 +19343,19 @@ pub fn create_sfx_shortcut(
         .ok_or_else(|| io::Error::other("cannot resolve shortcut folder"))?;
     // The link stays inside its known folder: a traversing
     // folder or name field must not place (or overwrite) a
-    // .lnk anywhere else, Startup included.
-    let folder = if s.dest_folder.is_empty() {
-        base.clone()
+    // .lnk anywhere else, Startup included. The folder is
+    // created component by component so a symlink or
+    // junction component is refused before anything is
+    // made through it.
+    let folder_rel = if s.dest_folder.is_empty() {
+        None
     } else {
-        let rel = crate::sfx_relative_path(&s.dest_folder, true)
-            .ok_or_else(|| {
-                io::Error::other("SFX shortcut folder escapes its known folder")
-            })?;
-        base.join(rel)
+        Some(crate::sfx_relative_path(&s.dest_folder, true).ok_or_else(
+            || io::Error::other("SFX shortcut folder escapes its known folder"),
+        )?)
     };
-    std::fs::create_dir_all(&folder)?;
-    if crate::canonical_inside(&base, &folder).is_none() {
-        return Err(io::Error::other(
-            "SFX shortcut folder escapes its known folder",
-        ));
-    }
+    let folder =
+        crate::ensure_sfx_shortcut_folder(&base, folder_rel.as_deref())?;
     let raw_name = if s.name.is_empty() {
         src.file_stem()
             .unwrap_or_default()
@@ -19370,6 +19367,21 @@ pub fn create_sfx_shortcut(
     let name = crate::sfx_shortcut_name(&raw_name)
         .ok_or_else(|| io::Error::other("SFX shortcut name is not a plain file name"))?;
     let link_path = folder.join(format!("{name}.lnk"));
+    // A link or junction planted at the .lnk name is
+    // removed itself, never followed: saving through it
+    // would overwrite its target outside the known folder.
+    // A real folder at the name refuses; a plain file is
+    // the previous shortcut and is replaced as before.
+    if let Ok(meta) = std::fs::symlink_metadata(&link_path) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(&link_path)
+                .or_else(|_| std::fs::remove_dir(&link_path))?;
+        } else if meta.is_dir() {
+            return Err(io::Error::other(
+                "SFX shortcut name is an existing folder",
+            ));
+        }
+    }
     unsafe {
         let _ = OleInitialize(None);
         let link: windows::Win32::UI::Shell::IShellLinkW = CoCreateInstance(
