@@ -37,9 +37,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # Cargo.toml is the single version source: shell/Cargo.toml,
-      # README.md and the installer fallback must match it, and the
-      # installer is built with /DVERSION from it (no hardcoded copy
-      # to drift). Branding guard: no other archive program's name,
+      # Cargo.lock (both workspace packages), the README badge,
+      # download links and closing version line, the installer
+      # fallback and the MSIX identity must match it exactly, and
+      # the installer is built with /DVERSION from it. A bare
+      # mention anywhere in a file is not enough: a bump that
+      # updates the changelog but leaves a download link or the
+      # lockfile behind must fail here, not ship. Branding guard:
+      # no other archive program's name,
       # author or site may appear outside vendor/ (whose license
       # attribution must stay). Artwork in assets/ stays as-is.
       - name: Version and metadata checks
@@ -49,9 +54,41 @@ jobs:
             Select-Object -First 1).Matches[0].Groups[1].Value
           if (-not $version) { throw "version not found in Cargo.toml" }
           "VERSION=$version" | Out-File -Append $env:GITHUB_ENV
-          foreach ($file in 'shell/Cargo.toml', 'README.md', 'installer.nsi') {
-            if (-not (Select-String -Path $file -SimpleMatch $version -Quiet)) {
-              throw "$file does not mention version $version from Cargo.toml"
+          $v = [regex]::Escape($version)
+          $exact = [ordered]@{
+            'shell/Cargo.toml' = "(?m)^version = `"$v`"`$"
+            'installer.nsi' = "!define VERSION `"$v`""
+            'msix/AppxManifest.xml' = "Version=`"$v\.0`""
+          }
+          foreach ($file in $exact.Keys) {
+            if (-not (Select-String -Path $file -Pattern $exact[$file] -Quiet)) {
+              throw "$file does not carry version $version from Cargo.toml"
+            }
+          }
+          # Every version-bearing README spot: badge, the three
+          # download links, and the closing version line.
+          $readme = Get-Content README.md -Raw
+          foreach ($spot in @(
+            "badge/version-$version-orange",
+            "releases/download/v$version/RustRAR-$version-Setup.exe",
+            "releases/download/v$version/RustRAR-$version-Portable.zip",
+            "releases/download/v$version/RustRAR-$version-Source.zip"
+          )) {
+            if (-not $readme.Contains($spot)) {
+              throw "README.md is missing '$spot' for version $version"
+            }
+          }
+          if ($readme -notmatch "(?m)^Version $v\.\s*$") {
+            throw "README.md closing line is not 'Version $version.'"
+          }
+          # Cargo.lock workspace entries: cargo silently rewrites
+          # the lockfile on build, so a stale lock (old package
+          # versions) otherwise ships unnoticed and --locked
+          # builds elsewhere fail or resolve differently.
+          $lock = Get-Content Cargo.lock -Raw
+          foreach ($pkg in 'rustrar', 'rustrar-shell') {
+            if ($lock -notmatch "(?ms)\[\[package\]\]\s+name = `"$pkg`"\s+version = `"$v`"") {
+              throw "Cargo.lock $pkg is not version $version; refresh the lockfile"
             }
           }
           if (Select-String -Path 'src/main.rs' -Pattern 'pub const VERSION: &str = "' -Quiet) {

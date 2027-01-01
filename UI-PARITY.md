@@ -9,9 +9,9 @@ style: measurements and observed behavior, no copied code).
 ## Artwork provenance
 
 All artwork shipped in `assets/` is original to this project. The
-102 toolbar/banner PNGs were regenerated as new artwork in v10.4.0
-(2026-12-24), replacing every earlier file; the logo, small icon and
-`rustrar.ico` are likewise original. File names keep the classic
+toolbar PNGs (20 buttons x 5 sizes), banner and logo were drawn as
+new artwork for this project; the small icon and `rustrar.ico` are
+likewise original. File names keep the classic
 resource-id scheme (`PNG_<id><size>_1033.png`) purely so the size
 sets stay easy to map. No extracted or third-party artwork is
 distributed. Same subjects (books, folder, clipboard, trash,
@@ -27,16 +27,19 @@ magnifier) are functional conventions, drawn from scratch.
 - RAR extraction/listing uses the built-in native decoder; the
   encoder is an independent Rust implementation. No third-party
   RAR code is included.
-- Screenshot verification runs in CI on every build: the Windows job
-  installs the app, captures the main window and every dialog in
-  light and dark theme, right-clicks in Explorer to capture the
-  context menu and RustRAR cascade, and uploads them as the
-  `gui-evidence/` artifact.
+- Screenshot evidence comes from the manually dispatched CI build
+  workflow: its Windows job installs the app and captures the main
+  window and dialogs in light and dark theme into the
+  `gui-evidence/` artifact. That capture step is evidence, not a
+  gate; the hard checks are the separate GUI drive steps and the
+  native shell-extension invoke test, which exercise the context
+  menu through COM rather than by right-clicking in Explorer.
 - Add dialog formats are RAR/ZIP/7z/TAR with a TAR subtype dropdown
   (see element map); Settings default format covers all eight.
-- Legacy CAB/ARJ/LZH/UUE/Z/ISO are dispatched by format detection
-  (`Format::Legacy`) for list/extract/test/info/hash in CLI and
-  both GUIs, unpack-only; Deflate64 is wired for ZIP method 9.
+- Legacy CAB/ARJ/LZH/UUE/Z/ISO/UDF are dispatched by format
+  detection (`Format::Legacy`) for list/extract/test/info/hash in
+  CLI and both GUIs, unpack-only; Deflate64 is wired for ZIP
+  method 9.
 
 ## Historical resource survey (early development, not shipped)
 
@@ -94,12 +97,12 @@ the product.
 - Menu items with no logic yet (themes, favorites organize,
   import/export) are present with exact captions and report status;
   they do not fake success.
-- Legacy unpack-only formats (CAB, ARJ, LZH, UUE, .Z, ISO) open
-  for list/extract/test; mutation is refused. CAB Quantum and
-  LZH -lh1-/-lh2-/-lh3- decode as of 10.8.17.
-- Visual verification: CI screenshots (light + dark, every dialog,
-  Explorer context menu) on every build, plus manual review of the
-  captures before release.
+- Legacy unpack-only formats (CAB, ARJ, LZH, UUE, .Z, ISO, UDF)
+  open for list/extract/test; mutation is refused.
+- Visual verification: CI dialog screenshots (light + dark) from
+  the manually dispatched build workflow, the hard GUI drive
+  steps in the same workflow, and manual review of the captures
+  before release.
 
-## 1.1.0 native Win32
-Windows GUI is native Win32 (src/win32.rs): real menu/ToolbarWindow32/ListView/status bar, Segoe UI 9pt, shell icons, dialog-unit dialogs all tabs working, HiDPI PNG size sets. egui remains non-Windows fallback only. Wine+Xvfb screenshot-verified main window, Extract dialog, Add dialog (screenshots in workspace rustrar-rust/screenshots). RAR5 store writer creates real .rar. CLI ch/cw/m/rc/rr/rv/la/va/lb/lt/vb/vt/s/i and switches -mt/-kb/-z/-t/-u/-rr/-sfx/-y/-r/@list/-v units implemented; -hp refuses false header-encryption guarantees.
+## Native Win32 GUI
+Windows GUI is native Win32 (src/win32.rs): real menu/ToolbarWindow32/ListView/status bar, Segoe UI 9pt, shell icons, dialog-unit dialogs all tabs working, HiDPI PNG size sets. egui remains non-Windows fallback only. RAR creation writes real RAR5 (store and compressed, solid, volumes, recovery record, header encryption with `-hp`).

@@ -93,7 +93,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DrawMenuBar, EnableMenuItem, GetAncestor, GetClientRect, GetCursorPos, GetDlgItem, GetMenu,
     GetMenuItemCount, GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindow, IsWindowVisible,
-    LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    IsIconic, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetForegroundWindow, SetMenu, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TrackPopupMenu, UnregisterClassW,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GA_ROOT, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC,
@@ -101,7 +101,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO,
     IDC_ARROW, MESSAGEBOX_STYLE, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOWNORMAL, SW_SHOW, TRACK_POPUP_MENU_FLAGS,
+    SHOW_WINDOW_CMD, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOWNORMAL, SW_SHOW,
+    TRACK_POPUP_MENU_FLAGS,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_INITMENUPOPUP, WM_KEYDOWN, WM_NOTIFY, WM_PAINT, WM_SETFONT,
     WM_SIZE, WNDPROC,
@@ -704,11 +705,19 @@ fn path_to_storage(p: &Path) -> String {
 }
 fn path_from_storage(s: &str) -> PathBuf {
     if let Some(hex) = s.strip_prefix("utf16:") {
-        let units: Vec<u16> = (0..hex.len().saturating_sub(3))
-            .step_by(4)
-            .filter_map(|i| u16::from_str_radix(hex.get(i..i + 4)?, 16).ok())
-            .collect();
-        return path_from_wide(&units);
+        // Strict: a malformed stored value (truncated or non-hex)
+        // must not silently decode to a different, shorter path
+        // by dropping the bad units. Fall back to the literal
+        // text, which names no real file and fails closed.
+        if !hex.is_empty() && hex.len() % 4 == 0 {
+            let units: Option<Vec<u16>> = (0..hex.len())
+                .step_by(4)
+                .map(|i| u16::from_str_radix(&hex[i..i + 4], 16).ok())
+                .collect();
+            if let Some(units) = units {
+                return path_from_wide(&units);
+            }
+        }
     }
     PathBuf::from(s)
 }
@@ -1185,11 +1194,16 @@ fn err_box(owner: HWND, text: &str) {
                 .ok()
                 .and_then(|slot| slot.clone());
             let app = main_app();
+            // Only a UTF-8 archive name can travel in the
+            // relaunch arguments; a lossy rendering would make
+            // the elevated copy open a different file, so a
+            // non-UTF-8 archive falls back to the recorded
+            // action / original argv instead.
             let current_archive = if app.is_null() {
                 None
             } else {
                 unsafe { (*app).archive.as_ref() }
-                    .map(|p| p.to_string_lossy().into_owned())
+                    .and_then(|p| p.to_str().map(str::to_string))
             };
             let argv: Vec<String> = std::env::args_os()
                 .skip(1)
@@ -1221,6 +1235,12 @@ fn err_box(owner: HWND, text: &str) {
                     && IsWindow(main_hwnd).as_bool()
                     && IsWindowVisible(main_hwnd).as_bool()
             };
+            // Captured before the hide so the failure path can
+            // restore the exact state (maximized stays maximized,
+            // minimized stays minimized); SW_SHOWNORMAL would
+            // shrink a maximized window to its restored size.
+            let was_iconic = was_visible
+                && unsafe { IsIconic(main_hwnd).as_bool() };
             if was_visible {
                 unsafe {
                     let _ = ShowWindow(main_hwnd, SW_HIDE);
@@ -1248,7 +1268,12 @@ fn err_box(owner: HWND, text: &str) {
                     // a batch must not re-prompt per archive.
                     if was_visible {
                         unsafe {
-                            let _ = ShowWindow(main_hwnd, SW_SHOWNORMAL);
+                            let _ = ShowWindow(
+                                main_hwnd,
+                                SHOW_WINDOW_CMD(
+                                    crate::mainui::reshow_command(was_iconic),
+                                ),
+                            );
                         }
                     }
                     log_line(&format!("Error: {e}"));
@@ -1285,10 +1310,12 @@ fn request_admin_access(app: *mut App) {
             .lock()
             .ok()
             .and_then(|slot| slot.clone());
+        // As in the error path: never carry a lossy archive
+        // name into the elevated copy.
         let current_archive = (*app)
             .archive
             .as_ref()
-            .map(|p| p.to_string_lossy().into_owned());
+            .and_then(|p| p.to_str().map(str::to_string));
         let argv: Vec<String> = std::env::args_os()
             .skip(1)
             .map(|a| crate::decode_raw_name(&crate::os_bytes(&a)))
@@ -3378,6 +3405,20 @@ struct Row {
     synthetic: bool,
     /// DOS attribute bits for disk rows (0 = unknown / archive row).
     dos_attrs: u32,
+    /// Exact on-disk path for disk rows. `info.name` is a display
+    /// string and lossy for names with unpaired surrogates, so
+    /// anything that opens, deletes or archives the row must use
+    /// this instead of rebuilding a path from `info.name`.
+    /// Archive rows carry `None` (their identity is the entry).
+    path: Option<PathBuf>,
+}
+
+impl Row {
+    fn disk_path(&self) -> PathBuf {
+        self.path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&self.info.name))
+    }
 }
 
 fn is_archive_path(p: &Path) -> bool {
@@ -3393,7 +3434,13 @@ fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
     if let Some(parent) = dir.parent() {
         let mut info = crate::EntryInfo::basic(parent.to_string_lossy().into_owned(), 0, true);
         info.index = usize::MAX;
-        rows.push(Row { info, display: "..".into(), synthetic: true, dos_attrs: 0x10 });
+        rows.push(Row {
+            info,
+            display: "..".into(),
+            synthetic: true,
+            dos_attrs: 0x10,
+            path: Some(parent.to_path_buf()),
+        });
     }
     if let Ok(rd) = std::fs::read_dir(dir) {
         for (i, e) in rd.flatten().enumerate() {
@@ -3422,6 +3469,7 @@ fn disk_rows(dir: &Path, sort_col: usize, asc: bool) -> Vec<Row> {
                 info,
                 synthetic: false,
                 dos_attrs,
+                path: Some(e.path()),
             });
         }
     }
@@ -3773,9 +3821,15 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
         let class_w = wide(MAIN_CLASS);
         let existing = unsafe { FindWindowW(class_w.as_ptr(), std::ptr::null()) };
         if !existing.is_invalid() && unsafe { IsWindowVisible(existing) }.as_bool() {
+            // Exact UTF-16 units (no terminator; the byte count
+            // frames it): a lossy rendering would forward a
+            // different path for names with unpaired surrogates.
             let path_w: Vec<u16> = initial
                 .as_ref()
-                .map(|p| p.to_string_lossy().encode_utf16().collect())
+                .map(|p| {
+                    use std::os::windows::ffi::OsStrExt;
+                    p.as_os_str().encode_wide().collect()
+                })
                 .unwrap_or_default();
             let cds = CopyData {
                 data: REUSE_WINDOW_MAGIC,
@@ -3895,7 +3949,14 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
                 setting_flag("restore_last_folder"),
                 &last,
             ) {
-                let dir = PathBuf::from(dir);
+                // The persisted last folder uses the lossless
+                // storage form; a user-typed startup folder is a
+                // plain path.
+                let dir = if startup.trim().is_empty() {
+                    path_from_storage(dir)
+                } else {
+                    PathBuf::from(dir)
+                };
                 if dir.is_dir() {
                     (*app_ptr).last_dir = dir;
                 }
@@ -5230,6 +5291,7 @@ impl App {
                     info: e.clone(),
                     synthetic: false,
                     dos_attrs: 0,
+                    path: None,
                 });
             }
         } else {
@@ -5275,6 +5337,7 @@ impl App {
                                 info,
                                 synthetic: true,
                                 dos_attrs: 0,
+                                path: None,
                             });
                         }
                     }
@@ -5287,6 +5350,7 @@ impl App {
                             info: e.clone(),
                             synthetic: false,
                             dos_attrs: 0,
+                            path: None,
                         });
                     }
                 }
@@ -5358,7 +5422,10 @@ impl App {
         // "Restore last working folder on start-up" (only on
         // change, so refreshes do not rewrite the file).
         if self.archive.is_none() {
-            let dir = self.last_dir.to_string_lossy().into_owned();
+            // Lossless storage form: a lossy rendering would
+            // restore a different (replacement-char) folder on
+            // the next start.
+            let dir = path_to_storage(&self.last_dir);
             if extra_get("last_folder").as_deref() != Some(dir.as_str()) {
                 extra_set(&[("last_folder", &dir)]);
             }
@@ -5541,7 +5608,10 @@ impl App {
             if self.archive.is_some() {
                 self.current_dir.clone()
             } else {
-                self.last_dir.to_string_lossy().into_owned()
+                // Lossless form, decoded in nav_go: Alt+Left
+                // must return to the same folder, not a
+                // replacement-char namesake.
+                path_to_storage(&self.last_dir)
             },
         );
         if self.nav_history.get(self.nav_pos) == Some(&cur)
@@ -6344,13 +6414,21 @@ unsafe fn main_wndproc_inner(
                 let cds = &*(lparam.0 as *const CopyData);
                 if cds.data == REUSE_WINDOW_MAGIC && !cds.ptr.is_null() {
                     let units = (cds.bytes as usize) / 2;
-                    let path = String::from_utf16_lossy(
+                    // Lossless: unpaired surrogates in the
+                    // forwarded path must survive.
+                    let path = path_from_wide(
                         std::slice::from_raw_parts(cds.ptr, units),
                     );
-                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                    // Bring forward without un-maximizing a
+                    // maximized window (SW_SHOWNORMAL would).
+                    let _ = ShowWindow(
+                        hwnd,
+                        SHOW_WINDOW_CMD(crate::mainui::activate_show_command(
+                            IsIconic(hwnd).as_bool(),
+                        )),
+                    );
                     let _ = SetForegroundWindow(hwnd);
-                    if !path.is_empty() && (*app).modal_depth == 0 {
-                        let path = PathBuf::from(path);
+                    if !path.as_os_str().is_empty() && (*app).modal_depth == 0 {
                         if path.is_dir() {
                             (*app).archive = None;
                             (*app).last_dir = path;
@@ -8168,7 +8246,7 @@ fn activate_row(app: *mut App, index: i32) {
             return;
         };
         if (*app).archive.is_none() {
-            let path = PathBuf::from(&row.info.name);
+            let path = row.disk_path();
             if row.info.is_dir {
                 (*app).last_dir = path;
                 (*app).refresh_rows();
@@ -8240,7 +8318,7 @@ fn nav_go(app: *mut App, delta: i32) {
                 (*app).archive = None;
                 (*app).entries.clear();
                 (*app).current_dir.clear();
-                (*app).last_dir = PathBuf::from(dir);
+                (*app).last_dir = path_from_storage(&dir);
                 (*app).refresh_rows();
             }
         }
@@ -8259,7 +8337,7 @@ fn do_delete_permanent(app: *mut App) {
         let paths: Vec<PathBuf> = rows
             .iter()
             .filter(|r| r.display != "..")
-            .map(|r| PathBuf::from(&r.info.name))
+            .map(|r| r.disk_path())
             .collect();
         if paths.is_empty() {
             return;
@@ -18205,7 +18283,7 @@ fn wizard_dialog(app: *mut App) {
             (*app)
                 .selected_rows()
                 .iter()
-                .map(|r| PathBuf::from(&r.info.name))
+                .map(|r| r.disk_path())
                 .filter(|p| p.exists())
                 .collect()
         };
@@ -19291,11 +19369,11 @@ pub fn create_sfx_shortcut(
             CLSCTX_INPROC_SERVER,
         )
         .map_err(|e| io::Error::other(format!("ShellLink: {e}")))?;
-        let src_w = wide(&src.to_string_lossy());
+        let src_w = path_wide(src);
         link.SetPath(pcw(&src_w))
             .map_err(|e| io::Error::other(format!("shortcut path: {e}")))?;
         if let Some(parent) = src.parent() {
-            let dir_w = wide(&parent.to_string_lossy());
+            let dir_w = path_wide(parent);
             let _ = link.SetWorkingDirectory(pcw(&dir_w));
         }
         if !s.description.is_empty() {
@@ -19303,13 +19381,13 @@ pub fn create_sfx_shortcut(
             let _ = link.SetDescription(pcw(&desc_w));
         }
         if let Some(icon) = icon {
-            let icon_w = wide(&icon.to_string_lossy());
+            let icon_w = path_wide(icon);
             let _ = link.SetIconLocation(pcw(&icon_w), 0);
         }
         let persist: windows::Win32::System::Com::IPersistFile =
             windows::core::Interface::cast(&link)
                 .map_err(|e| io::Error::other(format!("shortcut persist: {e}")))?;
-        let link_w = wide(&link_path.to_string_lossy());
+        let link_w = path_wide(&link_path);
         persist
             .Save(pcw(&link_w), true)
             .map_err(|e| io::Error::other(format!("shortcut save: {e}")))?;
@@ -19363,7 +19441,7 @@ pub fn replace_exe_icon(exe: &Path, ico: &Path) -> io::Result<()> {
     }
     const RT_ICON: usize = 3;
     const RT_GROUP_ICON: usize = 14;
-    let exe_w = wide(&exe.to_string_lossy());
+    let exe_w = path_wide(exe);
     unsafe {
         let update = BeginUpdateResourceW(exe_w.as_ptr(), 0);
         if update == 0 {
@@ -19412,7 +19490,41 @@ pub fn replace_exe_icon(exe: &Path, ico: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{elevation_args_choice, elevation_offer_allowed};
+    use super::{
+        elevation_args_choice, elevation_offer_allowed, path_from_storage,
+        path_from_wide, path_to_storage,
+    };
+
+    #[test]
+    fn storage_path_round_trips_unpaired_surrogates() {
+        // A name no UTF-8 string can hold: the storage form must
+        // carry it exactly, and plain UTF-8 paths stay plain.
+        let weird = path_from_wide(&[0x43, 0x3a, 0x5c, 0xd800, 0x2e, 0x72, 0x61, 0x72]);
+        let stored = path_to_storage(&weird);
+        assert!(stored.starts_with("utf16:"));
+        assert_eq!(path_from_storage(&stored), weird);
+        let plain = std::path::PathBuf::from(r"C:\plain\a.rar");
+        assert_eq!(path_to_storage(&plain), r"C:\plain\a.rar");
+        assert_eq!(path_from_storage(r"C:\plain\a.rar"), plain);
+        // A plain path that merely starts with the prefix is
+        // stored encoded, so it cannot be misread on the way back.
+        let tricky = std::path::PathBuf::from("utf16:0041");
+        assert_eq!(path_from_storage(&path_to_storage(&tricky)), tricky);
+    }
+
+    #[test]
+    fn storage_path_malformed_value_fails_closed() {
+        // Truncated or non-hex stored values decode to the
+        // literal text (no such file), never to a shorter path
+        // with the bad units silently dropped.
+        for bad in ["utf16:004", "utf16:zzzz", "utf16:0041zz"] {
+            assert_eq!(
+                path_from_storage(bad),
+                std::path::PathBuf::from(bad),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn elevation_offer_never_kills_a_modal_operation() {
