@@ -2502,6 +2502,80 @@ pub(crate) fn read_small_config(path: &Path) -> Option<Vec<u8>> {
     (raw.len() <= 16 * 1024 * 1024).then_some(raw)
 }
 
+/// Update keys in a dialog extra file (`key=value` lines)
+/// without clobbering a concurrent change: the file is
+/// re-read and compared before the write, and a change
+/// in between retries the merge over the fresh contents
+/// instead of overwriting it with a stale map. The
+/// result stays inside the bound every reader enforces;
+/// an oversized file or result refuses byte-identical.
+pub(crate) fn update_kv_file(
+    path: &Path,
+    pairs: &[(&str, &str)],
+) -> io::Result<()> {
+    for _ in 0..8 {
+        let existing = match read_capped_path(path, 16 * 1024 * 1024) {
+            Ok(raw) if raw.len() > 16 * 1024 * 1024 => {
+                return Err(bad(&format!(
+                    "{} is too large to update",
+                    path.display()
+                )));
+            }
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let mut map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Some(raw) = &existing {
+            for line in decode_config_text(raw).lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    map.insert(
+                        k.trim().to_string(),
+                        batch2::line_value_decode(v),
+                    );
+                }
+            }
+        }
+        for (k, v) in pairs {
+            map.insert(k.to_string(), v.to_string());
+        }
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        let mut text = String::new();
+        for k in keys {
+            text.push_str(&format!(
+                "{k}={}\n",
+                batch2::line_value_encode(&map[k])
+            ));
+        }
+        if text.len() > 16 * 1024 * 1024 {
+            return Err(bad(&format!(
+                "{} is too large to update",
+                path.display()
+            )));
+        }
+        let current = match read_capped_path(path, 16 * 1024 * 1024) {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if current != existing {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        return atomic_write(path, text.as_bytes());
+    }
+    Err(bad(&format!(
+        "{} changed repeatedly while updating; refusing to overwrite it",
+        path.display()
+    )))
+}
+
 /// Refusal when a list file's entries name mapped or
 /// SUBST drives. The list file's own path rewrites for an
 /// elevated relaunch, but its contents travel verbatim:
@@ -6338,20 +6412,31 @@ fn first_volume_path(archive: &Path) -> PathBuf {
     }
 }
 
+/// Fold key for volume file names, following the same
+/// name equivalence as rename collisions: lowercasing
+/// alone misses equivalences a case-insensitive
+/// filesystem makes (long s to S, final sigma to Σ,
+/// micro sign to Μ, Kelvin sign to K), and a part under
+/// such a spelling was invisible to every set scan, so
+/// a replacement left it stale and unaccounted.
+fn volume_fold_key(name: &str) -> String {
+    rename_fold_key(name, true)
+}
+
 /// Numbers of existing native RAR parts (`stem.partN.rar`) beside
 /// `archive`, including stale/gapped parts from an older set.
 fn existing_rar_part_numbers(archive: &Path) -> Vec<u32> {
     let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
     let stem = archive_stem(&archive.file_name().unwrap_or_default().to_string_lossy());
-    let prefix = format!("{}.part", stem.to_lowercase());
+    let prefix = format!("{}.PART", volume_fold_key(&stem));
     let mut nums = Vec::new();
     if let Ok(rd) = fs::read_dir(&scan) {
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
-            let lower = fname.to_lowercase();
+            let lower = volume_fold_key(&fname);
             if let Some(digits) = lower.strip_prefix(&prefix).and_then(|rest| {
-                rest.strip_suffix(".rar").or_else(|| rest.strip_suffix(".exe"))
+                rest.strip_suffix(".RAR").or_else(|| rest.strip_suffix(".EXE"))
             }) {
                 if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(n) = digits.parse::<u32>() {
@@ -6393,14 +6478,15 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
     let stem = archive_stem(&fname);
     // An SFX first volume (`stem.part1.exe`) heads a native set
     // whose remaining parts are `.rar`; they are siblings too.
-    let split_prefix = format!("{}.", fname.to_lowercase());
-    let part_prefix = format!("{}.part", stem.to_lowercase());
-    let stem_lower = stem.to_lowercase();
+    let split_prefix = format!("{}.", volume_fold_key(&fname));
+    let part_prefix = format!("{}.PART", volume_fold_key(&stem));
+    let stem_lower = volume_fold_key(&stem);
+    let fname_fold = volume_fold_key(&fname);
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(&scan) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let lower = name.to_lowercase();
+            let lower = volume_fold_key(&name);
             let byte_split = lower
                 .strip_prefix(&split_prefix)
                 .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
@@ -6408,27 +6494,27 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
                 // (`vol.zip.part001`, `vol.part1.zip`): a stale
                 // tail in either scheme must go with the set.
                 || parse_volume_name(&name)
-                    .is_some_and(|(_, _, _, _, base)| base.eq_ignore_ascii_case(&fname));
+                    .is_some_and(|(_, _, _, _, base)| volume_fold_key(&base) == fname_fold);
             let native_part = native
                 && lower.strip_prefix(&part_prefix).is_some_and(|rest| {
-                    rest.strip_suffix(".rar")
-                        .or_else(|| rest.strip_suffix(".exe"))
+                    rest.strip_suffix(".RAR")
+                        .or_else(|| rest.strip_suffix(".EXE"))
                         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
                 });
             let old_part = native
                 && is_old_volume_part(&name)
                 && e.path()
                     .file_stem()
-                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == stem_lower);
+                    .is_some_and(|s| volume_fold_key(&s.to_string_lossy()) == stem_lower);
             // Recovery volumes in every naming this writer emits:
             // RAR5 `stem.partN.rev`, generic `stem[N].rev`. The
             // partN form was missed, so recreating a set left
             // stale .rev files that no longer matched the new
             // volumes (and rc could rebuild from wrong parity).
             let recovery = lower.strip_prefix(&stem_lower).is_some_and(|rest| {
-                rest.strip_suffix(".rev").is_some_and(|d| {
+                rest.strip_suffix(".REV").is_some_and(|d| {
                     d.bytes().all(|b| b.is_ascii_digit())
-                        || d.strip_prefix(".part").is_some_and(|n| {
+                        || d.strip_prefix(".PART").is_some_and(|n| {
                             !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
                         })
                 })
@@ -6440,7 +6526,7 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
             // and unaccounted beside the new archive.
             let spanned = is_zip_name(&fname)
                 && lower
-                    .strip_prefix(&format!("{stem_lower}.z"))
+                    .strip_prefix(&format!("{stem_lower}.Z"))
                     .is_some_and(|d| {
                         d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
                     });
@@ -7838,45 +7924,21 @@ pub fn save_settings_bundle_to(
     save_settings_to_inner(s, path, Some(&batch2::bundle_encode(sections)))
 }
 
-fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    // String values are quoted so '#', '=', quotes, and
-    // line breaks in them round-trip instead of truncating
-    // or injecting further keys. Lines this writer does
-    // not own (unknown keys, comments) in an existing file
-    // are preserved, and so are non-core sections: a core
-    // save must not silently drop a bundle stored in the
-    // same file. The existing file is legacy-decoded, not
-    // read_to_string, so one non-UTF-8 value cannot drop
-    // every preserved line. Core unknowns and sections are
-    // kept apart so a core line that followed a section
-    // does not land inside it. The exact bytes are kept
-    // for the change check below, and a read error other
-    // than absence refuses instead of dropping the lines.
+/// Settings file text for `s` merged over the existing
+/// bytes: lines the writer does not own (unknown keys,
+/// comments, non-core sections) are preserved, so a core
+/// save never silently drops them. Building the text
+/// apart from writing it lets a profile snapshot merge
+/// its dialog extras into the same single write instead
+/// of writing an intermediate file first.
+fn settings_text(
+    s: &Settings,
+    existing_raw: Option<&[u8]>,
+    bundle: Option<&str>,
+) -> String {
     let mut preserved_core = String::new();
     let mut preserved_sections = String::new();
-    // Bounded like the load: preserving the unknown lines
-    // of an oversized file would load and rewrite it whole
-    // on every save, so an oversized target refuses and is
-    // left byte-identical.
-    let read_existing = |path: &Path| -> io::Result<Option<Vec<u8>>> {
-        match read_capped_path(path, 16 * 1024 * 1024) {
-            Ok(raw) if raw.len() > 16 * 1024 * 1024 => Err(bad(
-                "settings file is too large to save over (>16 MiB)",
-            )),
-            Ok(raw) => Ok(Some(raw)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    };
-    let existing_raw = read_existing(path)?;
-    if let Some(existing) =
-        existing_raw.as_deref().map(decode_config_text)
-    {
+    if let Some(existing) = existing_raw.map(decode_config_text) {
         let mut core_section = true;
         for line in existing.lines() {
             let trimmed = line.trim();
@@ -7901,9 +7963,6 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
             let owned = trimmed.split_once('=').is_some_and(|(key, _)| {
                 SETTINGS_KEYS.contains(&key.trim().to_ascii_lowercase().as_str())
             });
-            // A bundle export is wholesale: unknown lines
-            // from the target would make the exported file
-            // fail its own bundle decode on import.
             if !owned && bundle.is_none() {
                 preserved_core.push_str(line);
                 preserved_core.push('\n');
@@ -7914,7 +7973,7 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
         "{preserved_core}{preserved_sections}{}",
         bundle.unwrap_or_default()
     );
-    let text = format!(
+    format!(
         "# RustRAR settings\nlevel = {}\noverwrite = {}\nhas_password = {}\nscan_cmd = {}\nmethod = {}\nsolid = {}\noverwrite_mode = {}\ndefault_profile = {}\ndefault_format = {}\ndictionary = {}\nthreads = {}\nupdate_mode = {}\n{preserved}",
         s.level.clamp(0, 9),
         s.overwrite,
@@ -7928,7 +7987,43 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
         s.dictionary,
         s.threads.min(64),
         s.update_mode.min(3)
-    );
+    )
+}
+
+fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    // The exact existing bytes are kept for the change
+    // check below, and a read error other than absence
+    // refuses instead of dropping preserved lines.
+    // Bounded like the load: preserving the unknown lines
+    // of an oversized file would load and rewrite it whole
+    // on every save, so an oversized target refuses and is
+    // left byte-identical.
+    let read_existing = |path: &Path| -> io::Result<Option<Vec<u8>>> {
+        match read_capped_path(path, 16 * 1024 * 1024) {
+            Ok(raw) if raw.len() > 16 * 1024 * 1024 => Err(bad(
+                "settings file is too large to save over (>16 MiB)",
+            )),
+            Ok(raw) => Ok(Some(raw)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let existing_raw = read_existing(path)?;
+    let text = settings_text(s, existing_raw.as_deref(), bundle);
+    // The merged file must stay inside the bound every
+    // reader enforces: writing past it would produce a
+    // settings file the next load refuses or reads as
+    // defaults, losing the saved values silently.
+    if text.len() > 16 * 1024 * 1024 {
+        return Err(bad(
+            "settings file is too large to save (>16 MiB); refusing to write a file no reader will load",
+        ));
+    }
     // The preserved lines came from the file as read
     // above; if it changed since, writing now would
     // clobber that change with a stale merge. Refuse and
@@ -8199,6 +8294,24 @@ pub fn profile_save(name: &str) -> io::Result<()> {
 
 pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
     let path = profile_path(name)?;
+    let read_input = |path: &Path| -> io::Result<Option<Vec<u8>>> {
+        match read_capped_path(path, 16 * 1024 * 1024) {
+            Ok(raw) if raw.len() > 16 * 1024 * 1024 => Err(bad(
+                "file is too large to snapshot into a profile",
+            )),
+            Ok(raw) => Ok(Some(raw)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    // The core settings are part of the snapshot too:
+    // capture the config bytes they are loaded from and
+    // recheck them before writing, so the snapshot is
+    // never a mixture of two configuration versions.
+    let config_raw = read_input(&config_path())?;
+    if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+        *cache = None;
+    }
     let mut snapshot = load_settings();
     overlay_env_switches(&mut snapshot);
     profile_save_switches(&mut snapshot, switches)?;
@@ -8214,60 +8327,48 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
             "the scan command carries a secret; remove it before saving a profile",
         ));
     }
-    match read_capped_path(&path, 16 * 1024 * 1024) {
-        Ok(raw) if raw.len() > 16 * 1024 * 1024 => {
+    // One snapshot of every input, merged in memory and
+    // written once: writing the core settings first and
+    // the dialog extras second left an intermediate
+    // profile behind on any later refusal, and a profile
+    // swapped between the secret check and that first
+    // write had its unchecked lines preserved into the
+    // snapshot. Every input is rechecked before the
+    // single write, so a refusal leaves the previous
+    // profile byte-identical.
+    let existing_raw = read_input(&path).map_err(|e| {
+        bad(&format!(
+            "profile {name:?} cannot be saved over ({e})"
+        ))
+    })?;
+    if let Some(raw) = &existing_raw {
+        if config_text_carries_secret(&decode_config_text(raw)) {
             return Err(bad(&format!(
-                "profile {name:?} is too large to save over"
+                "profile {name:?} carries a secret; remove it before saving the profile again"
             )));
         }
-        Ok(raw) => {
-            if config_text_carries_secret(&decode_config_text(&raw)) {
-                return Err(bad(&format!(
-                    "profile {name:?} carries a secret; remove it before saving the profile again"
-                )));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
     }
-    let mut extras: Vec<(&str, String)> = Vec::new();
+    let mut extras: Vec<(&str, &str, Option<Vec<u8>>)> = Vec::new();
     for (prefix, file) in PROFILE_EXTRAS {
-        match read_capped_path(
-            &config_dir().join(file),
-            16 * 1024 * 1024,
-        ) {
-            Ok(raw) if raw.len() > 16 * 1024 * 1024 => {
+        let raw = read_input(&config_dir().join(file)).map_err(|e| {
+            bad(&format!(
+                "{file} cannot be snapshotted into a profile ({e})"
+            ))
+        })?;
+        if let Some(raw) = &raw {
+            if config_text_carries_secret(&decode_config_text(raw)) {
                 return Err(bad(&format!(
-                    "{file} is too large to snapshot into a profile"
+                    "{file} carries a secret; remove it before saving a profile"
                 )));
             }
-            Ok(raw) => {
-                let extra = decode_config_text(&raw);
-                if config_text_carries_secret(&extra) {
-                    return Err(bad(&format!(
-                        "{file} carries a secret; remove it before saving a profile"
-                    )));
-                }
-                extras.push((prefix, extra));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
         }
+        extras.push((prefix, file, raw));
     }
-    save_settings_to(&snapshot, &path)?;
-    // Full snapshot: append both GUI extra files (default format,
-    // dictionary text, dialog options, ...) as prefixed lines.
-    let saved_raw = read_capped_path(&path, 16 * 1024 * 1024)?;
-    if saved_raw.len() > 16 * 1024 * 1024 {
-        return Err(bad(&format!(
-            "profile {name:?} is too large to snapshot into"
-        )));
-    }
-    let mut text = decode_config_text(&saved_raw);
-    // The save above preserves unknown lines, including a
-    // previous snapshot's extra lines; drop those so a key
-    // removed from the extra file does not resurrect from
-    // the old snapshot beside the fresh lines.
+    let mut text = settings_text(&snapshot, existing_raw.as_deref(), None);
+    // Preserved unknown lines include a previous
+    // snapshot's extra lines; drop those so a key
+    // removed from the extra file does not resurrect
+    // from the old snapshot beside the fresh lines.
     text = text
         .lines()
         .filter(|line| {
@@ -8278,8 +8379,9 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
         })
         .map(|line| format!("{line}\n"))
         .collect();
-    for (prefix, extra) in &extras {
-        for line in extra.lines() {
+    for (prefix, _, raw) in &extras {
+        let Some(raw) = raw else { continue };
+        for line in decode_config_text(raw).lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let k = k.trim();
                 if !k.is_empty()
@@ -8290,14 +8392,36 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
             }
         }
     }
-    // The merged text came from the file as read above;
-    // a change since then must not be clobbered by the
-    // stale merge.
-    let current_raw = read_capped_path(&path, 16 * 1024 * 1024)?;
-    if current_raw != saved_raw {
+    // The merged snapshot must stay inside the bound its
+    // readers enforce; each input fitting alone does not
+    // make the whole fit, and an oversized snapshot
+    // would refuse on every later apply.
+    if text.len() > 16 * 1024 * 1024 {
+        return Err(bad(&format!(
+            "profile {name:?} snapshot is too large to save (>16 MiB)"
+        )));
+    }
+    if read_input(&path).ok() != Some(existing_raw.clone()) {
         return Err(bad(
             "profile changed while saving; refusing to overwrite the change, save again",
         ));
+    }
+    if read_input(&config_path()).ok() != Some(config_raw.clone()) {
+        return Err(bad(
+            "configuration changed while saving the profile; refusing to snapshot a mixed version, save again",
+        ));
+    }
+    for (_, file, raw) in &extras {
+        if read_input(&config_dir().join(file)).ok() != Some(raw.clone()) {
+            return Err(bad(&format!(
+                "{file} changed while saving the profile; refusing to snapshot a mixed version, save again"
+            )));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
     atomic_write(&path, text.as_bytes())?;
     println!("profile {name:?} saved ({})", path.display());
@@ -8393,12 +8517,74 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
                 restore.push((file, lines));
             }
         }
-        save_settings(&s)?;
-        for (file, lines) in restore {
-            atomic_write(
-                &config_dir().join(file),
-                lines.join("\n").as_bytes(),
-            )?;
+        // Persisting is several files; a failure partway
+        // must not leave a mixed configuration behind.
+        // Capture every target first and roll back to it
+        // on any error.
+        let mut targets: Vec<PathBuf> = vec![config_path()];
+        targets.extend(
+            restore.iter().map(|(file, _)| config_dir().join(file)),
+        );
+        let mut originals: Vec<Option<Vec<u8>>> = Vec::new();
+        for target in &targets {
+            match read_capped_path(target, 16 * 1024 * 1024) {
+                Ok(raw) if raw.len() <= 16 * 1024 * 1024 => {
+                    originals.push(Some(raw));
+                }
+                Ok(_) => {
+                    return Err(bad(&format!(
+                        "{} is too large to apply a profile over",
+                        target.display()
+                    )));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    originals.push(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // A target that changed since capture is a
+        // concurrent update: persisting over it (or
+        // rolling back over it) would clobber that
+        // update with this snapshot.
+        for (target, original) in targets.iter().zip(&originals) {
+            let current = match read_capped_path(target, 16 * 1024 * 1024) {
+                Ok(raw) => Some(raw),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if &current != original {
+                return Err(bad(&format!(
+                    "{} changed while applying the profile; refusing to overwrite the change, apply again",
+                    target.display()
+                )));
+            }
+        }
+        let persisted = (|| -> io::Result<()> {
+            save_settings(&s)?;
+            for (file, lines) in &restore {
+                atomic_write(
+                    &config_dir().join(file),
+                    lines.join("\n").as_bytes(),
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = persisted {
+            for (target, original) in targets.iter().zip(&originals) {
+                match original {
+                    Some(bytes) => {
+                        let _ = atomic_write(target, bytes);
+                    }
+                    None => {
+                        let _ = fs::remove_file(target);
+                    }
+                }
+            }
+            if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+                *cache = None;
+            }
+            return Err(e);
         }
     }
     apply_profile_env(&s);
@@ -11727,16 +11913,16 @@ fn present_volume_numbers(path: &Path, prefix: &str, suffix: &str) -> Vec<u32> {
         };
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
-            let lower = fname.to_lowercase();
-            let prefix_l = prefix.to_lowercase();
-            let suffix_l = suffix.to_lowercase();
+            let lower = volume_fold_key(&fname);
+            let prefix_l = volume_fold_key(prefix);
+            let suffix_l = volume_fold_key(suffix);
             let stripped = lower.strip_prefix(&prefix_l).and_then(|s| {
                 if suffix_l.is_empty() {
                     Some(s.to_string())
                 } else if let Some(m) = s.strip_suffix(&suffix_l) {
                     Some(m.to_string())
                 } else if let Some(alt) = &alt_suffix {
-                    s.strip_suffix(&alt.to_lowercase()).map(|m| m.to_string())
+                    s.strip_suffix(&volume_fold_key(alt)).map(|m| m.to_string())
                 } else {
                     None
                 }
@@ -12069,13 +12255,16 @@ fn is_volume_set(path: &Path) -> bool {
     if ends_with_ci(&name, ".zip") {
         let zip_stem = &name[..name.len() - 4];
         for (f, _) in sibling_entries(path) {
-            let f = f.to_lowercase();
-            let stem_l = zip_stem.to_lowercase();
+            // Same fold as the set scans: a part under a
+            // spelling the filesystem equates with the stem
+            // still makes this a set.
+            let f = volume_fold_key(&f);
+            let stem_l = volume_fold_key(zip_stem);
             let spanned = f
-                .strip_prefix(&format!("{stem_l}.z"))
+                .strip_prefix(&format!("{stem_l}.Z"))
                 .is_some_and(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()));
             if spanned
-                || f == format!("{stem_l}.zip.001")
+                || f == format!("{stem_l}.ZIP.001")
                 || f == format!("{stem_l}.001")
             {
                 return true;
@@ -17176,7 +17365,9 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
                         .map(|n| n.to_string_lossy().into_owned())
                         .and_then(|n| parse_volume_name(&n))
                         .is_some_and(|(_, num, _, _, base)| {
-                            num == 1 && base.eq_ignore_ascii_case(&name)
+                            num == 1
+                                && volume_fold_key(&base)
+                                    == volume_fold_key(&name)
                         })
             });
             if let Some(first) = first {
@@ -23343,6 +23534,11 @@ pub(crate) fn sfx_shortcut_name(name: &str) -> Option<String> {
     if name.is_empty()
         || name == "."
         || name == ".."
+        || name.len() > 255
+        // A name that is only the shortcut suffix has no
+        // stem: it would land as a hidden ".lnk" link (or
+        // ".lnk.lnk" once the suffix is appended).
+        || name.eq_ignore_ascii_case(".lnk")
         || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
         || name.ends_with(['.', ' '])
         || name.chars().any(|c| c.is_control())
@@ -25754,6 +25950,24 @@ fn staged_trailer_edit<T>(
     what: &str,
     edit: impl FnOnce(&Path, Option<u32>) -> io::Result<T>,
 ) -> io::Result<T> {
+    staged_trailer_edit_expected(path, what, None, edit)
+}
+
+/// As `staged_trailer_edit`, with the digest of the exact
+/// version the caller validated against. Identity, size
+/// and times can be forged by a same-size in-place edit
+/// with restored times, so the digest is captured here
+/// and rechecked before install either way; a caller
+/// that validated a namespace against an earlier read
+/// (rename) passes its digest so a swap between its
+/// validation and this edit refuses instead of applying
+/// the validated decision to a different archive.
+fn staged_trailer_edit_expected<T>(
+    path: &Path,
+    what: &str,
+    expected: Option<[u8; 32]>,
+    edit: impl FnOnce(&Path, Option<u32>) -> io::Result<T>,
+) -> io::Result<T> {
     let layers = trailer_layers(path);
     if layers
         .iter()
@@ -25778,6 +25992,13 @@ fn staged_trailer_edit<T>(
     // staged copy is being worked on, installing over it
     // would silently discard that newer version.
     let identity = archive_identity(path)?;
+    let digest = file_digest(path)?;
+    if expected.is_some_and(|want| want != digest) {
+        return Err(bad(&format!(
+            "{} changed since it was validated; refusing to edit a different version",
+            path.display()
+        )));
+    }
     let (staged, staged_file) = staged_edit_file(path)?;
     let result = (|| -> io::Result<T> {
         {
@@ -25786,7 +26007,9 @@ fn staged_trailer_edit<T>(
             out.flush()?;
         }
         let value = edit(&staged, percent)?;
-        if archive_identity(path)? != identity {
+        if archive_identity(path)? != identity
+            || file_digest(path).ok() != Some(digest)
+        {
             return Err(bad(&format!(
                 "{} changed while it was being edited; refusing to replace the newer version",
                 path.display()
@@ -25811,7 +26034,16 @@ fn staged_trailer_preserved_edit<T>(
     what: &str,
     edit: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<T> {
-    staged_trailer_edit(path, what, |staged, percent| {
+    staged_trailer_preserved_edit_expected(path, what, None, edit)
+}
+
+fn staged_trailer_preserved_edit_expected<T>(
+    path: &Path,
+    what: &str,
+    expected: Option<[u8; 32]>,
+    edit: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    staged_trailer_edit_expected(path, what, expected, |staged, percent| {
         let value = edit(staged)?;
         if let Some(pct) = percent {
             protect_trailer_as(staged, pct, path)?;
@@ -28294,12 +28526,14 @@ fn roundtrip_blockers(
 }
 
 /// True when an entry is a symbolic link, by mode type
-/// bits or a stored target on a non-regular entry.
+/// bits or by a stored target. The target alone decides:
+/// an image entry can carry a link target beside regular
+/// mode bits, and extraction still creates the link, so
+/// trusting the mode would let a forged nested link embed
+/// files from outside the archive into a conversion.
 fn entry_is_symlink(info: &EntryInfo) -> bool {
     info.mode & 0o170000 == 0o120000
-        || (info.link_target.is_some()
-            && !info.hard_link
-            && info.mode & 0o170000 != 0o100000)
+        || (info.link_target.is_some() && !info.hard_link)
 }
 
 /// Streaming digest of one file, for convert snapshot
@@ -28333,9 +28567,39 @@ struct ConvertSnapshotFile {
 fn convert_snapshot(input: &Path) -> io::Result<Vec<ConvertSnapshotFile>> {
     let mut paths = vec![input.to_path_buf()];
     for part in volume_sibling_parts(input) {
+        // Cap before the alias scan, not after it: the
+        // scan is quadratic in look-alike names, so a cap
+        // checked only once the list is built bounds
+        // nothing.
+        if paths.len() > 10_000 {
+            return Err(bad(
+                "volume set has too many parts to snapshot for convert",
+            ));
+        }
         if !paths.iter().any(|p| paths_alias(p, &part)) {
+            // A volume part reached through a link reads
+            // bytes from wherever the link points, outside
+            // the set being converted; refuse instead of
+            // snapshotting and extracting through it.
+            if fs::symlink_metadata(&part)
+                .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+            {
+                return Err(bad(&format!(
+                    "volume part {} is not a regular file; refusing to convert through it",
+                    part.display()
+                )));
+            }
             paths.push(part);
         }
+    }
+    // The snapshot digests every part twice more before
+    // install; an unbounded sibling scan would turn a
+    // directory full of look-alike names into unbounded
+    // work before any entry is even listed.
+    if paths.len() > 10_000 {
+        return Err(bad(
+            "volume set has too many parts to snapshot for convert",
+        ));
     }
     let mut snapshot = Vec::new();
     for path in paths {
@@ -28376,6 +28640,16 @@ enum ConvertOutputState {
         identity: Option<(u64, u64)>,
         archive: Option<ArchiveIdentity>,
         link_target: Option<PathBuf>,
+        // Identity, size and times can all be forged by a
+        // same-size in-place edit with restored times; the
+        // digest is what proves the output about to be
+        // replaced is the one the overwrite decision saw.
+        // The link count rides along so a hard link gained
+        // mid-convert is not split by the install rename.
+        digest: Option<[u8; 32]>,
+        hard_links: u64,
+        is_symlink: bool,
+        is_file: bool,
     },
 }
 
@@ -28385,7 +28659,17 @@ fn convert_output_state(path: &Path) -> io::Result<ConvertOutputState> {
             Ok(ConvertOutputState::Absent)
         }
         Err(e) => Err(e),
-        Ok(meta) => Ok(ConvertOutputState::Present {
+        Ok(meta) => {
+            // A regular file whose bytes cannot be read
+            // cannot be proven unchanged later, so the
+            // state refuses instead of recording no digest
+            // and matching a forged replacement.
+            let digest = if fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                Some(file_digest(path)?)
+            } else {
+                None
+            };
+            Ok(ConvertOutputState::Present {
             identity: stable_file_identity(path),
             archive: if meta.is_file() || meta.file_type().is_symlink() {
                 archive_identity(path).ok()
@@ -28397,7 +28681,12 @@ fn convert_output_state(path: &Path) -> io::Result<ConvertOutputState> {
             } else {
                 None
             },
-        }),
+            digest,
+            hard_links: hard_link_count(path),
+            is_symlink: meta.file_type().is_symlink(),
+            is_file: meta.is_file(),
+            })
+        }
     }
 }
 
@@ -28411,10 +28700,7 @@ fn convert_output_state(path: &Path) -> io::Result<ConvertOutputState> {
 /// an archive of a different kind.
 fn convert_output_suffix(output: &Path) -> io::Result<String> {
     let af = env::var("RUSTAR_AF").unwrap_or_default();
-    if !af.is_empty() {
-        if matches!(af.as_str(), "zip" | "rar" | "7z") {
-            return Ok(format!(".{af}"));
-        }
+    if !af.is_empty() && !matches!(af.as_str(), "zip" | "rar" | "7z") {
         return Err(bad(&format!(
             "unknown -af format {af} (zip|rar|7z)"
         )));
@@ -28424,6 +28710,27 @@ fn convert_output_suffix(output: &Path) -> io::Result<String> {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
+    // An explicit -af format must agree with the name the
+    // product will carry: honoring it over an unpack-only
+    // or different-format name would install an archive
+    // of one kind under a name that claims another (an
+    // .iso or .exe full of ZIP bytes, a .zip full of RAR).
+    let named = if [".rar", ".7z"].iter().any(|s| name.ends_with(s)) {
+        Some(if name.ends_with(".rar") { "rar" } else { "7z" })
+    } else if is_zip_name(&name) {
+        Some("zip")
+    } else {
+        None
+    };
+    if !af.is_empty() {
+        if named != Some(af.as_str()) {
+            return Err(bad(&format!(
+                "convert output {} does not name the -af{af} format; rename the output to match the format being created",
+                output.display()
+            )));
+        }
+        return Ok(format!(".{af}"));
+    }
     for suffix in [
         ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2",
         ".tbz", ".txz", ".tzst", ".tar", ".rar", ".7z",
@@ -28623,6 +28930,17 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
         }
         ensure_not_sfx(&input_abs, "convert")?;
         ensure_no_trailing_data(&input_abs, "convert")?;
+        // An image carrying two directory trees lists
+        // only one of them; rebuilding over the input
+        // would drop the other tree with the replacement,
+        // whatever name the image was given.
+        if let Ok(Format::Legacy(kind)) = detect(&input_abs) {
+            if let Some(tree) = legacy::alternate_tree(&input_abs, kind) {
+                return Err(bad(&format!(
+                    "convert in place would drop the {tree} tree of this image; convert to a different output instead"
+                )));
+            }
+        }
     } else {
         // A different output leaves the input untouched,
         // but state the new archive does not carry is said
@@ -28774,18 +29092,38 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         extract(&input_abs, tmp.clone(), true)?;
         convert_snapshot_verify(&snapshot, "input")?;
+        // The whole extracted tree, not only its top
+        // level: a link nested in a subdirectory is
+        // followed by the ZIP/7z writers, embedding the
+        // outside file it points at into the converted
+        // archive. A forged entry the listing read as a
+        // regular file can still extract as such a link,
+        // so the tree itself is judged before archiving.
+        fn refuse_links(dir: &Path) -> io::Result<()> {
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for e in fs::read_dir(&dir)? {
+                    let e = e?;
+                    let meta = fs::symlink_metadata(e.path())?;
+                    if meta.file_type().is_symlink()
+                        || (!meta.is_file() && !meta.is_dir())
+                    {
+                        return Err(bad(&format!(
+                            "convert extracted a link or special entry {}; refusing to archive it",
+                            e.path().display()
+                        )));
+                    }
+                    if meta.is_dir() {
+                        stack.push(e.path());
+                    }
+                }
+            }
+            Ok(())
+        }
+        refuse_links(&tmp)?;
         let mut names: Vec<String> = Vec::new();
         for e in fs::read_dir(&tmp)? {
             let e = e?;
-            let meta = fs::symlink_metadata(e.path())?;
-            if meta.file_type().is_symlink()
-                || (!meta.is_file() && !meta.is_dir())
-            {
-                return Err(bad(&format!(
-                    "convert extracted a link or special entry {}; refusing to archive it",
-                    e.file_name().to_string_lossy()
-                )));
-            }
             names.push(e.file_name().to_string_lossy().into_owned());
         }
         if names.is_empty() {
@@ -28812,15 +29150,46 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
             ))
         })?;
         let want_files = infos.iter().filter(|e| !e.is_dir).count();
-        let want_size: u64 =
-            infos.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+        // Saturating: forged entry sizes near u64::MAX
+        // must not wrap the total into a match.
+        let want_size: u64 = infos
+            .iter()
+            .filter(|e| !e.is_dir)
+            .fold(0u64, |acc, e| acc.saturating_add(e.size));
         let got_files = converted.iter().filter(|e| !e.is_dir).count();
-        let got_size: u64 =
-            converted.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+        let got_size: u64 = converted
+            .iter()
+            .filter(|e| !e.is_dir)
+            .fold(0u64, |acc, e| acc.saturating_add(e.size));
         if got_files != want_files || got_size != want_size {
             return Err(bad(&format!(
                 "converted archive carries {got_files} file entries ({got_size} bytes) where the input listed {want_files} ({want_size} bytes); refusing to install a subset"
             )));
+        }
+        // Count and size alone cannot tell a renamed or
+        // swapped entry from the listed one; the file
+        // names must match as a set too, in the slash
+        // spelling extraction and creation both use.
+        let file_names = |entries: &[EntryInfo]| {
+            let mut names: Vec<String> = entries
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| {
+                    e.name
+                        .replace('\\', "/")
+                        .split('/')
+                        .filter(|part| !part.is_empty() && *part != ".")
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        if file_names(&converted) != file_names(&infos) {
+            return Err(bad(
+                "converted archive does not carry the file names the input listed; refusing to install a renamed subset",
+            ));
         }
         convert_snapshot_verify(&snapshot, "input")?;
         if convert_output_state(&output_abs)? != output_state {
@@ -29571,6 +29940,24 @@ fn rewrite_zip_manual_inner(
     append: &[&CollectEntry],
     allow_locked: bool,
 ) -> io::Result<(usize, usize)> {
+    rewrite_zip_manual_expected(
+        path,
+        decide,
+        comment_override,
+        append,
+        allow_locked,
+        None,
+    )
+}
+
+fn rewrite_zip_manual_expected(
+    path: &Path,
+    decide: impl FnMut(&ZipCdRecord) -> ZipKeep,
+    comment_override: Option<&[u8]>,
+    append: &[&CollectEntry],
+    allow_locked: bool,
+    expected: Option<[u8; 32]>,
+) -> io::Result<(usize, usize)> {
     if detect(path)? != Format::Zip {
         return Err(bad("only ZIP archives can be modified in place"));
     }
@@ -29580,9 +29967,14 @@ fn rewrite_zip_manual_inner(
     ensure_not_sfx(path, "archive modification")?;
     ensure_no_trailing_data(path, "archive modification")?;
     let mut decide = decide;
-    staged_trailer_preserved_edit(path, "modifying the archive", |staged| {
-        rewrite_zip_manual_raw(staged, &mut decide, comment_override, append, allow_locked)
-    })
+    staged_trailer_preserved_edit_expected(
+        path,
+        "modifying the archive",
+        expected,
+        |staged| {
+            rewrite_zip_manual_raw(staged, &mut decide, comment_override, append, allow_locked)
+        },
+    )
 }
 
 fn rewrite_zip_manual_raw(
@@ -29949,8 +30341,21 @@ fn rewrite_rar_entries(
     neutral: bool,
     apply: impl FnMut(&Path, &[EntryInfo]) -> io::Result<usize>,
 ) -> io::Result<usize> {
+    rewrite_rar_entries_expected(path, neutral, &[], apply)
+}
+
+/// As `rewrite_rar_entries`, with digests of the exact
+/// set version the caller validated against (rename):
+/// a swap between validation and rewrite refuses
+/// instead of applying the decision to another archive.
+fn rewrite_rar_entries_expected(
+    path: &Path,
+    neutral: bool,
+    expected: &[(PathBuf, [u8; 32])],
+    apply: impl FnMut(&Path, &[EntryInfo]) -> io::Result<usize>,
+) -> io::Result<usize> {
     if !neutral {
-        return rewrite_rar_entries_inner(path, apply);
+        return rewrite_rar_entries_inner(path, expected, apply);
     }
     let saved: Vec<(&str, Option<String>)> = CANONICAL_OP_ENV
         .iter()
@@ -29964,7 +30369,7 @@ fn rewrite_rar_entries(
     env::set_var("RUSTAR_LEVEL", "5");
     env::set_var("RUSTAR_METHOD", "default");
     env::set_var("RUSTAR_DICTIONARY", (32 * 1024 * 1024).to_string());
-    let result = rewrite_rar_entries_inner(path, apply);
+    let result = rewrite_rar_entries_inner(path, expected, apply);
     for (k, v) in saved {
         match v {
             Some(v) => env::set_var(k, v),
@@ -29988,8 +30393,17 @@ fn unknown_service_block(path: &Path) -> Option<String> {
 
 fn rewrite_rar_entries_inner(
     path: &Path,
+    expected: &[(PathBuf, [u8; 32])],
     mut apply: impl FnMut(&Path, &[EntryInfo]) -> io::Result<usize>,
 ) -> io::Result<usize> {
+    for (file, want) in expected {
+        if file_digest(file).ok() != Some(*want) {
+            return Err(bad(&format!(
+                "{} changed since it was validated; refusing to edit a different version",
+                file.display()
+            )));
+        }
+    }
     ensure_unlocked(path)?;
     ensure_no_trailing_data(path, "archive modification")?;
     // A repack regenerates CMT/QO/RR and drops every other
@@ -30013,7 +30427,12 @@ fn rewrite_rar_entries_inner(
     // The repack is computed from this exact file version
     // (and set, for volumes): installing over a version
     // replaced mid-repack would discard it silently.
-    let identities: Vec<(PathBuf, ArchiveIdentity)> = {
+    // Identity, size and times can be forged by a
+    // same-size in-place edit with restored times, so
+    // each part also carries its digest; a part whose
+    // identity cannot be read refuses instead of dropping
+    // out of the check.
+    let set_files: Vec<PathBuf> = {
         let mut files = vec![path.to_path_buf()];
         if is_volume_set(path) {
             files.extend(existing_volume_files(path));
@@ -30021,10 +30440,16 @@ fn rewrite_rar_entries_inner(
         files.sort();
         files.dedup();
         files
-            .into_iter()
-            .filter_map(|f| archive_identity(&f).ok().map(|id| (f, id)))
-            .collect()
     };
+    let mut identities: Vec<(PathBuf, ArchiveIdentity, [u8; 32])> =
+        Vec::with_capacity(set_files.len());
+    for file in &set_files {
+        identities.push((
+            file.clone(),
+            archive_identity(file)?,
+            file_digest(file)?,
+        ));
+    }
     let infos = list_entry_infos(path)?;
     let info = rar5_service::service_info(path);
     // Trailer/service state the repack must not silently drop:
@@ -30273,12 +30698,30 @@ fn rewrite_rar_entries_inner(
             let _ = fs::remove_dir_all(&build_dir);
             return Err(e);
         }
-        for (file, identity) in &identities {
-            if archive_identity(file).ok().as_ref() != Some(identity) {
+        for (file, identity, digest) in &identities {
+            if archive_identity(file).ok().as_ref() != Some(identity)
+                || file_digest(file).ok() != Some(*digest)
+            {
                 let _ = fs::remove_dir_all(&build_dir);
                 return Err(bad(&format!(
                     "{} changed while it was being rewritten; refusing to replace the newer version",
                     file.display()
+                )));
+            }
+        }
+        // A part that appeared beside the set while the
+        // repack ran was never read; replacing the set
+        // whole would delete it unread.
+        if volume && set_files.len() > 1 {
+            let mut now = vec![path.to_path_buf()];
+            now.extend(existing_volume_files(path));
+            now.sort();
+            now.dedup();
+            if now != set_files {
+                let _ = fs::remove_dir_all(&build_dir);
+                return Err(bad(&format!(
+                    "the volume set beside {} changed while it was being rewritten; refusing to replace it",
+                    path.display()
                 )));
             }
         }
@@ -32025,14 +32468,14 @@ fn byte_split_parts(
             .into_owned();
         match parse_volume_name(&name) {
             Some((_, _, _, suffix, base))
-                if base.eq_ignore_ascii_case(&fname)
+                if volume_fold_key(&base) == volume_fold_key(&fname)
                     && !suffix.eq_ignore_ascii_case(".rar")
                     && !suffix.eq_ignore_ascii_case(".exe") =>
             {
                 candidates.push(part.clone());
             }
             Some((_, _, _, _, base))
-                if base.eq_ignore_ascii_case(&fname) =>
+                if volume_fold_key(&base) == volume_fold_key(&fname) =>
             {
                 native.push(part.clone());
             }
@@ -33840,6 +34283,28 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
             }
         }
     }
+    // The namespace validation below is only valid for
+    // the exact bytes listed; bind the rewrite to those
+    // bytes so a swap (or a same-size in-place edit with
+    // restored times) between validation and rewrite
+    // refuses instead of renaming into a namespace that
+    // was never checked.
+    let expected: Vec<(PathBuf, [u8; 32])> = {
+        let mut files = vec![path.to_path_buf()];
+        files.extend(volume_sibling_parts(path));
+        files.sort();
+        files.dedup();
+        if files.len() > 10_000 {
+            return Err(bad(
+                "volume set has too many parts to validate for rename",
+            ));
+        }
+        let mut digests = Vec::with_capacity(files.len());
+        for file in files {
+            digests.push((file.clone(), file_digest(&file)?));
+        }
+        digests
+    };
     let infos = list_entry_infos(path)?;
     for (old, _) in &renames {
         let old_prefix = format!("{old}/");
@@ -33937,7 +34402,7 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
         // not collide with destinations that are themselves
         // being renamed away.
         let renames_c = renames.clone();
-        rewrite_rar_entries(path, true, |staging, _infos| {
+        rewrite_rar_entries_expected(path, true, &expected, |staging, _infos| {
             let mut temps: Vec<PathBuf> = Vec::with_capacity(renames_c.len());
             for (idx, (old, _)) in renames_c.iter().enumerate() {
                 let src = staging.join(old);
@@ -33968,7 +34433,11 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
             Ok(renames_c.len())
         })?;
     } else {
-        let (_copied, changed) = rewrite_zip_manual(
+        let expected_digest = expected
+            .iter()
+            .find(|(file, _)| file == path)
+            .map(|(_, digest)| *digest);
+        let (_copied, changed) = rewrite_zip_manual_expected(
             path,
             |rec| match map_name(&rec.name) {
                 Some((_, final_name)) => ZipKeep::Rename(final_name),
@@ -33976,6 +34445,8 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
             },
             None,
             &[],
+            false,
+            expected_digest,
         )?;
         if changed == 0 {
             return Err(bad(&format!(
@@ -49037,6 +49508,198 @@ mod tests {
         assert!(convert(&part1, &part1).is_err());
         assert_eq!(fs::read(&part1).unwrap(), &whole[..half]);
         assert_eq!(fs::read(&part2).unwrap(), &whole[half..]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_snapshot_rename_volume_and_zero_guards() {
+        let _lock = env_lock();
+        for key in ["RUSTAR_AF", "RUSTAR_FORCE", "RUSTAR_OL"] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let dir = unique_temp_dir("rustrar-convert-guards").unwrap();
+        let src = dir.join("a.txt");
+        fs::write(&src, b"hello").unwrap();
+        let plain = dir.join("plain.zip");
+        create_archive(&plain, &[src.to_string_lossy().into_owned()]).unwrap();
+        let plain_bytes = fs::read(&plain).unwrap();
+
+        // A stored link target is a link whatever the mode
+        // bits claim, and a nested link entry refuses the
+        // conversion whole instead of embedding its target.
+        let mut forged = EntryInfo::basic("sub/link".into(), 4, false);
+        forged.mode = 0o100644;
+        forged.link_target = Some("/etc/hostname".into());
+        assert!(entry_is_symlink(&forged));
+        let nested = {
+            let mut builder = tar::Builder::new(Vec::new());
+            for (name, kind, link, data) in [
+                ("good.txt", tar::EntryType::Regular, None, &b"good"[..]),
+                (
+                    "sub/link",
+                    tar::EntryType::Symlink,
+                    Some("/etc/hostname"),
+                    &b""[..],
+                ),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_entry_type(kind);
+                if let Some(link) = link {
+                    header.set_link_name(link).unwrap();
+                }
+                header.as_old_mut().name[..name.len()]
+                    .copy_from_slice(name.as_bytes());
+                header.set_cksum();
+                builder.append(&header, data).unwrap();
+            }
+            let path = dir.join("nested.tar");
+            fs::write(&path, builder.into_inner().unwrap()).unwrap();
+            path
+        };
+        let nested_bytes = fs::read(&nested).unwrap();
+        let out = dir.join("nested.zip");
+        assert!(convert(&nested, &out).is_err());
+        assert!(!out.exists());
+        assert_eq!(fs::read(&nested).unwrap(), nested_bytes);
+
+        // -af must agree with the output name: no ZIP
+        // bytes under an image name, no RAR under .zip.
+        env::set_var("RUSTAR_AF", "zip");
+        let image_out = dir.join("out.iso");
+        fs::write(&image_out, b"sentinel").unwrap();
+        env::set_var("RUSTAR_FORCE", "1");
+        assert!(convert(&plain, &image_out).is_err());
+        assert_eq!(fs::read(&image_out).unwrap(), b"sentinel");
+        env::set_var("RUSTAR_AF", "rar");
+        assert!(convert(&plain, &dir.join("mismatch.zip")).is_err());
+        env::remove_var("RUSTAR_AF");
+        env::remove_var("RUSTAR_FORCE");
+        assert_eq!(fs::read(&plain).unwrap(), plain_bytes);
+
+        // In-place convert of a two-tree image under an
+        // archive name refuses instead of dropping the
+        // tree the listing does not show.
+        let mut image = vec![0u8; 21 * 2048];
+        for (sector, kind, joliet) in [(16usize, 1u8, false), (17, 2, true), (18, 255, false)] {
+            let at = sector * 2048;
+            image[at] = kind;
+            image[at + 1..at + 6].copy_from_slice(b"CD001");
+            image[at + 6] = 1;
+            if joliet {
+                image[at + 88..at + 91].copy_from_slice(b"%/@");
+            }
+        }
+        let misnamed = dir.join("image.zip");
+        fs::write(&misnamed, &image).unwrap();
+        let err = convert(&misnamed, &misnamed).unwrap_err();
+        assert!(err.to_string().contains("tree"), "{err}");
+        assert_eq!(fs::read(&misnamed).unwrap(), image);
+
+        // Volume scans fold like the filesystem: a part
+        // under a long-s spelling belongs to the set.
+        fs::write(dir.join("\u{17f}et.part1.rar"), b"one").unwrap();
+        fs::write(dir.join("set.part2.rar"), b"two").unwrap();
+        let parts = existing_volume_files(&dir.join("set.rar"));
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        fs::write(dir.join("\u{17f}et.zip.001"), b"one").unwrap();
+        fs::write(dir.join("set.zip.002"), b"two").unwrap();
+        let parts = existing_volume_files(&dir.join("set.zip"));
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(is_volume_set(&dir.join("set.zip")));
+        // The convert output state binds the exact bytes:
+        // a same-size edit changes it.
+        let state_before = convert_output_state(&plain).unwrap();
+        let mut forged_bytes = plain_bytes.clone();
+        forged_bytes[10] ^= 1;
+        fs::write(&plain, &forged_bytes).unwrap();
+        assert!(convert_output_state(&plain).unwrap() != state_before);
+        fs::write(&plain, &plain_bytes).unwrap();
+
+        // A rewrite bound to a validated digest refuses a
+        // different version byte-identically.
+        let wrong = [7u8; 32];
+        assert!(rewrite_zip_manual_expected(
+            &plain,
+            |_| ZipKeep::Keep,
+            None,
+            &[],
+            false,
+            Some(wrong),
+        )
+        .is_err());
+        assert_eq!(fs::read(&plain).unwrap(), plain_bytes);
+        assert!(staged_trailer_edit_expected(
+            &plain,
+            "editing",
+            Some(wrong),
+            |_, _| Ok(()),
+        )
+        .is_err());
+        assert_eq!(fs::read(&plain).unwrap(), plain_bytes);
+
+        // Zero-entry and directory-only archives: the
+        // first refuses, the second converts its tree.
+        let empty = dir.join("empty.zip");
+        create_archive(&empty, &[src.to_string_lossy().into_owned()]).unwrap();
+        delete_entries(&empty, &["a.txt".into()]).unwrap();
+        assert!(list_entry_infos(&empty).unwrap().is_empty());
+        let empty_bytes = fs::read(&empty).unwrap();
+        assert!(convert(&empty, &empty).is_err());
+        assert_eq!(fs::read(&empty).unwrap(), empty_bytes);
+        let dir_only = {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_entry_type(tar::EntryType::Directory);
+            header.as_old_mut().name[..8].copy_from_slice(b"onlydir/");
+            header.set_cksum();
+            builder.append(&header, &b""[..]).unwrap();
+            let path = dir.join("dir-only.tar");
+            fs::write(&path, builder.into_inner().unwrap()).unwrap();
+            path
+        };
+        let dir_out = dir.join("dir-only.zip");
+        convert(&dir_only, &dir_out).unwrap();
+        assert!(
+            list_entry_infos(&dir_out)
+                .unwrap()
+                .iter()
+                .any(|e| e.is_dir && e.name.contains("onlydir"))
+        );
+
+        // Dialog extra updates merge over current keys
+        // and refuse past the reader bound untouched.
+        let extra = dir.join("gui-extra.txt");
+        fs::write(&extra, "theme=dark\ncustom=keep\n").unwrap();
+        update_kv_file(&extra, &[("theme", "light")]).unwrap();
+        let text = fs::read_to_string(&extra).unwrap();
+        assert!(text.contains("theme=light"), "{text}");
+        assert!(text.contains("custom=keep"), "{text}");
+        let big_value = "x".repeat(16 * 1024 * 1024);
+        assert!(update_kv_file(&extra, &[("big", &big_value)]).is_err());
+        assert_eq!(fs::read_to_string(&extra).unwrap(), text);
+
+        // A settings save past the reader bound refuses
+        // byte-identically instead of writing defaults
+        // for the next load.
+        let config = dir.join("config.toml");
+        fs::write(&config, b"sentinel").unwrap();
+        let mut settings = Settings::default();
+        settings.scan_cmd = big_value;
+        assert!(save_settings_to(&settings, &config).is_err());
+        assert_eq!(fs::read(&config).unwrap(), b"sentinel");
+
+        // Shortcut names with no stem or no room for the
+        // suffix refuse.
+        assert_eq!(sfx_shortcut_name(".lnk"), None);
+        assert_eq!(sfx_shortcut_name(".LNK"), None);
+        assert_eq!(sfx_shortcut_name(&"x".repeat(256)), None);
+        assert!(sfx_shortcut_name("My App.lnk").is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

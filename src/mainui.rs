@@ -239,20 +239,56 @@ pub fn activate_show_command(iconic: bool) -> i32 {
 /// path, the actual failure after a preamble) is worse
 /// than a light box in a dark theme.
 pub fn msg_box_wrapped_lines(text: &str) -> usize {
+    // Display width, not character count: wide glyphs
+    // take two cells and a tab advances to a stop, so
+    // counting characters under-measures exactly the
+    // long paths and CJK names that then clip.
+    fn width(line: &str) -> usize {
+        let mut cells = 0usize;
+        for c in line.chars() {
+            cells += match c {
+                '\t' => 8 - (cells % 8),
+                c if ('\u{1100}'..='\u{115f}').contains(&c)
+                    || ('\u{2e80}'..='\u{a4cf}').contains(&c)
+                    || ('\u{ac00}'..='\u{d7a3}').contains(&c)
+                    || ('\u{f900}'..='\u{faff}').contains(&c)
+                    || ('\u{fe30}'..='\u{fe4f}').contains(&c)
+                    || ('\u{ff00}'..='\u{ff60}').contains(&c)
+                    || ('\u{ffe0}'..='\u{ffe6}').contains(&c)
+                    || ('\u{1f300}'..='\u{1f64f}').contains(&c)
+                    || ('\u{20000}'..='\u{3fffd}').contains(&c) =>
+                {
+                    2
+                }
+                c if c.is_control() => 0,
+                _ => 1,
+            };
+        }
+        cells
+    }
     text.lines()
-        .map(|line| {
-            let chars = line.chars().count();
-            (chars / 52).max(1)
-                + usize::from(chars % 52 > 0 && chars > 52)
-        })
+        .map(|line| width(line).div_ceil(52).max(1))
         .sum::<usize>()
         .max(1)
 }
 
 /// Whether the themed dark message box can show the whole
-/// text within its height cap.
+/// text within its height cap. A NUL in the text or
+/// caption truncates the native string conversion, so
+/// such a box goes native instead of showing a prefix
+/// as if it were the whole error.
 pub fn dark_msg_box_fits(text: &str) -> bool {
-    msg_box_wrapped_lines(text) <= 18
+    !text.contains('\0') && msg_box_wrapped_lines(text) <= 18
+}
+
+/// Whether the dark box can show caption and text whole:
+/// the caption shares the fixed dialog width, so a long
+/// caption clips there even when the text fits.
+pub fn dark_msg_box_fits_captioned(caption: &str, text: &str) -> bool {
+    dark_msg_box_fits(text)
+        && !caption.contains('\0')
+        && msg_box_wrapped_lines(caption) <= 1
+        && caption.chars().count() <= 52
 }
 
 /// Address-bar history: most recent first, deduplicated
@@ -605,6 +641,16 @@ mod tests {
         assert!(!dark_msg_box_fits(&"x".repeat(52 * 18 + 1)));
         assert!(!dark_msg_box_fits(&"line\n".repeat(19)));
         assert_eq!(msg_box_wrapped_lines(""), 1);
+        // Wide glyphs and tabs measure by display width,
+        // a NUL truncates the native conversion, and a
+        // long caption clips in the fixed dialog width:
+        // all three go to the native box.
+        assert_eq!(msg_box_wrapped_lines(&"\u{6c49}".repeat(27)), 2);
+        assert!(!dark_msg_box_fits(&"\u{6c49}".repeat(52 * 9 + 1)));
+        assert_eq!(msg_box_wrapped_lines("\t\t\t\t\t\t\t"), 2);
+        assert!(!dark_msg_box_fits("error\0tail"));
+        assert!(!dark_msg_box_fits_captioned(&"c".repeat(53), "error"));
+        assert!(dark_msg_box_fits_captioned("RustRAR", "error"));
     }
 
     #[test]

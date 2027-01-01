@@ -1038,7 +1038,7 @@ fn dark_msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> Option<i3
     // 210 DU. A text past the height cap falls back to
     // the native box, which grows: clipping the tail of
     // a long error hides the part that matters.
-    if !crate::mainui::dark_msg_box_fits(text) {
+    if !crate::mainui::dark_msg_box_fits_captioned(caption, text) {
         return None;
     }
     let lines: usize = crate::mainui::msg_box_wrapped_lines(text).clamp(1, 18);
@@ -1519,6 +1519,11 @@ fn save_kv(path: &Path, map: &HashMap<String, String>) -> io::Result<()> {
             crate::batch2::line_value_encode(&map[k])
         ));
     }
+    if text.len() > 16 * 1024 * 1024 {
+        return Err(io::Error::other(
+            "dialog settings file is too large to save",
+        ));
+    }
     crate::atomic_write(path, text.as_bytes())
 }
 fn load_lines(path: &Path) -> Vec<String> {
@@ -1544,6 +1549,11 @@ fn save_lines(path: &Path, lines: &[String]) -> io::Result<()> {
         .map(|l| crate::batch2::line_value_encode(l))
         .collect::<Vec<_>>()
         .join("\n");
+    if text.len() > 16 * 1024 * 1024 {
+        return Err(io::Error::other(
+            "dialog settings file is too large to save",
+        ));
+    }
     crate::atomic_write(path, text.as_bytes())
 }
 fn log_line(text: &str) {
@@ -1578,11 +1588,10 @@ fn extra_get(key: &str) -> Option<String> {
     load_kv(&extra_path()).get(key).cloned()
 }
 fn extra_set(pairs: &[(&str, &str)]) {
-    let mut map = load_kv(&extra_path());
-    for (k, v) in pairs {
-        map.insert(k.to_string(), v.to_string());
-    }
-    let _ = save_kv(&extra_path(), &map);
+    // Merge over the current file with a change check,
+    // so a concurrent dialog update is not clobbered by
+    // a stale map.
+    let _ = crate::update_kv_file(&extra_path(), pairs);
 }
 
 /// Set (or clear) the env vars the crate operations read. A `None` value
@@ -19609,6 +19618,15 @@ pub fn create_sfx_shortcut(
     };
     let name = crate::sfx_shortcut_name(&raw_name)
         .ok_or_else(|| io::Error::other("SFX shortcut name is not a plain file name"))?;
+    // The appended suffix must fit the component limit
+    // before anything at the target name is removed: a
+    // save that then fails on length would otherwise
+    // have already deleted the previous shortcut.
+    if crate::sfx_shortcut_link_name(&name).len() + 4 > 255 {
+        return Err(io::Error::other(
+            "SFX shortcut name is too long for a shortcut file",
+        ));
+    }
     let link_path = folder.join(format!(
         "{}.lnk",
         crate::sfx_shortcut_link_name(&name)
