@@ -6,6 +6,29 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// The archive a rename dialog may act on: the one it was
+/// opened from, only while that same archive version is
+/// still the loaded one. A dialog left open across opening
+/// another archive (or a reload of a changed file) names
+/// an entry of the old version, and confirming it against
+/// the new one would rename whatever entry shares the name
+/// there.
+fn rename_target_archive<'a>(
+    dialog_archive: Option<&'a Path>,
+    dialog_identity: Option<crate::ArchiveIdentity>,
+    loaded_archive: Option<&Path>,
+    loaded_identity: Option<crate::ArchiveIdentity>,
+) -> Option<&'a Path> {
+    let dialog_archive = dialog_archive?;
+    if dialog_identity.is_none()
+        || loaded_archive != Some(dialog_archive)
+        || loaded_identity != dialog_identity
+    {
+        return None;
+    }
+    Some(dialog_archive)
+}
+
 /// Toolbar PNGs, 48x36 set (resource ids x003). Button ids:
 /// 100 Add, 101 Benchmark, 102 Comment, 103 Convert, 104 Delete, 105 Exit,
 /// 106 Extract, 107 Extract To, 108 Find, 109 Info, 110 Lock, 111 Print,
@@ -368,6 +391,13 @@ pub struct App {
     rename_new: String,
     rename_extra: usize,
     rename_confirm_dup: bool,
+    /// Archive and identity the rename dialog was opened
+    /// from: the name it carries belongs to that version,
+    /// so confirming after another archive opens (or the
+    /// file changes under the dialog) must not rename an
+    /// entry in a different archive.
+    rename_archive: Option<PathBuf>,
+    rename_identity: Option<crate::ArchiveIdentity>,
     pending_delete: Option<Vec<String>>,
     delete_extra: usize,
     show_comment: bool,
@@ -1321,6 +1351,8 @@ impl Default for App {
             rename_new: String::new(),
             rename_extra: 0,
             rename_confirm_dup: false,
+            rename_archive: None,
+            rename_identity: None,
             pending_delete: None,
             delete_extra: 0,
             show_comment: false,
@@ -1816,6 +1848,11 @@ impl App {
         let listed = with_env(&snapshot, || crate::list_entry_infos_snapshot(&path));
         match listed {
             Ok((entries, identity)) => {
+                if self.archive.as_ref() != Some(&path)
+                    || self.archive_identity != Some(identity)
+                {
+                    self.clear_archive_dialogs();
+                }
                 self.status = format!("{} entries", entries.len());
                 self.entries = entries;
                 self.archive_identity = Some(identity);
@@ -1837,6 +1874,7 @@ impl App {
             Err(e) => {
                 // Never leave the previous archive loaded on failure:
                 // Extract/Test would silently act on the old archive.
+                self.clear_archive_dialogs();
                 self.archive = None;
                 self.archive_identity = None;
                 self.entries.clear();
@@ -1858,6 +1896,7 @@ impl App {
             self.password_bound = None;
             crate::set_password(None);
         }
+        self.clear_archive_dialogs();
         self.archive = None;
         self.archive_identity = None;
         self.entries.clear();
@@ -2231,7 +2270,24 @@ impl App {
                 .map_err(|e| format!("Delete failed: {e}"))
         });
     }
+    /// Drop dialog state that names entries of the archive
+    /// being left, so a later confirm cannot act on the
+    /// archive that replaced it.
+    fn clear_archive_dialogs(&mut self) {
+        self.show_rename = false;
+        self.rename_archive = None;
+        self.rename_identity = None;
+        self.pending_delete = None;
+        self.show_comment = false;
+    }
     fn rename_selected(&mut self) {
+        // One row only: renaming the first of several
+        // selected rows by sorted order would silently
+        // leave the rest the user selected untouched.
+        if self.selected.len() != 1 {
+            self.status = "Select one entry to rename".into();
+            return;
+        }
         let Some(row_name) = self.selected_row_names().into_iter().next() else {
             self.status = "Select an entry to rename".into();
             return;
@@ -2240,7 +2296,24 @@ impl App {
         self.rename_new = self.rename_old.clone();
         self.rename_extra = self.name_op_extra(&[row_name]);
         self.rename_confirm_dup = false;
+        self.rename_archive = self.archive.clone();
+        self.rename_identity = self.archive_identity;
         self.show_rename = true;
+    }
+    /// The archive a rename confirm may act on: only the
+    /// one the dialog was opened from, still loaded and
+    /// still the same file version.
+    fn rename_target(&self) -> Option<PathBuf> {
+        rename_target_archive(
+            self.rename_archive.as_deref(),
+            self.rename_identity,
+            self.archive.as_deref(),
+            self.archive_identity,
+        )
+        .map(Path::to_path_buf)
+        .filter(|path| {
+            crate::archive_identity(path).ok() == self.rename_identity
+        })
     }
     fn comment_selected(&mut self) {
         let Some(p) = self.archive.clone() else { return };
@@ -4876,7 +4949,7 @@ impl App {
                         && self.rename_new.trim() != self.rename_old
                         && (self.rename_extra == 0 || self.rename_confirm_dup);
                     if ui.add_enabled(ready, egui::Button::new("OK")).clicked() {
-                        if let Some(p) = self.archive.clone() {
+                        if let Some(p) = self.rename_target() {
                             let old = self.rename_old.clone();
                             let new = self.rename_new.trim().to_string();
                             let snapshot = self.neutral_snapshot();
@@ -4890,8 +4963,12 @@ impl App {
                                     })
                                     .map_err(|e| format!("Rename failed: {e}"))
                             });
+                        } else {
+                            self.status = "The archive changed since the rename dialog opened; reopen it and rename again".into();
                         }
                         self.show_rename = false;
+                        self.rename_archive = None;
+                        self.rename_identity = None;
                     }
                     if ui.button("Cancel").clicked() {
                         self.show_rename = false;
@@ -6729,6 +6806,56 @@ mod decode_tests {
         assert!(env.vars.is_empty());
         assert_eq!(env.password.as_deref(), Some("secret"));
         assert!(env.keep_password);
+    }
+
+    #[test]
+    fn rename_dialog_stays_bound_to_its_archive() {
+        use std::path::Path;
+        let identity = crate::ArchiveIdentity {
+            stable: Some((1, 2)),
+            size: 100,
+            modified: Some((3, 4)),
+            changed: Some((5, 6)),
+        };
+        let changed = crate::ArchiveIdentity {
+            size: 101,
+            ..identity
+        };
+        let dialog = Path::new("/tmp/first.zip");
+        // Same archive, same version: the confirm acts.
+        assert_eq!(
+            super::rename_target_archive(
+                Some(dialog),
+                Some(identity),
+                Some(dialog),
+                Some(identity)
+            ),
+            Some(dialog)
+        );
+        // Another archive loaded, the same path reloaded
+        // after a change, or no archive at all: the
+        // dialog's entry name belongs to the old version
+        // and the confirm must not act.
+        for (loaded, loaded_identity) in [
+            (Some(Path::new("/tmp/second.zip")), Some(identity)),
+            (Some(dialog), Some(changed)),
+            (Some(dialog), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                super::rename_target_archive(
+                    Some(dialog),
+                    Some(identity),
+                    loaded,
+                    loaded_identity
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            super::rename_target_archive(None, None, Some(dialog), Some(identity)),
+            None
+        );
     }
 
     #[test]

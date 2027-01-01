@@ -19484,20 +19484,22 @@ pub fn create_sfx_shortcut(
     let name = crate::sfx_shortcut_name(&raw_name)
         .ok_or_else(|| io::Error::other("SFX shortcut name is not a plain file name"))?;
     let link_path = folder.join(format!("{name}.lnk"));
-    // A link or junction planted at the .lnk name is
-    // removed itself, never followed: saving through it
-    // would overwrite its target outside the known folder.
-    // A real folder at the name refuses; a plain file is
-    // the previous shortcut and is replaced as before.
+    // Whatever sits at the .lnk name is removed itself,
+    // never saved through: a link or junction would
+    // redirect the save to its target outside the known
+    // folder, and a hard link would truncate the other
+    // name's file the same way. A real folder at the name
+    // refuses; a plain file is the previous shortcut and
+    // is replaced by unlinking it first, so the save
+    // creates a fresh file at the name.
     if let Ok(meta) = std::fs::symlink_metadata(&link_path) {
-        if meta.file_type().is_symlink() {
-            std::fs::remove_file(&link_path)
-                .or_else(|_| std::fs::remove_dir(&link_path))?;
-        } else if meta.is_dir() {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
             return Err(io::Error::other(
                 "SFX shortcut name is an existing folder",
             ));
         }
+        std::fs::remove_file(&link_path)
+            .or_else(|_| std::fs::remove_dir(&link_path))?;
     }
     unsafe {
         let _ = OleInitialize(None);

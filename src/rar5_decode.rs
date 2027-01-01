@@ -1246,10 +1246,7 @@ impl Archive {
     /// before any plaintext is produced, the encryption header
     /// checks before any header is decrypted.
     fn keys_for(&mut self, salt: &[u8; 16], kdf: u8) -> io::Result<Keys> {
-        if kdf > 24 {
-            // 2^24 PBKDF2 rounds is already far beyond any real
-            // archive (encoder writes 15); a forged count must
-            // not hang extraction.
+        if !crate::rar5_kdf_in_range(kdf) {
             return Err(corrupt("encryption KDF count out of range"));
         }
         if let Some((_, _, keys)) = self
