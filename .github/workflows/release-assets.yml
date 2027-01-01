@@ -12,6 +12,7 @@ permissions:
 jobs:
   upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       # The artifact must come from a successful run of
       # the build workflow: artifacts upload even when a

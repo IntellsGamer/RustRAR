@@ -1,6 +1,11 @@
 name: build
+# Manual dispatch only, like every workflow here: CI
+# does not run on push. Read-only token: this workflow
+# publishes nothing, it only uploads run artifacts.
 on:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   # Second-reader cross-check: independent readers (7-Zip with its
   # RAR codec, libarchive, unar) must extract RustRAR archives
@@ -9,6 +14,7 @@ jobs:
   # covered by the spec-conformance unit test plus local runs.
   crosscheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,7 +35,7 @@ jobs:
           listed=$(cargo test --release --locked -- --list)
           count=$(printf '%s\n' "$listed" | grep -c ': test$' || true)
           echo "unit tests listed: $count"
-          test "$count" -ge 100
+          test "$count" -ge 240
           cargo test --release --locked -- --test-threads=1
       - name: Shell crate tests
         # On Linux the shell crate is an empty stub, so this
@@ -41,6 +47,7 @@ jobs:
         run: bash tests/crosscheck.sh ./target/release/rustrar
   windows:
     runs-on: windows-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -124,7 +131,7 @@ jobs:
           $listed = cargo test --release --locked -- --list 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed: $LASTEXITCODE" }
           $count = ([regex]::Matches($listed, ': test')).Count
-          if ($count -lt 100) { throw "only $count unit tests in the Windows test binary" }
+          if ($count -lt 240) { throw "only $count unit tests in the Windows test binary" }
           Write-Host "unit tests listed: $count"
           foreach ($name in 'additional_switches_accept_mlp_mc_me', 'elevation_replays_recorded_action_for_same_archive', 'silent_only_explicit_values_suppress_prompts', 'bare_rc_stale_sets_and_duplicate_volumes') {
             if ($listed -notmatch [regex]::Escape($name)) {
@@ -147,7 +154,7 @@ jobs:
           $listed = cargo test --release --locked -p rustrar-shell -- --list 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed: $LASTEXITCODE" }
           $count = ([regex]::Matches($listed, ': test')).Count
-          if ($count -lt 3) { throw "only $count shell unit tests in the Windows test binary" }
+          if ($count -lt 5) { throw "only $count shell unit tests in the Windows test binary" }
           Write-Host "shell unit tests listed: $count"
           cargo test --release --locked -p rustrar-shell -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw "shell cargo test failed: $LASTEXITCODE" }

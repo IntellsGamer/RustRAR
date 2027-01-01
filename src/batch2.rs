@@ -258,12 +258,21 @@ pub fn bundle_sections(
         }
         Err(e) => {
             let claims_bundle = text.lines().any(|line| {
-                let line = line.trim();
+                // The claim check reads a header the way the
+                // decoder does: a byte order mark before it
+                // is framing, and an escaped spelling of the
+                // section name is still that section, so a
+                // malformed bundle in either spelling refuses
+                // instead of importing as a plain core file
+                // with its bundle half silently dropped.
+                let line = line.trim().trim_start_matches('\u{feff}').trim();
                 line.strip_prefix('[')
                     .and_then(|rest| rest.split(']').next())
                     .is_some_and(|name| {
                         matches!(
-                            name.trim().to_ascii_lowercase().as_str(),
+                            bundle_unescape_name(name.trim())
+                                .to_ascii_lowercase()
+                                .as_str(),
                             "extra" | "favorites"
                         )
                     })
@@ -719,6 +728,13 @@ mod tests {
         }
         assert_eq!(line_value_encode("dark"), "dark");
         assert_eq!(line_value_decode("  dark  "), "dark");
+        // A malformed bundle behind a byte order mark or
+        // an escaped section spelling still claims the
+        // bundle, so import refuses instead of dropping
+        // the bundle half as a plain core file.
+        assert!(bundle_sections("level=1\n\u{feff}[extra]\nk=v\nk=w\n").is_err());
+        assert!(bundle_sections("level=1\n[\\extra]\nk=v\nk=w\n").is_err());
+        assert!(bundle_sections("level=1\n[notes]\nk=v\nk=w\n").unwrap().is_none());
     }
     #[test] fn security_consumers() {
         assert!(prohibited_blocked("x.EXE", true, "*.exe;*.bat"));

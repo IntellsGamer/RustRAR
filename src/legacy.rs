@@ -3792,30 +3792,42 @@ fn read_lh3_tree<R: Read>(
 // ---- UUE ----
 
 /// Parse a "begin <octal mode> <name>" / "begin-base64 ..." line.
+/// The name is legacy-decoded like other entry names: a
+/// non-UTF-8 name (a legacy-encoded mail attachment) is
+/// still an entry, and format detection already accepts
+/// the line on its mode and name bytes alone, so refusing
+/// it here would list a detected archive as empty.
 fn uue_parse_begin(line: &[u8]) -> Option<(u32, String, bool)> {
-    let text = std::str::from_utf8(line).ok()?.trim_end();
-    let (rest, base64) = if let Some(r) = text
-        .strip_prefix("begin-base64 ")
-        .or_else(|| text.strip_prefix("begin-base64\t"))
+    let line = match line.iter().rposition(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
+        Some(end) => &line[..=end],
+        None => return None,
+    };
+    let (rest, base64) = if let Some(r) = line
+        .strip_prefix(b"begin-base64 ")
+        .or_else(|| line.strip_prefix(b"begin-base64\t"))
     {
         (r, true)
-    } else if let Some(r) = text
-        .strip_prefix("begin ")
-        .or_else(|| text.strip_prefix("begin\t"))
+    } else if let Some(r) = line
+        .strip_prefix(b"begin ")
+        .or_else(|| line.strip_prefix(b"begin\t"))
     {
         (r, false)
     } else {
         return None;
     };
-    let (mode_str, name) = rest.split_once(char::is_whitespace)?;
-    if mode_str.is_empty()
-        || mode_str.len() > 4
-        || !mode_str.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    let split = rest.iter().position(|b| matches!(b, b' ' | b'\t'))?;
+    let (mode_bytes, name_bytes) = rest.split_at(split);
+    if mode_bytes.is_empty()
+        || mode_bytes.len() > 4
+        || !mode_bytes.iter().all(|b| (b'0'..=b'7').contains(b))
     {
         return None;
     }
-    let mode = u32::from_str_radix(mode_str, 8).ok()?;
-    let name = name.trim().trim_matches('"').to_string();
+    let mode = u32::from_str_radix(std::str::from_utf8(mode_bytes).ok()?, 8).ok()?;
+    let name = crate::decode_raw_name(name_bytes)
+        .trim()
+        .trim_matches('"')
+        .to_string();
     if name.is_empty() {
         return None;
     }
@@ -3930,13 +3942,25 @@ fn uue_parse(path: &Path) -> io::Result<Vec<Parsed>> {
             }
             let l = raw.strip_suffix(b"\n").unwrap_or(&raw);
             let l = l.strip_suffix(b"\r").unwrap_or(l);
+            // A terminator with trailing blanks is the
+            // terminator: mail transport pads lines, and
+            // reading "end " as a data line would decode
+            // five garbage bytes and then report the end
+            // marker missing.
+            let terminator = match l
+                .iter()
+                .rposition(|b| !matches!(b, b' ' | b'\t'))
+            {
+                Some(end) => &l[..=end],
+                None => l,
+            };
             if base64 {
-                if l == b"====" {
+                if terminator == b"====" {
                     data_end = Some(inner_start);
                     break;
                 }
                 // Exact size is measured by decoding below.
-            } else if l == b"end" {
+            } else if terminator == b"end" {
                 data_end = Some(inner_start);
                 break;
             } else if !l.is_empty() {
@@ -3961,6 +3985,9 @@ fn uue_parse(path: &Path) -> io::Result<Vec<Parsed>> {
             // Exact size via a decode count (padding aware).
             let mut sink = io::sink();
             size = uue_copy(path, data_start, data_end, true, &mut sink)?;
+        }
+        if entries.len() >= 1_000_000 {
+            return Err(corrupt(Kind::Uue, "too many entries"));
         }
         let name = name.replace('\\', "/");
         let mut info = LegacyEntry::file(name, size);
@@ -6445,6 +6472,28 @@ mod tests {
             "trimmed.uue",
             b"begin\t0644 x.txt\n#0V%T\n`\nend\n",
         );
+        assert_eq!(copy_bytes(&path, Kind::Uue, 0).unwrap(), b"Cat");
+        // A terminator padded by mail transport is still
+        // the terminator, in both forms, and a legacy
+        // encoded name is an entry name, not a reason to
+        // miss the entry detection already accepted.
+        let path = temp_file(
+            "padded-end.uue",
+            b"begin 644 x.txt\n#0V%T\n` \nend \t\n",
+        );
+        assert_eq!(copy_bytes(&path, Kind::Uue, 0).unwrap(), b"Cat");
+        let path = temp_file(
+            "padded-base64.uue",
+            b"begin-base64 644 x.txt\nQ2F0\n====  \n",
+        );
+        assert_eq!(copy_bytes(&path, Kind::Uue, 0).unwrap(), b"Cat");
+        let mut legacy_name = b"begin 644 caf".to_vec();
+        legacy_name.push(0xe9);
+        legacy_name.extend_from_slice(b".txt\n#0V%T\n`\nend\n");
+        let path = temp_file("legacy-name.uue", &legacy_name);
+        let entries = list(&path, Kind::Uue).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].name.ends_with(".txt"), "{}", entries[0].name);
         assert_eq!(copy_bytes(&path, Kind::Uue, 0).unwrap(), b"Cat");
     }
 

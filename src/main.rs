@@ -2450,7 +2450,7 @@ fn read_capped_file(path: &str, limit: usize) -> io::Result<Vec<u8>> {
 /// is read: a pipe, device, or directory at the name
 /// refuses instead of blocking or streaming without the
 /// bound the caller budgeted for.
-fn read_capped_path(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_capped_path(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
         return Err(bad(&format!(
@@ -2463,6 +2463,16 @@ fn read_capped_path(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         .take(limit as u64 + 1)
         .read_to_end(&mut raw)?;
     Ok(raw)
+}
+
+/// A small config-side file (dialog extras, favorites,
+/// history) read whole, bounded like the config itself:
+/// an oversized or non-regular file at the name reads as
+/// absent instead of loading without bound on every
+/// settings access.
+pub(crate) fn read_small_config(path: &Path) -> Option<Vec<u8>> {
+    let raw = read_capped_path(path, 16 * 1024 * 1024).ok()?;
+    (raw.len() <= 16 * 1024 * 1024).then_some(raw)
 }
 
 /// Refusal when a list file's entries name mapped or
@@ -5685,27 +5695,36 @@ fn decode_sc_with(
 ) -> io::Result<String> {
     // A UTF-16 BOM is unambiguous (interop listfile-utf16: the
     // original accepts it without -scl): sniff it before the
-    // charset default, whatever object it labels.
-    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
-        return decode_utf16(bytes, what);
+    // charset default, whatever object it labels. An explicit
+    // -sc charset wins over the sniff: -scf on a UTF-16 file
+    // is a UTF-8 error, not a silent reinterpretation, and
+    // -sca reads the BOM bytes as the ANSI characters they
+    // are under that charset.
+    if charset.is_none()
+        && (bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]))
+    {
+        return decode_utf16(bytes, what)
+            .map(|text| text.trim_start_matches('\u{feff}').to_string());
+    }
+    // Every leading UTF-8 byte order mark is framing, as in
+    // config text: a file saved twice through editors that
+    // each add one must not leave a mark glued to its first
+    // entry or mask.
+    fn strip_boms(mut bytes: &[u8]) -> &[u8] {
+        while let Some(rest) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+            bytes = rest;
+        }
+        bytes
     }
     match charset {
-        Some('U') => decode_utf16(bytes, what),
-        Some('F') => {
-            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-            String::from_utf8(bytes.to_vec())
-                .map_err(|_| bad(&format!("{what}: not valid UTF-8 (-scf)")))
-        }
+        Some('U') => decode_utf16(bytes, what)
+            .map(|text| text.trim_start_matches('\u{feff}').to_string()),
+        Some('F') => String::from_utf8(strip_boms(bytes).to_vec())
+            .map_err(|_| bad(&format!("{what}: not valid UTF-8 (-scf)"))),
         Some('A') => Ok(decode_legacy(bytes, &CP1256_HIGH)),
-        _ if object == 'C' => {
-            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-            String::from_utf8(bytes.to_vec())
-                .map_err(|_| bad(&format!("{what}: not valid UTF-8 (use -sca or -scu for a legacy/UTF-16 comment file)")))
-        }
-        _ => {
-            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-            Ok(decode_raw_name(bytes))
-        }
+        _ if object == 'C' => String::from_utf8(strip_boms(bytes).to_vec())
+            .map_err(|_| bad(&format!("{what}: not valid UTF-8 (use -sca or -scu for a legacy/UTF-16 comment file)"))),
+        _ => Ok(decode_raw_name(strip_boms(bytes))),
     }
 }
 
@@ -7596,10 +7615,17 @@ fn settings_core_section(line: &str) -> Option<bool> {
 pub fn load_settings_from(path: &Path) -> Settings {
     // Legacy decode, not read_to_string: a config with a
     // non-UTF-8 value (a legacy-encoded scan command or
-    // path) must not drop every setting to defaults.
-    let Ok(raw) = fs::read(path) else {
+    // path) must not drop every setting to defaults. The
+    // read is bounded like every other config snapshot: an
+    // oversized or non-regular file at the config name is
+    // not settings, and loading it whole would make every
+    // settings read a memory problem.
+    let Ok(raw) = read_capped_path(path, 16 * 1024 * 1024) else {
         return Settings::default();
     };
+    if raw.len() > 16 * 1024 * 1024 {
+        return Settings::default();
+    }
     load_settings_text(&decode_config_text(&raw))
 }
 
@@ -7713,6 +7739,36 @@ pub(crate) fn settings_text_recognized(text: &str) -> bool {
     false
 }
 
+/// Read a settings file chosen for import as one bounded
+/// snapshot: the core values and the bundle sections parse
+/// from the same bytes, so a file swapped between two reads
+/// cannot import a core from one file over a bundle from
+/// another, and an oversized or non-regular file refuses
+/// instead of loading without bound. A file carrying no
+/// settings at all refuses rather than importing defaults
+/// over the current settings, and a malformed bundle
+/// refuses whole instead of importing partially.
+pub(crate) fn read_settings_import(
+    path: &Path,
+) -> io::Result<(
+    Settings,
+    Option<std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    >>,
+)> {
+    let raw = read_capped_path(path, 16 * 1024 * 1024)?;
+    if raw.len() > 16 * 1024 * 1024 {
+        return Err(bad("settings file is too large to import (>16 MiB)"));
+    }
+    let text = decode_config_text(&raw);
+    if !settings_text_recognized(&text) {
+        return Err(bad("no settings found in that file"));
+    }
+    let bundle = batch2::bundle_sections(&text).map_err(|e| bad(&e))?;
+    Ok((load_settings_text(&text), bundle))
+}
+
 pub fn save_settings(s: &Settings) -> io::Result<()> {
     if let Ok(mut cache) = SETTINGS_CACHE.lock() {
         *cache = None;
@@ -7776,11 +7832,21 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
     // than absence refuses instead of dropping the lines.
     let mut preserved_core = String::new();
     let mut preserved_sections = String::new();
-    let existing_raw = match fs::read(path) {
-        Ok(raw) => Some(raw),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+    // Bounded like the load: preserving the unknown lines
+    // of an oversized file would load and rewrite it whole
+    // on every save, so an oversized target refuses and is
+    // left byte-identical.
+    let read_existing = |path: &Path| -> io::Result<Option<Vec<u8>>> {
+        match read_capped_path(path, 16 * 1024 * 1024) {
+            Ok(raw) if raw.len() > 16 * 1024 * 1024 => Err(bad(
+                "settings file is too large to save over (>16 MiB)",
+            )),
+            Ok(raw) => Ok(Some(raw)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     };
+    let existing_raw = read_existing(path)?;
     if let Some(existing) =
         existing_raw.as_deref().map(decode_config_text)
     {
@@ -7840,11 +7906,7 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
     // above; if it changed since, writing now would
     // clobber that change with a stale merge. Refuse and
     // let the caller save again over the current file.
-    let current_raw = match fs::read(path) {
-        Ok(raw) => Some(raw),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
+    let current_raw = read_existing(path)?;
     if current_raw != existing_raw {
         return Err(bad(
             "config file changed while saving; refusing to overwrite the change, save again",
@@ -19638,23 +19700,19 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     // writer then truncates this regular placeholder file.
     drop(prepare_output_file(archive)?);
     let mut writer = sevenz_rust::SevenZWriter::create(archive).map_err(io::Error::other)?;
-    // Header encryption is effective with a password unless -p
-    // explicitly turned it off (RUSTAR_HP=0); unset = writer default on.
-    let encrypt_header =
-        password().is_some() && env::var("RUSTAR_HP").as_deref() != Ok("0");
+    // Header encryption only when it was asked for (-hp,
+    // RUSTAR_HP=1), as for RAR: a password alone encrypts
+    // the data and leaves names visible. The writer's own
+    // default is header encryption on, so the choice is
+    // always set explicitly; leaving it unset would hide
+    // names no caller asked to hide.
+    let encrypt_header = password().is_some() && header_encrypt();
     if let Some(pw) = password() {
         writer.set_content_methods(vec![
             sevenz_rust::AesEncoderOptions::new(sevenz_rust::Password::from(pw.as_str())).into(),
             sevenz_rust::SevenZMethod::LZMA2.into(),
         ]);
-        // -hp (RUSTAR_HP=1): encrypt headers so names are hidden.
-        // Explicit CLI -p (RUSTAR_HP=0): data only, names visible.
-        // Unset (GUI): keep sevenz-rust's default (header encryption on).
-        match env::var("RUSTAR_HP").as_deref() {
-            Ok("1") => writer.set_encrypt_header(true),
-            Ok("0") => writer.set_encrypt_header(false),
-            _ => {}
-        }
+        writer.set_encrypt_header(encrypt_header);
     }
     let make_entry = |entry: &CollectEntry| {
         let mut e = sevenz_rust::SevenZArchiveEntry::from_path(&entry.disk, entry.name.clone());
@@ -23266,6 +23324,29 @@ pub(crate) fn sfx_shortcut_name(name: &str) -> Option<String> {
         return None;
     }
     Some(name.to_string())
+}
+
+/// The base name of a Windows shortcut file for a
+/// Shortcut= name: a name already carrying the .lnk
+/// suffix keeps one suffix, not two ("My App.lnk" is the
+/// file, not "My App.lnk.lnk"). A name that is only the
+/// suffix stays as written.
+pub(crate) fn sfx_shortcut_link_name(name: &str) -> &str {
+    match name
+        .len()
+        .checked_sub(4)
+        .and_then(|at| name.get(..at))
+    {
+        Some(stem)
+            if !stem.is_empty()
+                && stem != "."
+                && stem != ".."
+                && name[stem.len()..].eq_ignore_ascii_case(".lnk") =>
+        {
+            stem
+        }
+        _ => name,
+    }
 }
 
 /// True when `path` canonicalizes inside `base`, so a
@@ -57836,5 +57917,120 @@ mod tests {
             *cache = None;
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_charset_import_snapshot_and_shortcut_link_name() {
+        // An explicit -sc charset wins over the UTF-16 BOM
+        // sniff that applies without one, and repeated
+        // byte order marks are framing, never part of the
+        // first list entry.
+        let utf16: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain("file.txt\n".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(
+            decode_sc_with(&utf16, 'L', None, "list").unwrap(),
+            "file.txt\n"
+        );
+        assert!(decode_sc_with(&utf16, 'L', Some('F'), "list").is_err());
+        let double_bom = b"\xef\xbb\xbf\xef\xbb\xbffile.txt\n";
+        assert_eq!(
+            decode_sc_with(double_bom, 'L', Some('F'), "list").unwrap(),
+            "file.txt\n"
+        );
+        assert_eq!(
+            decode_sc_with(double_bom, 'L', None, "list").unwrap(),
+            "file.txt\n"
+        );
+        let double_utf16: Vec<u8> = [0xff, 0xfe, 0xff, 0xfe]
+            .into_iter()
+            .chain("file.txt\n".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(
+            decode_sc_with(&double_utf16, 'L', Some('U'), "list").unwrap(),
+            "file.txt\n"
+        );
+
+        // Settings import parses core and bundle from one
+        // bounded snapshot and refuses a file with no
+        // settings or one past the bound.
+        let dir = unique_temp_dir("rustrar-import-test").unwrap();
+        let import = dir.join("settings.txt");
+        fs::write(
+            &import,
+            "level = 2\n[extra]\ntheme=dark\n[favorites]\nfav0=/tmp\n",
+        )
+        .unwrap();
+        let (settings, bundle) = read_settings_import(&import).unwrap();
+        assert_eq!(settings.level, 2);
+        let bundle = bundle.unwrap();
+        assert_eq!(bundle["extra"]["theme"], "dark");
+        assert_eq!(bundle["favorites"]["fav0"], "/tmp");
+        fs::write(&import, "just some notes\n").unwrap();
+        assert!(read_settings_import(&import).is_err());
+        fs::write(&import, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+        assert!(read_settings_import(&import).is_err());
+        // The writer refuses an oversized existing file
+        // instead of loading and rewriting it whole, and
+        // leaves it byte-identical.
+        let before = fs::read(&import).unwrap();
+        assert!(save_settings_to(&Settings::default(), &import).is_err());
+        assert_eq!(fs::read(&import).unwrap(), before);
+
+        // A 7z password alone leaves names visible; only
+        // -hp hides them. The writer default (header
+        // encryption on) must not decide for a caller
+        // that never asked.
+        let src = dir.join("visible.txt");
+        fs::write(&src, b"payload").unwrap();
+        let entry = CollectEntry {
+            disk: src.clone(),
+            name: "visible.txt".into(),
+            is_dir: false,
+            mode: 0o644,
+            mtime: 1_700_000_000,
+            ctime: 0,
+            atime: 0,
+            link_target: None,
+            uid: 0,
+            gid: 0,
+            hard_link: None,
+        };
+        env::remove_var("RUSTAR_HP");
+        set_password(Some("hp-default-pw".to_string()));
+        let plain = dir.join("plain.7z");
+        create_7z(&plain, std::slice::from_ref(&entry)).unwrap();
+        set_password(None);
+        let names: Vec<String> = list_entry_infos(&plain)
+            .unwrap()
+            .into_iter()
+            .map(|info| info.name)
+            .collect();
+        assert_eq!(names, ["visible.txt"]);
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("hp-default-pw".to_string()));
+        let hidden = dir.join("hidden.7z");
+        create_7z(&hidden, std::slice::from_ref(&entry)).unwrap();
+        set_password(None);
+        env::remove_var("RUSTAR_HP");
+        assert!(list_entry_infos(&hidden).is_err());
+        set_password(Some("hp-default-pw".to_string()));
+        let names: Vec<String> = list_entry_infos(&hidden)
+            .unwrap()
+            .into_iter()
+            .map(|info| info.name)
+            .collect();
+        assert_eq!(names, ["visible.txt"]);
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+
+        // A shortcut name already carrying .lnk keeps one
+        // suffix; other names are unchanged.
+        assert_eq!(sfx_shortcut_link_name("My App.lnk"), "My App");
+        assert_eq!(sfx_shortcut_link_name("My App.LNK"), "My App");
+        assert_eq!(sfx_shortcut_link_name("My App"), "My App");
+        assert_eq!(sfx_shortcut_link_name(".lnk"), ".lnk");
+        assert_eq!(sfx_shortcut_link_name("app.lnk.txt"), "app.lnk.txt");
     }
 }

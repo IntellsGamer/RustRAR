@@ -10,6 +10,8 @@ name: decoder-oracle
 # benchmark leg times both binaries on identical archives.
 # The original's name is built dynamically below, matching the
 # branding guard convention in build.yml.
+# Manual dispatch only, like every workflow here: CI
+# does not run on push.
 on:
   workflow_dispatch:
     inputs:
@@ -17,12 +19,8 @@ on:
         description: Run the decode benchmark leg
         type: boolean
         default: true
-  push:
-    branches: [main]
-    paths:
-      - 'src/rar5_decode.rs'
-      - 'src/rar4_decode.rs'
-      - '.github/workflows/decoder-oracle.yml'
+permissions:
+  contents: read
 jobs:
   oracle:
     runs-on: windows-latest
