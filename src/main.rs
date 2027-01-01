@@ -6018,21 +6018,61 @@ fn quote_settings_value(value: &str) -> String {
 }
 
 /// Keys the settings writer owns; every other line in an
-/// existing file is preserved on save.
+/// existing file is preserved on save. The ini spellings
+/// are owned too: preserving one beside the canonical key
+/// the writer just wrote would let the stale alias win on
+/// the next load, resurrecting the old value.
 const SETTINGS_KEYS: &[&str] = &[
     "level",
     "overwrite",
     "has_password",
+    "haspassword",
     "scan_cmd",
+    "scancmd",
     "method",
     "solid",
     "overwrite_mode",
+    "overwritemode",
     "default_profile",
+    "defaultprofile",
     "default_format",
+    "defaultformat",
     "dictionary",
+    "dictionarybytes",
     "threads",
     "update_mode",
+    "updatemode",
 ];
+
+/// Section name of a settings line, when the line is a
+/// section header. A line starting with '[' that is not a
+/// clean header (`[extra] junk`, `[extra`) still names a
+/// section attempt: it returns Some("") so callers treat
+/// what follows as non-core instead of letting its keys
+/// override core settings.
+fn settings_section(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    match trimmed.find(']') {
+        Some(end) => {
+            let rest = trimmed[end + 1..].trim();
+            if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+                Some(trimmed[1..end].trim())
+            } else {
+                Some("")
+            }
+        }
+        None => Some(""),
+    }
+}
+
+fn settings_core_section(line: &str) -> Option<bool> {
+    settings_section(line).map(|section| {
+        section.eq_ignore_ascii_case("rustrar") || section.eq_ignore_ascii_case("core")
+    })
+}
 
 pub fn load_settings_from(path: &Path) -> Settings {
     let mut s = Settings::default();
@@ -6046,15 +6086,14 @@ pub fn load_settings_from(path: &Path) -> Settings {
     // values above them. The ini form ([RustRAR] with
     // CamelCase keys) is core settings in another spelling.
     let mut core_section = true;
+    let mut dictionary_bytes_seen = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let section = trimmed[1..trimmed.len() - 1].trim();
-            core_section = section.eq_ignore_ascii_case("rustrar")
-                || section.eq_ignore_ascii_case("core");
+        if let Some(core) = settings_core_section(trimmed) {
+            core_section = core;
             continue;
         }
         if !core_section {
@@ -6073,7 +6112,10 @@ pub fn load_settings_from(path: &Path) -> Settings {
             continue;
         }
         let value = settings_value(raw_value);
-        let truthy = value == "true" || value == "1";
+        let truthy = matches!(
+            value.to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        );
         match key.as_str() {
             "level" => {
                 if let Ok(v) = value.parse::<i64>() {
@@ -6090,9 +6132,15 @@ pub fn load_settings_from(path: &Path) -> Settings {
             // The ini form carries DictionaryBytes; its
             // Dictionary is a dialog index, not bytes, and
             // must not replace the byte count.
-            "dictionarybytes" => s.dictionary = value.parse().unwrap_or(0),
+            "dictionarybytes" => {
+                dictionary_bytes_seen = true;
+                s.dictionary = value.parse().unwrap_or(0);
+            }
             "dictionary" => {
-                if s.dictionary == 0 {
+                // A DictionaryBytes of 0 is still the byte
+                // count; the dialog index must not replace
+                // it just because it is zero.
+                if !dictionary_bytes_seen {
                     s.dictionary = value.parse().unwrap_or(0);
                 }
             }
@@ -6114,6 +6162,23 @@ pub fn save_settings(s: &Settings) -> io::Result<()> {
 }
 
 pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
+    save_settings_to_inner(s, path, None)
+}
+
+/// Export core settings plus bundle sections ([extra],
+/// [favorites]) as one file, atomically. The sections
+/// replace any bundle already in the target wholesale:
+/// preserving the old sections beside the new ones would
+/// merge them on import and resurrect stale keys.
+pub fn save_settings_bundle_to(
+    s: &Settings,
+    path: &Path,
+    sections: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+) -> io::Result<()> {
+    save_settings_to_inner(s, path, Some(&batch2::bundle_encode(sections)))
+}
+
+fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -6123,33 +6188,54 @@ pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
     // line breaks in them round-trip instead of truncating
     // or injecting further keys. Lines this writer does
     // not own (unknown keys, comments) in an existing file
-    // are preserved; bundle sections are not core settings
-    // and are left to the bundle writer.
-    let mut preserved = String::new();
-    if let Ok(existing) = fs::read_to_string(path) {
+    // are preserved, and so are non-core sections: a core
+    // save must not silently drop a bundle stored in the
+    // same file. The existing file is legacy-decoded, not
+    // read_to_string, so one non-UTF-8 value cannot drop
+    // every preserved line. Core unknowns and sections are
+    // kept apart so a core line that followed a section
+    // does not land inside it.
+    let mut preserved_core = String::new();
+    let mut preserved_sections = String::new();
+    if let Ok(raw) = fs::read(path) {
+        let existing = decode_config_text(&raw);
         let mut core_section = true;
         for line in existing.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                let section = trimmed[1..trimmed.len() - 1].trim();
-                core_section = section.eq_ignore_ascii_case("rustrar")
-                    || section.eq_ignore_ascii_case("core");
+            if let Some(core) = settings_core_section(trimmed) {
+                core_section = core;
+                if !core && bundle.is_none() {
+                    preserved_sections.push_str(line);
+                    preserved_sections.push('\n');
+                }
                 continue;
             }
-            if !core_section || trimmed.is_empty() || trimmed == "# RustRAR settings" {
+            if trimmed.is_empty() || trimmed == "# RustRAR settings" {
                 continue;
             }
-            let owned = trimmed
-                .split_once('=')
-                .is_some_and(|(key, _)| {
-                    SETTINGS_KEYS.contains(&key.trim().to_ascii_lowercase().as_str())
-                });
-            if !owned {
-                preserved.push_str(line);
-                preserved.push('\n');
+            if !core_section {
+                if bundle.is_none() {
+                    preserved_sections.push_str(line);
+                    preserved_sections.push('\n');
+                }
+                continue;
+            }
+            let owned = trimmed.split_once('=').is_some_and(|(key, _)| {
+                SETTINGS_KEYS.contains(&key.trim().to_ascii_lowercase().as_str())
+            });
+            // A bundle export is wholesale: unknown lines
+            // from the target would make the exported file
+            // fail its own bundle decode on import.
+            if !owned && bundle.is_none() {
+                preserved_core.push_str(line);
+                preserved_core.push('\n');
             }
         }
     }
+    let preserved = format!(
+        "{preserved_core}{preserved_sections}{}",
+        bundle.unwrap_or_default()
+    );
     let text = format!(
         "# RustRAR settings\nlevel = {}\noverwrite = {}\nhas_password = {}\nscan_cmd = {}\nmethod = {}\nsolid = {}\noverwrite_mode = {}\ndefault_profile = {}\ndefault_format = {}\ndictionary = {}\nthreads = {}\nupdate_mode = {}\n{preserved}",
         s.level.clamp(0, 9),
@@ -6389,6 +6475,20 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
     let mut text = fs::read(&path)
         .map(|raw| decode_config_text(&raw))
         .unwrap_or_default();
+    // The save above preserves unknown lines, including a
+    // previous snapshot's extra lines; drop those so a key
+    // removed from the extra file does not resurrect from
+    // the old snapshot beside the fresh lines.
+    text = text
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !PROFILE_EXTRAS
+                .iter()
+                .any(|(prefix, _)| line.starts_with(&format!("{prefix}.")))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
     for (prefix, file) in PROFILE_EXTRAS {
         if let Ok(raw) = fs::read(config_dir().join(file)) {
             let extra = decode_config_text(&raw);
@@ -13362,21 +13462,22 @@ fn decompose_fold(text: &str) -> String {
         decompose_char(c, &mut chars);
     }
     // Canonical ordering: a combining mark moves left past
-    // marks of a higher class, never past a starter.
-    for i in 1..chars.len() {
-        let class = combining_class(chars[i]);
-        if class == 0 {
+    // marks of a higher class, never past a starter. That
+    // is a stable sort by class within each run of marks;
+    // insertion-sorting the run is quadratic on a name
+    // carrying a long descending mark sequence.
+    let mut run_start = 0;
+    while run_start < chars.len() {
+        if combining_class(chars[run_start]) == 0 {
+            run_start += 1;
             continue;
         }
-        let mut j = i;
-        while j > 0 {
-            let prev = combining_class(chars[j - 1]);
-            if prev == 0 || prev <= class {
-                break;
-            }
-            chars.swap(j - 1, j);
-            j -= 1;
+        let mut run_end = run_start + 1;
+        while run_end < chars.len() && combining_class(chars[run_end]) != 0 {
+            run_end += 1;
         }
+        chars[run_start..run_end].sort_by_key(|&c| combining_class(c));
+        run_start = run_end;
     }
     chars.into_iter().collect()
 }
@@ -14887,15 +14988,19 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // (freshen-add removal, volume split, fresh create on a
     // format mismatch) can replace it based on the name. An
     // explicit -af format and a direct create are deliberate
-    // recreates and keep their behavior.
-    if af.is_empty()
-        && (env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1")
-            || env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1")
-            || env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1")
-            || env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1")
-            || as_active())
+    // recreates and keep their behavior. The format choice
+    // waives only the foreign-format refusal: appended data
+    // after the archive end is not the format being chosen,
+    // and recreating over it would drop it silently.
+    if env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1")
+        || env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1")
+        || env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1")
+        || env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1")
+        || as_active()
     {
-        ensure_no_foreign_magic_set(archive, "add/update")?;
+        if af.is_empty() {
+            ensure_no_foreign_magic_set(archive, "add/update")?;
+        }
         ensure_no_trailing_data_set(archive, "add/update")?;
     }
     if password().is_some() && tar_name {
@@ -29678,7 +29783,11 @@ pub(crate) fn recycle_file(path: &Path) -> io::Result<()> {
         if !files_dir.join(&name).exists() && !files_dir.join(&name).is_symlink() {
             match OpenOptions::new().write(true).create_new(true).open(&candidate) {
                 Ok(mut f) => {
-                    f.write_all(info_text.as_bytes())?;
+                    if let Err(e) = f.write_all(info_text.as_bytes()) {
+                        drop(f);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(e);
+                    }
                     break candidate;
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -29700,6 +29809,13 @@ pub(crate) fn recycle_file(path: &Path) -> io::Result<()> {
     // created it.
     let created_dest = std::cell::Cell::new(false);
     let moved = rename_no_replace(path, &dest).or_else(|rename_err| {
+        // Only a cross-filesystem rename falls back to a
+        // copy; any other failure (an appeared destination,
+        // a permission error) surfaces as itself instead of
+        // being masked by a copy that may succeed around it.
+        if rename_err.raw_os_error() != Some(18) {
+            return Err(rename_err);
+        }
         // Cross-filesystem: copy (following no links: a symlink is
         // recreated as a symlink), then remove the source. The
         // copy creates its destination exclusively for the
@@ -29718,6 +29834,7 @@ pub(crate) fn recycle_file(path: &Path) -> io::Result<()> {
                 .map_err(|_| rename_err)?;
             created_dest.set(true);
             io::copy(&mut input, &mut output)?;
+            output.set_permissions(meta.permissions())?;
             output.sync_all()?;
         } else {
             return Err(rename_err);
@@ -30028,8 +30145,10 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     }
     if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
         ensure_no_foreign_magic_set(archive, "update")?;
-        ensure_no_trailing_data_set(archive, "update")?;
     }
+    // -af names the product format; it does not waive the
+    // appended-data refusal.
+    ensure_no_trailing_data_set(archive, "update")?;
     let updated = if archive.is_file()
         && matches!(detect(archive), Ok(Format::Rar))
         && (is_volume_set(archive)
@@ -30118,11 +30237,12 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     // Contents in a different format than the name refuse
     // instead of rebuilding in the detected format under
     // that name. An explicit -af format below is a
-    // deliberate recreate.
+    // deliberate recreate, but it waives only that refusal:
+    // appended data still refuses, as in update_cmd.
     if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
         ensure_no_foreign_magic(archive, "update")?;
-        ensure_no_trailing_data(archive, "update")?;
     }
+    ensure_no_trailing_data(archive, "update")?;
     ensure_unlocked(archive)?;
     if is_volume_set(archive) {
         return Err(bad("cannot update a volume set in place; reassemble it first"));
@@ -30965,9 +31085,10 @@ fn remove_staged_file(path: &Path) -> io::Result<()> {
 /// (Linux renameat2 RENAME_NOREPLACE, macOS renamex_np
 /// RENAME_EXCL, Windows MoveFileExW without
 /// MOVEFILE_REPLACE_EXISTING, which fails when the
-/// destination exists); elsewhere the destination is
-/// rechecked immediately before the rename. A destination
-/// that appeared is an error, never overwritten.
+/// destination exists); elsewhere a hard-link claim, or
+/// for directories a recheck immediately before the
+/// rename. A destination that appeared is an error, never
+/// overwritten.
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -31062,6 +31183,46 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         // renameat2 support falls through to the recheck.
         if !matches!(e.raw_os_error(), Some(38) | Some(22)) {
             return Err(e);
+        }
+    }
+    // Fallback where no exclusive rename exists. For a
+    // file or symlink, claiming the destination with a
+    // hard link is atomic (an appeared destination is
+    // AlreadyExists, never overwritten) where a recheck
+    // followed by rename would replace whatever appeared
+    // between the two. The link keeps the same identity;
+    // removing the source name completes the rename. A
+    // link that landed as a different file type (a
+    // platform that dereferences symlinks) is undone and
+    // the recheck path below decides. Directories and
+    // cross-device moves keep the recheck.
+    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(from) {
+        if meta.is_file() || meta.file_type().is_symlink() {
+            match fs::hard_link(from, to) {
+                Ok(()) => {
+                    let same_type = fs::symlink_metadata(to).is_ok_and(|m| {
+                        m.file_type().is_symlink() == meta.file_type().is_symlink()
+                    });
+                    if same_type {
+                        return match fs::remove_file(from) {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                let _ = fs::remove_file(to);
+                                Err(e)
+                            }
+                        };
+                    }
+                    let _ = fs::remove_file(to);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(bad(&format!(
+                        "{} appeared during the staged install; refusing to overwrite it",
+                        to.display()
+                    )));
+                }
+                Err(_) => {}
+            }
         }
     }
     match fs::symlink_metadata(to) {
@@ -34692,14 +34853,47 @@ fn rar_set_locked(path: &Path, lock: bool, display: &Path) -> io::Result<()> {
 /// candidate archives are ambiguous and refuse instead of
 /// converting (and for s, deleting) a guessed one.
 fn resolve_sfx_stem(path: &Path, extensions: &[&str]) -> io::Result<PathBuf> {
-    if path.is_file() || path.extension().is_some() {
+    if path.is_file() {
         return Ok(path.to_path_buf());
     }
-    let candidates: Vec<PathBuf> = extensions
-        .iter()
-        .map(|ext| path.with_extension(ext))
-        .filter(|candidate| candidate.is_file())
-        .collect();
+    // A name already carrying an archive extension is
+    // taken as named; a dotted stem (my.archive beside
+    // my.archive.rar) still resolves.
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ["rar", "zip", "exe", "7z", "tar", "gz", "bz2", "xz", "zst"]
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+        {
+            return Ok(path.to_path_buf());
+        }
+    }
+    // Candidate extensions match case-insensitively:
+    // `s setup` beside setup.RAR names that archive on a
+    // case-sensitive filesystem too, and setup.rar beside
+    // setup.RAR is ambiguous rather than a guess.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&parent) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if extensions
+                .iter()
+                .any(|want| name.eq_ignore_ascii_case(&format!("{stem}.{want}")))
+                && entry.path().is_file()
+            {
+                candidates.push(entry.path());
+            }
+        }
+    }
+    candidates.sort();
     match candidates.len() {
         0 => Ok(path.to_path_buf()),
         1 => Ok(candidates.into_iter().next().unwrap()),
@@ -41139,6 +41333,132 @@ mod tests {
         assert_eq!(back.dictionary, 33554432);
         assert_eq!(back.threads, 2);
         assert_eq!(back.update_mode, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_alias_sections_bundle_and_af_hostile() {
+        let dir = unique_temp_dir("rustrar-settings-hostile").unwrap();
+        let path = dir.join("config.toml");
+        // Ini alias keys beside canonical keys: a save must
+        // not preserve the aliases, or the stale values win
+        // on the next load.
+        fs::write(
+            &path,
+            "[RustRAR]\nScanCmd=old-scan\nOverwriteMode=skip\nDictionaryBytes=111\nlevel = 1\n",
+        )
+        .unwrap();
+        let s = Settings {
+            level: 9,
+            scan_cmd: "new-scan".into(),
+            overwrite_mode: "rename".into(),
+            dictionary: 222,
+            ..Settings::default()
+        };
+        save_settings_to(&s, &path).unwrap();
+        let back = load_settings_from(&path);
+        assert_eq!(back.scan_cmd, "new-scan");
+        assert_eq!(back.overwrite_mode, "rename");
+        assert_eq!(back.dictionary, 222);
+        // Malformed or trailing-junk section headers are
+        // non-core: their keys never override core values.
+        for header in ["[extra] junk", "[extra", "[extra] level=2"] {
+            fs::write(&path, format!("level = 7\n{header}\nlevel = 2\n")).unwrap();
+            assert_eq!(load_settings_from(&path).level, 7, "{header}");
+        }
+        // A header with a trailing comment still names its
+        // section; DictionaryBytes=0 beats the dialog index.
+        fs::write(
+            &path,
+            "[RustRAR] ; core\nLevel=7\nSolid=TRUE\nDictionary=3\nDictionaryBytes=0\n",
+        )
+        .unwrap();
+        let back = load_settings_from(&path);
+        assert_eq!(back.level, 7);
+        assert!(back.solid);
+        assert_eq!(back.dictionary, 0);
+        // Non-UTF-8 existing file: preserved lines and
+        // bundle sections survive a core save.
+        let mut raw = b"future_key = caf\xe9\n[extra]\ntheme = dark\n".to_vec();
+        fs::write(&path, &raw).unwrap();
+        save_settings_to(&s, &path).unwrap();
+        let text = decode_config_text(&fs::read(&path).unwrap());
+        assert!(text.contains("future_key"), "{text}");
+        assert!(text.contains("[extra]"), "{text}");
+        assert!(text.contains("theme = dark"), "{text}");
+        // Bundle export replaces old sections wholesale:
+        // stale keys do not merge back on import.
+        raw = b"level = 1\n[extra]\nstale = 1\n[favorites]\nfav0 = old\n".to_vec();
+        fs::write(&path, &raw).unwrap();
+        let mut sections = std::collections::BTreeMap::new();
+        sections.insert(
+            "extra".to_string(),
+            [("fresh".to_string(), "2".to_string())].into_iter().collect(),
+        );
+        sections.insert("favorites".to_string(), Default::default());
+        save_settings_bundle_to(&s, &path, &sections).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let bundle = batch2::bundle_sections(&text).unwrap().unwrap();
+        assert!(!bundle["extra"].contains_key("stale"), "{text}");
+        assert_eq!(bundle["extra"]["fresh"], "2");
+        assert!(bundle["favorites"].is_empty(), "{text}");
+        assert_eq!(load_settings_from(&path).level, 9);
+        // Fold ordering is canonical for a long descending
+        // mark run, and equal to the ascending spelling.
+        // Classes 230, 220, 202, 1 repeating: every mark
+        // must move left past higher-class marks.
+        let descending: String = std::iter::once('a')
+            .chain((0..2000).map(|i| ['\u{300}', '\u{316}', '\u{327}', '\u{334}'][i % 4]))
+            .collect();
+        let folded = decompose_fold(&descending);
+        let classes: Vec<u16> = folded
+            .chars()
+            .skip(1)
+            .map(|c| {
+                unicode_fold::COMBINING_CLASS
+                    .iter()
+                    .find(|&&(first, last, _)| (c as u32) >= first && (c as u32) <= last)
+                    .map(|&(_, _, class)| class)
+                    .unwrap_or(0)
+            })
+            .collect();
+        assert!(
+            classes.windows(2).all(|w| w[0] <= w[1]),
+            "first violation at {:?}",
+            classes
+                .windows(2)
+                .position(|w| w[0] > w[1])
+                .map(|i| (i, classes[i], classes[i + 1]))
+        );
+        // Bare-stem s resolution matches extension case,
+        // and two case variants are ambiguous.
+        fs::write(dir.join("setup.RAR"), b"x").unwrap();
+        assert_eq!(
+            resolve_sfx_stem(&dir.join("setup"), &["rar", "zip"]).unwrap(),
+            dir.join("setup.RAR")
+        );
+        fs::write(dir.join("setup.rar"), b"x").unwrap();
+        if dir.join("setup.RAR").exists() && dir.join("setup.rar").exists() {
+            assert!(resolve_sfx_stem(&dir.join("setup"), &["rar", "zip"]).is_err());
+        }
+        // -af does not waive the appended-data refusal on
+        // add or update, and the file stays byte-identical.
+        let input = dir.join("a.txt");
+        fs::write(&input, b"hello").unwrap();
+        let archive = dir.join("junk.rar");
+        create_archive(&archive, &[input.to_string_lossy().into_owned()]).unwrap();
+        let mut bytes = fs::read(&archive).unwrap();
+        bytes.extend_from_slice(b"junkjunk");
+        fs::write(&archive, &bytes).unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let add = create_archive_inner(&archive, &[input.to_string_lossy().into_owned()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        let update = update_archive(&archive, &[input.to_string_lossy().into_owned()], false);
+        env::remove_var("RUSTAR_AF");
+        assert!(add.is_err());
+        assert!(update.is_err());
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
         let _ = fs::remove_dir_all(&dir);
     }
 

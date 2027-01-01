@@ -2616,33 +2616,102 @@ impl App {
         }
         // A full bundle also carries [extra] and
         // [favorites]; applying only the core values would
-        // silently drop them on import.
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if text.contains("[extra]") || text.contains("[favorites]") {
-                if let Ok(bundle) = crate::batch2::bundle_decode(&text) {
-                    if let Some(extra) = bundle.get("extra") {
-                        let map: HashMap<String, String> = extra
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                        save_extra(&map);
-                    }
-                    if let Some(favs) = bundle.get("favorites") {
-                        self.favorites =
-                            crate::batch2::bundle_favorites(favs);
-                        save_lines("favorites.txt", &self.favorites);
+        // silently drop them on import. The file is
+        // legacy-decoded like the core settings, so a
+        // non-UTF-8 value cannot drop the bundle half, and
+        // a malformed bundle refuses whole instead of
+        // importing partially over the current settings.
+        let bundle = match std::fs::read(&path) {
+            Ok(raw) => {
+                match crate::batch2::bundle_sections(&crate::decode_config_text(&raw)) {
+                    Ok(bundle) => bundle,
+                    Err(e) => {
+                        self.status = format!("Cannot import settings: {e}");
+                        return;
                     }
                 }
             }
-        }
+            Err(e) => {
+                self.status = format!("Cannot import settings: {e}");
+                return;
+            }
+        };
         let settings = crate::load_settings_from(&path);
+        if let Err(e) = crate::save_settings(&settings) {
+            self.status = format!("Cannot import settings: {e}");
+            return;
+        }
         self.level = settings.level;
-        self.method = settings.method;
+        self.method = settings.method.clone();
         self.solid = settings.solid;
-        self.overwrite_mode = settings.overwrite_mode;
-        self.scan_cmd = settings.scan_cmd;
-        self.save_settings();
-        self.flush_settings();
+        self.overwrite_mode = settings.overwrite_mode.clone();
+        self.scan_cmd = settings.scan_cmd.clone();
+        self.default_format = crate::add_format_index(&settings.default_format);
+        self.add_format = self.default_format;
+        self.add_update_mode = settings.update_mode.min(3);
+        if settings.dictionary > 0 {
+            if let Some(index) = DICTIONARY_BYTES
+                .iter()
+                .position(|&bytes| bytes == settings.dictionary)
+            {
+                self.dictionary = index;
+            }
+        }
+        if let Some(bundle) = bundle {
+            // An empty section clears; an absent one leaves
+            // the current values alone.
+            if let Some(extra) = bundle.get("extra") {
+                let map: HashMap<String, String> =
+                    crate::batch2::bundle_extra(extra).into_iter().collect();
+                save_extra(&map);
+                // Reload the fields flush_settings writes
+                // from the imported extra, or the next flush
+                // overwrites the import with stale UI state.
+                let get = |k: &str| map.get(k).cloned().unwrap_or_default();
+                let flag = |k: &str| get(k) == "1";
+                self.reuse_password = flag("reuse_password");
+                if let Ok(index) = get("dictionary").parse::<usize>() {
+                    self.dictionary = index.min(20);
+                }
+                self.estimate_first = flag("estimate_first");
+                self.reuse_viewer = flag("reuse_viewer");
+                self.cascaded_menus = get("cascaded_menus") != "0";
+                self.menu_icons = get("menu_icons") != "0";
+                self.dark_theme = get("theme") == "dark";
+                self.wipe_temp = flag("wipe_temp");
+                self.priority = get("priority").parse().unwrap_or(1usize).min(2);
+                self.temp_folder = get("temp_folder");
+                self.viewer_program = get("viewer_program");
+                self.default_extract_folder = get("default_extract_folder");
+                self.flat_view = flag("flat_view");
+                self.details_view = get("details_view") != "0";
+                self.tree_mode = get("tree_mode").parse().unwrap_or(0usize).min(2);
+                let encoding = get("name_encoding");
+                self.encoding = if encoding.is_empty() {
+                    "autodetect".into()
+                } else {
+                    encoding
+                };
+                self.add_encrypt_names = flag("encrypt_names");
+                self.add_blake2 = get("checksum") == "BLAKE2";
+                self.add_quick_open = flag("quick_open");
+                self.add_threads = get("threads");
+                self.add_path_mode = get("path_mode").parse().unwrap_or(0);
+                let mask = get("name_mask");
+                self.add_name_mask = if mask.is_empty() {
+                    "backup-%Y-%M-%D".into()
+                } else {
+                    mask
+                };
+                self.add_use_mask = flag("name_by_mask");
+                self.extract_display_explorer = flag("display_explorer");
+            }
+            if let Some(favs) = bundle.get("favorites") {
+                self.favorites = crate::batch2::bundle_favorites(favs);
+                save_lines("favorites.txt", &self.favorites);
+            }
+        }
+        self.settings_dirty_since = None;
         self.status = format!("Settings imported from {}", path.display());
     }
     fn export_settings(&mut self) {
@@ -2654,7 +2723,23 @@ impl App {
         else {
             return;
         };
-        match crate::save_settings_to(&self.current_settings(), &out) {
+        // Full bundle, like the Win32 front end: core plus
+        // [extra] and [favorites], written atomically, so
+        // an export/import round-trip loses nothing.
+        let mut sections = std::collections::BTreeMap::new();
+        sections.insert(
+            "extra".to_string(),
+            load_extra().into_iter().collect(),
+        );
+        sections.insert(
+            "favorites".to_string(),
+            self.favorites
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (format!("fav{i}"), f.clone()))
+                .collect(),
+        );
+        match crate::save_settings_bundle_to(&self.current_settings(), &out, &sections) {
             Ok(()) => self.status = format!("Settings exported to {}", out.display()),
             Err(e) => self.status = format!("Cannot export settings: {e}"),
         }
