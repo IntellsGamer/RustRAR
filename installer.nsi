@@ -140,8 +140,9 @@ Var PrevDefault
 ; RustRAR / RustRAR.ZIP / RustRAR.REV; see the call sites). No verbs
 ; and no per-extension shellex keys: Explorer reaches the context
 ; menu, drop handler and property pages through the handler keys on
-; *, Folder, lnkfile and the ProgIds. This extension set must match
-; shell/src/lib.rs (is_archive).
+; *, Folder, lnkfile and the ProgIds. This extension set is the
+; shell/src/lib.rs is_archive_ext set plus .rev (recovery volumes
+; are registered here but are not archive-menu targets there).
 ;
 ; Double-click: the File associations component is the user's
 ; consent, so the HKCR default ProgId is claimed outright (like

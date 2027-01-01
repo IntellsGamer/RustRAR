@@ -1903,7 +1903,7 @@ fn accent_palette_for(surface: u32, text: u32) -> Option<crate::batch2::AccentPa
 }
 fn dark_theme() -> bool {
     // High Contrast: system colors must win; custom dark
-    // palettes can make text invisible (audit 2026-12-27).
+    // palettes can make text invisible.
     if high_contrast() {
         return false;
     }
@@ -1962,7 +1962,7 @@ fn dark_theme() -> bool {
 }
 /// Runtime theme flip: re-theme every descendant control.
 /// Creation-time theming alone left buttons/combo/edit in the
-/// old mode (audit 2026-12-27). Dark subclasses gate on
+/// old mode. Dark subclasses gate on
 /// dark_theme() at paint time, so installing them once is
 /// enough; light restores the default theme (NULL sub-app).
 fn retheme_children(root: HWND) {
@@ -6679,8 +6679,8 @@ unsafe fn main_wndproc_inner(
             } else {
                 GetSysColor(COLOR_BTNFACE)
             };
-            // Disabled controls must read disabled (audit
-            // 2026-12-27: full-bright disabled text).
+            // Disabled controls must read disabled, not
+            // full-bright.
             let ctl_enabled = IsWindowEnabled(HWND(lparam.0 as *mut c_void)).as_bool();
             SetTextColor(
                 hdc,
@@ -11449,8 +11449,6 @@ fn do_extract(app: *mut App, opts: ExtractOpts) -> bool {
             ("RUSTAR_DH", None),
             ("RUSTAR_OC", None),
             ("RUSTAR_IEML", None),
-            ("RUSTAR_SE", None),
-            ("RUSTAR_IERR", None),
             ("RUSTAR_OI", None),
             ("RUSTAR_OS", None),
             ("RUSTAR_OW", None),
@@ -15957,8 +15955,6 @@ fn create_from_add(
             ("RUSTAR_DH", Some(if result.is_checked(504) { "1" } else { "0" })),
             ("RUSTAR_OC", None),
             ("RUSTAR_IEML", email_env.as_deref()),
-            ("RUSTAR_SE", None),
-            ("RUSTAR_IERR", None),
             ("RUSTAR_OI", None),
             ("RUSTAR_OI_MODE", None),
             ("RUSTAR_OI_MIN", None),

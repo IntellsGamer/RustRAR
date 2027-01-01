@@ -34,9 +34,10 @@ toolbar, Explorer context menu and command-line conventions you already know,
 rebuilt from scratch in Rust as a native Win32 application — light **and**
 dark theme included.
 
-It creates and extracts **RAR, ZIP, 7z, TAR** and single-stream formats
-(GZ, BZ2, XZ, ZST and more), claims your archive file associations on install,
-and puts the classic cascaded **RustRAR** submenu back in Explorer's
+It creates and extracts **RAR, ZIP, 7z and TAR** (plain and compressed),
+and extracts single-stream formats (GZ, BZ2, XZ, ZST and more). It claims
+your archive file associations on install and puts the classic cascaded
+**RustRAR** submenu back in Explorer's
 right-click menu. If you can use the archiver you've used for twenty years,
 you already know RustRAR — except this one is **free for everyone, forever**,
 and in our benchmarks it archives and extracts faster than the original
@@ -283,7 +284,7 @@ same right-click cascade, same CLI switches your scripts use — except:
 | **Native RAR decoder** | Fully built-in RAR/RAR5 decoding — solid, encrypted, header-encrypted, volumes, PPMd, filters, comments. The RAR codec itself is native; other formats use the crates named in `Cargo.toml` |
 | **Familiar UI** | Same menus, toolbar, dialogs, mnemonics and accelerators — native Win32, light + dark |
 | **Explorer integration** | Cascaded right-click submenu: Open, Add to archive / RAR, compress-and-email, Extract files… / here / each / to folder (Test, Convert and Add to ZIP are opt-in in Settings) |
-| **Compression** | Store → Best, solid archives, dictionary sizes up to 64 MiB declared window (`-md`), multithreaded create and extract (`-mt`), profiles |
+| **Compression** | Store → Best, solid archives, `-md` dictionary 64k–64g (declared window 128 KiB–64 GiB; benchmarked to 64 MiB), multithreaded create and extract (`-mt`), profiles |
 | **Parallel extraction** | Non-solid archives extract across cores (capped at 8, memory-capped by dictionary); solid stays sequential, as it must |
 | **Volumes** | Native multi-volume RAR (`part1.rar`, `part2.rar`, …) plus `.rev` recovery volumes |
 | **Recovery** | Recovery record, repair, authenticity verification |
@@ -441,8 +442,8 @@ hybrid ISO/UDF images list the ISO tree; UDF virtual
 error.
 Deflate64 (ZIP method 9) is also supported.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
-tokens, dictionary declared up to 64 MiB via `-md` (128 KiB–64 MiB
-benchmarked; Best mode searches an 8 MiB effective history,
+tokens, `-md` dictionary 64k–64g declaring a 128 KiB–64 GiB window
+(128 KiB–64 MiB benchmarked; Best mode searches an 8 MiB effective history,
 including across parallel chunk and solid file boundaries, and
 produces smaller large-corpus archives than the original — see
 Benchmarks), solid `-s`/`-s=e`/`-s=<N>`
@@ -451,7 +452,7 @@ types stay stored and break a solid chain; compression filters
 (delta/E8/E8E9/ARM, the RAR5 filter types) from `-m3` up, chosen
 per 64 KiB segment and kept only when the filtered block encodes
 smaller, disable with `RUSTAR_RAR_FILTERS=0`),
-TAR.GZ/BZ2/XZ/ZST.
+plain TAR and TAR.GZ/BZ2/XZ/ZST.
 Repair rebuilds broken ZIPs from
 local file headers even with a destroyed central directory.
 
@@ -459,7 +460,8 @@ local file headers even with a destroyed central directory.
 
 Plain-header single-volume RAR5 archives get the native recovery
 record, preferred wherever the format carries one: `rustrar protect
-<archive.rar> [percent]`, `-rr[N]` on create, or `rr[N]`/`ch -rr[N]`
+<archive.rar> [percent]` (percent 0–1000, default 5; 0 removes it),
+`-rr[N]` on create, or `rr[N]`/`ch -rr[N]`
 writes the `RR` service block (Reed-Solomon parity over GF(2^16),
 main-header protect flag + locator offset) before the end header,
 the same structure other RAR tools repair from. `-qo` adds the
@@ -482,7 +484,8 @@ reconstruction (`rc`) renames each damaged volume to `<name>.bad`
 before rebuilding it, so damaged bytes are preserved; an existing
 `.bad` file is never replaced.
 
-`rustrar protect <archive.zip> [percent]` (default 5%) appends an
+`rustrar protect <archive.zip> [percent]` (percent 0–1000, default 5;
+0 removes it) appends an
 XOR-parity recovery record after the ZIP end-of-central-directory.
 ZIP has no native recovery record, so this appended trailer is a
 RustRAR extension: the original ZIP bytes are untouched and RustRAR
@@ -518,7 +521,7 @@ that falls back to local-header scanning.
 `rustrar hash <archive>` prints the SHA-256 of each entry's
 uncompressed contents plus a combined digest.
 
-## Profiles, authenticity, estimate, view, wizard, threads (0.8)
+## Profiles, authenticity, estimate, view, wizard, threads
 
 - `rustrar profile save|list|use|delete [name]` — named settings
   snapshots stored beside the config file; GUI has a profile dropdown.
@@ -614,17 +617,19 @@ uncompressed contents plus a combined digest.
   finishes successfully (terminal bell on Unix).
 - Archive attribute: `-ao` adds only files with the Windows Archive
   attribute set; `-ac` clears it on archived sources after success.
-  Windows only, refused loudly elsewhere.
+  Archiving only (refused with other commands), Windows only, refused
+  loudly elsewhere.
 - Shared files: `-dh` opens source files with full sharing
   (read/write/delete) on Windows so locked-open files can archive.
 - NTFS compression: `-oc` sets the Compressed attribute on extracted
   files (Windows only, refused loudly elsewhere).
 - Email: `-ieml[address]` opens the default mail client addressed
   with the archive name/path after archiving (attach the file).
-- Extension filter: `-se<ext>` archives only files with that
-  extension (`-setxt;md` for several).
-- Error email: `-ierr[address]` opens the mail client with the error
-  log when an operation fails.
+- Solid by extension: `-se` groups solid blocks by file extension
+  (like `-s=e`); it is not an extension filter — use `-n*.<ext>` to
+  archive only files with a given extension, and `-se<ext>` refuses.
+- Error output: `-ierr` sends messages to stderr. (Email is
+  `-ieml[address]`, above.)
 - Background: `-ibck` runs the operation in a detached background
   process and returns immediately.
 - Identical files: `-oi[0-4][:<minsize>]` saves later files whose
@@ -639,8 +644,9 @@ uncompressed contents plus a combined digest.
   with `-os`. Windows only, refused loudly elsewhere; stream
   entries without `-os` stay refused as unsafe names.
 - Owner/group: `-ow` saves the Unix uid/gid (ZIP 0x7875 extra,
-  TAR header) and restores it with chown on extraction; a chown
-  failure is reported, never faked. ZIP/TAR only.
+  TAR header, RAR owner record) and restores it with chown on
+  extraction; a chown failure is reported, never faked.
+  ZIP/TAR/RAR only.
 - SFX options: `--sfx-title=`, `--sfx-text=` (`\n` breaks),
   `--sfx-path=`, `--sfx-setup=`, `--sfx-silent`,
   `--sfx-overwrite=ask|overwrite|skip`, `--sfx-license=` with
