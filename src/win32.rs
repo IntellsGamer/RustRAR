@@ -13293,7 +13293,7 @@ fn info_dialog(app: *mut App) {
             if hybrid_sfx && (ctx.checked(5105) || ctx.checked(5106)) {
                 err_box(
                     ctx.hwnd,
-                    "This file carries both ZIP and RAR payload layers; its SFX module cannot be added or removed as one archive.",
+                    "This file carries more than one archive layer; its SFX module cannot be added or removed as one archive.",
                 );
                 return false;
             }

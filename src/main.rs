@@ -8954,16 +8954,21 @@ fn rar_offset(path: &Path) -> Option<u64> {
 /// which payload starts first without scanning the whole
 /// archive a ZIP payload already accounts for.
 fn rar_offset_before(path: &Path, limit: u64) -> Option<u64> {
-    if rar_header_valid_at(path, 0) {
-        return Some(0);
+    rar_offset_between(path, 0, limit)
+}
+
+fn rar_offset_between(path: &Path, start: u64, limit: u64) -> Option<u64> {
+    if rar_header_valid_at(path, start) {
+        return Some(start);
     }
     let mut file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
     // A stub is an executable (tens of MB at most); a signature
     // deeper than this is payload data, not a payload start.
     let scan_len = file_len.min(512 * 1024 * 1024).min(limit);
+    file.seek(SeekFrom::Start(start)).ok()?;
     let mut chunk = vec![0u8; 1024 * 1024];
-    let mut base: u64 = 0;
+    let mut base: u64 = start;
     let mut tail: Vec<u8> = Vec::new();
     while base < scan_len {
         let want = ((scan_len - base) as usize).min(chunk.len());
@@ -19553,7 +19558,7 @@ fn info(path: &Path) -> io::Result<()> {
     }
     if hybrid_sfx_layers(path) {
         out.push_str(
-            "Hybrid: both ZIP and RAR payload layers are present; the values above describe the detected layer only\n",
+            "Hybrid: more than one archive layer is present; the values above describe the detected layer only\n",
         );
     }
     let service = if format == Format::Rar {
@@ -21551,7 +21556,7 @@ fn run_sfx_stub_argv(exe: &Path, argv: &SfxArgv) -> io::Result<()> {
 fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
     if hybrid_sfx_layers(exe) {
         return Err(bad(
-            "this file carries both ZIP and RAR payload layers; refusing to extract one layer as if it were the whole archive",
+            "this file carries more than one archive layer; refusing to extract one layer as if it were the whole archive",
         ));
     }
     // A malformed script fails before prompts or extraction,
@@ -26677,32 +26682,223 @@ fn update_split_volume_set(
     Ok(())
 }
 
+/// Walk zstd frames from offset 0 to the end of the file.
+/// Some(true) when the frames tile the file exactly and none
+/// is a skippable frame, Some(false) when a skippable frame
+/// is present (its payload is data a rebuild would drop, at
+/// the start, between frames, or appended), None when the
+/// framing does not walk (legacy frame formats and damaged
+/// streams are left to the decoder verdict).
+fn zstd_frames_plain(path: &Path) -> Option<bool> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut pos: u64 = 0;
+    let mut frames = 0u64;
+    while pos < len {
+        let mut magic = [0u8; 4];
+        read_exact_at(&mut file, pos, &mut magic).ok()?;
+        let magic = u32::from_le_bytes(magic);
+        if (0x184d_2a50..=0x184d_2a5f).contains(&magic) {
+            return Some(false);
+        }
+        if magic != 0xfd2f_b528 {
+            // Junk after a complete frame is appended data,
+            // whatever the decoder makes of it; an unknown
+            // first frame may be a legacy format the decoder
+            // still reads, so that verdict stays with it.
+            return if frames > 0 { Some(false) } else { None };
+        }
+        let mut desc = [0u8; 1];
+        read_exact_at(&mut file, pos + 4, &mut desc).ok()?;
+        let desc = desc[0];
+        let fcs_flag = desc >> 6;
+        let single_segment = desc & 0x20 != 0;
+        let checksum = desc & 0x04 != 0;
+        let dict_flag = desc & 0x03;
+        let mut header_len: u64 = 5;
+        if !single_segment {
+            header_len += 1;
+        }
+        header_len += [0u64, 1, 2, 4][dict_flag as usize];
+        header_len += match fcs_flag {
+            0 => u64::from(single_segment),
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        let mut at = pos.checked_add(header_len)?;
+        if at > len {
+            return None;
+        }
+        loop {
+            let mut block = [0u8; 3];
+            read_exact_at(&mut file, at, &mut block).ok()?;
+            let value = u32::from_le_bytes([block[0], block[1], block[2], 0]);
+            let last = value & 1 != 0;
+            let block_type = (value >> 1) & 0x03;
+            let block_size = (value >> 3) as u64;
+            let stored = match block_type {
+                0 | 2 => block_size,
+                1 => 1,
+                _ => return None,
+            };
+            at = at.checked_add(3)?.checked_add(stored)?;
+            if at > len {
+                return None;
+            }
+            if last {
+                break;
+            }
+        }
+        if checksum {
+            at = at.checked_add(4)?;
+            if at > len {
+                return None;
+            }
+        }
+        pos = at;
+        frames += 1;
+    }
+    (frames > 0 && pos == len).then_some(true)
+}
+
+/// End of one gzip member starting at `pos`, proven by
+/// decoding its deflate body and matching the trailer.
+/// None when the header or body does not validate within
+/// `limit`. An extra field refuses unless `allow_extra`:
+/// it is payload a rebuild cannot carry. Decoding stops
+/// with a marker end once the output passes `output_cap`,
+/// for callers that only need to know a real stream is
+/// there rather than where it ends.
+fn gzip_member_end(
+    path: &Path,
+    pos: u64,
+    limit: u64,
+    allow_extra: bool,
+    output_cap: u64,
+) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0u8; 10];
+    if pos + 10 > limit
+        || read_exact_at(&mut file, pos, &mut head).is_err()
+        || head[..3] != [0x1f, 0x8b, 8]
+        || head[3] & 0xe0 != 0
+    {
+        return None;
+    }
+    let flags = head[3];
+    let mut at = pos + 10;
+    if flags & 0x04 != 0 {
+        if !allow_extra {
+            return None;
+        }
+        let mut xlen = [0u8; 2];
+        read_exact_at(&mut file, at, &mut xlen).ok()?;
+        at += 2 + u16::from_le_bytes(xlen) as u64;
+    }
+    for bit in [0x08u8, 0x10] {
+        if flags & bit != 0 {
+            loop {
+                let mut byte = [0u8; 1];
+                if at >= limit
+                    || read_exact_at(&mut file, at, &mut byte).is_err()
+                {
+                    return None;
+                }
+                at += 1;
+                if byte[0] == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    if flags & 0x02 != 0 {
+        at += 2;
+    }
+    if at + 8 > limit {
+        return None;
+    }
+    let mut section = File::open(path).ok()?;
+    section.seek(SeekFrom::Start(at)).ok()?;
+    let mut decoder =
+        flate2::bufread::DeflateDecoder::new(io::BufReader::new(section));
+    let mut buf = [0u8; 64 * 1024];
+    let mut crc: u32 = 0xffff_ffff;
+    let mut out_len: u64 = 0;
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                crc = crc32_update(crc, &buf[..n]);
+                out_len += n as u64;
+                if out_len > output_cap {
+                    return Some(pos + 1);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let body_end = at + decoder.total_in();
+    if body_end + 8 > limit {
+        return None;
+    }
+    let mut trailer = [0u8; 8];
+    if read_exact_at(&mut file, body_end, &mut trailer).is_err()
+        || u32le(&trailer, 0) != (crc ^ 0xffff_ffff)
+        || u32le(&trailer, 4) as u64 != out_len & 0xffff_ffff
+    {
+        return None;
+    }
+    Some(body_end + 8)
+}
+
+/// True when the file is a plain gzip stream: every member
+/// header parses, no member carries an extra field (data a
+/// rebuild would drop; name and comment are the metadata
+/// recompression has always discarded), each deflate body
+/// decodes with a matching trailer, and the members tile
+/// the file exactly, so appended bytes are not plain at any
+/// output size.
+fn gzip_stream_plain(path: &Path) -> bool {
+    let Ok(len) = fs::metadata(path).map(|m| m.len()) else { return false };
+    let mut pos: u64 = 0;
+    let mut members = 0u64;
+    while pos < len {
+        let Some(end) = gzip_member_end(path, pos, len, false, u64::MAX)
+        else {
+            return false;
+        };
+        pos = end;
+        members += 1;
+    }
+    members > 0 && pos == len
+}
+
 /// True when the file is a plain archive of the detected
 /// format at offset 0: a 7z signature header that parses, or
 /// a compression stream that decodes to its end. A bare magic
 /// prefix in front of other bytes is not plain, even though
-/// detection names the format from the magic alone. Stream
-/// output is discarded with a cap, so the check stays bounded
-/// on a highly compressible file; past the cap the stream is
-/// taken as plain rather than decoded without limit here.
+/// detection names the format from the magic alone. The
+/// stream is decoded to its end however large the output:
+/// stopping early and assuming the rest is stream would let
+/// appended data past the stopping point drop silently, and
+/// the rebuild this check guards decompresses the whole
+/// stream anyway. The decoder must also account for every
+/// input byte, so trailing bytes a decoder ignores are not
+/// plain either.
 fn plain_detected_archive(path: &Path, format: Format) -> bool {
-    fn stream_decodes(mut decoder: Box<dyn Read>) -> bool {
+    fn decode_discard(decoder: &mut dyn Read) -> bool {
         let mut buf = [0u8; 64 * 1024];
-        let mut total: u64 = 0;
         loop {
             match decoder.read(&mut buf) {
                 Ok(0) => return true,
-                Ok(n) => {
-                    total += n as u64;
-                    if total > 1024 * 1024 * 1024 {
-                        return true;
-                    }
-                }
+                Ok(_) => {}
                 Err(_) => return false,
             }
         }
     }
     let Ok(file) = File::open(path) else { return false };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return false };
     match format {
         // A header whose CRCs do not check out is a crafted
         // prefix, not a plain archive, even though the header
@@ -26714,19 +26910,43 @@ fn plain_detected_archive(path: &Path, format: Format) -> bool {
         Format::SevenZ => {
             check_7z_header(path).is_ok_and(|check| !check.corrupt && !check.trailing)
         }
-        Format::Gz | Format::TarGz => {
-            stream_decodes(Box::new(flate2::read::MultiGzDecoder::new(file)))
-        }
+        Format::Gz | Format::TarGz => gzip_stream_plain(path),
         Format::Bz2 | Format::TarBz2 => {
-            stream_decodes(Box::new(bzip2::read::MultiBzDecoder::new(file)))
+            // Member by member, so the consumed length of
+            // each stream is known and appended bytes after
+            // the last one are not plain.
+            let mut pos: u64 = 0;
+            let mut members = 0u64;
+            while pos < len {
+                let Ok(mut section) = File::open(path) else { return false };
+                if section.seek(SeekFrom::Start(pos)).is_err() {
+                    return false;
+                }
+                let mut decoder = bzip2::bufread::BzDecoder::new(
+                    io::BufReader::new(section.take(len - pos)),
+                );
+                if !decode_discard(&mut decoder) || decoder.total_in() == 0 {
+                    return false;
+                }
+                pos += decoder.total_in();
+                members += 1;
+            }
+            members > 0 && pos == len
         }
         Format::Xz | Format::TarXz => {
-            stream_decodes(Box::new(xz2::read::XzDecoder::new_multi_decoder(file)))
+            let mut decoder =
+                xz2::bufread::XzDecoder::new_multi_decoder(io::BufReader::new(file));
+            decode_discard(&mut decoder) && decoder.total_in() == len
         }
-        Format::Zst | Format::TarZst => match zstd::Decoder::new(file) {
-            Ok(decoder) => stream_decodes(Box::new(decoder)),
-            Err(_) => false,
-        },
+        Format::Zst | Format::TarZst => {
+            if zstd_frames_plain(path) == Some(false) {
+                return false;
+            }
+            match zstd::Decoder::new(file) {
+                Ok(mut decoder) => decode_discard(&mut decoder),
+                Err(_) => false,
+            }
+        }
         _ => false,
     }
 }
@@ -26987,11 +27207,275 @@ fn trailing_data_len(path: &Path) -> Option<u64> {
     }
 }
 
-/// Refuse an in-place edit that would drop appended data:
-/// a concatenated second archive or junk after the logical
-/// end is not part of the archive being rebuilt, and
-/// rebuilding over it destroys it with a success exit.
+/// True when any byte in `[start, end)` is nonzero. Zero
+/// padding is alignment a rebuild may drop; nonzero bytes
+/// in an unaccounted range are data.
+fn range_has_nonzero(path: &Path, start: u64, end: u64) -> bool {
+    if end <= start {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else { return false };
+    let mut at = start;
+    let mut buf = vec![0u8; 256 * 1024];
+    while at < end {
+        let want = ((end - at) as usize).min(buf.len());
+        if read_exact_at(&mut file, at, &mut buf[..want]).is_err() {
+            return false;
+        }
+        if buf[..want].iter().any(|b| *b != 0) {
+            return true;
+        }
+        at += want as u64;
+    }
+    false
+}
+
+/// Bytes inside a ZIP archive that no entry record, the
+/// central directory, or the end record accounts for: a
+/// second archive or junk in a gap before the first record,
+/// between records, or between the last record and the
+/// directory. A rewrite copies only the accounted records,
+/// so nonzero gap bytes would drop silently. None when the
+/// archive does not parse here; another check owns that
+/// verdict.
+fn zip_internal_gap_len(path: &Path) -> Option<u64> {
+    let eocd = parse_zip_eocd(path)?;
+    if eocd.offset > 0 {
+        return None;
+    }
+    let records = zip_cd_records(path).ok()?;
+    let mut file = File::open(path).ok()?;
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
+    for rec in &records {
+        let mut hdr = [0u8; 30];
+        read_exact_at(&mut file, rec.local_off, &mut hdr).ok()?;
+        if &hdr[..4] != b"PK\x03\x04" {
+            return None;
+        }
+        let name_len = u16le(&hdr, 26) as u64;
+        let extra_len = u16le(&hdr, 28) as u64;
+        let mut extra = vec![0u8; extra_len as usize];
+        read_exact_at(
+            &mut file,
+            rec.local_off + 30 + name_len,
+            &mut extra,
+        )
+        .ok()?;
+        let data_end = rec
+            .local_off
+            .checked_add(30 + name_len + extra_len)?
+            .checked_add(rec.comp)?;
+        let mut rec_end = data_end;
+        if rec.flags & 0x08 != 0 {
+            let mut peek = [0u8; 24];
+            let got = {
+                file.seek(SeekFrom::Start(data_end)).ok()?;
+                file.read(&mut peek).ok()?
+            };
+            let zip64 = u32le(&hdr, 18) == 0xFFFF_FFFF
+                || u32le(&hdr, 22) == 0xFFFF_FFFF
+                || zip64_extra_body(&extra).is_some()
+                || cd_has_zip64_extra(&rec.raw_cd)
+                || central_zip64_extra(rec)
+                || rec.comp >= 0xFFFF_FFFF
+                || rec.uncomp >= 0xFFFF_FFFF;
+            rec_end = data_end
+                + zip_descriptor_len(
+                    &peek[..got],
+                    rec.crc,
+                    rec.comp,
+                    rec.uncomp,
+                    zip64,
+                )? as u64;
+        }
+        intervals.push((rec.local_off, rec_end));
+    }
+    intervals.sort_unstable();
+    let mut gap: u64 = 0;
+    let mut accounted_end: u64 = 0;
+    for (start, end) in &intervals {
+        if *start > accounted_end
+            && range_has_nonzero(path, accounted_end, *start)
+        {
+            gap += start - accounted_end;
+        }
+        accounted_end = accounted_end.max(*end);
+    }
+    if eocd.cd_off > accounted_end
+        && range_has_nonzero(path, accounted_end, eocd.cd_off)
+    {
+        gap += eocd.cd_off - accounted_end;
+    }
+    // Between the directory and the end record only a
+    // ZIP64 record and locator belong; anything else there
+    // (a signature record included) is unaccounted.
+    let file_len = fs::metadata(path).ok()?.len();
+    let effective = effective_zip_len(path, file_len);
+    let eocd_pos = effective.checked_sub(22 + eocd.comment.len() as u64)?;
+    let cd_end = eocd.cd_off.checked_add(eocd.cd_size)?;
+    if cd_end < eocd_pos {
+        let accounted = if eocd.zip64_locator && eocd_pos >= cd_end + 20 {
+            let mut rec_head = [0u8; 12];
+            let mut loc_sig = [0u8; 4];
+            read_exact_at(&mut file, cd_end, &mut rec_head).ok()?;
+            read_exact_at(&mut file, eocd_pos - 20, &mut loc_sig).ok()?;
+            let rec_len = 12u64
+                + u64::from_le_bytes(rec_head[4..12].try_into().ok()?);
+            &rec_head[..4] == b"PK\x06\x06"
+                && &loc_sig == b"PK\x06\x07"
+                && cd_end + rec_len + 20 == eocd_pos
+        } else {
+            false
+        };
+        if !accounted && range_has_nonzero(path, cd_end, eocd_pos) {
+            gap += eocd_pos - cd_end;
+        }
+    }
+    Some(gap)
+}
+
+/// Bytes inside a 7z archive that neither the packed
+/// streams nor the next header account for. A rebuild
+/// writes only the entries, so nonzero gap bytes would
+/// drop silently. With an encoded header the header stream
+/// itself sits in the packed area and accounts for its
+/// interval there.
+fn sevenz_internal_gap_len(path: &Path) -> Option<u64> {
+    fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+        let first = *bytes.get(*at)?;
+        *at += 1;
+        let mut mask = 0x80u8;
+        let mut value = 0u64;
+        for i in 0..8 {
+            if first & mask == 0 {
+                value |= ((first & (mask - 1)) as u64) << (8 * i);
+                return Some(value);
+            }
+            value |= (*bytes.get(*at)? as u64) << (8 * i);
+            *at += 1;
+            mask >>= 1;
+        }
+        Some(value)
+    }
+    let mut head = [0u8; 32];
+    File::open(path).ok()?.read_exact(&mut head).ok()?;
+    if !head.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return None;
+    }
+    let next_off = u64::from_le_bytes(head[12..20].try_into().ok()?);
+    let next_size = u64::from_le_bytes(head[20..28].try_into().ok()?);
+    let header_start = 32u64.checked_add(next_off)?;
+    let reader = sevenz_open(path).ok()?;
+    let archive = reader.archive();
+    let packed_start = 32u64.checked_add(archive.pack_pos)?;
+    let packed_len: u64 = archive.pack_sizes.iter().try_fold(0u64, |a, s| {
+        a.checked_add(*s)
+    })?;
+    let mut intervals = vec![(packed_start, packed_start.checked_add(packed_len)?)];
+    let mut next = vec![0u8; (next_size as usize).min(1024 * 1024)];
+    read_exact_at(&mut File::open(path).ok()?, header_start, &mut next).ok()?;
+    if next.first() == Some(&0x17) {
+        // Encoded header: the streams info after the marker
+        // locates the header stream in the packed area.
+        let mut at = 1usize;
+        if next.get(at) == Some(&0x06) {
+            at += 1;
+            let header_pos = varint(&next, &mut at)?;
+            let streams = varint(&next, &mut at)?;
+            if streams <= 1024 && next.get(at) == Some(&0x09) {
+                at += 1;
+                let mut header_len: u64 = 0;
+                for _ in 0..streams {
+                    header_len = header_len.checked_add(varint(&next, &mut at)?)?;
+                }
+                let start = 32u64.checked_add(header_pos)?;
+                intervals.push((start, start.checked_add(header_len)?));
+            }
+        }
+    }
+    intervals.sort_unstable();
+    let mut gap: u64 = 0;
+    let mut accounted_end: u64 = 32;
+    for (start, end) in &intervals {
+        if *start > accounted_end
+            && range_has_nonzero(path, accounted_end, *start)
+        {
+            gap += start - accounted_end;
+        }
+        accounted_end = accounted_end.max(*end);
+    }
+    if header_start > accounted_end
+        && range_has_nonzero(path, accounted_end, header_start)
+    {
+        gap += header_start - accounted_end;
+    }
+    Some(gap)
+}
+
+/// Unaccounted bytes inside the archive, by format.
+fn internal_gap_len(path: &Path) -> Option<u64> {
+    match detect(path).ok()? {
+        Format::Zip => zip_internal_gap_len(path),
+        Format::SevenZ => sevenz_internal_gap_len(path),
+        _ => None,
+    }
+}
+
+/// Every existing part of the volume set `path` belongs to,
+/// whether `path` names the set base, its first part, a
+/// later part, or an old-naming part. Recovery volumes are
+/// excluded: their bytes are parity for the set, checked
+/// by the recovery commands themselves.
+fn volume_sibling_parts(path: &Path) -> Vec<PathBuf> {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let mut bases = vec![path.to_path_buf()];
+    if let Some((_, _, _, _, base)) = parse_volume_name(&name) {
+        if !base.is_empty() {
+            bases.push(dir.join(&base));
+        }
+    }
+    if is_old_volume_part(&name) {
+        if let Some(stem) = name.rsplit_once('.').map(|(stem, _)| stem) {
+            bases.push(dir.join(format!("{stem}.rar")));
+        }
+    }
+    let mut parts: Vec<PathBuf> = Vec::new();
+    for base in &bases {
+        for part in existing_volume_files(base) {
+            if part.is_file()
+                && !ends_with_ci(&part.to_string_lossy(), ".rev")
+                && !parts.contains(&part)
+            {
+                parts.push(part);
+            }
+        }
+    }
+    parts.sort();
+    parts
+}
+
+/// Refuse an in-place edit that would drop appended or
+/// unaccounted data: a concatenated second archive or junk
+/// after the logical end, bytes in an internal gap no entry
+/// accounts for, or appended data on any volume of the set
+/// the archive belongs to. None of it is part of the
+/// archive being rebuilt, and rebuilding over it destroys
+/// it with a success exit. Naming the first volume does not
+/// exempt the last one, where appended data sits.
 fn ensure_no_trailing_data(path: &Path, what: &str) -> io::Result<()> {
+    ensure_no_trailing_data_inner(path, what, true)
+}
+
+fn ensure_no_trailing_data_inner(
+    path: &Path,
+    what: &str,
+    check_siblings: bool,
+) -> io::Result<()> {
     if let Some(n) = trailing_data_len(path) {
         if n > 0 {
             return Err(bad(&format!(
@@ -27000,12 +27484,39 @@ fn ensure_no_trailing_data(path: &Path, what: &str) -> io::Result<()> {
             )));
         }
     }
+    if let Some(n) = internal_gap_len(path) {
+        if n > 0 {
+            return Err(bad(&format!(
+                "{what} cannot modify {} in place: {n} bytes of data inside the archive are not part of any entry and would be lost; split the unaccounted data off first",
+                path.display()
+            )));
+        }
+    }
+    if check_siblings {
+        for part in volume_sibling_parts(path) {
+            if part == path {
+                continue;
+            }
+            if let Some(n) = trailing_data_len(&part) {
+                if n > 0 {
+                    return Err(bad(&format!(
+                        "{what} cannot modify {} in place: {n} bytes of data after the end of volume {} would be lost; split the appended data off first",
+                        path.display(),
+                        part.display()
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
 /// The set form: the archive file itself when it exists,
-/// otherwise every existing part (a concatenated tail on
-/// the last part drops just as silently as on a plain file).
+/// otherwise every existing part. Either way every volume
+/// of the set is checked, because a concatenated tail on
+/// the last part drops just as silently as on a plain file
+/// and naming the base or the first part must not exempt
+/// it.
 fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
     if fs::symlink_metadata(archive).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
         return ensure_no_trailing_data(archive, what);
@@ -27287,6 +27798,211 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
     }
 }
 
+/// True when a 512-byte block is a tar header, ustar or
+/// pre-ustar: the checksum field is octal and matches the
+/// byte sum, the numeric fields are octal (or base-256 for
+/// the size), the name fields are text padded with zeros,
+/// and the magic and padding areas hold only what either
+/// form writes there. A pre-ustar header has no magic to
+/// search for, so the structure is the signature.
+fn tar_header_plausible(head: &[u8]) -> bool {
+    if head.len() < 512 || head.iter().all(|b| *b == 0) {
+        return false;
+    }
+    let head = &head[..512];
+    // Cheap structural gates first: padding, magic area,
+    // and the checksum field shape.
+    if head[500..512].iter().any(|b| *b != 0) {
+        return false;
+    }
+    let magic_ok = &head[257..262] == b"ustar"
+        || head[257..265].iter().all(|b| *b == 0);
+    if !magic_ok {
+        return false;
+    }
+    let octal = |field: &[u8]| {
+        field
+            .iter()
+            .all(|b| (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0)
+    };
+    if !octal(&head[148..156])
+        || !head[148..156].iter().any(|b| (b'0'..=b'7').contains(b))
+    {
+        return false;
+    }
+    let text_field = |field: &[u8]| {
+        let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+        field[end..].iter().all(|b| *b == 0)
+            && field[..end]
+                .iter()
+                .all(|b| *b >= 0x20 && *b != 0x7f)
+    };
+    if head[0] == 0
+        || !text_field(&head[0..100])
+        || !text_field(&head[157..257])
+        || !text_field(&head[265..297])
+        || !text_field(&head[297..329])
+        || !text_field(&head[345..500])
+    {
+        return false;
+    }
+    if !octal(&head[100..108])
+        || !octal(&head[108..116])
+        || !octal(&head[116..124])
+        || !octal(&head[136..148])
+        || !octal(&head[329..337])
+        || !octal(&head[337..345])
+    {
+        return false;
+    }
+    if head[124] & 0x80 == 0 && !octal(&head[124..136]) {
+        return false;
+    }
+    if !matches!(
+        head[156],
+        0 | b'0'..=b'7' | b'x' | b'g' | b'L' | b'K' | b'D' | b'M' | b'N'
+            | b'S' | b'V' | b'A'..=b'Z'
+    ) {
+        return false;
+    }
+    let stored = std::str::from_utf8(&head[148..156])
+        .ok()
+        .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok());
+    let sum = |signed: bool| -> u64 {
+        head.iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if (148..156).contains(&i) {
+                    b' ' as i64
+                } else if signed {
+                    *b as i8 as i64
+                } else {
+                    *b as i64
+                }
+            })
+            .sum::<i64>() as u64
+    };
+    stored.is_some_and(|s| s == sum(false) || s == sum(true))
+}
+
+/// True when the bytes at the start of `head` are an
+/// executable whose magic has a flipped byte: the rest of
+/// the header structure (PE header behind the DOS stub,
+/// ELF identification and header fields, Mach-O CPU type)
+/// still validates, so the file is a damaged executable,
+/// not a garbage placeholder. `head` is the file start;
+/// embedded candidates pass the bytes from their offset.
+fn damaged_executable(head: &[u8]) -> bool {
+    // DOS/PE: a valid PE header at the stub's pointer is
+    // conclusive whatever the first two bytes now say; a
+    // one-byte miss with a sane DOS header is enough for a
+    // DOS-only executable.
+    if head.len() >= 64 {
+        let pe_off = u32le(head, 0x3c) as usize;
+        if (64..=4096).contains(&pe_off)
+            && head.len() >= pe_off + 24
+            && &head[pe_off..pe_off + 4] == b"PE\0\0"
+        {
+            let machine = u16le(head, pe_off + 4);
+            let sections = u16le(head, pe_off + 6);
+            let optional = u16le(head, pe_off + 20);
+            if machine != 0 && (1..=96).contains(&sections) && optional <= 1024 {
+                return true;
+            }
+        }
+        let mz_diff = usize::from(head[0] != b'M') + usize::from(head[1] != b'Z');
+        if mz_diff <= 1 {
+            let bytes_in_last_page = u16le(head, 2);
+            let pages = u16le(head, 4);
+            let header_paragraphs = u16le(head, 8);
+            if bytes_in_last_page <= 512
+                && pages > 0
+                && (2..=1024).contains(&header_paragraphs)
+            {
+                return true;
+            }
+        }
+    }
+    // ELF: one flipped magic byte, identification and
+    // header fields intact.
+    if head.len() >= 52 {
+        let elf_diff = head[..4]
+            .iter()
+            .zip([0x7f, b'E', b'L', b'F'].iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        if elf_diff <= 1
+            && matches!(head[4], 1 | 2)
+            && matches!(head[5], 1 | 2)
+            && head[6] == 1
+        {
+            let be = head[5] == 2;
+            let u16_at = |at: usize| {
+                if be {
+                    u16::from_be_bytes([head[at], head[at + 1]])
+                } else {
+                    u16le(head, at)
+                }
+            };
+            let u32_at = |at: usize| {
+                if be {
+                    u32::from_be_bytes(head[at..at + 4].try_into().unwrap())
+                } else {
+                    u32le(head, at)
+                }
+            };
+            let ehsize_at = if head[4] == 2 { 52 } else { 40 };
+            if (1..=4).contains(&u16_at(16))
+                && u16_at(18) != 0
+                && u32_at(20) == 1
+                && head.len() > ehsize_at + 1
+                && u16_at(ehsize_at) == if head[4] == 2 { 64 } else { 52 }
+            {
+                return true;
+            }
+        }
+    }
+    // Mach-O, either byte order and the fat form: one
+    // flipped magic byte, a known CPU type behind it.
+    if head.len() >= 8 {
+        let magics: [&[u8; 4]; 5] = [
+            &[0xfe, 0xed, 0xfa, 0xce],
+            &[0xfe, 0xed, 0xfa, 0xcf],
+            &[0xce, 0xfa, 0xed, 0xfe],
+            &[0xcf, 0xfa, 0xed, 0xfe],
+            &[0xca, 0xfe, 0xba, 0xbe],
+        ];
+        for magic in magics {
+            let diff = head[..4]
+                .iter()
+                .zip(magic.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            if diff <= 1 {
+                let cpu_le = u32le(head, 4);
+                let cpu_be = u32::from_be_bytes(head[4..8].try_into().unwrap());
+                let known = |cpu: u32| {
+                    matches!(
+                        cpu,
+                        7 | 0x0100_0007
+                            | 9
+                            | 0x0100_0009
+                            | 12
+                            | 0x0100_000c
+                            | 18
+                            | 0x0100_0012
+                            | 1..=4
+                    )
+                };
+                if known(cpu_le) || known(cpu_be) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// An archive signature embedded anywhere in the file, for
 /// a payload hiding behind a prefix detection cannot see
 /// past: garbage, an executable stub, or another format's
@@ -27314,7 +28030,7 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             {
                 return Some("CAB");
             }
-            if rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
+            if rest[0] == 0x60 && rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
                 let basic = u16::from_le_bytes([rest[2], rest[3]]) as usize;
                 if (30..=2600).contains(&basic)
                     && rest.len() >= 8 + basic
@@ -27364,7 +28080,13 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             if rest.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
                 return Some("xz");
             }
-            if rest.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            if rest.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+                || (rest.len() >= 4
+                    && (0x50..=0x5f).contains(&rest[0])
+                    && rest[1..4] == [0x2a, 0x4d, 0x18])
+            {
+                // A skippable frame is a zstd layer too: its
+                // payload is data, not padding.
                 return Some("zstd");
             }
             if rest.len() >= 3
@@ -27383,23 +28105,20 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             {
                 return Some("ISO/UDF");
             }
-            if rest.starts_with(b"ustar") && i >= 257 && buf.len() >= i + 255 {
-                let head = &buf[i - 257..i + 255];
-                let stored = std::str::from_utf8(&head[148..156])
-                    .ok()
-                    .and_then(|s| {
-                        u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok()
-                    });
-                let sum: u64 = head
-                    .iter()
-                    .enumerate()
-                    .map(|(j, b)| {
-                        if (148..156).contains(&j) { b' ' as u64 } else { *b as u64 }
-                    })
-                    .sum();
-                if stored == Some(sum) {
-                    return Some("tar");
-                }
+            if rest.len() >= 512 && tar_header_plausible(&rest[..512]) {
+                // Ustar and pre-ustar alike: the header
+                // structure is the signature, so a tar layer
+                // with no magic still counts.
+                return Some("tar");
+            }
+            if rest.len() >= 64
+                && (rest[0] == b'M'
+                    || rest[1] == b'Z'
+                    || rest[1..4] == *b"ELF"
+                    || (rest[0] == 0x7f && rest[2..4] == *b"LF"))
+                && damaged_executable(rest)
+            {
+                return Some("executable");
             }
             if (i == 0 || buf[i - 1] == b'\n')
                 && rest.starts_with(b"begin ")
@@ -27540,7 +28259,10 @@ fn ensure_no_foreign_magic_named(
                 .and_then(|mut f| f.read(&mut head))
                 .unwrap_or(0);
             let head = &head[..read];
-            if head.len() >= 262 && &head[257..262] == b"ustar" {
+            if tar_header_plausible(head) {
+                // Ustar and pre-ustar alike: the header
+                // structure claims the file even with no
+                // magic to name it.
                 Some(Format::Tar)
             } else if head.starts_with(&[0x1f, 0x8b]) {
                 Some(Format::Gz)
@@ -27601,7 +28323,7 @@ fn ensure_no_foreign_magic_named(
             )));
         }
     }
-    let mut head = [0u8; 8];
+    let mut head = vec![0u8; 8192];
     let head_len = File::open(contents_path)
         .and_then(|mut f| f.read(&mut head))
         .unwrap_or(0);
@@ -27612,7 +28334,11 @@ fn ensure_no_foreign_magic_named(
         || head.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
         || head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
         || head.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        || damaged_executable(head)
     {
+        // A flipped magic byte on an executable whose
+        // header structure still validates is a damaged
+        // executable, not a placeholder.
         return Err(bad(&format!(
             "{what} cannot modify {} in place: its contents are an executable, not the {} its name suggests; refusing to rebuild over it",
             named_path.display(),
@@ -34726,7 +35452,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     let archive = &archive_owned;
     if hybrid_sfx_layers(archive) {
         return Err(bad(
-            "archive carries both ZIP and RAR payload layers; adding an SFX module would strand one layer inside the other",
+            "archive carries more than one archive layer; adding an SFX module would strand one layer inside the other",
         ));
     }
     if volume_parts(archive).is_some() || is_volume_set(archive) {
@@ -34894,42 +35620,571 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-/// True when the bytes before a ZIP payload themselves end
-/// with a complete ZIP archive: two ZIP layers in sequence
-/// (plain ZIP + ZIP, or stub + ZIP + ZIP). The end record
-/// of the outer payload accounts only for the last layer,
-/// so stripping the whole prefix as one module would
-/// silently drop the first archive. A stub alone carries
-/// no end record ending exactly where the payload begins.
-fn prefix_has_zip_layer(path: &Path, offset: u64) -> io::Result<bool> {
-    if offset < 22 {
-        return Ok(false);
+/// End of the executable image at the start of the file:
+/// PE sections and certificate table, ELF load segments
+/// and section headers, Mach-O segments. Bytes inside the
+/// image are the stub itself, resources included; an
+/// archive layer between the image and the payload sits in
+/// the overlay after it.
+fn executable_image_end(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0u8; 4096];
+    let got = file.read(&mut head).ok()?;
+    let head = &head[..got];
+    if head.starts_with(b"MZ") && head.len() >= 64 {
+        let pe_at = u32le(head, 60) as u64;
+        let mut coff = [0u8; 24];
+        read_exact_at(&mut file, pe_at, &mut coff).ok()?;
+        if &coff[..4] != b"PE\0\0" {
+            return None;
+        }
+        let sections = u16le(&coff, 6) as u64;
+        let opt_size = u16le(&coff, 20) as u64;
+        if sections == 0 || sections > 96 || opt_size < 96 {
+            return None;
+        }
+        let mut opt = vec![0u8; opt_size as usize];
+        read_exact_at(&mut file, pe_at + 24, &mut opt).ok()?;
+        let dirs_at = match u16le(&opt, 0) {
+            0x20b => 112usize,
+            0x10b => 96usize,
+            _ => return None,
+        };
+        let mut end = pe_at + 24 + opt_size + sections * 40;
+        if opt.len() >= dirs_at + 40 {
+            let cert_at = u32le(&opt, dirs_at + 32) as u64;
+            let cert_size = u32le(&opt, dirs_at + 36) as u64;
+            if cert_at > 0 && cert_size > 0 {
+                end = end.max(cert_at + cert_size);
+            }
+        }
+        for i in 0..sections {
+            let mut section = [0u8; 40];
+            read_exact_at(
+                &mut file,
+                pe_at + 24 + opt_size + i * 40,
+                &mut section,
+            )
+            .ok()?;
+            let raw_size = u32le(&section, 16) as u64;
+            let raw_at = u32le(&section, 20) as u64;
+            if raw_size > 0 {
+                end = end.max(raw_at + raw_size);
+            }
+        }
+        return Some(end);
     }
-    let tail_len = offset.min(22 + 65535 + 20 + 4096);
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset - tail_len))?;
-    let mut tail = vec![0u8; tail_len as usize];
-    file.read_exact(&mut tail)?;
-    let candidate = (0..=tail.len() - 22).rev().any(|i| {
-        &tail[i..i + 4] == b"PK\x05\x06"
-            && i + 22 + u16le(&tail, i + 20) as usize == tail.len()
-    });
-    if !candidate {
-        return Ok(false);
+    if head.starts_with(b"\x7fELF") && head.len() >= 64 {
+        let class = head[4];
+        let be = head[5] == 2;
+        let read_u16 = |at: usize| -> Option<u16> {
+            let b = head.get(at..at + 2)?;
+            Some(if be {
+                u16::from_be_bytes(b.try_into().ok()?)
+            } else {
+                u16::from_le_bytes(b.try_into().ok()?)
+            })
+        };
+        let read_u32 = |buf: &[u8], at: usize| -> Option<u32> {
+            let b = buf.get(at..at + 4)?;
+            Some(if be {
+                u32::from_be_bytes(b.try_into().ok()?)
+            } else {
+                u32::from_le_bytes(b.try_into().ok()?)
+            })
+        };
+        let read_u64 = |buf: &[u8], at: usize| -> Option<u64> {
+            if class == 1 {
+                return read_u32(buf, at).map(u64::from);
+            }
+            let b = buf.get(at..at + 8)?;
+            Some(if be {
+                u64::from_be_bytes(b.try_into().ok()?)
+            } else {
+                u64::from_le_bytes(b.try_into().ok()?)
+            })
+        };
+        let (ph_at, sh_at, eh_size, ph_size, ph_num, sh_size, sh_num) =
+            if class == 2 {
+                (
+                    read_u64(head, 32)?,
+                    read_u64(head, 40)?,
+                    read_u16(52)? as u64,
+                    read_u16(54)? as u64,
+                    read_u16(56)? as u64,
+                    read_u16(58)? as u64,
+                    read_u16(60)? as u64,
+                )
+            } else if class == 1 {
+                (
+                    read_u64(head, 28)?,
+                    read_u64(head, 32)?,
+                    read_u16(40)? as u64,
+                    read_u16(42)? as u64,
+                    read_u16(44)? as u64,
+                    read_u16(46)? as u64,
+                    read_u16(48)? as u64,
+                )
+            } else {
+                return None;
+            };
+        if ph_num > 256 || sh_num > 4096 {
+            return None;
+        }
+        let mut end = eh_size;
+        if ph_at > 0 && ph_size > 0 {
+            end = end.max(ph_at + ph_num * ph_size);
+            for i in 0..ph_num {
+                let mut ph = [0u8; 56];
+                let want = (ph_size as usize).min(56);
+                read_exact_at(&mut file, ph_at + i * ph_size, &mut ph[..want])
+                    .ok()?;
+                if read_u32(&ph, 0) == Some(1) {
+                    let (off, filesz) = if class == 2 {
+                        (read_u64(&ph, 8)?, read_u64(&ph, 32)?)
+                    } else {
+                        (read_u64(&ph, 4)?, read_u64(&ph, 16)?)
+                    };
+                    end = end.max(off + filesz);
+                }
+            }
+        }
+        if sh_at > 0 && sh_size > 0 {
+            end = end.max(sh_at + sh_num * sh_size);
+        }
+        return Some(end);
     }
-    // Validate the prefix as an archive in its own right on
-    // a private copy cut at the payload boundary.
-    let (tmp, tmp_file) = unique_temp_file("rustrar-sfx-prefix", ".zip")?;
-    let result = (|| -> io::Result<bool> {
-        let mut writer = io::BufWriter::new(tmp_file);
-        let mut src = File::open(path)?;
-        copy_range(&mut src, 0, offset, &mut writer)?;
-        writer.flush()?;
-        drop(writer);
-        Ok(parse_zip_eocd(&tmp).is_some() && zip_cd_records(&tmp).is_ok())
-    })();
-    let _ = fs::remove_file(&tmp);
-    result
+    let magic = if head.len() >= 4 {
+        u32::from_le_bytes(head[..4].try_into().ok()?)
+    } else {
+        return None;
+    };
+    if matches!(magic, 0xfeed_face | 0xfeed_facf | 0xcefa_edfe | 0xcffa_edfe)
+        && head.len() >= 32
+    {
+        let be = matches!(magic, 0xcefa_edfe | 0xcffa_edfe);
+        let is64 = matches!(magic, 0xfeed_facf | 0xcffa_edfe);
+        let read_u32 = |buf: &[u8], at: usize| -> Option<u32> {
+            let b = buf.get(at..at + 4)?;
+            Some(if be {
+                u32::from_be_bytes(b.try_into().ok()?)
+            } else {
+                u32::from_le_bytes(b.try_into().ok()?)
+            })
+        };
+        let read_u64 = |buf: &[u8], at: usize| -> Option<u64> {
+            let b = buf.get(at..at + 8)?;
+            Some(if be {
+                u64::from_be_bytes(b.try_into().ok()?)
+            } else {
+                u64::from_le_bytes(b.try_into().ok()?)
+            })
+        };
+        let ncmds = read_u32(head, 16)? as u64;
+        if ncmds > 512 {
+            return None;
+        }
+        let mut end = if is64 { 32 } else { 28 };
+        let mut at = end;
+        for _ in 0..ncmds {
+            let mut cmd = [0u8; 72];
+            read_exact_at(&mut file, at, &mut cmd[..8]).ok()?;
+            let kind = read_u32(&cmd, 0)?;
+            let size = read_u32(&cmd, 4)? as u64;
+            if size < 8 {
+                return None;
+            }
+            if kind == 0x19 && size >= 72 {
+                read_exact_at(&mut file, at, &mut cmd).ok()?;
+                end = end.max(read_u64(&cmd, 40)? + read_u64(&cmd, 48)?);
+            } else if kind == 0x1 && size >= 56 {
+                read_exact_at(&mut file, at, &mut cmd[..56]).ok()?;
+                end = end.max(
+                    read_u32(&cmd, 32)? as u64 + read_u32(&cmd, 36)? as u64,
+                );
+            }
+            at += size;
+            end = end.max(at);
+        }
+        return Some(end);
+    }
+    None
+}
+
+/// A validated archive layer inside the prefix before an
+/// SFX payload at `offset`: a complete ZIP ending anywhere
+/// in the prefix (adjacent to the payload, behind a stub,
+/// or with junk or a trailer between the layers), a RAR,
+/// 7z, tar, CAB, ARJ, ISO, LZH or UUE archive, or a
+/// compression stream that decodes within the prefix.
+/// Stripping the whole prefix as one module would silently
+/// drop that archive, so module removal refuses. A stub
+/// alone carries signature literals in its code, so every
+/// candidate validates structurally (directory, header
+/// CRCs, header checksum, a stream that decodes) rather
+/// than matching magic bytes.
+fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
+    if offset == 0 {
+        return None;
+    }
+    // An executable stub is scanned only in its overlay:
+    // the image itself, resources included, is the module
+    // being removed. Anything else is scanned whole.
+    let scan_start = executable_image_end(path)
+        .filter(|end| *end <= offset)
+        .unwrap_or(0);
+    if rar_offset_between(path, scan_start, offset).is_some() {
+        return Some("RAR");
+    }
+    // A container archive at offset 0 whose stored entry is
+    // the apparent payload is a layer too, even though it
+    // extends past the payload offset: no stub starts with
+    // these structures.
+    if scan_start == 0 {
+        let mut head = [0u8; 36];
+        if let Ok(mut f) = File::open(path) {
+            if f.read_exact(&mut head).is_ok()
+                && head.starts_with(b"MSCF")
+                && head[4..8] == [0, 0, 0, 0]
+                && head[12..16] == [0, 0, 0, 0]
+                && head[20..24] == [0, 0, 0, 0]
+                && u32le(&head, 8) >= 36
+                && head[24] == 1
+                && head[25] == 3
+            {
+                return Some("CAB");
+            }
+            let mut sector = [0u8; 7];
+            if read_exact_at(&mut f, 32768, &mut sector).is_ok()
+                && matches!(sector[0], 0 | 1 | 2 | 3 | 255)
+                && &sector[1..6] == b"CD001"
+                && sector[6] == 1
+            {
+                return Some("ISO/UDF");
+            }
+        }
+    }
+    fn stream_layer_at(
+        path: &Path,
+        candidate: u64,
+        offset: u64,
+        kind: &str,
+    ) -> bool {
+        let section = |path: &Path| -> Option<io::Take<File>> {
+            let mut file = File::open(path).ok()?;
+            file.seek(SeekFrom::Start(candidate)).ok()?;
+            Some(file.take(offset - candidate))
+        };
+        fn decode_capped(decoder: &mut dyn Read) -> bool {
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                match decoder.read(&mut buf) {
+                    Ok(0) => return true,
+                    Ok(n) => {
+                        total += n as u64;
+                        if total > 64 * 1024 * 1024 {
+                            return true;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+        match kind {
+            "gzip" => {
+                gzip_member_end(path, candidate, offset, true, 64 * 1024 * 1024)
+                    .is_some()
+            }
+            "bzip2" => {
+                let Some(section) = section(path) else { return false };
+                let mut decoder =
+                    bzip2::bufread::BzDecoder::new(io::BufReader::new(section));
+                decode_capped(&mut decoder) && decoder.total_in() > 0
+            }
+            "xz" => {
+                let Some(section) = section(path) else { return false };
+                let mut decoder =
+                    xz2::bufread::XzDecoder::new(io::BufReader::new(section));
+                decode_capped(&mut decoder) && decoder.total_in() > 0
+            }
+            "zstd" => {
+                // A standard frame proves itself by
+                // decoding; block sizes tiling to a last
+                // block also happens by chance in executable
+                // code, so framing alone is not proof. A
+                // skippable frame has no content to decode,
+                // so it counts only where its placement is
+                // exact: at the start of the file, or ending
+                // where the payload begins, with a payload
+                // of its own.
+                let Ok(mut file) = File::open(path) else { return false };
+                let mut magic = [0u8; 4];
+                if read_exact_at(&mut file, candidate, &mut magic).is_err() {
+                    return false;
+                }
+                let magic = u32::from_le_bytes(magic);
+                if (0x184d_2a50..=0x184d_2a5f).contains(&magic) {
+                    let mut size = [0u8; 4];
+                    if candidate + 8 > offset
+                        || read_exact_at(&mut file, candidate + 4, &mut size)
+                            .is_err()
+                    {
+                        return false;
+                    }
+                    let size = u32::from_le_bytes(size) as u64;
+                    let end = candidate + 8 + size;
+                    return size > 0
+                        && end <= offset
+                        && (candidate == 0 || end == offset);
+                }
+                let Some(section) = section(path) else { return false };
+                match zstd::Decoder::new(section) {
+                    Ok(decoder) => {
+                        let mut decoder = decoder.single_frame();
+                        decode_capped(&mut decoder)
+                    }
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    let mut zip_ends: Vec<u64> = Vec::new();
+    let mut sevenz_at: Vec<u64> = Vec::new();
+    let mut streams: Vec<(u64, &'static str)> = Vec::new();
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(scan_start)).ok()?;
+    let mut base: u64 = scan_start;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 1024 * 1024];
+    while base < offset {
+        let want = ((offset - base) as usize).min(chunk.len());
+        let n = file.read(&mut chunk[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        let final_chunk = base + n as u64 >= offset;
+        let mut data = tail.clone();
+        data.extend_from_slice(&chunk[..n]);
+        let data_base = base - tail.len() as u64;
+        let mut i = 0usize;
+        while i < data.len() {
+            let rest = &data[i..];
+            if !final_chunk && rest.len() < 8192 {
+                break;
+            }
+            let at = data_base + i as u64;
+            if rest[0] == b'P' && rest.starts_with(b"PK\x05\x06") && rest.len() >= 22 {
+                let comment_len = u16le(rest, 20) as u64;
+                let end = at + 22 + comment_len;
+                let total = u16le(rest, 10);
+                let cd_size = u32le(rest, 12) as u64;
+                let cd_off = u32le(rest, 16) as u64;
+                let sentinel = total == 0xFFFF
+                    || cd_size == 0xFFFF_FFFF
+                    || cd_off == 0xFFFF_FFFF;
+                if end <= offset
+                    && u16le(rest, 4) == 0
+                    && u16le(rest, 6) == 0
+                    && rest[8..10] == rest[10..12]
+                    && (sentinel || cd_off + cd_size <= at)
+                    && !zip_ends.contains(&end)
+                    && zip_ends.len() < 64
+                {
+                    zip_ends.push(end);
+                }
+            }
+            if rest[0] == b'7'
+                && rest.starts_with(b"7z\xbc\xaf\x27\x1c")
+                && !sevenz_at.contains(&at)
+                && sevenz_at.len() < 32
+            {
+                sevenz_at.push(at);
+            }
+            if rest.len() >= 512
+                && rest[500] == 0
+                && rest[511] == 0
+                && rest[500..512].iter().all(|b| *b == 0)
+                && tar_header_plausible(&rest[..512])
+            {
+                return Some("tar");
+            }
+            if rest[0] == b'M' && rest.starts_with(b"MSCF") && rest.len() >= 36 {
+                let size = u32le(rest, 8) as u64;
+                if rest[4..8] == [0, 0, 0, 0]
+                    && rest[12..16] == [0, 0, 0, 0]
+                    && rest[20..24] == [0, 0, 0, 0]
+                    && size >= 36
+                    && at + size <= offset
+                    && rest[24] == 1
+                    && rest[25] == 3
+                    && u32le(rest, 16) as u64 <= size
+                    && u16le(rest, 26) > 0
+                    && u32le(rest, 28) > 0
+                {
+                    return Some("CAB");
+                }
+            }
+            if rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
+                let basic = u16::from_le_bytes([rest[2], rest[3]]) as usize;
+                if (30..=2600).contains(&basic)
+                    && rest.len() >= 8 + basic
+                    && crc32(&rest[4..4 + basic]) == u32le(rest, 4 + basic)
+                {
+                    return Some("ARJ");
+                }
+            }
+            if rest.len() >= 7
+                && rest[2] == b'-'
+                && rest[6] == b'-'
+                && matches!(
+                    &rest[3..6],
+                    b"lh0" | b"lh1" | b"lh2" | b"lh3" | b"lh4" | b"lh5"
+                        | b"lh6" | b"lh7" | b"lhd" | b"lzs" | b"lz4" | b"lz5"
+                        | b"lhx" | b"pm0" | b"pm1" | b"pm2"
+                )
+            {
+                let header_size = rest[0] as usize;
+                if header_size >= 22
+                    && rest.len() >= 2 + header_size
+                    && rest[2..2 + header_size]
+                        .iter()
+                        .fold(0u8, |sum, b| sum.wrapping_add(*b))
+                        == rest[1]
+                {
+                    return Some("LZH");
+                }
+            }
+            if rest[0] == b'C'
+                && rest.starts_with(b"CD001")
+                && i > 0
+                && matches!(data[i - 1], 0 | 1 | 2 | 3 | 255)
+                && rest.len() >= 6
+                && rest[5] == 1
+                && at >= 32769
+            {
+                return Some("ISO/UDF");
+            }
+            if rest[0] == b'b'
+                && (at == 0 || (i > 0 && data[i - 1] == b'\n'))
+                && rest.starts_with(b"begin ")
+                && rest.len() >= 11
+                && rest[6..9].iter().all(|b| (b'0'..=b'7').contains(b))
+                && rest[9] == b' '
+                && rest[10..].iter().take(128).any(|b| *b == b'\n')
+            {
+                return Some("UUE");
+            }
+            let stream_kind = if rest.len() >= 3
+                && rest[0] == 0x1f
+                && rest[1] == 0x8b
+                && rest[2] == 8
+            {
+                Some("gzip")
+            } else if rest.len() >= 4
+                && rest.starts_with(b"BZh")
+                && rest[3].is_ascii_digit()
+                && rest[3] != b'0'
+            {
+                Some("bzip2")
+            } else if rest.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+                Some("xz")
+            } else if rest.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+                || (rest.len() >= 4
+                    && (0x50..=0x5f).contains(&rest[0])
+                    && rest[1..4] == [0x2a, 0x4d, 0x18])
+            {
+                Some("zstd")
+            } else {
+                None
+            };
+            if let Some(kind) = stream_kind {
+                if streams.len() < 64 && !streams.contains(&(at, kind)) {
+                    streams.push((at, kind));
+                }
+            }
+            i += 1;
+        }
+        let keep = 8192.min(data.len());
+        tail = data[data.len() - keep..].to_vec();
+        base += n as u64;
+    }
+    // ZIP layers: validate the directory on a private copy
+    // cut at each candidate end, latest first.
+    zip_ends.sort_unstable();
+    for end in zip_ends.iter().rev().take(8) {
+        let Ok((tmp, tmp_file)) = unique_temp_file("rustrar-sfx-prefix", ".zip")
+        else {
+            continue;
+        };
+        let valid = (|| -> bool {
+            let mut writer = io::BufWriter::new(tmp_file);
+            let Ok(mut src) = File::open(path) else { return false };
+            if copy_range(&mut src, 0, *end, &mut writer).is_err()
+                || writer.flush().is_err()
+            {
+                return false;
+            }
+            drop(writer);
+            parse_zip_eocd(&tmp).is_some_and(|eocd| eocd.offset < *end)
+                && zip_cd_records(&tmp).is_ok()
+        })();
+        let _ = fs::remove_file(&tmp);
+        if valid {
+            return Some("ZIP");
+        }
+    }
+    // 7z layers: signature header and next header CRCs.
+    for at in &sevenz_at {
+        let mut head = [0u8; 32];
+        let Ok(mut f) = File::open(path) else { continue };
+        if read_exact_at(&mut f, *at, &mut head).is_err()
+            || crc32(&head[12..32]) != u32le(&head, 8)
+        {
+            continue;
+        }
+        let next_off = u64::from_le_bytes(head[12..20].try_into().unwrap());
+        let next_size = u64::from_le_bytes(head[20..28].try_into().unwrap());
+        let next_crc = u32le(&head, 28);
+        let Some(header_at) = at
+            .checked_add(32)
+            .and_then(|v| v.checked_add(next_off))
+        else {
+            continue;
+        };
+        // A 7z archive at offset 0 is a container, not a
+        // stub, even when it extends past the payload.
+        let limit = if *at == 0 {
+            fs::metadata(path).map(|m| m.len()).unwrap_or(offset)
+        } else {
+            offset
+        };
+        if next_size > 512 * 1024 * 1024
+            || header_at.checked_add(next_size).is_none_or(|end| end > limit)
+        {
+            continue;
+        }
+        let mut next = vec![0u8; next_size as usize];
+        if read_exact_at(&mut f, header_at, &mut next).is_ok()
+            && crc32(&next) == next_crc
+        {
+            return Some("7z");
+        }
+    }
+    for (at, kind) in &streams {
+        // A stream at offset 0 is a container, not a stub,
+        // even when it extends past the payload offset.
+        let limit = if *at == 0 {
+            fs::metadata(path).map(|m| m.len()).unwrap_or(offset)
+        } else {
+            offset
+        };
+        if stream_layer_at(path, *at, limit, kind) {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 /// s-: copy the plain ZIP or RAR payload out of an SFX
@@ -34940,11 +36195,9 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
     if is_volume_set(path) {
         return Err(bad("s- conversion does not support volumes"));
     }
-    if hybrid_sfx_layers(path) {
-        return Err(bad(
-            "archive carries both ZIP and RAR payload layers; removing one module would silently drop the other layer",
-        ));
-    }
+    // A layer before the payload refuses below, and a
+    // layer after it fails the payload-end verification:
+    // stripping must not silently drop either one.
     // Stripping must not silently drop a signature/recovery
     // trailer appended after the payload, at any stack depth.
     if damaged_trailer_footer(path) {
@@ -34986,13 +36239,14 @@ fn convert_from_sfx(path: &Path) -> io::Result<PathBuf> {
             )))
         }
     };
-    // Two ZIP layers in sequence are not one module plus a
-    // payload: stripping the prefix would drop the first
-    // archive whole.
-    if format == Format::Zip && prefix_has_zip_layer(path, offset)? {
-        return Err(bad(
-            "archive carries two ZIP payload layers; removing one module would silently drop the other layer",
-        ));
+    // An archive layer inside the prefix is not part of
+    // the module: stripping the prefix would drop that
+    // archive whole, whatever format it is and wherever in
+    // the prefix it sits.
+    if let Some(layer) = prefix_archive_layer(path, offset) {
+        return Err(bad(&format!(
+            "archive carries a {layer} layer before the payload; removing one module would silently drop the other layer"
+        )));
     }
     // A damaged payload footer or junk after the payload
     // refuses instead of being copied into the stripped
@@ -38070,8 +39324,27 @@ pub struct ArchiveMeta {
 /// past it. A signature literal in a stub does not
 /// validate as a payload.
 pub fn hybrid_sfx_layers(path: &Path) -> bool {
-    let (Some(zip_off), Some(rar_off)) = (zip_offset(path), rar_offset(path))
-    else {
+    let zip_off = zip_offset(path);
+    let rar_off = rar_offset(path);
+    // A plain archive at offset 0 is one archive whatever
+    // it stores; an inner entry offset is content.
+    if zip_off == Some(0) || rar_off == Some(0) {
+        return false;
+    }
+    // An archive layer inside the prefix before the
+    // earliest payload is a second layer in sequence,
+    // whatever formats the two layers are.
+    if let Some(payload_off) = [zip_off, rar_off]
+        .into_iter()
+        .flatten()
+        .filter(|off| *off > 0)
+        .min()
+    {
+        if prefix_archive_layer(path, payload_off).is_some() {
+            return true;
+        }
+    }
+    let (Some(zip_off), Some(rar_off)) = (zip_off, rar_off) else {
         return false;
     };
     if rar_off < zip_off {
@@ -46780,6 +48053,344 @@ mod tests {
         fs::write(&seven_path, &seven_concat).unwrap();
         assert!(ensure_not_sfx(&seven_path, "rename").is_err());
         assert_eq!(fs::read(&seven_path).unwrap(), seven_concat);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_prefix_volume_gap_stream_prefixed() {
+        let dir = unique_temp_dir("rustrar-layered-gap").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        fs::write(&b, vec![b'B'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        let b_in = b.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_FRESHEN_ADD", "RUSTAR_AS", "RUSTAR_VOLUME",
+            "RUSTAR_VOLUME_LIST", "RUSTAR_LEVEL", "RUSTAR_HP", "RUSTAR_OVERWRITE",
+            "RUSTAR_SFX", "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_MODULE",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let plain_zip = dir.join("plain.zip");
+        create_archive(&plain_zip, &[a_in.clone(), b_in.clone()]).unwrap();
+        let plain_rar = dir.join("plain.rar");
+        create_archive(&plain_rar, &[a_in.clone()]).unwrap();
+        let plain_7z = dir.join("plain.7z");
+        create_archive(&plain_7z, &[a_in.clone()]).unwrap();
+        let plain_tar = dir.join("plain.tar");
+        create_archive(&plain_tar, &[a_in.clone()]).unwrap();
+        let plain_targz = dir.join("plain.tar.gz");
+        create_archive(&plain_targz, &[a_in.clone()]).unwrap();
+        let plain_tarzst = dir.join("plain.tar.zst");
+        create_archive(&plain_tarzst, &[a_in.clone()]).unwrap();
+        let zip_bytes = fs::read(&plain_zip).unwrap();
+        let rar_bytes = fs::read(&plain_rar).unwrap();
+        let sevenz_bytes = fs::read(&plain_7z).unwrap();
+        let tar_bytes = fs::read(&plain_tar).unwrap();
+        let targz_bytes = fs::read(&plain_targz).unwrap();
+        let tarzst_bytes = fs::read(&plain_tarzst).unwrap();
+        let stub = {
+            let mut v = b"MZ".to_vec();
+            v.extend(vec![0u8; 510]);
+            v
+        };
+
+        // Layered prefixes: an archive layer anywhere in
+        // the prefix before the payload refuses s- and
+        // reports hybrid, whatever the layer formats and
+        // whatever sits between the layers.
+        let layered_cases: Vec<(String, Vec<u8>)> = vec![
+            ("zip-junk-zip".into(), [zip_bytes.as_slice(), b"junkjunk".as_slice(), zip_bytes.as_slice()].concat()),
+            ("zip-rar".into(), [zip_bytes.as_slice(), rar_bytes.as_slice()].concat()),
+            ("stub-zip-junk-zip".into(), [stub.as_slice(), zip_bytes.as_slice(), b"junk".as_slice(), zip_bytes.as_slice()].concat()),
+            ("sevenz-zip".into(), [sevenz_bytes.as_slice(), zip_bytes.as_slice()].concat()),
+            ("tar-rar".into(), [tar_bytes.as_slice(), rar_bytes.as_slice()].concat()),
+            ("gzip-zip".into(), [targz_bytes.as_slice(), zip_bytes.as_slice()].concat()),
+            ("zip-stub-rar".into(), [zip_bytes.as_slice(), stub.as_slice(), rar_bytes.as_slice()].concat()),
+            ("zstd-rar".into(), [tarzst_bytes.as_slice(), rar_bytes.as_slice()].concat()),
+        ];
+        for (label, bytes) in &layered_cases {
+            let exe = dir.join(format!("layered-{label}.exe"));
+            fs::write(&exe, bytes).unwrap();
+            assert!(hybrid_sfx_layers(&exe), "hybrid {label}");
+            assert_eq!(archive_meta(&exe).sfx_size, 0, "meta {label}");
+            assert!(convert_from_sfx(&exe).is_err(), "s- {label}");
+            assert_eq!(&fs::read(&exe).unwrap(), bytes, "s- {label}");
+            assert!(!dir.join(format!("layered-{label}.zip")).exists(), "s- {label}");
+            assert!(!dir.join(format!("layered-{label}.rar")).exists(), "s- {label}");
+        }
+        // A stub alone before either payload still strips.
+        for (label, payload, ext) in [
+            ("zip", &zip_bytes, "zip"),
+            ("rar", &rar_bytes, "rar"),
+        ] {
+            let exe = dir.join(format!("clean-{label}.exe"));
+            let mut bytes = stub.clone();
+            bytes.extend_from_slice(payload);
+            fs::write(&exe, &bytes).unwrap();
+            assert!(!hybrid_sfx_layers(&exe), "clean {label}");
+            let out = convert_from_sfx(&exe).unwrap();
+            assert_eq!(out, dir.join(format!("clean-{label}.{ext}")));
+            assert_eq!(&fs::read(&out).unwrap(), payload, "clean {label}");
+        }
+
+        // Appended junk on the last volume refuses update,
+        // delete, rename, add and resplit, naming the set
+        // by its base or its first part, parts untouched.
+        let big = dir.join("big.bin");
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i * 37 % 251) as u8).collect();
+        fs::write(&big, &data).unwrap();
+        let big_in = vec![big.to_string_lossy().into_owned()];
+        let vol_base = dir.join("vol.rar");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_LEVEL", "0");
+        let created = create_archive(&vol_base, &big_in);
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_LEVEL");
+        created.unwrap();
+        let parts = rar_part_siblings(&vol_base, "vol");
+        assert!(parts.len() >= 3, "volume parts {parts:?}");
+        let part1 = parts.first().unwrap().1.clone();
+        let last = parts.last().unwrap().1.clone();
+        let last_clean = fs::read(&last).unwrap();
+        let mut last_junked = last_clean.clone();
+        last_junked.extend_from_slice(b"junkjunk");
+        fs::write(&last, &last_junked).unwrap();
+        let snapshot: Vec<(PathBuf, Vec<u8>)> = parts
+            .iter()
+            .map(|(_, p)| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        assert!(update_cmd(&part1, &[b_in.clone()], false).is_err(), "volume update");
+        assert!(delete_entries(&part1, &["big.bin".to_string()]).is_err(), "volume delete");
+        assert!(
+            rename_entries(&part1, &[("big.bin".into(), "z.bin".into())]).is_err(),
+            "volume rename"
+        );
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&part1, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "volume add");
+        env::set_var("RUSTAR_UPDATE", "1");
+        env::set_var("RUSTAR_VOLUME", "200000");
+        let refused = create_archive(&part1, &[b_in.clone()]);
+        let refused_base = create_archive(&vol_base, &[b_in.clone()]);
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_UPDATE");
+        assert!(refused.is_err(), "volume resplit part1");
+        assert!(refused_base.is_err(), "volume resplit base");
+        for (part, bytes) in &snapshot {
+            assert_eq!(&fs::read(part).unwrap(), bytes, "volume part {}", part.display());
+        }
+        // The clean set still renames.
+        fs::write(&last, &last_clean).unwrap();
+        rename_entries(&part1, &[("big.bin".into(), "z.bin".into())]).unwrap();
+        assert_eq!(list_entry_infos(&part1).unwrap()[0].name, "z.bin");
+
+        // Internal gaps: a layer in a ZIP gap before the
+        // directory or before the first record, and in a 7z
+        // gap before the next header, refuses every rewrite
+        // byte-identical while listing still works. A zero
+        // gap is alignment and still rewrites.
+        let eocd = parse_zip_eocd(&plain_zip).unwrap();
+        let mut gap_zip = zip_bytes[..eocd.cd_off as usize].to_vec();
+        gap_zip.extend_from_slice(&rar_bytes);
+        gap_zip.extend_from_slice(&zip_bytes[eocd.cd_off as usize..]);
+        let eocd_at = gap_zip.len() - 22;
+        let cd_off = (eocd.cd_off + rar_bytes.len() as u64) as u32;
+        gap_zip[eocd_at + 16..eocd_at + 20].copy_from_slice(&cd_off.to_le_bytes());
+        let head_layer = vec![b'J'; 64];
+        let mut head_gap_zip = head_layer.clone();
+        head_gap_zip.extend_from_slice(&zip_bytes);
+        let eocd_at = head_gap_zip.len() - 22;
+        let cd_off = (eocd.cd_off + head_layer.len() as u64) as u32;
+        head_gap_zip[eocd_at + 16..eocd_at + 20].copy_from_slice(&cd_off.to_le_bytes());
+        let records = zip_cd_records(&plain_zip).unwrap();
+        let mut cd_at = head_layer.len() + eocd.cd_off as usize;
+        for rec in &records {
+            let local_off = (rec.local_off + head_layer.len() as u64) as u32;
+            head_gap_zip[cd_at + 42..cd_at + 46].copy_from_slice(&local_off.to_le_bytes());
+            cd_at += rec.raw_cd.len();
+        }
+        for (label, bytes) in [("gap", gap_zip), ("head-gap", head_gap_zip)] {
+            let path = dir.join(format!("{label}.zip"));
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(list_entry_infos(&path).unwrap().len(), 2, "list {label}");
+            assert!(delete_entries(&path, &["a.txt".to_string()]).is_err(), "delete {label}");
+            assert!(
+                rename_entries(&path, &[("a.txt".into(), "z.txt".into())]).is_err(),
+                "rename {label}"
+            );
+            assert!(update_archive(&path, &[b_in.clone()], false).is_err(), "update {label}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "gap {label}");
+        }
+        let mut zero_gap = zip_bytes[..eocd.cd_off as usize].to_vec();
+        zero_gap.extend(vec![0u8; 64]);
+        zero_gap.extend_from_slice(&zip_bytes[eocd.cd_off as usize..]);
+        let eocd_at = zero_gap.len() - 22;
+        let cd_off = (eocd.cd_off + 64) as u32;
+        zero_gap[eocd_at + 16..eocd_at + 20].copy_from_slice(&cd_off.to_le_bytes());
+        let zero_path = dir.join("zero-gap.zip");
+        fs::write(&zero_path, &zero_gap).unwrap();
+        delete_entries(&zero_path, &["a.txt".to_string()]).unwrap();
+        assert_eq!(list_entry_infos(&zero_path).unwrap().len(), 1);
+        let mut gap_7z = sevenz_bytes.clone();
+        let next_off = u64::from_le_bytes(gap_7z[12..20].try_into().unwrap());
+        let header_at = 32 + next_off as usize;
+        let mut with_gap = gap_7z[..header_at].to_vec();
+        with_gap.extend_from_slice(&rar_bytes);
+        with_gap.extend_from_slice(&gap_7z[header_at..]);
+        with_gap[12..20].copy_from_slice(&(next_off + rar_bytes.len() as u64).to_le_bytes());
+        let start_crc = crc32(&with_gap[12..32]);
+        with_gap[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        gap_7z = with_gap;
+        let gap_7z_path = dir.join("gap.7z");
+        fs::write(&gap_7z_path, &gap_7z).unwrap();
+        assert!(update_archive(&gap_7z_path, &[b_in.clone()], false).is_err(), "7z gap update");
+        assert_eq!(fs::read(&gap_7z_path).unwrap(), gap_7z);
+
+        // Streams: appended junk, a skippable frame at
+        // either end, and a gzip extra field refuse update
+        // byte-identical at any output size.
+        let plain_tarbz2 = dir.join("plain.tar.bz2");
+        create_archive(&plain_tarbz2, &[a_in.clone()]).unwrap();
+        let plain_tarxz = dir.join("plain.tar.xz");
+        create_archive(&plain_tarxz, &[a_in.clone()]).unwrap();
+        let skippable = {
+            let mut v = vec![0x50, 0x2a, 0x4d, 0x18];
+            v.extend_from_slice(&(zip_bytes.len() as u32).to_le_bytes());
+            v.extend_from_slice(&zip_bytes);
+            v
+        };
+        let gzip_extra = {
+            let builder = flate2::GzBuilder::new().extra(zip_bytes.clone());
+            let mut encoder = builder.write(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&tar_bytes).unwrap();
+            encoder.finish().unwrap()
+        };
+        let stream_cases: Vec<(String, Vec<u8>)> = vec![
+            ("junk.tar.gz".into(), [targz_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            ("junk.tar.bz2".into(), [fs::read(&plain_tarbz2).unwrap().as_slice(), b"junkjunk".as_slice()].concat()),
+            ("junk.tar.xz".into(), [fs::read(&plain_tarxz).unwrap().as_slice(), b"junkjunk".as_slice()].concat()),
+            ("junk.tar.zst".into(), [tarzst_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            ("skip-first.tar.zst".into(), [skippable.as_slice(), tarzst_bytes.as_slice()].concat()),
+            ("skip-last.tar.zst".into(), [tarzst_bytes.as_slice(), skippable.as_slice()].concat()),
+            ("extra.tar.gz".into(), gzip_extra),
+        ];
+        for (name, bytes) in &stream_cases {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            assert!(update_archive(&path, &[b_in.clone()], false).is_err(), "stream {name}");
+            assert_eq!(&fs::read(&path).unwrap(), bytes, "stream {name}");
+        }
+        // Over one gibibyte of output with junk appended:
+        // the plain check decodes to the end instead of
+        // assuming the rest is stream.
+        let big_gz = {
+            let mut encoder = flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            );
+            let zeros = vec![0u8; 1024 * 1024];
+            for _ in 0..1025 {
+                encoder.write_all(&zeros).unwrap();
+            }
+            encoder.finish().unwrap()
+        };
+        let big_path = dir.join("big.tar.gz");
+        fs::write(&big_path, &big_gz).unwrap();
+        assert!(plain_detected_archive(&big_path, Format::TarGz), "big plain");
+        let mut big_junked = big_gz.clone();
+        big_junked.extend_from_slice(b"junkjunk");
+        fs::write(&big_path, &big_junked).unwrap();
+        assert!(!plain_detected_archive(&big_path, Format::TarGz), "big junked");
+        assert!(update_archive(&big_path, &[b_in.clone()], false).is_err(), "big update");
+        assert_eq!(fs::read(&big_path).unwrap(), big_junked);
+
+        // Prefixed and damaged claims: pre-ustar tar alone
+        // or behind garbage, a skippable frame behind
+        // garbage, and executables with a flipped magic
+        // byte refuse add and update under archive names.
+        let pre_ustar = {
+            let mut v = tar_bytes.clone();
+            for byte in &mut v[257..500] {
+                *byte = 0;
+            }
+            for byte in &mut v[148..156] {
+                *byte = b' ';
+            }
+            let sum: u64 = v[..512].iter().map(|b| *b as u64).sum();
+            let field = format!("{sum:06o}\0 ");
+            v[148..156].copy_from_slice(field.as_bytes());
+            v
+        };
+        assert!(tar_header_plausible(&pre_ustar[..512]), "pre-ustar header");
+        let pe = {
+            let mut v = vec![0u8; 512];
+            v[..2].copy_from_slice(b"MZ");
+            v[4..6].copy_from_slice(&1u16.to_le_bytes());
+            v[8..10].copy_from_slice(&4u16.to_le_bytes());
+            v[0x3c..0x40].copy_from_slice(&128u32.to_le_bytes());
+            v[128..132].copy_from_slice(b"PE\0\0");
+            v[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+            v[134..136].copy_from_slice(&1u16.to_le_bytes());
+            v[148..150].copy_from_slice(&240u16.to_le_bytes());
+            v
+        };
+        let elf = {
+            let mut v = vec![0u8; 64];
+            v[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+            v[4] = 2;
+            v[5] = 1;
+            v[6] = 1;
+            v[16..18].copy_from_slice(&2u16.to_le_bytes());
+            v[18..20].copy_from_slice(&62u16.to_le_bytes());
+            v[20..24].copy_from_slice(&1u32.to_le_bytes());
+            v[52..54].copy_from_slice(&64u16.to_le_bytes());
+            v
+        };
+        let mut flipped_pe = pe.clone();
+        flipped_pe[0] ^= 0xff;
+        let mut flipped_pe2 = pe.clone();
+        flipped_pe2[1] ^= 0xff;
+        let mut flipped_elf = elf.clone();
+        flipped_elf[0] ^= 0xff;
+        let mut flipped_elf2 = elf.clone();
+        flipped_elf2[2] ^= 0xff;
+        let prefixed_cases: Vec<(String, Vec<u8>)> = vec![
+            ("preustar".into(), pre_ustar.clone()),
+            ("garbage-preustar".into(), [b"garbage-prefix".as_slice(), pre_ustar.as_slice()].concat()),
+            ("garbage-skip".into(), [b"garbage-prefix".as_slice(), skippable.as_slice()].concat()),
+            ("flipped-pe".into(), flipped_pe),
+            ("flipped-pe2".into(), flipped_pe2),
+            ("flipped-elf".into(), flipped_elf),
+            ("flipped-elf2".into(), flipped_elf2),
+            ("garbage-elf".into(), [b"garbage-prefix".as_slice(), elf.as_slice()].concat()),
+        ];
+        for (label, bytes) in &prefixed_cases {
+            for ext in ["zip", "rar", "7z"] {
+                let path = dir.join(format!("{label}.{ext}"));
+                fs::write(&path, bytes).unwrap();
+                env::set_var("RUSTAR_CLI_ADD", "1");
+                let refused = create_archive_inner(&path, &[b_in.clone()]);
+                env::remove_var("RUSTAR_CLI_ADD");
+                assert!(refused.is_err(), "add {label}.{ext}");
+                assert_eq!(&fs::read(&path).unwrap(), bytes, "add {label}.{ext}");
+                assert!(
+                    update_archive(&path, &[b_in.clone()], false).is_err(),
+                    "update {label}.{ext}"
+                );
+                assert_eq!(&fs::read(&path).unwrap(), bytes, "update {label}.{ext}");
+            }
+        }
+        // The same pre-ustar tar under its own name updates.
+        let own_pre = dir.join("own-pre.tar");
+        fs::write(&own_pre, &pre_ustar).unwrap();
+        update_archive(&own_pre, &[b_in.clone()], false).unwrap();
+        assert_eq!(list_entry_infos(&own_pre).unwrap().len(), 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
