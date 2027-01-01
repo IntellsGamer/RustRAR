@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.42-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.43-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -54,7 +54,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.42 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.43 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -62,9 +62,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.42-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.42/RustRAR-10.8.42-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.42-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.42/RustRAR-10.8.42-Portable.zip) |
-| **Source** | [RustRAR-10.8.42-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.42/RustRAR-10.8.42-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.43-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.43/RustRAR-10.8.43-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.43-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.43/RustRAR-10.8.43-Portable.zip) |
+| **Source** | [RustRAR-10.8.43-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.43/RustRAR-10.8.43-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -78,6 +78,56 @@ machine-wide defaults for them outright. It also adds the Explorer
 context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.43
+
+- **No silent payload loss, anywhere.** A rewrite
+  (`a`/`u`/`d`/`rn`/`s-`, volume resplit included) either
+  preserves every original and appended or layered
+  payload byte-exact or refuses with its inputs
+  byte-identical: garbage-prefixed pre-ustar tars,
+  layered ZIP+RAR and TAR+ZIP combinations, a second
+  archive hidden in a ZIP internal gap, junk after the
+  last volume, and junk after a byte-split set all
+  refuse instead of dropping the extra payload.
+  `-af` no longer waives the appended-data refusal.
+- **Elevation carries the operation, proves the files.**
+  Ambient operation environment variables travel into
+  an executing elevated relaunch (only known operation
+  and settings keys are accepted back), while the
+  config file and every checked list file are
+  snapshotted before the consent prompt and verified
+  in the elevated copy, so neither can be swapped
+  while the prompt is up. A secret-bearing config
+  refuses rather than carrying a verifier for it, and
+  environment scrubbing is lock-guarded.
+- **SFX and shortcut confinement.** Shortcut folders
+  are created component by component so a symlink or
+  junction component refuses before anything is made
+  through it, reserved device names and illegal
+  characters refuse in every shortcut field, a
+  header-encrypted RAR proves its payload end with the
+  password before `s` conversion, variable expansion
+  refuses a held credential under an alias name, and
+  the stub resolves mapped drives and guards its
+  error-box exit.
+- **Settings and bundle exactness.** Bundle import
+  refuses whole on a malformed file instead of
+  importing partially, an empty section clears while
+  an absent one leaves values alone, a core save
+  preserves bundle sections and unknown lines
+  (UTF-16 and legacy encodings included) and refuses
+  to clobber a concurrent change, and aliasing,
+  rename fallback, fold ordering and bare-stem case
+  handling are exact.
+- **Window state and paths, lossless.** Restoring or
+  reusing a window keeps its maximized or minimized
+  state, disk rows and history carry exact paths
+  instead of lossy display names, non-UTF-8 names
+  refuse instead of traveling lossily into an elevated
+  copy, and every version spot (packages, lockfile,
+  installer, MSIX identity, this page) is checked for
+  exact agreement in CI.
 
 ## What's new in 10.8.42
 
@@ -117,44 +167,6 @@ context-menu cascade. Windows 11 may still show its one-time
   output round-trips through the strict readers
   (ZIP64 fields, descriptors and layered archives
   included).
-
-## What's new in 10.8.41
-
-- **Cross-format safety.** Adding to, updating or deleting
-  from an archive whose contents are a different format
-  than its name refuses byte-identical, in either naming
-  direction and for volume sets; the same archive under
-  its own name still updates. Spaced SFX script keys and
-  spaced `switches =` ini lines are honored everywhere
-  they are read or stripped.
-- **Credentials stay home.** Password, master-password and
-  saved-password environment variables move into memory at
-  startup and are removed from every child process (SFX
-  Setup, scanner, viewer, mail client, background copy).
-  An elevated relaunch snapshots ini switches before the
-  consent prompt and refuses, naming the variable, when
-  an executing operation needs a credential that cannot
-  travel without exposure.
-- **Script and trailer fail-closed.** Text after an SFX
-  brace block on the same line cannot inject commands,
-  generation refuses unbalanced or orphan script values,
-  a damaged signature/recovery trailer footer refuses in
-  `rr0`, `s-` and the stub instead of being dropped, and
-  `rr0` removes every stacked recovery layer at once.
-- **ZIP64 and alias strictness.** ZIP64 disk numbers,
-  duplicate ZIP64 fields and data-descriptor widths are
-  strict in the main reader and both stubs, overlapping
-  entry records refuse, an SFX entry can never overwrite
-  the running SFX file, hybrid ZIP+RAR payloads refuse
-  `s-`, and duplicate volumes are detected by filesystem
-  case behavior (including case-insensitive APFS) rather
-  than by operating system.
-- **Recovery identity.** Reconstruct rollback is
-  identity-checked for the `.bad` file it moves aside,
-  bare-stem reconstruct resolves compound and alias names
-  (`.tgz`, `.tbz`, `.txz`, `.tzst`, bare `.gz`) to their
-  own set, and elevation carrying distinguishes archive
-  entry masks from filesystem paths.
 
 ## Screenshots
 
@@ -712,4 +724,4 @@ open sibling RAR volumes by itself (the cross-check feeds it the
 concatenated volume stream, which it extracts byte-identical;
 7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.42.
+Version 10.8.43.
