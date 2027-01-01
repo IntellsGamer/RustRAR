@@ -10631,25 +10631,63 @@ fn rar_offset_before(path: &Path, limit: u64) -> Option<u64> {
 }
 
 fn rar_offset_between(path: &Path, start: u64, limit: u64) -> Option<u64> {
+    match rar_offset_between_checked(path, start, limit) {
+        RarOffsetScan::Found(off) => Some(off),
+        _ => None,
+    }
+}
+
+/// Result of a bounded RAR payload scan. `Inconclusive`
+/// means the scan stopped before it could judge every
+/// candidate (a candidate flood spent the validation
+/// budget, or the payload may sit past the scan cap): a
+/// caller that would destroy or strip bytes on a "no
+/// payload" verdict must refuse instead of trusting it.
+#[derive(Debug, PartialEq)]
+enum RarOffsetScan {
+    Found(u64),
+    None,
+    Inconclusive,
+}
+
+fn rar_offset_between_checked(path: &Path, start: u64, limit: u64) -> RarOffsetScan {
     // The candidate must start strictly before the limit:
     // a stub whose image ends exactly where its payload
     // begins scans an empty overlay, and the payload at
     // the limit is not a layer before itself.
     if start < limit && rar_header_valid_at(path, start) {
-        return Some(start);
+        return RarOffsetScan::Found(start);
     }
-    let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    // A stub is an executable (tens of MB at most); a signature
-    // deeper than this is payload data, not a payload start.
+    let Ok(mut file) = File::open(path) else {
+        return RarOffsetScan::Inconclusive;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return RarOffsetScan::Inconclusive;
+    };
+    // A stub is an executable (tens of MB at most); a
+    // signature deeper than this is not scanned for.
     let scan_len = file_len.min(512 * 1024 * 1024).min(limit);
-    file.seek(SeekFrom::Start(start)).ok()?;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return RarOffsetScan::Inconclusive;
+    }
+    // Candidate validation budget: each surviving
+    // candidate costs a header read and CRC over up to
+    // 2 MiB, so a prefix packed with forged signatures
+    // and large declared headers would otherwise turn
+    // one scan into unbounded repeated work. A real stub
+    // carries a handful of signature literals; spending
+    // the whole budget means the remaining candidates
+    // were never judged.
+    let mut validations: u64 = 0;
+    let mut validated_bytes: u64 = 0;
     let mut chunk = vec![0u8; 1024 * 1024];
     let mut base: u64 = start;
     let mut tail: Vec<u8> = Vec::new();
     while base < scan_len {
         let want = ((scan_len - base) as usize).min(chunk.len());
-        let n = file.read(&mut chunk[..want]).ok()?;
+        let Ok(n) = file.read(&mut chunk[..want]) else {
+            return RarOffsetScan::Inconclusive;
+        };
         if n == 0 {
             break;
         }
@@ -10665,12 +10703,62 @@ fn rar_offset_between(path: &Path, start: u64, limit: u64) -> Option<u64> {
             if i + 7 > data.len() {
                 break;
             }
-            if &data[i..i + 7] == b"Rar!\x1a\x07\x00"
-                || (i + 8 <= data.len() && &data[i..i + 8] == b"Rar!\x1a\x07\x01\x00")
-            {
+            let rar5 = i + 8 <= data.len() && &data[i..i + 8] == b"Rar!\x1a\x07\x01\x00";
+            if rar5 || &data[i..i + 7] == b"Rar!\x1a\x07\x00" {
                 let off = data_base + i as u64;
-                if rar_header_valid_at(path, off) {
-                    return Some(off);
+                if off >= start && off < limit {
+                    // Cheap structural prefilter from the
+                    // bytes already in memory, before any
+                    // header read or CRC: the first block
+                    // must be a main or encryption header
+                    // of a plausible size.
+                    let rest = &data[i..];
+                    let header_bytes = if rar5 {
+                        let mut p = 12usize;
+                        match read_vint(rest, &mut p) {
+                            Some(hsize)
+                                if (1..=2 * 1024 * 1024).contains(&hsize) =>
+                            {
+                                let mut hp = p;
+                                match read_vint(rest, &mut hp) {
+                                    Some(1) => Some(hsize),
+                                    // The encryption header is
+                                    // a fixed small record; a
+                                    // large one is not a header
+                                    // the decoder accepts.
+                                    Some(4) if hsize <= 1024 => Some(hsize),
+                                    Some(_) => None,
+                                    // Type byte past this chunk:
+                                    // judge it by validation.
+                                    None => Some(hsize),
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else if rest.len() >= 14 {
+                        let hsize =
+                            u16::from_le_bytes([rest[12], rest[13]]) as u64;
+                        // The main header can carry an
+                        // embedded comment, so its size is
+                        // the full u16 range; the validation
+                        // byte budget bounds candidate work.
+                        (rest[9] == 0x73 && hsize >= 13).then_some(hsize)
+                    } else {
+                        // Header prefix past this chunk.
+                        Some(65535)
+                    };
+                    if let Some(header_bytes) = header_bytes {
+                        validations += 1;
+                        validated_bytes += header_bytes;
+                        if validations > 8192
+                            || validated_bytes > 16 * 1024 * 1024
+                        {
+                            return RarOffsetScan::Inconclusive;
+                        }
+                        if rar_header_valid_at(path, off) {
+                            return RarOffsetScan::Found(off);
+                        }
+                    }
                 }
             }
             i += 1;
@@ -10680,7 +10768,12 @@ fn rar_offset_between(path: &Path, start: u64, limit: u64) -> Option<u64> {
         tail = data[data.len() - keep..].to_vec();
         base += n as u64;
     }
-    None
+    if scan_len < file_len.min(limit) {
+        // The scan cap stopped the search before the
+        // limit: a payload past it was never judged.
+        return RarOffsetScan::Inconclusive;
+    }
+    RarOffsetScan::None
 }
 
 /// Validate the first RAR block header at `off` (main or
@@ -10702,7 +10795,7 @@ fn rar_header_valid_at(path: &Path, off: u64) -> bool {
         let stored = u32::from_le_bytes(prefix[..4].try_into().unwrap());
         let mut p = 4usize;
         let Some(hsize) = read_vint(&prefix[..m], &mut p) else { return false };
-        if hsize == 0 || hsize > 1024 * 1024 {
+        if hsize == 0 || hsize > 2 * 1024 * 1024 {
             return false;
         }
         let mut rest = vec![0u8; (p - 4) + hsize as usize];
@@ -10716,7 +10809,12 @@ fn rar_header_valid_at(path: &Path, off: u64) -> bool {
             return false;
         }
         let mut hp = p - 4;
-        matches!(read_vint(&rest, &mut hp), Some(1) | Some(4))
+        match read_vint(&rest, &mut hp) {
+            Some(1) => true,
+            // The encryption header is a fixed small record.
+            Some(4) => hsize <= 1024,
+            _ => false,
+        }
     } else if n >= 7 && &sig[..7] == b"Rar!\x1a\x07\x00" {
         // RAR4: HEAD_CRC16 + type 0x73 (main) + flags + HEAD_SIZE.
         if f.seek(SeekFrom::Start(off + 7)).is_err() {
@@ -10727,7 +10825,7 @@ fn rar_header_valid_at(path: &Path, off: u64) -> bool {
             return false;
         }
         let hsize = u16::from_le_bytes([head[5], head[6]]) as usize;
-        if !(13..=4096).contains(&hsize) {
+        if hsize < 13 {
             return false;
         }
         let mut rest = vec![0u8; hsize - 2];
@@ -10951,9 +11049,19 @@ fn check_7z_header(path: &Path) -> io::Result<SevenZCheck> {
         return Err(bad("corrupt 7z archive (Header corrupt: next header implausibly large)"));
     }
     f.seek(SeekFrom::Start(start))?;
-    let mut next = vec![0u8; next_size as usize];
-    f.read_exact(&mut next)?;
-    if crc32(&next) != next_crc {
+    // Stream the next-header CRC: the declared size can
+    // reach hundreds of megabytes and must not become an
+    // allocation of that size.
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut remaining = next_size;
+    let mut buf = vec![0u8; 256 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        f.read_exact(&mut buf[..want])?;
+        crc = crc32_update(crc, &buf[..want]);
+        remaining -= want as u64;
+    }
+    if crc ^ 0xFFFF_FFFF != next_crc {
         check.warnings.push("7z next header CRC mismatch".to_string());
         check.corrupt = true;
     }
@@ -11344,15 +11452,23 @@ fn rar_payload_state(path: &Path) -> Option<(Option<bool>, bool)> {
         let m = file.read(&mut prefix).ok()?;
         let mut p = 4usize;
         let hsize = read_vint(&prefix[..m], &mut p)? as usize;
-        if hsize == 0 || hsize > 1024 * 1024 {
+        if hsize == 0 || hsize > 2 * 1024 * 1024 {
             return None;
         }
         let mut header = vec![0u8; hsize];
         file.seek(SeekFrom::Start(offset + 8 + p as u64)).ok()?;
         file.read_exact(&mut header).ok()?;
+        let mut crc_input = prefix[4..p].to_vec();
+        crc_input.extend_from_slice(&header);
+        if crc32(&crc_input) != u32le(&prefix, 0) {
+            return None;
+        }
         let mut hp = 0usize;
         let htype = read_vint(&header, &mut hp)?;
         if htype == 4 {
+            if hsize > 1024 {
+                return None;
+            }
             return Some((None, true));
         }
         if htype != 1 {
@@ -11373,6 +11489,18 @@ fn rar_payload_state(path: &Path) -> Option<(Option<bool>, bool)> {
         file.seek(SeekFrom::Start(offset + 7)).ok()?;
         file.read_exact(&mut head).ok()?;
         if head[2] != 0x73 {
+            return None;
+        }
+        let hsize = u16::from_le_bytes([head[5], head[6]]) as usize;
+        if hsize < 13 {
+            return None;
+        }
+        let mut rest = vec![0u8; hsize - 2];
+        rest[..5].copy_from_slice(&head[2..7]);
+        file.read_exact(&mut rest[5..]).ok()?;
+        if (crc32(&rest) & 0xffff) as u16
+            != u16::from_le_bytes([head[0], head[1]])
+        {
             return None;
         }
         let flags = u16::from_le_bytes([head[3], head[4]]);
@@ -12252,8 +12380,8 @@ fn rar_payload_volume_state(path: &Path) -> PayloadVolume {
     } else if &sig[..7] == b"Rar!\x1a\x07\x00" {
         // RAR4 block walk; main-header CRC16 verified, and
         // every later header CRC16 to the end block unless
-        // headers are encrypted (the main volume flag stays
-        // readable then and decides alone).
+        // headers are encrypted (then only the main volume
+        // flag is readable and the end stays unproven).
         let mut pos = offset + 7;
         let mut main_volume: Option<bool> = None;
         loop {
@@ -12312,12 +12440,18 @@ fn rar_payload_volume_state(path: &Path) -> PayloadVolume {
                     }
                     main_volume = Some(flags & 0x0001 != 0);
                     if flags & 0x0080 != 0 {
-                        // Encrypted headers: later blocks are
-                        // unreadable, the main flag decides.
+                        // Encrypted headers: the main volume
+                        // flag is readable, but the end
+                        // block's more-volumes flag and any
+                        // bytes after it are not. A clear
+                        // main flag alone therefore does not
+                        // prove a single archive; the
+                        // password proof walk decides, as
+                        // with header-encrypted RAR5.
                         return if flags & 0x0001 != 0 {
                             PayloadVolume::Volume
                         } else {
-                            PayloadVolume::Single
+                            PayloadVolume::HeaderEncrypted
                         };
                     }
                 }
@@ -17932,11 +18066,16 @@ fn rar5_main_preserved_extra(path: &Path) -> Vec<u8> {
     }
     let mut p = 4usize;
     let Some(hsize) = read_vint(&prefix, &mut p) else { return Vec::new() };
-    if hsize > 1024 * 1024 {
+    if hsize == 0 || hsize > 2 * 1024 * 1024 {
         return Vec::new();
     }
     let mut header = vec![0u8; hsize as usize];
     if read_exact_at(&mut f, 8 + p as u64, &mut header).is_err() {
+        return Vec::new();
+    }
+    let mut crc_input = prefix[4..p].to_vec();
+    crc_input.extend_from_slice(&header);
+    if crc32(&crc_input) != u32le(&prefix, 0) {
         return Vec::new();
     }
     let mut hp = 0usize;
@@ -20013,9 +20152,11 @@ fn zip_entry<'a>(z: &'a mut zip::ZipArchive<OffsetFile>, i: usize) -> io::Result
 
 /// Walk RAR block headers to verify the archive ends cleanly: either
 /// an end-of-archive block, or EOF exactly on a block boundary (the
-/// -en form, which omits the end block). A truncation inside a block
-/// or its data still fails. Skipped for multi-volume parts and
-/// encrypted headers.
+/// -en form, which omits the end block). Every plain header CRC
+/// must match, including the main/encryption header of a
+/// header-encrypted archive, whose later headers are ciphertext
+/// this walk cannot read. A truncation inside a block or its
+/// data still fails. Skipped for multi-volume parts.
 fn rar_check_complete(path: &Path) -> io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let multipart = name.contains(".part") || {
@@ -20069,7 +20210,7 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
             let Some(hsize) = vint(&prefix[..want], &mut p) else {
                 return Err(bad("truncated RAR archive (bad block header)"));
             };
-            if hsize > 1024 * 1024 {
+            if hsize == 0 || hsize > 2 * 1024 * 1024 {
                 return Err(bad("corrupt RAR archive (implausible header size)"));
             }
             let header_start = pos + p as u64;
@@ -20080,24 +20221,60 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
             header.clear();
             header.resize(hsize as usize, 0);
             read_at(&mut file, header_start, &mut header)?;
+            let mut crc_input = prefix[4..p].to_vec();
+            crc_input.extend_from_slice(&header);
+            if crc32(&crc_input) != u32le(&prefix, 0) {
+                return Err(bad("corrupt RAR archive (header CRC mismatch)"));
+            }
             let mut hp = 0usize;
-            let Some(htype) = vint(&header, &mut hp) else { return Ok(()) };
-            let Some(hflags) = vint(&header, &mut hp) else { return Ok(()) };
-            if htype == 4 { return Ok(()); } // encryption header: cannot walk
-            if htype == 5 { return Ok(()); } // end of archive
+            let Some(htype) = vint(&header, &mut hp) else {
+                return Err(bad("corrupt RAR archive (bad block header)"));
+            };
+            let Some(hflags) = vint(&header, &mut hp) else {
+                return Err(bad("corrupt RAR archive (bad block header)"));
+            };
+            if htype == 4 {
+                // Encryption header: cannot walk further.
+                // It is only valid as the first block.
+                if pos == payload_off + 8 {
+                    return Ok(());
+                }
+                return Err(bad("corrupt RAR archive (bad block header)"));
+            }
+            let extra_size = if hflags & 0x0001 != 0 {
+                match vint(&header, &mut hp) {
+                    Some(v) => v as usize,
+                    None => {
+                        return Err(bad(
+                            "corrupt RAR archive (bad block header)",
+                        ));
+                    }
+                }
+            } else {
+                0
+            };
+            if extra_size > header.len().saturating_sub(hp) {
+                return Err(bad("corrupt RAR archive (bad block header)"));
+            }
             let mut data_size = 0u64;
-            if hflags & 0x0001 != 0 { let _ = vint(&header, &mut hp); }
             if hflags & 0x0002 != 0 {
                 match vint(&header, &mut hp) {
                     Some(v) => data_size = v,
-                    None => return Ok(()),
+                    None => {
+                        return Err(bad(
+                            "corrupt RAR archive (bad block header)",
+                        ));
+                    }
                 }
             }
             let next = header_end + data_size;
             if next > file_len {
                 return Err(bad("truncated RAR archive (data past EOF)"));
             }
-            if next <= pos { return Ok(()); }
+            if htype == 5 { return Ok(()); } // end of archive
+            if next <= pos {
+                return Err(bad("corrupt RAR archive (block does not advance)"));
+            }
             pos = next;
         }
     } else if magic_len >= 7 && &magic[..7] == b"Rar!\x1a\x07\x00" {
@@ -20118,23 +20295,40 @@ fn rar_check_complete(path: &Path) -> io::Result<()> {
             let btype = head[2];
             let flags = u16::from_le_bytes([head[3], head[4]]);
             let hsize = u16::from_le_bytes([head[5], head[6]]) as u64;
+            if hsize < 7 || pos + hsize > file_len {
+                return Err(bad("truncated RAR archive (block past EOF)"));
+            }
+            let mut header = vec![0u8; hsize as usize];
+            read_at(&mut file, pos, &mut header)?;
+            if (crc32(&header[2..]) & 0xffff) as u16
+                != u16::from_le_bytes([head[0], head[1]])
+            {
+                return Err(bad("corrupt RAR archive (header CRC mismatch)"));
+            }
+            let mut total = hsize;
+            if flags & 0x8000 != 0 {
+                if hsize < 11 {
+                    return Err(bad("corrupt RAR archive (bad block header)"));
+                }
+                total += u32::from_le_bytes(header[7..11].try_into().unwrap()) as u64;
+            }
+            if pos + total > file_len {
+                return Err(bad("truncated RAR archive (block past EOF)"));
+            }
             if btype == 0x7b { return Ok(()); } // end block
             if btype == 0x73 && flags & 0x0080 != 0 {
                 // Header-encrypted archive: every following
                 // header is salt + AES-CBC, so a plain walk
                 // reads ciphertext as sizes and reports a
-                // phantom truncation after a clean extract
-                // (interop rar4-henc). The decoder itself
-                // validates the decrypted end block.
-                return Ok(());
-            }
-            let mut total = hsize;
-            if flags & 0x8000 != 0 {
-                if pos + 11 > file_len { return Err(bad("truncated RAR archive")); }
-                total += u32::from_le_bytes(head[7..11].try_into().unwrap()) as u64;
-            }
-            if hsize < 7 || pos + total > file_len {
-                return Err(bad("truncated RAR archive (block past EOF)"));
+                // phantom truncation after a clean extract.
+                // The decoder itself validates the decrypted
+                // end block; the plain main header CRC above
+                // is still verified here. The flag is only
+                // valid on the first block.
+                if pos == payload_off + 7 {
+                    return Ok(());
+                }
+                return Err(bad("corrupt RAR archive (bad block header)"));
             }
             pos += total;
         }
@@ -22981,7 +23175,7 @@ fn rar_payload_end(
             let mut p = 4usize;
             let hsize = read_vint(&prefix[..want], &mut p)
                 .ok_or_else(damaged)?;
-            if hsize == 0 || hsize > 1024 * 1024 {
+            if hsize == 0 || hsize > 2 * 1024 * 1024 {
                 return Err(damaged());
             }
             let header_start = pos + p as u64;
@@ -23006,7 +23200,13 @@ fn rar_payload_end(
                 return Ok(None);
             }
             if hflags & 0x0001 != 0 {
-                read_vint(&header, &mut hp).ok_or_else(damaged)?;
+                let extra_size =
+                    read_vint(&header, &mut hp).ok_or_else(damaged)?;
+                if extra_size as usize
+                    > header.len().saturating_sub(hp)
+                {
+                    return Err(damaged());
+                }
             }
             let data_size = if hflags & 0x0002 != 0 {
                 read_vint(&header, &mut hp).ok_or_else(damaged)?
@@ -23099,40 +23299,15 @@ fn rar_payload_end(
 /// without Setup keeps its own decryption guard.
 fn ensure_sfx_setup_payload_proven(exe: &Path) -> io::Result<()> {
     let file_len = fs::metadata(exe)?.len();
-    verify_sfx_payload_end(exe, file_len)?;
-    let Some(offset) = rar_offset(exe) else {
+    // The verification walk already proves the end when it
+    // can; asking it for the verdict avoids walking the
+    // encrypted headers (and their password work) twice.
+    if verify_sfx_payload_end_proven(exe, file_len)? {
         return Ok(());
-    };
-    // A RAR entry stored inside a ZIP payload is entry
-    // data, not the payload; the ZIP end proof above is
-    // the verdict there.
-    if let Some(zip_off) = zip_offset(exe) {
-        if zip_off < offset || matches!(detect(exe), Ok(Format::Zip)) {
-            return Ok(());
-        }
     }
-    // Innermost end of each trailer stack, when one parses.
-    let mut limit = file_len;
-    if let Some(layer) = trailer_layers(exe).last() {
-        limit = limit.min(layer.orig_len());
-    }
-    if let Some((payload_offset, layers)) = sfx_payload_trailer_layers(exe)
-        .filter(|(_, layers)| !layers.is_empty())
-    {
-        if let Some(layer) = layers.last() {
-            limit = limit.min(payload_offset + layer.orig_len());
-        }
-    }
-    match rar_payload_end(exe, offset, limit) {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => match hp_rar_payload_end(exe, offset, limit) {
-            Some(end) if end == limit => Ok(()),
-            _ => Err(bad(
-                "SFX archive is damaged (payload footer); refusing to run Setup over an unverified header-encrypted payload",
-            )),
-        },
-        Err(e) => Err(e),
-    }
+    Err(bad(
+        "SFX archive is damaged (payload footer); refusing to run Setup over an unverified header-encrypted payload",
+    ))
 }
 
 /// The payload must end exactly where the file ends, or
@@ -23142,6 +23317,19 @@ fn ensure_sfx_setup_payload_proven(exe: &Path) -> io::Result<()> {
 /// and Setup: refuse instead of extracting past it. The
 /// trailer stacks themselves are verified by the caller.
 fn verify_sfx_payload_end(exe: &Path, file_len: u64) -> io::Result<()> {
+    verify_sfx_payload_end_proven(exe, file_len).map(|_| ())
+}
+
+/// As `verify_sfx_payload_end`, reporting whether the
+/// payload end was actually proven. The one unproven
+/// success is a header-encrypted payload without a
+/// usable password: extraction may proceed under its own
+/// decryption guard, but nothing may treat the end as
+/// verified.
+fn verify_sfx_payload_end_proven(
+    exe: &Path,
+    file_len: u64,
+) -> io::Result<bool> {
     let damaged = || {
         bad("SFX archive is damaged (payload footer); refusing to extract")
     };
@@ -23194,7 +23382,7 @@ fn verify_sfx_payload_end(exe: &Path, file_len: u64) -> io::Result<()> {
             {
                 return Err(damaged());
             }
-            return Ok(());
+            return Ok(true);
         }
         let Some((offset, _)) = payload_trailer else {
             return Err(damaged());
@@ -23220,7 +23408,7 @@ fn verify_sfx_payload_end(exe: &Path, file_len: u64) -> io::Result<()> {
             Ok(())
         })();
         let _ = fs::remove_file(&payload_tmp);
-        return result;
+        return result.map(|_| true);
     }
     let Some(offset) = rar_off else {
         // An end record with bytes after it that no trailer
@@ -23234,7 +23422,7 @@ fn verify_sfx_payload_end(exe: &Path, file_len: u64) -> io::Result<()> {
         return Err(bad("no SFX payload found in this file"));
     };
     match rar_payload_end(exe, offset, limit)? {
-        Some(end) if end == limit => Ok(()),
+        Some(end) if end == limit => Ok(true),
         Some(_) => Err(damaged()),
         // Header-encrypted: the plain walk cannot prove
         // the end, but the password can: decrypting the
@@ -23253,9 +23441,9 @@ fn verify_sfx_payload_end(exe: &Path, file_len: u64) -> io::Result<()> {
                 return Err(damaged());
             }
             match hp_rar_payload_end(exe, offset, limit) {
-                Some(end) if end == limit => Ok(()),
+                Some(end) if end == limit => Ok(true),
                 Some(_) => Err(damaged()),
-                None => Ok(()),
+                None => Ok(false),
             }
         }
     }
@@ -24355,14 +24543,17 @@ fn protect_inner(
         ensure_unlocked(path)?;
     }
     // Tri-state: only a proven single archive gets a
-    // trailer. Header-encrypted RAR5 can prove single by
-    // decrypting its headers with the supplied password;
-    // without that proof the volume flag is unreadable and
-    // protect refuses instead of guessing.
+    // trailer. A header-encrypted archive can prove single
+    // with the supplied password; without that proof the
+    // end flags are unreadable and protect refuses instead
+    // of guessing.
+    let mut trailing_measured: Option<Option<u64>> = None;
     match volume_state_for_trailer(path) {
         VolumeState::Single => {}
         VolumeState::HeaderEncrypted if password().is_some() => {
-            prove_header_encrypted_single(path, "protect (rr)")?;
+            let (_, trailing) =
+                prove_header_encrypted_single(path, "protect (rr)")?;
+            trailing_measured = trailing.map(Some);
         }
         _ => ensure_single_for_trailer(path, "protect (rr)")?,
     }
@@ -24370,7 +24561,12 @@ fn protect_inner(
     // protect cannot see it there and would stack a parity
     // trailer over the executable instead of replacing it.
     ensure_not_sfx(path, "protect (rr)")?;
-    ensure_no_trailing_data(path, "protect (rr)")?;
+    ensure_no_trailing_data_inner(
+        path,
+        "protect (rr)",
+        true,
+        trailing_measured,
+    )?;
     if format == Format::Rar && !force_trailer {
         let info = rar5_service::service_info(path);
         if info.is_rar5 && !info.header_encrypted && !info.volume {
@@ -26212,83 +26408,172 @@ fn salvage_output_guard(out_path: &Path) -> io::Result<()> {
 /// encrypted, as far as plain headers can tell: RAR5
 /// header encryption or an encryption record on a file
 /// block, RAR4 header encryption or the password flag on
-/// a file header. Salvage uses this to keep the rebuilt
-/// archive encrypted instead of silently downgrading it
-/// to plaintext.
+/// a file header. The walk runs at the validated payload
+/// offset, so an SFX-prefixed archive is judged by its
+/// payload headers, and every header CRC must match, so
+/// signature literals in a stub cannot fake the verdict.
+/// Salvage uses this to keep the rebuilt archive
+/// encrypted instead of silently downgrading it to
+/// plaintext.
 fn salvage_input_encrypted(path: &Path) -> bool {
-    if rar5_service::service_info(path).header_encrypted {
-        return true;
-    }
-    if let Ok(scan) = rar5_service::scan(path) {
-        let encrypted = scan.blocks.iter().any(|block| {
-            if block.htype != 2 && block.htype != 3 {
-                return false;
-            }
-            let extra = &block.extra;
-            let mut ep = 0usize;
-            while ep < extra.len() {
-                let Some(rec_size) = read_vint(extra, &mut ep) else {
-                    return false;
-                };
-                let rec_start = ep;
-                let Some(rec_end) = rec_start
-                    .checked_add(rec_size as usize)
-                    .filter(|end| *end <= extra.len())
-                else {
-                    return false;
-                };
-                let mut rp = rec_start;
-                if read_vint(extra, &mut rp) == Some(1) {
-                    return true;
-                }
-                ep = rec_end;
-            }
-            false
-        });
-        if encrypted {
-            return true;
-        }
-    }
-    // RAR4 plain walk: main-header header-encryption flag,
-    // then the password flag on each file header.
+    let Some(offset) = rar_offset(path) else {
+        return false;
+    };
     let Ok(mut file) = File::open(path) else {
         return false;
     };
     let Ok(file_len) = file.metadata().map(|m| m.len()) else {
         return false;
     };
-    let mut sig = [0u8; 7];
-    if file.read_exact(&mut sig).is_err() || &sig != b"Rar!\x1a\x07\x00" {
+    let mut sig = [0u8; 8];
+    if read_exact_at(&mut file, offset, &mut sig).is_err() {
         return false;
     }
-    let mut pos = 7u64;
+    if &sig == b"Rar!\x1a\x07\x01\x00" {
+        let mut pos = offset + 8;
+        loop {
+            if pos >= file_len {
+                return false;
+            }
+            let mut prefix = [0u8; 14];
+            let want = ((file_len - pos).min(14)) as usize;
+            if want < 6
+                || read_exact_at(&mut file, pos, &mut prefix[..want])
+                    .is_err()
+            {
+                return false;
+            }
+            let mut p = 4usize;
+            let Some(hsize) = read_vint(&prefix[..want], &mut p)
+            else {
+                return false;
+            };
+            if hsize == 0 || hsize > 2 * 1024 * 1024 {
+                return false;
+            }
+            let header_start = pos + p as u64;
+            let header_end = header_start + hsize;
+            if header_end > file_len {
+                return false;
+            }
+            let mut header = vec![0u8; hsize as usize];
+            if read_exact_at(&mut file, header_start, &mut header)
+                .is_err()
+            {
+                return false;
+            }
+            let mut crc_input = prefix[4..p].to_vec();
+            crc_input.extend_from_slice(&header);
+            if crc32(&crc_input) != u32le(&prefix, 0) {
+                return false;
+            }
+            let mut hp = 0usize;
+            let (Some(htype), Some(hflags)) = (
+                read_vint(&header, &mut hp),
+                read_vint(&header, &mut hp),
+            ) else {
+                return false;
+            };
+            if htype == 4 {
+                return true;
+            }
+            let extra_size = if hflags & 0x0001 != 0 {
+                match read_vint(&header, &mut hp) {
+                    Some(v) => v as usize,
+                    None => return false,
+                }
+            } else {
+                0
+            };
+            let data_size = if hflags & 0x0002 != 0 {
+                match read_vint(&header, &mut hp) {
+                    Some(v) => v,
+                    None => return false,
+                }
+            } else {
+                0
+            };
+            if extra_size > header.len().saturating_sub(hp) {
+                return false;
+            }
+            if htype == 2 || htype == 3 {
+                let extra = &header[header.len() - extra_size..];
+                let mut ep = 0usize;
+                while ep < extra.len() {
+                    let Some(rec_size) = read_vint(extra, &mut ep)
+                    else {
+                        break;
+                    };
+                    let rec_start = ep;
+                    let Some(rec_end) = rec_start
+                        .checked_add(rec_size as usize)
+                        .filter(|end| *end <= extra.len())
+                    else {
+                        break;
+                    };
+                    let mut rp = rec_start;
+                    if read_vint(extra, &mut rp) == Some(1) {
+                        return true;
+                    }
+                    ep = rec_end;
+                }
+            }
+            if htype == 5 {
+                return false;
+            }
+            let next = header_end + data_size;
+            if next <= pos || next > file_len {
+                return false;
+            }
+            pos = next;
+        }
+    }
+    if &sig[..7] != b"Rar!\x1a\x07\x00" {
+        return false;
+    }
+    // RAR4 plain walk: main-header header-encryption flag,
+    // then the password flag on each file header.
+    let mut pos = offset + 7;
     loop {
         if pos + 7 > file_len {
             return false;
         }
-        let mut head = [0u8; 11];
-        let want = ((file_len - pos).min(11)) as usize;
-        if read_exact_at(&mut file, pos, &mut head[..want]).is_err() {
+        let mut head = [0u8; 7];
+        if read_exact_at(&mut file, pos, &mut head).is_err() {
             return false;
         }
         let btype = head[2];
         let flags = u16::from_le_bytes([head[3], head[4]]);
         let hsize = u16::from_le_bytes([head[5], head[6]]) as u64;
+        if hsize < 7 || pos + hsize > file_len {
+            return false;
+        }
+        let mut header = vec![0u8; hsize as usize];
+        if read_exact_at(&mut file, pos, &mut header).is_err() {
+            return false;
+        }
+        if (crc32(&header[2..]) & 0xffff) as u16
+            != u16::from_le_bytes([head[0], head[1]])
+        {
+            return false;
+        }
         if btype == 0x73 && flags & 0x0080 != 0 {
             return true;
         }
-        if btype == 0x74 && flags & 0x0004 != 0 {
+        if (btype == 0x74 || btype == 0x7a) && flags & 0x0004 != 0 {
             return true;
         }
-        if btype == 0x7b || hsize < 7 {
+        if btype == 0x7b {
             return false;
         }
         let mut total = hsize;
         if flags & 0x8000 != 0 {
-            if want < 11 {
+            if hsize < 11 {
                 return false;
             }
-            total += u32::from_le_bytes(head[7..11].try_into().unwrap()) as u64;
+            total +=
+                u32::from_le_bytes(header[7..11].try_into().unwrap())
+                    as u64;
         }
         if total == 0 || pos + total > file_len {
             return false;
@@ -29327,23 +29612,50 @@ fn plain_detected_archive(path: &Path, format: Format) -> bool {
     }
 }
 
-/// End of a header-encrypted RAR5 payload at `offset`, proven
-/// by walking the encrypted headers with the password: every
-/// header CRC must match and the walk stops at the end
-/// header, so bytes appended after it (junk, a second
-/// archive, a trailer whose footer no longer parses) are
-/// measured instead of trusted. None when there is no
-/// password, the password is wrong, or the payload is not
-/// header-encrypted RAR5; the caller decides what an
-/// unproven end means for its operation.
+/// What a header-encrypted payload walk proves: where the
+/// payload ends, and the volume/lock flags that sit inside
+/// the encrypted headers (RAR5) or beside them (RAR4).
+struct HpProof {
+    end: u64,
+    more_volumes: bool,
+    main_volume: bool,
+    locked: bool,
+    native_rr: bool,
+}
+
+/// End of a header-encrypted RAR payload at `offset`,
+/// proven by walking the encrypted headers with the
+/// password: every header CRC must match and the walk
+/// stops at the end header, so bytes appended after it
+/// (junk, a second archive, a trailer whose footer no
+/// longer parses) are measured instead of trusted. None
+/// when there is no password, the password is wrong, or
+/// the payload is not header-encrypted; the caller
+/// decides what an unproven end means for its operation.
 fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
+    hp_rar_payload_proof(path, offset, limit).map(|proof| proof.end)
+}
+
+fn hp_rar_payload_proof(path: &Path, offset: u64, limit: u64) -> Option<HpProof> {
     let pw = password()?;
     let mut file = File::open(path).ok()?;
     let mut sig = [0u8; 8];
     read_exact_at(&mut file, offset, &mut sig).ok()?;
-    if &sig != b"Rar!\x1a\x07\x01\x00" {
-        return None;
+    if &sig == b"Rar!\x1a\x07\x01\x00" {
+        hp_rar5_payload_proof(&mut file, &pw, offset, limit)
+    } else if &sig[..7] == b"Rar!\x1a\x07\x00" {
+        hp_rar4_payload_proof(&mut file, &pw, offset, limit)
+    } else {
+        None
     }
+}
+
+fn hp_rar5_payload_proof(
+    file: &mut File,
+    pw: &str,
+    offset: u64,
+    limit: u64,
+) -> Option<HpProof> {
     // The encryption header (type 4) is stored plain and
     // carries the salt and password check value.
     let mut prefix = [0u8; 14];
@@ -29351,14 +29663,22 @@ fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
     if want < 6 {
         return None;
     }
-    read_exact_at(&mut file, offset + 8, &mut prefix[..want]).ok()?;
+    read_exact_at(file, offset + 8, &mut prefix[..want]).ok()?;
     let mut p = 4usize;
     let hsize = read_vint(&prefix[..want], &mut p)? as usize;
     if hsize == 0 || hsize > 1024 {
         return None;
     }
     let mut header = vec![0u8; hsize];
-    read_exact_at(&mut file, offset + 8 + p as u64, &mut header).ok()?;
+    read_exact_at(file, offset + 8 + p as u64, &mut header).ok()?;
+    // The plain encryption header carries its own CRC;
+    // a damaged one is not a proof of anything, however
+    // well the password check behind it happens to match.
+    let mut crc_input = prefix[4..p].to_vec();
+    crc_input.extend_from_slice(&header);
+    if crc32(&crc_input) != u32le(&prefix, 0) {
+        return None;
+    }
     let mut hp = 0usize;
     if read_vint(&header, &mut hp)? != 4 {
         return None;
@@ -29385,7 +29705,7 @@ fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
     bp += 1;
     let salt: [u8; 16] = body.get(bp..bp + 16)?.try_into().ok()?;
     bp += 16;
-    let (key, _hash_key, check) = rar5_keys(&pw, &salt, kdf);
+    let (key, _hash_key, check) = rar5_keys(pw, &salt, kdf);
     if flags & 0x0001 != 0 {
         let stored: [u8; 12] = body.get(bp..bp + 12)?.try_into().ok()?;
         bp += 12;
@@ -29397,18 +29717,32 @@ fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
         return None;
     }
     let mut pos = offset + 8 + p as u64 + hsize as u64;
+    let mut main: Option<(bool, bool)> = None;
+    let mut native_rr = false;
     loop {
+        if pos == limit {
+            // No-end-header form: EOF exactly on a block
+            // boundary after the main header.
+            let (main_volume, locked) = main?;
+            return Some(HpProof {
+                end: limit,
+                more_volumes: false,
+                main_volume,
+                locked,
+                native_rr,
+            });
+        }
         if pos + 32 > limit {
             return None;
         }
         let mut iv = [0u8; 16];
-        read_exact_at(&mut file, pos, &mut iv).ok()?;
+        read_exact_at(file, pos, &mut iv).ok()?;
         let mut first_cipher = [0u8; 16];
-        read_exact_at(&mut file, pos + 16, &mut first_cipher).ok()?;
+        read_exact_at(file, pos + 16, &mut first_cipher).ok()?;
         let first = aes256_cbc_decrypt(&key, &iv, &first_cipher);
         let mut vp = 4usize;
         let hsize = read_vint(&first, &mut vp)?;
-        if hsize > 2 * 1024 * 1024 {
+        if hsize == 0 || hsize > 2 * 1024 * 1024 {
             return None;
         }
         let plain_len = vp as u64 + hsize;
@@ -29417,8 +29751,11 @@ fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
             return None;
         }
         let mut cipher = vec![0u8; cipher_len as usize];
-        read_exact_at(&mut file, pos + 16, &mut cipher).ok()?;
+        read_exact_at(file, pos + 16, &mut cipher).ok()?;
         let plain = aes256_cbc_decrypt(&key, &iv, &cipher);
+        if plain[plain_len as usize..].iter().any(|b| *b != 0) {
+            return None;
+        }
         let plain = &plain[..plain_len as usize];
         if crc32(&plain[4..]) != u32le(plain, 0) {
             return None;
@@ -29427,23 +29764,244 @@ fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
         let mut hp = 0usize;
         let htype = read_vint(header, &mut hp)?;
         let hflags = read_vint(header, &mut hp)?;
-        if hflags & 0x0001 != 0 {
-            read_vint(header, &mut hp)?;
-        }
+        let extra_size = if hflags & 0x0001 != 0 {
+            read_vint(header, &mut hp)? as usize
+        } else {
+            0
+        };
         let data_size = if hflags & 0x0002 != 0 {
             read_vint(header, &mut hp)?
         } else {
             0
         };
+        if extra_size > header.len().saturating_sub(hp) {
+            return None;
+        }
+        let body = &header[hp..header.len() - extra_size];
         let end = (pos + 16 + cipher_len).checked_add(data_size)?;
-        if end > limit {
+        if end > limit || end <= pos {
             return None;
         }
-        if htype == 5 {
-            return Some(end);
+        match htype {
+            1 => {
+                if main.is_some() {
+                    return None;
+                }
+                let mut bp = 0usize;
+                let main_flags = read_vint(body, &mut bp)?;
+                if main_flags & 0x0008 != 0 {
+                    native_rr = true;
+                }
+                main = Some((
+                    main_flags & 0x0001 != 0,
+                    main_flags & 0x0010 != 0,
+                ));
+            }
+            2 | 3 => {
+                main?;
+                if htype == 3 {
+                    let name = (|| -> Option<&[u8]> {
+                        let mut fp = 0usize;
+                        let file_flags = read_vint(body, &mut fp)?;
+                        read_vint(body, &mut fp)?;
+                        read_vint(body, &mut fp)?;
+                        if file_flags & 0x0002 != 0 {
+                            fp += 4;
+                        }
+                        if file_flags & 0x0004 != 0 {
+                            fp += 4;
+                        }
+                        read_vint(body, &mut fp)?;
+                        read_vint(body, &mut fp)?;
+                        let name_len = read_vint(body, &mut fp)? as usize;
+                        body.get(fp..fp.checked_add(name_len)?)
+                    })();
+                    if name == Some(b"RR".as_slice()) {
+                        native_rr = true;
+                    }
+                }
+            }
+            5 => {
+                let (main_volume, locked) = main?;
+                let mut bp = 0usize;
+                let end_flags = read_vint(body, &mut bp).unwrap_or(0);
+                return Some(HpProof {
+                    end,
+                    more_volumes: end_flags & 0x0001 != 0,
+                    main_volume,
+                    locked,
+                    native_rr,
+                });
+            }
+            // A second encryption header, or an unknown
+            // type the skip-if-unknown flag does not cover,
+            // is not a walk the decoder would accept.
+            _ if main.is_some() && hflags & 0x0004 != 0 => {}
+            _ => return None,
         }
-        if end <= pos {
+        pos = end;
+    }
+}
+
+/// RAR4 form of the proof walk: the main header is plain
+/// (its CRC and header-encryption flag are readable), and
+/// every following header is an 8-byte salt plus
+/// AES-128-CBC ciphertext of the plain header, zero
+/// padded. Each decrypted header CRC must match.
+fn hp_rar4_payload_proof(
+    file: &mut File,
+    pw: &str,
+    offset: u64,
+    limit: u64,
+) -> Option<HpProof> {
+    let mut head = [0u8; 7];
+    if offset + 7 + 7 > limit {
+        return None;
+    }
+    read_exact_at(file, offset + 7, &mut head).ok()?;
+    if head[2] != 0x73 {
+        return None;
+    }
+    let flags = u16::from_le_bytes([head[3], head[4]]);
+    if flags & 0x0080 == 0 {
+        return None;
+    }
+    let hsize = u16::from_le_bytes([head[5], head[6]]) as u64;
+    if hsize < 13 || offset + 7 + hsize > limit {
+        return None;
+    }
+    let mut header = vec![0u8; hsize as usize];
+    read_exact_at(file, offset + 7, &mut header).ok()?;
+    if (crc32(&header[2..]) & 0xffff) as u16
+        != u16::from_le_bytes([head[0], head[1]])
+    {
+        return None;
+    }
+    let add_size = if flags & 0x8000 != 0 {
+        if hsize < 11 {
             return None;
+        }
+        u32le(&header, 7) as u64
+    } else {
+        0
+    };
+    let mut pos = offset + 7 + hsize + add_size;
+    if pos > limit {
+        return None;
+    }
+    let main_volume = flags & 0x0001 != 0;
+    let locked = flags & 0x0004 != 0;
+    // Derived keys by salt, bounded like the decoder's
+    // cache: a fresh salt per header must not grow this
+    // without limit or make each lookup scan every salt.
+    let mut key_cache: Vec<([u8; 8], [u8; 16], [u8; 16])> = Vec::new();
+    // The main flag declares a recovery record even when
+    // its block form is the old recovery block below.
+    let mut native_rr = flags & 0x0040 != 0;
+    loop {
+        if pos == limit {
+            return Some(HpProof {
+                end: limit,
+                more_volumes: false,
+                main_volume,
+                locked,
+                native_rr,
+            });
+        }
+        if pos + 8 + 16 > limit {
+            return None;
+        }
+        let mut salt = [0u8; 8];
+        read_exact_at(file, pos, &mut salt).ok()?;
+        let (key, iv) =
+            match key_cache.iter().find(|(s, _, _)| *s == salt) {
+                Some((_, key, iv)) => (*key, *iv),
+                None => {
+                    let (key, iv) = rar4_decode::rar4_keys(pw, &salt);
+                    if key_cache.len() >= 64 {
+                        key_cache.remove(0);
+                    }
+                    key_cache.push((salt, key, iv));
+                    (key, iv)
+                }
+            };
+        let mut first_cipher = [0u8; 16];
+        read_exact_at(file, pos + 8, &mut first_cipher).ok()?;
+        let first =
+            rar4_decode::aes128_cbc_decrypt(&key, &iv, &first_cipher);
+        let head_size =
+            u16::from_le_bytes([first[5], first[6]]) as u64;
+        if head_size < 7 {
+            return None;
+        }
+        let cipher_len = head_size.div_ceil(16) * 16;
+        let data_offset = pos + 8 + cipher_len;
+        if data_offset > limit {
+            return None;
+        }
+        let mut cipher = vec![0u8; cipher_len as usize];
+        read_exact_at(file, pos + 8, &mut cipher).ok()?;
+        let plain = rar4_decode::aes128_cbc_decrypt(&key, &iv, &cipher);
+        if plain[head_size as usize..].iter().any(|b| *b != 0) {
+            return None;
+        }
+        let header = &plain[..head_size as usize];
+        if (crc32(&header[2..]) & 0xffff) as u16
+            != u16::from_le_bytes([header[0], header[1]])
+        {
+            return None;
+        }
+        let btype = header[2];
+        let bflags = u16::from_le_bytes([header[3], header[4]]);
+        if u16::from_le_bytes([header[5], header[6]]) as u64
+            != head_size
+        {
+            return None;
+        }
+        let add_size = if bflags & 0x8000 != 0 {
+            if head_size < 11 {
+                return None;
+            }
+            u32le(header, 7) as u64
+        } else {
+            0
+        };
+        let end = data_offset.checked_add(add_size)?;
+        if end > limit || end <= pos {
+            return None;
+        }
+        match btype {
+            // A second main header is not a walk the
+            // decoder would accept.
+            0x73 => return None,
+            0x7a => {
+                // Subblock name: name size at 26, name at
+                // 32 (past the high-size fields when the
+                // 0x0100 flag carries them).
+                let name_size = if header.len() >= 28 {
+                    u16::from_le_bytes([header[26], header[27]]) as usize
+                } else {
+                    0
+                };
+                let name_off = 32 + if bflags & 0x0100 != 0 { 8 } else { 0 };
+                if header.get(name_off..name_off + name_size)
+                    == Some(b"RR".as_slice())
+                {
+                    native_rr = true;
+                }
+            }
+            0x7b => {
+                return Some(HpProof {
+                    end,
+                    more_volumes: bflags & 0x0001 != 0,
+                    main_volume,
+                    locked,
+                    native_rr,
+                });
+            }
+            // Old recovery-record block.
+            0x78 => native_rr = true,
+            _ => {}
         }
         pos = end;
     }
@@ -29953,7 +30511,7 @@ fn volume_sibling_parts(path: &Path) -> Vec<PathBuf> {
 /// it with a success exit. Naming the first volume does not
 /// exempt the last one, where appended data sits.
 fn ensure_no_trailing_data(path: &Path, what: &str) -> io::Result<()> {
-    ensure_no_trailing_data_inner(path, what, true)
+    ensure_no_trailing_data_inner(path, what, true, None)
 }
 
 /// True when the archive end cannot be proven: junk
@@ -30023,8 +30581,14 @@ fn ensure_no_trailing_data_inner(
     path: &Path,
     what: &str,
     check_siblings: bool,
+    trailing_measured: Option<Option<u64>>,
 ) -> io::Result<()> {
-    let trailing = trailing_data_len(path);
+    // A caller that just proved the end of a
+    // header-encrypted archive passes its measurement:
+    // proving it again would repeat the password work
+    // for every header in the archive.
+    let trailing = trailing_measured
+        .unwrap_or_else(|| trailing_data_len(path));
     if let Some(n) = trailing {
         if n > 0 {
             return Err(bad(&format!(
@@ -30445,14 +31009,50 @@ fn tar_archive_end(path: &Path) -> Option<u64> {
 }
 
 /// SFX payload offset for ZIP/RAR, 0 for plain archives.
+/// `u64::MAX` when a payload scan could not judge every
+/// candidate: mutators treat any nonzero value as an SFX
+/// and refuse, so an unjudged payload is never rebuilt
+/// over on a guessed "plain archive" verdict.
 fn sfx_offset_of(path: &Path) -> u64 {
     // A plain archive at offset 0 is not an SFX, whatever
     // other-format archive it happens to contain as an entry.
     let zip_off = zip_offset(path);
-    let rar_off = rar_offset(path);
-    if zip_off == Some(0) || rar_off == Some(0) {
+    if zip_off == Some(0) || rar_header_valid_at(path, 0) {
         return 0;
     }
+    let rar_scan = rar_offset_between_checked(path, 0, u64::MAX);
+    if rar_scan == RarOffsetScan::Inconclusive {
+        // A plain archive of another format at offset 0
+        // (a large 7z past the scan cap, a stream holding
+        // forged RAR candidates as entry data) is not an
+        // SFX however the RAR scan ended. Anything else
+        // unjudged counts as prefixed, so mutators refuse
+        // instead of rebuilding over it.
+        if let Ok(format) = detect(path) {
+            if format == Format::Tar {
+                // A tar stream that walks to the file end
+                // (zero padding aside) is plain however
+                // large it is or whatever its entry data
+                // holds; bytes past its end are a layer
+                // the scan could not judge.
+                if let Some(end) = tar_archive_end(path) {
+                    let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    if end <= len && !range_has_nonzero(path, end, len) {
+                        return 0;
+                    }
+                }
+            } else if !matches!(format, Format::Zip | Format::Rar)
+                && plain_detected_archive(path, format)
+            {
+                return 0;
+            }
+        }
+        return u64::MAX;
+    }
+    let rar_off = match rar_scan {
+        RarOffsetScan::Found(off) => Some(off),
+        _ => None,
+    };
     // The earliest validated payload past a prefix, if any.
     // The payload scans themselves are validated, so either
     // one finding a payload past a prefix is an SFX for
@@ -30645,13 +31245,19 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
 /// form writes there. A pre-ustar header has no magic to
 /// search for, so the structure is the signature.
 fn tar_header_plausible(head: &[u8]) -> bool {
-    if head.len() < 512 || head.iter().all(|b| *b == 0) {
+    if head.len() < 512 {
         return false;
     }
     let head = &head[..512];
     // Cheap structural gates first: padding, magic area,
-    // and the checksum field shape.
-    if head[500..512].iter().any(|b| *b != 0) {
+    // and the checksum field shape. The all-zero check
+    // runs after them: scanning 512 bytes at every
+    // candidate offset of a zero-filled file would
+    // amplify the prefix scan by the header size.
+    if head[0] == 0 || head[500..512].iter().any(|b| *b != 0) {
+        return false;
+    }
+    if head.iter().all(|b| *b == 0) {
         return false;
     }
     let magic_ok = &head[257..262] == b"ustar"
@@ -30848,6 +31454,18 @@ fn damaged_executable(head: &[u8]) -> bool {
 /// carry a stored ZIP/RAR entry that looks like an SFX
 /// payload; stripping or rebuilding over the container
 /// would drop every other entry in it.
+/// True when judging `rest` scans a whole header field
+/// (cpio hex, ar member fields, OLE reserved area, RPM
+/// lead text): prefix scans budget these candidates so a
+/// flood of forged magics cannot amplify the scan.
+fn expensive_container_candidate(rest: &[u8]) -> bool {
+    rest.starts_with(b"070701")
+        || rest.starts_with(b"070702")
+        || rest.starts_with(b"!<arch>\n")
+        || rest.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+        || rest.starts_with(&[0xed, 0xab, 0xee, 0xdb])
+}
+
 fn container_signature(rest: &[u8]) -> Option<&'static str> {
     // WIM: magic, then the fixed 208-byte header size.
     if rest.len() >= 16
@@ -31177,6 +31795,16 @@ fn disk_image_signature(path: &Path) -> Option<&'static str> {
 /// does not refuse on a two-byte coincidence.
 fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
     fn scan(buf: &[u8], final_chunk: bool) -> Option<&'static str> {
+        // ARJ candidates cost a CRC over up to 2600 bytes
+        // each; a chunk packed with forged candidates must
+        // not amplify the scan without bound. Overflow is
+        // unjudged, and unjudged counts as a payload here:
+        // the caller refuses to rebuild over it either way.
+        // The same budget covers candidates whose
+        // validation scans a whole header (tar and the
+        // container forms with a field scan).
+        let mut arj_validations = 0u32;
+        let mut header_validations = 0u32;
         let mut i = 0usize;
         while i < buf.len() {
             let rest = &buf[i..];
@@ -31194,11 +31822,15 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             }
             if rest[0] == 0x60 && rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
                 let basic = u16::from_le_bytes([rest[2], rest[3]]) as usize;
-                if (30..=2600).contains(&basic)
-                    && rest.len() >= 8 + basic
-                    && crc32(&rest[4..4 + basic]) == u32le(rest, 4 + basic)
-                {
-                    return Some("ARJ");
+                if (30..=2600).contains(&basic) && rest.len() >= 8 + basic {
+                    arj_validations += 1;
+                    if arj_validations > 4096 {
+                        return Some("ARJ");
+                    }
+                    if crc32(&rest[4..4 + basic]) == u32le(rest, 4 + basic)
+                    {
+                        return Some("ARJ");
+                    }
                 }
             }
             if rest.len() >= 5
@@ -31229,6 +31861,12 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
                 || rest.starts_with(b"PK\x01\x02")
             {
                 return Some("ZIP");
+            }
+            if expensive_container_candidate(rest) {
+                header_validations += 1;
+                if header_validations > 4096 {
+                    return Some("container");
+                }
             }
             if let Some(label) = container_signature(rest) {
                 return Some(label);
@@ -31271,11 +31909,20 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             {
                 return Some("ISO/UDF");
             }
-            if rest.len() >= 512 && tar_header_plausible(&rest[..512]) {
-                // Ustar and pre-ustar alike: the header
-                // structure is the signature, so a tar layer
-                // with no magic still counts.
-                return Some("tar");
+            if rest.len() >= 512
+                && rest[0] != 0
+                && rest[500..512].iter().all(|b| *b == 0)
+            {
+                header_validations += 1;
+                if header_validations > 4096 {
+                    return Some("tar");
+                }
+                if tar_header_plausible(&rest[..512]) {
+                    // Ustar and pre-ustar alike: the header
+                    // structure is the signature, so a tar
+                    // layer with no magic still counts.
+                    return Some("tar");
+                }
             }
             if rest.len() >= 64
                 && (rest[0] == b'M'
@@ -31299,10 +31946,18 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
     let mut file = File::open(path).ok()?;
     let mut tail: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 1024 * 1024];
+    let mut scanned: u64 = 0;
     loop {
         let n = file.read(&mut chunk).ok()?;
         if n == 0 {
             return scan(&tail, true);
+        }
+        scanned += n as u64;
+        if scanned > 512 * 1024 * 1024 {
+            // Past the scan cap a payload behind a prefix
+            // was never judged; rebuilding over the file
+            // could destroy it.
+            return Some("oversized prefix");
         }
         let mut data = tail.clone();
         data.extend_from_slice(&chunk[..n]);
@@ -34562,14 +35217,43 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
 /// Inverse of fmt_unix_time ("YYYY-MM-DD HH:MM", UTC); 0 if unparsable.
 
 
-/// Prove a header-encrypted RAR5 archive is a single,
-/// unlocked archive by decrypting its headers with the
-/// supplied password into a sibling temp. Password presence
-/// alone proves nothing: a wrong password, a volume part,
-/// and a locked archive all refuse here, before any edit.
-/// Returns whether the decrypted archive carries a native
-/// recovery record.
-fn prove_header_encrypted_single(path: &Path, what: &str) -> io::Result<bool> {
+/// Prove a header-encrypted archive is a single, unlocked
+/// archive with the supplied password: RAR5 by decrypting
+/// its headers into a sibling temp, RAR4 by the encrypted
+/// header walk. Password presence alone proves nothing: a
+/// wrong password, a volume part, and a locked archive all
+/// refuse here, before any edit. Returns whether the
+/// archive carries a native recovery record, and the
+/// appended-byte count when the walk already measured it
+/// (so the caller does not pay for the same walk again).
+fn prove_header_encrypted_single(
+    path: &Path,
+    what: &str,
+) -> io::Result<(bool, Option<u64>)> {
+    if is_rar4_file(path) {
+        let file_len = fs::metadata(path)?.len();
+        let effective = trailer_layers(path)
+            .last()
+            .map_or(file_len, |layer| layer.orig_len());
+        let Some(proof) = hp_rar_payload_proof(path, 0, effective)
+        else {
+            return Err(bad(&format!(
+                "{what} cannot prove the header-encrypted archive is a single archive; refusing"
+            )));
+        };
+        if proof.main_volume || proof.more_volumes {
+            return Err(bad(&format!(
+                "{what} does not support volume sets; use recovery volumes (rv) for the set"
+            )));
+        }
+        if proof.locked {
+            return Err(bad(&format!(
+                "{} is locked (rustrar unlock to modify)",
+                path.display()
+            )));
+        }
+        return Ok((proof.native_rr, Some(effective - proof.end)));
+    }
     let (tmp, tmp_file) = sibling_temp_file(path)?;
     let tmp_id = stable_file_identity(&tmp);
     let proof = decrypt_rar5_headers(path, tmp_file).and_then(|_| {
@@ -34593,7 +35277,7 @@ fn prove_header_encrypted_single(path: &Path, what: &str) -> io::Result<bool> {
                 path.display()
             )));
         }
-        Ok(info.rr_percent.is_some())
+        Ok((info.rr_percent.is_some(), None))
     });
     // The temp holds decrypted headers: wipe, not unlink.
     let _ = wipe_staged_file_id(&tmp, tmp_id);
@@ -34683,7 +35367,7 @@ fn recovery_layers_to_remove(path: &Path) -> io::Result<Vec<RecoveryInfo>> {
         .collect())
 }
 
-/// rr0 on a header-encrypted RAR5 archive. A native record
+/// rr0 on a header-encrypted archive. A native record
 /// inside the encrypted headers cannot be edited in place,
 /// but the parity trailer outside them can be removed. With
 /// a password, the decrypt proof decides first, so a wrong
@@ -34702,7 +35386,14 @@ fn rr0_header_encrypted(path: &Path) -> io::Result<()> {
     let file_len = fs::metadata(path)?.len();
     let infos = recovery_layers_to_remove(path)?;
     if password().is_some() {
-        let native = prove_header_encrypted_single(path, "rr0")?;
+        let (native, trailing) =
+            prove_header_encrypted_single(path, "rr0")?;
+        if let Some(n) = trailing.filter(|n| *n > 0) {
+            return Err(bad(&format!(
+                "rr0 cannot modify {} in place: {n} bytes of data after the end of the archive would be lost; split the appended data off first",
+                path.display()
+            )));
+        }
         if let Some(info) = infos.last() {
             truncate_file_to(path, info.orig_len)?;
             if native {
@@ -37928,7 +38619,7 @@ fn rar5_scan_metadata(
         if f.seek(SeekFrom::Start(pos)).is_err() {
             break;
         }
-        // Header CRC (4) + size vint (<=10) + header (capped 1 MiB).
+        // Header CRC (4) + size vint (<=10) + header (capped 2 MiB).
         let mut prefix = [0u8; 14];
         let Ok(n) = f.read(&mut prefix) else { break };
         if n < 5 {
@@ -37936,7 +38627,7 @@ fn rar5_scan_metadata(
         }
         let mut p = 4usize;
         let Some(hsize) = read_vint(&prefix[..n], &mut p) else { break };
-        if hsize > 1024 * 1024 {
+        if hsize == 0 || hsize > 2 * 1024 * 1024 {
             break;
         }
         let header_start = pos + p as u64;
@@ -37948,6 +38639,11 @@ fn rar5_scan_metadata(
         if f.seek(SeekFrom::Start(header_start + have as u64)).is_err()
             || f.read_exact(&mut header[have..]).is_err()
         {
+            break;
+        }
+        let mut crc_input = prefix[4..p].to_vec();
+        crc_input.extend_from_slice(&header);
+        if crc32(&crc_input) != u32le(&prefix, 0) {
             break;
         }
         let mut hp = 0usize;
@@ -38076,7 +38772,7 @@ fn rar5_entry_times(path: &Path) -> HashMap<String, (i64, i64, i64)> {
         if f.seek(SeekFrom::Start(pos)).is_err() {
             break;
         }
-        // Header CRC (4) + size vint (<=10) + header (capped 1 MiB).
+        // Header CRC (4) + size vint (<=10) + header (capped 2 MiB).
         let mut prefix = [0u8; 14];
         let Ok(n) = f.read(&mut prefix) else { break };
         if n < 5 {
@@ -38084,7 +38780,7 @@ fn rar5_entry_times(path: &Path) -> HashMap<String, (i64, i64, i64)> {
         }
         let mut p = 4usize;
         let Some(hsize) = read_vint(&prefix[..n], &mut p) else { break };
-        if hsize > 1024 * 1024 {
+        if hsize == 0 || hsize > 2 * 1024 * 1024 {
             break;
         }
         let header_start = pos + p as u64;
@@ -38092,6 +38788,11 @@ fn rar5_entry_times(path: &Path) -> HashMap<String, (i64, i64, i64)> {
         if f.seek(SeekFrom::Start(header_start)).is_err()
             || f.read_exact(&mut header).is_err()
         {
+            break;
+        }
+        let mut crc_input = prefix[4..p].to_vec();
+        crc_input.extend_from_slice(&header);
+        if crc32(&crc_input) != u32le(&prefix, 0) {
             break;
         }
         let mut hp = 0usize;
@@ -38219,7 +38920,7 @@ fn rar5_headers_file(path: &Path) -> Vec<Rar5Header> {
         }
         let mut p = 4usize;
         let Some(hsize) = read_vint(&prefix[..n], &mut p) else { break };
-        if hsize > 1024 * 1024 {
+        if hsize == 0 || hsize > 2 * 1024 * 1024 {
             break;
         }
         let header_start = pos + p as u64;
@@ -38231,6 +38932,11 @@ fn rar5_headers_file(path: &Path) -> Vec<Rar5Header> {
         if f.seek(SeekFrom::Start(header_start)).is_err()
             || f.read_exact(&mut header).is_err()
         {
+            break;
+        }
+        let mut crc_input = prefix[4..p].to_vec();
+        crc_input.extend_from_slice(&header);
+        if crc32(&crc_input) != u32le(&prefix, 0) {
             break;
         }
         let mut hp = 0usize;
@@ -38418,6 +39124,11 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
     }
     let mut header = vec![0u8; hsize];
     read_exact_at(&mut src, 8 + p as u64, &mut header)?;
+    let mut crc_input = prefix[4..p].to_vec();
+    crc_input.extend_from_slice(&header);
+    if crc32(&crc_input) != u32le(&prefix, 0) {
+        return Err(bad("corrupt RAR5 encryption header (header CRC mismatch)"));
+    }
     let mut hp = 0usize;
     let htype = read_vint(&header, &mut hp).unwrap_or(0);
     let hflags = read_vint(&header, &mut hp).unwrap_or(0);
@@ -38494,6 +39205,9 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
         let mut cipher = vec![0u8; cipher_len as usize];
         read_exact_at(&mut src, pos + 16, &mut cipher)?;
         let plain = aes256_cbc_decrypt(&key, &iv, &cipher);
+        if plain[plain_len as usize..].iter().any(|b| *b != 0) {
+            return Err(bad("corrupt encrypted header (padding is not zero)"));
+        }
         let plain = &plain[..plain_len as usize];
         let stored_crc = u32::from_le_bytes(plain[..4].try_into().unwrap());
         if crc32(&plain[4..]) != stored_crc {
@@ -38501,18 +39215,26 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
         }
         let header = &plain[vp..];
         let mut hp = 0usize;
-        let htype = read_vint(header, &mut hp).unwrap_or(0);
-        let hflags = read_vint(header, &mut hp).unwrap_or(0);
+        let htype = read_vint(header, &mut hp)
+            .ok_or_else(|| bad("corrupt encrypted header"))?;
+        let hflags = read_vint(header, &mut hp)
+            .ok_or_else(|| bad("corrupt encrypted header"))?;
         let extra_size = if hflags & 0x0001 != 0 {
-            read_vint(header, &mut hp).unwrap_or(0) as usize
+            read_vint(header, &mut hp)
+                .ok_or_else(|| bad("corrupt encrypted header"))?
+                as usize
         } else {
             0
         };
         let data_size = if hflags & 0x0002 != 0 {
-            read_vint(header, &mut hp).unwrap_or(0)
+            read_vint(header, &mut hp)
+                .ok_or_else(|| bad("corrupt encrypted header"))?
         } else {
             0
         };
+        if extra_size > header.len().saturating_sub(hp) {
+            return Err(bad("corrupt encrypted header"));
+        }
         let data_off = pos + 16 + cipher_len;
         if data_off + data_size > file_len {
             return Err(bad("truncated header-encrypted archive"));
@@ -38753,14 +39475,72 @@ fn rar_is_locked_at(path: &Path, offset: u64) -> bool {
     let mut data = vec![0u8; 65536];
     let Ok(n) = f.read(&mut data) else { return false };
     data.truncate(n);
+    if data.starts_with(b"Rar!\x1a\x07\x00") {
+        // RAR4 main header: CRC16, type 0x73, flags (bit
+        // 0x0004 = locked, readable even when the later
+        // headers are encrypted), header size. The flag
+        // counts only when the header CRC matches.
+        if data.len() < 7 + 13 || data[7 + 2] != 0x73 {
+            return false;
+        }
+        let hsize =
+            u16::from_le_bytes([data[7 + 5], data[7 + 6]]) as usize;
+        if hsize < 13 {
+            return false;
+        }
+        // The main header can carry an embedded comment
+        // past the prefix read above.
+        let header: Vec<u8> = if 7 + hsize <= data.len() {
+            data[7..7 + hsize].to_vec()
+        } else {
+            let mut header = vec![0u8; hsize];
+            if read_exact_at(&mut f, offset + 7, &mut header).is_err() {
+                return false;
+            }
+            header
+        };
+        let stored = u16::from_le_bytes([header[0], header[1]]);
+        if (crc32(&header[2..]) & 0xffff) as u16 != stored {
+            return false;
+        }
+        let flags = u16::from_le_bytes([header[3], header[4]]);
+        return flags & 0x0004 != 0;
+    }
     if !data.starts_with(b"Rar!\x1a\x07\x01\x00") {
         return false;
     }
     // Main header: CRC(4), size vint, type vint, flags vint,
     // [extra size], [data size], archive flags vint (bit 0x10 = locked).
+    // The flag counts only when the header CRC matches.
     let mut p = 8 + 4;
-    if read_vint(&data, &mut p).is_none() {
+    let Some(hsize) = read_vint(&data, &mut p) else {
         return false;
+    };
+    if hsize == 0 || hsize > 2 * 1024 * 1024 {
+        return false;
+    }
+    let header_start = p;
+    if header_start + hsize as usize > data.len() {
+        let mut header = vec![0u8; hsize as usize];
+        if read_exact_at(&mut f, offset + header_start as u64, &mut header)
+            .is_err()
+        {
+            return false;
+        }
+        let mut crc_input = data[12..header_start].to_vec();
+        crc_input.extend_from_slice(&header);
+        if crc32(&crc_input) != u32le(&data, 8) {
+            return false;
+        }
+        data.truncate(header_start);
+        data.extend_from_slice(&header);
+    } else {
+        let mut crc_input = data[12..header_start].to_vec();
+        crc_input
+            .extend_from_slice(&data[header_start..header_start + hsize as usize]);
+        if crc32(&crc_input) != u32le(&data, 8) {
+            return false;
+        }
     }
     let (Some(htype), Some(hflags)) = (read_vint(&data, &mut p), read_vint(&data, &mut p)) else {
         return false;
@@ -39007,7 +39787,12 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     if offset > 0 {
         return Err(bad(&format!("{} is already an SFX archive", archive.display())));
     }
-    ensure_no_trailing_data(archive, "s conversion")?;
+    // Measure the trailing data once: proving the end of
+    // a header-encrypted archive runs the password work
+    // for every header, and the layer check below reuses
+    // this verdict instead of walking the headers again.
+    let trailing = trailing_data_len(archive);
+    ensure_no_trailing_data_inner(archive, "s conversion", true, Some(trailing))?;
     // A trailer covers the plain archive bytes: prepending a
     // stub would drop it (ZIP) or strand it at a stale offset
     // (RAR). A native RR/QO block inside the payload converts
@@ -39025,7 +39810,7 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     // proof an appended layer is indistinguishable from
     // payload bytes, so conversion refuses instead of
     // stranding it unseen.
-    if format == Format::Rar {
+    if format == Format::Rar && trailing != Some(0) {
         let file_len = fs::metadata(archive)?.len();
         match rar_payload_end(archive, 0, file_len) {
             Ok(Some(end)) if end != file_len => {
@@ -39042,11 +39827,9 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
                     ));
                 }
                 None => {
-                    return Err(bad_password(if is_rar4_file(archive) {
-                        "archive headers are encrypted (RAR4); converting it to SFX cannot prove no data is appended after the payload, so it is refused (convert the archive to RAR5 first)"
-                    } else {
-                        "archive headers are encrypted; converting it to SFX needs the password (-p<password>) to prove no data is appended after the payload"
-                    }));
+                    return Err(bad_password(
+                        "archive headers are encrypted; converting it to SFX needs the password (-p<password>) to prove no data is appended after the payload",
+                    ));
                 }
             },
             Err(e) => return Err(e),
@@ -39554,7 +40337,18 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
     let scan_start = executable_image_end(path)
         .filter(|end| *end <= offset)
         .unwrap_or(0);
-    if rar_offset_between(path, scan_start, offset).is_some() {
+    if offset - scan_start > 512 * 1024 * 1024 {
+        // A prefix this large cannot be judged in bounded
+        // work; stripping it unjudged could drop a layer
+        // anywhere inside it.
+        return Some("oversized prefix");
+    }
+    if rar_offset_between_checked(path, scan_start, offset)
+        != RarOffsetScan::None
+    {
+        // A validated RAR layer, or a candidate flood the
+        // scan could not finish judging: either way the
+        // prefix may hold an archive stripping would drop.
         return Some("RAR");
     }
     // A container archive at offset 0 whose stored entry is
@@ -39697,6 +40491,14 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
     let mut zip_overflow = false;
     let mut sevenz_overflow = false;
     let mut streams_overflow = false;
+    // ARJ candidates cost a CRC over up to 2600 bytes
+    // each; a prefix packed with forged candidates must
+    // not amplify the scan without bound. The same
+    // budget covers the other candidates whose
+    // validation scans a whole header (tar, LZH, and
+    // the container forms with a field scan).
+    let mut arj_validations = 0u32;
+    let mut header_validations = 0u32;
     let mut file = File::open(path).ok()?;
     file.seek(SeekFrom::Start(scan_start)).ok()?;
     let mut base: u64 = scan_start;
@@ -39753,12 +40555,16 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 }
             }
             if rest.len() >= 512
-                && rest[500] == 0
-                && rest[511] == 0
+                && rest[0] != 0
                 && rest[500..512].iter().all(|b| *b == 0)
-                && tar_header_plausible(&rest[..512])
             {
-                return Some("tar");
+                header_validations += 1;
+                if header_validations > 4096 {
+                    return Some("tar");
+                }
+                if tar_header_plausible(&rest[..512]) {
+                    return Some("tar");
+                }
             }
             if rest[0] == b'M' && rest.starts_with(b"MSCF") && rest.len() >= 36 {
                 // A cabinet extending past the payload is a
@@ -39781,11 +40587,21 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             }
             if rest.starts_with(&[0x60, 0xea]) && rest.len() >= 8 {
                 let basic = u16::from_le_bytes([rest[2], rest[3]]) as usize;
-                if (30..=2600).contains(&basic)
-                    && rest.len() >= 8 + basic
-                    && crc32(&rest[4..4 + basic]) == u32le(rest, 4 + basic)
-                {
-                    return Some("ARJ");
+                if (30..=2600).contains(&basic) && rest.len() >= 8 + basic {
+                    arj_validations += 1;
+                    if arj_validations > 4096 {
+                        return Some("ARJ");
+                    }
+                    if crc32(&rest[4..4 + basic]) == u32le(rest, 4 + basic)
+                    {
+                        return Some("ARJ");
+                    }
+                }
+            }
+            if expensive_container_candidate(rest) {
+                header_validations += 1;
+                if header_validations > 4096 {
+                    return Some("container");
                 }
             }
             if let Some(label) = container_signature(rest) {
@@ -39802,14 +40618,18 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 )
             {
                 let header_size = rest[0] as usize;
-                if header_size >= 22
-                    && rest.len() >= 2 + header_size
-                    && rest[2..2 + header_size]
+                if header_size >= 22 && rest.len() >= 2 + header_size {
+                    header_validations += 1;
+                    if header_validations > 4096 {
+                        return Some("LZH");
+                    }
+                    if rest[2..2 + header_size]
                         .iter()
                         .fold(0u8, |sum, b| sum.wrapping_add(*b))
                         == rest[1]
-                {
-                    return Some("LZH");
+                    {
+                        return Some("LZH");
+                    }
                 }
             }
             if rest[0] == b'C'
@@ -39997,7 +40817,17 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
     // it would strip the prefix and silently drop the
     // archive the candidate may be.
     zip_ends.sort_unstable();
+    // Copying each candidate prefix whole is the
+    // validation cost; a flood of candidates near the end
+    // of a large prefix must not multiply it without
+    // bound. A candidate past the copy budget is
+    // unjudged, and unjudged counts as a layer.
+    let mut zip_copied: u64 = 0;
     for end in zip_ends.iter().rev().take(8) {
+        zip_copied += *end;
+        if zip_copied > 256 * 1024 * 1024 {
+            return Some("ZIP");
+        }
         let Ok((tmp, tmp_file)) = unique_temp_file("rustrar-sfx-prefix", ".zip")
         else {
             return Some("ZIP");
@@ -40026,6 +40856,11 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
         return Some("ZIP");
     }
     // 7z layers: signature header and next header CRCs.
+    // The next header is CRC'd streaming under a total
+    // budget: allocating and reading a declared header of
+    // up to 512 MiB per candidate would let a handful of
+    // forged signature headers force gigabytes of work.
+    let mut sevenz_validated: u64 = 0;
     for at in &sevenz_at {
         let mut head = [0u8; 32];
         let Ok(mut f) = File::open(path) else { continue };
@@ -40050,15 +40885,28 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
         // read inside the file is a damaged layer, not
         // a signature literal.
         let limit = fs::metadata(path).map(|m| m.len()).unwrap_or(offset);
-        if next_size > 512 * 1024 * 1024
+        sevenz_validated = sevenz_validated.saturating_add(next_size);
+        if next_size > 64 * 1024 * 1024
+            || sevenz_validated > 128 * 1024 * 1024
             || header_at.checked_add(next_size).is_none_or(|end| end > limit)
         {
             return Some("7z");
         }
-        let mut next = vec![0u8; next_size as usize];
-        if read_exact_at(&mut f, header_at, &mut next).is_ok()
-            && crc32(&next) == next_crc
-        {
+        let mut state = 0xFFFF_FFFFu32;
+        let mut at_pos = header_at;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut readable = true;
+        while at_pos < header_at + next_size {
+            let want =
+                ((header_at + next_size - at_pos) as usize).min(buf.len());
+            if read_exact_at(&mut f, at_pos, &mut buf[..want]).is_err() {
+                readable = false;
+                break;
+            }
+            state = crc32_update(state, &buf[..want]);
+            at_pos += want as u64;
+        }
+        if readable && state ^ 0xFFFF_FFFF == next_crc {
             return Some("7z");
         }
     }
@@ -40083,7 +40931,12 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             || head.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
             || damaged_executable(head)
     };
-    for (at, kind) in &streams {
+    // Each stream candidate is judged by decoding up to
+    // 64 MiB of output; validating every collected
+    // candidate would multiply that by the collection
+    // cap. Candidates past the validation budget are
+    // unjudged, and unjudged counts as a layer.
+    for (at, kind) in streams.iter().take(8) {
         // A stream extending past the payload is a
         // container holding it, at any offset, not only
         // at offset 0.
@@ -40092,7 +40945,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             return Some(kind);
         }
     }
-    if streams_overflow {
+    if streams_overflow || streams.len() > 8 {
         return Some("stream");
     }
     None
@@ -43892,9 +44745,17 @@ mod tests {
         let mut hbytes = b"Rar!\x1a\x07\x00".to_vec();
         hbytes.extend_from_slice(&[0, 0, 0x73, 0x80, 0x00, 13, 0]);
         hbytes.extend_from_slice(&[0u8; 6]);
+        let main_crc = (crc32(&hbytes[7 + 2..]) & 0xffff) as u16;
+        hbytes[7..9].copy_from_slice(&main_crc.to_le_bytes());
         hbytes.extend_from_slice(&[0xa5u8; 64]);
         fs::write(&henc, &hbytes).unwrap();
         assert!(rar_check_complete(&henc).is_ok());
+        // A damaged main-header CRC is not complete, even
+        // though the encrypted headers behind it cannot be
+        // walked in the clear.
+        hbytes[7] ^= 0xff;
+        fs::write(&henc, &hbytes).unwrap();
+        assert!(rar_check_complete(&henc).is_err());
         let _ = fs::remove_dir_all(&hdir);
         assert_eq!(parse_dict_size("64").unwrap(), 64*1024*1024);
         assert!(parse_id_flags("n").is_ok());
@@ -48415,6 +49276,366 @@ mod tests {
         rr_cmd(&clean, 0).unwrap();
         assert_eq!(trailer_recovery_percent(&clean), None);
         set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hp_legacy_prefix_crc_and_candidate_floods() {
+        // A header-encrypted RAR4 archive built block by
+        // block: plain main header, salt + AES-128-CBC
+        // headers, stored entry data in the clear.
+        fn block(btype: u8, flags: u16, extra: &[u8]) -> Vec<u8> {
+            let head_size = 7 + extra.len();
+            let mut header = vec![0, 0, btype];
+            header.extend_from_slice(&flags.to_le_bytes());
+            header.extend_from_slice(&(head_size as u16).to_le_bytes());
+            header.extend_from_slice(extra);
+            let crc = (crc32(&header[2..]) & 0xffff) as u16;
+            header[0..2].copy_from_slice(&crc.to_le_bytes());
+            header
+        }
+        fn encrypt_header(pw: &str, salt: [u8; 8], header: &[u8]) -> Vec<u8> {
+            use aes::cipher::{BlockEncrypt, KeyInit};
+            let (key, iv) = rar4_decode::rar4_keys(pw, &salt);
+            let cipher = aes::Aes128::new_from_slice(&key).unwrap();
+            let mut prev = iv;
+            let mut out = salt.to_vec();
+            for chunk in header.chunks(16) {
+                let mut plain = [0u8; 16];
+                plain[..chunk.len()].copy_from_slice(chunk);
+                for i in 0..16 {
+                    plain[i] ^= prev[i];
+                }
+                let mut ga =
+                    aes::cipher::generic_array::GenericArray::clone_from_slice(
+                        &plain,
+                    );
+                cipher.encrypt_block(&mut ga);
+                prev = ga.into();
+                out.extend_from_slice(&prev);
+            }
+            out
+        }
+        fn rar4_hp(pw: &str, main_flags: u16, end_flags: u16) -> Vec<u8> {
+            let data = b"payload";
+            let mut extra = Vec::new();
+            extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            extra.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            extra.push(2);
+            extra.extend_from_slice(&crc32(data).to_le_bytes());
+            extra.extend_from_slice(&0u32.to_le_bytes());
+            extra.push(29);
+            extra.push(0x30);
+            extra.extend_from_slice(&10u16.to_le_bytes());
+            extra.extend_from_slice(&0u32.to_le_bytes());
+            extra.extend_from_slice(b"hidden.txt");
+            let file_header = block(0x74, 0x80c0, &extra);
+            let end = block(0x7b, end_flags, &[]);
+            let mut bytes = b"Rar!\x1a\x07\x00".to_vec();
+            bytes.extend_from_slice(&block(
+                0x73,
+                0x0080 | main_flags,
+                &[0u8; 6],
+            ));
+            bytes.extend_from_slice(&encrypt_header(pw, [9u8; 8], &file_header));
+            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(&encrypt_header(pw, [4u8; 8], &end));
+            bytes
+        }
+
+        let dir = unique_temp_dir("rustrar-hp-legacy").unwrap();
+        let hp_bytes = rar4_hp("pw", 0, 0);
+        let hp = dir.join("hp4.rar");
+        fs::write(&hp, &hp_bytes).unwrap();
+        // The end is proven with the password, and only
+        // with it; appended bytes are measured, not trusted.
+        set_password(Some("pw".to_string()));
+        assert_eq!(
+            hp_rar_payload_end(&hp, 0, hp_bytes.len() as u64),
+            Some(hp_bytes.len() as u64)
+        );
+        assert_eq!(trailing_data_len(&hp), Some(0));
+        let mut junked = hp_bytes.clone();
+        junked.extend_from_slice(b"second layer junk");
+        fs::write(&hp, &junked).unwrap();
+        assert_eq!(
+            hp_rar_payload_end(&hp, 0, junked.len() as u64),
+            Some(hp_bytes.len() as u64)
+        );
+        assert_eq!(trailing_data_len(&hp), Some(17));
+        set_password(Some("wrong".to_string()));
+        assert_eq!(hp_rar_payload_end(&hp, 0, junked.len() as u64), None);
+        assert_eq!(trailing_data_len(&hp), None);
+        set_password(None);
+
+        // Prefixed form: the payload end proof runs at the
+        // stub offset, Setup requires it, and junk after
+        // the end block refuses with the password supplied.
+        let stub = b"MZ stub padding padding padding......".to_vec();
+        let mut exe_bytes = stub.clone();
+        exe_bytes.extend_from_slice(&hp_bytes);
+        let exe = dir.join("hp4.exe");
+        fs::write(&exe, &exe_bytes).unwrap();
+        assert!(salvage_input_encrypted(&exe));
+        set_password(Some("pw".to_string()));
+        assert!(verify_sfx_payload_end_proven(
+            &exe,
+            exe_bytes.len() as u64
+        )
+        .unwrap());
+        assert!(ensure_sfx_setup_payload_proven(&exe).is_ok());
+        let mut exe_junk = exe_bytes.clone();
+        exe_junk.extend_from_slice(b"junk after end");
+        fs::write(&exe, &exe_junk).unwrap();
+        assert!(verify_sfx_payload_end(&exe, exe_junk.len() as u64).is_err());
+        assert!(ensure_sfx_setup_payload_proven(&exe).is_err());
+        fs::write(&exe, &exe_bytes).unwrap();
+        set_password(None);
+        assert!(!verify_sfx_payload_end_proven(
+            &exe,
+            exe_bytes.len() as u64
+        )
+        .unwrap());
+        assert!(ensure_sfx_setup_payload_proven(&exe).is_err());
+
+        // Trailer operations: a clear main volume flag does
+        // not prove single while the end flags are
+        // encrypted; the password proof decides.
+        fs::write(&hp, &hp_bytes).unwrap();
+        assert_eq!(
+            volume_state_for_trailer(&hp),
+            VolumeState::HeaderEncrypted
+        );
+        assert!(protect(&hp, 10).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), hp_bytes);
+        set_password(Some("pw".to_string()));
+        protect(&hp, 10).unwrap();
+        assert_eq!(trailer_recovery_percent(&hp), Some(10));
+        rr_cmd(&hp, 0).unwrap();
+        assert_eq!(fs::read(&hp).unwrap(), hp_bytes);
+        // Appended junk and a more-volumes end flag both
+        // refuse protect byte-identical.
+        fs::write(&hp, &junked).unwrap();
+        assert!(protect(&hp, 10).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), junked);
+        let vol_bytes = rar4_hp("pw", 0, 0x0001);
+        fs::write(&hp, &vol_bytes).unwrap();
+        assert!(protect(&hp, 10).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), vol_bytes);
+        // The RAR4 lock flag is readable beside the
+        // encrypted headers and blocks modification.
+        let locked_bytes = rar4_hp("pw", 0x0004, 0);
+        fs::write(&hp, &locked_bytes).unwrap();
+        assert!(rar_is_locked(&hp));
+        assert!(protect(&hp, 10).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), locked_bytes);
+        assert!(rr_cmd(&hp, 0).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), locked_bytes);
+        // A native recovery record declared in the main
+        // flag, appended junk, and SFX conversion over
+        // junk all refuse byte-identical.
+        let native_bytes = rar4_hp("pw", 0x0040, 0);
+        fs::write(&hp, &native_bytes).unwrap();
+        assert!(rr_cmd(&hp, 0).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), native_bytes);
+        fs::write(&hp, &junked).unwrap();
+        assert!(rr_cmd(&hp, 0).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), junked);
+        assert!(convert_to_sfx(&hp).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), junked);
+        assert!(!dir.join("hp.exe").exists());
+        // A main header carrying a large embedded comment
+        // is still the payload behind a prefix, lock flag
+        // and header encryption included.
+        let mut big_main = stub.clone();
+        big_main.extend_from_slice(b"Rar!\x1a\x07\x00");
+        big_main.extend_from_slice(&block(
+            0x73,
+            0x0080 | 0x0004,
+            &vec![0u8; 5000],
+        ));
+        big_main.extend_from_slice(&encrypt_header(
+            "pw",
+            [7u8; 8],
+            &block(0x7b, 0, &[]),
+        ));
+        let big_exe = dir.join("bigmain.exe");
+        fs::write(&big_exe, &big_main).unwrap();
+        assert_eq!(rar_offset(&big_exe), Some(stub.len() as u64));
+        assert!(rar_is_locked(&big_exe));
+        assert!(salvage_input_encrypted(&big_exe));
+        assert_eq!(
+            hp_rar_payload_end(
+                &big_exe,
+                stub.len() as u64,
+                big_main.len() as u64
+            ),
+            Some(big_main.len() as u64)
+        );
+        set_password(None);
+
+        // Prefixed RAR5 header encryption and prefixed
+        // plain-header data encryption both count for
+        // salvage: the rebuilt copy must stay encrypted.
+        let src = dir.join("secret.txt");
+        fs::write(&src, b"salvage secret").unwrap();
+        let input = vec![src.to_string_lossy().into_owned()];
+        set_password(Some("pw5".to_string()));
+        env::set_var("RUSTAR_HP", "1");
+        let hp5 = dir.join("hp5.rar");
+        create_archive(&hp5, &input).unwrap();
+        env::set_var("RUSTAR_HP", "0");
+        let enc5 = dir.join("enc5.rar");
+        create_archive(&enc5, &input).unwrap();
+        env::remove_var("RUSTAR_HP");
+        for arc in [&hp5, &enc5] {
+            let mut prefixed = stub.clone();
+            prefixed.extend_from_slice(&fs::read(arc).unwrap());
+            let sfx = dir.join("prefixed.exe");
+            fs::write(&sfx, &prefixed).unwrap();
+            assert!(salvage_input_encrypted(&sfx), "{}", arc.display());
+        }
+        // A damaged encryption-header CRC proves nothing:
+        // the payload-end proof, the completeness walk,
+        // and header decryption all refuse it.
+        let mut damaged = fs::read(&hp5).unwrap();
+        damaged[8] ^= 0xff;
+        fs::write(&hp5, &damaged).unwrap();
+        assert_eq!(
+            hp_rar_payload_end(&hp5, 0, damaged.len() as u64),
+            None
+        );
+        assert!(rar_check_complete(&hp5).is_err());
+        assert!(!rar5_service::service_info(&hp5).header_encrypted);
+        let (tmp, tmp_file) = sibling_temp_file(&hp5).unwrap();
+        assert!(decrypt_rar5_headers(&hp5, tmp_file).is_err());
+        let _ = fs::remove_file(&tmp);
+        set_password(None);
+
+        // Candidate floods: forged signatures with large
+        // declared headers spend the validation budget and
+        // the scan reports inconclusive instead of doing
+        // unbounded header reads and CRCs.
+        let mut flood = Vec::new();
+        let mut candidate = b"Rar!\x1a\x07\x01\x00".to_vec();
+        candidate.extend_from_slice(&[0u8; 4]);
+        candidate.extend_from_slice(&[0x80, 0x80, 0x10, 1]);
+        while flood.len() < 320 * 1024 {
+            flood.extend_from_slice(&candidate);
+        }
+        let flood_path = dir.join("flood.bin");
+        fs::write(&flood_path, &flood).unwrap();
+        assert_eq!(
+            rar_offset_between_checked(&flood_path, 0, u64::MAX),
+            RarOffsetScan::Inconclusive
+        );
+        assert_eq!(sfx_offset_of(&flood_path), u64::MAX);
+        assert_eq!(
+            prefix_archive_layer(&flood_path, flood.len() as u64),
+            Some("RAR")
+        );
+        // The legacy form floods the same way.
+        let mut flood4 = Vec::new();
+        let mut candidate4 = b"Rar!\x1a\x07\x00".to_vec();
+        candidate4.extend_from_slice(&[0, 0, 0x73, 0, 0, 0x00, 0x10]);
+        while flood4.len() < 128 * 1024 {
+            flood4.extend_from_slice(&candidate4);
+        }
+        fs::write(&flood_path, &flood4).unwrap();
+        assert_eq!(
+            rar_offset_between_checked(&flood_path, 0, u64::MAX),
+            RarOffsetScan::Inconclusive
+        );
+        // ARJ candidate flood inside a prefix, and in the
+        // embedded-signature scan.
+        let mut arj_flood = Vec::new();
+        while arj_flood.len() < 24 * 1024 {
+            arj_flood.extend_from_slice(&[0x60, 0xea, 0x28, 0x0a]);
+        }
+        fs::write(&flood_path, &arj_flood).unwrap();
+        assert_eq!(
+            prefix_archive_layer(&flood_path, arj_flood.len() as u64),
+            Some("ARJ")
+        );
+        assert_eq!(embedded_archive_signature(&flood_path), Some("ARJ"));
+        // Stream candidate flood: candidates past the
+        // validation budget are unjudged, hence a layer.
+        let mut stream_flood = Vec::new();
+        while stream_flood.len() < 16 * 32 {
+            stream_flood.extend_from_slice(&[0x1f, 0x8b, 8]);
+            stream_flood.extend_from_slice(&[0u8; 13]);
+        }
+        fs::write(&flood_path, &stream_flood).unwrap();
+        assert_eq!(
+            prefix_archive_layer(&flood_path, stream_flood.len() as u64),
+            Some("stream")
+        );
+        // A 7z signature header declaring a huge next
+        // header is a layer verdict without allocating or
+        // reading the declared header.
+        let mut seven = vec![0u8; 64];
+        seven[..6].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
+        seven[20..28]
+            .copy_from_slice(&(100u64 * 1024 * 1024).to_le_bytes());
+        let sig_crc = crc32(&seven[12..32]);
+        seven[8..12].copy_from_slice(&sig_crc.to_le_bytes());
+        fs::write(&flood_path, &seven).unwrap();
+        assert_eq!(prefix_archive_layer(&flood_path, 64), Some("7z"));
+        // A second candidate declaring the largest
+        // possible next header must not overflow the
+        // validation budget arithmetic.
+        let mut seven2 = vec![0u8; 128];
+        seven2[..6].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
+        seven2[20..28].copy_from_slice(&16u64.to_le_bytes());
+        let sig_crc = crc32(&seven2[12..32]);
+        seven2[8..12].copy_from_slice(&sig_crc.to_le_bytes());
+        seven2[64..70].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
+        seven2[64 + 20..64 + 28]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+        let sig_crc = crc32(&seven2[64 + 12..64 + 32]);
+        seven2[64 + 8..64 + 12].copy_from_slice(&sig_crc.to_le_bytes());
+        fs::write(&flood_path, &seven2).unwrap();
+        assert_eq!(prefix_archive_layer(&flood_path, 128), Some("7z"));
+        // LZH candidate flood: each candidate costs a
+        // header checksum fold, so the budget verdict
+        // replaces unbounded folds.
+        let mut lzh_flood = Vec::new();
+        while lzh_flood.len() < 128 * 1024 {
+            lzh_flood.extend_from_slice(&[
+                255, 0, b'-', b'l', b'h', b'0', b'-', 0, 0, 0, 0, 0, 0, 0,
+                0, 0,
+            ]);
+        }
+        fs::write(&flood_path, &lzh_flood).unwrap();
+        assert_eq!(
+            prefix_archive_layer(&flood_path, lzh_flood.len() as u64),
+            Some("LZH")
+        );
+        // A plain tar whose entry data holds a RAR
+        // candidate flood is still plain: the tar stream
+        // walks to the file end, so the inconclusive RAR
+        // scan does not turn it into an SFX.
+        let mut tar = vec![0u8; 512];
+        tar[..9].copy_from_slice(b"flood.txt");
+        tar[124..136].copy_from_slice(
+            format!("{:011o}\0", flood.len()).as_bytes(),
+        );
+        tar[156] = b'0';
+        tar[257..263].copy_from_slice(b"ustar\0");
+        for b in &mut tar[148..156] {
+            *b = b' ';
+        }
+        let sum: u32 = tar.iter().map(|b| *b as u32).sum();
+        tar[148..156]
+            .copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        tar.extend_from_slice(&flood);
+        while tar.len() % 512 != 0 {
+            tar.push(0);
+        }
+        tar.extend_from_slice(&[0u8; 1024]);
+        let tar_path = dir.join("flood.tar");
+        fs::write(&tar_path, &tar).unwrap();
+        assert_eq!(sfx_offset_of(&tar_path), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

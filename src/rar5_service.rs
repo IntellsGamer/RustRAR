@@ -919,16 +919,33 @@ pub fn service_info(path: &Path) -> ServiceInfo {
                     let mut prefix = [0u8; 14];
                     if let Ok(n) = f.read(&mut prefix) {
                         let mut p = 4usize;
-                        if vint(&prefix[..n], &mut p).is_some() {
-                            // Header data follows the size vint; the
-                            // type is its first vint. Re-read it.
-                            let mut head = [0u8; 16];
-                            if f.seek(SeekFrom::Start(8 + p as u64)).is_ok()
-                                && f.read(&mut head).is_ok()
-                            {
-                                let mut hp = 0usize;
-                                if vint(&head, &mut hp) == Some(4) {
-                                    info.header_encrypted = true;
+                        if let Some(hsize) = vint(&prefix[..n], &mut p) {
+                            // The encryption header is a fixed
+                            // small record and carries its own
+                            // CRC: a forged type byte behind a
+                            // damaged CRC is not header
+                            // encryption the decoder would accept.
+                            if hsize > 0 && hsize <= 1024 {
+                                let mut header = vec![0u8; hsize as usize];
+                                if read_exact_at(
+                                    &mut f,
+                                    8 + p as u64,
+                                    &mut header,
+                                )
+                                .is_ok()
+                                {
+                                    let mut crc_input =
+                                        prefix[4..p].to_vec();
+                                    crc_input.extend_from_slice(&header);
+                                    let mut hp = 0usize;
+                                    if crc32(&crc_input)
+                                        == u32::from_le_bytes(
+                                            prefix[..4].try_into().unwrap(),
+                                        )
+                                        && vint(&header, &mut hp) == Some(4)
+                                    {
+                                        info.header_encrypted = true;
+                                    }
                                 }
                             }
                         }

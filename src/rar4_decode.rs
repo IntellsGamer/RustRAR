@@ -418,7 +418,7 @@ fn parse_ext_time(d: &[u8], ftime_dos: u32) -> io::Result<(Option<u32>, usize)> 
 /// Verified against original-created enc/henc fixtures
 /// (all 208 henc blocks decrypt, file
 /// plaintext identical across both fixtures).
-fn rar4_keys(password: &str, salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
+pub(crate) fn rar4_keys(password: &str, salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
     use sha1::{Digest, Sha1};
     let mut raw: Vec<u8> = Vec::with_capacity(password.len() * 2 + 8);
     for unit in password.encode_utf16() {
@@ -457,6 +457,19 @@ fn decrypt_cbc_block(cipher: &aes::Aes128, prev: &mut [u8; 16], block: &mut [u8;
         block[i] = ga[i] ^ prev[i];
     }
     *prev = cipher_block;
+}
+
+/// Decrypt whole AES-128-CBC blocks (a header ciphertext).
+pub(crate) fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let cipher = aes128_cipher(key);
+    let mut prev = *iv;
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks_exact(16) {
+        let mut block: [u8; 16] = chunk.try_into().unwrap();
+        decrypt_cbc_block(&cipher, &mut prev, &mut block);
+        out.extend_from_slice(&block);
+    }
+    out
 }
 
 /// Streaming AES-128-CBC decryptor over a bounded

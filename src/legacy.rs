@@ -2320,16 +2320,29 @@ fn arj_offset(path: &Path) -> Option<u64> {
     let mut data = vec![0u8; 1 << 20];
     let n = file.read(&mut data).ok()?;
     data.truncate(n);
+    // Candidate validation budget: each candidate costs a
+    // CRC over up to 2600 bytes, so a prefix packed with
+    // forged candidates would otherwise amplify this
+    // 1 MiB scan into far more work than the scan itself.
+    // Past the budget the search fails closed (no offset)
+    // rather than judging candidates without bound.
+    let mut validations = 0u32;
     let mut i = 0;
     while i + 4 <= data.len() {
         if data[i] == 0x60 && data[i + 1] == 0xea {
             let basic_size = u16le(&data[i + 2..i + 4]) as usize;
             if (30..=2600).contains(&basic_size)
                 && i + 4 + basic_size + 4 <= data.len()
-                && crc32(&data[i + 4..i + 4 + basic_size])
-                    == u32le(&data[i + 4 + basic_size..i + 8 + basic_size])
             {
-                return Some(i as u64);
+                validations += 1;
+                if validations > 4096 {
+                    return None;
+                }
+                if crc32(&data[i + 4..i + 4 + basic_size])
+                    == u32le(&data[i + 4 + basic_size..i + 8 + basic_size])
+                {
+                    return Some(i as u64);
+                }
             }
         }
         i += 1;
@@ -5872,6 +5885,17 @@ mod tests {
         sfx.extend_from_slice(&arj);
         let sfx_path = temp_file("sfx.arj", &sfx);
         assert_eq!(list(&sfx_path, Kind::Arj).unwrap().len(), 3);
+        // A prefix packed with forged ARJ candidates spends
+        // the validation budget and fails closed instead of
+        // CRC-ing every candidate in the scan window.
+        let mut flood = Vec::new();
+        while flood.len() < 24 * 1024 {
+            flood.extend_from_slice(&[0x60, 0xea, 0x28, 0x0a]);
+        }
+        flood.extend_from_slice(&arj);
+        let flood_path = temp_file("flood.arj", &flood);
+        assert_eq!(arj_offset(&flood_path), None);
+        assert!(list(&flood_path, Kind::Arj).is_err());
     }
 
     /// ARJ methods 1-4 block: 510 c-symbols of 9 bits, 17
