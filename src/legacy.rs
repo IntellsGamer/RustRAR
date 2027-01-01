@@ -934,19 +934,307 @@ fn is_iso(path: &Path) -> bool {
         && &buf[1..6] == b"CD001"
 }
 
+/// True when the archive parses whole. Salvage uses
+/// this to tell a plain legacy archive from a damaged
+/// one whose encryption state cannot be proven.
+pub fn parses(path: &Path, kind: Kind) -> bool {
+    parse(path, kind).is_ok()
+}
+
 /// True when a legacy archive carries password-garbled
 /// entries. Only ARJ has such a form among the legacy
-/// containers; other kinds report false.
+/// containers; other kinds report false. The header walk
+/// tolerates damage: a header whose CRC no longer matches
+/// still carries its garble flag in plain sight, and a
+/// walk that breaks on a damaged header must not report
+/// the archive as plain when an earlier or later header
+/// says otherwise. Salvage relies on this to keep a
+/// rebuilt copy encrypted.
 pub fn has_encrypted_entries(path: &Path, kind: Kind) -> bool {
     if kind != Kind::Arj {
         return false;
     }
-    parse(path, kind).is_ok_and(|entries| {
+    if parse(path, kind).is_ok_and(|entries| {
         entries.iter().any(|entry| match &entry.data {
             DataRef::Arj { pieces, .. } => pieces.iter().any(|piece| piece.garbled),
             _ => false,
         })
-    })
+    }) {
+        return true;
+    }
+    // Tolerant walk over this file's headers alone (a
+    // volume set is judged by the part in hand; the
+    // strict parse above already covered a whole set).
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let Some(mut pos) = arj_offset(path) else {
+        return false;
+    };
+    loop {
+        let mut magic = [0u8; 4];
+        if read_at(&mut file, pos, &mut magic).is_err()
+            || magic[0] != 0x60
+            || magic[1] != 0xea
+        {
+            return false;
+        }
+        let basic_size = u16le(&magic[2..4]) as u64;
+        if basic_size == 0 {
+            return false; // end marker
+        }
+        if basic_size < 30 || pos + 4 + basic_size + 4 > file_len {
+            return false;
+        }
+        let mut basic = vec![0u8; basic_size as usize];
+        if read_at(&mut file, pos + 4, &mut basic).is_err() {
+            return false;
+        }
+        let flags = basic[4];
+        // The main header (file type 2) carries volume
+        // flags in the same byte; only entry headers
+        // carry the garble flag. A later volume part
+        // starts with an entry header, not a main header.
+        let garbled = basic[6] != 2 && flags & 0x01 != 0;
+        let comp_size = u32le(&basic[12..16]) as u64;
+        let mut data_pos = pos + 4 + basic_size + 4;
+        // Extended headers: size, data, CRC; zero ends.
+        loop {
+            let mut ext = [0u8; 2];
+            if read_at(&mut file, data_pos, &mut ext).is_err() {
+                return garbled;
+            }
+            let ext_size = u16le(&ext) as u64;
+            data_pos += 2;
+            if ext_size == 0 {
+                break;
+            }
+            data_pos += ext_size + 4;
+            if data_pos > file_len {
+                return garbled;
+            }
+        }
+        if garbled {
+            return true;
+        }
+        let next = data_pos + comp_size;
+        if next <= pos || next > file_len {
+            return false;
+        }
+        pos = next;
+    }
+}
+
+/// The offset where the archive itself ends inside the
+/// file, when the format can prove it: the declared
+/// cabinet size, the ARJ end marker, the LZH terminator,
+/// the last UUE terminator line, the ISO volume space.
+/// None when the end cannot be proven (a damaged header
+/// walk, a UDF image whose described structures do not
+/// bound the file, a .Z stream, which carries no
+/// terminator or checksum that could separate appended
+/// bytes from more stream). Bytes past a proven end are
+/// appended data a rewrite would drop.
+pub fn archive_end(path: &Path, kind: Kind) -> Option<u64> {
+    match kind {
+        Kind::Cab => {
+            let one = cab_parse_one(path).ok()?;
+            (one.declared_size >= 36).then_some(one.declared_size)
+        }
+        Kind::Arj => arj_parse_one(path).ok().map(|one| one.end),
+        Kind::Lzh => lzh_parse_with_end(path).ok().map(|(_, end)| end),
+        Kind::Uue => uue_parse_with_end(path).ok().map(|(_, end, _)| end),
+        Kind::Z => None,
+        Kind::Iso => iso_archive_end(path),
+        Kind::Udf => udf_archive_end(path),
+    }
+}
+
+/// True when the file is exactly one plain legacy
+/// archive: it parses, its proven end is the file end,
+/// and nothing wraps or precedes it (no stub in front of
+/// an ARJ payload, no mail text around a UUE entry, no
+/// cabinet/volume neighbours it belongs to, no alternate
+/// directory tree a rebuild would omit). Anything else
+/// is data a whole-file replacement would destroy
+/// beyond the entries it carries over.
+pub fn plain_archive(path: &Path, kind: Kind) -> bool {
+    let Ok(file_len) = std::fs::metadata(path).map(|m| m.len()) else {
+        return false;
+    };
+    if archive_end(path, kind) != Some(file_len) {
+        return false;
+    }
+    match kind {
+        Kind::Cab => {
+            parse(path, kind).is_ok()
+                && cab_parse_one(path)
+                    .is_ok_and(|one| one.prev.is_none() && one.next.is_none())
+        }
+        Kind::Arj => {
+            parse(path, kind).is_ok()
+                && arj_parse_one(path).is_ok_and(|one| {
+                    one.offset == 0
+                        && !one.main_volume
+                        && one
+                            .entries
+                            .iter()
+                            .all(|(_, flags)| flags & 0x0c == 0)
+                })
+        }
+        Kind::Lzh => lzh_parse(path).is_ok(),
+        Kind::Uue => uue_parse_with_end(path)
+            .is_ok_and(|(_, end, tiled)| tiled && end == file_len),
+        Kind::Z => false,
+        Kind::Iso | Kind::Udf => {
+            parse(path, kind).is_ok() && alternate_tree(path, kind).is_none()
+        }
+    }
+}
+
+/// ISO volume space: the primary (or Joliet) descriptor
+/// declares the image size in logical blocks. Both
+/// endian forms of each field must agree, so a forged
+/// descriptor does not bound the file by a number only
+/// one reader would see.
+fn iso_archive_end(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut end: Option<u64> = None;
+    for sector in 16..64u64 {
+        let mut desc = [0u8; 2048];
+        if read_at(&mut file, sector * 2048, &mut desc).is_err() {
+            break;
+        }
+        if &desc[1..6] != b"CD001" || desc[6] != 1 {
+            break;
+        }
+        if matches!(desc[0], 1 | 2) {
+            let space_le = u32le(&desc[80..84]) as u64;
+            let space_be =
+                u32::from_be_bytes(desc[84..88].try_into().ok()?) as u64;
+            let block_le = u16le(&desc[128..130]) as u64;
+            let block_be =
+                u16::from_be_bytes(desc[130..132].try_into().ok()?) as u64;
+            if space_le == 0
+                || space_le != space_be
+                || block_le == 0
+                || block_le != block_be
+                || !block_le.is_power_of_two()
+            {
+                return None;
+            }
+            let candidate = space_le.checked_mul(block_le)?;
+            // Descriptors of one image agree on its size;
+            // a disagreement is a forged or hybrid image
+            // whose end no single descriptor proves.
+            match end {
+                Some(prev) if prev != candidate => return None,
+                _ => end = Some(candidate),
+            }
+        }
+        if desc[0] == 255 {
+            break;
+        }
+    }
+    end
+}
+
+/// UDF image end: the furthest described structure (a
+/// partition, the volume descriptor sequence, the anchor
+/// at sector 256) bounds the image only when an anchor
+/// also sits where a complete image puts one, at the
+/// last sector or 256 sectors before it. Appended bytes
+/// move that anchor off the end, and then no described
+/// structure proves where the image stops.
+fn udf_archive_end(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 || file_len % 2048 != 0 {
+        return None;
+    }
+    let sectors = file_len / 2048;
+    let anchor_at = |file: &mut File, sector: u64| -> bool {
+        let mut desc = vec![0u8; 2048];
+        read_at(file, sector * 2048, &mut desc).is_ok()
+            && udf_tag(&desc) == 2
+            && udf_tag_checksum_ok(&desc)
+    };
+    if !anchor_at(&mut file, 256) {
+        return None;
+    }
+    if !anchor_at(&mut file, sectors - 1)
+        && !(sectors > 256 && anchor_at(&mut file, sectors - 256))
+    {
+        return None;
+    }
+    // The volume descriptor sequence the anchor names,
+    // and the partitions it describes, must fit inside
+    // the file; the file end itself is the image end
+    // the trailing anchor just proved.
+    let mut anchor = vec![0u8; 2048];
+    read_at(&mut file, 256 * 2048, &mut anchor).ok()?;
+    let vds_len = u32le(&anchor[16..20]) as u64;
+    let vds_loc = u32le(&anchor[20..24]) as u64;
+    if vds_len == 0 || vds_loc == 0 {
+        return None;
+    }
+    let vds_blocks = vds_len.div_ceil(2048);
+    if vds_loc.checked_add(vds_blocks)? > sectors {
+        return None;
+    }
+    Some(file_len)
+}
+
+/// Descriptor tag checksum: the sum of the first 16
+/// bytes with the checksum byte itself counted as zero.
+fn udf_tag_checksum_ok(desc: &[u8]) -> bool {
+    desc.len() >= 16
+        && desc[..16]
+            .iter()
+            .enumerate()
+            .fold(0u8, |sum, (i, b)| {
+                sum.wrapping_add(if i == 4 { 0 } else { *b })
+            })
+            == desc[4]
+}
+
+/// True when the byte range holds a complete .Z stream:
+/// it decodes without error to the end of the range.
+/// Used to judge a stream layer in front of another
+/// payload, where the range is the prefix the stream
+/// would be stripped with.
+pub fn z_stream_decodes(path: &Path, start: u64, end: u64) -> bool {
+    if end <= start + 3 {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let Ok(mut decoder) = ZDecoder::new(file.take(end - start)) else {
+        return false;
+    };
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                total += n as u64;
+                if total > 512 * 1024 * 1024 {
+                    // A stream that decodes this far is a
+                    // layer whatever follows it.
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Name of an alternate directory tree an image carries
@@ -1394,6 +1682,9 @@ struct CabOne {
     data_reserve: usize,
     prev: Option<String>,
     next: Option<String>,
+    /// Declared cabinet size (cbCabinet): the archive end
+    /// inside this file, whatever follows it.
+    declared_size: u64,
 }
 
 fn cab_checksum(data: &[u8], mut seed: u32) -> u32 {
@@ -1513,6 +1804,7 @@ fn cab_parse_one(path: &Path) -> io::Result<CabOne> {
         data_reserve,
         prev,
         next,
+        declared_size: u32le(&header[8..12]) as u64,
     })
 }
 
@@ -2427,22 +2719,30 @@ struct ArjOne {
     /// previous volume).
     entries: Vec<(Parsed, u8)>,
     main_volume: bool,
+    /// Offset of the first header (nonzero behind a stub)
+    /// and the archive end: just past the end marker, or
+    /// the file end when the marker is missing.
+    offset: u64,
+    end: u64,
 }
 
 fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let mut pos = arj_offset(path)
+    let offset = arj_offset(path)
         .ok_or_else(|| corrupt(Kind::Arj, "no ARJ header found"))?;
+    let mut pos = offset;
     let mut entries = Vec::new();
     let mut first = true;
     let mut main_volume = false;
+    let mut end = file_len;
     loop {
         let mut magic = [0u8; 4];
         if read_at(&mut file, pos, &mut magic).is_err() {
             if first {
                 return Err(corrupt(Kind::Arj, "truncated header"));
             }
+            end = pos;
             break; // EOF where the end marker should be: tolerated
         }
         if magic[0] != 0x60 || magic[1] != 0xea {
@@ -2450,6 +2750,7 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
         }
         let basic_size = u16le(&magic[2..4]) as usize;
         if basic_size == 0 {
+            end = pos + 4;
             break; // end marker
         }
         if basic_size < 30 || pos + 4 + basic_size as u64 + 4 > file_len {
@@ -2537,7 +2838,7 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
         }
         pos = data_pos + comp_size;
     }
-    Ok(ArjOne { entries, main_volume })
+    Ok(ArjOne { entries, main_volume, offset, end })
 }
 
 /// Volume file name for index `n` of a set whose first volume
@@ -2893,17 +3194,28 @@ fn arj_method4_decode(
 // ---- LZH ----
 
 fn lzh_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    Ok(lzh_parse_with_end(path)?.0)
+}
+
+/// Entries plus the archive end: just past the zero
+/// terminator when one is present, else the end of the
+/// last entry. Bytes after that are not part of the
+/// archive, however the entry walk tolerated them.
+fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64)> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut pos = 0u64;
     let mut entries = Vec::new();
+    let mut end = file_len;
     loop {
         if pos >= file_len {
+            end = pos;
             break;
         }
         let mut first = [0u8; 1];
         read_at(&mut file, pos, &mut first)?;
         if first[0] == 0 {
+            end = pos + 1;
             break; // archive terminator
         }
         if pos + 24 > file_len {
@@ -3044,7 +3356,7 @@ fn lzh_parse(path: &Path) -> io::Result<Vec<Parsed>> {
     if entries.is_empty() {
         return Err(corrupt(Kind::Lzh, "no entries found"));
     }
-    Ok(entries)
+    Ok((entries, end))
 }
 
 /// Parse an extended-header chain. Returns (total bytes consumed
@@ -3986,6 +4298,16 @@ fn uue_line_count(line: &[u8]) -> io::Result<usize> {
 }
 
 fn uue_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    Ok(uue_parse_with_end(path)?.0)
+}
+
+/// Entries, the archive end (just past the last
+/// terminator line), and whether the entries tile the
+/// whole file with no mail text before, between, or
+/// after them. A mail-wrapped entry lists and extracts
+/// the same, but it is not a plain archive file a
+/// rewrite may replace whole.
+fn uue_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
     // Streamed line by line: the file around an entry is
     // mail text of any size, and loading it whole (once
     // per entry, in the copy path) made listing a large
@@ -3994,12 +4316,20 @@ fn uue_parse(path: &Path) -> io::Result<Vec<Parsed>> {
     let mut entries = Vec::new();
     let mut pos: u64 = 0;
     let mut raw: Vec<u8> = Vec::new();
+    let mut archive_end: u64 = 0;
+    let mut tiled = true;
     while let Some(line_len) = uue_next_line(&mut reader, &mut raw)? {
+        let line_start = pos;
         pos += line_len;
         let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
         let Some((mode, name, base64)) = uue_parse_begin(line) else {
+            // Any line outside an entry is wrapper text.
+            tiled = false;
             continue;
         };
+        if line_start != archive_end {
+            tiled = false;
+        }
         let data_start = pos;
         // Find the terminator line and measure decoded size.
         let mut size = 0u64;
@@ -4072,11 +4402,15 @@ fn uue_parse(path: &Path) -> io::Result<Vec<Parsed>> {
                 base64,
             },
         });
+        archive_end = pos;
     }
     if entries.is_empty() {
         return Err(corrupt(Kind::Uue, "no begin line found"));
     }
-    Ok(entries)
+    if archive_end != pos {
+        tiled = false;
+    }
+    Ok((entries, archive_end, tiled))
 }
 
 fn uue_copy(
@@ -7549,5 +7883,77 @@ mod tests {
             .copy_from_slice(&2u32.to_le_bytes());
         let path = temp_file("short.udf", &image);
         assert!(list(&path, Kind::Udf).is_err());
+    }
+
+    #[test]
+    fn archive_end_and_plain_archive_measure_appended_data() {
+        // CAB: the declared cabinet size is the end.
+        let cab = build_cab(
+            &[(0, vec![cab_block(b"cab payload", 11)])],
+            &[("a.txt", 11, 0, 0)],
+        );
+        let path = temp_file("plain.cab", &cab);
+        assert_eq!(archive_end(&path, Kind::Cab), Some(cab.len() as u64));
+        assert!(plain_archive(&path, Kind::Cab));
+        let appended = [cab.clone(), b"APPENDED-MARKER".to_vec()].concat();
+        let path = temp_file("appended.cab", &appended);
+        assert_eq!(archive_end(&path, Kind::Cab), Some(cab.len() as u64));
+        assert!(!plain_archive(&path, Kind::Cab));
+
+        // ISO: the declared volume space is the end; a
+        // Joliet tree beside the primary is not plain.
+        let root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+            iso_record(b"A.TXT;1", 21, 5, 0, &[]),
+        ]);
+        let mut desc = iso_descriptor(1, 20, false);
+        desc[80..84].copy_from_slice(&22u32.to_le_bytes());
+        desc[84..88].copy_from_slice(&22u32.to_be_bytes());
+        let image = iso_image(&[
+            (16, desc),
+            (17, iso_descriptor(255, 0, false)),
+            (20, root),
+            (21, b"hello".to_vec()),
+        ]);
+        let path = temp_file("plain.iso", &image);
+        assert_eq!(
+            archive_end(&path, Kind::Iso),
+            Some(image.len() as u64)
+        );
+        assert!(plain_archive(&path, Kind::Iso));
+        let appended =
+            [image.clone(), b"APPENDED-MARKER".to_vec()].concat();
+        let path = temp_file("appended.iso", &appended);
+        assert_eq!(
+            archive_end(&path, Kind::Iso),
+            Some(image.len() as u64)
+        );
+        assert!(!plain_archive(&path, Kind::Iso));
+
+        // UDF: the trailing anchor proves the end;
+        // appended bytes move it and the end is unproven.
+        let image = udf_image(false);
+        let path = temp_file("plain.udf", &image);
+        assert_eq!(
+            archive_end(&path, Kind::Udf),
+            Some(image.len() as u64)
+        );
+        assert!(plain_archive(&path, Kind::Udf));
+        let appended =
+            [image.clone(), b"APPENDED-MARKER".to_vec()].concat();
+        let path = temp_file("appended.udf", &appended);
+        assert_eq!(archive_end(&path, Kind::Udf), None);
+        assert!(!plain_archive(&path, Kind::Udf));
+
+        // A .Z stream carries no terminator or checksum,
+        // so its end is unprovable and it is never plain;
+        // the stream itself still decodes as a layer.
+        let z = z_encode(b"hello z", 16, true, None);
+        let path = temp_file("plain.Z", &z);
+        assert_eq!(archive_end(&path, Kind::Z), None);
+        assert!(!plain_archive(&path, Kind::Z));
+        assert!(z_stream_decodes(&path, 0, z.len() as u64));
+        assert!(!z_stream_decodes(&path, 0, 4));
     }
 }

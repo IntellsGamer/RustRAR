@@ -632,6 +632,15 @@ pub struct ServiceInfo {
     /// first and readers that take the last.
     pub cmt_count: usize,
     pub blake_entries: usize,
+    /// The header walk broke before the end block (a
+    /// damaged or truncated header): the counts above are
+    /// what the walk could still see, and service state
+    /// past the damage is unknown. A mutation must not
+    /// read this as cleanly absent service state.
+    pub damaged: bool,
+    /// Service block names the walk could see, including
+    /// names this build does not regenerate.
+    pub service_names: Vec<String>,
 }
 
 pub struct Scan {
@@ -857,6 +866,11 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
                 break;
             }
             2 | 3 => {
+                if block.htype == 3 {
+                    if let Some(name) = &block.name {
+                        info.service_names.push(name.clone());
+                    }
+                }
                 if block.htype == 3 && block.name.as_deref() == Some("QO") {
                     info.qo_count += 1;
                     qo_starts.push(block.start);
@@ -923,6 +937,193 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
     Ok(Scan { blocks, main, end, trailing_start: pos, info })
 }
 
+/// Tolerant service walk for a damaged archive: headers
+/// whose CRC no longer matches still carry their type,
+/// name, and locator fields in plain sight, and the walk
+/// continues past them while the sizes stay plausible.
+/// The result is marked damaged, with the hybrid verdicts
+/// computed from whatever could be seen, so a duplicate
+/// or misdesignated QO/RR/CMT state behind damage is
+/// reported as the hybrid it is instead of vanishing
+/// into a clean default a mutation would rebuild over.
+fn partial_service_info(path: &Path) -> ServiceInfo {
+    let mut info = ServiceInfo { is_rar5: true, damaged: true, ..Default::default() };
+    let Ok(mut f) = File::open(path) else {
+        return info;
+    };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return info;
+    };
+    let mut sig = [0u8; 8];
+    if file_len < 8
+        || f.read_exact(&mut sig).is_err()
+        || &sig != b"Rar!\x1a\x07\x01\x00"
+    {
+        info.is_rar5 = false;
+        return info;
+    }
+    let mut qo_starts: Vec<u64> = Vec::new();
+    let mut rr_blocks: Vec<(u64, Option<u32>)> = Vec::new();
+    let mut main_start: Option<u64> = None;
+    let mut pos = 8u64;
+    let mut steps = 0u64;
+    while pos < file_len {
+        steps += 1;
+        if steps > 4_000_000 {
+            break;
+        }
+        let mut prefix = [0u8; 14];
+        let want = ((file_len - pos).min(14)) as usize;
+        if want < 6 || read_exact_at(&mut f, pos, &mut prefix[..want]).is_err() {
+            break;
+        }
+        let mut p = 4usize;
+        let Some(hsize) = vint(&prefix[..want], &mut p) else {
+            break;
+        };
+        if hsize == 0 || hsize > 2 * 1024 * 1024 {
+            break;
+        }
+        let header_start = pos + p as u64;
+        let Some(header_end) = header_start
+            .checked_add(hsize)
+            .filter(|end| *end <= file_len)
+        else {
+            break;
+        };
+        let mut header = vec![0u8; hsize as usize];
+        if read_exact_at(&mut f, header_start, &mut header).is_err() {
+            break;
+        }
+        // A damaged CRC is the damage being tolerated;
+        // the fields below are read as claims, and every
+        // size is still bounded before it is followed.
+        let mut hp = 0usize;
+        let (Some(htype), Some(hflags)) =
+            (vint(&header, &mut hp), vint(&header, &mut hp))
+        else {
+            break;
+        };
+        let extra_size = if hflags & 0x0001 != 0 {
+            match vint(&header, &mut hp) {
+                Some(v) => v as usize,
+                None => break,
+            }
+        } else {
+            0
+        };
+        let data_size = if hflags & 0x0002 != 0 {
+            match vint(&header, &mut hp) {
+                Some(v) => v,
+                None => break,
+            }
+        } else {
+            0
+        };
+        if extra_size > header.len().saturating_sub(hp) {
+            break;
+        }
+        let body = &header[hp..header.len() - extra_size];
+        let extra = &header[header.len() - extra_size..];
+        match htype {
+            4 => {
+                info.header_encrypted = true;
+                break;
+            }
+            1 => {
+                if main_start.is_some() {
+                    break;
+                }
+                main_start = Some(pos);
+                let mut bp = 0usize;
+                if let Some(flags) = vint(body, &mut bp) {
+                    info.main_flags = flags;
+                    info.volume = flags & 0x0001 != 0;
+                    if flags & 0x0002 != 0 {
+                        info.volume_number = vint(body, &mut bp);
+                    }
+                }
+                for (rec_type, rec_body) in extra_records(extra) {
+                    if rec_type == 1 {
+                        info.locator_count += 1;
+                        if info.locator_count > 1 {
+                            continue;
+                        }
+                        let mut rp = 0usize;
+                        if let Some(flags) = vint(rec_body, &mut rp) {
+                            if flags & 0x0001 != 0 {
+                                info.qo_offset =
+                                    vint(rec_body, &mut rp).unwrap_or(0);
+                            }
+                            if flags & 0x0002 != 0 {
+                                info.rr_offset =
+                                    vint(rec_body, &mut rp).unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            3 => {
+                if let Some(name) = block_name(body) {
+                    match name.as_str() {
+                        "QO" => {
+                            info.qo_count += 1;
+                            qo_starts.push(pos);
+                        }
+                        "RR" => {
+                            rr_blocks.push((pos, rr_percent_of(extra)));
+                        }
+                        "CMT" => info.cmt_count += 1,
+                        _ => {}
+                    }
+                    info.service_names.push(name);
+                }
+            }
+            5 => {
+                // The end block was reached; the damage
+                // that failed the strict scan is behind
+                // the walk, and the counts are complete.
+                info.damaged = true;
+                break;
+            }
+            _ => {}
+        }
+        let Some(next) = header_end
+            .checked_add(data_size)
+            .filter(|next| *next > pos && *next <= file_len)
+        else {
+            break;
+        };
+        pos = next;
+    }
+    let main_start = main_start.unwrap_or(8);
+    info.qo_present = info.qo_count == 1
+        && info.locator_count == 1
+        && info.qo_offset > 0
+        && qo_starts.first() == Some(&(main_start + info.qo_offset));
+    let qo_absent =
+        info.qo_count == 0 && info.qo_offset == 0 && info.locator_count <= 1;
+    info.qo_hybrid = !info.qo_present && !qo_absent;
+    info.rr_count = rr_blocks.len();
+    info.rr_hybrid = info.rr_count > 1
+        || (info.rr_offset > 0
+            && !rr_blocks
+                .iter()
+                .any(|(start, _)| *start == main_start + info.rr_offset));
+    if !rr_blocks.is_empty() {
+        let chosen = if info.rr_offset > 0 {
+            rr_blocks
+                .iter()
+                .find(|(start, _)| *start == main_start + info.rr_offset)
+                .or_else(|| rr_blocks.last())
+        } else {
+            rr_blocks.last()
+        };
+        info.rr_percent = Some(chosen.and_then(|(_, pct)| *pct).unwrap_or(0));
+    }
+    info
+}
+
 /// Best-effort service summary for info/display; never errors.
 pub fn service_info(path: &Path) -> ServiceInfo {
     // Header-encrypted archives still deserve the flag: scan()
@@ -971,6 +1172,13 @@ pub fn service_info(path: &Path) -> ServiceInfo {
                         }
                     }
                 }
+            }
+            if info.is_rar5 && !info.header_encrypted {
+                // A damaged archive still reports the
+                // service state its headers carry,
+                // hybrid verdicts included, marked
+                // damaged instead of cleanly absent.
+                return partial_service_info(path);
             }
             info
         }

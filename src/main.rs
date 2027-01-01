@@ -7792,6 +7792,17 @@ pub(crate) fn read_settings_import(
     if !settings_text_recognized(&text) {
         return Err(bad("no settings found in that file"));
     }
+    // Import persists what it reads into the live
+    // settings, so a secret in the file (a password
+    // switch, a credential in a command or URL) would be
+    // copied into plain settings storage. The same
+    // refusal profile saving applies covers import, and
+    // it runs before anything is applied.
+    if config_text_carries_secret(&text) {
+        return Err(bad(
+            "that settings file carries a secret (a password or credential); remove it before importing",
+        ));
+    }
     let bundle = batch2::bundle_sections(&text).map_err(|e| bad(&e))?;
     Ok((load_settings_text(&text), bundle))
 }
@@ -16658,6 +16669,9 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         if comment_requested() {
             return Err(bad("-en cannot be combined with -z (the comment service header is placed before the end block)"));
         }
+        if env::var("RUSTAR_QO").is_ok_and(|v| v == "1") {
+            return Err(bad("-en cannot be combined with -qo (the quick-open service header is placed before the end block)"));
+        }
     }
     if oh_active() && !is_rar && !is_tar_name(&name) {
         // ZIP/7z have no hard-link entry type; storing copies would
@@ -22010,6 +22024,12 @@ fn info(path: &Path) -> io::Result<()> {
             "Hybrid service blocks: duplicate or misdesignated QO/RR/CMT records are present; a service rebuild canonicalizes them\n",
         );
     }
+    if service.damaged && !service.service_names.is_empty() {
+        out.push_str(&format!(
+            "Service blocks: {} present, but damaged headers keep the full service state from being read\n",
+            service.service_names.join(", ")
+        ));
+    }
     if service.blake_entries > 0 {
         out.push_str(&format!(
             "Checksum: BLAKE2sp (-htb, {} entr{})\n",
@@ -26862,33 +26882,47 @@ fn salvage_output_guard(out_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// True when the archive's entries or headers are
-/// encrypted, as far as plain headers can tell: RAR5
-/// header encryption or an encryption record on a file
-/// block, RAR4 header encryption or the password flag on
-/// a file header. The walk runs at the validated payload
-/// offset, so an SFX-prefixed archive is judged by its
-/// payload headers, and every header CRC must match, so
-/// signature literals in a stub cannot fake the verdict.
-/// Salvage uses this to keep the rebuilt archive
-/// encrypted instead of silently downgrading it to
-/// plaintext.
-fn salvage_rar_encrypted_at(path: &Path, offset: u64) -> bool {
+/// What salvage can prove about the input's encryption.
+/// Damage must not read as plain: a header walk that
+/// breaks before the end block, or crosses a damaged
+/// header, is Unknown, and the rebuilt copy is then
+/// encrypted whenever a password is at hand instead of
+/// silently downgrading to plaintext.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SalvageEncryption {
+    Encrypted,
+    Plain,
+    Unknown,
+}
+
+/// Encryption evidence in a RAR payload at `offset`:
+/// RAR5 header encryption or an encryption record on a
+/// file block, RAR4 header encryption or the password
+/// flag on a file header. The walk tolerates damaged
+/// header CRCs, reading type, flags, and records as
+/// claims while the sizes stay plausible, so damage
+/// behind the first encrypted entry does not hide it.
+fn salvage_rar_encryption_at(
+    path: &Path,
+    offset: u64,
+) -> SalvageEncryption {
+    use SalvageEncryption::{Encrypted, Plain, Unknown};
     let Ok(mut file) = File::open(path) else {
-        return false;
+        return Unknown;
     };
     let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-        return false;
+        return Unknown;
     };
     let mut sig = [0u8; 8];
     if read_exact_at(&mut file, offset, &mut sig).is_err() {
-        return false;
+        return Unknown;
     }
     if &sig == b"Rar!\x1a\x07\x01\x00" {
         let mut pos = offset + 8;
+        let mut damaged = false;
         loop {
             if pos >= file_len {
-                return false;
+                return Unknown;
             }
             let mut prefix = [0u8; 14];
             let want = ((file_len - pos).min(14)) as usize;
@@ -26896,46 +26930,49 @@ fn salvage_rar_encrypted_at(path: &Path, offset: u64) -> bool {
                 || read_exact_at(&mut file, pos, &mut prefix[..want])
                     .is_err()
             {
-                return false;
+                return Unknown;
             }
             let mut p = 4usize;
             let Some(hsize) = read_vint(&prefix[..want], &mut p)
             else {
-                return false;
+                return Unknown;
             };
             if hsize == 0 || hsize > 2 * 1024 * 1024 {
-                return false;
+                return Unknown;
             }
             let header_start = pos + p as u64;
             let header_end = header_start + hsize;
             if header_end > file_len {
-                return false;
+                return Unknown;
             }
             let mut header = vec![0u8; hsize as usize];
             if read_exact_at(&mut file, header_start, &mut header)
                 .is_err()
             {
-                return false;
+                return Unknown;
             }
             let mut crc_input = prefix[4..p].to_vec();
             crc_input.extend_from_slice(&header);
             if crc32(&crc_input) != u32le(&prefix, 0) {
-                return false;
+                // Damaged header: its fields are claims,
+                // read on while they stay plausible. The
+                // verdict can no longer be Plain.
+                damaged = true;
             }
             let mut hp = 0usize;
             let (Some(htype), Some(hflags)) = (
                 read_vint(&header, &mut hp),
                 read_vint(&header, &mut hp),
             ) else {
-                return false;
+                return Unknown;
             };
             if htype == 4 {
-                return true;
+                return Encrypted;
             }
             let extra_size = if hflags & 0x0001 != 0 {
                 match read_vint(&header, &mut hp) {
                     Some(v) => v as usize,
-                    None => return false,
+                    None => return Unknown,
                 }
             } else {
                 0
@@ -26943,13 +26980,13 @@ fn salvage_rar_encrypted_at(path: &Path, offset: u64) -> bool {
             let data_size = if hflags & 0x0002 != 0 {
                 match read_vint(&header, &mut hp) {
                     Some(v) => v,
-                    None => return false,
+                    None => return Unknown,
                 }
             } else {
                 0
             };
             if extra_size > header.len().saturating_sub(hp) {
-                return false;
+                return Unknown;
             }
             if htype == 2 || htype == 3 {
                 let extra = &header[header.len() - extra_size..];
@@ -26968,70 +27005,72 @@ fn salvage_rar_encrypted_at(path: &Path, offset: u64) -> bool {
                     };
                     let mut rp = rec_start;
                     if read_vint(extra, &mut rp) == Some(1) {
-                        return true;
+                        return Encrypted;
                     }
                     ep = rec_end;
                 }
             }
             if htype == 5 {
-                return false;
+                return if damaged { Unknown } else { Plain };
             }
             let next = header_end + data_size;
             if next <= pos || next > file_len {
-                return false;
+                return Unknown;
             }
             pos = next;
         }
     }
     if &sig[..7] != b"Rar!\x1a\x07\x00" {
-        return false;
+        return Unknown;
     }
-    // RAR4 plain walk: main-header header-encryption flag,
-    // then the password flag on each file header.
+    // RAR4 walk: main-header header-encryption flag,
+    // then the password flag on each file header, with
+    // the same tolerance for a damaged header CRC.
     let mut pos = offset + 7;
+    let mut damaged = false;
     loop {
         if pos + 7 > file_len {
-            return false;
+            return Unknown;
         }
         let mut head = [0u8; 7];
         if read_exact_at(&mut file, pos, &mut head).is_err() {
-            return false;
+            return Unknown;
         }
         let btype = head[2];
         let flags = u16::from_le_bytes([head[3], head[4]]);
         let hsize = u16::from_le_bytes([head[5], head[6]]) as u64;
         if hsize < 7 || pos + hsize > file_len {
-            return false;
+            return Unknown;
         }
         let mut header = vec![0u8; hsize as usize];
         if read_exact_at(&mut file, pos, &mut header).is_err() {
-            return false;
+            return Unknown;
         }
         if (crc32(&header[2..]) & 0xffff) as u16
             != u16::from_le_bytes([head[0], head[1]])
         {
-            return false;
+            damaged = true;
         }
         if btype == 0x73 && flags & 0x0080 != 0 {
-            return true;
+            return Encrypted;
         }
         if (btype == 0x74 || btype == 0x7a) && flags & 0x0004 != 0 {
-            return true;
+            return Encrypted;
         }
         if btype == 0x7b {
-            return false;
+            return if damaged { Unknown } else { Plain };
         }
         let mut total = hsize;
         if flags & 0x8000 != 0 {
             if hsize < 11 {
-                return false;
+                return Unknown;
             }
             total +=
                 u32::from_le_bytes(header[7..11].try_into().unwrap())
                     as u64;
         }
         if total == 0 || pos + total > file_len {
-            return false;
+            return Unknown;
         }
         pos += total;
     }
@@ -27039,86 +27078,166 @@ fn salvage_rar_encrypted_at(path: &Path, offset: u64) -> bool {
 
 /// True when a 7z archive uses the AES coder, in its data
 /// folders or in an encoded (encrypted) header. A damaged
-/// header that no longer opens is searched for the coder
-/// identifier in the next-header region only, so salvage
-/// fails toward keeping the rebuilt copy encrypted.
-fn salvage_sevenz_encrypted(path: &Path) -> bool {
+/// archive that no longer opens is searched for the coder
+/// identifier: in the declared next-header region when
+/// those bounds are sane, and across the whole file when
+/// the bounds themselves are the damage, so a corrupted
+/// offset or size cannot hide the coder and downgrade
+/// the rebuilt copy to plaintext.
+fn salvage_sevenz_encryption(path: &Path) -> SalvageEncryption {
+    use SalvageEncryption::{Encrypted, Plain, Unknown};
     if let Ok(reader) = sevenz_open(path) {
-        return reader.archive().folders.iter().any(|folder| {
+        return if reader.archive().folders.iter().any(|folder| {
             folder.coders.iter().any(|coder| {
                 coder.decompression_method_id()
                     == sevenz_rust::SevenZMethod::ID_AES256SHA256
             })
-        });
+        }) {
+            Encrypted
+        } else {
+            Plain
+        };
     }
     let Ok(mut file) = File::open(path) else {
-        return false;
+        return Unknown;
     };
     let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-        return false;
+        return Unknown;
     };
     let mut head = [0u8; 32];
     if file_len < 32 || file.read_exact(&mut head).is_err() {
-        return false;
+        return Unknown;
     }
     if !head.starts_with(b"7z\xbc\xaf\x27\x1c") {
-        return false;
+        return Unknown;
     }
     let next_off = u64::from_le_bytes(head[12..20].try_into().unwrap());
     let next_size = u64::from_le_bytes(head[20..28].try_into().unwrap());
-    let Some(start) = 32u64.checked_add(next_off) else {
-        return false;
+    let declared = 32u64
+        .checked_add(next_off)
+        .and_then(|start| {
+            start.checked_add(next_size).map(|end| (start, end))
+        })
+        .filter(|(_, end)| *end <= file_len && next_size <= 512 * 1024 * 1024);
+    let (start, end) = match declared {
+        Some(range) => range,
+        None => (32, file_len.min(32 + 512 * 1024 * 1024)),
     };
-    let Some(end) = start.checked_add(next_size) else {
-        return false;
-    };
-    if end > file_len || next_size > 512 * 1024 * 1024 {
-        return false;
-    }
     if file.seek(SeekFrom::Start(start)).is_err() {
-        return false;
+        return Unknown;
     }
     let needle = sevenz_rust::SevenZMethod::ID_AES256SHA256;
-    let mut remaining = next_size;
+    let mut remaining = end - start;
     let mut tail: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     while remaining > 0 {
         let want = remaining.min(buf.len() as u64) as usize;
         let Ok(n) = file.read(&mut buf[..want]) else {
-            return false;
+            return Unknown;
         };
         if n == 0 {
-            return false;
+            break;
         }
         let mut data = tail.clone();
         data.extend_from_slice(&buf[..n]);
         if data.windows(needle.len()).any(|w| w == needle) {
-            return true;
+            return Encrypted;
         }
         let keep = (needle.len() - 1).min(data.len());
         tail = data[data.len() - keep..].to_vec();
         remaining -= n as u64;
     }
-    false
+    // The archive did not open and no coder identifier
+    // was found: damaged, not proven plain.
+    Unknown
 }
 
-/// True when the archive's entries or headers are
-/// encrypted, as far as plain headers can tell: RAR
-/// header encryption or password flags, a 7z AES coder,
-/// or garbled legacy entries. Salvage uses this to keep
-/// the rebuilt archive encrypted instead of silently
-/// downgrading it to plaintext.
-fn salvage_input_encrypted(path: &Path) -> bool {
+/// ZIP encryption evidence: the encrypted flag or the
+/// AES method on any central-directory record, or, when
+/// the directory itself is damaged, on any plausible
+/// local header. A directory that parses with no
+/// encrypted record is plain; anything else is Unknown
+/// rather than a plaintext downgrade.
+fn salvage_zip_encryption(path: &Path) -> SalvageEncryption {
+    use SalvageEncryption::{Encrypted, Plain, Unknown};
+    if let Ok(records) = zip_cd_records(path) {
+        return if records.iter().any(|record| {
+            record.flags & 0x0001 != 0 || record.method == 99
+        }) {
+            Encrypted
+        } else {
+            Plain
+        };
+    }
+    let Ok(mut file) = File::open(path) else {
+        return Unknown;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return Unknown;
+    };
+    let scan_len = file_len.min(512 * 1024 * 1024);
+    let mut base = 0u64;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    while base < scan_len {
+        let want = ((scan_len - base) as usize).min(buf.len());
+        let Ok(n) = file.read(&mut buf[..want]) else {
+            return Unknown;
+        };
+        if n == 0 {
+            break;
+        }
+        let mut data = tail.clone();
+        data.extend_from_slice(&buf[..n]);
+        let mut i = 0usize;
+        while i + 30 <= data.len() {
+            if data[i..].starts_with(b"PK\x03\x04") {
+                let flags = u16le(&data, i + 6);
+                let method = u16le(&data, i + 8);
+                let name_len = u16le(&data, i + 26) as usize;
+                let extra_len = u16le(&data, i + 28) as usize;
+                if name_len > 0
+                    && i + 30 + name_len + extra_len <= data.len()
+                    && (flags & 0x0001 != 0 || method == 99)
+                {
+                    return Encrypted;
+                }
+            }
+            i += 1;
+        }
+        let keep = 30.min(data.len());
+        tail = data[data.len() - keep..].to_vec();
+        base += n as u64;
+    }
+    Unknown
+}
+
+/// What salvage can prove about the input's encryption,
+/// across the formats that have an encrypted form. A
+/// format with no encrypted form is plain by
+/// construction; a damaged archive of an encryptable
+/// format is Unknown, never plain by default.
+fn salvage_input_encryption(path: &Path) -> SalvageEncryption {
+    use SalvageEncryption::{Encrypted, Plain, Unknown};
     match detect(path) {
         Ok(Format::Rar) => {
             let offset = rar_offset(path).unwrap_or(0);
-            salvage_rar_encrypted_at(path, offset)
+            salvage_rar_encryption_at(path, offset)
         }
-        Ok(Format::SevenZ) => salvage_sevenz_encrypted(path),
+        Ok(Format::SevenZ) => salvage_sevenz_encryption(path),
+        Ok(Format::Zip) => salvage_zip_encryption(path),
         Ok(Format::Legacy(kind)) => {
-            legacy::has_encrypted_entries(path, kind)
+            if legacy::has_encrypted_entries(path, kind) {
+                Encrypted
+            } else if kind == legacy::Kind::Arj
+                && !legacy::parses(path, kind)
+            {
+                Unknown
+            } else {
+                Plain
+            }
         }
-        _ => false,
+        _ => Plain,
     }
 }
 
@@ -27221,24 +27340,40 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
         }
         None => None,
     };
+    // Salvaging an encrypted archive must not silently
+    // produce a plaintext copy, and a damaged archive
+    // whose encryption cannot be proven must not read as
+    // plain either. Encrypted input with no password is
+    // refused before any output exists; damaged input
+    // with a password at hand rebuilds encrypted, since
+    // the password was supplied for this archive.
+    let encryption = salvage_input_encryption(path);
+    let salvage_pw = match encryption {
+        SalvageEncryption::Encrypted => match password() {
+            Some(pw) => Some(pw),
+            None => {
+                return Err(bad(&format!(
+                    "cannot salvage {} without the password: the archive is encrypted and the rebuilt copy must stay encrypted; supply the password first",
+                    path.display()
+                )));
+            }
+        },
+        SalvageEncryption::Unknown => password(),
+        SalvageEncryption::Plain => None,
+    };
     check_create_target(out_path)?;
     let (tmp_out, tmp_file) = sibling_temp_file(out_path)?;
     let (spool_path, spool_file) = sibling_temp_file(out_path)?;
     drop(spool_file);
     let mut spool = OpenOptions::new().read(true).write(true).open(&spool_path)?;
     let mut zip = zip::ZipWriter::new(tmp_file);
-    // Salvaging an encrypted archive must not silently
-    // produce a plaintext copy: encrypt the rebuilt ZIP
-    // with the same password. ZIP cannot hide entry
-    // names, and that loss is said out loud.
-    let salvage_pw = if salvage_input_encrypted(path) {
-        password()
-    } else {
-        None
-    };
     if salvage_pw.is_some() {
         eprintln!(
             "warning: the rebuilt archive is encrypted with the same password; ZIP entry names stay visible"
+        );
+    } else if encryption == SalvageEncryption::Unknown {
+        eprintln!(
+            "warning: the damaged archive could not be proven unencrypted; salvaging the entries that read without a password"
         );
     }
     let options = zip::write::FullFileOptions::default()
@@ -28623,6 +28758,14 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
         }
         ensure_not_sfx(&input_abs, "convert")?;
         ensure_no_trailing_data(&input_abs, "convert")?;
+        if let Ok(Format::Legacy(kind)) = detect(&input_abs) {
+            if !legacy::plain_archive(&input_abs, kind) {
+                return Err(bad(&format!(
+                    "convert in place would drop data around the archive in {} (appended bytes, a stub or wrapper, set neighbours, or an alternate tree); convert to a different output first",
+                    input.display()
+                )));
+            }
+        }
     } else {
         // A different output leaves the input untouched,
         // but state the new archive does not carry is said
@@ -28648,6 +28791,58 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
                 );
             }
         }
+    }
+    // Header encryption is part of what the input is,
+    // not a switch the user must repeat: converting an
+    // archive whose names are encrypted must not produce
+    // one whose names are readable, silently. RAR and 7z
+    // outputs preserve it; ZIP cannot hide names, so the
+    // loss is warned; tar cannot encrypt at all, so an
+    // encrypted input refuses instead of downgrading to
+    // plaintext.
+    let input_header_encrypted = match detect(&input_abs) {
+        Ok(Format::Rar) => header_encrypted_any(&input_abs),
+        Ok(Format::SevenZ) => {
+            password().is_some()
+                && sevenz_rust::SevenZReader::open(
+                    &input_abs,
+                    sevenz_rust::Password::empty(),
+                )
+                .is_err()
+                && sevenz_open(&input_abs).is_ok()
+        }
+        _ => false,
+    };
+    let tar_output = matches!(
+        suffix.as_str(),
+        ".tar" | ".tar.gz" | ".tar.bz2" | ".tar.xz" | ".tar.zst"
+            | ".tgz" | ".tbz2" | ".tbz" | ".txz" | ".tzst"
+    );
+    if tar_output
+        && salvage_input_encryption(&input_abs)
+            == SalvageEncryption::Encrypted
+    {
+        return Err(bad(&format!(
+            "convert cannot write {} as tar: the input is encrypted and tar formats cannot be encrypted; convert to .rar, .7z or .zip to keep the password protection",
+            input.display()
+        )));
+    }
+    let preserve_header_encryption = input_header_encrypted
+        && matches!(suffix.as_str(), ".rar" | ".7z")
+        && !header_encrypt();
+    if preserve_header_encryption {
+        eprintln!(
+            "warning: header encryption is preserved in {} (entry names stay encrypted)",
+            output.display()
+        );
+    } else if input_header_encrypted
+        && !matches!(suffix.as_str(), ".rar" | ".7z")
+        && !tar_output
+    {
+        eprintln!(
+            "warning: {} cannot hide entry names; the converted archive encrypts file data only and entry names stay visible",
+            output.display()
+        );
     }
     let output_state = convert_output_state(&output_abs)?;
     if !same_file
@@ -28720,6 +28915,12 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
     // refuses the install instead of producing a mixture.
     let snapshot = convert_snapshot(&input_abs)?;
     let _env = ConvertEnv::new(&suffix);
+    if preserve_header_encryption {
+        // Layered after the environment snapshot, so the
+        // restore on drop puts back whatever the caller
+        // had instead of leaking the preserved setting.
+        env::set_var("RUSTAR_HP", "1");
+    }
     // Refuse switch and format combinations the product
     // cannot honor before extracting anything.
     validate_create_switches(&output_abs)?;
@@ -29978,11 +30179,20 @@ fn rewrite_rar_entries(
 /// that an extract-repack rewrite cannot preserve or
 /// regenerate (anything but CMT/QO/RR), if present.
 fn unknown_service_block(path: &Path) -> Option<String> {
-    let scan = rar5_service::scan(path).ok()?;
-    scan.blocks
-        .iter()
-        .filter(|b| b.htype == 3)
-        .filter_map(|b| b.name.clone())
+    if let Ok(scan) = rar5_service::scan(path) {
+        return scan
+            .blocks
+            .iter()
+            .filter(|b| b.htype == 3)
+            .filter_map(|b| b.name.clone())
+            .find(|name| !matches!(name.as_str(), "CMT" | "QO" | "RR"));
+    }
+    // A damaged header must not hide an unknown service
+    // block from the refusal: the tolerant service walk
+    // still names the blocks it can see.
+    rar5_service::service_info(path)
+        .service_names
+        .into_iter()
         .find(|name| !matches!(name.as_str(), "CMT" | "QO" | "RR"))
 }
 
@@ -30205,6 +30415,9 @@ fn rewrite_rar_entries_inner(
                 if info.qo_present
                     || info.qo_hybrid
                     || info.rr_percent.is_some()
+                    || info.rr_hybrid
+                    || info.cmt_count > 1
+                    || (info.damaged && !info.service_names.is_empty())
                     || hp_qo
                     || hp_rr.is_some()
                 {
@@ -30225,8 +30438,18 @@ fn rewrite_rar_entries_inner(
             // the same archive at once; regenerate both, at
             // their own percents, instead of dropping the
             // trailer silently when a native block exists.
+            if info.damaged && !info.service_names.is_empty() {
+                eprintln!(
+                    "warning: damaged headers keep the full service state of {} from being read; the rebuilt archive carries only the service state that could be seen",
+                    path.display()
+                );
+            }
             if !volume
-                && (info.qo_present || info.qo_hybrid || info.rr_percent.is_some())
+                && (info.qo_present
+                    || info.qo_hybrid
+                    || info.rr_percent.is_some()
+                    || info.rr_hybrid
+                    || info.cmt_count > 1)
             {
                 rar5_service::rebuild(
                     &build_arc,
@@ -31570,6 +31793,15 @@ fn trailing_data_len(path: &Path) -> Option<u64> {
             (end <= effective).then_some(effective - end)
         }
         Format::Tar => tar_trailing_len(path, effective),
+        Format::Legacy(kind) => {
+            // The declared/proven legacy end measures the
+            // tail the same way: bytes after a cabinet's
+            // declared size, an ARJ end marker, an LZH
+            // terminator, a UUE terminator line, or an ISO
+            // volume space are appended data, not archive.
+            let end = legacy::archive_end(path, kind)?;
+            (end <= effective).then_some(effective - end)
+        }
         _ => None,
     }
 }
@@ -31864,6 +32096,76 @@ fn archive_end_unprovable(path: &Path) -> bool {
     archive_end_unprovable_with(path, None)
 }
 
+/// True when the RAR payload in this file (at its SFX
+/// offset, if any) encrypts its headers: a RAR5
+/// encryption header with a valid CRC, or a RAR4 main
+/// header carrying the header-encryption flag behind a
+/// valid header CRC. A forged type or flag byte behind
+/// a damaged CRC is not header encryption a decoder
+/// would accept.
+fn header_encrypted_any(path: &Path) -> bool {
+    if rar5_service::service_info(path).header_encrypted {
+        return true;
+    }
+    let offset = rar_offset(path).unwrap_or(0);
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut sig = [0u8; 8];
+    if read_exact_at(&mut file, offset, &mut sig).is_err() {
+        return false;
+    }
+    if &sig == b"Rar!\x1a\x07\x01\x00" {
+        // RAR5 behind a stub: the first block must be a
+        // CRC-valid encryption header.
+        let mut prefix = [0u8; 14];
+        let Ok(n) = file
+            .seek(SeekFrom::Start(offset + 8))
+            .and_then(|_| file.read(&mut prefix))
+        else {
+            return false;
+        };
+        let mut p = 4usize;
+        let Some(hsize) = read_vint(&prefix[..n], &mut p) else {
+            return false;
+        };
+        if hsize == 0 || hsize > 1024 {
+            return false;
+        }
+        let mut header = vec![0u8; hsize as usize];
+        if read_exact_at(&mut file, offset + 8 + p as u64, &mut header)
+            .is_err()
+        {
+            return false;
+        }
+        let mut crc_input = prefix[4..p].to_vec();
+        crc_input.extend_from_slice(&header);
+        let mut hp = 0usize;
+        return crc32(&crc_input) == u32le(&prefix, 0)
+            && read_vint(&header, &mut hp) == Some(4);
+    }
+    if &sig[..7] != b"Rar!\x1a\x07\x00" {
+        return false;
+    }
+    let mut head = [0u8; 7];
+    if read_exact_at(&mut file, offset + 7, &mut head).is_err()
+        || head[2] != 0x73
+    {
+        return false;
+    }
+    let flags = u16::from_le_bytes([head[3], head[4]]);
+    let hsize = u16::from_le_bytes([head[5], head[6]]) as usize;
+    if flags & 0x0080 == 0 || hsize < 13 {
+        return false;
+    }
+    let mut header = vec![0u8; hsize];
+    if read_exact_at(&mut file, offset + 7, &mut header).is_err() {
+        return false;
+    }
+    (crc32(&header[2..]) & 0xffff) as u16
+        == u16::from_le_bytes([head[0], head[1]])
+}
+
 /// `archive_end_unprovable` with the trailing-data verdict
 /// already computed by the caller. Proving the end of a
 /// header-encrypted archive runs the password KDF, so a
@@ -31878,7 +32180,20 @@ fn archive_end_unprovable_with(path: &Path, trailing: Option<Option<u64>>) -> bo
         && volume_sibling_parts(path)
             .iter()
             .any(|part| part != path);
-    !multi_part
+    // The multi-part exemption covers a plain part whose
+    // entry data continues in the next volume. It does
+    // not cover a header-encrypted part: without the
+    // password no part's end can be proven, so junk
+    // appended to the last part would pass as volume
+    // data and a recreate would delete the whole set
+    // over it. With the password each part proves its
+    // own end, junk included. A legacy part is judged
+    // the same way: its declared end is measurable per
+    // file, set membership or not.
+    let exempt_part = multi_part
+        && !header_encrypted_any(path)
+        && !matches!(detect(path), Ok(Format::Legacy(_)));
+    !exempt_part
         && fs::symlink_metadata(path)
             .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
         && sfx_offset_of(path) == 0
@@ -31907,6 +32222,9 @@ fn archive_end_unprovable_with(path: &Path, trailing: Option<Option<u64>>) -> bo
                     .is_none()
                     && plain_archive_contents(path, Format::Tar)
             }
+            Ok(Format::Legacy(_)) => trailing
+                .unwrap_or_else(|| trailing_data_len(path))
+                .is_none(),
             _ => false,
         }
 }
@@ -31950,14 +32268,26 @@ fn ensure_no_trailing_data_inner(
             if part == path {
                 continue;
             }
-            if let Some(n) = trailing_data_len(&part) {
-                if n > 0 {
+            match trailing_data_len(&part) {
+                Some(n) if n > 0 => {
                     return Err(bad(&format!(
                         "{what} cannot modify {} in place: {n} bytes of data after the end of volume {} would be lost; split the appended data off first",
                         path.display(),
                         part.display()
                     )));
                 }
+                None if header_encrypted_any(&part) => {
+                    // A header-encrypted sibling whose end
+                    // cannot be proven (no password, or a
+                    // wrong one) may carry appended data
+                    // past its end block; replacing the set
+                    // would delete it unverified.
+                    return Err(bad(&format!(
+                        "{what} cannot verify volume {} for appended data; refusing to modify the set unverified (supply the password for encrypted headers, or repair the archive first)",
+                        part.display()
+                    )));
+                }
+                _ => {}
             }
         }
     }
@@ -32567,7 +32897,14 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
                 .sum();
             stored == Some(sum)
         }
-        Format::Legacy(_) => true,
+        // A legacy container is plain only when it parses
+        // whole with a proven end at the file end and no
+        // wrapper around it. Appended bytes, a stub or
+        // mail text in front, set neighbours, or an
+        // alternate image tree make it data a recreate
+        // would destroy beyond the entries, exactly as
+        // appended data does for the other formats.
+        Format::Legacy(kind) => legacy::plain_archive(path, kind),
     }
 }
 
@@ -32996,55 +33333,114 @@ fn disk_image_signature(path: &Path) -> Option<&'static str> {
     let mut head = [0u8; 512];
     let got = file.read(&mut head).ok()?;
     let head = &head[..got];
+    // Every signature below is judged by the structure
+    // around it, not the magic alone: a few forged magic
+    // bytes in front of a payload must not make the
+    // prefix an image, and a real image's fields are
+    // consistent by construction.
     if head.len() >= 512 && head[510..512] == [0x55, 0xaa] {
-        if &head[3..11] == b"NTFS    " {
+        let bytes_per_sector = u16le(head, 11) as u32;
+        let sectors_per_cluster = head[13] as u32;
+        let bpb_ok = (256..=4096).contains(&bytes_per_sector)
+            && bytes_per_sector.is_power_of_two()
+            && sectors_per_cluster.is_power_of_two();
+        if &head[3..11] == b"NTFS    "
+            && bpb_ok
+            && u64::from_le_bytes(head[40..48].try_into().unwrap()) > 0
+            && u64::from_le_bytes(head[48..56].try_into().unwrap()) > 0
+        {
             return Some("NTFS image");
         }
-        if &head[3..11] == b"EXFAT   " {
+        if &head[3..11] == b"EXFAT   "
+            && (9..=12).contains(&head[108])
+            && head[109] <= 25
+            && u64::from_le_bytes(head[72..80].try_into().unwrap()) > 0
+            && u32le(head, 80) > 0
+            && u32le(head, 84) > 0
+        {
             return Some("exFAT image");
         }
-        if &head[54..62] == b"FAT12   "
+        if (&head[54..62] == b"FAT12   "
             || &head[54..62] == b"FAT16   "
-            || &head[82..90] == b"FAT32   "
+            || &head[82..90] == b"FAT32   ")
+            && bpb_ok
+            && u16le(head, 14) > 0
+            && head[16] > 0
         {
             return Some("FAT image");
         }
     }
-    // Filesystem magics at the start of the image.
-    if head.starts_with(b"XFSB") {
-        return Some("XFS image");
+    // Filesystem superblocks at the start of the image.
+    if head.len() >= 512 && head.starts_with(b"XFSB") {
+        let blocksize =
+            u32::from_be_bytes(head[4..8].try_into().unwrap());
+        let version =
+            u16::from_be_bytes(head[100..102].try_into().unwrap());
+        let sectsize =
+            u16::from_be_bytes(head[102..104].try_into().unwrap()) as u32;
+        if (512..=65536).contains(&blocksize)
+            && blocksize.is_power_of_two()
+            && matches!(version & 0x000f, 4 | 5)
+            && (256..=4096).contains(&sectsize)
+            && sectsize.is_power_of_two()
+        {
+            return Some("XFS image");
+        }
     }
-    if head.starts_with(b"-rom1fs-") {
-        return Some("romfs image");
+    if head.len() >= 512 && head.starts_with(b"-rom1fs-") {
+        let size = u32::from_be_bytes(head[8..12].try_into().unwrap());
+        // The first 512 bytes sum to zero as big-endian
+        // words, checksum field included.
+        let checksum = head[..512]
+            .chunks_exact(4)
+            .fold(0u32, |sum, word| {
+                sum.wrapping_add(u32::from_be_bytes(
+                    word.try_into().unwrap(),
+                ))
+            });
+        if size >= 512 && checksum == 0 {
+            return Some("romfs image");
+        }
     }
-    if head.len() >= 4 && u32le(head, 0) == 0x28cd_3d45 {
+    if head.len() >= 64
+        && u32le(head, 0) == 0x28cd_3d45
+        && u32le(head, 4) >= 64
+        && &head[16..32] == b"Compressed ROMFS"
+    {
         return Some("cramfs image");
     }
-    // F2FS and EROFS superblock magics at byte 1024.
-    let mut sb = [0u8; 4];
+    // F2FS and EROFS superblocks at byte 1024.
+    let mut sb = [0u8; 32];
     if read_exact_at(&mut file, 1024, &mut sb).is_ok() {
-        if u32le(&sb, 0) == 0xf2f5_2010 {
+        if u32le(&sb, 0) == 0xf2f5_2010
+            && (9..=12).contains(&u32le(&sb, 12))
+            && (9..=16).contains(&u32le(&sb, 20))
+        {
             return Some("F2FS image");
         }
-        if u32le(&sb, 0) == 0xe0f5_e1e2 {
+        if u32le(&sb, 0) == 0xe0f5_e1e2 && (9..=16).contains(&sb[12]) {
             return Some("EROFS image");
         }
     }
-    // btrfs superblock magic 64 bytes into the block at
-    // 64 KiB.
-    let mut btrfs = [0u8; 8];
-    if read_exact_at(&mut file, 65536 + 64, &mut btrfs).is_ok()
-        && &btrfs == b"_BHRfS_M"
+    // btrfs superblock at 64 KiB: its own byte offset
+    // recorded in the block, magic 64 bytes in.
+    let mut btrfs = [0u8; 72];
+    if read_exact_at(&mut file, 65536, &mut btrfs).is_ok()
+        && &btrfs[64..72] == b"_BHRfS_M"
+        && u64::from_le_bytes(btrfs[48..56].try_into().unwrap())
+            == 65536
     {
         return Some("btrfs image");
     }
-    // ext2/3/4 superblock magic at byte 1080, with a
-    // nonzero inode count beside it.
-    let mut ext = [0u8; 8];
+    // ext2/3/4 superblock at byte 1024: magic at +56,
+    // with plausible counts, block size, and state.
+    let mut ext = [0u8; 64];
     if read_exact_at(&mut file, 1024, &mut ext).is_ok()
         && u32le(&ext, 0) > 0
-        && read_exact_at(&mut file, 1080, &mut ext[..2]).is_ok()
-        && ext[..2] == [0x53, 0xef]
+        && u32le(&ext, 4) > 0
+        && u32le(&ext, 24) <= 6
+        && ext[56..58] == [0x53, 0xef]
+        && matches!(u16le(&ext, 58), 1 | 2)
     {
         return Some("ext filesystem image");
     }
@@ -33062,22 +33458,39 @@ fn disk_image_signature(path: &Path) -> Option<&'static str> {
         return Some("HFS image");
     }
     // APFS container superblock magic at byte 32, with
-    // its block size beside it.
-    let mut apfs = [0u8; 8];
+    // its block size and block count beside it.
+    let mut apfs = [0u8; 16];
     if read_exact_at(&mut file, 32, &mut apfs).is_ok()
         && &apfs[..4] == b"NXSB"
         && u32le(&apfs, 4).is_power_of_two()
         && (4096..=65536).contains(&u32le(&apfs, 4))
+        && u64::from_le_bytes(apfs[8..16].try_into().unwrap()) > 0
     {
         return Some("APFS image");
     }
-    // UDF volume recognition sequence at sector 16.
-    let mut udf = [0u8; 7];
-    if read_exact_at(&mut file, 32768, &mut udf).is_ok()
-        && matches!(&udf[1..6], b"NSR02" | b"NSR03" | b"BEA01")
-        && udf[6] == 1
-    {
-        return Some("ISO/UDF");
+    // UDF volume recognition sequence from sector 16:
+    // BEA01/BOOT2/CDW02/TEA01 descriptors may precede
+    // the NSR02/NSR03 that names the filesystem.
+    for sector in 16..24u64 {
+        let mut udf = [0u8; 64];
+        if read_exact_at(&mut file, sector * 2048, &mut udf).is_err() {
+            break;
+        }
+        if udf[0] == 0
+            && matches!(&udf[1..6], b"NSR02" | b"NSR03")
+            && udf[6] == 1
+            && udf[7..].iter().all(|b| *b == 0)
+        {
+            return Some("ISO/UDF");
+        }
+        if udf[0] != 0
+            || !matches!(
+                &udf[1..6],
+                b"BEA01" | b"BOOT2" | b"CD001" | b"CDW02" | b"TEA01"
+            )
+        {
+            break;
+        }
     }
     if file_len >= 512 {
         let mut trailer = [0u8; 512];
@@ -40724,7 +41137,11 @@ fn rar_set_comment_inner(path: &Path, text: &str, _display: &Path) -> io::Result
             "setting a comment on a header-encrypted archive is not supported; the archive is unchanged (set the comment at creation time)",
         ));
     } else if service.is_rar5
-        && (service.qo_present || service.qo_hybrid || service.rr_percent.is_some())
+        && (service.qo_present
+            || service.qo_hybrid
+            || service.rr_percent.is_some()
+            || service.rr_hybrid
+            || service.cmt_count > 1)
     {
         rar5_service::rebuild(
             path,
@@ -40973,7 +41390,12 @@ fn rar_set_locked(path: &Path, lock: bool, display: &Path) -> io::Result<()> {
     // bytes the recovery record protects; rebuild instead so
     // QO/RR are regenerated with the new flag.
     let service = rar5_service::service_info(path);
-    if service.qo_present || service.qo_hybrid || service.rr_percent.is_some() {
+    if service.qo_present
+        || service.qo_hybrid
+        || service.rr_percent.is_some()
+        || service.rr_hybrid
+        || service.cmt_count > 1
+    {
         rar5_service::rebuild(
             path,
             &rar5_service::ServicePlan {
@@ -41779,6 +42201,101 @@ fn executable_image_end(path: &Path) -> Option<u64> {
     None
 }
 
+/// A RAR signature in the prefix whose first header is
+/// cut off by the payload boundary: the signature and
+/// the plausible main/encryption header claim are there,
+/// but the header bytes the CRC would judge run into
+/// the payload, so the candidate can neither validate
+/// nor be excused as a signature literal. A truncated
+/// archive layer stripping would drop whole counts as a
+/// layer, the same verdict as any unjudged candidate.
+fn truncated_rar_prefix(path: &Path, start: u64, offset: u64) -> bool {
+    if offset <= start {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut base = start;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 1024 * 1024];
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    while base < offset {
+        let want = ((offset - base) as usize).min(chunk.len());
+        let Ok(n) = file.read(&mut chunk[..want]) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        let mut data = tail.clone();
+        data.extend_from_slice(&chunk[..n]);
+        let data_base = base - tail.len() as u64;
+        let final_chunk = base + n as u64 >= offset;
+        let mut i = 0usize;
+        while i < data.len() {
+            let rest = &data[i..];
+            if !final_chunk && rest.len() < 64 {
+                break;
+            }
+            let at = data_base + i as u64;
+            if rest.starts_with(b"Rar!\x1a\x07\x01\x00") {
+                // CRC + header-size vint + header: the
+                // claim must name a main or encryption
+                // header of plausible size and run past
+                // the payload boundary.
+                let mut p = 12usize;
+                if let Some(hsize) = read_vint(rest, &mut p) {
+                    let type_at = p;
+                    let htype = if type_at < rest.len() {
+                        let mut tp = type_at;
+                        read_vint(rest, &mut tp)
+                    } else {
+                        None
+                    };
+                    let plausible = (1..=2 * 1024 * 1024).contains(&hsize)
+                        && match htype {
+                            Some(1) => true,
+                            Some(4) => hsize <= 1024,
+                            // Type byte itself is past the
+                            // boundary: the size claim alone
+                            // is the truncated header.
+                            None => at + p as u64 >= offset,
+                            _ => false,
+                        };
+                    if plausible && at + p as u64 + hsize > offset {
+                        return true;
+                    }
+                } else if at + 12 >= offset {
+                    // Signature with no room for the header
+                    // size claim before the payload.
+                    return true;
+                }
+            } else if rest.starts_with(b"Rar!\x1a\x07\x00") {
+                if rest.len() >= 14 {
+                    let hsize =
+                        u16::from_le_bytes([rest[12], rest[13]]) as u64;
+                    if rest[9] == 0x73
+                        && hsize >= 13
+                        && at + 7 + hsize > offset
+                    {
+                        return true;
+                    }
+                } else if at + 7 >= offset {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        let keep = 64.min(data.len());
+        tail = data[data.len() - keep..].to_vec();
+        base += n as u64;
+    }
+    false
+}
+
 /// A validated archive layer inside the prefix before an
 /// SFX payload at `offset`: a complete ZIP ending anywhere
 /// in the prefix (adjacent to the payload, behind a stub,
@@ -41815,6 +42332,9 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
         // prefix may hold an archive stripping would drop.
         return Some("RAR");
     }
+    if truncated_rar_prefix(path, scan_start, offset) {
+        return Some("RAR");
+    }
     // A container archive at offset 0 whose stored entry is
     // the apparent payload is a layer too, even though it
     // extends past the payload offset: no stub starts with
@@ -41833,13 +42353,42 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             {
                 return Some("CAB");
             }
-            let mut sector = [0u8; 7];
-            if read_exact_at(&mut f, 32768, &mut sector).is_ok()
-                && matches!(sector[0], 0 | 1 | 2 | 3 | 255)
-                && &sector[1..6] == b"CD001"
-                && sector[6] == 1
-            {
-                return Some("ISO/UDF");
+            // Volume recognition descriptors from sector
+            // 16: ISO CD001, or a UDF sequence (BEA01,
+            // BOOT2, CDW02, TEA01 around an NSR02/NSR03),
+            // which a pure UDF image carries instead.
+            for sector_no in 16..24u64 {
+                let mut sector = [0u8; 64];
+                if read_exact_at(&mut f, sector_no * 2048, &mut sector)
+                    .is_err()
+                {
+                    break;
+                }
+                if matches!(sector[0], 0 | 1 | 2 | 3 | 255)
+                    && &sector[1..6] == b"CD001"
+                    && sector[6] == 1
+                {
+                    return Some("ISO/UDF");
+                }
+                if sector[0] == 0
+                    && matches!(
+                        &sector[1..6],
+                        b"NSR02" | b"NSR03" | b"BEA01" | b"TEA01"
+                    )
+                    && sector[6] == 1
+                    && sector[7..].iter().all(|b| *b == 0)
+                {
+                    return Some("ISO/UDF");
+                }
+                if sector[0] != 0
+                    || !matches!(
+                        &sector[1..6],
+                        b"BEA01" | b"BOOT2" | b"CD001" | b"CDW02"
+                            | b"TEA01"
+                    )
+                {
+                    break;
+                }
             }
         }
         if let Some(label) = disk_image_signature(path) {
@@ -41879,6 +42428,18 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             "gzip" => {
                 gzip_member_end(path, candidate, limit, true, 64 * 1024 * 1024)
                     .is_some()
+            }
+            "z" => {
+                // A .Z stream has no terminator or
+                // checksum: it proves itself by decoding
+                // cleanly either to the payload boundary
+                // (a complete stream layer in the prefix)
+                // or to the file end (a stream container
+                // holding the payload). Magic bytes in
+                // code decode to invalid codes and excuse
+                // themselves.
+                legacy::z_stream_decodes(path, candidate, payload_offset)
+                    || legacy::z_stream_decodes(path, candidate, limit)
             }
             "bzip2" => {
                 let Some(section) = section(path) else { return false };
@@ -42095,6 +42656,56 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                         return Some("LZH");
                     }
                 }
+                // Level-2 headers carry a u16 total size
+                // and an extended-header chain instead of
+                // the level-0/1 checksum byte: total size,
+                // level byte, then size/type extended
+                // headers (a filename header among them)
+                // tiling inside the claimed total.
+                if rest.len() >= 24 && rest[20] == 2 {
+                    let total =
+                        u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                    if (24..=65535).contains(&total) {
+                        header_validations += 1;
+                        if header_validations > 4096 {
+                            return Some("LZH");
+                        }
+                        let limit = total.min(rest.len());
+                        let mut ep = 24usize;
+                        let mut filename = false;
+                        let mut chain_ok = true;
+                        loop {
+                            if ep + 2 > limit {
+                                chain_ok = false;
+                                break;
+                            }
+                            let ext_size = u16::from_le_bytes([
+                                rest[ep], rest[ep + 1],
+                            ]) as usize;
+                            if ext_size == 0 {
+                                ep += 2;
+                                break;
+                            }
+                            if ext_size < 3 || ep + ext_size > total {
+                                chain_ok = false;
+                                break;
+                            }
+                            if ep + ext_size > limit {
+                                // The chain continues past
+                                // the prefix: a container
+                                // holding the payload.
+                                break;
+                            }
+                            if rest[ep + 2] == 0x01 {
+                                filename = true;
+                            }
+                            ep += ext_size;
+                        }
+                        if chain_ok && filename && ep <= total {
+                            return Some("LZH");
+                        }
+                    }
+                }
             }
             if rest[0] == b'C'
                 && rest.starts_with(b"CD001")
@@ -42106,10 +42717,34 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             {
                 return Some("ISO/UDF");
             }
+            // UDF volume recognition descriptors sit at
+            // sector starts (32768 onward in a plain
+            // image, the same alignment behind a stub):
+            // type byte 0, identifier, version 1, and
+            // reserved zero bytes after it. A pure UDF
+            // image carries no CD001 descriptor at all.
+            if rest[0] == b'N'
+                && (rest.starts_with(b"NSR02")
+                    || rest.starts_with(b"NSR03"))
+                && i > 0
+                && data[i - 1] == 0
+                && at >= 32769
+                && rest.len() >= 64
+                && rest[5] == 1
+                && rest[6..64].iter().all(|b| *b == 0)
+            {
+                return Some("ISO/UDF");
+            }
+            // A UUE begin line is long and specific (mode,
+            // name, newline); in a prefix being stripped
+            // whole it counts at any position, including
+            // directly behind a stub or junk with no
+            // newline before it. The whole-file embedded
+            // scan keeps its line-start rule, where stored
+            // text mentioning a begin line is common.
             if rest[0] == b'b'
-                && (at == 0 || (i > 0 && data[i - 1] == b'\n'))
                 && uue_begin_line(rest)
-                && rest.iter().take(256).any(|b| *b == b'\n')
+                && rest.iter().take(4096).any(|b| *b == b'\n')
             {
                 return Some("UUE");
             }
@@ -42256,6 +42891,12 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     && rest[1..4] == [0x2a, 0x4d, 0x18])
             {
                 Some("zstd")
+            } else if rest.len() >= 3
+                && rest[0] == 0x1f
+                && rest[1] == 0x9d
+                && (9..=16).contains(&(rest[2] & 0x1f))
+            {
+                Some("z")
             } else {
                 None
             };
@@ -51162,7 +51803,10 @@ mod tests {
         exe_bytes.extend_from_slice(&hp_bytes);
         let exe = dir.join("hp4.exe");
         fs::write(&exe, &exe_bytes).unwrap();
-        assert!(salvage_input_encrypted(&exe));
+        assert_eq!(
+            salvage_input_encryption(&exe),
+            SalvageEncryption::Encrypted
+        );
         set_password(Some("pw".to_string()));
         assert!(verify_sfx_payload_end_proven(
             &exe,
@@ -51249,7 +51893,10 @@ mod tests {
         fs::write(&big_exe, &big_main).unwrap();
         assert_eq!(rar_offset(&big_exe), Some(stub.len() as u64));
         assert!(rar_is_locked(&big_exe));
-        assert!(salvage_input_encrypted(&big_exe));
+        assert_eq!(
+            salvage_input_encryption(&big_exe),
+            SalvageEncryption::Encrypted
+        );
         assert_eq!(
             hp_rar_payload_end(
                 &big_exe,
@@ -51279,7 +51926,12 @@ mod tests {
             prefixed.extend_from_slice(&fs::read(arc).unwrap());
             let sfx = dir.join("prefixed.exe");
             fs::write(&sfx, &prefixed).unwrap();
-            assert!(salvage_input_encrypted(&sfx), "{}", arc.display());
+            assert_eq!(
+                salvage_input_encryption(&sfx),
+                SalvageEncryption::Encrypted,
+                "{}",
+                arc.display()
+            );
         }
         // A damaged encryption-header CRC proves nothing:
         // the payload-end proof, the completeness walk,
@@ -53405,7 +54057,10 @@ mod tests {
         env::remove_var("RUSTAR_HP");
         created.unwrap();
         assert!(rar5_service::service_info(&arc).header_encrypted);
-        assert!(salvage_input_encrypted(&arc));
+        assert_eq!(
+            salvage_input_encryption(&arc),
+            SalvageEncryption::Encrypted
+        );
         let out = dir.join("rebuilt.hp.zip");
         repair(&arc, Some(&out)).unwrap();
         // The rebuilt ZIP carries AES-encrypted entries
@@ -53544,7 +54199,10 @@ mod tests {
         let mut sfx_bytes = b"MZ-stub-padding".to_vec();
         sfx_bytes.extend_from_slice(&hp_bytes);
         fs::write(&sfx, &sfx_bytes).unwrap();
-        assert!(salvage_input_encrypted(&sfx));
+        assert_eq!(
+            salvage_input_encryption(&sfx),
+            SalvageEncryption::Encrypted
+        );
         let salvaged = dir.join("salvaged.zip");
         repair_salvage(&sfx, &salvaged).unwrap();
         let mut zip = zip::ZipArchive::new(File::open(&salvaged).unwrap()).unwrap();
@@ -53580,7 +54238,10 @@ mod tests {
         let created = create_archive(&seven, &[src_name.clone()]);
         env::remove_var("RUSTAR_HP");
         created.unwrap();
-        assert!(salvage_input_encrypted(&seven));
+        assert_eq!(
+            salvage_input_encryption(&seven),
+            SalvageEncryption::Encrypted
+        );
         let seven_out = dir.join("seven-rebuilt.zip");
         repair_salvage(&seven, &seven_out).unwrap();
         let mut zip = zip::ZipArchive::new(File::open(&seven_out).unwrap()).unwrap();
@@ -58428,5 +59089,568 @@ mod tests {
         assert_eq!(sfx_shortcut_link_name("My App"), "My App");
         assert_eq!(sfx_shortcut_link_name(".lnk"), ".lnk");
         assert_eq!(sfx_shortcut_link_name("app.lnk.txt"), "app.lnk.txt");
+    }
+
+    #[test]
+    fn volume_legacy_prefix_salvage_convert_guards() {
+        for key in [
+            "RUSTAR_HP", "RUSTAR_AF", "RUSTAR_FORCE", "RUSTAR_VOLUME",
+            "RUSTAR_LEVEL", "RUSTAR_QO", "RUSTAR_EN", "RUSTAR_UPDATE",
+            "RUSTAR_OVERWRITE",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let dir = unique_temp_dir("rustrar-guard-batch").unwrap();
+        let src = dir.join("payload.txt");
+        fs::write(&src, b"guard batch payload\n").unwrap();
+        let src_name = src.to_string_lossy().into_owned();
+        let inputs = vec![src_name.clone()];
+
+        // Header-encrypted volume set with junk appended
+        // to the last part: a recreate without the
+        // password cannot prove any part's end and must
+        // refuse with the set byte-identical; with the
+        // password the junk itself refuses; clean, the
+        // recreate works.
+        let big = dir.join("big.bin");
+        let data: Vec<u8> =
+            (0..60_000u32).map(|i| (i * 37 % 251) as u8).collect();
+        fs::write(&big, &data).unwrap();
+        let vol = dir.join("vol.rar");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_LEVEL", "0");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("vol-pw".to_string()));
+        create_archive(&vol, &[big.to_string_lossy().into_owned()])
+            .unwrap();
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_LEVEL");
+        env::remove_var("RUSTAR_HP");
+        let parts = existing_volume_files(&vol);
+        assert!(parts.len() > 1, "parts: {parts:?}");
+        let clean_parts: Vec<Vec<u8>> =
+            parts.iter().map(|p| fs::read(p).unwrap()).collect();
+        let mut junked = clean_parts.last().unwrap().clone();
+        junked.extend_from_slice(b"APPENDED-MARKER");
+        fs::write(parts.last().unwrap(), &junked).unwrap();
+        let snapshot: Vec<Vec<u8>> =
+            parts.iter().map(|p| fs::read(p).unwrap()).collect();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_FORCE", "1");
+        set_password(None);
+        assert!(
+            create_archive(&vol, &inputs).is_err(),
+            "HP volume recreate without password"
+        );
+        for (part, bytes) in parts.iter().zip(&snapshot) {
+            assert_eq!(&fs::read(part).unwrap(), bytes, "{part:?}");
+        }
+        set_password(Some("vol-pw".to_string()));
+        assert!(
+            create_archive(&vol, &inputs).is_err(),
+            "HP volume recreate over appended junk"
+        );
+        for (part, bytes) in parts.iter().zip(&snapshot) {
+            assert_eq!(&fs::read(part).unwrap(), bytes, "{part:?}");
+        }
+        fs::write(parts.last().unwrap(), clean_parts.last().unwrap())
+            .unwrap();
+        create_archive(&vol, &inputs).unwrap();
+        assert!(vol.exists());
+        env::remove_var("RUSTAR_AF");
+        env::remove_var("RUSTAR_FORCE");
+        set_password(None);
+
+        // Legacy containers: appended bytes, wrappers, and
+        // stubs refuse a whole-file recreate byte-identical;
+        // a plain legacy archive recreates normally.
+        let uue = b"begin 644 hello.txt\n-:&5L;&\\@;&5G86-Y\"@  \n \nend\n"
+            .to_vec();
+        let legacy_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("plain.uue", uue.clone()),
+            (
+                "appended.uue",
+                [uue.clone(), b"APPENDED-MARKER".to_vec()].concat(),
+            ),
+            (
+                "wrapped.uue",
+                [
+                    b"Subject: hello\n\n".to_vec(),
+                    uue.clone(),
+                    b"-- \nsignature\n".to_vec(),
+                ]
+                .concat(),
+            ),
+        ];
+        for (name, bytes) in &legacy_cases {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            env::set_var("RUSTAR_AF", "zip");
+            env::set_var("RUSTAR_FORCE", "1");
+            let result = create_archive(&path, &inputs);
+            env::remove_var("RUSTAR_AF");
+            env::remove_var("RUSTAR_FORCE");
+            if *name == "plain.uue" {
+                result.unwrap();
+                assert_eq!(detect(&path).unwrap(), Format::Zip);
+            } else {
+                assert!(result.is_err(), "{name}");
+                assert_eq!(&fs::read(&path).unwrap(), bytes, "{name}");
+            }
+        }
+        // LZH level-0 stored entry plus terminator.
+        let lzh = {
+            let payload = b"lzh stored payload";
+            let name = "a.txt";
+            let total = 22 + name.len() + 2;
+            let mut out = vec![0u8; total];
+            out[0] = (total - 2) as u8;
+            out[2..7].copy_from_slice(b"-lh0-");
+            out[7..11]
+                .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            out[11..15]
+                .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            out[21] = name.len() as u8;
+            out[22..22 + name.len()].copy_from_slice(name.as_bytes());
+            out[1] =
+                out[2..].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            out.extend_from_slice(payload);
+            out.push(0);
+            out
+        };
+        for (name, bytes) in [
+            ("plain.lzh", lzh.clone()),
+            (
+                "appended.lzh",
+                [lzh.clone(), b"APPENDED-MARKER".to_vec()].concat(),
+            ),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, &bytes).unwrap();
+            env::set_var("RUSTAR_AF", "zip");
+            env::set_var("RUSTAR_FORCE", "1");
+            let result = create_archive(&path, &inputs);
+            env::remove_var("RUSTAR_AF");
+            env::remove_var("RUSTAR_FORCE");
+            if name == "plain.lzh" {
+                result.unwrap();
+            } else {
+                assert!(result.is_err(), "{name}");
+                assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+            }
+        }
+        // ARJ stored entry; appended and stub-prefixed
+        // forms refuse, and in-place convert refuses too.
+        let arj = {
+            fn header(
+                name: &str,
+                file_type: u8,
+                flags: u8,
+                comp: u32,
+                crc: u32,
+            ) -> Vec<u8> {
+                let mut basic = vec![0u8; 30];
+                basic[0] = 30;
+                basic[1] = 11;
+                basic[2] = 1;
+                basic[4] = flags;
+                basic[6] = file_type;
+                basic[12..16].copy_from_slice(&comp.to_le_bytes());
+                basic[16..20].copy_from_slice(&comp.to_le_bytes());
+                basic[20..24].copy_from_slice(&crc.to_le_bytes());
+                basic.extend_from_slice(name.as_bytes());
+                basic.push(0);
+                basic.push(0);
+                let mut out = vec![0x60, 0xea];
+                out.extend_from_slice(
+                    &(basic.len() as u16).to_le_bytes(),
+                );
+                out.extend_from_slice(&basic);
+                out.extend_from_slice(&crc32(&basic).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out
+            }
+            let payload = b"arj stored payload";
+            let mut out = header("test.arj", 2, 0, 0, 0);
+            out.extend(header(
+                "a.txt",
+                0,
+                0,
+                payload.len() as u32,
+                crc32(payload),
+            ));
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            out
+        };
+        for (name, bytes) in [
+            (
+                "appended.arj",
+                [arj.clone(), b"APPENDED-MARKER".to_vec()].concat(),
+            ),
+            (
+                "stub.arj",
+                [b"MZSTUBBYTES".to_vec(), arj.clone()].concat(),
+            ),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, &bytes).unwrap();
+            env::set_var("RUSTAR_AF", "zip");
+            env::set_var("RUSTAR_FORCE", "1");
+            let result = create_archive(&path, &inputs);
+            env::remove_var("RUSTAR_AF");
+            env::remove_var("RUSTAR_FORCE");
+            assert!(result.is_err(), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+            assert!(convert(&path, &path).is_err(), "convert {name}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+        }
+
+        // Prefix layers before a payload: a .Z stream, a
+        // UDF recognition sequence, an LZH level-2 header,
+        // base64 UUE behind junk with no newline, and a
+        // RAR header truncated by the payload boundary all
+        // count as layers module removal must not drop.
+        let zip_path = dir.join("payload.zip");
+        create_archive(&zip_path, &inputs).unwrap();
+        let zip_bytes = fs::read(&zip_path).unwrap();
+        let z_stream = {
+            // Literal codes at 9 bits, LSB-first blocks.
+            let mut out = vec![0x1f, 0x9d, 0x90];
+            let mut block = [0u8; 9];
+            let mut bit_pos = 0usize;
+            for code in b"hello z layer".iter().map(|b| *b as u32) {
+                for i in 0..9 {
+                    if (code >> i) & 1 != 0 {
+                        let bit = bit_pos + i;
+                        block[bit / 8] |= 1 << (bit % 8);
+                    }
+                }
+                bit_pos += 9;
+            }
+            out.extend_from_slice(&block[..bit_pos.div_ceil(8)]);
+            out
+        };
+        let udf_prefix = {
+            let mut out = vec![0u8; 32768];
+            for ident in [b"BEA01".as_slice(), b"NSR02".as_slice()] {
+                let mut sector = vec![0u8; 2048];
+                sector[1..6].copy_from_slice(ident);
+                sector[6] = 1;
+                out.extend_from_slice(&sector);
+            }
+            out
+        };
+        let lzh2_prefix = {
+            let name = b"a.txt";
+            let ext_size = 3 + name.len();
+            let total = 24 + ext_size + 2;
+            let mut out = vec![0u8; total];
+            out[0..2].copy_from_slice(&(total as u16).to_le_bytes());
+            out[2..7].copy_from_slice(b"-lh0-");
+            out[7..11].copy_from_slice(&5u32.to_le_bytes());
+            out[11..15].copy_from_slice(&5u32.to_le_bytes());
+            out[20] = 2;
+            out[24..26]
+                .copy_from_slice(&(ext_size as u16).to_le_bytes());
+            out[26] = 0x01;
+            out[27..27 + name.len()].copy_from_slice(name);
+            out.extend_from_slice(b"hello");
+            out.push(0);
+            out
+        };
+        let truncated_rar5 = {
+            let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+            out.extend_from_slice(&[0; 4]); // header CRC
+            out.push(40); // claimed header size
+            out.push(1); // main header type
+            out.extend_from_slice(&[0; 6]); // cut off here
+            out
+        };
+        let truncated_rar4 = {
+            let mut out = b"Rar!\x1a\x07\x00".to_vec();
+            out.extend_from_slice(&[0, 0, 0x73, 0, 0, 100, 0]);
+            out.extend_from_slice(&[0; 6]);
+            out
+        };
+        for (label, prefix) in [
+            ("zlayer", z_stream),
+            ("udflayer", udf_prefix),
+            ("lzh2layer", lzh2_prefix),
+            (
+                "uue64junk",
+                b"junkbegin-base64 644 s.txt\naGVsbG8=\n====\n".to_vec(),
+            ),
+            ("truncrar5", truncated_rar5),
+            ("truncrar4", truncated_rar4),
+        ] {
+            let path = dir.join(format!("{label}.exe"));
+            let bytes = [prefix.clone(), zip_bytes.clone()].concat();
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                prefix_archive_layer(&path, prefix.len() as u64)
+                    .is_some(),
+                "{label}"
+            );
+            assert!(convert_from_sfx(&path).is_err(), "s- {label}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+        }
+        // Forged minimal image magics are not an image; a
+        // structurally consistent superblock is.
+        let forged_xfs = {
+            let mut out = vec![0u8; 512];
+            out[0..4].copy_from_slice(b"XFSB");
+            out
+        };
+        let path = dir.join("forged.exe");
+        fs::write(
+            &path,
+            [forged_xfs.clone(), zip_bytes.clone()].concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            prefix_archive_layer(&path, forged_xfs.len() as u64),
+            None
+        );
+        let real_xfs = {
+            let mut out = vec![0u8; 512];
+            out[0..4].copy_from_slice(b"XFSB");
+            out[4..8].copy_from_slice(&4096u32.to_be_bytes());
+            out[100..102].copy_from_slice(&5u16.to_be_bytes());
+            out[102..104].copy_from_slice(&512u16.to_be_bytes());
+            out
+        };
+        let path = dir.join("realxfs.exe");
+        fs::write(
+            &path,
+            [real_xfs.clone(), zip_bytes.clone()].concat(),
+        )
+        .unwrap();
+        assert!(
+            prefix_archive_layer(&path, real_xfs.len() as u64).is_some()
+        );
+
+        // Salvage keeps encryption: encrypted ZIP rebuilds
+        // encrypted with the password and refuses without
+        // one; damaged encrypted RAR/ARJ/7z still report
+        // encrypted evidence instead of reading as plain.
+        let enc_zip = dir.join("enc.zip");
+        set_password(Some("salvage-pw".to_string()));
+        create_archive(&enc_zip, &inputs).unwrap();
+        assert_eq!(
+            salvage_input_encryption(&enc_zip),
+            SalvageEncryption::Encrypted
+        );
+        let salvaged = dir.join("enc-salvaged.zip");
+        repair_salvage(&enc_zip, &salvaged).unwrap();
+        assert!(zip_cd_records(&salvaged).unwrap().iter().all(|r| {
+            r.flags & 0x0001 != 0 || r.method == 99
+        }));
+        set_password(None);
+        let refused_out = dir.join("enc-refused.zip");
+        assert!(repair_salvage(&enc_zip, &refused_out).is_err());
+        assert!(!refused_out.exists());
+
+        let enc_rar = dir.join("enc.rar");
+        set_password(Some("salvage-pw".to_string()));
+        create_archive(&enc_rar, &inputs).unwrap();
+        set_password(None);
+        let mut damaged_rar = fs::read(&enc_rar).unwrap();
+        // Damage the main header (first block after the
+        // signature): its CRC no longer matches, and the
+        // walk must still reach the file header's
+        // encryption record.
+        damaged_rar[16] ^= 0xff;
+        let damaged_rar_path = dir.join("enc-damaged.rar");
+        fs::write(&damaged_rar_path, &damaged_rar).unwrap();
+        assert_eq!(
+            salvage_input_encryption(&damaged_rar_path),
+            SalvageEncryption::Encrypted
+        );
+        let refused_out = dir.join("rar-refused.zip");
+        assert!(repair_salvage(&damaged_rar_path, &refused_out).is_err());
+        assert!(!refused_out.exists());
+
+        let enc_7z = dir.join("enc.7z");
+        set_password(Some("salvage-pw".to_string()));
+        create_archive(&enc_7z, &inputs).unwrap();
+        set_password(None);
+        let mut damaged_7z = fs::read(&enc_7z).unwrap();
+        damaged_7z[12..20]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+        let damaged_7z_path = dir.join("enc-damaged.7z");
+        fs::write(&damaged_7z_path, &damaged_7z).unwrap();
+        assert_eq!(
+            salvage_input_encryption(&damaged_7z_path),
+            SalvageEncryption::Encrypted
+        );
+
+        // Garbled ARJ entry behind a damaged header CRC.
+        let garbled_arj = {
+            fn header(
+                name: &str,
+                file_type: u8,
+                flags: u8,
+                comp: u32,
+            ) -> Vec<u8> {
+                let mut basic = vec![0u8; 30];
+                basic[0] = 30;
+                basic[1] = 11;
+                basic[2] = 1;
+                basic[4] = flags;
+                basic[6] = file_type;
+                basic[12..16].copy_from_slice(&comp.to_le_bytes());
+                basic[16..20].copy_from_slice(&comp.to_le_bytes());
+                basic.extend_from_slice(name.as_bytes());
+                basic.push(0);
+                basic.push(0);
+                let mut out = vec![0x60, 0xea];
+                out.extend_from_slice(
+                    &(basic.len() as u16).to_le_bytes(),
+                );
+                out.extend_from_slice(&basic);
+                out.extend_from_slice(&crc32(&basic).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out
+            }
+            let mut out = header("test.arj", 2, 0, 0);
+            let entry_at = out.len();
+            out.extend(header("a.txt", 0, 0x01, 8));
+            out.extend_from_slice(b"garbled!");
+            out.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            // Damage the entry header's name byte so the
+            // strict parse fails on its CRC.
+            out[entry_at + 4 + 30] ^= 0xff;
+            out
+        };
+        let garbled_path = dir.join("garbled.arj");
+        fs::write(&garbled_path, &garbled_arj).unwrap();
+        assert_eq!(
+            salvage_input_encryption(&garbled_path),
+            SalvageEncryption::Encrypted
+        );
+        let refused_out = dir.join("arj-refused.zip");
+        assert!(repair_salvage(&garbled_path, &refused_out).is_err());
+        assert!(!refused_out.exists());
+
+        // Convert preserves header encryption to RAR,
+        // warns by encrypting data only to ZIP, and
+        // refuses tar for encrypted input.
+        let hp_rar = dir.join("hp.rar");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("convert-pw".to_string()));
+        create_archive(&hp_rar, &inputs).unwrap();
+        env::remove_var("RUSTAR_HP");
+        let hp_bytes = fs::read(&hp_rar).unwrap();
+        let converted = dir.join("hp-out.rar");
+        convert(&hp_rar, &converted).unwrap();
+        assert!(
+            rar5_service::service_info(&converted).header_encrypted,
+            "convert preserves header encryption"
+        );
+        set_password(None);
+        assert!(list_entry_infos(&converted).is_err());
+        set_password(Some("convert-pw".to_string()));
+        let converted_zip = dir.join("hp-out.zip");
+        convert(&hp_rar, &converted_zip).unwrap();
+        assert!(zip_cd_records(&converted_zip)
+            .unwrap()
+            .iter()
+            .all(|r| r.flags & 0x0001 != 0 || r.method == 99));
+        let converted_tar = dir.join("hp-out.tar");
+        assert!(convert(&hp_rar, &converted_tar).is_err());
+        assert!(!converted_tar.exists());
+        assert_eq!(fs::read(&hp_rar).unwrap(), hp_bytes);
+        set_password(None);
+
+        // Hybrid service state behind damage still
+        // reports: duplicate comment blocks plus a damaged
+        // end header, and an unknown service block renamed
+        // behind a broken CRC.
+        let svc = dir.join("svc.rar");
+        create_archive(&svc, &inputs).unwrap();
+        rar_set_comment(&svc, "first").unwrap();
+        let scan = rar5_service::scan(&svc).unwrap();
+        let cmt = scan
+            .blocks
+            .iter()
+            .find(|b| b.name.as_deref() == Some("CMT"))
+            .unwrap();
+        let svc_bytes = fs::read(&svc).unwrap();
+        let cmt_bytes =
+            svc_bytes[cmt.start as usize..cmt.data_end as usize]
+                .to_vec();
+        let end_start = scan
+            .blocks
+            .iter()
+            .find(|b| b.htype == 5)
+            .unwrap()
+            .start as usize;
+        let mut hybrid = svc_bytes[..end_start].to_vec();
+        hybrid.extend_from_slice(&cmt_bytes);
+        hybrid.extend_from_slice(&svc_bytes[end_start..]);
+        let last = hybrid.len() - 1;
+        hybrid[last] ^= 0xff;
+        let hybrid_path = dir.join("svc-hybrid.rar");
+        fs::write(&hybrid_path, &hybrid).unwrap();
+        let info = rar5_service::service_info(&hybrid_path);
+        assert!(info.damaged, "{info:?}");
+        assert_eq!(info.cmt_count, 2, "{info:?}");
+
+        env::set_var("RUSTAR_QO", "1");
+        let qo_path = dir.join("svc-qo.rar");
+        create_archive(&qo_path, &inputs).unwrap();
+        env::remove_var("RUSTAR_QO");
+        let mut qo_bytes = fs::read(&qo_path).unwrap();
+        let qo_at = qo_bytes
+            .windows(2)
+            .position(|w| w == b"QO")
+            .unwrap();
+        qo_bytes[qo_at] = b'Z';
+        qo_bytes[qo_at + 1] = b'Z';
+        let unknown_path = dir.join("svc-unknown.rar");
+        fs::write(&unknown_path, &qo_bytes).unwrap();
+        assert_eq!(
+            unknown_service_block(&unknown_path).as_deref(),
+            Some("ZZ")
+        );
+
+        // Header encryption with no end block still
+        // proves its end and refuses appended junk;
+        // -en with -qo refuses before creation; a
+        // secret-carrying settings import refuses.
+        let hp_en = dir.join("hp-en.rar");
+        env::set_var("RUSTAR_HP", "1");
+        env::set_var("RUSTAR_EN", "1");
+        set_password(Some("en-pw".to_string()));
+        create_archive(&hp_en, &inputs).unwrap();
+        env::remove_var("RUSTAR_HP");
+        env::remove_var("RUSTAR_EN");
+        assert!(list_entry_infos(&hp_en).is_ok());
+        ensure_no_trailing_data(&hp_en, "test").unwrap();
+        let mut junked = fs::read(&hp_en).unwrap();
+        junked.extend_from_slice(b"APPENDED-MARKER");
+        fs::write(&hp_en, &junked).unwrap();
+        assert!(ensure_no_trailing_data(&hp_en, "test").is_err());
+        set_password(None);
+        env::set_var("RUSTAR_EN", "1");
+        env::set_var("RUSTAR_QO", "1");
+        assert!(validate_create_switches(&dir.join("enqo.rar")).is_err());
+        env::remove_var("RUSTAR_EN");
+        env::remove_var("RUSTAR_QO");
+
+        let import_path = dir.join("import.txt");
+        fs::write(
+            &import_path,
+            "level = 3\nscan_cmd = \"scanner -psecret\"\n",
+        )
+        .unwrap();
+        assert!(read_settings_import(&import_path).is_err());
+        fs::write(&import_path, "level = 3\n").unwrap();
+        assert!(read_settings_import(&import_path).is_ok());
+
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
