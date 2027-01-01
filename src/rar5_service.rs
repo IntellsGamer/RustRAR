@@ -1050,6 +1050,9 @@ pub struct QoEntry {
     pub mtime: i64,
     pub attr: u32,
     pub crc: Option<u32>,
+    /// Stored CRC tweaked with the hash key (encryption
+    /// record flag 0x0002): not a plain CRC.
+    pub crc_tweaked: bool,
     pub blake2: Option<[u8; 32]>,
     pub link_target: Option<String>,
     pub hard_link: bool,
@@ -1108,6 +1111,7 @@ fn decode_cached_header(header: &[u8]) -> Option<Option<QoEntry>> {
         mtime,
         attr,
         crc,
+        crc_tweaked: false,
         blake2: None,
         link_target: None,
         hard_link: false,
@@ -1119,6 +1123,15 @@ fn decode_cached_header(header: &[u8]) -> Option<Option<QoEntry>> {
     for (rec_type, rec_body) in extra_records(extra) {
         let mut rp = 0usize;
         match rec_type {
+            1 => {
+                // Encryption record: version, then flags;
+                // flag 0x0002 tweaks the stored checksums.
+                if vint(rec_body, &mut rp) == Some(0) {
+                    if let Some(flags) = vint(rec_body, &mut rp) {
+                        entry.crc_tweaked = flags & 0x0002 != 0;
+                    }
+                }
+            }
             2 => {
                 if vint(rec_body, &mut rp) == Some(0) && rec_body.len() >= rp + 32 {
                     let mut digest = [0u8; 32];

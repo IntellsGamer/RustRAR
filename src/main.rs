@@ -13353,6 +13353,7 @@ fn legacy_entry_infos(path: &Path, kind: legacy::Kind) -> io::Result<Vec<EntryIn
                 String::new()
             },
             crc: e.crc,
+            crc_tweaked: false,
             blake2: None,
             mode: e.mode,
             mtime: e.mtime,
@@ -19574,6 +19575,11 @@ pub struct EntryInfo {
     pub packed: Option<u64>,
     pub modified: String,
     pub crc: Option<u32>,
+    /// Stored CRC is tweaked with the hash key (encrypted
+    /// RAR5 entry): extraction verifies it in tweaked form,
+    /// so a plain-CRC comparison against it would always
+    /// mismatch.
+    pub crc_tweaked: bool,
     /// BLAKE2sp digest when the entry stores one instead of a
     /// CRC32 (RAR5 -htb); crc is None then.
     pub blake2: Option<[u8; 32]>,
@@ -19609,6 +19615,7 @@ impl EntryInfo {
             packed: None,
             modified: String::new(),
             crc: None,
+            crc_tweaked: false,
             blake2: None,
             mode: 0,
             mtime: 0,
@@ -19725,6 +19732,7 @@ fn list_entry_infos_inner(
                     packed: Some(r.comp),
                     modified: r.modified,
                     crc: Some(r.crc),
+                    crc_tweaked: false,
                     blake2: None,
                     mode: r.mode,
                     mtime: r.mtime,
@@ -19798,6 +19806,7 @@ fn list_entry_infos_inner(
                     packed: Some(entry.compressed_size),
                     modified: if mtime > 0 { fmt_unix_time(mtime as u64) } else { String::new() },
                     crc: None,
+                    crc_tweaked: false,
                     blake2: None,
                     // Full mode incl. type bits (symlink detection);
                     // permission-only consumers mask with 0o7777.
@@ -19840,6 +19849,7 @@ fn list_entry_infos_inner(
                     packed: None,
                     modified: fmt_unix_time(mtime.max(0) as u64),
                     crc: None,
+                    crc_tweaked: false,
                     blake2: None,
                     // Type bits for links so filtered extraction can
                     // tell a symlink (mode 0o120000) from a hard link
@@ -19889,6 +19899,7 @@ fn list_entry_infos_inner(
                             String::new()
                         },
                         crc: e.crc,
+                        crc_tweaked: e.crc_tweaked,
                         blake2: e.blake2,
                         mode: rar_full_mode(e.attr),
                         mtime: e.mtime,
@@ -20213,6 +20224,9 @@ trait NativeEntry: Clone + Send {
     }
     fn packed_size(&self) -> u64;
     fn data_crc32(&self) -> Option<u32>;
+    fn crc_tweaked(&self) -> bool {
+        false
+    }
     fn blake2sp(&self) -> Option<[u8; 32]> {
         None
     }
@@ -20270,6 +20284,11 @@ impl NativeEntry for rar5_decode::Entry {
     }
     fn packed_size(&self) -> u64 { self.packed_size }
     fn data_crc32(&self) -> Option<u32> { self.data_crc32 }
+    fn crc_tweaked(&self) -> bool {
+        self.encryption
+            .as_ref()
+            .is_some_and(|e| e.flags & 0x0002 != 0)
+    }
     fn blake2sp(&self) -> Option<[u8; 32]> { self.blake2sp }
     fn owner(&self) -> (Option<u32>, Option<u32>) { (self.uid, self.gid) }
 }
@@ -20391,6 +20410,7 @@ fn rar_entry_infos_native_impl<A: NativeArchive>(
                 String::new()
             },
             crc: if blake2.is_some() { None } else { e.data_crc32() },
+            crc_tweaked: e.crc_tweaked(),
             blake2,
             mode: rar_full_mode(e.attributes() as u32),
             mtime,
@@ -26415,7 +26435,7 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
                 skipped += 1;
                 continue;
             }
-            if let Some(want) = entry.crc {
+            if let Some(want) = entry.crc.filter(|_| !entry.crc_tweaked) {
                 if crc != want {
                     println!(
                         "warning: CRC mismatch for {}, recovered anyway",

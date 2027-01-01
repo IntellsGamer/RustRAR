@@ -4200,6 +4200,17 @@ mod enc_tests {
         body.extend_from_slice(&check);
         bytes.extend_from_slice(&crate::rar5_block(4, 0, None, None, &body));
         let mut iv_counter = 1u8;
+        // The scan keeps the main header out of `blocks`;
+        // it is encrypted like every other block header and
+        // must come before the file block.
+        {
+            let header =
+                &plain_bytes[scan.main.start as usize..scan.main.header_end as usize];
+            let iv = [iv_counter; 16];
+            iv_counter += 1;
+            bytes.extend_from_slice(&iv);
+            bytes.extend_from_slice(&crate::aes256_cbc_encrypt(&key, &iv, header));
+        }
         for block in &scan.blocks {
             let header = &plain_bytes[block.start as usize..block.header_end as usize];
             let iv = [iv_counter; 16];
