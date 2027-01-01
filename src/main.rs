@@ -57958,15 +57958,20 @@ mod tests {
         let dir = unique_temp_dir("rustrar-arm46b-test").unwrap();
         // A list file whose name carries a wildcard
         // character is read as that file, not expanded as
-        // a pattern against the directory.
-        let list = dir.join("my*list.txt");
-        fs::write(&list, "one.txt\ntwo.txt\n").unwrap();
-        let expanded = expand_listfiles(&[format!(
-            "@{}",
-            list.to_string_lossy()
-        )])
-        .unwrap();
-        assert_eq!(expanded, ["one.txt", "two.txt"]);
+        // a pattern against the directory. Windows file
+        // names cannot carry the wildcard character, so
+        // this fixture only exists off Windows.
+        #[cfg(not(windows))]
+        {
+            let list = dir.join("my*list.txt");
+            fs::write(&list, "one.txt\ntwo.txt\n").unwrap();
+            let expanded = expand_listfiles(&[format!(
+                "@{}",
+                list.to_string_lossy()
+            )])
+            .unwrap();
+            assert_eq!(expanded, ["one.txt", "two.txt"]);
+        }
         // Quoted mask-list entries keep inner spaces and
         // lose the framing quotes; a mask carrying a line
         // break refuses instead of splitting in the
