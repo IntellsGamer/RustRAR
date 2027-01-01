@@ -1485,7 +1485,10 @@ fn load_kv(path: &Path) -> HashMap<String, String> {
         let text = crate::decode_config_text(&raw);
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                map.insert(k.trim().to_string(), v.trim().to_string());
+                map.insert(
+                    k.trim().to_string(),
+                    crate::batch2::line_value_decode(v),
+                );
             }
         }
     }
@@ -1499,7 +1502,10 @@ fn save_kv(path: &Path, map: &HashMap<String, String>) -> io::Result<()> {
     keys.sort();
     let mut text = String::new();
     for k in keys {
-        text.push_str(&format!("{k}={}\n", map[k]));
+        text.push_str(&format!(
+            "{k}={}\n",
+            crate::batch2::line_value_encode(&map[k])
+        ));
     }
     crate::atomic_write(path, text.as_bytes())
 }
@@ -1508,7 +1514,7 @@ fn load_lines(path: &Path) -> Vec<String> {
         .map(|raw| {
             crate::decode_config_text(&raw)
                 .lines()
-                .map(|l| l.trim().to_string())
+                .map(crate::batch2::line_value_decode)
                 .filter(|l| !l.is_empty())
                 .collect()
         })
@@ -1518,7 +1524,15 @@ fn save_lines(path: &Path, lines: &[String]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, lines.join("\n"))
+    // Atomic, like the extra file: a plain write follows
+    // a planted symlink at the favorites/history path
+    // and truncates whatever it points at.
+    let text = lines
+        .iter()
+        .map(|l| crate::batch2::line_value_encode(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    crate::atomic_write(path, text.as_bytes())
 }
 fn log_line(text: &str) {
     if extra_get("write_log").as_deref() == Some("0") {
@@ -1651,6 +1665,16 @@ impl EnvGuard {
             _lock: lock,
         };
         if outermost {
+            // Credentials never ride the environment during
+            // an operation, as in the other front end, and
+            // are not restored afterwards: children must
+            // not inherit them. RARINISWITCHES stays, as
+            // configuration the operation itself reads.
+            for key in crate::CREDENTIAL_ENV_VARS {
+                if *key != "RARINISWITCHES" {
+                    std::env::remove_var(key);
+                }
+            }
             let mut clear: Vec<(&str, Option<&str>)> =
                 CANONICAL_OP_ENV.iter().map(|k| (*k, None)).collect();
             clear.extend(
@@ -12715,15 +12739,26 @@ fn import_settings(app: *mut App) {
             // lands first, so a failed core save leaves the
             // current extra/favorites untouched.
             let bundle = match std::fs::read(&p) {
-                Ok(raw) => match crate::batch2::bundle_sections(
-                    &crate::decode_config_text(&raw),
-                ) {
-                    Ok(bundle) => bundle,
-                    Err(e) => {
-                        err_box((*app).hwnd, &format!("Import failed: {e}"));
+                Ok(raw) => {
+                    let text = crate::decode_config_text(&raw);
+                    // A file carrying no settings at all
+                    // must not import as defaults over the
+                    // current settings.
+                    if !crate::settings_text_recognized(&text) {
+                        err_box(
+                            (*app).hwnd,
+                            "Import failed: no settings found in that file",
+                        );
                         return;
                     }
-                },
+                    match crate::batch2::bundle_sections(&text) {
+                        Ok(bundle) => bundle,
+                        Err(e) => {
+                            err_box((*app).hwnd, &format!("Import failed: {e}"));
+                            return;
+                        }
+                    }
+                }
                 Err(e) => {
                     err_box((*app).hwnd, &format!("Import failed: {e}"));
                     return;
@@ -12808,14 +12843,14 @@ fn export_settings(app: *mut App, ini: bool) {
                 let text = format!(
                     "[RustRAR]\nLevel={}\nMethod={}\nSolid={}\nOverwriteMode={}\nDictionaryBytes={}\nThreads={}\nUpdateMode={}\nDefaultProfile={}\nDefaultFormat={}\n",
                     settings.level.clamp(0, 9),
-                    settings.method.replace(['\n', '\r'], " "),
+                    crate::ini_settings_value(&settings.method),
                     settings.solid as u8,
-                    settings.overwrite_mode.replace(['\n', '\r'], " "),
+                    crate::ini_settings_value(&settings.overwrite_mode),
                     settings.dictionary,
                     settings.threads.min(64),
                     settings.update_mode.min(3),
-                    settings.default_profile.replace(['\n', '\r'], " "),
-                    settings.default_format.replace(['\n', '\r'], " "),
+                    crate::ini_settings_value(&settings.default_profile),
+                    crate::ini_settings_value(&settings.default_format),
                 );
                 match crate::atomic_write(&path, text.as_bytes()) {
                     Ok(()) => info_box(

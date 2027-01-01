@@ -6,6 +6,11 @@ This sparse package registers the same CLSID for the modern menu.
 Status: the manifest is maintained and the manually dispatched CI
 build workflow packs the unsigned package (`RustRAR.msix` in the
 build artifact) so manifest/packaging breakage is caught early.
+Packing runs with validation skipped (the executable and DLL are
+external content, so they are not in the package to validate), so
+the workflow parses the manifest itself and checks the identity,
+the device-family floor, and that the COM class and both verbs
+name the CLSID the shell DLL registers.
 It is **not**
 installed by the NSIS installer yet, because installing a sparse
 package requires a signature Windows trusts, and that choice has

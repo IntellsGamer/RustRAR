@@ -17,18 +17,26 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q 7zip 7zip-rar libarchive-tools unar
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Unit tests
         # Serial: tests drive switches through process-global
         # RUSTAR_* env vars, so parallel tests leak switches
         # (e.g. -rr) into each other and fail nondeterministically.
-        run: cargo test --release -- --test-threads=1
+        # The list count proves the suite is actually in the
+        # test binary: a cfg change that empties it would
+        # otherwise pass silently.
+        run: |
+          listed=$(cargo test --release --locked -- --list)
+          count=$(printf '%s\n' "$listed" | grep -c ': test$' || true)
+          echo "unit tests listed: $count"
+          test "$count" -ge 100
+          cargo test --release --locked -- --test-threads=1
       - name: Shell crate tests
         # On Linux the shell crate is an empty stub, so this
         # only proves the stub compiles; the real shell tests
         # run in the windows job below, where the
         # implementation is cfg(windows).
-        run: cargo test --release -p rustrar-shell -- --test-threads=1
+        run: cargo test --release --locked -p rustrar-shell -- --test-threads=1
       - name: Second-reader cross-check
         run: bash tests/crosscheck.sh ./target/release/rustrar
   windows:
@@ -102,7 +110,7 @@ jobs:
           if ($hits) { throw "foreign branding found: $($hits[0].Path):$($hits[0].LineNumber)" }
           if (-not (Test-Path LICENSE)) { throw "LICENSE missing" }
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Unit tests (Windows implementation)
         # The Win32 front end is cfg(windows): only this job
         # compiles its unit tests, so they must run here, not
@@ -113,17 +121,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $listed = cargo test --release -- --list 2>&1 | Out-String
+          $listed = cargo test --release --locked -- --list 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed: $LASTEXITCODE" }
+          $count = ([regex]::Matches($listed, ': test')).Count
+          if ($count -lt 100) { throw "only $count unit tests in the Windows test binary" }
+          Write-Host "unit tests listed: $count"
           foreach ($name in 'additional_switches_accept_mlp_mc_me', 'elevation_replays_recorded_action_for_same_archive', 'silent_only_explicit_values_suppress_prompts', 'bare_rc_stale_sets_and_duplicate_volumes') {
             if ($listed -notmatch [regex]::Escape($name)) {
               throw "Win32 unit test $name missing from the Windows test binary"
             }
           }
-          cargo test --release -- --test-threads=1
+          cargo test --release --locked -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed: $LASTEXITCODE" }
       - name: Build shell extension DLL
-        run: cargo build --release -p rustrar-shell
+        run: cargo build --release --locked -p rustrar-shell
       - name: Shell crate tests (Windows implementation)
         # The shell implementation is cfg(windows): only this
         # job actually compiles and runs its unit tests. The
@@ -133,18 +144,18 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $listed = cargo test --release -p rustrar-shell -- --list 2>&1 | Out-String
+          $listed = cargo test --release --locked -p rustrar-shell -- --list 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed: $LASTEXITCODE" }
           $count = ([regex]::Matches($listed, ': test')).Count
-          if ($count -lt 1) { throw "no shell unit tests in the Windows test binary" }
+          if ($count -lt 3) { throw "only $count shell unit tests in the Windows test binary" }
           Write-Host "shell unit tests listed: $count"
-          cargo test --release -p rustrar-shell -- --test-threads=1
+          cargo test --release --locked -p rustrar-shell -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw "shell cargo test failed: $LASTEXITCODE" }
       - name: Build 32-bit shell extension DLL
         shell: pwsh
         run: |
           rustup target add i686-pc-windows-msvc
-          cargo build --release -p rustrar-shell --target i686-pc-windows-msvc
+          cargo build --release --locked -p rustrar-shell --target i686-pc-windows-msvc
           Copy-Item target\i686-pc-windows-msvc\release\RustRARExt.dll target\release\RustRARExt32.dll
       # Windows runtime smoke: actually run the built exe on the NTFS
       # runner. Covers RAR compression, ZIP, Persian names, -os NTFS
@@ -277,6 +288,42 @@ jobs:
           if ($manifest -notmatch "Version=`"$env:VERSION\.0`"") {
             throw "msix/AppxManifest.xml Identity Version is not $env:VERSION.0"
           }
+          # makeappx pack runs with /nv below because the
+          # executable and DLL are external content, so it
+          # does not validate the manifest: parse it here
+          # and check the wiring a schema check would not
+          # catch anyway. The COM class and both verbs must
+          # name the CLSID the shell DLL registers, the
+          # application and class must name the shipped
+          # files, external content must stay allowed, and
+          # the device-family floor must cover the sparse
+          # package model.
+          [xml]$doc = $manifest
+          $identity = $doc.Package.Identity
+          if ($identity.Name -ne 'RustRAR.ShellExtension') {
+            throw "msix Identity Name is $($identity.Name)"
+          }
+          $family = $doc.Package.Dependencies.TargetDeviceFamily
+          if ([version]$family.MinVersion -lt [version]'10.0.19041.0') {
+            throw "msix MinVersion $($family.MinVersion) predates the sparse package model"
+          }
+          $shell = Get-Content shell\src\lib.rs -Raw
+          if ($shell -notmatch 'CLSID_STR: &str = "\{([0-9A-F-]+)\}"') {
+            throw 'shell CLSID_STR not found'
+          }
+          $clsid = $Matches[1]
+          foreach ($needle in @(
+            "Id=`"$clsid`" Path=`"RustRARExt.dll`"",
+            "Clsid=`"$clsid`"",
+            'Executable="rustrar.exe"',
+            '<uap10:AllowExternalContent>true</uap10:AllowExternalContent>'
+          )) {
+            if (-not $manifest.Contains($needle)) {
+              throw "msix/AppxManifest.xml is missing $needle"
+            }
+          }
+          $verbs = ([regex]::Matches($manifest, "Clsid=`"$clsid`"")).Count
+          if ($verbs -ne 2) { throw "msix manifest has $verbs context-menu verbs, want 2" }
           New-Item -ItemType Directory -Force msix\Assets | Out-Null
           Copy-Item assets\rustrar-logo.png msix\Assets\logo.png
           $makeappx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' |

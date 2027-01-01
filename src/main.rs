@@ -619,6 +619,22 @@ pub(crate) const GUARD_ENV_VARS: &[&str] = &[
     "RUSTAR_ELEVATE_DRY",
 ];
 
+/// Front-end variables spelled with the product name
+/// rather than the operation prefix: the theme choice,
+/// the software-rendering relaunch marker, and the
+/// dialog-evidence hooks. They are this program's own
+/// state, so another program never inherits them, and a
+/// relaunched copy never inherits the evidence hooks or
+/// the rendering marker (the relaunch that wants the
+/// marker sets it explicitly after scrubbing).
+pub(crate) const GUI_ENV_VARS: &[&str] = &[
+    "RUSTRAR_THEME",
+    "RUSTRAR_MESA",
+    "RUSTRAR_GUI_EVIDENCE",
+    "RUSTRAR_EVIDENCE_FORMAT",
+    "RUSTRAR_EVIDENCE_DROPDOWN",
+];
+
 /// Remove operation and guard variables from a child
 /// command, keeping process configuration (config and
 /// vault locations). Used for a relaunched copy of this
@@ -636,6 +652,9 @@ pub(crate) fn scrub_operation_env(
         cmd.env_remove(env_key);
     }
     for key in GUARD_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    for key in GUI_ENV_VARS {
         cmd.env_remove(key);
     }
     cmd
@@ -667,6 +686,7 @@ fn external_env_keys() -> Vec<&'static str> {
         .iter()
         .chain(CANONICAL_OP_ENV.iter())
         .chain(GUARD_ENV_VARS.iter())
+        .chain(GUI_ENV_VARS.iter())
         .chain(OP_ENV_EXCLUSIONS.iter())
     {
         if !keys.contains(key) {
@@ -6629,6 +6649,24 @@ fn quote_settings_value(value: &str) -> String {
     out
 }
 
+/// One string value in the ini export form. A plain value
+/// stays plain, as the classic ini spelling expects; a
+/// value the ini grammar would trim, comment out, or
+/// split (edge spaces, '#', a leading quote, a line
+/// break) is quoted, which the importer reads back
+/// exactly instead of importing a shortened value.
+pub(crate) fn ini_settings_value(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.trim() == value
+        && !value.starts_with('"')
+        && !value.contains(['#', '\n', '\r']);
+    if plain {
+        value.to_string()
+    } else {
+        quote_settings_value(value)
+    }
+}
+
 /// Keys the settings writer owns; every other line in an
 /// existing file is preserved on save. The ini spellings
 /// are owned too: preserving one beside the canonical key
@@ -6766,6 +6804,37 @@ pub fn load_settings_from(path: &Path) -> Settings {
     s
 }
 
+/// True when a settings text carries anything an import
+/// would apply: a core key in a core section, or a bundle
+/// section. Importing a file with neither (a favorites
+/// list picked by mistake, an empty file) would otherwise
+/// silently replace the current settings with defaults.
+pub(crate) fn settings_text_recognized(text: &str) -> bool {
+    if matches!(batch2::bundle_sections(text), Ok(Some(_))) {
+        return true;
+    }
+    let mut core_section = true;
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(core) = settings_core_section(trimmed) {
+            core_section = core;
+            continue;
+        }
+        if !core_section {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once('=') {
+            if SETTINGS_KEYS.contains(&key.trim().to_ascii_lowercase().as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn save_settings(s: &Settings) -> io::Result<()> {
     if let Ok(mut cache) = SETTINGS_CACHE.lock() {
         *cache = None;
@@ -6787,6 +6856,24 @@ pub fn save_settings_bundle_to(
     path: &Path,
     sections: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 ) -> io::Result<()> {
+    // The export target must not be one of the live
+    // settings files, under any spelling of its path:
+    // writing the bundle over the extra or favorites file
+    // corrupts the file the next load reads as plain
+    // key=value or one-path-per-line, and writing it over
+    // the config replaces the live settings with the
+    // export instead of a copy of them.
+    let live = [
+        config_path(),
+        config_dir().join("win32-extra.txt"),
+        config_dir().join("gui-extra.txt"),
+        config_dir().join("favorites.txt"),
+    ];
+    if live.iter().any(|file| paths_alias(path, file)) {
+        return Err(bad(
+            "export target is a live settings file; choose a different file",
+        ));
+    }
     save_settings_to_inner(s, path, Some(&batch2::bundle_encode(sections)))
 }
 
@@ -7467,17 +7554,26 @@ pub(crate) fn decode_config_text(raw: &[u8]) -> String {
         (&[0x00, 0x00, 0xFE, 0xFF][..], false),
     ] {
         if let Some(rest) = raw.strip_prefix(bom) {
-            return rest
+            // An invalid scalar or a truncated final unit
+            // becomes a replacement character, never a
+            // silent deletion: dropping it would join the
+            // halves around it into a key or value the
+            // file never contained.
+            let mut text: String = rest
                 .chunks_exact(4)
-                .filter_map(|quad| {
+                .map(|quad| {
                     let value = if little {
                         u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]])
                     } else {
                         u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]])
                     };
-                    char::from_u32(value)
+                    char::from_u32(value).unwrap_or('\u{fffd}')
                 })
                 .collect();
+            if rest.len() % 4 != 0 {
+                text.push('\u{fffd}');
+            }
+            return text.trim_start_matches('\u{feff}').to_string();
         }
     }
     for (bom, little) in [(&[0xFF, 0xFE][..], true), (&[0xFE, 0xFF][..], false)] {
@@ -7492,13 +7588,24 @@ pub(crate) fn decode_config_text(raw: &[u8]) -> String {
                     }
                 })
                 .collect();
-            return String::from_utf16_lossy(&units);
+            let mut text = String::from_utf16_lossy(&units).into_owned();
+            if rest.len() % 2 != 0 {
+                text.push('\u{fffd}');
+            }
+            return text.trim_start_matches('\u{feff}').to_string();
         }
     }
     if let Some(text) = utf16_bomless_text(raw) {
         return text;
     }
-    decode_raw_name(raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw))
+    // Every leading UTF-8 byte order mark is framing: a
+    // file saved twice through editors that each add one
+    // must not leave a mark glued to its first key.
+    let mut rest = raw;
+    while let Some(stripped) = rest.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        rest = stripped;
+    }
+    decode_raw_name(rest)
 }
 
 /// Split an ini/RARINISWITCHES switch string. A quoted
@@ -36600,28 +36707,60 @@ fn resolve_sfx_stem(path: &Path, extensions: &[&str]) -> io::Result<PathBuf> {
             return Ok(path.to_path_buf());
         }
     }
-    // Candidate extensions match case-insensitively:
-    // `s setup` beside setup.RAR names that archive on a
-    // case-sensitive filesystem too, and setup.rar beside
-    // setup.RAR is ambiguous rather than a guess.
+    // Candidate names match under the equivalence
+    // case- and normalization-insensitive filesystems
+    // apply: `s setup` beside setup.RAR names that
+    // archive on a case-sensitive filesystem too, a
+    // composed stem names its decomposed archive (and
+    // the pair together is ambiguous), and trailing
+    // dots/spaces are the same bare name on the
+    // filesystems that strip them. A name that is not
+    // valid UTF-8 compares by its exact bytes instead:
+    // lossy decoding would collapse distinct names onto
+    // one replacement character and could resolve the
+    // stem to a different archive than the one named.
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let stem = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let stem_os = path.file_name().unwrap_or_default();
+    let stem = stem_os.to_str().map(|s| {
+        s.trim_end_matches(['.', ' ']).to_string()
+    });
+    let stem_bytes = os_bytes(stem_os);
+    let stem_bytes = stem_bytes
+        .iter()
+        .rposition(|b| *b != b'.' && *b != b' ')
+        .map(|end| &stem_bytes[..=end])
+        .unwrap_or(&[]);
+    if stem_bytes.is_empty() {
+        return Ok(path.to_path_buf());
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = fs::read_dir(&parent) {
         for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if extensions
-                .iter()
-                .any(|want| name.eq_ignore_ascii_case(&format!("{stem}.{want}")))
-                && entry.path().is_file()
-            {
+            let name_os = entry.file_name();
+            let matches = extensions.iter().any(|want| {
+                if let (Some(stem), Some(name)) = (&stem, name_os.to_str()) {
+                    fold_key(name.trim_end_matches(['.', ' ']))
+                        == fold_key(&format!("{stem}.{want}"))
+                } else {
+                    let name_bytes = os_bytes(&name_os);
+                    let name_bytes = name_bytes
+                        .iter()
+                        .rposition(|b| *b != b'.' && *b != b' ')
+                        .map(|end| &name_bytes[..=end])
+                        .unwrap_or(&[]);
+                    name_bytes.len() == stem_bytes.len() + 1 + want.len()
+                        && name_bytes[..stem_bytes.len()]
+                            .eq_ignore_ascii_case(stem_bytes)
+                        && name_bytes[stem_bytes.len()] == b'.'
+                        && name_bytes[stem_bytes.len() + 1..]
+                            .eq_ignore_ascii_case(want.as_bytes())
+                }
+            });
+            if matches && entry.path().is_file() {
                 candidates.push(entry.path());
             }
         }
@@ -43988,6 +44127,41 @@ mod tests {
         assert_eq!(bundle["extra"]["fresh"], "2");
         assert!(bundle["favorites"].is_empty(), "{text}");
         assert_eq!(load_settings_from(&path).level, 9);
+        // Repeated byte order marks are framing, in UTF-8
+        // and after UTF-16 decoding alike; an invalid
+        // UTF-32 scalar becomes a replacement character
+        // instead of joining the halves around it.
+        fs::write(&path, b"\xef\xbb\xbf\xef\xbb\xbflevel = 4\n").unwrap();
+        assert_eq!(load_settings_from(&path).level, 4);
+        let mut utf16 = vec![0xFF, 0xFE, 0xFF, 0xFE];
+        for unit in "level = 5\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, &utf16).unwrap();
+        assert_eq!(load_settings_from(&path).level, 5);
+        let mut utf32 = vec![0xFF, 0xFE, 0x00, 0x00];
+        for value in ['l' as u32, 0x0011_0000, 'e' as u32] {
+            utf32.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(decode_config_text(&utf32), "l\u{fffd}e");
+        // Import recognition: core keys and bundle
+        // sections count; a favorites list or an empty
+        // file does not, so it cannot import as defaults.
+        assert!(settings_text_recognized("level = 3\n"));
+        assert!(settings_text_recognized("[extra]\ntheme=dark\n"));
+        assert!(!settings_text_recognized("C:\\Docs\nD:\\Music\n"));
+        assert!(!settings_text_recognized(""));
+        // Ini export values quote only when the grammar
+        // would mangle them, and read back exactly.
+        for value in ["zstd", " my profile ", "a#b", "\"quoted\"", ""] {
+            fs::write(
+                &path,
+                format!("[RustRAR]\nDefaultProfile={}\n", ini_settings_value(value)),
+            )
+            .unwrap();
+            assert_eq!(load_settings_from(&path).default_profile, value);
+        }
+        assert_eq!(ini_settings_value("zstd"), "zstd");
         // Fold ordering is canonical for a long descending
         // mark run, and equal to the ascending spelling.
         // Classes 230, 220, 202, 1 repeating: every mark
@@ -44047,6 +44221,41 @@ mod tests {
                     .to_string_lossy()
                     .to_lowercase(),
                 "setup.rar"
+            );
+        }
+        // Bare-stem equivalence is Unicode-folded and
+        // trailing-dot tolerant, and a non-UTF-8 stem
+        // compares by exact bytes: a composed stem names
+        // its decomposed archive, `setup.` names
+        // setup.rar, and distinct non-UTF-8 names never
+        // collapse onto one replacement character.
+        let stem_dir = unique_temp_dir("rustrar-bare-stem").unwrap();
+        fs::write(stem_dir.join("cafe\u{301}.rar"), b"x").unwrap();
+        assert_eq!(
+            resolve_sfx_stem(&stem_dir.join("caf\u{e9}"), &["rar", "zip"]).unwrap(),
+            stem_dir.join("cafe\u{301}.rar")
+        );
+        fs::write(stem_dir.join("tool.rar"), b"x").unwrap();
+        assert_eq!(
+            resolve_sfx_stem(&stem_dir.join("tool."), &["rar", "zip"]).unwrap(),
+            stem_dir.join("tool.rar")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let other = stem_dir.join(std::ffi::OsStr::from_bytes(b"bad\xfe.rar"));
+            fs::write(&other, b"x").unwrap();
+            let named = stem_dir.join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+            assert_eq!(
+                resolve_sfx_stem(&named, &["rar", "zip"]).unwrap(),
+                named,
+                "a different non-UTF-8 archive must not resolve"
+            );
+            let exact = stem_dir.join(std::ffi::OsStr::from_bytes(b"bad\xff.rar"));
+            fs::write(&exact, b"x").unwrap();
+            assert_eq!(
+                resolve_sfx_stem(&named, &["rar", "zip"]).unwrap(),
+                exact
             );
         }
         // -af does not waive the appended-data refusal on
@@ -47052,6 +47261,11 @@ mod tests {
             "RUSTAR_ELEVATE_DRY",
             "RUSTAR_CONFIG",
             "RUSTAR_VAULT",
+            "RUSTRAR_THEME",
+            "RUSTRAR_MESA",
+            "RUSTRAR_GUI_EVIDENCE",
+            "RUSTRAR_EVIDENCE_FORMAT",
+            "RUSTRAR_EVIDENCE_DROPDOWN",
         ] {
             assert!(removed.iter().any(|k| k == key), "{key} leaks externally");
         }
@@ -47059,7 +47273,13 @@ mod tests {
         scrub_credential_env(&mut relaunched);
         scrub_operation_env(&mut relaunched);
         let removed = removed_keys(&relaunched);
-        for key in ["RUSTAR_ILOG", "RUSTAR_IBCK_CHILD", "RUSTAR_ELEVATED_RETRY"] {
+        for key in [
+            "RUSTAR_ILOG",
+            "RUSTAR_IBCK_CHILD",
+            "RUSTAR_ELEVATED_RETRY",
+            "RUSTRAR_GUI_EVIDENCE",
+            "RUSTRAR_MESA",
+        ] {
             assert!(removed.iter().any(|k| k == key), "{key} leaks to relaunch");
         }
         for key in ["RUSTAR_CONFIG", "RUSTAR_VAULT"] {
