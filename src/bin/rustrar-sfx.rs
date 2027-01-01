@@ -348,6 +348,77 @@ fn value_is_credential(value: &str) -> bool {
         })
 }
 
+/// True for an ambient environment name that carries a
+/// secret or a capability to use one, whatever program
+/// set it. Setup is archive-authored code: it must not
+/// inherit the user's ambient secrets along with the
+/// ordinary environment. Session markers are excluded:
+/// a session-bus address is configuration, not a
+/// credential.
+fn env_name_is_secret(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    // The shell's working-directory variables are not
+    // password abbreviations.
+    if matches!(normalized.as_str(), "PWD" | "OLDPWD") {
+        return false;
+    }
+    if matches!(
+        normalized.as_str(),
+        "SSHAUTHSOCK" | "GPGAGENTINFO" | "KUBECONFIG" | "NETRC"
+    ) || [
+        "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
+        "SECRET", "TOKEN", "APIKEY", "PRIVATEKEY",
+        "CREDENTIAL", "ACCESSKEY", "AUTHKEY", "MASTERKEY",
+        "ENCRYPTIONKEY", "SIGNINGKEY", "SESSIONKEY",
+        "KEYSTORE", "KEYFILE", "KEYPAIR", "COOKIE",
+        "BEARER", "CONNECTIONSTRING", "DATABASEURL",
+        "REDISURL", "AMQPURL", "MONGODBURI", "WEBHOOK",
+        "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
+        "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
+        "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
+        "BANKACCOUNT", "ROUTINGNUMBER",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
+    let mut token = String::new();
+    let mut prev_lower = false;
+    let mut tokens: Vec<String> = Vec::new();
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !token.is_empty() {
+                tokens.push(std::mem::take(&mut token));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if prev_lower && c.is_ascii_uppercase() && !token.is_empty() {
+            tokens.push(std::mem::take(&mut token));
+        }
+        prev_lower = c.is_ascii_lowercase();
+        token.push(c.to_ascii_uppercase());
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens.iter().any(|token| {
+        let word = token.trim_end_matches(|c: char| c.is_ascii_digit());
+        matches!(
+            word,
+            "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "JWT"
+                | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN" | "DSN"
+                | "SALT" | "VAULT" | "OAUTH" | "PGP" | "GPG"
+                | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
+        )
+    })
+}
+
 fn expand_vars(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
@@ -2377,12 +2448,18 @@ fn run() -> io::Result<()> {
             // variable under this program's own prefixes,
             // whatever its spelling, is operation state for
             // this stub, not configuration for the child.
+            // Ambient secret variables and alias variables
+            // carrying a held credential go too: Setup is
+            // archive-authored code running with the user's
+            // environment.
             let mut setup_cmd = std::process::Command::new(&program_path);
-            for (key, _) in env::vars_os() {
+            for (key, value) in env::vars_os() {
                 let upper = key.to_string_lossy().to_ascii_uppercase();
                 if upper.starts_with("RUSTAR_")
                     || upper.starts_with("RUSTRAR_")
                     || upper.starts_with("RARINI")
+                    || env_name_is_secret(&key.to_string_lossy())
+                    || value_is_credential(&value.to_string_lossy())
                 {
                     setup_cmd.env_remove(&key);
                 }
@@ -2688,6 +2765,14 @@ mod tests {
         env::set_var("EXAMPLE_COMPASS_X", "north");
         assert_eq!(expand_vars("%EXAMPLE_COMPASS_X%"), "north");
         env::remove_var("EXAMPLE_COMPASS_X");
+        // Ambient secrets are scrubbed from the Setup
+        // child's environment by name; session-bus
+        // configuration is not a credential and survives.
+        assert!(env_name_is_secret("AWS_SECRET_ACCESS_KEY"));
+        assert!(env_name_is_secret("SSH_AUTH_SOCK"));
+        assert!(env_name_is_secret("myPassword"));
+        assert!(!env_name_is_secret("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!env_name_is_secret("KEYBOARD_LAYOUT"));
         // Expansion cannot inject Setup arguments: the
         // command is split first, each part expanded.
         env::set_var("EXAMPLE_DIR_X", "C:\\a b\" /evil");

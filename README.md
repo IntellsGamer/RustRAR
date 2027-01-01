@@ -621,8 +621,9 @@ uncompressed contents plus a combined digest.
 - Solid by extension: `-se` groups solid blocks by file extension
   (like `-s=e`); it is not an extension filter — use `-n*.<ext>` to
   archive only files with a given extension, and `-se<ext>` refuses.
-- Error output: `-ierr` sends messages to stderr. (Email is
-  `-ieml[address]`, above.)
+- Error output: `-ierr` sends all operation messages to stderr;
+  product output (listings, hashes, printed file data) stays on
+  stdout. (Email is `-ieml[address]`, above.)
 - Background: `-ibck` runs the operation in a detached background
   process and returns immediately.
 - Identical files: `-oi[0-4][:<minsize>]` saves later files whose

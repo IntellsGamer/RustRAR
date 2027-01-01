@@ -1221,6 +1221,12 @@ pub struct Archive {
     /// scan every salt seen so far. Reuse is recent (one salt
     /// per chain or volume), so the oldest entries go first.
     key_cache: Vec<([u8; 16], u8, Keys)>,
+    /// Total PBKDF2 iterations derived so far in this
+    /// archive pass. One salt is shared in practice, so a
+    /// fresh salt per entry at a forged-high count is work
+    /// amplification: the per-derivation cap alone would
+    /// still let a small archive demand hours of hashing.
+    kdf_work: u64,
     /// Service-block bytes materialized so far (comments).
     /// Each block is capped on its own; the running total is
     /// capped too, so repeated comment blocks cannot turn a
@@ -1295,6 +1301,7 @@ impl Archive {
             password,
             header_key: None,
             key_cache: Vec::new(),
+            kdf_work: 0,
             service_bytes: 0,
         })
     }
@@ -1315,6 +1322,17 @@ impl Archive {
             return Ok(keys.clone());
         }
         let password = self.password.as_deref().ok_or_else(password_required)?;
+        // Aggregate budget: 2^26 iterations is thousands of
+        // derivations at the encoder's count (15) or a few
+        // at the forged maximum (24). Past it the archive
+        // is demanding hashing work out of proportion to
+        // any real archive, so refuse instead of hanging.
+        let work = 1u64 << kdf;
+        self.kdf_work = self
+            .kdf_work
+            .checked_add(work)
+            .filter(|total| *total <= 1 << 26)
+            .ok_or_else(|| corrupt("encryption key derivation work limit exceeded"))?;
         let (key, hash_key, check) = crate::rar5_keys(password, salt, kdf);
         let keys = Keys { key, hash_key, check };
         if self.key_cache.len() >= 64 {
@@ -3547,6 +3565,14 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
                     .get(rp)
                     .filter(|_| rp < rec_end)
                     .ok_or_else(|| corrupt("encryption record KDF count"))?;
+                // Refuse a forged count at parse time, not
+                // only when keys are derived: listing and
+                // extraction must agree the record is
+                // corrupt, and no path may carry the count
+                // into a derivation unchecked.
+                if !crate::rar5_kdf_in_range(kdf) {
+                    return Err(corrupt("encryption KDF count out of range"));
+                }
                 rp += 1;
                 let salt: [u8; 16] = extra
                     .get(rp..rp + 16)
@@ -4121,6 +4147,45 @@ mod enc_tests {
         let mut last = [0u8; 16];
         last[..2].copy_from_slice(&199u16.to_le_bytes());
         assert!(ar.key_cache.iter().any(|(s, _, _)| *s == last));
+        // Aggregate derivation budget: with the budget
+        // spent, a fresh salt refuses instead of hashing
+        // without limit, while a cached salt still serves.
+        ar.kdf_work = 1 << 26;
+        assert!(ar.keys_for(&[9u8; 16], 0).is_err());
+        assert!(ar.keys_for(&last, 0).is_ok());
+        // A forged count refuses before any derivation.
+        assert!(ar.keys_for(&[8u8; 16], 25).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forged_kdf_record_refused_at_parse() {
+        let dir = temp_dir("forged-kdf-record");
+        let data = compressible(100);
+        let archive =
+            build_encrypted(&dir, &[("a.bin", &data, &data, 0, false)], false);
+        // Patch the encryption record's KDF count to a
+        // forged value and repair the header CRC, so only
+        // the count itself is wrong.
+        let mut bytes = fs::read(&archive).unwrap();
+        let pattern = [1u8, 0, 3, KDF, 7, 7, 7, 7];
+        let at = bytes
+            .windows(pattern.len())
+            .position(|w| w == pattern)
+            .unwrap();
+        bytes[at + 3] = 31;
+        let scan = crate::rar5_service::scan(&archive).unwrap();
+        let block = scan.blocks.iter().find(|b| b.htype == 2).unwrap();
+        let crc = crc32(&bytes[block.start as usize + 4..block.header_end as usize]);
+        bytes[block.start as usize..block.start as usize + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        fs::write(&archive, &bytes).unwrap();
+        // Listing (next_entry) refuses the record itself,
+        // before any key derivation is attempted.
+        let mut ar =
+            Archive::open_with_password(&archive, Some(PW.to_string())).unwrap();
+        let err = ar.next_entry().unwrap_err();
+        assert!(err.to_string().contains("KDF"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

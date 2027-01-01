@@ -620,6 +620,17 @@ pub struct ServiceInfo {
     pub qo_offset: u64, // locator value, 0 = not stored
     pub rr_percent: Option<u32>,
     pub rr_offset: u64,
+    pub rr_count: usize,
+    /// Recovery-record state is neither cleanly absent nor
+    /// canonical: duplicate RR blocks, a locator pointing
+    /// at no RR block, or an RR block the locator does not
+    /// designate. Mutations canonicalize it by rebuilding;
+    /// repair must not copy it verbatim and vouch for it.
+    pub rr_hybrid: bool,
+    /// Archive-comment blocks seen. More than one makes
+    /// the comment ambiguous between readers that take the
+    /// first and readers that take the last.
+    pub cmt_count: usize,
     pub blake_entries: usize,
 }
 
@@ -853,6 +864,9 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
                 if block.htype == 3 && block.name.as_deref() == Some("RR") {
                     rr_blocks.push((block.start, rr_percent_of(&block.extra)));
                 }
+                if block.htype == 3 && block.name.as_deref() == Some("CMT") {
+                    info.cmt_count += 1;
+                }
                 if block.htype == 2
                     && extra_records(&block.extra).iter().any(|(t, _)| *t == 2)
                 {
@@ -889,6 +903,12 @@ pub fn scan(path: &Path) -> io::Result<Scan> {
         && qo_starts.first() == Some(&(main.start + info.qo_offset));
     let qo_absent = info.qo_count == 0 && info.qo_offset == 0 && info.locator_count <= 1;
     info.qo_hybrid = !info.qo_present && !qo_absent;
+    info.rr_count = rr_blocks.len();
+    info.rr_hybrid = info.rr_count > 1
+        || (info.rr_offset > 0
+            && !rr_blocks
+                .iter()
+                .any(|(start, _)| *start == main.start + info.rr_offset));
     if !rr_blocks.is_empty() {
         let chosen = if info.rr_offset > 0 {
             rr_blocks
@@ -1605,6 +1625,15 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
             "archive carries a signature/recovery trailer; rebuilding would invalidate it (remove the trailer first)",
         ));
     }
+    // Duplicate comment blocks canonicalize to the last
+    // one, the comment every reader here reports; earlier
+    // copies are dropped like a replaced comment.
+    let last_cmt_start = s
+        .blocks
+        .iter()
+        .filter(|b| b.htype == 3 && b.name.as_deref() == Some("CMT"))
+        .map(|b| b.start)
+        .last();
     // QO/RR blocks are always dropped and regenerated here, and
     // a replaced comment likewise. If such a service block's
     // data is split across volumes, dropping this part's
@@ -1615,7 +1644,8 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
         let regenerated = b.htype == 3
             && (name == Some("QO")
                 || name == Some("RR")
-                || (plan.comment.is_some() && name == Some("CMT")));
+                || (plan.comment.is_some() && name == Some("CMT"))
+                || (name == Some("CMT") && Some(b.start) != last_cmt_start));
         if regenerated && b.hflags & 0x0018 != 0 {
             return Err(bad(&format!(
                 "service block {} is split across volumes; cannot rebuild it from one volume part",
@@ -1652,8 +1682,9 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
             return Err(bad("recovery record percent must be 1-1000"));
         }
     }
-    // Blocks to copy: everything except old QO/RR, and except the
-    // old comment when the plan replaces/removes it.
+    // Blocks to copy: everything except old QO/RR, except the
+    // old comment when the plan replaces/removes it, and
+    // except duplicate comment copies before the last.
     let copied: Vec<&Block> = s
         .blocks
         .iter()
@@ -1662,8 +1693,10 @@ pub fn rebuild(path: &Path, plan: &ServicePlan) -> io::Result<ServiceOutcome> {
             if b.htype == 3 && (name == Some("QO") || name == Some("RR")) {
                 return false;
             }
-            if plan.comment.is_some() && b.htype == 3 && name == Some("CMT") {
-                return false;
+            if b.htype == 3 && name == Some("CMT") {
+                if plan.comment.is_some() || Some(b.start) != last_cmt_start {
+                    return false;
+                }
             }
             true
         })
@@ -3049,9 +3082,10 @@ fn locate_rr_by_records(f: &mut File, file_len: u64) -> Option<RrLocation> {
 /// locator falls back to the fully validated record scan.
 fn locate_rr(path: &Path) -> Option<RrLocation> {
     if let Ok(s) = scan(path) {
-        if s.info.qo_hybrid {
+        if s.info.qo_hybrid || s.info.rr_hybrid || s.info.cmt_count > 1 {
             // Repair copies the protected region verbatim, so
-            // it cannot canonicalize a duplicate QO/locator
+            // it cannot canonicalize a duplicate QO/locator,
+            // duplicate/misdesignated RR, or duplicate CMT
             // hybrid sitting inside it, and must not vouch
             // for the result as intact. No native repair;
             // the caller falls back to salvage.
@@ -4330,6 +4364,65 @@ mod tests {
         let info = service_info(&path);
         assert_eq!(info.locator_count, 1, "{info:?}");
         assert!(info.qo_present && !info.qo_hybrid, "{info:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_rr_and_cmt_are_hybrid_then_canonicalized() {
+        let dir = crate::unique_temp_dir("rustrar-rr-cmt-hybrid-test").unwrap();
+        let payload: Vec<u8> =
+            (0..2_000u32).map(|i| ((i * 17 + i / 7) % 251) as u8).collect();
+        let path = synthetic_archive(&dir, "a.rar", &payload);
+        rebuild(
+            &path,
+            &ServicePlan {
+                qo: Some(false),
+                rr: Some(Some(10)),
+                comment: Some(Some("last comment".to_string())),
+                lock: None,
+            },
+        )
+        .unwrap();
+        let intact = fs::read(&path).unwrap();
+        let s = scan(&path).unwrap();
+        assert_eq!(s.info.rr_count, 1, "{:?}", s.info);
+        assert!(!s.info.rr_hybrid, "{:?}", s.info);
+        assert_eq!(s.info.cmt_count, 1, "{:?}", s.info);
+        let rr = s
+            .blocks
+            .iter()
+            .find(|b| b.htype == 3 && b.name.as_deref() == Some("RR"))
+            .unwrap()
+            .clone();
+        let end_start = s.end.as_ref().unwrap().start as usize;
+        // Duplicate RR block and an earlier duplicate
+        // comment spliced in: hybrids, never canonical
+        // service state, and native repair must not vouch
+        // for a verbatim copy of either.
+        let mut bytes = intact[..end_start].to_vec();
+        bytes.extend_from_slice(&intact[rr.start as usize..rr.data_end as usize]);
+        bytes.extend_from_slice(&crate::rar5_service_header(
+            "CMT",
+            b"earlier comment",
+        ));
+        bytes.extend_from_slice(&intact[end_start..]);
+        fs::write(&path, &bytes).unwrap();
+        let info = service_info(&path);
+        assert_eq!(info.rr_count, 2, "{info:?}");
+        assert!(info.rr_hybrid, "{info:?}");
+        assert_eq!(info.cmt_count, 2, "{info:?}");
+        let repaired = dir.join("fixed.rar");
+        assert!(repair_rr(&path, &repaired).unwrap().is_none());
+        // A preserving rebuild canonicalizes both: one RR
+        // at the same percent, and the last comment (the
+        // spliced one is last in block order here, so it
+        // is the surviving comment).
+        rebuild(&path, &ServicePlan::default()).unwrap();
+        let info = service_info(&path);
+        assert_eq!(info.rr_count, 1, "{info:?}");
+        assert!(!info.rr_hybrid, "{info:?}");
+        assert_eq!(info.rr_percent, Some(10), "{info:?}");
+        assert_eq!(info.cmt_count, 1, "{info:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
