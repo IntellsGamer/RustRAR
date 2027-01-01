@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3781,9 +3781,15 @@ fn read_lh3_tree<R: Read>(
 /// Parse a "begin <octal mode> <name>" / "begin-base64 ..." line.
 fn uue_parse_begin(line: &[u8]) -> Option<(u32, String, bool)> {
     let text = std::str::from_utf8(line).ok()?.trim_end();
-    let (rest, base64) = if let Some(r) = text.strip_prefix("begin-base64 ") {
+    let (rest, base64) = if let Some(r) = text
+        .strip_prefix("begin-base64 ")
+        .or_else(|| text.strip_prefix("begin-base64\t"))
+    {
         (r, true)
-    } else if let Some(r) = text.strip_prefix("begin ") {
+    } else if let Some(r) = text
+        .strip_prefix("begin ")
+        .or_else(|| text.strip_prefix("begin\t"))
+    {
         (r, false)
     } else {
         return None;
@@ -3823,76 +3829,138 @@ fn uue_begin_offset(path: &Path, scan_limit: u64) -> Option<u64> {
     None
 }
 
-fn uue_parse(path: &Path) -> io::Result<Vec<Parsed>> {
-    let data = std::fs::read(path)?;
-    let mut entries = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let line_end = data[pos..]
+/// Read one line, keeping at most the first megabyte in
+/// `out` and discarding the rest of an over-long line.
+/// Returns the line's total length including its newline,
+/// or None at end of input. A mail file carrying an entry
+/// can be arbitrarily large; parsing it must not load it
+/// whole, and one endless line must not either.
+fn uue_next_line(
+    reader: &mut impl BufRead,
+    out: &mut Vec<u8>,
+) -> io::Result<Option<u64>> {
+    out.clear();
+    let mut total: u64 = 0;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok((total > 0).then_some(total));
+        }
+        let take = buf
             .iter()
             .position(|&b| b == b'\n')
-            .map(|i| pos + i)
-            .unwrap_or(data.len());
-        let line = &data[pos..line_end];
-        if let Some((mode, name, base64)) = uue_parse_begin(line) {
-            let data_start = (line_end + 1).min(data.len());
-            // Find the terminator line and measure decoded size.
-            let mut scan = data_start;
-            let mut size = 0u64;
-            let mut data_end = None;
-            while scan < data.len() {
-                let end = data[scan..]
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .map(|i| scan + i)
-                    .unwrap_or(data.len());
-                let l = &data[scan..end];
-                let l = if l.last() == Some(&b'\r') { &l[..l.len() - 1] } else { l };
-                if base64 {
-                    if l == b"====" {
-                        data_end = Some(scan);
-                        break;
-                    }
-                    // Exact size is measured by decoding below.
-                    let _ = l;
-                } else {
-                    if l == b"end" {
-                        data_end = Some(scan);
-                        break;
-                    }
-                    if !l.is_empty() {
-                        let count = ((l[0].wrapping_sub(32)) & 63) as u64;
-                        if count > 45 {
-                            return Err(corrupt(Kind::Uue, "line length over 45"));
-                        }
-                        size += count;
-                    }
-                }
-                scan = end + 1;
-            }
-            let data_end = data_end
-                .ok_or_else(|| corrupt(Kind::Uue, "missing end marker"))?;
-            if base64 {
-                // Exact size via a decode count (padding aware).
-                let mut sink = io::sink();
-                size = uue_copy(path, data_start as u64, data_end as u64, true, &mut sink)?;
-            }
-            let name = name.replace('\\', "/");
-            let mut info = LegacyEntry::file(name, size);
-            info.mode = 0o100000 | (mode & 0o7777);
-            info.packed = Some((data_end - data_start) as u64);
-            entries.push(Parsed {
-                info,
-                data: DataRef::Uue {
-                    start: data_start as u64,
-                    end: data_end as u64,
-                    base64,
-                },
-            });
-            pos = data_end;
-        } else {
-            pos = line_end + 1;
+            .map_or(buf.len(), |i| i + 1);
+        if out.len() < 1024 * 1024 {
+            let keep = take.min(1024 * 1024 - out.len());
+            out.extend_from_slice(&buf[..keep]);
         }
+        total += take as u64;
+        let done = buf[take - 1] == b'\n';
+        reader.consume(take);
+        if done {
+            return Ok(Some(total));
+        }
+    }
+}
+
+/// One plain uuencoded data line, validated: the count
+/// byte claims at most 45 bytes, every encoded character
+/// present is in range, and nothing but padding spaces
+/// follows the characters the count needs. A shorter
+/// line is the trimmed-trailing-spaces form and stays
+/// legal; junk after the needed characters is not.
+fn uue_line_count(line: &[u8]) -> io::Result<usize> {
+    let count = ((line[0].wrapping_sub(32)) & 63) as usize;
+    if count > 45 {
+        return Err(corrupt(Kind::Uue, "line length over 45"));
+    }
+    let encoded = &line[1..];
+    let needed = count.div_ceil(3) * 4;
+    for &c in encoded.iter().take(needed) {
+        if !(32..=96).contains(&c) {
+            return Err(corrupt(Kind::Uue, "invalid uuencoded character"));
+        }
+    }
+    if encoded.len() > needed
+        && encoded[needed..].iter().any(|&c| c != b' ')
+    {
+        return Err(corrupt(Kind::Uue, "junk after uuencoded line"));
+    }
+    Ok(count)
+}
+
+fn uue_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    // Streamed line by line: the file around an entry is
+    // mail text of any size, and loading it whole (once
+    // per entry, in the copy path) made listing a large
+    // file a memory problem.
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut entries = Vec::new();
+    let mut pos: u64 = 0;
+    let mut raw: Vec<u8> = Vec::new();
+    while let Some(line_len) = uue_next_line(&mut reader, &mut raw)? {
+        pos += line_len;
+        let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        let Some((mode, name, base64)) = uue_parse_begin(line) else {
+            continue;
+        };
+        let data_start = pos;
+        // Find the terminator line and measure decoded size.
+        let mut size = 0u64;
+        let mut data_end = None;
+        let mut zero_line = false;
+        while let Some(inner_len) = uue_next_line(&mut reader, &mut raw)? {
+            let inner_start = pos;
+            pos += inner_len;
+            if inner_len > raw.len() as u64 {
+                return Err(corrupt(Kind::Uue, "data line too long"));
+            }
+            let l = raw.strip_suffix(b"\n").unwrap_or(&raw);
+            let l = l.strip_suffix(b"\r").unwrap_or(l);
+            if base64 {
+                if l == b"====" {
+                    data_end = Some(inner_start);
+                    break;
+                }
+                // Exact size is measured by decoding below.
+            } else if l == b"end" {
+                data_end = Some(inner_start);
+                break;
+            } else if !l.is_empty() {
+                // The zero-length line ends the data; lines
+                // after it are not more data.
+                if zero_line {
+                    return Err(corrupt(
+                        Kind::Uue,
+                        "data after zero-length line",
+                    ));
+                }
+                let count = uue_line_count(l)?;
+                if count == 0 {
+                    zero_line = true;
+                }
+                size += count as u64;
+            }
+        }
+        let data_end =
+            data_end.ok_or_else(|| corrupt(Kind::Uue, "missing end marker"))?;
+        if base64 {
+            // Exact size via a decode count (padding aware).
+            let mut sink = io::sink();
+            size = uue_copy(path, data_start, data_end, true, &mut sink)?;
+        }
+        let name = name.replace('\\', "/");
+        let mut info = LegacyEntry::file(name, size);
+        info.mode = 0o100000 | (mode & 0o7777);
+        info.packed = Some(data_end - data_start);
+        entries.push(Parsed {
+            info,
+            data: DataRef::Uue {
+                start: data_start,
+                end: data_end,
+                base64,
+            },
+        });
     }
     if entries.is_empty() {
         return Err(corrupt(Kind::Uue, "no begin line found"));
@@ -3907,45 +3975,101 @@ fn uue_copy(
     base64: bool,
     out: &mut dyn Write,
 ) -> io::Result<u64> {
-    let data = std::fs::read(path)?;
-    let section = data
-        .get(start as usize..end as usize)
-        .ok_or_else(|| corrupt(Kind::Uue, "data section out of range"))?;
+    if end < start {
+        return Err(corrupt(Kind::Uue, "data section out of range"));
+    }
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(end - start));
     let mut total = 0u64;
     if base64 {
+        // Padding is structural: at most two '=' at the
+        // very end, completing the final group of four,
+        // with the unused trailing bits zero. Data after
+        // padding, or a group a padding claim does not
+        // complete, is damage a lenient decoder would
+        // silently reinterpret.
         let mut acc: u32 = 0;
         let mut acc_bits = 0u32;
-        for &b in section {
-            let value = match b {
-                b'A'..=b'Z' => b - b'A',
-                b'a'..=b'z' => b - b'a' + 26,
-                b'0'..=b'9' => b - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
-                _ => return Err(corrupt(Kind::Uue, "invalid base64 character")),
-            };
-            acc = (acc << 6) | value as u32;
-            acc_bits += 6;
-            if acc_bits >= 8 {
-                acc_bits -= 8;
-                out.write_all(&[(acc >> acc_bits) as u8])?;
-                total += 1;
+        let mut data_chars: u64 = 0;
+        let mut padding: u64 = 0;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
             }
+            for &b in &chunk[..n] {
+                let value = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    b'=' => {
+                        padding += 1;
+                        if padding > 2 {
+                            return Err(corrupt(
+                                Kind::Uue,
+                                "invalid base64 padding",
+                            ));
+                        }
+                        continue;
+                    }
+                    b'\n' | b'\r' | b' ' | b'\t' => continue,
+                    _ => {
+                        return Err(corrupt(
+                            Kind::Uue,
+                            "invalid base64 character",
+                        ))
+                    }
+                };
+                if padding > 0 {
+                    return Err(corrupt(
+                        Kind::Uue,
+                        "base64 data after padding",
+                    ));
+                }
+                data_chars += 1;
+                acc = (acc << 6) | value as u32;
+                acc_bits += 6;
+                if acc_bits >= 8 {
+                    acc_bits -= 8;
+                    out.write_all(&[(acc >> acc_bits) as u8])?;
+                    total += 1;
+                }
+            }
+        }
+        let group_ok = match padding {
+            0 => data_chars % 4 != 1,
+            1 => data_chars % 4 == 3,
+            _ => data_chars % 4 == 2,
+        };
+        if !group_ok
+            || (acc_bits > 0 && acc & ((1u32 << acc_bits) - 1) != 0)
+        {
+            return Err(corrupt(Kind::Uue, "invalid base64 padding"));
         }
         return Ok(total);
     }
-    for line in section.split(|&b| b == b'\n') {
-        let line = if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line };
+    let mut raw: Vec<u8> = Vec::new();
+    let mut zero_line = false;
+    while let Some(line_len) = uue_next_line(&mut reader, &mut raw)? {
+        if line_len > raw.len() as u64 {
+            return Err(corrupt(Kind::Uue, "data line too long"));
+        }
+        let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             continue;
         }
-        let count = ((line[0].wrapping_sub(32)) & 63) as usize;
-        if count == 0 {
-            continue; // zero-length line before "end"
+        if zero_line {
+            return Err(corrupt(Kind::Uue, "data after zero-length line"));
         }
-        if count > 45 {
-            return Err(corrupt(Kind::Uue, "line length over 45"));
+        let count = uue_line_count(line)?;
+        if count == 0 {
+            zero_line = true;
+            continue;
         }
         let encoded = &line[1..];
         let mut produced = 0usize;
@@ -3954,9 +4078,6 @@ fn uue_copy(
             let mut vals = [0u8; 4];
             for (j, slot) in vals.iter_mut().enumerate() {
                 let c = encoded.get(i + j).copied().unwrap_or(b' ');
-                if !(32..=96).contains(&c) {
-                    return Err(corrupt(Kind::Uue, "invalid uuencoded character"));
-                }
                 *slot = (c - 32) & 63;
             }
             let triple = [
@@ -6210,6 +6331,41 @@ mod tests {
         assert_eq!(copy_bytes(&path, Kind::Uue, 0).unwrap(), data1);
         assert_eq!(copy_bytes(&path, Kind::Uue, 1).unwrap(), b"Hello, base64!");
         assert_eq!(test_all(&path, Kind::Uue).unwrap(), 2);
+    }
+
+    #[test]
+    fn uue_strict_lines_and_padding() {
+        // Junk after the characters a line needs, data
+        // after the zero-length line, and base64 padding
+        // that does not complete its group are damage,
+        // not data a lenient decoder reinterprets.
+        for (label, text) in [
+            ("junk.uue", "begin 644 x.txt\n#0V%TZZZZ\n`\nend\n"),
+            ("after-zero.uue", "begin 644 x.txt\n`\n#0V%T\nend\n"),
+            ("bad-char.uue", "begin 644 x.txt\n#0V%\x7f\n`\nend\n"),
+            (
+                "pad-data.uue",
+                "begin-base64 644 x.txt\naGVsbG8=AAAA\n====\n",
+            ),
+            (
+                "pad-group.uue",
+                "begin-base64 644 x.txt\naGVsbG8==\n====\n",
+            ),
+            (
+                "pad-bits.uue",
+                "begin-base64 644 x.txt\naGVsbG9=\n====\n",
+            ),
+        ] {
+            let path = temp_file(label, text.as_bytes());
+            assert!(list(&path, Kind::Uue).is_err(), "{label}");
+        }
+        // The trimmed-trailing-spaces form and a tab
+        // separator stay legal.
+        let path = temp_file(
+            "trimmed.uue",
+            b"begin\t0644 x.txt\n#0V%T\n`\nend\n",
+        );
+        assert_eq!(copy_bytes(&path, Kind::Uue, 0).unwrap(), b"Cat");
     }
 
     // -- Z fixture encoder (ncompress block rules) --

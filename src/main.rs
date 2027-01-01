@@ -12387,6 +12387,15 @@ fn zip_cd_records(path: &Path) -> io::Result<Vec<ZipCdRecord>> {
                 out.len()
             )));
         }
+    } else if out.len() != 0xFFFF {
+        // A sentinel count with no ZIP64 record is the
+        // exactly-65535-entries form. Any other derived
+        // count means the sentinel is a forged claim a
+        // count-trusting reader would act on.
+        return Err(bad(&format!(
+            "corrupt ZIP: EOCD sentinel entry count without a ZIP64 record, central directory has {}",
+            out.len()
+        )));
     }
     if pos != data.len() {
         return Err(bad("corrupt ZIP: trailing bytes in central directory"));
@@ -19185,6 +19194,12 @@ fn list_entry_infos_inner(
                         0o120000 | perm
                     } else if etype.is_hard_link() {
                         0o100000 | perm
+                    } else if etype.is_fifo() {
+                        0o010000 | perm
+                    } else if etype.is_character_special() {
+                        0o020000 | perm
+                    } else if etype.is_block_special() {
+                        0o060000 | perm
                     } else {
                         perm
                     },
@@ -26347,6 +26362,88 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     Ok(())
 }
 
+/// Entries a filesystem round trip cannot represent:
+/// duplicate or colliding names (extraction keeps one
+/// occurrence and skips the rest), a file standing where
+/// another entry's parent directory must go, and special
+/// files (fifo, device, socket). Converting or scanning
+/// through a temp directory would lose or skip those
+/// entries while reporting success, so both refuse up
+/// front. Returns the entry list for link warnings; an
+/// archive that does not list here keeps the extraction
+/// verdict instead.
+fn roundtrip_blockers(
+    path: &Path,
+    what: &str,
+) -> io::Result<Vec<EntryInfo>> {
+    // Lenient listing: entries are still visible when a
+    // header check reports damage, and those entries are
+    // exactly the ones extraction would skip or collapse.
+    let Ok((infos, _)) = list_entry_infos_inner(path, false) else {
+        return Ok(Vec::new());
+    };
+    let mut seen: HashMap<String, bool> = HashMap::new();
+    for info in &infos {
+        let kind = info.mode & 0o170000;
+        if matches!(kind, 0o010000 | 0o020000 | 0o060000 | 0o140000) {
+            return Err(bad(&format!(
+                "{what} cannot represent special file entry {}; refusing rather than dropping it",
+                sanitize_display(&info.name)
+            )));
+        }
+        let name = info.name.replace('\\', "/");
+        let name = name.trim_end_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        let key = rename_fold_key(name, false);
+        match seen.get(&key) {
+            Some(&was_dir) if !(was_dir && info.is_dir) => {
+                return Err(bad(&format!(
+                    "{what} cannot represent duplicate or colliding entry {}; refusing rather than keeping one occurrence",
+                    sanitize_display(&info.name)
+                )));
+            }
+            _ => {
+                seen.insert(key.clone(), info.is_dir);
+            }
+        }
+        // A non-directory ancestor collides with this
+        // entry wherever the filesystem equates them.
+        let mut ancestor = key.as_str();
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            if seen.get(parent) == Some(&false) {
+                return Err(bad(&format!(
+                    "{what} cannot represent entry {} below a file entry; refusing rather than dropping one of them",
+                    sanitize_display(&info.name)
+                )));
+            }
+            ancestor = parent;
+        }
+        if !info.is_dir {
+            let prefix = format!("{key}/");
+            if seen.keys().any(|k| k.starts_with(&prefix)) {
+                return Err(bad(&format!(
+                    "{what} cannot represent file entry {} above other entries; refusing rather than dropping one of them",
+                    sanitize_display(&info.name)
+                )));
+            }
+        }
+    }
+    Ok(infos)
+}
+
+/// True when an entry is a symbolic link, by mode type
+/// bits or a stored target on a non-regular entry. A
+/// hard link is a regular entry with a target and
+/// round-trips as file content.
+fn entry_is_symlink(info: &EntryInfo) -> bool {
+    info.mode & 0o170000 == 0o120000
+        || (info.link_target.is_some()
+            && !info.hard_link
+            && info.mode & 0o170000 != 0o100000)
+}
+
 pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
     let output_abs = if output.is_absolute() {
         output.to_path_buf()
@@ -26372,22 +26469,29 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
             output_abs.display()
         )));
     }
+    if same_file {
+        // Recreating over the input destroys whatever the
+        // extraction did not carry: a stub prefix, appended
+        // data, or bytes inside the archive no entry
+        // accounts for. The same refusals as any in-place
+        // rewrite apply.
+        ensure_not_sfx(input, "convert")?;
+        ensure_no_trailing_data(input, "convert")?;
+    }
+    // Duplicate, colliding, and special entries cannot
+    // survive the filesystem round trip; refuse instead
+    // of converting a subset with a success exit.
+    let infos = roundtrip_blockers(input, "convert")?;
     if let Some(parent) = output_abs.parent() { fs::create_dir_all(parent)?; }
     let tmp = unique_temp_dir("rustrar-convert")?;
-    // Warn up front if link entries will be dropped by conversion.
-    if let Ok(fmt) = detect(input) {
-        if is_tar(fmt) {
-            if let Ok(reader) = tar_reader(input, fmt) {
-                let mut ar = tar::Archive::new(reader);
-                if let Ok(entries) = ar.entries() {
-                    for e in entries.flatten() {
-                        let t = e.header().entry_type();
-                        if t.is_symlink() || t.is_hard_link() {
-                            eprintln!("warning: convert drops link entry {}", e.path().map(|p| p.display().to_string()).unwrap_or_default());
-                        }
-                    }
-                }
-            }
+    // Warn up front if link entries will be dropped or
+    // followed by conversion, whatever the format.
+    for info in &infos {
+        if entry_is_symlink(info) || info.hard_link {
+            eprintln!(
+                "warning: convert does not preserve link entry {}",
+                sanitize_display(&info.name)
+            );
         }
     }
     let result = (|| -> io::Result<()> {
@@ -26438,6 +26542,16 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
             "no scan command configured (rustrar config set scan_cmd <command with %f>)",
         ));
     }
+    // Duplicate, colliding, special, and link entries
+    // are skipped or collapsed by extraction; a clean
+    // verdict over the remainder would not cover them.
+    let infos = roundtrip_blockers(path, "scan")?;
+    if let Some(info) = infos.iter().find(|info| entry_is_symlink(info)) {
+        return Err(bad(&format!(
+            "scan cannot examine link entry {}; refusing to report the archive clean",
+            sanitize_display(&info.name)
+        )));
+    }
     let tmp = unique_temp_dir("rustrar-scan")?;
     let result = (|| -> io::Result<()> {
         extract(path, tmp.clone(), true)?;
@@ -26452,8 +26566,10 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
                 let e = e?;
                 let ft = e.file_type()?;
                 if ft.is_symlink() {
-                    // Never scan through a planted/extracted symlink.
-                    eprintln!("warning: scan skips symlink {}", e.path().display());
+                    // Never scan through a planted/extracted
+                    // symlink, and never report the archive
+                    // clean over an entry that was skipped.
+                    *special += 1;
                 } else if ft.is_dir() {
                     walk(&e.path(), out, special)?;
                 } else if ft.is_file() {
@@ -26470,7 +26586,7 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
         walk(&tmp, &mut files, &mut special)?;
         if special > 0 {
             return Err(bad(&format!(
-                "scan cannot examine {special} special file(s) in the archive; refusing to report it clean"
+                "scan cannot examine {special} special or link entry(ies) in the archive; refusing to report it clean"
             )));
         }
         files.sort();
@@ -28129,6 +28245,11 @@ fn gzip_member_end(
         return None;
     }
     let flags = head[3];
+    // The header CRC, when present, covers every header
+    // byte before it; a member whose header does not
+    // check out is damaged, however cleanly its body and
+    // trailer decode.
+    let mut head_crc = crc32_update(0xffff_ffff, &head);
     let mut at = pos + 10;
     if flags & 0x04 != 0 {
         if !allow_extra {
@@ -28136,7 +28257,12 @@ fn gzip_member_end(
         }
         let mut xlen = [0u8; 2];
         read_exact_at(&mut file, at, &mut xlen).ok()?;
-        at += 2 + u16::from_le_bytes(xlen) as u64;
+        let extra_len = u16::from_le_bytes(xlen) as usize;
+        let mut extra = vec![0u8; extra_len];
+        read_exact_at(&mut file, at + 2, &mut extra).ok()?;
+        head_crc = crc32_update(head_crc, &xlen);
+        head_crc = crc32_update(head_crc, &extra);
+        at += 2 + extra_len as u64;
     }
     for bit in [0x08u8, 0x10] {
         if flags & bit != 0 {
@@ -28147,6 +28273,7 @@ fn gzip_member_end(
                 {
                     return None;
                 }
+                head_crc = crc32_update(head_crc, &byte);
                 at += 1;
                 if byte[0] == 0 {
                     break;
@@ -28155,6 +28282,13 @@ fn gzip_member_end(
         }
     }
     if flags & 0x02 != 0 {
+        let mut stored = [0u8; 2];
+        if read_exact_at(&mut file, at, &mut stored).is_err()
+            || u16::from_le_bytes(stored)
+                != ((head_crc ^ 0xffff_ffff) & 0xffff) as u16
+        {
+            return None;
+        }
         at += 2;
     }
     if at + 8 > limit {
@@ -28284,10 +28418,59 @@ fn plain_detected_archive(path: &Path, format: Format) -> bool {
             if zstd_frames_plain(path) == Some(false) {
                 return false;
             }
-            match zstd::Decoder::new(file) {
-                Ok(mut decoder) => decode_discard(&mut decoder),
-                Err(_) => false,
+            // Decode frame by frame and account for every
+            // input byte. A stream the frame walker cannot
+            // walk (a legacy frame, above all) could carry
+            // a skippable frame or other appended data
+            // after the frame the decoder stops at, and a
+            // whole-stream decode would skip over it
+            // without a word.
+            let mut pos: u64 = 0;
+            let mut frames = 0u64;
+            while pos < len {
+                let mut magic = [0u8; 4];
+                let Ok(mut probe) = File::open(path) else {
+                    return false;
+                };
+                if read_exact_at(&mut probe, pos, &mut magic).is_err()
+                    || (0x184d_2a50..=0x184d_2a5f)
+                        .contains(&u32::from_le_bytes(magic))
+                {
+                    return false;
+                }
+                let Ok(mut section) = File::open(path) else {
+                    return false;
+                };
+                if section.seek(SeekFrom::Start(pos)).is_err() {
+                    return false;
+                }
+                let buffered =
+                    io::BufReader::with_capacity(8192, section);
+                let Ok(decoder) =
+                    zstd::Decoder::with_buffer(buffered)
+                else {
+                    return false;
+                };
+                let mut decoder = decoder.single_frame();
+                if !decode_discard(&mut decoder) {
+                    return false;
+                }
+                let mut inner = decoder.finish();
+                let unconsumed = inner.buffer().len() as u64;
+                let Ok(read_to) = inner.get_mut().stream_position()
+                else {
+                    return false;
+                };
+                let consumed = read_to
+                    .saturating_sub(pos)
+                    .saturating_sub(unconsumed);
+                if consumed == 0 || pos + consumed > len {
+                    return false;
+                }
+                pos += consumed;
+                frames += 1;
             }
+            frames > 0 && pos == len
         }
         _ => false,
     }
@@ -28747,20 +28930,30 @@ fn zip_internal_gap_len(path: &Path) -> Option<u64> {
     let eocd_pos = effective.checked_sub(22 + eocd.comment.len() as u64)?;
     let cd_end = eocd.cd_off.checked_add(eocd.cd_size)?;
     if cd_end < eocd_pos {
-        let accounted = if eocd.zip64_locator && eocd_pos >= cd_end + 20 {
+        let zip64_rec_len = if eocd.zip64_locator && eocd_pos >= cd_end + 20 {
             let mut rec_head = [0u8; 12];
             let mut loc_sig = [0u8; 4];
             read_exact_at(&mut file, cd_end, &mut rec_head).ok()?;
             read_exact_at(&mut file, eocd_pos - 20, &mut loc_sig).ok()?;
             let rec_len = 12u64
                 + u64::from_le_bytes(rec_head[4..12].try_into().ok()?);
-            &rec_head[..4] == b"PK\x06\x06"
+            (&rec_head[..4] == b"PK\x06\x06"
                 && &loc_sig == b"PK\x06\x07"
-                && cd_end + rec_len + 20 == eocd_pos
+                && cd_end + rec_len + 20 == eocd_pos)
+                .then_some(rec_len)
         } else {
-            false
+            None
         };
-        if !accounted && range_has_nonzero(path, cd_end, eocd_pos) {
+        if let Some(rec_len) = zip64_rec_len {
+            // The fixed record is 56 bytes; anything past
+            // it is an extensible data sector a rebuild
+            // does not carry over.
+            if rec_len > 56
+                && range_has_nonzero(path, cd_end + 56, cd_end + rec_len)
+            {
+                gap += rec_len - 56;
+            }
+        } else if range_has_nonzero(path, cd_end, eocd_pos) {
             gap += eocd_pos - cd_end;
         }
     }
@@ -29235,13 +29428,21 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
 /// first archive is shown, and saying so beats silence.
 fn warn_trailing_data(path: &Path) {
     // 7z listing and testing already warn through the
-    // signature-header check.
-    if matches!(detect(path), Ok(Format::SevenZ)) {
-        return;
+    // signature-header check for bytes after the end;
+    // unaccounted bytes inside the archive warn here for
+    // every format that measures them.
+    if !matches!(detect(path), Ok(Format::SevenZ)) {
+        if let Some(n) = trailing_data_len(path) {
+            if n > 0 {
+                eprintln!("warning: There are some data after the end of archive");
+            }
+        }
     }
-    if let Some(n) = trailing_data_len(path) {
+    if let Some(n) = internal_gap_len(path) {
         if n > 0 {
-            eprintln!("warning: There are some data after the end of archive");
+            eprintln!(
+                "warning: {n} bytes inside the archive are not part of any entry"
+            );
         }
     }
 }
@@ -29821,7 +30022,94 @@ fn container_signature(rest: &[u8]) -> Option<&'static str> {
     {
         return Some("VMDK image");
     }
+    // VHDX: the file-type identifier is the whole claim.
+    if rest.starts_with(b"vhdxfile") {
+        return Some("VHDX image");
+    }
+    // VDI: the text signature in the image header.
+    if rest.starts_with(b"<<< Oracle VM VirtualBox Disk Image >>>") {
+        return Some("VDI image");
+    }
+    // VHD: a dynamic or differencing image also carries a
+    // copy of its footer cookie at the start.
+    if rest.len() >= 64
+        && rest.starts_with(b"conectix")
+        && u32::from_be_bytes(rest[12..16].try_into().unwrap()) == 0x0001_0000
+        && matches!(
+            u32::from_be_bytes(rest[60..64].try_into().unwrap()),
+            2 | 3 | 4
+        )
+    {
+        return Some("VHD image");
+    }
+    // DMG: the koly trailer can also sit at the start of
+    // the data a prefix scan walks.
+    if rest.len() >= 12
+        && rest.starts_with(b"koly")
+        && u32::from_be_bytes(rest[4..8].try_into().unwrap()) == 4
+        && u32::from_be_bytes(rest[8..12].try_into().unwrap()) == 512
+    {
+        return Some("DMG image");
+    }
+    // PDF: version digits behind the header marker.
+    if rest.len() >= 8
+        && rest.starts_with(b"%PDF-")
+        && rest[5].is_ascii_digit()
+        && rest[6] == b'.'
+        && rest[7].is_ascii_digit()
+    {
+        return Some("PDF");
+    }
+    // Text-armored payloads: each header line is long
+    // enough to be a claim, not a coincidence.
+    if rest.starts_with(b"=ybegin ") {
+        return Some("yEnc");
+    }
+    if rest.starts_with(b"-----BEGIN PGP MESSAGE-----")
+        || rest.starts_with(b"-----BEGIN PGP SIGNED MESSAGE-----")
+    {
+        return Some("PGP message");
+    }
+    if rest.starts_with(b"age-encryption.org/v1") {
+        return Some("age file");
+    }
+    if rest.starts_with(b"(This file must be converted with BinHex") {
+        return Some("BinHex");
+    }
     None
+}
+
+/// True when `rest` starts a uuencode entry header: the
+/// plain and base64 forms, a three- or four-digit octal
+/// mode, and a name. Judging only the three-digit plain
+/// form let the other spellings carry a payload behind a
+/// prefix unrecognized.
+fn uue_begin_line(rest: &[u8]) -> bool {
+    let after = if let Some(r) = rest.strip_prefix(b"begin-base64") {
+        r
+    } else if let Some(r) = rest.strip_prefix(b"begin") {
+        r
+    } else {
+        return false;
+    };
+    let Some((&sep, after)) = after.split_first() else {
+        return false;
+    };
+    if sep != b' ' && sep != b'\t' {
+        return false;
+    }
+    let digits = after
+        .iter()
+        .take_while(|b| (b'0'..=b'7').contains(b))
+        .count();
+    (3..=4).contains(&digits)
+        && after
+            .get(digits)
+            .is_some_and(|b| *b == b' ' || *b == b'\t')
+        && after[digits + 1..]
+            .iter()
+            .take_while(|b| **b != b'\n')
+            .any(|b| *b != b' ' && *b != b'\t' && *b != b'\r')
 }
 
 /// A disk-image structure that only proves itself at a
@@ -29848,6 +30136,34 @@ fn disk_image_signature(path: &Path) -> Option<&'static str> {
         {
             return Some("FAT image");
         }
+    }
+    // Filesystem magics at the start of the image.
+    if head.starts_with(b"XFSB") {
+        return Some("XFS image");
+    }
+    if head.starts_with(b"-rom1fs-") {
+        return Some("romfs image");
+    }
+    if head.len() >= 4 && u32le(head, 0) == 0x28cd_3d45 {
+        return Some("cramfs image");
+    }
+    // F2FS and EROFS superblock magics at byte 1024.
+    let mut sb = [0u8; 4];
+    if read_exact_at(&mut file, 1024, &mut sb).is_ok() {
+        if u32le(&sb, 0) == 0xf2f5_2010 {
+            return Some("F2FS image");
+        }
+        if u32le(&sb, 0) == 0xe0f5_e1e2 {
+            return Some("EROFS image");
+        }
+    }
+    // btrfs superblock magic 64 bytes into the block at
+    // 64 KiB.
+    let mut btrfs = [0u8; 8];
+    if read_exact_at(&mut file, 65536 + 64, &mut btrfs).is_ok()
+        && &btrfs == b"_BHRfS_M"
+    {
+        return Some("btrfs image");
     }
     // ext2/3/4 superblock magic at byte 1080, with a
     // nonzero inode count beside it.
@@ -30049,12 +30365,7 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             {
                 return Some("executable");
             }
-            if (i == 0 || buf[i - 1] == b'\n')
-                && rest.starts_with(b"begin ")
-                && rest.len() >= 11
-                && rest[6..9].iter().all(|b| (b'0'..=b'7').contains(b))
-                && rest[9] == b' '
-            {
+            if (i == 0 || buf[i - 1] == b'\n') && uue_begin_line(rest) {
                 return Some("UUE");
             }
             i += 1;
@@ -37832,8 +38143,32 @@ fn executable_image_end(path: &Path) -> Option<u64> {
                         valid = false;
                         break;
                     }
-                    at = (at + entry_len.div_ceil(8) * 8)
-                        .min(cert_at + cert_size);
+                    // Alignment padding after an entry is
+                    // part of the claim: nonzero padding is
+                    // unaccounted data inside the table,
+                    // and a final entry with no room for
+                    // its padding does not tile.
+                    let aligned = at + entry_len.div_ceil(8) * 8;
+                    if aligned > cert_at + cert_size {
+                        valid = false;
+                        break;
+                    }
+                    let mut pad_at = at + entry_len;
+                    while pad_at < aligned {
+                        let mut byte = [0u8; 1];
+                        if read_exact_at(&mut file, pad_at, &mut byte)
+                            .is_err()
+                            || byte[0] != 0
+                        {
+                            valid = false;
+                            break;
+                        }
+                        pad_at += 1;
+                    }
+                    if !valid {
+                        break;
+                    }
+                    at = aligned;
                 }
                 if !valid || at != cert_at + cert_size {
                     return None;
@@ -37937,6 +38272,32 @@ fn executable_image_end(path: &Path) -> Option<u64> {
         if ph_num > 256 || sh_num > 4096 {
             return None;
         }
+        // Header and entry sizes are fixed by the class.
+        // A table claim with any other stride covers
+        // bytes that are not header entries, so the image
+        // end it implies cannot be trusted to bound the
+        // overlay scan.
+        let (want_eh, want_ph, want_sh) =
+            if class == 2 { (64, 56, 64) } else { (52, 32, 40) };
+        if eh_size != want_eh
+            || (ph_num > 0 && ph_size != want_ph)
+            || (sh_num > 0 && sh_size != want_sh)
+        {
+            return None;
+        }
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        for (table_at, table_len) in [
+            (ph_at, ph_num * ph_size),
+            (sh_at, sh_num * sh_size),
+        ] {
+            if table_len > 0
+                && table_at
+                    .checked_add(table_len)
+                    .is_none_or(|end| end > file_len)
+            {
+                return None;
+            }
+        }
         let mut end = eh_size;
         if ph_at > 0 && ph_size > 0 {
             end = end.max(ph_at + ph_num * ph_size);
@@ -38014,17 +38375,25 @@ fn executable_image_end(path: &Path) -> Option<u64> {
             })
         };
         let ncmds = read_u32(head, 16)? as u64;
+        let sizeofcmds = read_u32(head, 20)? as u64;
         if ncmds > 512 {
             return None;
         }
-        let mut end = if is64 { 32 } else { 28 };
+        let mut end: u64 = if is64 { 32 } else { 28 };
         let mut at = end;
+        // The commands tile the declared command area
+        // exactly, each at its natural alignment. A
+        // command claiming past the area covers bytes
+        // that are not load commands, so the image end
+        // it implies cannot bound the overlay scan.
+        let cmds_end = at.checked_add(sizeofcmds)?;
+        let align = if is64 { 8 } else { 4 };
         for _ in 0..ncmds {
             let mut cmd = [0u8; 72];
             read_exact_at(&mut file, at, &mut cmd[..8]).ok()?;
             let kind = read_u32(&cmd, 0)?;
             let size = read_u32(&cmd, 4)? as u64;
-            if size < 8 {
+            if size < 8 || size % align != 0 || at + size > cmds_end {
                 return None;
             }
             // A segment claim that cannot be mapped as
@@ -38062,6 +38431,9 @@ fn executable_image_end(path: &Path) -> Option<u64> {
             }
             at += size;
             end = end.max(at);
+        }
+        if at != cmds_end {
+            return None;
         }
         return Some(end);
     }
@@ -38130,6 +38502,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
         limit: u64,
         payload_offset: u64,
         kind: &str,
+        code_prefix: bool,
     ) -> bool {
         let section = |path: &Path| -> Option<io::Take<File>> {
             let mut file = File::open(path).ok()?;
@@ -38175,11 +38548,15 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 // block also happens by chance in executable
                 // code, so framing alone is not proof. A
                 // skippable frame has no content to decode,
-                // so it counts only where its placement is
-                // exact: at the start of the file, ending
-                // where the payload begins, or extending
-                // past the payload around it, with a
-                // payload of its own.
+                // so inside executable code, where its magic
+                // can occur as a literal, it counts only
+                // where its placement is exact: at the start
+                // of the file, ending where the payload
+                // begins, or extending past the payload
+                // around it, with a payload of its own. A
+                // prefix that is not executable code has no
+                // literals to excuse it, so a complete
+                // skippable frame anywhere in it counts.
                 let Ok(mut file) = File::open(path) else { return false };
                 let mut magic = [0u8; 4];
                 if read_exact_at(&mut file, candidate, &mut magic).is_err() {
@@ -38198,7 +38575,8 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     let end = candidate + 8 + size;
                     return size > 0
                         && end <= limit
-                        && (candidate == 0
+                        && (!code_prefix
+                            || candidate == 0
                             || end == payload_offset
                             || end > payload_offset);
                 }
@@ -38354,11 +38732,8 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             }
             if rest[0] == b'b'
                 && (at == 0 || (i > 0 && data[i - 1] == b'\n'))
-                && rest.starts_with(b"begin ")
-                && rest.len() >= 11
-                && rest[6..9].iter().all(|b| (b'0'..=b'7').contains(b))
-                && rest[9] == b' '
-                && rest[10..].iter().take(128).any(|b| *b == b'\n')
+                && uue_begin_line(rest)
+                && rest.iter().take(256).any(|b| *b == b'\n')
             {
                 return Some("UUE");
             }
@@ -38598,12 +38973,30 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
     if sevenz_overflow {
         return Some("7z");
     }
+    // A prefix that starts as executable code (or a
+    // damaged executable) can carry signature literals;
+    // any other prefix cannot excuse a complete
+    // skippable frame inside it.
+    let code_prefix = {
+        let mut head = vec![0u8; 8192];
+        let got = File::open(path)
+            .and_then(|mut f| f.read(&mut head))
+            .unwrap_or(0);
+        let head = &head[..got];
+        head.starts_with(b"MZ")
+            || head.starts_with(&[0x7f, b'E', b'L', b'F'])
+            || head.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+            || head.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+            || head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || head.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+            || damaged_executable(head)
+    };
     for (at, kind) in &streams {
         // A stream extending past the payload is a
         // container holding it, at any offset, not only
         // at offset 0.
         let limit = fs::metadata(path).map(|m| m.len()).unwrap_or(offset);
-        if stream_layer_at(path, *at, limit, offset, kind) {
+        if stream_layer_at(path, *at, limit, offset, kind, code_prefix) {
             return Some(kind);
         }
     }
@@ -52591,6 +52984,204 @@ mod tests {
         ));
         assert!(small_sfx_stub_eligible(Format::Zip, Some(&plain)));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_scan_prefix_zip64_gzip_tiling_guards() {
+        let dir = unique_temp_dir("rustrar-roundtrip-guards").unwrap();
+        for key in [
+            "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_FRESHEN_ADD", "RUSTAR_AS",
+            "RUSTAR_VOLUME", "RUSTAR_OVERWRITE", "RUSTAR_SFX",
+            "RUSTAR_OL", "RUSTAR_METHOD",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let input = dir.join("x.txt");
+        fs::write(&input, b"hello").unwrap();
+        let input_in = input.to_string_lossy().into_owned();
+        let plain_zip = dir.join("plain.zip");
+        create_archive(&plain_zip, &[input_in.clone()]).unwrap();
+        let zip_bytes = fs::read(&plain_zip).unwrap();
+        for (label, bytes) in [
+            ("appended.zip", [zip_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            ("prefixed.zip", [b"stubstub".as_slice(), zip_bytes.as_slice()].concat()),
+        ] {
+            let path = dir.join(label);
+            fs::write(&path, &bytes).unwrap();
+            assert!(convert(&path, &path).is_err(), "{label}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+        }
+        let dup_tar = dir.join("dup.tar");
+        {
+            let mut builder = tar::Builder::new(Vec::new());
+            for data in [&b"first"[..], &b"second"[..]] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, "x.txt", data).unwrap();
+            }
+            fs::write(&dup_tar, builder.into_inner().unwrap()).unwrap();
+        }
+        assert!(convert(&dup_tar, &dir.join("dup-out.zip")).is_err());
+        let link_tar = dir.join("link.tar");
+        {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_link_name("/etc/hostname").unwrap();
+            header.set_cksum();
+            builder.append_data(&mut header, "link", &b""[..]).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Fifo);
+            header.set_cksum();
+            builder.append_data(&mut header, "pipe", &b""[..]).unwrap();
+            fs::write(&link_tar, builder.into_inner().unwrap()).unwrap();
+        }
+        let config = dir.join("config.toml");
+        fs::write(&config, "scan_cmd = \"/bin/true %f\"\n").unwrap();
+        env::set_var("RUSTAR_CONFIG", &config);
+        let scanned = scan_archive(&link_tar);
+        let scanned_dup = scan_archive(&dup_tar);
+        env::remove_var("RUSTAR_CONFIG");
+        assert!(scanned.is_err(), "scan link/special");
+        assert!(scanned_dup.is_err(), "scan duplicates");
+        assert!(convert(&link_tar, &dir.join("link-out.zip")).is_err());
+        let mut skippable = Vec::new();
+        skippable.extend_from_slice(&0x184d_2a50u32.to_le_bytes());
+        skippable.extend_from_slice(&5u32.to_le_bytes());
+        skippable.extend_from_slice(b"HELLO");
+        for (label, prefix) in [
+            ("uue64", b"begin-base64 644 s.txt\naGVsbG8=\n====\n".as_slice()),
+            ("uue4", b"begin 0644 s.txt\n#0V%T\n`\nend\n".as_slice()),
+            ("vhdx", b"vhdxfile\0\0\0\0header".as_slice()),
+            ("pdf", b"%PDF-1.7\nbody\n".as_slice()),
+            ("yenc", b"=ybegin line=128 size=5 name=s.txt\n".as_slice()),
+        ] {
+            let path = dir.join(format!("{label}.exe"));
+            fs::write(&path, [prefix, zip_bytes.as_slice()].concat()).unwrap();
+            assert!(
+                prefix_archive_layer(&path, prefix.len() as u64).is_some(),
+                "{label}"
+            );
+        }
+        let skip_prefix = [b"junkjunk".as_slice(), skippable.as_slice(), b"morejunk".as_slice()].concat();
+        let path = dir.join("skip.exe");
+        fs::write(&path, [skip_prefix.as_slice(), zip_bytes.as_slice()].concat()).unwrap();
+        assert!(prefix_archive_layer(&path, skip_prefix.len() as u64).is_some());
+        let path = dir.join("junk.exe");
+        fs::write(&path, [b"junkjunk".as_slice(), zip_bytes.as_slice()].concat()).unwrap();
+        assert!(prefix_archive_layer(&path, 8).is_none());
+        let mut forged = zip_bytes.clone();
+        let eocd = forged.len() - 22;
+        forged[eocd + 8..eocd + 10].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        forged[eocd + 10..eocd + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let path = dir.join("sentinel.zip");
+        fs::write(&path, &forged).unwrap();
+        assert!(zip_cd_records(&path).is_err());
+        // A ZIP64 extensible data sector is unaccounted
+        // bytes a rebuild would drop.
+        let eocd = zip_bytes.len() - 22;
+        let cd_size =
+            u32::from_le_bytes(zip_bytes[eocd + 12..eocd + 16].try_into().unwrap()) as u64;
+        let cd_off =
+            u32::from_le_bytes(zip_bytes[eocd + 16..eocd + 20].try_into().unwrap()) as u64;
+        let mut rec = b"PK\x06\x06".to_vec();
+        rec.extend_from_slice(&60u64.to_le_bytes());
+        rec.extend_from_slice(&45u16.to_le_bytes());
+        rec.extend_from_slice(&45u16.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&1u64.to_le_bytes());
+        rec.extend_from_slice(&1u64.to_le_bytes());
+        rec.extend_from_slice(&cd_size.to_le_bytes());
+        rec.extend_from_slice(&cd_off.to_le_bytes());
+        rec.extend_from_slice(b"EXTENSIBLEJUNK16");
+        let mut loc = b"PK\x06\x07".to_vec();
+        loc.extend_from_slice(&0u32.to_le_bytes());
+        loc.extend_from_slice(&(cd_off + cd_size).to_le_bytes());
+        loc.extend_from_slice(&1u32.to_le_bytes());
+        let mut extensible = zip_bytes[..eocd].to_vec();
+        extensible.extend_from_slice(&rec);
+        extensible.extend_from_slice(&loc);
+        extensible.extend_from_slice(&zip_bytes[eocd..]);
+        let path = dir.join("extensible.zip");
+        fs::write(&path, &extensible).unwrap();
+        assert_eq!(internal_gap_len(&path), Some(16));
+        let targz = dir.join("plain.tar.gz");
+        create_archive(&targz, &[input_in.clone()]).unwrap();
+        let gz = fs::read(&targz).unwrap();
+        assert!(gzip_stream_plain(&targz));
+        let mut with_crc = gz[..10].to_vec();
+        with_crc[3] |= 0x02;
+        let head_crc = (crc32(&with_crc) & 0xffff) as u16;
+        with_crc.extend_from_slice(&head_crc.to_le_bytes());
+        with_crc.extend_from_slice(&gz[10..]);
+        fs::write(&targz, &with_crc).unwrap();
+        assert!(gzip_stream_plain(&targz), "valid header CRC");
+        let mut bad_crc = with_crc.clone();
+        bad_crc[10] ^= 0xff;
+        fs::write(&targz, &bad_crc).unwrap();
+        assert!(!gzip_stream_plain(&targz), "forged header CRC");
+        let mut pe = vec![0u8; 528];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        pe[70..72].copy_from_slice(&1u16.to_le_bytes());
+        pe[84..86].copy_from_slice(&240u16.to_le_bytes());
+        let opt = 88;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        pe[opt + 144..opt + 148].copy_from_slice(&512u32.to_le_bytes());
+        pe[opt + 148..opt + 152].copy_from_slice(&16u32.to_le_bytes());
+        let section = opt + 240;
+        pe[section + 16..section + 20].copy_from_slice(&32u32.to_le_bytes());
+        pe[section + 20..section + 24].copy_from_slice(&368u32.to_le_bytes());
+        pe[section + 36..section + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+        pe[512..516].copy_from_slice(&9u32.to_le_bytes());
+        pe[516..518].copy_from_slice(&0x0200u16.to_le_bytes());
+        pe[518..520].copy_from_slice(&2u16.to_le_bytes());
+        let path = dir.join("cert.exe");
+        fs::write(&path, &pe).unwrap();
+        assert_eq!(executable_image_end(&path), Some(528));
+        pe[524] = 1;
+        fs::write(&path, &pe).unwrap();
+        assert_eq!(executable_image_end(&path), None);
+        let mut elf = vec![0u8; 256];
+        elf[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let path = dir.join("elf.bin");
+        fs::write(&path, &elf).unwrap();
+        assert!(executable_image_end(&path).is_some());
+        elf[54..56].copy_from_slice(&200u16.to_le_bytes());
+        fs::write(&path, &elf).unwrap();
+        assert_eq!(executable_image_end(&path), None);
+        let mut macho = vec![0u8; 128];
+        macho[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        macho[16..20].copy_from_slice(&1u32.to_le_bytes());
+        macho[20..24].copy_from_slice(&24u32.to_le_bytes());
+        macho[32..36].copy_from_slice(&2u32.to_le_bytes());
+        macho[36..40].copy_from_slice(&24u32.to_le_bytes());
+        let path = dir.join("macho.bin");
+        fs::write(&path, &macho).unwrap();
+        assert!(executable_image_end(&path).is_some());
+        macho[20..24].copy_from_slice(&16u32.to_le_bytes());
+        fs::write(&path, &macho).unwrap();
+        assert_eq!(executable_image_end(&path), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
