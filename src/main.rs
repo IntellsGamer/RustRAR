@@ -15760,6 +15760,56 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             }
         }
     }
+    // Add/update naming a volume set by its base, where no
+    // plain archive file exists beside the parts: the set
+    // is the archive, so the operation updates it (native
+    // RAR repack, byte-split reassemble + resplit at the
+    // first part's size). Falling through to a fresh
+    // create at the base name shadowed the set with an
+    // archive holding only the new inputs, silently
+    // dropping every existing entry and any appended
+    // payload the set carried. Freshen-add and an explicit
+    // -af format are deliberate recreates and keep their
+    // routes below; their appended-data refusal already
+    // ran above.
+    {
+        let cli_add = env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1");
+        let update = env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1");
+        let freshen = env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1");
+        if af.is_empty()
+            && volume_size().is_none()
+            && env::var("RUSTAR_VOLUME_ACTIVE").is_err()
+            && !env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1")
+            && (cli_add || update || freshen || as_active())
+            && !archive.is_file()
+        {
+            let first = existing_volume_files(archive).into_iter().find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .and_then(|n| parse_volume_name(&n))
+                        .is_some_and(|(_, num, _, _, base)| {
+                            num == 1 && base.eq_ignore_ascii_case(&name)
+                        })
+            });
+            if let Some(first) = first {
+                if native_rar_volumes(archive) {
+                    return append_rar_repack_gated(
+                        &first,
+                        inputs,
+                        (update || freshen).then_some(freshen),
+                    );
+                }
+                ensure_not_sfx(&first, "update")?;
+                return update_split_volume_set(
+                    archive,
+                    inputs,
+                    freshen,
+                    cli_add && !update && !freshen,
+                );
+            }
+        }
+    }
     // Freshen-add (`a -f`) replaces the whole archive: with
     // volumes create_volumes(force) removes the old set, but
     // a plain archive would otherwise go through the append
@@ -15817,7 +15867,7 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
                         // resplit: rebuilding it would strip
                         // the stub.
                         ensure_not_sfx(&set, "update")?;
-                        return update_split_volume_set(archive, inputs, freshen);
+                        return update_split_volume_set(archive, inputs, freshen, false);
                     }
                     None if freshen => {
                         return Err(bad(&format!("{} does not exist", archive.display())));
@@ -27496,6 +27546,7 @@ fn update_split_volume_set(
     archive: &Path,
     inputs: &[String],
     freshen_only: bool,
+    force_add: bool,
 ) -> io::Result<()> {
     // The set may be named by its first part (vol.zip.001)
     // rather than its base (vol.zip).
@@ -27587,6 +27638,12 @@ fn update_split_volume_set(
         .collect();
         for (k, _) in &saved {
             env::remove_var(k);
+        }
+        // Plain `a`/`m` onto the set replaces the given
+        // files even when older, like onto a plain archive;
+        // only `u`/`f` are mtime-gated.
+        if force_add {
+            env::set_var("RUSTAR_FORCE_ADD", "1");
         }
         let updated = update_archive(&tmp_arc, inputs, freshen_only);
         for (k, v) in saved {
@@ -28495,12 +28552,85 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
     if fs::symlink_metadata(archive).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
         return ensure_no_trailing_data(archive, what);
     }
-    for part in existing_volume_files(archive) {
+    let parts = existing_volume_files(archive);
+    for part in &parts {
         if part.is_file() && !ends_with_ci(&part.to_string_lossy(), ".rev") {
-            ensure_no_trailing_data(&part, what)?;
+            ensure_no_trailing_data(part, what)?;
         }
     }
-    Ok(())
+    // A byte-split set's parts are not archives on their
+    // own, so the per-part check above cannot see data
+    // appended after the reassembled archive's end (or a
+    // layer hidden in its internal gap): reassemble the
+    // contiguous parts and check the whole. Native RAR
+    // volumes are archives per part and were checked
+    // above; concatenating them would not be one archive.
+    // A check that cannot run refuses: proceeding would
+    // drop exactly the data this guard exists to keep.
+    let fname = archive
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if native_rar_volumes(archive) {
+        return Ok(());
+    }
+    let first = parts.iter().find_map(|p| {
+        let name = p.file_name()?.to_string_lossy().into_owned();
+        let (prefix, num, width, suffix, base) = parse_volume_name(&name)?;
+        (num == 1 && base.eq_ignore_ascii_case(&fname))
+            .then_some((prefix, width, suffix))
+    });
+    let Some((prefix, width, suffix)) = first else {
+        return Ok(());
+    };
+    let dir = archive
+        .parent()
+        .map(|d| d.to_path_buf())
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (tmp, tmp_file) = unique_temp_file(
+        "rustrar-split-check",
+        &format!(".{fname}"),
+    )
+    .map_err(|e| {
+        bad(&format!(
+            "{what} cannot verify {} for appended data ({e}); refusing to modify the set unverified",
+            archive.display()
+        ))
+    })?;
+    let checked = (|| -> io::Result<()> {
+        let mut out = io::BufWriter::new(tmp_file);
+        let mut part = 1u32;
+        loop {
+            let p = dir.join(format!("{prefix}{part:0width$}{suffix}"));
+            if !p.is_file() {
+                break;
+            }
+            copy_cancel(&mut File::open(&p)?, &mut out)?;
+            part += 1;
+            if part > 10000 {
+                break;
+            }
+        }
+        out.flush()?;
+        drop(out);
+        if let Some(n) = trailing_data_len(&tmp).filter(|n| *n > 0) {
+            return Err(bad(&format!(
+                "{what} cannot modify {} in place: {n} bytes of data after the end of the archive would be lost; split the appended data off first",
+                archive.display()
+            )));
+        }
+        if let Some(n) = internal_gap_len(&tmp).filter(|n| *n > 0) {
+            return Err(bad(&format!(
+                "{what} cannot modify {} in place: {n} bytes of data inside the archive are not part of any entry and would be lost; split the unaccounted data off first",
+                archive.display()
+            )));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp);
+    checked
 }
 
 /// Warn, without refusing, when listing, testing or
@@ -31762,7 +31892,7 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
         // removed. This used to fall into update_archive and
         // fail rc7 ("cannot update a volume set in place" /
         // does-not-exist), leaving the old parts stale.
-        update_split_volume_set(archive, inputs, freshen_only)
+        update_split_volume_set(archive, inputs, freshen_only, false)
     } else {
         update_archive(archive, inputs, freshen_only)
     };
@@ -37194,27 +37324,30 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
         base += n as u64;
     }
     // ZIP layers: validate the directory on a private copy
-    // cut at each candidate end, latest first.
+    // cut at each candidate end, latest first. A candidate
+    // that cannot be validated (no temp file, unreadable
+    // source, failed copy) is treated as a layer: skipping
+    // it would strip the prefix and silently drop the
+    // archive the candidate may be.
     zip_ends.sort_unstable();
     for end in zip_ends.iter().rev().take(8) {
         let Ok((tmp, tmp_file)) = unique_temp_file("rustrar-sfx-prefix", ".zip")
         else {
-            continue;
+            return Some("ZIP");
         };
-        let valid = (|| -> bool {
+        let valid = (|| -> Option<bool> {
             let mut writer = io::BufWriter::new(tmp_file);
-            let Ok(mut src) = File::open(path) else { return false };
-            if copy_range(&mut src, 0, *end, &mut writer).is_err()
-                || writer.flush().is_err()
-            {
-                return false;
-            }
+            let mut src = File::open(path).ok()?;
+            copy_range(&mut src, 0, *end, &mut writer).ok()?;
+            writer.flush().ok()?;
             drop(writer);
-            parse_zip_eocd(&tmp).is_some_and(|eocd| eocd.offset < *end)
-                && zip_cd_records(&tmp).is_ok()
+            Some(
+                parse_zip_eocd(&tmp).is_some_and(|eocd| eocd.offset < *end)
+                    && zip_cd_records(&tmp).is_ok(),
+            )
         })();
         let _ = fs::remove_file(&tmp);
-        if valid {
+        if valid != Some(false) {
             return Some("ZIP");
         }
     }
@@ -50028,6 +50161,74 @@ mod tests {
         fs::write(&own_pre, &pre_ustar).unwrap();
         update_archive(&own_pre, &[b_in.clone()], false).unwrap();
         assert_eq!(list_entry_infos(&own_pre).unwrap().len(), 2);
+
+        // Byte-split set named by its missing base: plain
+        // add updates the set (existing entries kept, parts
+        // resplit, no plain base shadowing it), and a set
+        // whose reassembled bytes carry a layered archive
+        // plus junk refuses byte-identical instead of
+        // creating a base with only the new input.
+        let split_src = dir.join("split-src.zip");
+        create_archive(&split_src, &[a_in.clone()]).unwrap();
+        let split_bytes = fs::read(&split_src).unwrap();
+        let half = split_bytes.len() / 2;
+        let split_base = dir.join("split.zip");
+        fs::write(dir.join("split.zip.001"), &split_bytes[..half]).unwrap();
+        fs::write(dir.join("split.zip.002"), &split_bytes[half..]).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let added = create_archive_inner(&split_base, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        added.unwrap();
+        assert!(!split_base.exists(), "split base shadow");
+        let names: Vec<String> = list_entry_infos(&dir.join("split.zip.001"))
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, ["a.txt", "b.txt"], "split add entries");
+        let layered_split = [zip_bytes.as_slice(), rar_bytes.as_slice()].concat();
+        let half = layered_split.len() / 2;
+        let junk_base = dir.join("junk-split.zip");
+        let junk_part1 = dir.join("junk-split.zip.001");
+        let junk_part2 = dir.join("junk-split.zip.002");
+        fs::write(&junk_part1, &layered_split[..half]).unwrap();
+        let mut part2 = layered_split[half..].to_vec();
+        part2.extend_from_slice(b"junkjunk");
+        fs::write(&junk_part2, &part2).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&junk_base, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "byte-split junk add");
+        assert!(!junk_base.exists(), "byte-split junk base");
+        assert_eq!(fs::read(&junk_part1).unwrap(), &layered_split[..half]);
+        assert_eq!(fs::read(&junk_part2).unwrap(), part2);
+        // Native RAR set named by its missing base adds
+        // through the repack route, keeping existing entries.
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let added = create_archive_inner(&vol_base, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        added.unwrap();
+        assert!(!vol_base.exists(), "native base shadow");
+        let names: Vec<String> = list_entry_infos(&part1)
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(names.contains(&"z.bin".to_string()), "native add {names:?}");
+        assert!(names.contains(&"b.txt".to_string()), "native add {names:?}");
+        // A prefix layer that cannot be validated because
+        // no temp file can be created refuses s- instead of
+        // being skipped and dropped with the prefix.
+        let layered_exe = dir.join("layered-zip-rar.exe");
+        let layered_bytes = fs::read(&layered_exe).unwrap();
+        env::set_var(
+            "RUSTAR_WORKDIR",
+            dir.join("no-such-workdir").to_string_lossy().into_owned(),
+        );
+        let refused = convert_from_sfx(&layered_exe);
+        env::remove_var("RUSTAR_WORKDIR");
+        assert!(refused.is_err(), "unvalidatable prefix layer");
+        assert_eq!(fs::read(&layered_exe).unwrap(), layered_bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }
