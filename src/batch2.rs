@@ -142,6 +142,8 @@ fn bundle_unescape(v: &str) -> String {
 
 pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut seen_sections: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut sec = "core".to_string();
     // A byte order mark is framing, not part of the first
     // line: a bundle saved by an editor that writes one
@@ -170,6 +172,18 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
             if sec.is_empty() {
                 return Err(format!("settings bundle line {}: empty section name", i + 1));
             }
+            // A repeated bundle section would merge two
+            // blocks into one, with the later keys
+            // silently winning; the encoder never writes
+            // one, so a bundle carrying one is not exact.
+            // The core section is settings grammar, where
+            // a repeated header simply continues it.
+            if sec != "core" && !seen_sections.insert(sec.clone()) {
+                return Err(format!(
+                    "settings bundle line {}: duplicate section [{sec}]",
+                    i + 1
+                ));
+            }
             out.entry(sec.clone()).or_default();
             continue;
         }
@@ -196,26 +210,28 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
         }
         let value = bundle_unescape(&line[at + 1..]);
         let section = out.entry(sec.clone()).or_default();
-        // One key, one value: a repeated key (in this
-        // section or a case-variant spelling of it, which
-        // is the same section) carrying a different value
-        // is ambiguous, and silently keeping the last one
+        // One key, one value outside the core section: a
+        // repeated key carrying a different value is
+        // ambiguous, and silently keeping the last one
         // would let a stale alias overwrite the intended
         // setting on import. An exact repeat is harmless.
         // Key spellings differing only by case name the
         // same setting to every consumer, so they collide
-        // the same way.
-        if let Some((existing_key, existing)) = section
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-        {
-            if *existing != value {
-                return Err(format!(
-                    "settings bundle line {}: duplicate key {existing_key} in [{sec}] with a different value",
-                    i + 1
-                ));
+        // the same way. Core keys keep settings grammar,
+        // where the later value wins.
+        if sec != "core" {
+            if let Some((existing_key, existing)) = section
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            {
+                if *existing != value {
+                    return Err(format!(
+                        "settings bundle line {}: duplicate key {existing_key} in [{sec}] with a different value",
+                        i + 1
+                    ));
+                }
+                continue;
             }
-            continue;
         }
         section.insert(key, value);
     }
@@ -644,6 +660,14 @@ mod tests {
         assert!(bundle_decode("[extra\nk=v\n").is_err());
         assert!(bundle_decode("[]\nk=v\n").is_err());
         assert!(bundle_decode("[extra]\n=v\n").is_err());
+        // A repeated bundle section or key is not exact:
+        // merging would silently keep only later values.
+        // Core settings keep last-wins grammar.
+        assert!(bundle_decode("[extra]\nk=v\n[EXTRA]\nj=w\n").is_err());
+        assert!(bundle_decode("[extra]\nk=v\nk=w\n").is_err());
+        assert!(bundle_decode("[favorites]\nfav0=a\nfav0=b\n").is_err());
+        let core = bundle_decode("level=1\nlevel=2\n[extra]\nk=v\n").unwrap();
+        assert_eq!(core["core"]["level"], "2");
         // Favorites: only fav<index> keys, one entry per
         // slot, canonical spelling wins.
         let favs: BTreeMap<String, String> = [
