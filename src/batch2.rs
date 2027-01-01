@@ -100,7 +100,13 @@ fn bundle_unescape_name(v: &str) -> String {
 pub fn bundle_encode(sections: &BTreeMap<String, BTreeMap<String, String>>) -> String {
     let mut out = String::from("# RustRAR settings bundle v1\n");
     for (sec, kv) in sections {
-        out.push_str(&format!("[{}]\n", bundle_escape_name(sec)));
+        // Section names are case-insensitive and decode
+        // canonicalizes them; encode the canonical spelling
+        // so the round-trip is exact.
+        out.push_str(&format!(
+            "[{}]\n",
+            bundle_escape_name(&sec.to_ascii_lowercase())
+        ));
         for (k, v) in kv {
             let escaped = v
                 .replace('\\', "\\\\")
@@ -137,6 +143,11 @@ fn bundle_unescape(v: &str) -> String {
 pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut sec = "core".to_string();
+    // A byte order mark is framing, not part of the first
+    // line: a bundle saved by an editor that writes one
+    // must still decode instead of failing on its first
+    // comment or section header.
+    let text = text.trim_start_matches('\u{feff}');
     for (i, line) in text.lines().enumerate() {
         // Only the line ending is framing: a value's leading
         // or trailing spaces are part of the value.
@@ -183,9 +194,30 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
         if key.is_empty() {
             return Err(format!("settings bundle line {}: empty key", i + 1));
         }
-        out.entry(sec.clone())
-            .or_default()
-            .insert(key, bundle_unescape(&line[at + 1..]));
+        let value = bundle_unescape(&line[at + 1..]);
+        let section = out.entry(sec.clone()).or_default();
+        // One key, one value: a repeated key (in this
+        // section or a case-variant spelling of it, which
+        // is the same section) carrying a different value
+        // is ambiguous, and silently keeping the last one
+        // would let a stale alias overwrite the intended
+        // setting on import. An exact repeat is harmless.
+        // Key spellings differing only by case name the
+        // same setting to every consumer, so they collide
+        // the same way.
+        if let Some((existing_key, existing)) = section
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+        {
+            if *existing != value {
+                return Err(format!(
+                    "settings bundle line {}: duplicate key {existing_key} in [{sec}] with a different value",
+                    i + 1
+                ));
+            }
+            continue;
+        }
+        section.insert(key, value);
     }
     if out.is_empty() { return Err("settings bundle is empty".into()); }
     Ok(out)
@@ -240,10 +272,16 @@ pub fn bundle_favorites(section: &BTreeMap<String, String>) -> Vec<String> {
     // wins, so the list never gains a duplicate entry.
     let mut by_index: BTreeMap<usize, (bool, &String)> = BTreeMap::new();
     for (k, v) in section {
-        let Some(index) = k
-            .strip_prefix("fav")
-            .and_then(|n| n.parse::<usize>().ok())
-        else {
+        // Digits only: a signed spelling (fav+1) parses as
+        // a number but is not a slot this writer produces,
+        // and accepting it would invent a favorite.
+        let Some(index) = k.strip_prefix("fav").and_then(|n| {
+            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+                n.parse::<usize>().ok()
+            } else {
+                None
+            }
+        }) else {
             continue;
         };
         let canonical = *k == format!("fav{index}");
@@ -255,11 +293,13 @@ pub fn bundle_favorites(section: &BTreeMap<String, String>) -> Vec<String> {
         }
     }
     // Favorites persist one per line; a value carrying a
-    // line break would split into two favorites on save.
+    // line break would split into two favorites on save,
+    // and an empty value would persist as a blank line
+    // that the loader drops, shifting nothing but itself.
     by_index
         .into_values()
         .map(|(_, v)| v.clone())
-        .filter(|v| !v.contains(['\n', '\r']))
+        .filter(|v| !v.is_empty() && !v.contains(['\n', '\r']))
         .collect()
 }
 
@@ -270,15 +310,73 @@ pub fn bundle_favorites(section: &BTreeMap<String, String>) -> Vec<String> {
 pub fn bundle_extra(
     section: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    // Extra keys are read by their lowercase spelling, so
+    // a case-variant key in a bundle is the same setting:
+    // canonicalize it instead of persisting a spelling no
+    // consumer reads beside the one it does.
     section
         .iter()
         .filter(|(k, v)| {
             !k.is_empty()
-                && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && !v.contains(['\n', '\r'])
         })
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect()
+}
+
+/// One value in a line-based settings file (extra key=value
+/// files, favorites/history one-per-line files). A plain
+/// value stays plain; a value the line grammar would trim
+/// or split (edge spaces, a line break, a leading quote)
+/// is quoted with backslash escapes, so a padded path
+/// round-trips instead of being trimmed to a different
+/// path on the next load.
+pub fn line_value_encode(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.trim() == value
+        && !value.starts_with('"')
+        && !value.contains(['\n', '\r']);
+    if plain {
+        return value.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Inverse of `line_value_encode`. An unquoted legacy
+/// value is trimmed, as it always was; a quoted value
+/// keeps its exact contents.
+pub fn line_value_decode(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some(quoted) = raw.strip_prefix('"') else {
+        return raw.to_string();
+    };
+    let mut out = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Theme package: a folder/zip-name with theme.txt key=value colors.
@@ -558,6 +656,45 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(bundle_favorites(&favs), vec!["first", "canonical"]);
+        // A byte order mark is framing; section case
+        // canonicalizes on encode as well as decode.
+        let decoded =
+            bundle_decode("\u{feff}\u{feff}[extra]\ntheme=dark\n").unwrap();
+        assert_eq!(decoded["extra"]["theme"], "dark");
+        let mut s = BTreeMap::new();
+        s.insert(
+            "EXTRA".to_string(),
+            [("k".to_string(), "v".to_string())].into_iter().collect(),
+        );
+        assert!(bundle_encode(&s).contains("[extra]"));
+        // A repeated key with a different value refuses,
+        // across section-case and key-case spellings; an
+        // exact repeat is harmless.
+        assert!(bundle_decode("[extra]\ntheme=dark\n[EXTRA]\ntheme=light\n").is_err());
+        assert!(bundle_decode("[extra]\ntheme=dark\nTheme=light\n").is_err());
+        assert!(bundle_decode("[extra]\ntheme=dark\ntheme=dark\n").is_ok());
+        // Signed favorite slots and empty favorites are
+        // not favorites; extra keys canonicalize to the
+        // lowercase spelling consumers read.
+        let favs: BTreeMap<String, String> = [
+            ("fav+0".into(), "signed".into()),
+            ("fav1".into(), "".into()),
+            ("fav2".into(), "real".into()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(bundle_favorites(&favs), vec!["real"]);
+        let extra: BTreeMap<String, String> =
+            [("Theme".into(), "dark".into())].into_iter().collect();
+        assert_eq!(bundle_extra(&extra)["theme"], "dark");
+        // Line values: plain stays plain, padded/quoted/
+        // broken values round-trip exactly, legacy
+        // unquoted values still trim.
+        for value in ["dark", "  padded  ", "\"quoted\"", "a\nb", "", "C:\\My Docs\\x"] {
+            assert_eq!(line_value_decode(&line_value_encode(value)), value);
+        }
+        assert_eq!(line_value_encode("dark"), "dark");
+        assert_eq!(line_value_decode("  dark  "), "dark");
     }
     #[test] fn security_consumers() {
         assert!(prohibited_blocked("x.EXE", true, "*.exe;*.bat"));

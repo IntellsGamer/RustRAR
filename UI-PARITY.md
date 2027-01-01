@@ -50,7 +50,7 @@ the product.
 
 | Type | Count | Notes |
 |---|---|---|
-| PNG | 111 | toolbar artwork ids 1001-1195 (20 buttons x 5 sizes 24x18..128x96), banner 101/102, logo 111-113, icon 121-123, small 131-133 |
+| PNG | 111 surveyed, 102 shipped | toolbar artwork ids 1001-1195 (20 buttons x 5 sizes 24x18..128x96), banner 101, logo 112 shipped; banner 102, logo 111/113, icon 121-123, small 131-133 surveyed only |
 | dialog | 83 | DLGTEMPLATEEX, named (GETARC, GETEXTRPATH, CONFIG*, ABOUTRARDLG, ...) |
 | string | 120 blocks | 619 strings parsed |
 | icon | 46 | RT_ICON images |
@@ -94,9 +94,9 @@ the product.
   progress, security, logging, large memory pages);
   `wizard_settings::INERT_SETTINGS` is empty.
 - File-list row icons are Explorer shell icons on Windows.
-- Menu items with no logic yet (themes, favorites organize,
-  import/export) are present with exact captions and report status;
-  they do not fake success.
+- Themes, favorites organize, and settings import/export are
+  wired in both front ends; a menu item with no logic yet would
+  report status rather than fake success.
 - Legacy unpack-only formats (CAB, ARJ, LZH, UUE, .Z, ISO, UDF)
   open for list/extract/test; mutation is refused.
 - Visual verification: CI dialog screenshots (light + dark) from

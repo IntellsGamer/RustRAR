@@ -187,7 +187,10 @@ fn load_extra() -> HashMap<String, String> {
         let text = crate::decode_config_text(&raw);
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                map.insert(k.trim().to_string(), v.trim().to_string());
+                map.insert(
+                    k.trim().to_string(),
+                    crate::batch2::line_value_decode(v),
+                );
             }
         }
     }
@@ -202,7 +205,10 @@ fn save_extra(map: &HashMap<String, String>) {
     keys.sort();
     let mut text = String::new();
     for k in keys {
-        text.push_str(&format!("{k}={}\n", map[k]));
+        text.push_str(&format!(
+            "{k}={}\n",
+            crate::batch2::line_value_encode(&map[k])
+        ));
     }
     let _ = crate::atomic_write(&path, text.as_bytes());
 }
@@ -224,7 +230,7 @@ fn load_lines(name: &str) -> Vec<String> {
         .map(|raw| {
             crate::decode_config_text(&raw)
                 .lines()
-                .map(|l| l.trim().to_string())
+                .map(crate::batch2::line_value_decode)
                 .filter(|l| !l.is_empty())
                 .collect()
         })
@@ -235,7 +241,15 @@ fn save_lines(name: &str, lines: &[String]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, lines.join("\n"));
+    // Atomic, like the extra file: a plain write follows
+    // a planted symlink at the favorites/history path
+    // and truncates whatever it points at.
+    let text = lines
+        .iter()
+        .map(|l| crate::batch2::line_value_encode(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = crate::atomic_write(&path, text.as_bytes());
 }
 fn log_line(text: &str) {
     if load_extra().get("write_log").map(|v| v.as_str()) == Some("0") {
@@ -2708,7 +2722,16 @@ impl App {
         // importing partially over the current settings.
         let bundle = match std::fs::read(&path) {
             Ok(raw) => {
-                match crate::batch2::bundle_sections(&crate::decode_config_text(&raw)) {
+                let text = crate::decode_config_text(&raw);
+                // A file carrying no settings at all must
+                // not import as defaults over the current
+                // settings.
+                if !crate::settings_text_recognized(&text) {
+                    self.status =
+                        "Cannot import settings: no settings found in that file".into();
+                    return;
+                }
+                match crate::batch2::bundle_sections(&text) {
                     Ok(bundle) => bundle,
                     Err(e) => {
                         self.status = format!("Cannot import settings: {e}");
@@ -2858,13 +2881,13 @@ impl App {
         let text = format!(
             "[RustRAR]\nLevel={}\nMethod={}\nSolid={}\nOverwriteMode={}\nDictionary={}\nDictionaryBytes={}\nTheme={}\nEncoding={}\nReusePassword={}\nEstimateFirst={}\nReuseViewer={}\nCascadedMenus={}\nMenuIcons={}\nWipeTemp={}\nPriority={}\n",
             self.level,
-            self.method,
+            crate::ini_settings_value(&self.method),
             self.solid as u8,
-            self.overwrite_mode,
+            crate::ini_settings_value(&self.overwrite_mode),
             self.dictionary,
             DICTIONARY_BYTES[self.dictionary.min(DICTIONARY_BYTES.len() - 1)],
             if self.dark_theme { "dark" } else { "default" },
-            self.encoding,
+            crate::ini_settings_value(&self.encoding),
             self.reuse_password as u8,
             self.estimate_first as u8,
             self.reuse_viewer as u8,
@@ -2873,7 +2896,7 @@ impl App {
             self.wipe_temp as u8,
             self.priority
         );
-        match std::fs::write(&out, text) {
+        match crate::atomic_write(&out, text.as_bytes()) {
             Ok(()) => self.status = format!("Created {}", out.display()),
             Err(e) => self.status = format!("Cannot create RustRAR.ini: {e}"),
         }

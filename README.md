@@ -673,16 +673,16 @@ other platforms the same binary builds with the fallback GUI and
 the shell crate is an empty stub.
 
 ```sh
-cargo build --release                    # rustrar(.exe)
-cargo build --release -p rustrar-shell   # RustRARExt.dll (Windows)
+cargo build --release --locked                    # rustrar(.exe)
+cargo build --release --locked -p rustrar-shell   # RustRARExt.dll (Windows)
 ```
 
 Tests drive switches through process-global environment
 variables, so the unit suite runs serially:
 
 ```sh
-cargo test --release -- --test-threads=1
-cargo test --release -p rustrar-shell -- --test-threads=1
+cargo test --release --locked -- --test-threads=1
+cargo test --release --locked -p rustrar-shell -- --test-threads=1
 bash tests/crosscheck.sh ./target/release/rustrar
 ```
 
