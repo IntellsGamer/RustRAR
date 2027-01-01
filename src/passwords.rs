@@ -9,11 +9,16 @@
 //! Plaintext is length-prefixed name/password pairs, never logged.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 8] = b"RRVAULT1";
 const ROUNDS: u32 = 600_000;
+/// Largest vault file accepted. The bound is checked
+/// while reading, before authentication, so a replaced or
+/// forged vault cannot force an unbounded allocation.
+const MAX_VAULT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ENTRIES: usize = 10_000;
 
 /// Credential environment variables, moved into memory at
 /// startup and removed from the environment so child
@@ -195,7 +200,7 @@ fn deserialize(data: &[u8]) -> io::Result<Vec<(String, String)>> {
         Ok(v)
     };
     let count = u32::from_be_bytes(take(data, &mut pos, 4)?.try_into().unwrap()) as usize;
-    if count > 10_000 {
+    if count > MAX_ENTRIES {
         return Err(bad("password vault is corrupt"));
     }
     let mut entries = Vec::new();
@@ -216,8 +221,21 @@ fn deserialize(data: &[u8]) -> io::Result<Vec<(String, String)>> {
 
 fn load(master: &str) -> io::Result<Vec<(String, String)>> {
     let path = vault_path();
-    let raw = fs::read(&path)
+    let file = fs::File::open(&path)
         .map_err(|_| bad("no password vault yet; add one first (passwords add <name>)"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| bad("password vault is corrupt or not a RustRAR vault"))?;
+    if !metadata.is_file() || metadata.len() > MAX_VAULT_BYTES {
+        return Err(bad("password vault is corrupt or not a RustRAR vault"));
+    }
+    let mut raw = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_VAULT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| bad("password vault is corrupt or not a RustRAR vault"))?;
+    if raw.len() as u64 > MAX_VAULT_BYTES {
+        return Err(bad("password vault is corrupt or not a RustRAR vault"));
+    }
     if raw.len() < 8 + 16 + 16 + 16 + 32 || &raw[..8] != MAGIC {
         return Err(bad("password vault is corrupt or not a RustRAR vault"));
     }
@@ -255,6 +273,25 @@ fn load(master: &str) -> io::Result<Vec<(String, String)>> {
 fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
     if master.is_empty() {
         return Err(bad("master password must not be empty"));
+    }
+    if entries.len() > MAX_ENTRIES {
+        return Err(bad("password vault holds at most 10000 entries"));
+    }
+    // Serialized plaintext plus padding and the fixed
+    // header/tag must stay within the load bound, so a
+    // vault this code writes is always a vault it can read.
+    let plain_len = entries.iter().try_fold(4u64, |total, (name, pw)| {
+        total
+            .checked_add(8)?
+            .checked_add(name.len() as u64)?
+            .checked_add(pw.len() as u64)
+    });
+    let Some(plain_len) = plain_len else {
+        return Err(bad("password vault is too large"));
+    };
+    let padded_len = plain_len.div_ceil(16) * 16;
+    if padded_len + 8 + 16 + 16 + 32 > MAX_VAULT_BYTES {
+        return Err(bad("password vault is too large"));
     }
     let salt = random_bytes(16)?;
     let iv = random_bytes(16)?;
@@ -310,6 +347,9 @@ pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<()> {
     }
     let mut entries = if vault_exists() { load(master)? } else { Vec::new() };
     entries.retain(|(n, _)| n != name);
+    if entries.len() >= MAX_ENTRIES {
+        return Err(bad("password vault holds at most 10000 entries"));
+    }
     entries.push((name.to_string(), password.to_string()));
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     store(master, &entries)
@@ -354,6 +394,9 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
     match sub {
         "list" => {
+            if args.len() > 2 {
+                return Err(bad("passwords list takes no arguments"));
+            }
             let master = master_from_env_or_stdin()?;
             let names = vault_list(&master)?;
             if names.is_empty() {
@@ -385,12 +428,19 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
         }
         "delete" | "remove" => {
             let name = args.get(2).ok_or_else(|| bad("passwords delete needs a name"))?;
+            if args.len() > 3 {
+                return Err(bad("passwords delete takes only a name"));
+            }
+            valid_name(name)?;
             let master = master_from_env_or_stdin()?;
             vault_delete(&master, name)?;
             println!("deleted saved password {name:?}");
             Ok(())
         }
         "change-master" => {
+            if args.len() > 2 {
+                return Err(bad("passwords change-master takes no arguments"));
+            }
             let old = master_from_env_or_stdin()?;
             let new = match credential_env("RUSTAR_NEW_MASTER_PASSWORD") {
                 Some(pw) => pw,

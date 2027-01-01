@@ -934,6 +934,77 @@ fn is_iso(path: &Path) -> bool {
         && &buf[1..6] == b"CD001"
 }
 
+/// True when a legacy archive carries password-garbled
+/// entries. Only ARJ has such a form among the legacy
+/// containers; other kinds report false.
+pub fn has_encrypted_entries(path: &Path, kind: Kind) -> bool {
+    if kind != Kind::Arj {
+        return false;
+    }
+    parse(path, kind).is_ok_and(|entries| {
+        entries.iter().any(|entry| match &entry.data {
+            DataRef::Arj { pieces, .. } => pieces.iter().any(|piece| piece.garbled),
+            _ => false,
+        })
+    })
+}
+
+/// Name of an alternate directory tree an image carries
+/// beside the tree the reader lists, when one is present.
+/// Listing uses one tree only: a hybrid ISO/UDF image lists
+/// the ISO tree, and a Joliet image lists the Joliet tree
+/// rather than the primary (Rock Ridge) tree. Operations
+/// that claim to cover the whole image use this to avoid
+/// silently omitting the other tree.
+pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Iso => {
+            if is_udf(path) {
+                return Some("UDF");
+            }
+            let mut file = File::open(path).ok()?;
+            let mut primary = false;
+            let mut joliet = false;
+            for sector in 16..64u64 {
+                let mut desc = [0u8; 2048];
+                if read_at(&mut file, sector * 2048, &mut desc).is_err() {
+                    break;
+                }
+                if &desc[1..6] != b"CD001" {
+                    break;
+                }
+                match desc[0] {
+                    1 => primary = true,
+                    2 => {
+                        let esc = &desc[88..120];
+                        if esc
+                            .windows(3)
+                            .any(|w| w == b"%/@" || w == b"%/C" || w == b"%/E")
+                        {
+                            joliet = true;
+                        }
+                    }
+                    255 => break,
+                    _ => {}
+                }
+            }
+            if primary && joliet {
+                Some("primary/Rock Ridge")
+            } else {
+                None
+            }
+        }
+        Kind::Udf => {
+            if is_iso(path) {
+                Some("ISO 9660")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 // ---- dispatch ----
 
 pub fn list(path: &Path, kind: Kind) -> io::Result<Vec<LegacyEntry>> {
