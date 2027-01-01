@@ -29023,6 +29023,13 @@ fn byte_split_parts(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    // The set may be named by its first part
+    // (`out.part1.rar`, `out.zip.001`) as well as by its
+    // base (`out.rar`, `out.zip`): parts carry the base,
+    // so compare against that either way.
+    let fname = parse_volume_name(&fname)
+        .map(|(_, _, _, _, base)| base)
+        .unwrap_or(fname);
     let dir = archive
         .parent()
         .map(|d| d.to_path_buf())
@@ -36062,7 +36069,6 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
             "ch cannot modify an SFX archive in place; remove the stub with s- first",
         ));
     }
-    ensure_no_trailing_data(archive, "ch")?;
     if comment_text.is_some() && !matches!(format, Format::Zip | Format::Rar) {
         return Err(bad("-z archive comment is only supported for ZIP and RAR archives"));
     }
@@ -36164,6 +36170,11 @@ fn ch_cmd(args: &[String]) -> io::Result<()> {
     if comment_text.is_some() || want_rr.is_some() || want_qo.is_some() || want_sfx {
         ensure_unlocked(archive)?;
     }
+    // Appended data refuses after the specific
+    // combination refusals above, so an unsupported
+    // combination names itself, and still before the
+    // snapshot or any mutation.
+    ensure_no_trailing_data(archive, "ch")?;
     // The snapshot/restore below replaces the archive file:
     // through a symlink that would destroy the link, and on a
     // hard-linked archive it would split the link. Refuse
@@ -44549,6 +44560,10 @@ mod tests {
             sfx_shortcut_base('D', Some(PathBuf::from("relative/home"))),
             None
         );
+        // An absolute home names the autostart folder; on
+        // Windows `/home/example` has no drive and is
+        // relative, so it names no known folder there.
+        #[cfg(unix)]
         assert_eq!(
             sfx_shortcut_base('T', Some(PathBuf::from("/home/example"))),
             Some(PathBuf::from("/home/example/.config/autostart"))
@@ -44727,6 +44742,11 @@ mod tests {
                 .copy_from_slice(&raw_size.to_le_bytes());
             pe[section + 20..section + 24]
                 .copy_from_slice(&raw_at.to_le_bytes());
+            // A real section carries characteristics
+            // (initialized data, readable); a claim with
+            // none is not image data.
+            pe[section + 36..section + 40]
+                .copy_from_slice(&0x4000_0040u32.to_le_bytes());
             if cert_header && cert_at > 0 {
                 let at = cert_at as usize;
                 pe[at..at + 4].copy_from_slice(&cert_size.to_le_bytes());
