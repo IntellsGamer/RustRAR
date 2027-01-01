@@ -44019,8 +44019,31 @@ mod tests {
             dir.join("setup.RAR")
         );
         fs::write(dir.join("setup.rar"), b"x").unwrap();
-        if dir.join("setup.RAR").exists() && dir.join("setup.rar").exists() {
+        // Two case variants are ambiguous only where the
+        // filesystem keeps them as two entries; on a
+        // case-insensitive filesystem both names are the
+        // one file and resolution returns it.
+        let variants = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("setup.rar")
+            })
+            .count();
+        if variants > 1 {
             assert!(resolve_sfx_stem(&dir.join("setup"), &["rar", "zip"]).is_err());
+        } else {
+            assert_eq!(
+                resolve_sfx_stem(&dir.join("setup"), &["rar", "zip"])
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_lowercase(),
+                "setup.rar"
+            );
         }
         // -af does not waive the appended-data refusal on
         // add or update, and the file stays byte-identical.
