@@ -1573,8 +1573,6 @@ impl App {
             ("RUSTAR_DH", None),
             ("RUSTAR_OC", None),
             ("RUSTAR_IEML", None),
-            ("RUSTAR_SE", None),
-            ("RUSTAR_IERR", None),
             ("RUSTAR_OI", None),
             ("RUSTAR_OS", None),
             ("RUSTAR_OW", None),

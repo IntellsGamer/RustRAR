@@ -579,8 +579,10 @@ mod imp {
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        // Keep in sync with the installer's extension set (flat verbs,
-        // cascade verb, OpenWithProgids, Capabilities).
+        // Keep in sync with the installer's extension set
+        // (OpenWithProgids, Capabilities, SupportedTypes and the
+        // default ProgId): this set is the installer's minus .rev,
+        // since recovery volumes are not archive-menu targets.
         [
             ".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".iso", ".cab",
             ".arj", ".lzh", ".jar", ".zipx", ".z", ".uue", ".lz", ".001", ".tbz2", ".txz", ".tzst",
@@ -1003,8 +1005,8 @@ mod imp {
                     // array slots are uninitialized, and assigning
                     // would drop (Release) whatever garbage Option
                     // was there. That crashed Explorer in SHELL32
-                    // on menu teardown (reproduced live 2026-12-26:
-                    // expand cascade, Esc, Esc -> 0xc0000005).
+                    // on menu teardown (expand cascade, Esc, Esc
+                    // -> 0xc0000005).
                     std::ptr::write(pelt.add(fetched as usize), Some(cmd));
                 }
                 fetched += 1;

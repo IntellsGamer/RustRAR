@@ -415,8 +415,8 @@ fn parse_ext_time(d: &[u8], ftime_dos: u32) -> io::Result<(Option<u32>, usize)> 
 /// sampled from the running digest every 16384 rounds;
 /// the key is the first 16 bytes of the final digest with
 /// each 4-byte word byte-reversed (little-endian u32 words).
-/// Interop-verified 2026-12-27 against original-created
-/// enc/henc fixtures (all 208 henc blocks decrypt, file
+/// Verified against original-created enc/henc fixtures
+/// (all 208 henc blocks decrypt, file
 /// plaintext identical across both fixtures).
 fn rar4_keys(password: &str, salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
     use sha1::{Digest, Sha1};
@@ -885,7 +885,7 @@ fn parse_tables(br: &mut BitStream, old_lengths: &mut [u8; TABLE_SIZE]) -> io::R
     Ok(tables)
 }
 
-// ---- VM filters (batch 7) ----
+// ---- VM filters ----
 //
 // UNP_VER 29/36 streams carry filter programs as
 // symbol 257 definitions. The six standard programs

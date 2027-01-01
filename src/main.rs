@@ -115,7 +115,7 @@ pub(crate) const HELP_TOPICS: &[(&str, &str, &str)] = &[
     ("Converting archives", "convert format sfx self extracting exe", "Convert archives (Alt+Q) changes format or options. Convert to SFX (Alt+X) makes a self-extracting archive."),
     ("Volumes", "split volumes parts size multivolume part rar zip", "Split to volumes by size in the Add dialog. Extraction asks for the next volume when needed; -v sets the size on the command line."),
     ("Solid archives", "solid stream smaller similar random access", "Solid archiving treats files as one stream: smaller archives, slower random access. Best for many similar files."),
-    ("Dictionary size", "dictionary window md memory match distance", "Larger dictionaries find matches further back. -md sets the size (128 KB to 64 GB declared). Extraction can refuse oversized dictionaries with -mdx."),
+    ("Dictionary size", "dictionary window md memory match distance", "Larger dictionaries find matches further back. -md sets the size (64k to 64g, declaring a 128 KiB to 64 GiB window). Extraction can refuse oversized dictionaries with -mdx."),
     ("Compression levels", "store fastest fast normal good best level method ratio", "Store, Fastest, Fast, Normal, Good, Best. Normal is the default. Higher levels search harder for matches."),
     ("Profiles", "profile preset save settings context menu default", "Compression profiles remember Add dialog settings. A profile can also appear in the Explorer context menu."),
     ("Context menus", "explorer right click cascade shell integration menu", "Settings > Integration chooses cascaded or flat Explorer menus and which items appear. Test and Convert are off by default. Single archives show extraction items; groups also show archiving items."),
@@ -1517,8 +1517,8 @@ pub(crate) const CANONICAL_OP_ENV: &[&str] = &[
     "RUSTAR_SC_C", "RUSTAR_EN", "RUSTAR_RV", "RUSTAR_RR",
     "RUSTAR_HT", "RUSTAR_QO", "RUSTAR_SOLID_PAR", "RUSTAR_VP",
     "RUSTAR_VN", "RUSTAR_ISND", "RUSTAR_AC", "RUSTAR_AO",
-    "RUSTAR_DH", "RUSTAR_OC", "RUSTAR_IEML", "RUSTAR_SE",
-    "RUSTAR_IERR", "RUSTAR_OI", "RUSTAR_OS", "RUSTAR_OW",
+    "RUSTAR_DH", "RUSTAR_OC", "RUSTAR_IEML",
+    "RUSTAR_OI", "RUSTAR_OS", "RUSTAR_OW",
     "RUSTAR_SFX_TITLE", "RUSTAR_SFX_TEXT", "RUSTAR_SFX_PATH", "RUSTAR_SFX_SETUP",
     "RUSTAR_SFX_SILENT", "RUSTAR_SFX_OVERWRITE", "RUSTAR_SFX_LICENSE", "RUSTAR_SFX_LICENSE_TITLE",
     "RUSTAR_SFX_SHORTCUTS", "RUSTAR_SFX_ICON", "RUSTAR_SFX_TEMPMODE", "RUSTAR_SFX_TEMP_QUESTION",
@@ -4016,7 +4016,7 @@ fn usage() {
     println!("<Switches>");
     for (c, d) in [
         ("-", "Stop switches scanning"),
-        ("ac", "Clear Archive attribute after archiving or extracting"),
+        ("ac", "Clear Archive attribute after archiving"),
         ("ad", "Append archive name to destination path"),
         ("ao", "Add files with Archive attribute set"),
         ("ag[format]", "Generate archive name using the current date and time"),
@@ -4100,7 +4100,7 @@ fn usage() {
         ("--sfx-shortcut=<spec>", "SFX shortcut D|P|T|S,src[,folder,description,name,icon] (repeatable)"),
         ("--sfx-icon=<file.ico>", "SFX icon file (stub icon on Windows, shortcut icon elsewhere)"),
         ("--sfx-tempmode[=<q>,<t>]", "SFX extracts to a temp folder, runs Setup, deletes it"),
-        ("--sfx-format=<zip|rar>", "SFX payload format for the sfx command (default zip)"),
+        ("--sfx-format=<zip|rar>", "SFX payload format for the sfx command (default rar)"),
         ("si[name]", "Read data from standard input (stdin)"),
         ("so", "Extract files to standard output (stdout)"),
         ("sl<size>", "Process files with size less than specified"),
@@ -5159,7 +5159,8 @@ fn selection_switches_active() -> bool {
     .any(|k| env::var(k).is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
-/// Archiving-only switches (-df/-dr/-dw/-cl/-cu/-tk/-ms) active?
+/// Archiving-only switches (-df/-dr/-dw/-cl/-cu/-tk/-ms/-as/-ds/
+/// -en/-vp/-vn/-ac/-ao/-dh) active?
 fn archiving_switches_active() -> bool {
     [
         "RUSTAR_DF", "RUSTAR_DELETE_MODE", "RUSTAR_CASE", "RUSTAR_TK", "RUSTAR_MS",
@@ -5349,8 +5350,9 @@ fn oc_active() -> bool { env::var("RUSTAR_OC").is_ok_and(|v| v == "1") }
 fn os_active() -> bool { env::var("RUSTAR_OS").is_ok_and(|v| v == "1") }
 
 /// -ow: save/restore file owner and group. Unix uid/gid are stored
-/// in the TAR header uid/gid fields and the ZIP Info-ZIP Unix
-/// UID/GID extra field (0x7875), and restored with chown on
+/// in the TAR header uid/gid fields, the ZIP Info-ZIP Unix
+/// UID/GID extra field (0x7875) and the RAR owner record
+/// (type 6), and restored with chown on
 /// extraction (which needs privilege for other users' ids; a
 /// failure is reported, never faked). Windows owner SIDs have no
 /// uid/gid form, so -ow refuses loudly there instead of storing
@@ -8879,8 +8881,9 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             "-x/-n/-sl/-sm/-ta/-tb/-tn/-to apply when archiving (a/m/u/f), extracting (x/e), testing (t) or listing (l/v/lb/vb/lt/vt/la/va); -ap/-ed/-tl only when archiving",
         ));
     }
-    // -df/-cl/-cu/-tk/-ms only make sense when archiving; refuse
-    // them elsewhere instead of silently ignoring the switch.
+    // Archiving-only switches (-df/-dr/-dw/-cl/-cu/-tk/-ms/-as/
+    // -ds/-en/-vp/-vn/-ac/-ao/-dh) only make sense when archiving;
+    // refuse them elsewhere instead of silently ignoring them.
     if archiving_switches_active()
         && !matches!(
             args[0].as_str(),
@@ -8888,7 +8891,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
                 | "sfx" | "s"
         )
     {
-        return Err(bad("-df/-dr/-dw/-cl/-cu/-tk/-ms/-as/-ds only apply when archiving (a/m/u/f)"));
+        return Err(bad("-df/-dr/-dw/-cl/-cu/-tk/-ms/-as/-ds/-en/-vp/-vn/-ac/-ao/-dh only apply when archiving (a/m/u/f)"));
     }
     match args[0].as_str() {
         "l" | "list" => { for a in &args[1..] { list_mode(Path::new(a), ListMode::Normal)?; } Ok(()) }
@@ -14662,13 +14665,6 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         if is_dir && files_only() {
             return; // mf: files only, no directory entries
         }
-        if let Ok(exts) = env::var("RUSTAR_SE") {
-            if !is_dir {
-                let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
-                let ok = exts.split([';', ',']).any(|e| e.trim().trim_start_matches('.').to_lowercase() == ext);
-                if !ok { return; }
-            }
-        }
         if ao_active() && !is_dir && link_target.is_none() && !archive_bit(&disk) {
             return; // -ao: only files with Archive attribute set
         }
@@ -15904,37 +15900,6 @@ fn post_create(archive: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn send_error_email(addr: &str, error: &str) -> io::Result<()> {
-    let enc = |s: &str| s.bytes().map(|b| match b {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-        _ => format!("%{b:02X}"),
-    }).collect::<String>();
-    let url = format!("mailto:{}?subject={}&body={}", enc(addr), enc("RustRAR error log"), enc(error));
-    #[cfg(not(windows))]
-    {
-        let mut cmd = std::process::Command::new("xdg-open");
-        let status = scrub_external_env(&mut cmd).arg(&url).status();
-        match status { Ok(s) if s.success() => Ok(()), _ => Err(bad("could not open mail client for -ierr")) }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = std::ffi::OsStr::new(&url).encode_wide().chain([0]).collect();
-        let open: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain([0]).collect();
-        unsafe {
-            #[link(name = "shell32")]
-            extern "system" { fn ShellExecuteW(hwnd: *mut u8, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize; }
-            let launched = with_credential_env_scrubbed(|| {
-                ShellExecuteW(std::ptr::null_mut(), open.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
-            });
-            if launched.is_none_or(|code| code <= 32) {
-                return Err(bad("could not open mail client for -ierr"));
-            }
-        }
-        Ok(())
-    }
 }
 
 pub fn send_archive_email(archive: &Path, addr: &str) -> io::Result<()> {
@@ -18961,7 +18926,8 @@ pub struct EntryInfo {
     /// link_target stays None until the content is read.
     pub link_target: Option<String>,
     /// -ow: stored owner/group uid/gid when the format carries them
-    /// (TAR header, ZIP 0x7875 extra); None = not stored.
+    /// (TAR header, ZIP 0x7875 extra, RAR owner record);
+    /// None = not stored.
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     /// True when link_target names another archive entry this entry
@@ -19980,7 +19946,7 @@ fn merged_times(
     // Header mtime may also be absent when only c/a are in
     // the time record (original -tsmca): original extraction
     // still restores a year, so fall back to ctime/atime
-    // rather than leaving extraction time (2026 in interop).
+    // rather than leaving the extraction time.
     let m = if m > 0 {
         m
     } else if header_mtime.unwrap_or(0) > 0 {
@@ -20778,8 +20744,7 @@ fn info(path: &Path) -> io::Result<()> {
 
 /// Dictionary size from -md<size> (RAR switch), default 32 MiB.
 /// GUI/Add dialog export RUSTAR_DICTIONARY; CLI -md sets
-/// RUSTAR_DICT. Both must be read or the GUI choice is dead
-/// (audit 2026-12-27).
+/// RUSTAR_DICT. Both must be read or the GUI choice is dead.
 pub fn dictionary_size() -> u64 {
     env::var("RUSTAR_DICT")
         .or_else(|_| env::var("RUSTAR_DICTIONARY"))
@@ -23362,8 +23327,8 @@ fn verify_sfx_payload(path: &Path, format: Format) -> bool {
 }
 
 /// Create a self-extracting archive: copy of this executable +
-/// appended ZIP payload (RAR payload with --sfx-format=rar or
-/// -afrar). `rustrar l/x` on the result works via payload
+/// appended RAR payload (ZIP payload with --sfx-format=zip or
+/// -afzip). `rustrar l/x` on the result works via payload
 /// scanning; running it with no arguments extracts it.
 fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     if inputs.is_empty() { return Err(bad("sfx needs files to pack")); }
@@ -39397,7 +39362,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             // Extra time record only when -ts was specified: the
             // body mtime field already carries mtime, so emitting
             // the record by default duplicated it at ~8 bytes per
-            // file (solid size gap root cause, 2026-12-27).
+            // file.
             if ts.specified && ts.m {
                 time_flags |= 0x01;
                 time_values.push(mtime);
@@ -48804,6 +48769,78 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(ibck_position(&["-ibck".into(), "a".into(), "x.rar".into()]).is_some());
         assert!(ibck_position(&["a".into(), "x.rar".into(), "f.txt".into(), "-ibck".into()]).is_none());
+    }
+
+    #[test]
+    fn sfx_default_se_ierr_and_archive_attribute_switches() {
+        // The SFX payload defaults to RAR; ZIP only when chosen.
+        env::remove_var("RUSTAR_SFX_FORMAT");
+        env::remove_var("RUSTAR_AF");
+        assert_eq!(sfx_payload_format().unwrap(), Format::Rar);
+        env::set_var("RUSTAR_SFX_FORMAT", "zip");
+        assert_eq!(sfx_payload_format().unwrap(), Format::Zip);
+        env::remove_var("RUSTAR_SFX_FORMAT");
+
+        let dir = unique_temp_dir("rustrar-switch-docs-test").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.md");
+        fs::write(&a, b"alpha\n").unwrap();
+        fs::write(&b, b"beta\n").unwrap();
+        // -se is solid-by-extension, not an extension filter:
+        // -setxt refuses and creates nothing.
+        let refused = dir.join("refused.rar");
+        let err = run(&[
+            "a".into(),
+            "-setxt".into(),
+            refused.to_string_lossy().into_owned(),
+            a.to_string_lossy().into_owned(),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("solid-by-extension"), "{err}");
+        assert!(!refused.exists());
+        // Bare -se archives (solid, grouped by extension) and
+        // -ierr selects stderr messages, not email.
+        env::remove_var("RUSTAR_SOLID");
+        env::remove_var("RUSTAR_SOLID_PAR");
+        env::remove_var("RUSTAR_IERR_STDERR");
+        let arc = dir.join("solid.rar");
+        run(&[
+            "a".into(),
+            "-se".into(),
+            "-ierr".into(),
+            arc.to_string_lossy().into_owned(),
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(env::var("RUSTAR_SOLID").as_deref(), Ok("1"));
+        assert_eq!(env::var("RUSTAR_SOLID_PAR").as_deref(), Ok("e"));
+        assert_eq!(env::var("RUSTAR_IERR_STDERR").as_deref(), Ok("1"));
+        assert_eq!(list_entry_infos(&arc).unwrap().len(), 2);
+        env::remove_var("RUSTAR_SOLID");
+        env::remove_var("RUSTAR_SOLID_PAR");
+        env::remove_var("RUSTAR_IERR_STDERR");
+        env::remove_var("RUSTAR_CLI_ADD");
+        // -ac/-ao are archiving-only: listing and extracting
+        // with them refuse instead of silently ignoring them.
+        for (cmd, switch) in [("l", "-ac"), ("x", "-ac"), ("l", "-ao"), ("t", "-ao")] {
+            env::remove_var("RUSTAR_AC");
+            env::remove_var("RUSTAR_AO");
+            let err = run(&[
+                cmd.into(),
+                switch.into(),
+                arc.to_string_lossy().into_owned(),
+            ])
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(switch)
+                    && err.to_string().contains("only apply when archiving"),
+                "{cmd} {switch}: {err}"
+            );
+        }
+        env::remove_var("RUSTAR_AC");
+        env::remove_var("RUSTAR_AO");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

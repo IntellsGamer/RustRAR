@@ -84,7 +84,7 @@ jobs:
           # Big exe-like (>4 MiB): spans several parallel
           # encoder chunks; per-MiB stamp + noise like the
           # large benchmark corpus that exposed the mt4
-          # prog.exe CRC failure (2026-12-28).
+          # prog.exe CRC failure.
           $bigExe = [IO.File]::Create("$corpus\big-prog.exe")
           try {
             for ($blk = 0; $blk -lt 8; $blk++) {

@@ -21,7 +21,7 @@
 //! - Original-created archives may use block splits, table
 //!   reuse, level-table zero escapes and filter placements our
 //!   encoder never emits; those paths are implemented from the
-//!   format layout and interop-fixture confirmed 2026-12-27
+//!   format layout and confirmed against interop fixtures
 //!   (solid/audio/encrypted/volume fixtures).
 //!
 //! Wiring: the only RAR5 extraction path.
@@ -373,7 +373,7 @@ mod lz_tests {
 
     #[test]
     fn lz_parallel_chunks_filtered_roundtrip() {
-        // Regression (large benchmark 2026-12-28): mt4-created
+        // Regression: mt4-created
         // prog.exe failed native CRC. Parallel 1 MiB chunks
         // used the plain previous chunk as match history while
         // the decoder window holds filter-transformed bytes.
@@ -739,7 +739,8 @@ pub struct Entry {
     pub method: u64,
     pub solid: bool,
     /// Dictionary window bytes declared by compression info
-    /// (128 KiB << code). Never allocated in batch 1.
+    /// (128 KiB << code), used as the decoder window cap; the
+    /// window grows only with bytes actually decoded.
     pub dictionary_size: u64,
     pub host_os: u64,
     pub is_encrypted: bool,
@@ -2205,7 +2206,7 @@ impl Archive {
 // MSB-first bit payload. Tables: 20 level code lengths as nibbles
 // (15 = zero-run escape, next nibble + 2 zero lengths; level
 // symbols 0-15 literal length, 16/17 repeat previous, 18/19 zero
-// run; unverifieded 2026-12-27 against original-created
+// run; verified against original-created
 // fixtures — a 19-symbol renumbering is isomorphic on tables
 // without a length-15 literal, which is how it hid), RLE lengths
 // for Main 306 / Distance 64 / Align 16 / Length 44.
@@ -2689,7 +2690,7 @@ impl DecodeState {
         // memmoved the whole retained window (32 MiB) for
         // every small solid file after the big ones — 5000
         // files x 32 MiB dominated solid extraction at scale
-        // (14.0s vs 7.3s, large benchmark 2026-12-28).
+        // (14.0s vs 7.3s at that scale).
         // Retaining up to cap+slack is safe: copy_match still
         // rejects distances past the declared dictionary.
         let cap = self.window_cap.max(128 * 1024);
@@ -4261,7 +4262,7 @@ mod vol_tests {
                 // packed-portion digest on non-final parts,
                 // unpacked digest on the final, tweaked
                 // variant for encrypted entries. This makes
-                // every volume test exercise batch 7 hash
+                // every volume test exercise hash
                 // verification too.
                 let extra = {
                     let mut extra = Vec::new();

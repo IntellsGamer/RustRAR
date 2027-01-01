@@ -127,7 +127,7 @@ enum Token {
 /// across blocks and across solid files; re-emitting them per
 /// tiny solid file cost ~25-35 bytes/file and was essentially
 /// the whole solid ratio gap vs the original (150,049 vs
-/// 109,395 on 2,000 small files, benchmark 2026-12-26).
+/// 109,395 on 2,000 small files).
 #[derive(Clone)]
 struct PrevTables {
     main: Vec<u8>,
@@ -143,8 +143,8 @@ pub struct EncoderState {
     prev_tables: Option<PrevTables>,
     /// True when this state carries across files (solid chain):
     /// only then do full-alphabet tables pay off. Non-solid
-    /// small files regressed 289,352 -> 320,606 with them
-    /// (benchmark 2026-12-26), solid improved 147,979 -> 114,771.
+    /// small files regressed 289,352 -> 320,606 with them,
+    /// solid improved 147,979 -> 114,771.
     pub solid_chain: bool,
     /// Reused match-finder head table (scratch, not decoder state).
     head_scratch: Vec<i32>,
@@ -675,7 +675,7 @@ fn length_bonus(dist: usize) -> usize {
 /// symbols down by one is isomorphic when no length-15 literal
 /// occurs), but archives written that way are rejected by every
 /// independent reader: they read 20 level lengths and desync.
-/// Crosscheck (7z/bsdtar/unar) is the arbiter, 2026-12-27.
+/// Crosscheck (7z/bsdtar/unar) is the arbiter.
 fn rle_lengths(lengths: &[u8]) -> Vec<(usize, u32, u32)> {
     let mut tokens = Vec::with_capacity(lengths.len() / 2 + 8);
     let mut i = 0;
@@ -770,7 +770,7 @@ fn encode_block(tokens: &[Token], last: bool, state: &mut EncoderState, out: &mu
     // fresh tables. Table reuse only saved ~1 byte/file without
     // this, because each file's digit literals differ and the
     // previous tables lacked them, forcing fresh tables anyway
-    // (benchmark 2026-12-26: 150,049 -> 147,979 only). A
+    // (150,049 -> 147,979 only). A
     // full-alphabet table costs a little on the first file and
     // makes every following solid file headerless.
     if state.solid_chain && tokens.len() < 65_536 {
