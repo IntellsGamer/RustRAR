@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.43-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.44-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -55,7 +55,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.43 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.44 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -63,9 +63,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.43-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.43/RustRAR-10.8.43-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.43-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.43/RustRAR-10.8.43-Portable.zip) |
-| **Source** | [RustRAR-10.8.43-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.43/RustRAR-10.8.43-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.44-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.44/RustRAR-10.8.44-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.44-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.44/RustRAR-10.8.44-Portable.zip) |
+| **Source** | [RustRAR-10.8.44-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.44/RustRAR-10.8.44-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -79,6 +79,46 @@ machine-wide defaults for them outright. It also adds the Explorer
 context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.44
+
+- **Forged prefixes and containers refuse.** A container
+  or disk-image layer (WIM, OLE, cpio, ar, SquashFS,
+  lz4, ACE, RPM, XAR, QCOW2, VMDK and more) before a
+  payload, a forged executable image claiming overlay
+  bytes as its own, or junk after a ZIP end record now
+  refuses `s-`, add, delete and rename with the input
+  byte-identical instead of being stripped or dropped.
+  An explicit format waives only replacing a plain
+  archive of another format, and byte-split sets are
+  judged by their actual part naming, so parts no
+  contiguous sequence accounts for refuse replacement.
+- **Secret names stay literal, lists stay bounded.**
+  Script variable expansion refuses to expand
+  passphrase, passcode, one-time-code, recovery-code,
+  master-key and keystore spellings in both expanders,
+  list expansion is budgeted as a whole against
+  amplification, and entry-name lists are snapshotted
+  for an elevated relaunch like archiving lists.
+- **Shortcuts, vault and KDF, confined.** A regular
+  file at a shortcut name is never deleted to make
+  room, the Windows shortcut is unlinked before saving
+  so a hard link cannot redirect it, an elevated
+  relaunch snapshots and verifies the password vault
+  beside the config and lists, a password switch in
+  config text refuses in every spelling, and a forged
+  RAR5 key-derivation count refuses before derivation.
+- **Bundle and settings exactness.** A repeated bundle
+  section or a case-variant duplicate key with a
+  different value refuses instead of silently keeping
+  later values (core settings keep last-wins grammar,
+  an exact repeat is harmless), settings paths stay
+  lossless, front-end environment is scrubbed, and
+  bare stems fold consistently.
+- **Docs and help match behavior.** Switch help states
+  what the switches do (`-se`, `-ierr`, SFX payload
+  format, dictionary and owner/group ranges), and
+  switches outside their command refuse.
 
 ## What's new in 10.8.43
 
@@ -129,45 +169,6 @@ context-menu cascade. Windows 11 may still show its one-time
   copy, and every version spot (packages, lockfile,
   installer, MSIX identity, this page) is checked for
   exact agreement in CI.
-
-## What's new in 10.8.42
-
-- **Appended data is never dropped silently.** Editing,
-  converting or rebuilding an archive refuses when bytes
-  after its logical end (a concatenated second archive,
-  junk, a tar or 7z layer after the first) would be lost,
-  and listing, testing and extracting warn instead.
-  Prefixed payloads and layered ZIP/RAR combinations
-  refuse the same way, in the main program and both
-  stubs.
-- **SFX, confined.** Shortcut fields are strict,
-  space-padded fields round-trip, and shortcut targets
-  stay inside their known folders. `TempMode=false`
-  disables the mode instead of enabling it, a silent
-  script stays silent through the elevation probe even
-  with ini defaults present, bare stems resolve for `s`
-  and `s-` (ambiguity refuses), and the small stub
-  refuses reserved device names, ADS colons, trailing
-  dots and symlink escapes like the full stub.
-- **Environment and elevation hygiene.** Setup, scanner,
-  viewer and other external programs inherit none of
-  this program's variables; a relaunched copy keeps only
-  its configuration. Secrets never travel into an
-  elevated copy, mapped-drive substitution cycles refuse
-  clearly, and a file merely named like an access denial
-  no longer offers elevation.
-- **Config and format exactness.** Non-UTF-8 and UTF-16
-  config and ini files decode instead of dropping their
-  switches, quoted ini values keep their spaces in one
-  switch, and `-af` decides the created format,
-  volume structure and SFX payload consistently, with
-  unknown formats refusing before anything is created.
-- **Writer and rename strictness.** Renames onto an
-  existing file refuse atomically on every platform,
-  over-long entry name components refuse, and writer
-  output round-trips through the strict readers
-  (ZIP64 fields, descriptors and layered archives
-  included).
 
 ## Screenshots
 
@@ -730,4 +731,4 @@ open sibling RAR volumes by itself (the cross-check feeds it the
 concatenated volume stream, which it extracts byte-identical;
 7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
 
-Version 10.8.43.
+Version 10.8.44.
