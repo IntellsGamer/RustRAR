@@ -133,9 +133,19 @@ fn get_aes_key(properties: &[u8], password: &[u8]) -> Result<([u8; 32], [u8; 16]
     if password.is_empty() {
         return Err(crate::Error::PasswordRequired);
     }
+    // The cycle count is archive-controlled. Values above
+    // 24 would make key derivation run for an impractical
+    // time (and overflow the 32-bit shift at 32), so refuse
+    // them before deriving. The 0x3f form is the separate
+    // raw-key encoding and does no iterated hashing.
+    if num_cycles_power != 0x3f && num_cycles_power > 24 {
+        return Err(crate::Error::other(
+            "AES256 key derivation cycle count is too large",
+        ));
+    }
     let aes_key = if num_cycles_power == 0x3f {
         let mut aes_key = [0u8; 32];
-        aes_key.copy_from_slice(&salt[..salt_size]);
+        aes_key[..salt_size].copy_from_slice(&salt[..salt_size]);
         let n = password.len().min(aes_key.len() - salt_size);
         aes_key[salt_size..n + salt_size].copy_from_slice(&password[0..n]);
         aes_key
@@ -362,6 +372,18 @@ mod enc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aes_key_cycles_are_bounded() {
+        for cycles in [25u8, 31, 32, 62] {
+            assert!(
+                get_aes_key(&[cycles, 0], b"password").is_err(),
+                "cycles power {cycles} must refuse before derivation"
+            );
+        }
+        assert!(get_aes_key(&[0, 0], b"password").is_ok());
+        assert!(get_aes_key(&[0x3f, 0], b"password").is_ok());
+    }
 
     #[cfg(feature = "compress")]
     #[test]
