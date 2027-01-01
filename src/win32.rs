@@ -747,6 +747,16 @@ fn same_file(a: &Path, b: &Path) -> bool {
         }
         out
     }
+    // A hard-link alias is the same file under another
+    // name, which path comparison cannot see.
+    if let (Some(x), Some(y)) = (
+        crate::stable_file_identity(a),
+        crate::stable_file_identity(b),
+    ) {
+        if x == y {
+            return true;
+        }
+    }
     let (a, b) = (norm(a), norm(b));
     a == b
         || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
@@ -2955,7 +2965,7 @@ fn filter_wide(pairs: &[(&str, &str)]) -> Vec<u16> {
 const ARCHIVE_FILTER: &[(&str, &str)] = &[
     (
         "Archives",
-        "*.zip;*.7z;*.rar;*.tar;*.gz;*.bz2;*.xz;*.zst;*.tgz;*.tbz2;*.tbz;*.txz;*.tzst;*.cab;*.arj;*.lzh;*.lha;*.lz;*.uue;*.uu;*.z;*.iso;*.exe",
+        "*.zip;*.7z;*.rar;*.tar;*.gz;*.bz2;*.xz;*.zst;*.tgz;*.tbz2;*.tbz;*.txz;*.tzst;*.cab;*.arj;*.lzh;*.lha;*.lz;*.uue;*.uu;*.z;*.iso;*.img;*.udf;*.exe",
     ),
     ("All files", "*.*"),
 ];
@@ -4107,8 +4117,15 @@ pub fn run_action(initial: Option<PathBuf>, action: &str, files: Vec<PathBuf>) -
                 let _ = DestroyWindow(hwnd);
             }
             "convert" => {
-                if (*app_ptr).archive.is_some() {
-                    convert_dialog(app_ptr);
+                // Every selected archive gets its own
+                // dialog; a failed open leaves the previous
+                // archive in place, so only convert when
+                // the opened archive is the selected one.
+                for f in &files {
+                    open_archive(app_ptr, f.clone());
+                    if (*app_ptr).archive.as_ref() == Some(f) {
+                        convert_dialog(app_ptr);
+                    }
                 }
                 let _ = DestroyWindow(hwnd);
             }
@@ -12320,6 +12337,14 @@ fn sfx_dialog(app: *mut App) {
             );
             return;
         }
+        if archive_identity(&archive) != (*app).archive_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed since it was opened; reopen it before converting to SFX.",
+            );
+            return;
+        }
+        let src_identity = (*app).archive_identity;
         let stem = archive
             .file_stem()
             .unwrap_or_default()
@@ -12347,6 +12372,15 @@ fn sfx_dialog(app: *mut App) {
                 return;
             }
         }
+        if archive_identity(&archive) != src_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed while the SFX dialog was open; reopen it and convert again.",
+            );
+            return;
+        }
+        let out_identity = archive_identity(&out);
+        let out_exists = std::fs::symlink_metadata(&out).is_ok();
         // SFX options, prefilled from any script already stored
         // in the archive comment; cancel aborts the conversion.
         let existing = {
@@ -12388,6 +12422,14 @@ fn sfx_dialog(app: *mut App) {
                 ("RUSTAR_FORCE", Some("0")),
             ]);
             let result = (|| -> io::Result<PathBuf> {
+                if archive_identity(&archive) != src_identity
+                    || std::fs::symlink_metadata(&out_worker).is_ok() != out_exists
+                    || archive_identity(&out_worker) != out_identity
+                {
+                    return Err(io::Error::other(
+                        "the archive or destination changed before conversion started",
+                    ));
+                }
                 let format = crate::detect(&archive)?;
                 let payload = match format {
                     crate::Format::Zip | crate::Format::Rar => {
@@ -12425,6 +12467,12 @@ fn sfx_dialog(app: *mut App) {
                         payload
                     }
                 };
+                if archive_identity(&archive) != src_identity {
+                    let _ = std::fs::remove_file(&payload);
+                    return Err(io::Error::other(
+                        "the archive changed during conversion",
+                    ));
+                }
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     let _ = std::fs::remove_file(&payload);
                     return Err(io::Error::other("Cancelled."));
@@ -12440,7 +12488,15 @@ fn sfx_dialog(app: *mut App) {
                     let _ = std::fs::remove_file(&exe_tmp);
                     return Err(io::Error::other("Cancelled."));
                 }
-                std::fs::rename(&exe_tmp, &out_worker).map_err(|e| {
+                if std::fs::symlink_metadata(&out_worker).is_ok() != out_exists
+                    || archive_identity(&out_worker) != out_identity
+                {
+                    let _ = std::fs::remove_file(&exe_tmp);
+                    return Err(io::Error::other(
+                        "the destination changed during conversion",
+                    ));
+                }
+                crate::rename_preserving_mode(&exe_tmp, &out_worker).map_err(|e| {
                     let _ = std::fs::remove_file(&exe_tmp);
                     e
                 })?;
@@ -14007,6 +14063,14 @@ fn benchmark_dialog(app: *mut App) {
 fn do_scan(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
+        let identity = (*app).archive_identity;
+        if archive_identity(&archive) != identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed since it was opened; reopen it before scanning.",
+            );
+            return;
+        }
         if crate::load_settings().scan_cmd.trim().is_empty() {
             // Settings > Security "Propose to select virus
             // scanner": offer Settings, or just report it.
@@ -14027,7 +14091,12 @@ fn do_scan(app: *mut App) {
         }
         let owner = (*app).hwnd;
         let outcome = run_worker(owner, "Scanning archive", move |_cancel| {
-            let _guard = EnvGuard::new();
+            let _guard = EnvGuard::neutral();
+            if archive_identity(&archive) != identity {
+                return Err(
+                    "the archive changed before scanning started".to_string()
+                );
+            }
             crate::scan_archive(&archive)
                 .map(|()| "Scan finished: no threats reported.".to_string())
                 .map_err(|e| format!("Scan: {e}"))
@@ -14041,11 +14110,25 @@ fn do_scan(app: *mut App) {
 }
 fn convert_dialog(app: *mut App) {
     unsafe {
+        // The dialog converts the archive version that is
+        // open, not whatever later replaces it at the same
+        // path: a changed archive must be reopened first,
+        // as with archive information.
+        if let Some(p) = &(*app).archive {
+            if archive_identity(p) != (*app).archive_identity {
+                err_box(
+                    (*app).hwnd,
+                    "The archive changed since it was opened; reopen it before converting.",
+                );
+                return;
+            }
+        }
         let src = match (*app).archive.clone() {
             Some(p) => Some(p),
             None => open_file_dialog((*app).hwnd, "Convert archives", ARCHIVE_FILTER, None),
         };
         let Some(src) = src else { return };
+        let src_identity = archive_identity(&src);
         let stem = src.file_stem().unwrap_or_default().to_string_lossy();
         let Some(out) = save_file_dialog(
             (*app).hwnd,
@@ -14060,25 +14143,34 @@ fn convert_dialog(app: *mut App) {
             err_box((*app).hwnd, "The converted archive would overwrite the source.");
             return;
         }
+        if archive_identity(&src) != src_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed while the convert dialog was open; reopen it and convert again.",
+            );
+            return;
+        }
+        let out_identity = archive_identity(&out);
+        let out_exists = std::fs::symlink_metadata(&out).is_ok();
         // The save dialog confirmed overwrite; convert needs force for
-        // an existing target. EnvGuard restores it afterwards.
+        // an existing target. The neutral guard keeps the
+        // Add dialog's and settings' operation choices from
+        // binding this conversion; it restores afterwards.
         let owner = (*app).hwnd;
         let src_worker = src.clone();
         let out_worker = out.clone();
         let outcome = run_worker(owner, "Converting archive", move |_cancel| {
-            let mut guard = EnvGuard::new();
-            guard.set(&[
-                ("RUSTAR_FORCE", Some("1")),
-                ("RUSTAR_SFX", None),
-                ("RUSTAR_SFX_CLEAR", None),
-                ("RUSTAR_COMMENT_TEXT", None),
-                ("RUSTAR_COMMENT_FILE", None),
-                ("RUSTAR_COMMENT_STDIN", None),
-                ("RUSTAR_COMMENT_BYTES_FILE", None),
-                ("RUSTAR_RR", None),
-                ("RUSTAR_LOCK", None),
-                ("RUSTAR_TEST_AFTER", None),
-            ]);
+            let mut guard = EnvGuard::neutral();
+            guard.set(&[("RUSTAR_FORCE", Some("1"))]);
+            if archive_identity(&src_worker) != src_identity
+                || std::fs::symlink_metadata(&out_worker).is_ok() != out_exists
+                || archive_identity(&out_worker) != out_identity
+            {
+                return Err(
+                    "Convert failed: the archive or destination changed before conversion started"
+                        .into(),
+                );
+            }
             crate::convert(&src_worker, &out_worker)
                 .map(|()| {
                     format!(

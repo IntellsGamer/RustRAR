@@ -708,6 +708,16 @@ fn same_file(a: &PathBuf, b: &PathBuf) -> bool {
         }
         out
     }
+    // A hard-link alias is the same file under another
+    // name, which path comparison cannot see.
+    if let (Some(x), Some(y)) = (
+        crate::stable_file_identity(a),
+        crate::stable_file_identity(b),
+    ) {
+        if x == y {
+            return true;
+        }
+    }
     let (a, b) = (norm(a), norm(b));
     a == b
         || (cfg!(windows)
@@ -2641,6 +2651,13 @@ impl App {
             return;
         }
         let Some(p) = self.archive.clone() else { return };
+        if crate::archive_identity(&p).ok() != self.archive_identity {
+            self.status =
+                "The archive changed since it was opened; reopen it before converting to SFX."
+                    .into();
+            return;
+        }
+        let src_identity = self.archive_identity;
         let Some(out) = rfd::FileDialog::new()
             .add_filter("Executable", &["exe"])
             .set_file_name("archive.exe")
@@ -2652,7 +2669,16 @@ impl App {
             self.status = "SFX destination is the archive itself".into();
             return;
         }
-        let snapshot = self.env_snapshot(&[("RUSTAR_FORCE", Some("1".into()))]);
+        if crate::archive_identity(&p).ok() != src_identity {
+            self.status =
+                "The archive changed while the SFX dialog was open; reopen it and convert again."
+                    .into();
+            return;
+        }
+        let out_identity = crate::archive_identity(&out).ok();
+        let out_exists = std::fs::symlink_metadata(&out).is_ok();
+        let mut snapshot = self.neutral_snapshot();
+        snapshot.vars.push(("RUSTAR_FORCE", Some("1".into())));
         self.spawn_job("Converting to SFX", snapshot, move || {
             // ZIP/RAR payloads convert as-is (existing SFX script
             // preserved); anything else is converted to ZIP first.
@@ -2662,6 +2688,15 @@ impl App {
             let payload_dir =
                 unique_temp_dir("sfx").map_err(|e| format!("SFX failed: {e}"))?;
             let result = (|| -> Result<(), String> {
+                if crate::archive_identity(&p).ok() != src_identity
+                    || std::fs::symlink_metadata(&out).is_ok() != out_exists
+                    || crate::archive_identity(&out).ok() != out_identity
+                {
+                    return Err(
+                        "SFX failed: the archive or destination changed before conversion started"
+                            .into(),
+                    );
+                }
                 let format = crate::detect(&p)
                     .map_err(|e| format!("SFX failed: {e}"))?;
                 let payload = match format {
@@ -2687,6 +2722,11 @@ impl App {
                         zip
                     }
                 };
+                if crate::archive_identity(&p).ok() != src_identity {
+                    return Err(
+                        "SFX failed: the archive changed during conversion".into(),
+                    );
+                }
                 if crate::cancel_requested() {
                     return Err("Cancelled.".into());
                 }
@@ -2696,7 +2736,16 @@ impl App {
                     let _ = std::fs::remove_file(&exe_tmp);
                     return Err("Cancelled.".into());
                 }
-                std::fs::rename(&exe_tmp, &out)
+                if std::fs::symlink_metadata(&out).is_ok() != out_exists
+                    || crate::archive_identity(&out).ok() != out_identity
+                {
+                    let _ = std::fs::remove_file(&exe_tmp);
+                    return Err(
+                        "SFX failed: the destination changed during conversion"
+                            .into(),
+                    );
+                }
+                crate::rename_preserving_mode(&exe_tmp, &out)
                     .map_err(|e| format!("SFX failed: {e}"))
             })();
             remove_temp_tree(&payload_dir, false);
@@ -2949,28 +2998,72 @@ impl App {
         if self.busy() {
             return;
         }
-        let src = self.archive.clone().or_else(|| {
+        // The dialog converts the archive version that is
+        // open, not whatever later replaces it at the same
+        // path: a changed archive must be reopened first,
+        // as with archive information and reports.
+        let opened = self.archive.clone();
+        if let Some(p) = &opened {
+            if crate::archive_identity(p).ok() != self.archive_identity {
+                self.status =
+                    "The archive changed since it was opened; reopen it before converting."
+                        .into();
+                return;
+            }
+        }
+        let src = opened.or_else(|| {
             rfd::FileDialog::new()
                 .add_filter(
                     "Archives",
                     &[
-                        "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "cab", "arj", "lzh",
-                        "lha", "lz", "uue", "uu", "z", "iso",
+                        "zip", "7z", "rar", "tar", "tgz", "tbz2", "tbz", "txz", "tzst",
+                        "gz", "bz2", "xz", "zst", "cab", "arj", "lzh", "lha", "lz",
+                        "uue", "uu", "z", "iso", "img", "udf", "exe",
                     ],
                 )
                 .pick_file()
         });
         if let Some(p) = src {
+            let src_identity = crate::archive_identity(&p).ok();
             if let Some(out) = rfd::FileDialog::new()
-                .add_filter("Archive", &["zip", "7z", "tar", "gz", "zst"])
+                .add_filter(
+                    "Archive",
+                    &["rar", "zip", "7z", "tar", "tgz", "tbz2", "txz", "tzst"],
+                )
                 .save_file()
             {
                 if same_file(&out, &p) {
                     self.status = "Converted archive would overwrite the source".into();
                     return;
                 }
-                let snapshot = self.env_snapshot(&[("RUSTAR_FORCE", Some("1".into()))]);
+                if crate::archive_identity(&p).ok() != src_identity {
+                    self.status =
+                        "The archive changed while the convert dialog was open; reopen it and convert again."
+                            .into();
+                    return;
+                }
+                let out_identity = crate::archive_identity(&out).ok();
+                let out_exists = std::fs::symlink_metadata(&out).is_ok();
+                // Neutral snapshot: the Add dialog's level,
+                // method, solid, dictionary, encoding, and
+                // overwrite choices describe a different
+                // operation and must not bind this one. The
+                // password travels, and the save dialog
+                // already confirmed any overwrite.
+                let mut snapshot = self.neutral_snapshot();
+                snapshot
+                    .vars
+                    .push(("RUSTAR_FORCE", Some("1".into())));
                 self.spawn_job("Converting", snapshot, move || {
+                    if crate::archive_identity(&p).ok() != src_identity
+                        || std::fs::symlink_metadata(&out).is_ok() != out_exists
+                        || crate::archive_identity(&out).ok() != out_identity
+                    {
+                        return Err(
+                            "Convert failed: the archive or destination changed before conversion started"
+                                .into(),
+                        );
+                    }
                     crate::convert(&p, &out)
                         .map(|()| {
                             JobOutcome::Status(format!("Converted to {}", out.display()))
@@ -2983,7 +3076,13 @@ impl App {
 
     fn scan(&mut self) {
         if let Some(p) = self.archive.clone() {
-            let snapshot = self.env_snapshot(&[]);
+            if crate::archive_identity(&p).ok() != self.archive_identity {
+                self.status =
+                    "The archive changed since it was opened; reopen it before scanning."
+                        .into();
+                return;
+            }
+            let snapshot = self.neutral_snapshot();
             self.spawn_job("Scanning", snapshot, move || {
                 crate::scan_archive(&p)
                     .map(|()| JobOutcome::Status("Scan clean".into()))

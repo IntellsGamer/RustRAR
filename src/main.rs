@@ -27716,13 +27716,16 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
 /// Entries a filesystem round trip cannot represent:
 /// duplicate or colliding names (extraction keeps one
 /// occurrence and skips the rest), a file standing where
-/// another entry's parent directory must go, and special
-/// files (fifo, device, socket). Converting or scanning
-/// through a temp directory would lose or skip those
-/// entries while reporting success, so both refuse up
-/// front. Returns the entry list for link warnings; an
-/// archive that does not list here keeps the extraction
-/// verdict instead.
+/// another entry's parent directory must go, link and
+/// special files (fifo, device, socket), and names
+/// extraction itself refuses (traversal, absolute or
+/// drive paths, reserved device names, trailing dots or
+/// spaces). Converting or scanning through a temp
+/// directory would lose or skip those entries while
+/// reporting success, so both refuse up front. An
+/// archive that does not list cannot be proven free of
+/// such entries, so it refuses with the listing verdict
+/// instead of proceeding on a guess.
 fn roundtrip_blockers(
     path: &Path,
     what: &str,
@@ -27730,23 +27733,78 @@ fn roundtrip_blockers(
     // Lenient listing: entries are still visible when a
     // header check reports damage, and those entries are
     // exactly the ones extraction would skip or collapse.
-    let Ok((infos, _)) = list_entry_infos_inner(path, false) else {
-        return Ok(Vec::new());
-    };
+    let (infos, _) = list_entry_infos_inner(path, false).map_err(|e| {
+        bad(&format!(
+            "{what} cannot verify the entries of {} ({e}); refusing rather than converting or scanning an unproven subset",
+            path.display()
+        ))
+    })?;
     let mut seen: HashMap<String, bool> = HashMap::new();
     for info in &infos {
         let kind = info.mode & 0o170000;
-        if matches!(kind, 0o010000 | 0o020000 | 0o060000 | 0o140000) {
+        if entry_is_symlink(info) || info.hard_link {
+            return Err(bad(&format!(
+                "{what} cannot represent link entry {}; refusing rather than dropping or following it",
+                sanitize_display(&info.name)
+            )));
+        }
+        if kind != 0 && kind != 0o100000 && kind != 0o040000 {
             return Err(bad(&format!(
                 "{what} cannot represent special file entry {}; refusing rather than dropping it",
                 sanitize_display(&info.name)
             )));
         }
+        // Judge the name the way extraction on any
+        // supported filesystem would: both separators
+        // split, so a backslash spelling cannot hide a
+        // traversal, a reserved component, or a collision
+        // with the slash spelling of the same path.
         let name = info.name.replace('\\', "/");
         let name = name.trim_end_matches('/');
-        if name.is_empty() {
-            continue;
+        if name.is_empty() || name == "." {
+            if info.is_dir {
+                continue;
+            }
+            return Err(bad(&format!(
+                "{what} cannot represent entry with an empty name; refusing rather than dropping it"
+            )));
         }
+        if name.starts_with('/') {
+            return Err(bad(&format!(
+                "{what} cannot represent absolute entry {}; refusing rather than rewriting its path",
+                sanitize_display(&info.name)
+            )));
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for part in name.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." || part.len() > 255 {
+                return Err(bad(&format!(
+                    "{what} cannot represent unsafe entry {}; refusing rather than rewriting its path",
+                    sanitize_display(&info.name)
+                )));
+            }
+            check_component_extract(part).map_err(|e| {
+                bad(&format!(
+                    "{what} cannot represent entry {} ({e}); refusing rather than dropping it",
+                    sanitize_display(&info.name)
+                ))
+            })?;
+            parts.push(part);
+        }
+        if parts.is_empty() {
+            if info.is_dir {
+                continue;
+            }
+            return Err(bad(&format!(
+                "{what} cannot represent entry {}; refusing rather than dropping it",
+                sanitize_display(&info.name)
+            )));
+        }
+        let name = parts.join("/");
+        let name = name.as_str();
         let key = rename_fold_key(name, false);
         match seen.get(&key) {
             Some(&was_dir) if !(was_dir && info.is_dir) => {
@@ -27785,14 +27843,258 @@ fn roundtrip_blockers(
 }
 
 /// True when an entry is a symbolic link, by mode type
-/// bits or a stored target on a non-regular entry. A
-/// hard link is a regular entry with a target and
-/// round-trips as file content.
+/// bits or a stored target on a non-regular entry.
 fn entry_is_symlink(info: &EntryInfo) -> bool {
     info.mode & 0o170000 == 0o120000
         || (info.link_target.is_some()
             && !info.hard_link
             && info.mode & 0o170000 != 0o100000)
+}
+
+/// Streaming digest of one file, for convert snapshot
+/// bracketing: identity and timestamps alone cannot prove
+/// the bytes that were validated are the bytes that were
+/// extracted when a file is edited in place.
+fn file_digest(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        check_cancel()?;
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// One file in a convert snapshot: the path, its stable
+/// identity, and the digest of its contents when the
+/// snapshot was taken.
+struct ConvertSnapshotFile {
+    path: PathBuf,
+    identity: Option<(u64, u64)>,
+    digest: [u8; 32],
+}
+
+fn convert_snapshot(input: &Path) -> io::Result<Vec<ConvertSnapshotFile>> {
+    let mut paths = vec![input.to_path_buf()];
+    for part in volume_sibling_parts(input) {
+        if !paths.iter().any(|p| paths_alias(p, &part)) {
+            paths.push(part);
+        }
+    }
+    let mut snapshot = Vec::new();
+    for path in paths {
+        snapshot.push(ConvertSnapshotFile {
+            identity: stable_file_identity(&path),
+            digest: file_digest(&path)?,
+            path,
+        });
+    }
+    Ok(snapshot)
+}
+
+fn convert_snapshot_verify(
+    snapshot: &[ConvertSnapshotFile],
+    what: &str,
+) -> io::Result<()> {
+    for file in snapshot {
+        if stable_file_identity(&file.path) != file.identity
+            || file_digest(&file.path).ok() != Some(file.digest)
+        {
+            return Err(bad(&format!(
+                "{} changed during convert; refusing to install a result built from a mixed {what} snapshot",
+                file.path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The state of the convert output when the operation
+/// started, so a file that appears or changes while the
+/// conversion runs is never overwritten on the strength
+/// of an earlier overwrite decision.
+#[derive(PartialEq)]
+enum ConvertOutputState {
+    Absent,
+    Present {
+        identity: Option<(u64, u64)>,
+        archive: Option<ArchiveIdentity>,
+        link_target: Option<PathBuf>,
+    },
+}
+
+fn convert_output_state(path: &Path) -> io::Result<ConvertOutputState> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(ConvertOutputState::Absent)
+        }
+        Err(e) => Err(e),
+        Ok(meta) => Ok(ConvertOutputState::Present {
+            identity: stable_file_identity(path),
+            archive: if meta.is_file() || meta.file_type().is_symlink() {
+                archive_identity(path).ok()
+            } else {
+                None
+            },
+            link_target: if meta.file_type().is_symlink() {
+                fs::read_link(path).ok()
+            } else {
+                None
+            },
+        }),
+    }
+}
+
+/// Product format of a convert output, as the filename
+/// suffix the staged build must carry so the writer
+/// chooses the same format the destination names. Disk
+/// images, legacy containers, bare compression streams,
+/// and executables are unpack-only or belong to another
+/// command: naming one refuses before extraction instead
+/// of failing after it, or replacing the named file with
+/// an archive of a different kind.
+fn convert_output_suffix(output: &Path) -> io::Result<String> {
+    let af = env::var("RUSTAR_AF").unwrap_or_default();
+    if !af.is_empty() {
+        if matches!(af.as_str(), "zip" | "rar" | "7z") {
+            return Ok(format!(".{af}"));
+        }
+        return Err(bad(&format!(
+            "unknown -af format {af} (zip|rar|7z)"
+        )));
+    }
+    let name = output
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    for suffix in [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2",
+        ".tbz", ".txz", ".tzst", ".tar", ".rar", ".7z",
+    ] {
+        if name.ends_with(suffix) {
+            return Ok(suffix.to_string());
+        }
+    }
+    if is_zip_name(&name) {
+        let dot = name.rfind('.').unwrap_or(name.len());
+        return Ok(name[dot..].to_string());
+    }
+    Err(bad(&format!(
+        "convert cannot create {}: the output format must be .zip, .rar, .7z, .tar, .tar.gz, .tar.bz2, .tar.xz or .tar.zst (disk images, legacy containers and bare .gz/.bz2/.xz/.zst streams are unpack-only, and an .exe is made with s)",
+        output.display()
+    )))
+}
+
+/// Operation environment for one conversion. Extraction
+/// and creation read dozens of switches, and most of them
+/// describe a different operation: selection filters,
+/// path modes, overwrite modes, link handling, update
+/// modes and name transforms would make the round trip
+/// lossy or rename entries, while volume and SFX options
+/// would change the product into a set or an executable
+/// the destination never named. The canonical set is
+/// cleared and only the choices that describe the
+/// converted archive itself are layered back; everything
+/// is restored afterwards, including on failure.
+struct ConvertEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl ConvertEnv {
+    fn new(suffix: &str) -> Self {
+        const KEEP: &[&str] = &[
+            "RUSTAR_LEVEL",
+            "RUSTAR_METHOD",
+            "RUSTAR_SOLID",
+            "RUSTAR_DICTIONARY",
+            "RUSTAR_THREADS",
+            "RUSTAR_NAME_ENCODING",
+            "RUSTAR_HP",
+            "RUSTAR_AF",
+            "RUSTAR_RR",
+            "RUSTAR_QO",
+            "RUSTAR_LOCK",
+            "RUSTAR_COMMENT_TEXT",
+            "RUSTAR_COMMENT_FILE",
+            "RUSTAR_COMMENT_STDIN",
+            "RUSTAR_COMMENT_BYTES_FILE",
+            "RUSTAR_TEST_AFTER",
+            "RUSTAR_QUIET",
+            "RUSTAR_LOG",
+            "RUSTAR_WORKDIR",
+            "RUSTAR_LIM",
+            "RUSTAR_LIM_DEADLINE",
+            "RUSTAR_LIM_DISK",
+            "RUSTAR_LIM_MEM",
+            "RUSTAR_MAX_DICT_EXTRACT_GB",
+            "RUSTAR_MAX_TOTAL_BYTES",
+            "RUSTAR_DICT",
+            "RUSTAR_DICT_X",
+            "RUSTAR_DICT_X_LIMIT",
+            "RUSTAR_LARGE_MEMORY_PAGES",
+            "RUSTAR_RAR_FILTERS",
+            "RUSTAR_TS",
+            "RUSTAR_TL",
+        ];
+        let mut keys: Vec<&'static str> = CANONICAL_OP_ENV.to_vec();
+        for (_, env_key) in SETTINGS_ENV_PROJECTION {
+            if !keys.contains(env_key) {
+                keys.push(env_key);
+            }
+        }
+        let saved: Vec<(&'static str, Option<std::ffi::OsString>)> =
+            keys.iter().map(|k| (*k, env::var_os(k))).collect();
+        let kept: Vec<(&'static str, std::ffi::OsString)> = saved
+            .iter()
+            .filter(|(k, _)| {
+                KEEP.contains(k) || *k == "RUSTAR_TEMP_FOLDER"
+            })
+            .filter_map(|(k, v)| v.clone().map(|v| (*k, v)))
+            .collect();
+        for key in &keys {
+            env::remove_var(key);
+        }
+        for (key, value) in kept {
+            env::set_var(key, value);
+        }
+        env::set_var("RUSTAR_FORCE", "1");
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        // A saved method or solid choice for another
+        // format must not break conversion to this one.
+        let method_ok = match method().as_deref() {
+            None => true,
+            Some("lzma2") => suffix == ".7z",
+            Some("store") => true,
+            Some(_) => suffix != ".7z" && suffix != ".rar",
+        };
+        if !method_ok {
+            env::set_var("RUSTAR_METHOD", "default");
+        }
+        if env::var("RUSTAR_SOLID").is_ok_and(|v| v == "1")
+            && suffix != ".7z"
+            && suffix != ".rar"
+        {
+            env::set_var("RUSTAR_SOLID", "0");
+        }
+        ConvertEnv { saved }
+    }
+}
+
+impl Drop for ConvertEnv {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.drain(..) {
+            match value {
+                Some(value) => env::set_var(key, value),
+                None => env::remove_var(key),
+            }
+        }
+    }
 }
 
 pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
@@ -27806,93 +28108,320 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
     } else {
         env::current_dir()?.join(input)
     };
-    // In-place convert (input == output) is allowed: extraction
-    // completes into a temp dir before the output is recreated,
-    // so the source is never clobbered mid-read. A hard-link
-    // alias is the same file under another name, which path
-    // comparison cannot see. Either way the rebuild replaces
-    // the input, so appended, prefixed or layered data the
-    // readable archive does not account for refuses instead
-    // of being dropped with the replacement; converting to a
-    // different output leaves the input untouched and needs
-    // no such guard.
-    let same_file = input_abs == output_abs
-        || (input.exists()
-            && output.exists()
-            && ((fs::canonicalize(input).ok() == fs::canonicalize(output).ok()
-                && fs::canonicalize(input).is_ok())
-                || (stable_file_identity(input).is_some()
-                    && stable_file_identity(input)
-                        == stable_file_identity(output))));
-    if same_file {
-        ensure_not_sfx(input, "convert")?;
-        ensure_no_trailing_data(input, "convert")?;
+    // The input must be a regular archive file. A
+    // directory, device, or fifo named as the input would
+    // block or stream instead of converting, and a name
+    // that detects as no archive refuses before the
+    // output is touched.
+    match fs::metadata(&input_abs) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(bad(&format!(
+                "{} is not a regular archive file",
+                input.display()
+            )))
+        }
+        Err(e) => {
+            return Err(bad_open(format!(
+                "cannot open {}: {e}",
+                input.display()
+            )))
+        }
     }
-    if !same_file && fs::symlink_metadata(&output_abs).is_ok() && !force() {
+    let _input_format = detect(&input_abs)?;
+    if volume_size().is_some()
+        || env::var("RUSTAR_VOLUME_LIST").is_ok_and(|v| !v.is_empty())
+        || env::var("RUSTAR_VOLUME_AUTO").is_ok_and(|v| v == "1")
+    {
+        return Err(bad(
+            "convert does not split the output into volumes; convert to a single archive first, then split it",
+        ));
+    }
+    if env::var("RUSTAR_SFX").is_ok_and(|v| v == "1") {
+        return Err(bad(
+            "convert does not make an SFX archive; convert the format first, then use s or Convert archive to SFX",
+        ));
+    }
+    let suffix = convert_output_suffix(&output_abs)?;
+    // In-place convert (input == output) is allowed: the
+    // result is built beside the destination and installed
+    // only after it verifies, so the source is never
+    // clobbered mid-read or by a failed build. A hard-link
+    // or symlink alias is the same file under another
+    // name, which path comparison cannot see. Either way
+    // the rebuild replaces the input, so appended,
+    // prefixed or layered data the readable archive does
+    // not account for refuses instead of being dropped
+    // with the replacement; converting to a different
+    // output leaves the input untouched and needs no such
+    // guard.
+    let same_file = paths_alias(&input_abs, &output_abs);
+    let output_state = convert_output_state(&output_abs)?;
+    if !same_file
+        && matches!(output_state, ConvertOutputState::Present { .. })
+        && !force()
+    {
         return Err(bad(&format!(
             "{} already exists (use -y to overwrite)",
             output_abs.display()
         )));
     }
-    if same_file {
-        // Recreating over the input destroys whatever the
-        // extraction did not carry: a stub prefix, appended
-        // data, or bytes inside the archive no entry
-        // accounts for. The same refusals as any in-place
-        // rewrite apply.
-        ensure_not_sfx(input, "convert")?;
-        ensure_no_trailing_data(input, "convert")?;
-    }
-    // Duplicate, colliding, and special entries cannot
-    // survive the filesystem round trip; refuse instead
-    // of converting a subset with a success exit.
-    let infos = roundtrip_blockers(input, "convert")?;
-    if let Some(parent) = output_abs.parent() { fs::create_dir_all(parent)?; }
-    let tmp = unique_temp_dir("rustrar-convert")?;
-    // Warn up front if link entries will be dropped or
-    // followed by conversion, whatever the format.
-    for info in &infos {
-        if entry_is_symlink(info) || info.hard_link {
-            eprintln!(
-                "warning: convert does not preserve link entry {}",
-                sanitize_display(&info.name)
-            );
+    if let Ok(meta) = fs::symlink_metadata(&output_abs) {
+        if !meta.is_file() && !meta.file_type().is_symlink() {
+            return Err(bad(&format!(
+                "{} is not a regular file; refusing to replace it",
+                output_abs.display()
+            )));
+        }
+        if meta.file_type().is_symlink()
+            && fs::metadata(&output_abs).is_ok_and(|m| !m.is_file())
+        {
+            return Err(bad(&format!(
+                "{} is a link to something that is not a regular file; refusing to replace it",
+                output_abs.display()
+            )));
+        }
+        // Replacing a hard-linked output would split the
+        // link or rewrite the file under its other name.
+        // The in-place form is the exception: both names
+        // are the archive being converted, and the install
+        // below preserves the shared file.
+        if !same_file && hard_link_count(&output_abs) > 1 {
+            return Err(bad(&format!(
+                "{} is hard-linked; refusing to convert over it and split or rewrite the link",
+                output_abs.display()
+            )));
         }
     }
+    // A volume set converts to a single archive at a
+    // different destination. Converting onto one of its
+    // own parts, or onto the set's base name beside the
+    // parts, would leave the rest of the set stale beside
+    // a single archive that no longer matches it.
+    let input_parts = volume_sibling_parts(&input_abs);
+    let input_is_set = input_parts.len() > 1
+        || is_volume_set(&input_abs)
+        || volume_parts(&input_abs).is_some();
+    if input_is_set
+        && (same_file
+            || input_parts
+                .iter()
+                .any(|part| paths_alias(part, &output_abs))
+            || existing_volume_files(&output_abs)
+                .iter()
+                .any(|part| paths_alias(part, &input_abs)))
+    {
+        return Err(bad(
+            "convert cannot replace a volume set in place or onto one of its parts; convert the set to a different destination",
+        ));
+    }
+    if same_file {
+        ensure_not_sfx(&input_abs, "convert")?;
+        ensure_no_trailing_data(&input_abs, "convert")?;
+        ensure_unlocked(&input_abs)?;
+    }
+    // Snapshot the input (and every volume part beside
+    // it) before validating or extracting: the entries
+    // that were checked must be the entries that are
+    // extracted, and a change underneath the conversion
+    // refuses the install instead of producing a mixture.
+    let snapshot = convert_snapshot(&input_abs)?;
+    let _env = ConvertEnv::new(&suffix);
+    // Refuse switch and format combinations the product
+    // cannot honor before extracting anything.
+    validate_create_switches(&output_abs)?;
+    // Duplicate, colliding, link, special, and unsafe
+    // entries cannot survive the filesystem round trip;
+    // refuse instead of converting a subset with a
+    // success exit.
+    let infos = roundtrip_blockers(&input_abs, "convert")?;
+    if infos.is_empty() {
+        return Err(bad("nothing to convert: the archive has no entries"));
+    }
+    if let Some(parent) = output_abs.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    // Build beside the destination, under a name carrying
+    // the product suffix, and install by rename only
+    // after the staged archive verifies. A failed build
+    // leaves an existing output, and an in-place input,
+    // byte-identical.
+    let parent = output_abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let out_name = output_abs
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut staged = PathBuf::new();
+    for _ in 0..100 {
+        let cand = parent.join(format!(
+            ".{out_name}.rustrar-convert-{}{suffix}",
+            unique_suffix()
+        ));
+        match create_private_file(&cand) {
+            Ok(file) => {
+                drop(file);
+                staged = cand;
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if staged.as_os_str().is_empty() {
+        return Err(bad("cannot create a unique temporary file"));
+    }
+    let tmp = unique_temp_dir("rustrar-convert")?;
     let result = (|| -> io::Result<()> {
-        extract(input, tmp.clone(), true)?;
+        extract(&input_abs, tmp.clone(), true)?;
+        convert_snapshot_verify(&snapshot, "input")?;
         let mut names: Vec<String> = Vec::new();
         for e in fs::read_dir(&tmp)? {
             let e = e?;
+            let meta = fs::symlink_metadata(e.path())?;
+            if meta.file_type().is_symlink()
+                || (!meta.is_file() && !meta.is_dir())
+            {
+                return Err(bad(&format!(
+                    "convert extracted a link or special entry {}; refusing to archive it",
+                    e.file_name().to_string_lossy()
+                )));
+            }
             names.push(e.file_name().to_string_lossy().into_owned());
         }
-        if names.is_empty() { return Err(bad("nothing extracted to convert")); }
+        if names.is_empty() {
+            return Err(bad("nothing extracted to convert"));
+        }
         names.sort();
         let prev = env::current_dir()?;
         env::set_current_dir(&tmp)?;
-        let prev_force = env::var("RUSTAR_FORCE").ok();
-        env::set_var("RUSTAR_FORCE", "1");
-        // A saved method for another format must not break conversion.
-        let out_name = output_abs.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-        let method_ok = match method().as_deref() {
-            None => true,
-            Some("lzma2") => out_name.ends_with(".7z"),
-            Some("store") => true,
-            Some(_) => !out_name.ends_with(".7z") && !out_name.ends_with(".rar"),
-        };
-        let prev_method = env::var("RUSTAR_METHOD").ok();
-        if !method_ok {
-            env::set_var("RUSTAR_METHOD", "default");
-        }
-        let r = create_archive(&output_abs, &names);
-        if !method_ok {
-            match prev_method { Some(v) => env::set_var("RUSTAR_METHOD", v), None => env::remove_var("RUSTAR_METHOD") }
-        }
-        match prev_force { Some(v) => env::set_var("RUSTAR_FORCE", v), None => env::remove_var("RUSTAR_FORCE") }
+        let built = create_archive(&staged, &names);
         let _ = env::set_current_dir(prev);
-        r
+        built?;
+        // The staged archive must parse and carry every
+        // file entry the input listed, at the same total
+        // unpacked size, before it may replace anything.
+        let staged_meta = fs::symlink_metadata(&staged)?;
+        if !staged_meta.is_file() || staged_meta.file_type().is_symlink() {
+            return Err(bad(
+                "convert did not produce a regular archive file; refusing to install it",
+            ));
+        }
+        let converted = list_entry_infos(&staged).map_err(|e| {
+            bad(&format!(
+                "converted archive does not verify ({e}); refusing to install it"
+            ))
+        })?;
+        let want_files = infos.iter().filter(|e| !e.is_dir).count();
+        let want_size: u64 =
+            infos.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+        let got_files = converted.iter().filter(|e| !e.is_dir).count();
+        let got_size: u64 =
+            converted.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+        if got_files != want_files || got_size != want_size {
+            return Err(bad(&format!(
+                "converted archive carries {got_files} file entries ({got_size} bytes) where the input listed {want_files} ({want_size} bytes); refusing to install a subset"
+            )));
+        }
+        convert_snapshot_verify(&snapshot, "input")?;
+        if convert_output_state(&output_abs)? != output_state {
+            return Err(bad(&format!(
+                "{} changed during convert; refusing to overwrite the version that appeared",
+                output_abs.display()
+            )));
+        }
+        // A symlink destination that names the input
+        // installs through the link, preserving it; any
+        // other destination installs by rename, replacing
+        // a link itself rather than its target.
+        let target = if same_file
+            && fs::symlink_metadata(&output_abs)
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            fs::canonicalize(&output_abs)?
+        } else {
+            output_abs.clone()
+        };
+        if fs::symlink_metadata(&target).is_ok()
+            && hard_link_count(&target) > 1
+        {
+            // The shared in-place file: replace its
+            // contents from the verified stage, keeping a
+            // backup copy to restore if the copy fails, so
+            // both names keep naming the converted archive.
+            let backup = tmp.join("convert-backup");
+            {
+                let mut src = File::open(&target)?;
+                let mut dst = create_new_file(&backup)?;
+                copy_cancel(&mut src, &mut dst)?;
+                dst.flush()?;
+            }
+            let staged_digest = file_digest(&staged)?;
+            let install = (|| -> io::Result<()> {
+                let mut src = File::open(&staged)?;
+                let mut dst = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&target)?;
+                copy_cancel(&mut src, &mut dst)?;
+                dst.flush()?;
+                dst.sync_all()?;
+                drop(dst);
+                if file_digest(&target)? != staged_digest {
+                    return Err(bad(
+                        "converted archive does not match the verified stage after install",
+                    ));
+                }
+                Ok(())
+            })();
+            if let Err(e) = install {
+                let restored = (|| -> io::Result<()> {
+                    let mut src = File::open(&backup)?;
+                    let mut dst = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&target)?;
+                    copy_cancel(&mut src, &mut dst)?;
+                    dst.flush()?;
+                    dst.sync_all()
+                })();
+                return Err(match restored {
+                    Ok(()) => e,
+                    Err(restore_err) => {
+                        // Keep the backup beside the target,
+                        // where it survives temp cleanup.
+                        let kept = sibling_temp_file(&target)
+                            .and_then(|(kept, mut kept_file)| {
+                                let mut src = File::open(&backup)?;
+                                copy_cancel(&mut src, &mut kept_file)?;
+                                kept_file.flush()?;
+                                Ok(kept)
+                            })
+                            .map(|kept| kept.display().to_string())
+                            .unwrap_or_else(|_| "an unnamed temp file".into());
+                        bad(&format!(
+                            "{e}; restoring the original also failed ({restore_err}), its backup is kept at {kept}"
+                        ))
+                    }
+                });
+            }
+            return Ok(());
+        }
+        rename_preserving_mode(&staged, &target)
     })();
-    let _ = fs::remove_dir_all(&tmp);
+    if result.is_err()
+        && fs::symlink_metadata(&staged)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    {
+        let _ = fs::remove_file(&staged);
+    }
+    remove_temp_tree(&tmp, false);
     result?;
     println!("converted {} -> {}", input.display(), output.display());
     Ok(())
@@ -27910,16 +28439,18 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
     // Duplicate, colliding, special, and link entries
     // are skipped or collapsed by extraction; a clean
     // verdict over the remainder would not cover them.
-    let infos = roundtrip_blockers(path, "scan")?;
-    if let Some(info) = infos.iter().find(|info| entry_is_symlink(info)) {
-        return Err(bad(&format!(
-            "scan cannot examine link entry {}; refusing to report the archive clean",
-            sanitize_display(&info.name)
-        )));
-    }
+    // The snapshot and neutral environment are the
+    // convert ones: selection filters, path modes, and
+    // skip-encrypted switches must not narrow the scan,
+    // and a change underneath it must not mix versions
+    // into one verdict.
+    let snapshot = convert_snapshot(path)?;
+    let _env = ConvertEnv::new(".zip");
+    let _infos = roundtrip_blockers(path, "scan")?;
     let tmp = unique_temp_dir("rustrar-scan")?;
     let result = (|| -> io::Result<()> {
         extract(path, tmp.clone(), true)?;
+        convert_snapshot_verify(&snapshot, "archive")?;
         let mut files: Vec<PathBuf> = Vec::new();
         let mut special = 0usize;
         fn walk(
@@ -47649,6 +48180,253 @@ mod tests {
         // A clean archive still converts in place.
         convert(&plain, &plain).unwrap();
         assert_eq!(list_entry_infos(&plain).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_snapshot_dialog_image_guards() {
+        let _lock = env_lock();
+        for key in [
+            "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_VOLUME", "RUSTAR_SFX",
+            "RUSTAR_EP", "RUSTAR_XCL", "RUSTAR_MES", "RUSTAR_OVERWRITE",
+            "RUSTAR_OL", "RUSTAR_AP", "RUSTAR_CASE", "RUSTAR_METHOD",
+            "RUSTAR_SOLID",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let dir = unique_temp_dir("rustrar-convert-guards").unwrap();
+        let src = dir.join("a.txt");
+        fs::write(&src, b"hello").unwrap();
+        let inputs = vec![src.to_string_lossy().into_owned()];
+        let plain = dir.join("plain.zip");
+        create_archive(&plain, &inputs).unwrap();
+        let plain_bytes = fs::read(&plain).unwrap();
+
+        // Link-only, hard-link, and unsafe-name entries
+        // refuse whole, in place and to a new output, with
+        // both files byte-identical.
+        let tar_with = |name: &str,
+                        entries: &[(&str, tar::EntryType, Option<&str>, &[u8])]|
+         -> PathBuf {
+            let mut builder = tar::Builder::new(Vec::new());
+            for (entry_name, kind, link, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_entry_type(*kind);
+                if let Some(link) = link {
+                    header.set_link_name(link).unwrap();
+                }
+                // Raw name bytes: the builder path setter
+                // refuses the forged names under test.
+                let raw = entry_name.as_bytes();
+                header.as_old_mut().name[..raw.len()]
+                    .copy_from_slice(raw);
+                header.set_cksum();
+                builder.append(&header, *data).unwrap();
+            }
+            let path = dir.join(name);
+            fs::write(&path, builder.into_inner().unwrap()).unwrap();
+            path
+        };
+        for (label, entries) in [
+            (
+                "symlink.tar",
+                vec![
+                    ("good.txt", tar::EntryType::Regular, None, &b"good"[..]),
+                    (
+                        "link",
+                        tar::EntryType::Symlink,
+                        Some("/etc/hostname"),
+                        &b""[..],
+                    ),
+                ],
+            ),
+            (
+                "hardlink.tar",
+                vec![
+                    ("good.txt", tar::EntryType::Regular, None, &b"good"[..]),
+                    (
+                        "hard.txt",
+                        tar::EntryType::Link,
+                        Some("good.txt"),
+                        &b""[..],
+                    ),
+                ],
+            ),
+            (
+                "traversal.tar",
+                vec![("../evil.txt", tar::EntryType::Regular, None, &b"x"[..])],
+            ),
+            (
+                "absolute.tar",
+                vec![("/abs.txt", tar::EntryType::Regular, None, &b"x"[..])],
+            ),
+            (
+                "reserved.tar",
+                vec![("CON.txt", tar::EntryType::Regular, None, &b"x"[..])],
+            ),
+            (
+                "colon.tar",
+                vec![("a:b.txt", tar::EntryType::Regular, None, &b"x"[..])],
+            ),
+            (
+                "trailing.tar",
+                vec![
+                    ("trail.", tar::EntryType::Regular, None, &b"x"[..]),
+                    ("trail", tar::EntryType::Regular, None, &b"y"[..]),
+                ],
+            ),
+            (
+                "backslash.tar",
+                vec![
+                    ("a/b.txt", tar::EntryType::Regular, None, &b"x"[..]),
+                    ("a\\b.txt", tar::EntryType::Regular, None, &b"y"[..]),
+                ],
+            ),
+        ] {
+            let path = tar_with(label, &entries);
+            let bytes = fs::read(&path).unwrap();
+            let out = dir.join(format!("{label}.zip"));
+            assert!(convert(&path, &out).is_err(), "{label}");
+            assert!(!out.exists(), "{label}");
+            assert!(convert(&path, &path).is_err(), "{label} in place");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+        }
+
+        // Unpack-only product names refuse before anything
+        // is extracted or replaced, even under force.
+        env::set_var("RUSTAR_FORCE", "1");
+        for name in ["out.iso", "out.img", "out.udf", "out.cab", "out.gz", "out.exe"] {
+            let out = dir.join(name);
+            fs::write(&out, b"sentinel").unwrap();
+            assert!(convert(&plain, &out).is_err(), "{name}");
+            assert_eq!(fs::read(&out).unwrap(), b"sentinel", "{name}");
+        }
+        // A failed conversion preserves an existing output.
+        let existing = dir.join("existing.zip");
+        fs::write(&existing, b"sentinel").unwrap();
+        let dup = tar_with(
+            "dup.tar",
+            &[
+                ("x.txt", tar::EntryType::Regular, None, &b"one"[..]),
+                ("x.txt", tar::EntryType::Regular, None, &b"two"[..]),
+            ],
+        );
+        assert!(convert(&dup, &existing).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"sentinel");
+        env::remove_var("RUSTAR_FORCE");
+
+        // A locked archive converts to a copy but never in
+        // place.
+        let locked = dir.join("locked.zip");
+        fs::write(&locked, &plain_bytes).unwrap();
+        lock_archive(&locked, true).unwrap();
+        let locked_bytes = fs::read(&locked).unwrap();
+        assert!(convert(&locked, &locked).is_err());
+        assert_eq!(fs::read(&locked).unwrap(), locked_bytes);
+        convert(&locked, &dir.join("locked-copy.zip")).unwrap();
+
+        // Hard-link aliases: an unrelated hard-linked
+        // output refuses; the input's own alias converts
+        // in place and both names keep naming one file.
+        let other = dir.join("other.zip");
+        fs::write(&other, &plain_bytes).unwrap();
+        let other_alias = dir.join("other-alias.zip");
+        if fs::hard_link(&other, &other_alias).is_ok() {
+            env::set_var("RUSTAR_FORCE", "1");
+            assert!(convert(&plain, &other_alias).is_err());
+            env::remove_var("RUSTAR_FORCE");
+            assert_eq!(fs::read(&other).unwrap(), plain_bytes);
+        }
+        let alias = dir.join("alias.zip");
+        if fs::hard_link(&plain, &alias).is_ok() {
+            convert(&plain, &alias).unwrap();
+            assert_eq!(
+                stable_file_identity(&plain),
+                stable_file_identity(&alias)
+            );
+            assert_eq!(list_entry_infos(&alias).unwrap().len(), 1);
+        }
+        // A symlink naming the input installs through the
+        // link and preserves it.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.zip");
+            std::os::unix::fs::symlink(&plain, &link).unwrap();
+            convert(&plain, &link).unwrap();
+            assert!(fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(list_entry_infos(&plain).unwrap().len(), 1);
+        }
+
+        // Ambient extraction and naming switches do not
+        // narrow or rename the converted entries.
+        let tree = dir.join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::create_dir_all(tree.join("other")).unwrap();
+        fs::write(tree.join("sub/file.txt"), b"one").unwrap();
+        fs::write(tree.join("other/file.txt"), b"two").unwrap();
+        let tree_zip = dir.join("tree.zip");
+        create_archive(
+            &tree_zip,
+            &[tree.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        for (key, value) in [
+            ("RUSTAR_EP", "1"),
+            ("RUSTAR_XCL", "*.txt"),
+            ("RUSTAR_MES", "1"),
+            ("RUSTAR_OVERWRITE", "skip"),
+            ("RUSTAR_OL", "abs"),
+            ("RUSTAR_AP", "prefix/"),
+            ("RUSTAR_CASE", "lower"),
+            ("RUSTAR_SOLID", "1"),
+        ] {
+            env::set_var(key, value);
+        }
+        let tree_out = dir.join("tree-out.zip");
+        let converted = convert(&tree_zip, &tree_out);
+        for key in [
+            "RUSTAR_EP", "RUSTAR_XCL", "RUSTAR_MES", "RUSTAR_OVERWRITE",
+            "RUSTAR_OL", "RUSTAR_AP", "RUSTAR_CASE", "RUSTAR_SOLID",
+        ] {
+            env::remove_var(key);
+        }
+        converted.unwrap();
+        let names: Vec<String> = list_entry_infos(&tree_out)
+            .unwrap()
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names.iter().any(|n| n.ends_with("sub/file.txt")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with("other/file.txt")),
+            "{names:?}"
+        );
+
+        // A byte-split set converts to a different
+        // destination, never onto its base or a part.
+        let whole = fs::read(&tree_zip).unwrap();
+        let half = whole.len() / 2;
+        let part1 = dir.join("vol.zip.001");
+        let part2 = dir.join("vol.zip.002");
+        fs::write(&part1, &whole[..half]).unwrap();
+        fs::write(&part2, &whole[half..]).unwrap();
+        convert(&part1, &dir.join("vol-out.zip")).unwrap();
+        assert!(convert(&part1, &dir.join("vol.zip")).is_err());
+        assert!(convert(&part1, &part1).is_err());
+        assert_eq!(fs::read(&part1).unwrap(), &whole[..half]);
+        assert_eq!(fs::read(&part2).unwrap(), &whole[half..]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
