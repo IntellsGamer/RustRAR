@@ -102,7 +102,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The Help dialog filters this table live as the user types;
 /// every query word must appear in the title, keywords or body.
 pub(crate) const HELP_TOPICS: &[(&str, &str, &str)] = &[
-    ("Getting started", "open add extract test basics first", "RustRAR opens RAR, ZIP, 7z and many other archives, and creates RAR and ZIP archives.\r\n\r\nOpen archive: Ctrl+O. Add files: Alt+A. Extract: Alt+E. Test: Alt+T."),
+    ("Getting started", "open add extract test basics first", "RustRAR opens RAR, ZIP, 7z and many other archives, and creates RAR, ZIP, 7z and TAR archives.\r\n\r\nOpen archive: Ctrl+O. Add files: Alt+A. Extract: Alt+E. Test: Alt+T."),
     ("Creating archives", "add pack compress new format level solid password volume recovery", "Add files to archive (Alt+A) packs files into a new or existing archive.\r\n\r\nChoose format, compression level, dictionary size, solid archiving, volumes, password and recovery record in the Add dialog. Normal level is the default."),
     ("Extracting archives", "unpack unzip destination overwrite broken absolute update freshen", "Extract to a specified folder (Alt+E) unpacks with destination and overwrite options.\r\n\r\nExtract without confirmation (Alt+W) unpacks next to the archive. Keep broken files, absolute paths and update modes are in the Extract dialog."),
     ("Testing archives", "verify integrity damaged crc check", "Test archived files (Alt+T) verifies archive integrity without extracting.\r\n\r\nErrors name the damaged file and volume when known."),
@@ -119,7 +119,7 @@ pub(crate) const HELP_TOPICS: &[(&str, &str, &str)] = &[
     ("Compression levels", "store fastest fast normal good best level method ratio", "Store, Fastest, Fast, Normal, Good, Best. Normal is the default. Higher levels search harder for matches."),
     ("Profiles", "profile preset save settings context menu default", "Compression profiles remember Add dialog settings. A profile can also appear in the Explorer context menu."),
     ("Context menus", "explorer right click cascade shell integration menu", "Settings > Integration chooses cascaded or flat Explorer menus and which items appear. Test and Convert are off by default. Single archives show extraction items; groups also show archiving items."),
-    ("Settings", "settings options general compression paths viewer security integration", "Settings (Ctrl+S): general, compression, paths, file list, viewer, security and integration pages."),
+    ("Settings", "settings options compression paths viewer security integration interface system", "Settings (Ctrl+S): compression, paths, file list, viewer, integration, interface, security and system pages."),
     ("Favorites", "favorites bookmarks quick open folders archives", "Favorites (Ctrl+F) remember archives and folders for quick opening."),
     ("Wizard", "wizard step by step guided create extract", "The Wizard creates or extracts an archive step by step."),
     ("Command line", "cli switches commands add extract list delete update freshen comment lock", "a add, x extract with paths, e extract flat, t test, l list, v verbose list, d delete, u update, f freshen, c comment, k lock, rr recovery record, s convert to SFX, cw write comment.\r\n\r\nSwitches include -r recurse, -ep paths, -p password, -hp encrypt names, -m level, -md dictionary, -v volumes, -s solid, -o overwrite, -y assume yes, -ts timestamps."),
@@ -4013,6 +4013,9 @@ fn usage() {
     ] {
         println!("  {c:<14}{d}");
     }
+    println!("  Also: repair, protect, hash, convert, comment, split, join, sfx,");
+    println!("        bench, info, find, cat, config, profile, passwords, scan,");
+    println!("        lock, unlock, sign, verify, unsign, estimate, view");
     println!("<Switches>");
     for (c, d) in [
         ("-", "Stop switches scanning"),
@@ -4100,7 +4103,7 @@ fn usage() {
         ("--sfx-shortcut=<spec>", "SFX shortcut D|P|T|S,src[,folder,description,name,icon] (repeatable)"),
         ("--sfx-icon=<file.ico>", "SFX icon file (stub icon on Windows, shortcut icon elsewhere)"),
         ("--sfx-tempmode[=<q>,<t>]", "SFX extracts to a temp folder, runs Setup, deletes it"),
-        ("--sfx-format=<zip|rar>", "SFX payload format for the sfx command (default rar)"),
+        ("--sfx-format=<zip|rar>", "SFX payload format (sfx command and -sfx creation; default rar)"),
         ("si[name]", "Read data from standard input (stdin)"),
         ("so", "Extract files to standard output (stdout)"),
         ("sl<size>", "Process files with size less than specified"),
@@ -4126,6 +4129,11 @@ fn usage() {
     ] {
         println!("  {}{c:<13}{d}", if c == "-" { "" } else { "-" });
     }
+    println!("  -0..-9         Compression level (0 = store)");
+    println!("  --force        Overwrite without asking");
+    println!("  --method <m>   Compression method (store|deflate|bzip2|xz|zstd|lzma2)");
+    println!("  --threads <n>  Worker threads, 1-64 (default: cores, up to 8)");
+    println!("  --solid        Create solid archive (same as -s)");
 }
 
 // ---- cooperative cancellation + in-memory password store ----
@@ -26360,12 +26368,26 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
     };
     // In-place convert (input == output) is allowed: extraction
     // completes into a temp dir before the output is recreated,
-    // so the source is never clobbered mid-read.
+    // so the source is never clobbered mid-read. A hard-link
+    // alias is the same file under another name, which path
+    // comparison cannot see. Either way the rebuild replaces
+    // the input, so appended, prefixed or layered data the
+    // readable archive does not account for refuses instead
+    // of being dropped with the replacement; converting to a
+    // different output leaves the input untouched and needs
+    // no such guard.
     let same_file = input_abs == output_abs
         || (input.exists()
             && output.exists()
-            && fs::canonicalize(input).ok() == fs::canonicalize(output).ok()
-            && fs::canonicalize(input).is_ok());
+            && ((fs::canonicalize(input).ok() == fs::canonicalize(output).ok()
+                && fs::canonicalize(input).is_ok())
+                || (stable_file_identity(input).is_some()
+                    && stable_file_identity(input)
+                        == stable_file_identity(output))));
+    if same_file {
+        ensure_not_sfx(input, "convert")?;
+        ensure_no_trailing_data(input, "convert")?;
+    }
     if !same_file && fs::symlink_metadata(&output_abs).is_ok() && !force() {
         return Err(bad(&format!(
             "{} already exists (use -y to overwrite)",
@@ -44888,6 +44910,44 @@ mod tests {
         empty_extra[2] = 4;
         empty_extra.extend_from_slice(&0u32.to_le_bytes());
         assert!(validate_zip_extra(&empty_extra, 0, true).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_in_place_refuses_layered_archive() {
+        // In-place convert rebuilds over its input, so an
+        // appended or prefixed second archive the readable
+        // layer does not account for must refuse with the
+        // input byte-identical, exactly like the other
+        // in-place rewrites. Converting to a different
+        // output leaves the input untouched.
+        let dir = unique_temp_dir("rustrar-convert-layered").unwrap();
+        let src = dir.join("a.txt");
+        fs::write(&src, b"hello").unwrap();
+        let inputs = vec![src.to_string_lossy().into_owned()];
+        let plain = dir.join("plain.zip");
+        create_archive(&plain, &inputs).unwrap();
+        let plain_bytes = fs::read(&plain).unwrap();
+        let mut layered_bytes = plain_bytes.clone();
+        layered_bytes.extend_from_slice(&plain_bytes);
+        let layered = dir.join("layered.zip");
+        fs::write(&layered, &layered_bytes).unwrap();
+        assert!(convert(&layered, &layered).is_err());
+        assert_eq!(fs::read(&layered).unwrap(), layered_bytes);
+        // A hard-link alias is the same file under another
+        // name: converting onto it is in-place too.
+        let alias = dir.join("alias.zip");
+        if fs::hard_link(&layered, &alias).is_ok() {
+            assert!(convert(&layered, &alias).is_err());
+            assert_eq!(fs::read(&layered).unwrap(), layered_bytes);
+        }
+        let out = dir.join("out.zip");
+        convert(&layered, &out).unwrap();
+        assert!(out.is_file());
+        assert_eq!(fs::read(&layered).unwrap(), layered_bytes);
+        // A clean archive still converts in place.
+        convert(&plain, &plain).unwrap();
+        assert_eq!(list_entry_infos(&plain).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

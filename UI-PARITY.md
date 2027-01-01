@@ -50,7 +50,7 @@ the product.
 
 | Type | Count | Notes |
 |---|---|---|
-| PNG | 111 surveyed, 102 shipped | toolbar artwork ids 1001-1195 (20 buttons x 5 sizes 24x18..128x96), banner 101, logo 112 shipped; banner 102, logo 111/113, icon 121-123, small 131-133 surveyed only |
+| PNG | 111 surveyed, 104 shipped | toolbar artwork ids 1001-1195 (20 buttons x 5 sizes 24x18..128x96), banner 101, logo 112, plus the project logo and its small variant shipped; banner 102, logo 111/113, icon 121-123, small 131-133 surveyed only |
 | dialog | 83 | DLGTEMPLATEEX, named (GETARC, GETEXTRPATH, CONFIG*, ABOUTRARDLG, ...) |
 | string | 120 blocks | 619 strings parsed |
 | icon | 46 | RT_ICON images |
