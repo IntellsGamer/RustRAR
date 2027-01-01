@@ -286,7 +286,7 @@ same right-click cascade, same CLI switches your scripts use — except:
 | **Familiar UI** | Same menus, toolbar, dialogs, mnemonics and accelerators — native Win32, light + dark |
 | **Explorer integration** | Cascaded right-click submenu: Open, Add to archive / RAR, compress-and-email, Extract files… / here / each / to folder (Test, Convert and Add to ZIP are opt-in in Settings) |
 | **Compression** | Store → Best, solid archives, `-md` dictionary 64k–64g (declared window 128 KiB–64 GiB; benchmarked to 64 MiB), multithreaded create and extract (`-mt`), profiles |
-| **Parallel extraction** | Non-solid archives extract across cores (capped at 8, memory-capped by dictionary); solid stays sequential, as it must |
+| **Parallel extraction** | Non-solid archives extract across cores (8 by default, memory-capped by dictionary); solid stays sequential, as it must |
 | **Volumes** | Native multi-volume RAR (`part1.rar`, `part2.rar`, …) plus `.rev` recovery volumes |
 | **Recovery** | Recovery record, repair, authenticity verification |
 | **Encryption** | Password-protected archives (ZIP AES-256, 7z AES-256, RAR AES), encrypted password manager |
@@ -726,9 +726,12 @@ extract byte-identical in those tools, and their ZIP/7z archives
 must extract byte-identical in RustRAR. Where rarpar is installed
 locally, the same script also checks that rarpar rebuilds a
 deleted volume from RustRAR `.rev` files with no renaming; that
-leg is local-only, as noted above. Known limit: bsdtar does not
+leg is local-only, as noted above. Known limits: bsdtar does not
 open sibling RAR volumes by itself (the cross-check feeds it the
 concatenated volume stream, which it extracts byte-identical;
-7-Zip, unar, rarpar and RustRAR chain partN sets from part1).
+7-Zip, unar, rarpar and RustRAR chain partN sets from part1), and
+unar 1.10.1 fails one compressed-RAR corpus file that the other
+readers extract byte-identical, which the script reports as an
+unar decoder limit rather than a failure.
 
 Version 10.8.44.
