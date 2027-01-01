@@ -30759,8 +30759,18 @@ fn get_comment_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Splice raw comment bytes into a plain-header RAR5 archive,
-/// replacing any existing CMT block.
+/// replacing any existing CMT block. The splice changes the
+/// archive length, so it runs as a staged trailer-preserving
+/// edit: copying a recovery trailer verbatim after the new
+/// comment would leave its recorded length stale and the
+/// trailer unrecognizable.
 fn splice_rar_comment_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    staged_trailer_preserved_edit(path, "setting a comment", |staged| {
+        splice_rar_comment_bytes_inner(staged, bytes)
+    })
+}
+
+fn splice_rar_comment_bytes_inner(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let headers = rar5_headers_file(path);
     let Some(end) = headers.iter().find(|h| h.htype == 5) else {
         return Err(bad("not a complete RAR5 archive (missing end header)"));
