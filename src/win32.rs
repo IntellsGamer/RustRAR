@@ -12047,6 +12047,17 @@ fn do_rename(app: *mut App) {
             err_box((*app).hwnd, "Select an entry to rename.");
             return;
         };
+        // The dialog renames an entry of the archive version
+        // that was listed: if the file changed since it was
+        // opened, the row may name a different entry now.
+        let rename_identity = (*app).archive_identity;
+        if archive_identity(&archive) != rename_identity {
+            err_box(
+                (*app).hwnd,
+                "The archive changed since it was opened; reopen it before renaming.",
+            );
+            return;
+        }
         // RENAMEDLG 221x92.
         let mut spec = DlgSpec::new("Rename", 221, 92);
         spec.controls = vec![
@@ -12099,6 +12110,14 @@ fn do_rename(app: *mut App) {
                 // layers nothing back on; cleared values fall
                 // back to the saved settings in the core.
                 let _guard = EnvGuard::neutral();
+                // Revalidate in the worker: the archive may
+                // have changed while the dialog was open.
+                if archive_identity(&archive_worker) != rename_identity {
+                    return Err(
+                        "Rename failed: the archive changed since it was opened; reopen it and rename again"
+                            .to_string(),
+                    );
+                }
                 crate::rename_entry(&archive_worker, &old_name, &new_worker)
                     .map(|()| format!("Renamed {old_name} -> {new_worker}"))
                     .map_err(|e| format!("Rename failed: {e}"))

@@ -148,15 +148,20 @@ pub(crate) fn help_search(query: &str) -> Vec<usize> {
         .collect()
 }
 
-// ---- message control: -idq / -inul / -idc ----
+// ---- message control: -idq / -inul / -idc / -ierr ----
 //
 // -idq (quiet): only error messages. -inul: no messages at all,
 // errors included (the exit code still reports failure). -idc drops
 // the copyright banner from usage; -idd/-idp disable the done /
-// percentage messages, which this CLI never emits. The macros below
-// shadow println!/eprintln! for the whole of this file so every CLI
-// message site honors the switches; data written straight to stdout
-// (the p/cat command) is not a message and is never suppressed.
+// percentage messages, which this CLI never emits. -ierr sends
+// all messages to stderr. The macros below shadow
+// println!/eprintln! for the whole of this file so every CLI
+// message site honors the switches; data written straight to
+// stdout (the p/cat command, -so extraction) is not a message
+// and is never suppressed or redirected, and neither is the
+// product output of a data command (list, hash, info, find,
+// comment display, config/profile/password listings, bench,
+// estimate), which stays on stdout under -ierr.
 static QUIET_LEVEL: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(u8::MAX);
 /// A non-fatal warning was emitted: successful CLI runs exit 1,
@@ -187,10 +192,13 @@ pub fn quiet_level() -> u8 {
 
 fn init_quiet_level(args: &[String]) {
     let mut level = quiet_level();
+    let mut ierr = env::var("RUSTAR_IERR_STDERR").is_ok();
     for i in switch_token_indices(args) {
         let a = &args[i];
         if a == "-inul" {
             level = 2;
+        } else if a == "-ierr" {
+            ierr = true;
         } else if let Some(flags) = a.strip_prefix("-id") {
             if flags.contains('q') {
                 level = level.max(1);
@@ -198,6 +206,58 @@ fn init_quiet_level(args: &[String]) {
         }
     }
     QUIET_LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
+    IERR_STDERR.store(ierr, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// -ierr: send all messages to stderr. Cached like the
+/// quiet level so the per-file message path never re-reads
+/// the environment.
+static IERR_STDERR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Depth of data-command output on this thread: while
+    /// nonzero, println! is product output (a listing, a
+    /// hash, a comment) and stays on stdout even under
+    /// -ierr.
+    static DATA_STDOUT_DEPTH: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+struct DataStdoutGuard;
+
+impl Drop for DataStdoutGuard {
+    fn drop(&mut self) {
+        DATA_STDOUT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Guard for a command whose stdout is its product, not
+/// messages. None for ordinary operations, whose messages
+/// -ierr redirects to stderr.
+fn data_stdout_guard(args: &[String]) -> Option<DataStdoutGuard> {
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
+    let data = matches!(
+        cmd,
+        "l" | "list" | "v" | "lb" | "vb" | "lt" | "vt" | "la" | "va"
+            | "lat" | "lta" | "vat" | "vta" | "lbt" | "ltb" | "info"
+            | "i" | "hash" | "find" | "cat" | "p" | "cw" | "config"
+            | "profile" | "passwords" | "bench" | "b" | "estimate"
+            | "view" | "scan" | "-h" | "--help" | "help" | "h" | "-V"
+            | "--version" | "version"
+    ) || (matches!(cmd, "c" | "comment") && args.len() <= 2)
+        || (cmd.starts_with('i') && cmd.contains('='));
+    if data {
+        DATA_STDOUT_DEPTH.with(|d| d.set(d.get() + 1));
+        Some(DataStdoutGuard)
+    } else {
+        None
+    }
+}
+
+fn message_to_stderr() -> bool {
+    IERR_STDERR.load(std::sync::atomic::Ordering::Relaxed)
+        && DATA_STDOUT_DEPTH.with(|d| d.get()) == 0
 }
 
 thread_local! {
@@ -207,10 +267,28 @@ thread_local! {
     /// so prompts appear in order. Flushed at main() exit.
     static STDOUT_BUF: std::cell::RefCell<Option<io::BufWriter<io::Stdout>>> =
         const { std::cell::RefCell::new(None) };
+    /// The same buffering for messages -ierr sends to stderr.
+    static STDERR_BUF: std::cell::RefCell<Option<io::BufWriter<io::Stderr>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn stdout_line(msg: &str) {
     use io::IsTerminal;
+    if message_to_stderr() {
+        if io::stderr().is_terminal() {
+            std::eprintln!("{msg}");
+            return;
+        }
+        STDERR_BUF.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let writer = slot.get_or_insert_with(|| {
+                io::BufWriter::with_capacity(64 * 1024, io::stderr())
+            });
+            let _ = writer.write_all(msg.as_bytes());
+            let _ = writer.write_all(b"\n");
+        });
+        return;
+    }
     if io::stdout().is_terminal() {
         std::println!("{msg}");
         return;
@@ -227,6 +305,11 @@ fn stdout_line(msg: &str) {
 
 fn flush_stdout() {
     STDOUT_BUF.with(|cell| {
+        if let Some(writer) = cell.borrow_mut().as_mut() {
+            let _ = writer.flush();
+        }
+    });
+    STDERR_BUF.with(|cell| {
         if let Some(writer) = cell.borrow_mut().as_mut() {
             let _ = writer.flush();
         }
@@ -661,13 +744,153 @@ pub(crate) fn scrub_operation_env(
     cmd
 }
 
+/// True for an ambient environment name that carries a
+/// secret or a capability to use one (an agent socket, a
+/// kubeconfig), whatever program set it. Judged with
+/// separators removed and as word tokens, like the SFX
+/// expansion check, but without its session markers: a
+/// session-bus address is configuration a viewer needs,
+/// not a credential. Short markers match whole tokens
+/// only, so `COMPASS`, `KEYBOARD_LAYOUT`, and `AUTHOR`
+/// survive.
+fn env_name_is_secret(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    // The shell's working-directory variables are not
+    // password abbreviations.
+    if matches!(normalized.as_str(), "PWD" | "OLDPWD") {
+        return false;
+    }
+    if matches!(
+        normalized.as_str(),
+        "SSHAUTHSOCK" | "GPGAGENTINFO" | "KUBECONFIG" | "NETRC"
+    ) || [
+        "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
+        "SECRET", "TOKEN", "APIKEY", "PRIVATEKEY",
+        "CREDENTIAL", "ACCESSKEY", "AUTHKEY", "MASTERKEY",
+        "ENCRYPTIONKEY", "SIGNINGKEY", "SESSIONKEY",
+        "KEYSTORE", "KEYFILE", "KEYPAIR", "COOKIE",
+        "BEARER", "CONNECTIONSTRING", "DATABASEURL",
+        "REDISURL", "AMQPURL", "MONGODBURI", "WEBHOOK",
+        "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
+        "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
+        "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
+        "BANKACCOUNT", "ROUTINGNUMBER",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
+    let mut token = String::new();
+    let mut prev_lower = false;
+    let mut tokens: Vec<String> = Vec::new();
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !token.is_empty() {
+                tokens.push(std::mem::take(&mut token));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if prev_lower && c.is_ascii_uppercase() && !token.is_empty() {
+            tokens.push(std::mem::take(&mut token));
+        }
+        prev_lower = c.is_ascii_lowercase();
+        token.push(c.to_ascii_uppercase());
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens.iter().any(|token| {
+        let word = token.trim_end_matches(|c: char| c.is_ascii_digit());
+        matches!(
+            word,
+            "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "JWT"
+                | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN" | "DSN"
+                | "SALT" | "VAULT" | "OAUTH" | "PGP" | "GPG"
+                | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
+        )
+    })
+}
+
+/// Credential values this process holds, for spotting an
+/// ambient alias variable carrying the same secret under
+/// an innocuous name: the password store, the credential
+/// environment variables, and any password switch inside
+/// the ini switch string.
+fn held_credential_values() -> Vec<Vec<u8>> {
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    if let Some(pw) = password() {
+        if !pw.is_empty() {
+            held.push(pw.into_bytes());
+        }
+    }
+    for key in CREDENTIAL_ENV_VARS {
+        if let Some(value) = env::var_os(key) {
+            let bytes = os_bytes(&value);
+            if !bytes.is_empty() {
+                held.push(bytes);
+            }
+        }
+    }
+    if let Ok(ini) = env::var("RARINISWITCHES") {
+        for token in ini.split_whitespace() {
+            let secret = token
+                .strip_prefix("-hp")
+                .filter(|pw| !pw.is_empty())
+                .or_else(|| {
+                    (!token.starts_with("-pm"))
+                        .then(|| token.strip_prefix("-p"))
+                        .flatten()
+                        .filter(|pw| !pw.is_empty())
+                });
+            if let Some(secret) = secret {
+                held.push(secret.as_bytes().to_vec());
+            }
+        }
+    }
+    held
+}
+
+/// Ambient environment keys present in this process that
+/// another program must not inherit: secret-looking names
+/// and alias variables whose value carries a credential
+/// this process holds. An archive-authored Setup command
+/// is the sharp case: it runs with the user's full
+/// environment unless the secrets are taken out of it.
+fn ambient_secret_env_keys() -> Vec<std::ffi::OsString> {
+    let held = held_credential_values();
+    env::vars_os()
+        .filter(|(key, value)| {
+            if env_name_is_secret(&key.to_string_lossy()) {
+                return true;
+            }
+            let bytes = os_bytes(value);
+            !bytes.is_empty()
+                && held.iter().any(|held| {
+                    held == &bytes
+                        || (held.len() >= 4
+                            && bytes
+                                .windows(held.len())
+                                .any(|w| w == held.as_slice()))
+                })
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
 /// Remove every variable this program uses for itself from
 /// a child command that runs another program (SFX Setup,
 /// viewer, scanner, shell helpers): credentials, the
 /// running operation's choices, role guards, and the
-/// config/vault locations. Another program has no use for
-/// any of them, and several name files or choices that
-/// were never meant to leave this process.
+/// config/vault locations. Ambient secret variables go
+/// too: another program has no use for any of them, and
+/// several name files or choices that were never meant to
+/// leave this process.
 pub(crate) fn scrub_external_env(
     cmd: &mut std::process::Command,
 ) -> &mut std::process::Command {
@@ -683,6 +906,9 @@ pub(crate) fn scrub_external_env(
     // whose environment is case-insensitive) is still this
     // program's state, not the child's configuration.
     for key in own_env_keys_present() {
+        cmd.env_remove(&key);
+    }
+    for key in ambient_secret_env_keys() {
         cmd.env_remove(&key);
     }
     cmd
@@ -722,7 +948,10 @@ fn external_env_keys() -> Vec<String> {
             keys.push((*env_key).to_string());
         }
     }
-    for key in own_env_keys_present() {
+    for key in own_env_keys_present()
+        .into_iter()
+        .chain(ambient_secret_env_keys())
+    {
         let key = key.to_string_lossy().into_owned();
         if !keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
             keys.push(key);
@@ -4089,7 +4318,6 @@ fn main() -> ExitCode {
     // elevated relaunch restored the carried set, so the
     // snapshot is the same one the first copy carried).
     capture_ambient_op_env();
-    init_quiet_level(&args);
     // Effective switches (ini defaults plus argv) for every
     // pre-parse decision, classified by switch position: a
     // literal operand, entry name, or separate switch value
@@ -4104,6 +4332,10 @@ fn main() -> ExitCode {
     };
     let mut elev_args = ini_switches.clone();
     elev_args.extend(args.iter().cloned());
+    // Message control from the effective switches, ini
+    // defaults included, before any pre-parse decision
+    // can print.
+    init_quiet_level(&elev_args);
     // An SFX stub run (no arguments, payload appended) reads
     // its script's silent level before the elevation probe,
     // so a declined prompt under Silent=1 stays quiet
@@ -8512,6 +8744,14 @@ fn ini_default_switches(raw_args: &[String]) -> io::Result<Vec<String>> {
 
 fn run(raw_args: &[String]) -> io::Result<()> {
     reset_cancel();
+    // -ierr state is per operation: ambient environment
+    // first, then the effective switches parsed below.
+    // A previous operation's switch must not redirect
+    // this one's messages.
+    IERR_STDERR.store(
+        env::var("RUSTAR_IERR_STDERR").is_ok(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     scrub_env_password();
     // SFX-form arguments on a payload executable are an
     // installer run with overrides (-s, -d<path>, -o+,
@@ -8863,6 +9103,7 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
         } else if a == "-ierr" {
             env::set_var("RUSTAR_IERR_STDERR", "1");
+            IERR_STDERR.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if a == "-se" {
             // Solid groups by extension.
             env::set_var("RUSTAR_SOLID", "1");
@@ -9283,6 +9524,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     {
         return run_gui(Some(PathBuf::from(&args[0])));
     }
+    // Data commands keep their product output on stdout
+    // under -ierr; every other command's messages go to
+    // stderr. Held for the whole dispatch below.
+    let _data_stdout = data_stdout_guard(args);
     // exact-arg-count validation helper
     let exact = |n: usize| -> io::Result<()> {
         if args.len() > n + 1 {
@@ -21397,6 +21642,11 @@ fn info(path: &Path) -> io::Result<()> {
     if service.qo_present {
         out.push_str("Quick-open information: yes (-qo)\n");
     }
+    if service.qo_hybrid || service.rr_hybrid || service.cmt_count > 1 {
+        out.push_str(
+            "Hybrid service blocks: duplicate or misdesignated QO/RR/CMT records are present; a service rebuild canonicalizes them\n",
+        );
+    }
     if service.blake_entries > 0 {
         out.push_str(&format!(
             "Checksum: BLAKE2sp (-htb, {} entr{})\n",
@@ -25135,6 +25385,11 @@ fn staged_trailer_edit<T>(
         .filter(|&pct| pct > 0);
     let file_len = fs::metadata(path)?.len();
     let inner_len = layers.last().map_or(file_len, |layer| layer.orig_len());
+    // The edit is computed from this exact file version:
+    // if the archive is replaced or edited while the
+    // staged copy is being worked on, installing over it
+    // would silently discard that newer version.
+    let identity = archive_identity(path)?;
     let (staged, staged_file) = staged_edit_file(path)?;
     let result = (|| -> io::Result<T> {
         {
@@ -25143,6 +25398,12 @@ fn staged_trailer_edit<T>(
             out.flush()?;
         }
         let value = edit(&staged, percent)?;
+        if archive_identity(path)? != identity {
+            return Err(bad(&format!(
+                "{} changed while it was being edited; refusing to replace the newer version",
+                path.display()
+            )));
+        }
         rename_preserving_mode(&staged, path)?;
         Ok(value)
     })();
@@ -28424,12 +28685,57 @@ fn rewrite_rar_entries(
     result
 }
 
+/// Name of a service block in a plain-header RAR5 file
+/// that an extract-repack rewrite cannot preserve or
+/// regenerate (anything but CMT/QO/RR), if present.
+fn unknown_service_block(path: &Path) -> Option<String> {
+    let scan = rar5_service::scan(path).ok()?;
+    scan.blocks
+        .iter()
+        .filter(|b| b.htype == 3)
+        .filter_map(|b| b.name.clone())
+        .find(|name| !matches!(name.as_str(), "CMT" | "QO" | "RR"))
+}
+
 fn rewrite_rar_entries_inner(
     path: &Path,
     mut apply: impl FnMut(&Path, &[EntryInfo]) -> io::Result<usize>,
 ) -> io::Result<usize> {
     ensure_unlocked(path)?;
     ensure_no_trailing_data(path, "archive modification")?;
+    // A repack regenerates CMT/QO/RR and drops every other
+    // service block on the floor. An unknown service block
+    // (authenticity or a newer record) must refuse the
+    // rewrite instead of vanishing silently.
+    {
+        let mut parts = vec![path.to_path_buf()];
+        if is_volume_set(path) {
+            parts.extend(existing_volume_files(path));
+        }
+        for part in &parts {
+            if let Some(name) = unknown_service_block(part) {
+                return Err(bad(&format!(
+                    "{} carries a {name} service block this rewrite cannot preserve; refusing to drop it silently",
+                    path.display()
+                )));
+            }
+        }
+    }
+    // The repack is computed from this exact file version
+    // (and set, for volumes): installing over a version
+    // replaced mid-repack would discard it silently.
+    let identities: Vec<(PathBuf, ArchiveIdentity)> = {
+        let mut files = vec![path.to_path_buf()];
+        if is_volume_set(path) {
+            files.extend(existing_volume_files(path));
+        }
+        files.sort();
+        files.dedup();
+        files
+            .into_iter()
+            .filter_map(|f| archive_identity(&f).ok().map(|id| (f, id)))
+            .collect()
+    };
     let infos = list_entry_infos(path)?;
     let info = rar5_service::service_info(path);
     // Trailer/service state the repack must not silently drop:
@@ -28471,6 +28777,12 @@ fn rewrite_rar_entries_inner(
         let tmp_id = stable_file_identity(&tmp);
         let captured = (|| -> io::Result<(bool, Option<u32>)> {
             let qo = decrypt_rar5_headers(path, tmp_file)?;
+            if let Some(name) = unknown_service_block(&tmp) {
+                return Err(bad(&format!(
+                    "{} carries a {name} service block this rewrite cannot preserve; refusing to drop it silently",
+                    path.display()
+                )));
+            }
             let native = rar5_service::service_info(&tmp);
             Ok((qo, checked_rr_percent(native.rr_percent)?))
         })();
@@ -28662,6 +28974,15 @@ fn rewrite_rar_entries_inner(
         if let Err(e) = regen {
             let _ = fs::remove_dir_all(&build_dir);
             return Err(e);
+        }
+        for (file, identity) in &identities {
+            if archive_identity(file).ok().as_ref() != Some(identity) {
+                let _ = fs::remove_dir_all(&build_dir);
+                return Err(bad(&format!(
+                    "{} changed while it was being rewritten; refusing to replace the newer version",
+                    file.display()
+                )));
+            }
         }
         // Replace the old set with the rebuilt one.
         let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -31774,6 +32095,21 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
     }
     ensure_not_sfx(path, "rename")?;
     ensure_no_trailing_data(path, "rename")?;
+    // The rewrite replaces the archive file: through a
+    // symlink that would destroy the link and leave the
+    // target unchanged, and on a hard-linked archive it
+    // would split the link. Refuse both instead of
+    // silently changing file identity.
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(bad(
+            "rename does not modify an archive through a symlink; run it on the real file",
+        ));
+    }
+    if hard_link_count(path) > 1 {
+        return Err(bad(
+            "archive is hard-linked; rename would split the link, refusing",
+        ));
+    }
     if let Ok(Format::Legacy(kind)) = detect(path) {
         return Err(bad(&format!("{} archives are unpack-only; entries cannot be renamed", kind.label())));
     }
@@ -40431,7 +40767,14 @@ fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 32], [
     };
     let mut t = u;
     let total = (1u32 << kdf) + 32;
+    // A count of 0 is one iteration: the key is the first
+    // block itself, captured before the loop below (which
+    // starts at the second iteration) can pass it by and
+    // leave a zero key.
     let mut key = [0u8; 32];
+    if kdf == 0 {
+        key.copy_from_slice(&t);
+    }
     let mut hash_key = [0u8; 32];
     for i in 2..=total {
         let mut m = Hmac::<Sha256>::new_from_slice(pw).unwrap();
@@ -46199,6 +46542,13 @@ mod tests {
         assert!(rar5_kdf_in_range(24));
         assert!(!rar5_kdf_in_range(25));
         assert!(!rar5_kdf_in_range(255));
+        // A count of 0 is one iteration: the key is the
+        // first PBKDF2 block, never the zero key a loop
+        // starting at the second iteration would leave.
+        let (key0, hash0, _) = rar5_keys("pw", &[7u8; 16], 0);
+        assert_ne!(key0, [0u8; 32]);
+        assert_ne!(key0, hash0);
+        assert_eq!(key0, rar5_keys("pw", &[7u8; 16], 0).0);
         let dir = unique_temp_dir("rustrar-kdf-pe-test").unwrap();
         let mut hp = Vec::new();
         hp.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
@@ -47245,6 +47595,48 @@ mod tests {
             .map(|e| e.name.clone())
             .collect();
         assert!(names.iter().any(|n| n.ends_with("B.txt")), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_identity_and_unknown_service_guards() {
+        let dir = unique_temp_dir("rustrar-rename-identity").unwrap();
+        let a = dir.join("a.txt");
+        fs::write(&a, b"alpha").unwrap();
+        let arc = dir.join("arc.rar");
+        create_archive(&arc, &[a.to_string_lossy().into_owned()]).unwrap();
+        let intact = fs::read(&arc).unwrap();
+        // A hard-linked archive refuses: the repack would
+        // split the link and leave the other path stale.
+        let linked = dir.join("linked.rar");
+        fs::hard_link(&arc, &linked).unwrap();
+        assert!(rename_entry(&arc, "a.txt", "b.txt").is_err());
+        assert_eq!(fs::read(&arc).unwrap(), intact);
+        assert_eq!(fs::read(&linked).unwrap(), intact);
+        fs::remove_file(&linked).unwrap();
+        // A symlinked archive refuses: replacing the link
+        // would leave the target archive unchanged.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.rar");
+            std::os::unix::fs::symlink(&arc, &link).unwrap();
+            assert!(rename_entry(&link, "a.txt", "b.txt").is_err());
+            assert!(link.is_symlink());
+            assert_eq!(fs::read(&arc).unwrap(), intact);
+            fs::remove_file(&link).unwrap();
+        }
+        // An unknown service block refuses the repack
+        // instead of being dropped silently; the archive
+        // stays byte-identical.
+        let scan = rar5_service::scan(&arc).unwrap();
+        let end_start = scan.end.as_ref().unwrap().start as usize;
+        let mut bytes = intact[..end_start].to_vec();
+        bytes.extend_from_slice(&rar5_service_header("AV", b"signature-bytes"));
+        bytes.extend_from_slice(&intact[end_start..]);
+        fs::write(&arc, &bytes).unwrap();
+        let err = rename_entry(&arc, "a.txt", "b.txt").unwrap_err();
+        assert!(err.to_string().contains("AV service block"), "{err}");
+        assert_eq!(fs::read(&arc).unwrap(), bytes);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -50145,6 +50537,55 @@ mod tests {
         for key in ["RUSTAR_CONFIG", "RUSTAR_VAULT"] {
             assert!(!removed.iter().any(|k| k == key), "{key} lost on relaunch");
         }
+        // Ambient secrets never reach another program
+        // either: an archive-authored Setup command runs
+        // with the user's environment, so secret-looking
+        // names and alias variables carrying the held
+        // password are scrubbed, while ordinary
+        // configuration (session bus, keyboard layout,
+        // author) survives.
+        for (key, value) in [
+            ("EXAMPLE_AWS_SECRET_ACCESS_KEY", "ambient-secret"),
+            ("EXAMPLE_GITHUB_TOKEN", "ambient-token"),
+            ("EXAMPLE_DB_PASS", "ambient-pass"),
+            ("EXAMPLE_SSH_AUTH_SOCK", "/tmp/agent.sock"),
+            ("EXAMPLE_ALIAS", "held-alias-secret"),
+            ("EXAMPLE_DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/bus"),
+            ("EXAMPLE_KEYBOARD_LAYOUT", "us"),
+            ("EXAMPLE_AUTHOR", "someone"),
+        ] {
+            env::set_var(key, value);
+        }
+        set_password(Some("held-alias-secret".to_string()));
+        let mut external = std::process::Command::new("true");
+        scrub_external_env(&mut external);
+        let removed = removed_keys(&external);
+        set_password(None);
+        for key in [
+            "EXAMPLE_AWS_SECRET_ACCESS_KEY",
+            "EXAMPLE_GITHUB_TOKEN",
+            "EXAMPLE_DB_PASS",
+            "EXAMPLE_SSH_AUTH_SOCK",
+            "EXAMPLE_ALIAS",
+        ] {
+            assert!(removed.iter().any(|k| k == key), "{key} leaks externally");
+            env::remove_var(key);
+        }
+        for key in [
+            "EXAMPLE_DBUS_SESSION_BUS_ADDRESS",
+            "EXAMPLE_KEYBOARD_LAYOUT",
+            "EXAMPLE_AUTHOR",
+        ] {
+            assert!(
+                !removed.iter().any(|k| k == key),
+                "{key} wrongly scrubbed"
+            );
+            env::remove_var(key);
+        }
+        assert!(env_name_is_secret("myPassword"));
+        assert!(env_name_is_secret("API_KEY2"));
+        assert!(!env_name_is_secret("COMPASS"));
+        assert!(!env_name_is_secret("DBUS_SESSION_BUS_ADDRESS"));
         // Declined consent is classified apart from other
         // launch failures, so callers can stay quiet.
         assert!(elevation_was_declined(&elevation_launch_error(1223)));
@@ -50420,9 +50861,23 @@ mod tests {
         assert_eq!(env::var("RUSTAR_SOLID_PAR").as_deref(), Ok("e"));
         assert_eq!(env::var("RUSTAR_IERR_STDERR").as_deref(), Ok("1"));
         assert_eq!(list_entry_infos(&arc).unwrap().len(), 2);
+        // -ierr routes operation messages to stderr, while
+        // a data command's product output stays on stdout.
+        assert!(message_to_stderr());
+        {
+            let _guard = data_stdout_guard(&["l".into(), "x.rar".into()]);
+            assert!(!message_to_stderr());
+        }
+        {
+            let _guard = data_stdout_guard(&["c".into(), "x.rar".into()]);
+            assert!(!message_to_stderr());
+        }
+        assert!(data_stdout_guard(&["t".into(), "x.rar".into()]).is_none());
+        assert!(message_to_stderr());
         env::remove_var("RUSTAR_SOLID");
         env::remove_var("RUSTAR_SOLID_PAR");
         env::remove_var("RUSTAR_IERR_STDERR");
+        IERR_STDERR.store(false, std::sync::atomic::Ordering::Relaxed);
         env::remove_var("RUSTAR_CLI_ADD");
         // -ac/-ao are archiving-only: listing and extracting
         // with them refuse instead of silently ignoring them.
