@@ -9775,7 +9775,11 @@ fn rar_offset_before(path: &Path, limit: u64) -> Option<u64> {
 }
 
 fn rar_offset_between(path: &Path, start: u64, limit: u64) -> Option<u64> {
-    if rar_header_valid_at(path, start) {
+    // The candidate must start strictly before the limit:
+    // a stub whose image ends exactly where its payload
+    // begins scans an empty overlay, and the payload at
+    // the limit is not a layer before itself.
+    if start < limit && rar_header_valid_at(path, start) {
         return Some(start);
     }
     let mut file = File::open(path).ok()?;
@@ -49933,6 +49937,39 @@ mod tests {
             let out = convert_from_sfx(&exe).unwrap();
             assert_eq!(out, dir.join(format!("clean-{label}.{ext}")));
             assert_eq!(&fs::read(&out).unwrap(), payload, "clean {label}");
+        }
+        // A stub whose executable image ends exactly where
+        // the payload begins (the shipped full-executable
+        // stub) has an empty overlay: the payload at that
+        // offset is not a layer before itself, so the file
+        // is not hybrid and strips to the payload.
+        let mut elf_stub = vec![0u8; 120];
+        elf_stub[..4].copy_from_slice(b"\x7fELF");
+        elf_stub[4] = 2; // 64-bit
+        elf_stub[5] = 1; // little-endian
+        elf_stub[32..40].copy_from_slice(&64u64.to_le_bytes()); // ph_at
+        elf_stub[52..54].copy_from_slice(&64u16.to_le_bytes()); // eh_size
+        elf_stub[54..56].copy_from_slice(&56u16.to_le_bytes()); // ph_size
+        elf_stub[56..58].copy_from_slice(&1u16.to_le_bytes()); // ph_num
+        elf_stub[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf_stub[96..104].copy_from_slice(&120u64.to_le_bytes()); // filesz
+        assert_eq!(executable_image_end(&{
+            let probe = dir.join("elf-probe.bin");
+            fs::write(&probe, &elf_stub).unwrap();
+            probe
+        }), Some(120));
+        for (label, payload, ext) in [
+            ("zip", &zip_bytes, "zip"),
+            ("rar", &rar_bytes, "rar"),
+        ] {
+            let exe = dir.join(format!("image-end-{label}.exe"));
+            let mut bytes = elf_stub.clone();
+            bytes.extend_from_slice(payload);
+            fs::write(&exe, &bytes).unwrap();
+            assert!(!hybrid_sfx_layers(&exe), "image-end {label}");
+            let out = convert_from_sfx(&exe).unwrap();
+            assert_eq!(out, dir.join(format!("image-end-{label}.{ext}")));
+            assert_eq!(&fs::read(&out).unwrap(), payload, "image-end {label}");
         }
 
         // Appended junk on the last volume refuses update,
