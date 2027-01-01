@@ -256,22 +256,80 @@ fn parse_script(comment: &str) -> Script {
 /// value to another program and to the process list; such
 /// references stay literal, like unknown names.
 fn var_is_secret(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "RUSTAR_PASSWORD"
-            | "RUSTAR_MASTER_PASSWORD"
-            | "RUSTAR_NEW_MASTER_PASSWORD"
-            | "RUSTAR_SAVED_PASSWORD"
-            | "RARINISWITCHES"
-    ) || upper.starts_with("RUSTAR_")
-        || upper.starts_with("RARINI")
+    // Judged with separators removed (`PASS_WORD`,
+    // `API-KEY` spell the words they hide) and as word
+    // tokens split on separators and case changes
+    // (`DB_PASS`, `myPassword`, `SSH_KEY`). Short markers
+    // match whole tokens only, so `COMPASS`,
+    // `KEYBOARD_LAYOUT`, and `AUTHOR` still expand.
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if normalized.starts_with("RUSTAR")
+        || normalized.starts_with("RARINI")
         || [
-            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY", "APIKEY",
-            "PRIVATE_KEY", "CREDENTIAL", "AUTH_KEY", "ACCESS_KEY",
+            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "APIKEY",
+            "PRIVATEKEY", "CREDENTIAL", "AUTHKEY", "ACCESSKEY",
+            "SESSION", "COOKIE", "BEARER", "CERTIFICATE",
+            "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
+            "AMQPURL", "MONGODBURI", "WEBHOOK", "KUBECONFIG",
         ]
         .iter()
-        .any(|marker| upper.contains(marker))
+        .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
+    let mut token = String::new();
+    let mut prev_lower = false;
+    let mut tokens: Vec<String> = Vec::new();
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !token.is_empty() {
+                tokens.push(std::mem::take(&mut token));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if prev_lower && c.is_ascii_uppercase() && !token.is_empty() {
+            tokens.push(std::mem::take(&mut token));
+        }
+        prev_lower = c.is_ascii_lowercase();
+        token.push(c.to_ascii_uppercase());
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "CERT"
+                | "JWT" | "OTP" | "MFA" | "PIN" | "DSN" | "SALT"
+                | "VAULT" | "OAUTH" | "PGP"
+        )
+    })
+}
+
+/// True when `value` is a credential this process holds,
+/// whatever name it was read through: an alias variable
+/// carrying the same password is the same secret.
+fn value_is_credential(value: &str) -> bool {
+    !value.is_empty()
+        && [
+            "RUSTAR_PASSWORD",
+            "RUSTAR_MASTER_PASSWORD",
+            "RUSTAR_NEW_MASTER_PASSWORD",
+            "RUSTAR_SAVED_PASSWORD",
+            "RARINISWITCHES",
+        ]
+        .iter()
+        .any(|key| {
+            env::var(key).is_ok_and(|held| {
+                held == value
+                    || (held.len() >= 4 && value.contains(&held))
+            })
+        })
 }
 
 fn expand_vars(value: &str) -> String {
@@ -290,8 +348,8 @@ fn expand_vars(value: &str) -> String {
                         .or_else(|_| env::var(name.to_ascii_uppercase()))
                 };
                 match found {
-                    Ok(v) => out.push_str(&v),
-                    Err(_) => {
+                    Ok(v) if !value_is_credential(&v) => out.push_str(&v),
+                    _ => {
                         out.push('%');
                         out.push_str(name);
                         out.push('%');
@@ -2016,8 +2074,26 @@ mod tests {
             expand_vars("setup.exe %RUSTAR_PASSWORD% %EXAMPLE_API_TOKEN%"),
             "setup.exe %RUSTAR_PASSWORD% %EXAMPLE_API_TOKEN%"
         );
+        // Respellings, token forms, and an alias carrying
+        // the held credential stay literal too; benign
+        // names still expand.
+        for name in [
+            "PASS_WORD_X", "DB_PASS_X", "SSH_KEY_X",
+            "DATABASE_URL_X", "EXAMPLE_ALIAS_X",
+        ] {
+            env::set_var(name, "hunter2");
+            assert_eq!(
+                expand_vars(&format!("%{name}%")),
+                format!("%{name}%"),
+                "{name}"
+            );
+            env::remove_var(name);
+        }
         env::remove_var("RUSTAR_PASSWORD");
         env::remove_var("EXAMPLE_API_TOKEN");
+        env::set_var("EXAMPLE_COMPASS_X", "north");
+        assert_eq!(expand_vars("%EXAMPLE_COMPASS_X%"), "north");
+        env::remove_var("EXAMPLE_COMPASS_X");
         // Classic argv overrides parse; the guard counts
         // only leading; unknown arguments refuse.
         let (elevated, retry, argv, carry) = parse_stub_argv(&[

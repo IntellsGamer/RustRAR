@@ -429,6 +429,7 @@ const INI_FILE_ARG_PREFIX: &str = "--rustrar-ini-file=";
 const INI_SWITCH_ARG_PREFIX: &str = "--rustrar-ini-switch=";
 const ENV_CONFIG_ARG_PREFIX: &str = "--rustrar-env-config=";
 const ENV_VAULT_ARG_PREFIX: &str = "--rustrar-env-vault=";
+const LIST_FILE_ARG_PREFIX: &str = "--rustrar-list-file=";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum IniRef {
@@ -491,6 +492,92 @@ fn ini_snapshot_matches(token: Option<&str>, switches: &[String]) -> bool {
         diff |= digest[i] ^ expect[i];
     }
     diff == 0
+}
+
+/// Salted digest of a file's exact state before the
+/// consent prompt: present with these bytes, or absent.
+/// The config and the list files travel to the elevated
+/// copy by reference, and the reference alone would let
+/// either be swapped while the prompt is up (a config
+/// naming a different scan command, a list naming files
+/// on a drive the elevated copy resolves differently).
+/// Only non-secret contents are ever snapshotted: a
+/// secret-bearing config refuses the relaunch before a
+/// token is made, for the same verifier reason as ini
+/// switches.
+fn file_snapshot_token(state: Option<&[u8]>) -> Result<String, String> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt)
+        .map_err(|e| format!("cannot snapshot a file for elevation: {e}"))?;
+    let digest = file_snapshot_digest(&salt, state);
+    let hex = |bytes: &[u8]| {
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    Ok(format!("{}.{}", hex(&salt), hex(&digest)))
+}
+
+fn file_snapshot_digest(salt: &[u8], state: Option<&[u8]>) -> [u8; 32] {
+    let mut data = Vec::new();
+    data.extend_from_slice(salt);
+    match state {
+        Some(bytes) => {
+            data.push(1);
+            data.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            data.extend_from_slice(bytes);
+        }
+        None => data.push(0),
+    }
+    sha256_bytes(&data)
+}
+
+/// True when a file's current state still matches a
+/// snapshot token. A malformed or missing token never
+/// matches.
+fn file_snapshot_matches(token: Option<&str>, state: Option<&[u8]>) -> bool {
+    let Some((salt_hex, digest_hex)) = token.and_then(|t| t.split_once('.'))
+    else {
+        return false;
+    };
+    let decode = |hex: &str| -> Option<Vec<u8>> {
+        if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+            .collect()
+    };
+    let (Some(salt), Some(expect)) = (decode(salt_hex), decode(digest_hex))
+    else {
+        return false;
+    };
+    if salt.len() != 16 || expect.len() != 32 {
+        return false;
+    }
+    let digest = file_snapshot_digest(&salt, state);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= digest[i] ^ expect[i];
+    }
+    diff == 0
+}
+
+/// Split a carried `<salt>.<digest>|<path>` reference.
+/// A value without the token shape is a bare path with
+/// no snapshot, which the elevated copy never trusts.
+fn split_snapshot_ref(value: &str) -> (Option<String>, &str) {
+    match value.split_once('|') {
+        Some((token, path))
+            if token.len() == 97
+                && token.as_bytes()[32] == b'.'
+                && token
+                    .bytes()
+                    .all(|b| b == b'.' || b.is_ascii_hexdigit()) =>
+        {
+            (Some(token.to_string()), path)
+        }
+        _ => (None, value),
+    }
 }
 
 /// Environment variables that carry credentials. They are
@@ -631,6 +718,66 @@ pub(crate) fn with_credential_env_scrubbed<T>(work: impl FnOnce() -> T) -> T {
 static CARRIED_INI: std::sync::OnceLock<Vec<IniRef>> =
     std::sync::OnceLock::new();
 
+/// Config and list-file snapshot references carried by an
+/// elevated relaunch, recorded once at startup so a
+/// background child of the elevated copy can carry the
+/// same proof instead of dropping it.
+static CARRIED_SNAPSHOTS: std::sync::OnceLock<Vec<String>> =
+    std::sync::OnceLock::new();
+
+struct ElevationPrefix {
+    refs: Vec<IniRef>,
+    carried_env: Vec<(&'static str, String)>,
+    /// Snapshot references to verify before anything runs:
+    /// (what, token, path). A missing token never verifies.
+    snapshots: Vec<(&'static str, Option<String>, String)>,
+    /// The raw snapshot arguments, for re-carrying.
+    snapshot_args: Vec<String>,
+}
+
+fn strip_elevation_prefix_full(
+    args: &mut Vec<String>,
+) -> Option<ElevationPrefix> {
+    if !args.first().is_some_and(|a| a == ELEVATED_RETRY_ARG) {
+        return None;
+    }
+    args.remove(0);
+    let mut prefix = ElevationPrefix {
+        refs: Vec::new(),
+        carried_env: Vec::new(),
+        snapshots: Vec::new(),
+        snapshot_args: Vec::new(),
+    };
+    while let Some(first) = args.first() {
+        if let Some(value) = first.strip_prefix(INI_FILE_ARG_PREFIX) {
+            let (token, path) = split_snapshot_ref(value);
+            prefix.refs.push(IniRef::File(PathBuf::from(path), token));
+        } else if let Some(switch) = first.strip_prefix(INI_SWITCH_ARG_PREFIX) {
+            prefix.refs.push(IniRef::Switch(switch.to_string()));
+        } else if let Some(value) = first.strip_prefix(ENV_CONFIG_ARG_PREFIX) {
+            let (token, path) = split_snapshot_ref(value);
+            prefix
+                .carried_env
+                .push(("RUSTAR_CONFIG", path.to_string()));
+            prefix.snapshots.push(("config file", token, path.to_string()));
+            prefix.snapshot_args.push(first.clone());
+        } else if let Some(path) = first.strip_prefix(ENV_VAULT_ARG_PREFIX) {
+            prefix
+                .carried_env
+                .push(("RUSTAR_VAULT", path.to_string()));
+            prefix.snapshot_args.push(first.clone());
+        } else if let Some(value) = first.strip_prefix(LIST_FILE_ARG_PREFIX) {
+            let (token, path) = split_snapshot_ref(value);
+            prefix.snapshots.push(("list file", token, path.to_string()));
+            prefix.snapshot_args.push(first.clone());
+        } else {
+            break;
+        }
+        args.remove(0);
+    }
+    Some(prefix)
+}
+
 /// Remove the leading loop-guard flag an elevated relaunch
 /// prepends, plus any ini references and carried config /
 /// vault locations directly behind it, returning both. Only
@@ -639,54 +786,59 @@ static CARRIED_INI: std::sync::OnceLock<Vec<IniRef>> =
 pub(crate) fn strip_elevation_prefix(
     args: &mut Vec<String>,
 ) -> Option<(Vec<IniRef>, Vec<(&'static str, String)>)> {
-    if !args.first().is_some_and(|a| a == ELEVATED_RETRY_ARG) {
-        return None;
-    }
-    args.remove(0);
-    let mut refs = Vec::new();
-    let mut carried_env = Vec::new();
-    while let Some(first) = args.first() {
-        if let Some(value) = first.strip_prefix(INI_FILE_ARG_PREFIX) {
-            // `<salt>.<digest>|<path>`; a value without the
-            // token shape is a bare path with no snapshot.
-            let (token, path) = match value.split_once('|') {
-                Some((token, path))
-                    if token.len() == 97
-                        && token.as_bytes()[32] == b'.'
-                        && token
-                            .bytes()
-                            .all(|b| b == b'.' || b.is_ascii_hexdigit()) =>
-                {
-                    (Some(token.to_string()), path)
-                }
-                _ => (None, value),
-            };
-            refs.push(IniRef::File(PathBuf::from(path), token));
-        } else if let Some(switch) = first.strip_prefix(INI_SWITCH_ARG_PREFIX) {
-            refs.push(IniRef::Switch(switch.to_string()));
-        } else if let Some(path) = first.strip_prefix(ENV_CONFIG_ARG_PREFIX) {
-            carried_env.push(("RUSTAR_CONFIG", path.to_string()));
-        } else if let Some(path) = first.strip_prefix(ENV_VAULT_ARG_PREFIX) {
-            carried_env.push(("RUSTAR_VAULT", path.to_string()));
-        } else {
-            break;
-        }
-        args.remove(0);
-    }
-    Some((refs, carried_env))
+    strip_elevation_prefix_full(args)
+        .map(|prefix| (prefix.refs, prefix.carried_env))
 }
 
 /// Startup form: strip the prefix, record the carried ini
-/// set for the life of the process, and restore the carried
+/// set for the life of the process, restore the carried
 /// config / vault locations into the environment (the
-/// elevated process did not inherit them).
+/// elevated process did not inherit them), and verify the
+/// config and list files still match the snapshots taken
+/// before the consent prompt. A changed, newly appeared,
+/// newly unreadable, or unsnapshotted file stops the
+/// elevated copy before it runs anything: what it would
+/// read is not what was approved.
 pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
-    match strip_elevation_prefix(args) {
-        Some((refs, carried_env)) => {
-            let _ = CARRIED_INI.set(refs);
-            for (key, value) in carried_env {
+    match strip_elevation_prefix_full(args) {
+        Some(prefix) => {
+            let _ = CARRIED_INI.set(prefix.refs);
+            let _ = CARRIED_SNAPSHOTS.set(prefix.snapshot_args);
+            for (key, value) in &prefix.carried_env {
                 if !value.is_empty() {
                     env::set_var(key, value);
+                }
+            }
+            // The config reference is part of every real
+            // relaunch; a guard without one was not built
+            // by the relaunch path and proves nothing about
+            // the config this copy would read.
+            if !prefix
+                .snapshots
+                .iter()
+                .any(|(what, _, _)| *what == "config file")
+            {
+                eprintln!(
+                    "rustrar: elevated relaunch carries no config snapshot; refusing to run with an unapproved configuration, re-run elevated"
+                );
+                std::process::exit(5);
+            }
+            for (what, token, path) in &prefix.snapshots {
+                let state = match fs::read(path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        eprintln!(
+                            "rustrar: cannot read {what} {path} in the elevated copy ({e}); refusing to continue, re-run elevated"
+                        );
+                        std::process::exit(5);
+                    }
+                };
+                if !file_snapshot_matches(token.as_deref(), state.as_deref()) {
+                    eprintln!(
+                        "rustrar: {what} {path} changed since the elevation prompt; refusing to run with contents that were not approved, re-run elevated"
+                    );
+                    std::process::exit(5);
                 }
             }
             true
@@ -1608,62 +1760,142 @@ fn unc_rewrite_arg_with_for(
     resolve(arg)
 }
 
+/// The list-file charset the effective switches name, in
+/// application order (the last -sc wins per object), for
+/// judging a list file before those switches are applied.
+fn effective_sc_list_charset(switches: &[String]) -> Option<char> {
+    let mut charset = sc_charset('L');
+    for switch in switches {
+        let Some(spec) = switch
+            .strip_prefix("-sc")
+            .or_else(|| switch.strip_prefix("-SC"))
+        else {
+            continue;
+        };
+        let mut chars = spec.chars();
+        let Some(named) = chars.next().map(|c| c.to_ascii_uppercase())
+        else {
+            continue;
+        };
+        if !matches!(named, 'U' | 'F' | 'A') {
+            continue;
+        }
+        let objects: Vec<char> =
+            chars.map(|c| c.to_ascii_uppercase()).collect();
+        if objects.is_empty() || objects.contains(&'L') {
+            charset = Some(named);
+        }
+    }
+    charset
+}
+
 /// Refusal when a list file's entries name mapped or
 /// SUBST drives. The list file's own path rewrites for an
 /// elevated relaunch, but its contents travel verbatim:
 /// an entry on a drive the elevated copy cannot see would
 /// be missing there, or name a different file. Nested
 /// list files are followed the same way the expansion
-/// follows them. An unreadable list file is not refused
-/// here; the operation itself reports it.
+/// follows them, and every file read is recorded in
+/// `snapshots` so the elevated copy can prove it read
+/// the same bytes that were checked.
+///
+/// A list file that cannot be read or decoded here
+/// refuses the relaunch: unreadable to this copy is not
+/// unreadable to the elevated one, and approving what
+/// was never checked would carry its entries unseen.
+/// The decode uses the charset the operation's switches
+/// name, so a BOM-less UTF-16 list under -sclu is judged
+/// as the entries it will expand to, not as NUL-laden
+/// legacy text with no drive letter in sight.
 fn listfile_drive_refusal(
     path: &str,
     resolve: &dyn Fn(&str) -> Result<String, String>,
+    charset: Option<char>,
+    follow_nested: bool,
     depth: usize,
+    snapshots: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
     if depth > 8 {
-        return Ok(());
+        return Err(format!(
+            "list file @{path} nests too deep to check for an elevated relaunch; re-run elevated"
+        ));
     }
-    let Ok(raw) = fs::read(path) else {
-        return Ok(());
-    };
-    let Ok(text) = decode_sc(&raw, 'L', &format!("list file @{path}")) else {
-        return Ok(());
-    };
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() || line.starts_with(';') {
-            continue;
+    let raw = fs::read(path).map_err(|e| {
+        format!(
+            "cannot read list file @{path} to check it for an elevated relaunch ({e}); re-run elevated"
+        )
+    })?;
+    if raw.len() > 16 * 1024 * 1024 {
+        return Err(format!(
+            "list file @{path} is too large to check for an elevated relaunch; re-run elevated"
+        ));
+    }
+    snapshots.push((path.to_string(), raw.clone()));
+    let text = decode_sc_with(&raw, 'L', charset, &format!("list file @{path}"))
+        .map_err(|e| {
+            format!(
+                "cannot decode list file @{path} to check it for an elevated relaunch ({e}); re-run elevated"
+            )
+        })?;
+    // A BOM-less UTF-16 pattern is judged in that form
+    // too: no decoding path may reveal entries the check
+    // did not see.
+    let mut texts = vec![text];
+    if let Some(utf16) = utf16_bomless_text(&raw) {
+        if utf16 != texts[0] {
+            texts.push(utf16);
         }
-        let entry = if line.len() >= 2 && line.starts_with('"') && line.ends_with('"') {
-            &line[1..line.len() - 1]
-        } else {
-            line.trim()
-        };
-        if entry.is_empty() {
-            continue;
-        }
-        if let Some(nested) = entry.strip_prefix('@').filter(|f| !f.is_empty()) {
-            if is_drive_path(nested) {
-                match resolve(nested) {
-                    Ok(rewritten) if rewritten == nested => {}
-                    _ => {
-                        return Err(format!(
-                            "list file @{path} names a nested list on a mapped or SUBST drive, which an elevated relaunch cannot carry; use UNC paths in the list file or re-run elevated"
-                        ))
+    }
+    for text in &texts {
+        for line in text.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            let entry = if line.len() >= 2
+                && line.starts_with('"')
+                && line.ends_with('"')
+            {
+                &line[1..line.len() - 1]
+            } else {
+                line.trim()
+            };
+            if entry.is_empty() {
+                continue;
+            }
+            if follow_nested {
+                if let Some(nested) =
+                    entry.strip_prefix('@').filter(|f| !f.is_empty())
+                {
+                    if is_drive_path(nested) {
+                        match resolve(nested) {
+                            Ok(rewritten) if rewritten == nested => {}
+                            _ => {
+                                return Err(format!(
+                                    "list file @{path} names a nested list on a mapped or SUBST drive, which an elevated relaunch cannot carry; use UNC paths in the list file or re-run elevated"
+                                ))
+                            }
+                        }
                     }
+                    listfile_drive_refusal(
+                        nested,
+                        resolve,
+                        charset,
+                        follow_nested,
+                        depth + 1,
+                        snapshots,
+                    )?;
+                    continue;
                 }
             }
-            listfile_drive_refusal(nested, resolve, depth + 1)?;
-            continue;
-        }
-        if is_drive_path(entry) {
-            match resolve(entry) {
-                Ok(rewritten) if rewritten == entry => {}
-                _ => {
-                    return Err(format!(
-                        "list file @{path} contains a path on a mapped or SUBST drive, which an elevated relaunch cannot carry unrewritten; use UNC paths in the list file or re-run elevated"
-                    ))
+            if is_drive_path(entry) {
+                match resolve(entry) {
+                    Ok(rewritten) if rewritten == entry => {}
+                    _ => {
+                        return Err(format!(
+                            "list file @{path} contains a path on a mapped or SUBST drive, which an elevated relaunch cannot carry unrewritten; use UNC paths in the list file or re-run elevated"
+                        ))
+                    }
                 }
             }
         }
@@ -1709,9 +1941,16 @@ fn operand_is_path(cmd: &str, index: usize) -> bool {
 #[derive(Default)]
 struct ElevationEnv {
     config: Option<String>,
+    /// Snapshot token for the config file's exact state
+    /// (present bytes, or absent) before the prompt.
+    config_snapshot: Option<String>,
+    /// The config carries a password switch, so its
+    /// snapshot digest would be a verifier for it.
+    config_secret: bool,
     vault: Option<String>,
     /// A resolved config or vault path that cannot travel
-    /// in a command line without mangling (non-UTF-8).
+    /// in a command line without mangling (non-UTF-8), or
+    /// a config that cannot be read to snapshot it.
     location_uncarryable: bool,
     env_password: bool,
     master_password: bool,
@@ -1747,12 +1986,50 @@ fn elevation_env() -> ElevationEnv {
             None => (None, true),
         }
     };
-    let (config, config_uncarryable) = location(config_path());
+    let config_file = config_path();
+    let (config, config_uncarryable) = location(config_file.clone());
     let (vault, vault_uncarryable) = location(vault_path());
+    // Snapshot the config's exact state now, before the
+    // prompt: the elevated copy re-reads it by reference,
+    // and a swap while the prompt is up (a different scan
+    // command, different defaults) must not run approved
+    // by a prompt that never saw it. A config that cannot
+    // be read here is not carryable either: unreadable to
+    // this copy is not unreadable to the elevated one.
+    let (config_snapshot, config_secret, config_unreadable) =
+        match fs::read(&config_file) {
+            Ok(bytes) => {
+                let text = decode_config_text(&bytes);
+                let tokens: Vec<String> = text
+                    .split(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '=' | '"' | '\'' | ';' | ',')
+                    })
+                    .filter(|token| !token.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let secret = switch_list_carries_secret(&tokens);
+                match file_snapshot_token(Some(&bytes)) {
+                    Ok(token) => (Some(token), secret, false),
+                    Err(_) => (None, secret, true),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match file_snapshot_token(None) {
+                    Ok(token) => (Some(token), false, false),
+                    Err(_) => (None, false, true),
+                }
+            }
+            Err(_) => (None, false, true),
+        };
     ElevationEnv {
         config,
+        config_snapshot,
+        config_secret,
         vault,
-        location_uncarryable: config_uncarryable || vault_uncarryable,
+        location_uncarryable: config_uncarryable
+            || vault_uncarryable
+            || config_unreadable,
         env_password: present("RUSTAR_PASSWORD"),
         master_password: credential("RUSTAR_MASTER_PASSWORD"),
         saved_password: credential("RUSTAR_SAVED_PASSWORD"),
@@ -1811,6 +2088,12 @@ fn elevation_credential_refusal(
     if carried.location_uncarryable {
         return Some(
             "the config or vault path cannot be carried into an elevated relaunch without mangling it; re-run elevated"
+                .to_string(),
+        );
+    }
+    if carried.config_secret {
+        return Some(
+            "the config file carries a password switch, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
                 .to_string(),
         );
     }
@@ -1896,6 +2179,10 @@ fn elevation_params_with_ini(
     // @list operands and -x@/-n@ mask lists (whose masks
     // match the rewritten input paths) are the ones read
     // that way; extraction lists name archive entries.
+    // Every list file checked is snapshotted, so the
+    // elevated copy proves it read the checked bytes
+    // rather than a swap made while the prompt was up.
+    let mut list_snapshot_args: Vec<String> = Vec::new();
     {
         let listfiles_off = has_switch_token(args, |a| a == "-@-")
             || ini.switches.iter().any(|s| s == "-@-");
@@ -1905,7 +2192,10 @@ fn elevation_params_with_ini(
                 | "move" | "sfx" | "s" | "add-to" | "add-to-zip"
                 | "add-to-rar" | "compress-email" | "compress-rar-email"
         );
-        let mut lists: Vec<String> = Vec::new();
+        // (list file, follow nested @lists): mask lists
+        // hold masks, so an @entry there is a mask, while
+        // an archiving list's @entry is a nested list.
+        let mut lists: Vec<(String, bool)> = Vec::new();
         if !extract_cmd {
             for switch in ini
                 .switches
@@ -1915,7 +2205,7 @@ fn elevation_params_with_ini(
                 for prefix in ["-x@", "-n@"] {
                     if let Some(file) = switch.strip_prefix(prefix) {
                         if !file.is_empty() {
-                            lists.push(file.to_string());
+                            lists.push((file.to_string(), false));
                         }
                     }
                 }
@@ -1930,24 +2220,65 @@ fn elevation_params_with_ini(
                         if let Some(file) =
                             arg.strip_prefix('@').filter(|f| !f.is_empty())
                         {
-                            lists.push(file.to_string());
+                            lists.push((file.to_string(), true));
                         }
                     }
                     operands_seen += 1;
                 }
             }
         }
-        for list in &lists {
-            listfile_drive_refusal(list, &unc_rewrite_checked, 0)?;
+        let effective_switches: Vec<String> = ini
+            .switches
+            .iter()
+            .cloned()
+            .chain(
+                switch_token_indices(args)
+                    .iter()
+                    .map(|&i| args[i].clone()),
+            )
+            .collect();
+        let charset = effective_sc_list_charset(&effective_switches);
+        let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        for (list, follow_nested) in &lists {
+            let before = snapshots.len();
+            listfile_drive_refusal(
+                list,
+                &unc_rewrite_checked,
+                charset,
+                *follow_nested,
+                0,
+                &mut snapshots,
+            )?;
+            // The named list itself travels rewritten to
+            // UNC form in the arguments, so its snapshot
+            // verifies under that name; nested lists are
+            // opened by the verbatim name inside the file.
+            if snapshots.len() > before {
+                snapshots[before].0 = unc_rewrite_checked(list)?;
+            }
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (path, bytes) in &snapshots {
+            if seen.contains(path) {
+                continue;
+            }
+            seen.push(path.clone());
+            let token = file_snapshot_token(Some(bytes))?;
+            list_snapshot_args
+                .push(format!("{LIST_FILE_ARG_PREFIX}{token}|{path}"));
         }
     }
     let mut out = vec![ELEVATED_RETRY_ARG.to_string()];
     if let Some(config) = &carried.config {
-        out.push(format!(
-            "{ENV_CONFIG_ARG_PREFIX}{}",
-            unc_rewrite_checked(config)?
-        ));
+        let path = unc_rewrite_checked(config)?;
+        match &carried.config_snapshot {
+            Some(token) => {
+                out.push(format!("{ENV_CONFIG_ARG_PREFIX}{token}|{path}"))
+            }
+            None => out.push(format!("{ENV_CONFIG_ARG_PREFIX}{path}")),
+        }
     }
+    out.extend(list_snapshot_args);
     if let Some(vault) = &carried.vault {
         out.push(format!(
             "{ENV_VAULT_ARG_PREFIX}{}",
@@ -3034,6 +3365,12 @@ fn main() -> ExitCode {
                             }
                         });
                     }
+                }
+                // The config and list-file snapshots travel
+                // too: the child verifies the same proof
+                // instead of reading whatever is there now.
+                if let Some(snapshots) = CARRIED_SNAPSHOTS.get() {
+                    child_args.extend(snapshots.iter().cloned());
                 }
             }
             child_args.extend(
@@ -4261,13 +4598,25 @@ fn decode_utf16(bytes: &[u8], what: &str) -> io::Result<String> {
 /// Decode a list/comment file under its -sc charset. Without -sc:
 /// strict UTF-8 for comment files, legacy name decode for lists.
 fn decode_sc(bytes: &[u8], object: char, what: &str) -> io::Result<String> {
+    decode_sc_with(bytes, object, sc_charset(object), what)
+}
+
+/// decode_sc with the charset named explicitly, for a
+/// caller judging a file before the operation's switches
+/// have been applied to the environment.
+fn decode_sc_with(
+    bytes: &[u8],
+    object: char,
+    charset: Option<char>,
+    what: &str,
+) -> io::Result<String> {
     // A UTF-16 BOM is unambiguous (interop listfile-utf16: the
     // original accepts it without -scl): sniff it before the
     // charset default, whatever object it labels.
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         return decode_utf16(bytes, what);
     }
-    match sc_charset(object) {
+    match charset {
         Some('U') => decode_utf16(bytes, what),
         Some('F') => {
             let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
@@ -6126,7 +6475,18 @@ pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
     // are preserved; bundle sections are not core settings
     // and are left to the bundle writer.
     let mut preserved = String::new();
-    if let Ok(existing) = fs::read_to_string(path) {
+    // Decode as the loader does: a UTF-16 or legacy-encoded
+    // config still has preserved lines, and reading it as
+    // UTF-8 only would drop them on the first save. The
+    // exact bytes are kept for the change check below.
+    let existing_raw = match fs::read(path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(existing) =
+        existing_raw.as_deref().map(decode_config_text)
+    {
         let mut core_section = true;
         for line in existing.lines() {
             let trimmed = line.trim();
@@ -6165,6 +6525,20 @@ pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
         s.threads.min(64),
         s.update_mode.min(3)
     );
+    // The preserved lines came from the file as read
+    // above; if it changed since, writing now would
+    // clobber that change with a stale merge. Refuse and
+    // let the caller save again over the current file.
+    let current_raw = match fs::read(path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if current_raw != existing_raw {
+        return Err(bad(
+            "config file changed while saving; refusing to overwrite the change, save again",
+        ));
+    }
     // Atomic rename over a 0600 sibling temp: never writes through a
     // planted symlink at the config path, and the settings (scan_cmd
     // included) are not world-readable. The password itself is never
@@ -6660,12 +7034,92 @@ struct IniSources {
     file_switches: Vec<(PathBuf, Vec<String>)>,
 }
 
-/// Decode a config / ini file's text: UTF-16 with a byte
-/// order mark, else UTF-8, else the legacy name decode.
-/// A plain read_to_string would drop the whole file on a
-/// single non-UTF-8 byte, and a dropped password switch
-/// produces an unencrypted archive.
+/// UTF-16 text without a byte order mark, when the byte
+/// pattern is unmistakable: an even length with many
+/// Latin-range units (high byte zero on one side, almost
+/// never on the other) and which decodes to text with no
+/// NUL or stray control characters. A
+/// config or ini file saved as UTF-16 without a BOM would
+/// otherwise decode as NUL-laden legacy text in which no
+/// key matches, silently dropping every setting and
+/// switch it carries.
+pub(crate) fn utf16_bomless_text(raw: &[u8]) -> Option<String> {
+    if raw.len() < 4 || raw.len() % 2 != 0 {
+        return None;
+    }
+    for little in [true, false] {
+        let (mut latin, mut other_zero) = (0usize, 0usize);
+        for pair in raw.chunks_exact(2) {
+            let (low, high) = if little {
+                (pair[0], pair[1])
+            } else {
+                (pair[1], pair[0])
+            };
+            if high == 0 && low != 0 {
+                latin += 1;
+            }
+            if low == 0 && high != 0 {
+                other_zero += 1;
+            }
+        }
+        let units = raw.len() / 2;
+        // Keys, equals signs, and line breaks are Latin
+        // even when every value is not, so a third Latin
+        // units with almost no zero low bytes is already
+        // a pattern no single-byte text produces.
+        if latin * 3 < units || other_zero > units / 16 {
+            continue;
+        }
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|pair| {
+                if little {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                }
+            })
+            .collect();
+        let text = String::from_utf16(&units).ok()?;
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            continue;
+        }
+        return Some(text);
+    }
+    None
+}
+
+/// Decode a config / ini file's text: UTF-32 or UTF-16
+/// with a byte order mark, UTF-16 without one when the
+/// pattern is unmistakable, else UTF-8, else the legacy
+/// name decode. A plain read_to_string would drop the
+/// whole file on a single non-UTF-8 byte, and a dropped
+/// password switch produces an unencrypted archive.
 pub(crate) fn decode_config_text(raw: &[u8]) -> String {
+    // UTF-32 first: its little-endian BOM starts with the
+    // UTF-16 one, and reading it as UTF-16 yields a NUL
+    // between every character and no matching key.
+    for (bom, little) in [
+        (&[0xFF, 0xFE, 0x00, 0x00][..], true),
+        (&[0x00, 0x00, 0xFE, 0xFF][..], false),
+    ] {
+        if let Some(rest) = raw.strip_prefix(bom) {
+            return rest
+                .chunks_exact(4)
+                .filter_map(|quad| {
+                    let value = if little {
+                        u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]])
+                    } else {
+                        u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]])
+                    };
+                    char::from_u32(value)
+                })
+                .collect();
+        }
+    }
     for (bom, little) in [(&[0xFF, 0xFE][..], true), (&[0xFE, 0xFF][..], false)] {
         if let Some(rest) = raw.strip_prefix(bom) {
             let units: Vec<u16> = rest
@@ -6680,6 +7134,9 @@ pub(crate) fn decode_config_text(raw: &[u8]) -> String {
                 .collect();
             return String::from_utf16_lossy(&units);
         }
+    }
+    if let Some(text) = utf16_bomless_text(raw) {
+        return text;
     }
     decode_raw_name(raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw))
 }
@@ -11905,6 +12362,34 @@ fn normalize_entry_name(name: &str) -> String {
     }
 }
 
+/// True for a Windows reserved device name as one path
+/// component, with or without an extension. The stem is
+/// compared after trimming the trailing dots and spaces a
+/// Windows filesystem would strip, in full uppercase, so
+/// spellings like `conin$.txt`, `COM0`, and the superscript
+/// forms `COM¹` are all the device they name. Shared by
+/// archive entries and SFX shortcut fields: a name one
+/// path refuses must not pass through the other.
+pub(crate) fn is_reserved_device_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .to_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            | "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+            | "COM6" | "COM7" | "COM8" | "COM9" | "LPT0" | "LPT1"
+            | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7"
+            | "LPT8" | "LPT9" | "COM\u{00b9}" | "COM\u{00b2}"
+            | "COM\u{00b3}" | "LPT\u{00b9}" | "LPT\u{00b2}"
+            | "LPT\u{00b3}"
+    )
+}
+
 fn check_component(name: &str) -> io::Result<()> {
     // Archive-internal check (rename targets, volume names),
     // every platform: colon is a drive/ADS separator (`a:b`
@@ -11937,8 +12422,7 @@ fn check_component(name: &str) -> io::Result<()> {
     if !oni && (name.ends_with('.') || name.ends_with(' ')) {
         return Err(bad(&format!("unsafe path in archive (trailing dot/space): {name}")));
     }
-    let stem = name.split('.').next().unwrap_or("").trim().trim_end_matches(['.', ' ']).to_uppercase();
-    if !oni && ["CON","PRN","AUX","NUL","CONIN$","CONOUT$","COM0","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT0","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9","COM\u{00b9}","COM\u{00b2}","COM\u{00b3}","LPT\u{00b9}","LPT\u{00b2}","LPT\u{00b3}"].contains(&stem.as_str()) {
+    if !oni && is_reserved_device_name(name) {
         return Err(bad(&format!("reserved name in archive: {name}")));
     }
     Ok(())
@@ -20683,17 +21167,77 @@ fn apply_sfx_options(payload: &Path) -> io::Result<()> {
 /// a Setup command line (or a path, or a shortcut) would
 /// hand the value to another program and to the process
 /// list. Such references stay literal, like unknown names.
+///
+/// The name is judged in two forms so respelling cannot
+/// slip a secret past: separators removed (`PASS_WORD`,
+/// `API-KEY`, `private.key` are the words they spell),
+/// and word tokens split on separators and case changes
+/// (`DB_PASS`, `myPassword`, `SSH_KEY`, `BASIC_AUTH`).
+/// Short markers match whole tokens only, so `COMPASS`,
+/// `KEYBOARD_LAYOUT`, and `AUTHOR` still expand.
 fn sfx_var_is_secret(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    CREDENTIAL_ENV_VARS.contains(&upper.as_str())
-        || upper.starts_with("RUSTAR_")
-        || upper.starts_with("RARINI")
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if normalized.starts_with("RUSTAR")
+        || normalized.starts_with("RARINI")
         || [
-            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY", "APIKEY",
-            "PRIVATE_KEY", "CREDENTIAL", "AUTH_KEY", "ACCESS_KEY",
+            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "APIKEY",
+            "PRIVATEKEY", "CREDENTIAL", "AUTHKEY", "ACCESSKEY",
+            "SESSION", "COOKIE", "BEARER", "CERTIFICATE",
+            "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
+            "AMQPURL", "MONGODBURI", "WEBHOOK", "KUBECONFIG",
         ]
         .iter()
-        .any(|marker| upper.contains(marker))
+        .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
+    // Word tokens: split on non-alphanumerics and on a
+    // lower-to-upper case change.
+    let mut token = String::new();
+    let mut prev_lower = false;
+    let mut tokens: Vec<String> = Vec::new();
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !token.is_empty() {
+                tokens.push(std::mem::take(&mut token));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if prev_lower && c.is_ascii_uppercase() && !token.is_empty() {
+            tokens.push(std::mem::take(&mut token));
+        }
+        prev_lower = c.is_ascii_lowercase();
+        token.push(c.to_ascii_uppercase());
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "CERT"
+                | "JWT" | "OTP" | "MFA" | "PIN" | "DSN" | "SALT"
+                | "VAULT" | "OAUTH" | "PGP"
+        )
+    })
+}
+
+/// True when `value` is a credential this process holds,
+/// whatever name it was read through: an alias variable
+/// carrying the same password is the same secret.
+fn sfx_value_is_credential(value: &str) -> bool {
+    !value.is_empty()
+        && CREDENTIAL_ENV_VARS.iter().any(|key| {
+            env::var(key).is_ok_and(|held| {
+                held == value
+                    || (held.len() >= 4 && value.contains(&held))
+            })
+        })
 }
 
 /// Expand %VAR% environment references in SFX script values
@@ -20720,8 +21264,10 @@ fn expand_sfx_vars(value: &str) -> String {
                         .or_else(|_| env::var(name.to_ascii_uppercase()))
                 };
                 match found {
-                    Ok(v) => out.push_str(&v),
-                    Err(_) => {
+                    Ok(v) if !sfx_value_is_credential(&v) => {
+                        out.push_str(&v)
+                    }
+                    _ => {
                         out.push('%');
                         out.push_str(name);
                         out.push('%');
@@ -20756,11 +21302,12 @@ fn sfx_console_confirm(question: &str) -> bool {
 /// A Shortcut= path field as a confined relative path:
 /// no absolute form (drive, UNC, verbatim, or leading
 /// separator), no parent component, no drive-relative or
-/// alternate-stream colon, no trailing dot or space a
-/// Windows filesystem would strip into a different name.
-/// With `expand`, %VAR% references resolve first, so a
-/// variable cannot smuggle an absolute or escaping path
-/// past the check.
+/// alternate-stream colon, no Windows-illegal character,
+/// no reserved device name in any component, and no
+/// trailing dot or space a Windows filesystem would strip
+/// into a different name. With `expand`, %VAR% references
+/// resolve first, so a variable cannot smuggle an absolute
+/// or escaping path past the check.
 pub(crate) fn sfx_relative_path(field: &str, expand: bool) -> Option<PathBuf> {
     let value = if expand {
         expand_sfx_vars(field)
@@ -20780,9 +21327,10 @@ pub(crate) fn sfx_relative_path(field: &str, expand: bool) -> Option<PathBuf> {
             continue;
         }
         if part == ".."
-            || part.contains(':')
+            || part.contains([':', '<', '>', '"', '|', '?', '*'])
             || part.ends_with(['.', ' '])
             || part.chars().any(|c| c.is_control())
+            || is_reserved_device_name(part)
         {
             return None;
         }
@@ -20792,26 +21340,18 @@ pub(crate) fn sfx_relative_path(field: &str, expand: bool) -> Option<PathBuf> {
 }
 
 /// A Shortcut= name as one plain file name: no separator,
-/// no parent form, no colon, no reserved device name.
+/// no parent form, no colon or other Windows-illegal
+/// character, no reserved device name.
 pub(crate) fn sfx_shortcut_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.contains(['/', '\\', ':'])
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
         || name.ends_with(['.', ' '])
         || name.chars().any(|c| c.is_control())
+        || is_reserved_device_name(name)
     {
-        return None;
-    }
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6"
-            | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3"
-            | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    ) {
         return None;
     }
     Some(name.to_string())
@@ -20824,6 +21364,77 @@ pub(crate) fn canonical_inside(base: &Path, path: &Path) -> Option<PathBuf> {
     let base = fs::canonicalize(base).ok()?;
     let path = fs::canonicalize(path).ok()?;
     path.starts_with(&base).then_some(path)
+}
+
+/// Create the Shortcut= destination folder under its known
+/// folder, one component at a time. A component the script
+/// names must be a real directory, never a symlink or
+/// junction: creating the whole path first and checking
+/// afterwards would already have made directories through
+/// a planted link outside the known folder before the
+/// check refused. The known folder itself is the system's
+/// resolution (a redirected Desktop is the user's own
+/// configuration) and is created as before; only the
+/// script-named components below it are walked. The
+/// canonical check at the end is the backstop for a
+/// component swapped in while the walk ran.
+pub(crate) fn ensure_sfx_shortcut_folder(
+    base: &Path,
+    rel: Option<&Path>,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(base)?;
+    let mut folder = base.to_path_buf();
+    if let Some(rel) = rel {
+        for part in rel.components() {
+            let std::path::Component::Normal(part) = part else {
+                return Err(bad(
+                    "SFX shortcut folder escapes its known folder",
+                ));
+            };
+            folder.push(part);
+            match fs::symlink_metadata(&folder) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(bad(
+                        "SFX shortcut folder escapes its known folder",
+                    ));
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(bad(
+                        "SFX shortcut folder is an existing file",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    match fs::create_dir(&folder) {
+                        Ok(()) => {}
+                        // Created meanwhile: it still has to
+                        // be a real directory, not a link.
+                        Err(e)
+                            if e.kind()
+                                == io::ErrorKind::AlreadyExists =>
+                        {
+                            let meta = fs::symlink_metadata(&folder)?;
+                            if meta.file_type().is_symlink()
+                                || !meta.is_dir()
+                            {
+                                return Err(bad(
+                                    "SFX shortcut folder escapes its known folder",
+                                ));
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if canonical_inside(base, &folder).is_none() {
+        return Err(bad(
+            "SFX shortcut folder escapes its known folder",
+        ));
+    }
+    Ok(folder)
 }
 
 /// Create one Shortcut= after extraction. Windows makes a real
@@ -20869,11 +21480,11 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
             'T' => home.join(".config/autostart"),
             _ => home.join(".local/share/applications"),
         };
-        let folder = if s.dest_folder.is_empty() {
-            base.clone()
+        let folder_rel = if s.dest_folder.is_empty() {
+            None
         } else {
             match sfx_relative_path(&s.dest_folder, true) {
-                Some(rel) => base.join(rel),
+                Some(rel) => Some(rel),
                 None => {
                     eprintln!(
                         "warning: SFX shortcut folder {:?} escapes its known folder, skipped",
@@ -20895,32 +21506,34 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
             );
             return;
         };
-        let link = folder.join(&name);
-        let result = fs::create_dir_all(&folder).and_then(|()| {
-            // A symlinked folder component must not redirect
-            // the link outside the known folder.
-            if canonical_inside(&base, &folder).is_none() {
-                return Err(bad("SFX shortcut folder escapes its known folder"));
-            }
-            #[cfg(unix)]
-            {
-                if let Ok(meta) = link.symlink_metadata() {
-                    if meta.is_dir() {
-                        return Err(bad(
-                            "SFX shortcut name is an existing folder",
-                        ));
+        let result = ensure_sfx_shortcut_folder(&base, folder_rel.as_deref())
+            .and_then(|folder| {
+                let link = folder.join(&name);
+                #[cfg(unix)]
+                {
+                    if let Ok(meta) = link.symlink_metadata() {
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            return Err(bad(
+                                "SFX shortcut name is an existing folder",
+                            ));
+                        }
+                        // A link at the name is unlinked
+                        // itself, never followed.
+                        fs::remove_file(&link)?;
                     }
-                    fs::remove_file(&link)?;
+                    std::os::unix::fs::symlink(&src, &link)?;
+                    Ok(link)
                 }
-                std::os::unix::fs::symlink(&src, &link)
-            }
-            #[cfg(not(unix))]
-            {
-                Err(bad("SFX shortcuts are not supported on this platform"))
-            }
-        });
+                #[cfg(not(unix))]
+                {
+                    let _ = link;
+                    Err(bad(
+                        "SFX shortcuts are not supported on this platform",
+                    ))
+                }
+            });
         match result {
-            Ok(()) => println!("shortcut {}", link.display()),
+            Ok(link) => println!("shortcut {}", link.display()),
             Err(e) => eprintln!("warning: SFX shortcut {} failed: {e}", s.src),
         }
     }
@@ -34767,17 +35380,37 @@ fn convert_to_sfx(archive: &Path) -> io::Result<PathBuf> {
     }
     // A second RAR archive appended after the first is a
     // layer, not payload data: converting would strand it
-    // behind the first archive's end block. A header-
-    // encrypted payload cannot be walked to its end, so it
-    // keeps converting as before.
+    // behind the first archive's end block and delete the
+    // source that named it. A header-encrypted payload
+    // proves its end only with the password; without that
+    // proof an appended layer is indistinguishable from
+    // payload bytes, so conversion refuses instead of
+    // stranding it unseen.
     if format == Format::Rar {
         let file_len = fs::metadata(archive)?.len();
-        if let Ok(Some(end)) = rar_payload_end(archive, 0, file_len) {
-            if end != file_len {
+        match rar_payload_end(archive, 0, file_len) {
+            Ok(Some(end)) if end != file_len => {
                 return Err(bad(
                     "archive carries data after the RAR payload (a second layer); refusing to convert it to SFX",
                 ));
             }
+            Ok(Some(_)) => {}
+            Ok(None) => match hp_rar_payload_end(archive, 0, file_len) {
+                Some(end) if end == file_len => {}
+                Some(_) => {
+                    return Err(bad(
+                        "archive carries data after the RAR payload (a second layer); refusing to convert it to SFX",
+                    ));
+                }
+                None => {
+                    return Err(bad_password(if is_rar4_file(archive) {
+                        "archive headers are encrypted (RAR4); converting it to SFX cannot prove no data is appended after the payload, so it is refused (convert the archive to RAR5 first)"
+                    } else {
+                        "archive headers are encrypted; converting it to SFX needs the password (-p<password>) to prove no data is appended after the payload"
+                    }));
+                }
+            },
+            Err(e) => return Err(e),
         }
     }
     let out = archive.with_extension("exe");
@@ -40551,6 +41184,275 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_reserved_symlink_hp_layer_list_config_var() {
+        // Reserved device names refuse in every shortcut
+        // field, in every spelling a Windows filesystem
+        // would resolve to the device.
+        for bad_name in [
+            "COM0", "com0.txt", "LPT0", "CONIN$", "conout$.lnk",
+            "COM\u{00b9}", "lpt\u{00b3}.txt", "aux ", "nul...",
+            "a|b", "a?b", "a*b", "a<b",
+        ] {
+            assert_eq!(sfx_shortcut_name(bad_name), None, "{bad_name}");
+        }
+        for bad_path in [
+            "CON/app.exe",
+            "app/COM0",
+            "conin$/x",
+            "folder/LPT\u{00b2}/app.exe",
+            "a|b/app.exe",
+            "app.exe?x",
+        ] {
+            assert_eq!(sfx_relative_path(bad_path, false), None, "{bad_path}");
+        }
+        assert!(sfx_shortcut_name("COM10").is_some());
+        assert!(sfx_relative_path("console/app.exe", false).is_some());
+
+        // A symlinked shortcut folder component refuses
+        // before anything is created through it; a plain
+        // nested folder still works.
+        #[cfg(unix)]
+        {
+            let home = unique_temp_dir("rustrar-shortcut-link-home").unwrap();
+            let dest = unique_temp_dir("rustrar-shortcut-link-dest").unwrap();
+            let outside = unique_temp_dir("rustrar-shortcut-outside").unwrap();
+            fs::write(dest.join("app.exe"), b"app").unwrap();
+            fs::create_dir_all(home.join("Desktop")).unwrap();
+            std::os::unix::fs::symlink(&outside, home.join("Desktop/link"))
+                .unwrap();
+            let prev_home = env::var_os("HOME");
+            env::set_var("HOME", &home);
+            for folder in ["link", "link/sub", "link/sub/deep"] {
+                create_sfx_shortcut(
+                    &SfxShortcut {
+                        dest_type: 'D',
+                        src: "app.exe".into(),
+                        dest_folder: folder.into(),
+                        description: String::new(),
+                        name: "My App".into(),
+                        icon: String::new(),
+                    },
+                    &dest,
+                    None,
+                );
+                assert!(
+                    !outside.join("sub").exists(),
+                    "folder {folder} created through the link"
+                );
+                assert!(!outside.join("My App").exists());
+            }
+            create_sfx_shortcut(
+                &SfxShortcut {
+                    dest_type: 'D',
+                    src: "app.exe".into(),
+                    dest_folder: "plain/nested".into(),
+                    description: String::new(),
+                    name: "My App".into(),
+                    icon: String::new(),
+                },
+                &dest,
+                None,
+            );
+            assert!(home
+                .join("Desktop/plain/nested/My App")
+                .symlink_metadata()
+                .is_ok());
+            match prev_home {
+                Some(value) => env::set_var("HOME", value),
+                None => env::remove_var("HOME"),
+            }
+            let _ = fs::remove_dir_all(&home);
+            let _ = fs::remove_dir_all(&dest);
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        // Secret-looking variables stay literal under
+        // respellings, token forms, and alias names
+        // carrying a held credential; benign names expand.
+        env::set_var("RUSTAR_PASSWORD", "held-secret-value");
+        for name in [
+            "PASS_WORD_X", "API-KEY-X", "DB_PASS_X", "MYSQL_PWD_X",
+            "SSH_KEY_X", "BASIC_AUTH_X", "SESSION_ID_X",
+            "DATABASE_URL_X", "myPasswordX", "PRIVATE_X",
+            "EXAMPLE_ALIAS_X",
+        ] {
+            env::set_var(name, "held-secret-value");
+            assert_eq!(
+                expand_sfx_vars(&format!("%{name}%")),
+                format!("%{name}%"),
+                "{name}"
+            );
+            env::remove_var(name);
+        }
+        env::remove_var("RUSTAR_PASSWORD");
+        for (name, value) in [
+            ("EXAMPLE_COMPASS_X", "north"),
+            ("EXAMPLE_KEYBOARD_X", "layout"),
+            ("EXAMPLE_AUTHOR_X", "writer"),
+            ("EXAMPLE_TEMP_X", "folder"),
+        ] {
+            env::set_var(name, value);
+            assert_eq!(expand_sfx_vars(&format!("%{name}%")), value, "{name}");
+            env::remove_var(name);
+        }
+
+        // A list file that cannot be read or decoded
+        // refuses the elevation check instead of passing
+        // unseen, and a BOM-less UTF-16 list is judged as
+        // the entries it expands to.
+        let dir = unique_temp_dir("rustrar-list-config-test").unwrap();
+        let fake_resolve = |arg: &str| -> Result<String, String> {
+            Ok(match arg.strip_prefix("Z:\\") {
+                Some(rest) => format!("\\\\server\\share\\{rest}"),
+                None => arg.to_string(),
+            })
+        };
+        let mut snapshots = Vec::new();
+        assert!(listfile_drive_refusal(
+            &dir.join("missing.txt").to_string_lossy(),
+            &fake_resolve,
+            None,
+            true,
+            0,
+            &mut snapshots,
+        )
+        .is_err());
+        let nested = dir.join("nested.txt");
+        fs::write(&nested, "@missing-inner.txt\n").unwrap();
+        assert!(listfile_drive_refusal(
+            &nested.to_string_lossy(),
+            &fake_resolve,
+            None,
+            true,
+            0,
+            &mut snapshots,
+        )
+        .is_err());
+        let utf16_list = dir.join("utf16.txt");
+        let utf16_bytes: Vec<u8> = "Z:\\work\\a.txt\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        fs::write(&utf16_list, &utf16_bytes).unwrap();
+        for charset in [Some('U'), None] {
+            assert!(
+                listfile_drive_refusal(
+                    &utf16_list.to_string_lossy(),
+                    &fake_resolve,
+                    charset,
+                    true,
+                    0,
+                    &mut snapshots,
+                )
+                .is_err(),
+                "charset {charset:?}"
+            );
+        }
+        let bad_utf8 = dir.join("bad.txt");
+        fs::write(&bad_utf8, b"C:\\work\\\xff.txt\n").unwrap();
+        assert!(listfile_drive_refusal(
+            &bad_utf8.to_string_lossy(),
+            &fake_resolve,
+            Some('F'),
+            true,
+            0,
+            &mut snapshots,
+        )
+        .is_err());
+        assert_eq!(
+            effective_sc_list_charset(&[
+                "-scfl".to_string(),
+                "-scul".to_string()
+            ]),
+            Some('U')
+        );
+        assert_eq!(
+            effective_sc_list_charset(&["-scuc".to_string()]),
+            sc_charset('L')
+        );
+
+        // Config snapshots prove the exact state: same
+        // bytes match, changed or newly appeared bytes do
+        // not, and no token never matches.
+        let token = file_snapshot_token(Some(b"level = 3\n")).unwrap();
+        assert!(file_snapshot_matches(Some(&token), Some(b"level = 3\n")));
+        assert!(!file_snapshot_matches(Some(&token), Some(b"level = 4\n")));
+        assert!(!file_snapshot_matches(Some(&token), None));
+        assert!(!file_snapshot_matches(None, Some(b"level = 3\n")));
+        let absent = file_snapshot_token(None).unwrap();
+        assert!(file_snapshot_matches(Some(&absent), None));
+        assert!(!file_snapshot_matches(Some(&absent), Some(b"level = 3\n")));
+
+        // BOM-less UTF-16 and UTF-32 config/ini text
+        // decode to the settings and switches they carry,
+        // and a save preserves unknown lines from a
+        // UTF-16 config instead of dropping them.
+        let ini_path = dir.join("rar.ini");
+        let ini_utf16: Vec<u8> = "switches=-r -m5\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        fs::write(&ini_path, &ini_utf16).unwrap();
+        assert_eq!(
+            ini_file_switches(&ini_path),
+            Some(vec!["-r".to_string(), "-m5".to_string()])
+        );
+        let config_path = dir.join("config.toml");
+        let mut config_utf32 = vec![0xFF, 0xFE, 0x00, 0x00];
+        for c in "level = 2\ncustom_key = keep\n".chars() {
+            config_utf32.extend_from_slice(&(c as u32).to_le_bytes());
+        }
+        fs::write(&config_path, &config_utf32).unwrap();
+        assert_eq!(load_settings_from(&config_path).level, 2);
+        let config_utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(
+                "level = 4\ncustom_key = keep\n"
+                    .encode_utf16()
+                    .flat_map(|u| u.to_le_bytes()),
+            )
+            .collect();
+        fs::write(&config_path, &config_utf16).unwrap();
+        assert_eq!(load_settings_from(&config_path).level, 4);
+        save_settings_to(&Settings::default(), &config_path).unwrap();
+        let saved = fs::read_to_string(&config_path).unwrap();
+        assert!(saved.contains("custom_key = keep"), "{saved}");
+
+        // s conversion of a header-encrypted archive
+        // proves the payload end with the password: an
+        // appended layer refuses with or without it, a
+        // clean archive converts with it, and without it
+        // the source stays untouched.
+        let src = dir.join("a.txt");
+        fs::write(&src, b"hello").unwrap();
+        let inputs = vec![src.to_string_lossy().into_owned()];
+        set_password(Some("hp-layer-pw".to_string()));
+        env::set_var("RUSTAR_HP", "1");
+        let hp = dir.join("hp.rar");
+        create_archive(&hp, &inputs).unwrap();
+        env::remove_var("RUSTAR_HP");
+        let hp_bytes = fs::read(&hp).unwrap();
+        let layered = dir.join("layered.rar");
+        let mut layered_bytes = hp_bytes.clone();
+        layered_bytes.extend_from_slice(&hp_bytes);
+        fs::write(&layered, &layered_bytes).unwrap();
+        set_password(None);
+        assert!(convert_to_sfx(&layered).is_err());
+        assert_eq!(fs::read(&layered).unwrap(), layered_bytes);
+        assert!(convert_to_sfx(&hp).is_err());
+        assert_eq!(fs::read(&hp).unwrap(), hp_bytes);
+        set_password(Some("hp-layer-pw".to_string()));
+        assert!(convert_to_sfx(&layered).is_err());
+        assert_eq!(fs::read(&layered).unwrap(), layered_bytes);
+        let exe = convert_to_sfx(&hp).unwrap();
+        assert!(exe.is_file());
+        assert!(!hp.exists());
+        assert_eq!(list_entry_infos(&exe).unwrap().len(), 1);
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tempmode_false_af_sfx_bare_stem_layers_and_fold() {
         // TempMode=false (and its false spellings) disables
         // the mode instead of enabling it with "false" as
@@ -43769,17 +44671,25 @@ mod tests {
         };
         fs::write(&list_path, "C:\\work\\a.txt\n\\\\server\\share\\b.txt\n")
             .unwrap();
+        let mut list_snapshots = Vec::new();
         assert!(listfile_drive_refusal(
             &list_path.to_string_lossy(),
             &fake_resolve,
-            0
+            None,
+            true,
+            0,
+            &mut list_snapshots,
         )
         .is_ok());
+        assert_eq!(list_snapshots.len(), 1);
         fs::write(&list_path, "Z:\\work\\a.txt\n").unwrap();
         let refused = listfile_drive_refusal(
             &list_path.to_string_lossy(),
             &fake_resolve,
+            None,
+            true,
             0,
+            &mut list_snapshots,
         )
         .unwrap_err();
         assert!(refused.contains("list file"), "{refused}");
@@ -43797,9 +44707,13 @@ mod tests {
         .unwrap();
         assert_eq!(params[1], format!("{INI_SWITCH_ARG_PREFIX}-r"));
         // Config and vault locations travel by reference and
-        // strip back out behind the guard.
+        // strip back out behind the guard; the config
+        // reference carries its snapshot token.
+        let config_token =
+            file_snapshot_token(Some(b"level = 3\n")).unwrap();
         let carried_env = ElevationEnv {
             config: Some("C:\\work\\rustrar.toml".into()),
+            config_snapshot: Some(config_token.clone()),
             vault: Some("C:\\work\\passwords.vault".into()),
             ..ElevationEnv::default()
         };
@@ -43809,6 +44723,12 @@ mod tests {
             &carried_env,
         )
         .unwrap();
+        assert_eq!(
+            params[1],
+            format!(
+                "{ENV_CONFIG_ARG_PREFIX}{config_token}|C:\\work\\rustrar.toml"
+            )
+        );
         let mut roundtrip = params.clone();
         let (_, stripped_env) =
             strip_elevation_prefix(&mut roundtrip).unwrap();
@@ -43830,6 +44750,7 @@ mod tests {
             env::remove_var("RUSTAR_VAULT");
             let resolved = elevation_env();
             assert!(resolved.config.is_some());
+            assert!(resolved.config_snapshot.is_some());
             assert!(resolved.vault.is_some());
             assert!(!resolved.location_uncarryable);
             // A non-UTF-8 config path is still the chosen
