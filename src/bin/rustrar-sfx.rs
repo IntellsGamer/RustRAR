@@ -270,7 +270,10 @@ fn var_is_secret(name: &str) -> bool {
     if normalized.starts_with("RUSTAR")
         || normalized.starts_with("RARINI")
         || [
-            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "APIKEY",
+            "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
+            "SECRET", "TOKEN", "APIKEY", "MASTERKEY",
+            "ENCRYPTIONKEY", "KEYSTORE", "KEYFILE", "KEYPAIR",
+            "MNEMONIC", "SEEDPHRASE",
             "PRIVATEKEY", "CREDENTIAL", "AUTHKEY", "ACCESSKEY",
             "SESSION", "COOKIE", "BEARER", "CERTIFICATE",
             "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
@@ -881,6 +884,15 @@ fn safe_join(dest: &Path, name: &str) -> Option<PathBuf> {
     // file than the entry names. The creator never picks
     // this stub for such names, but a payload appended to
     // it by hand must not extract them either.
+    // Backslash traversal refuses on every platform,
+    // even where the separator is a literal character:
+    // the same payload must not extract differently
+    // depending on which stub runs it.
+    if name.starts_with('\\')
+        || name.split('\\').any(|part| part == "..")
+    {
+        return None;
+    }
     let mut out = dest.to_path_buf();
     let mut any = false;
     for part in Path::new(name).components() {
@@ -900,14 +912,16 @@ fn safe_join(dest: &Path, name: &str) -> Option<PathBuf> {
                     .unwrap_or("")
                     .trim()
                     .trim_end_matches(['.', ' '])
-                    .to_ascii_uppercase();
+                    .to_uppercase();
                 if matches!(
                     stem.as_str(),
                     "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
                         | "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
                         | "COM6" | "COM7" | "COM8" | "COM9" | "LPT0" | "LPT1"
                         | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7"
-                        | "LPT8" | "LPT9"
+                        | "LPT8" | "LPT9" | "COM\u{00b9}" | "COM\u{00b2}"
+                        | "COM\u{00b3}" | "LPT\u{00b9}" | "LPT\u{00b2}"
+                        | "LPT\u{00b3}"
                 ) {
                     return None;
                 }
@@ -2443,6 +2457,9 @@ mod tests {
         for name in [
             "PASS_WORD_X", "DB_PASS_X", "SSH_KEY_X",
             "DATABASE_URL_X", "EXAMPLE_ALIAS_X",
+            "EXAMPLE_PASSPHRASE_X", "EXAMPLE_PASSCODE_X",
+            "EXAMPLE_MASTERKEY_X", "EXAMPLE_KEYSTORE_X",
+            "EXAMPLE_MNEMONIC_X",
         ] {
             env::set_var(name, "hunter2");
             assert_eq!(
@@ -2681,6 +2698,10 @@ mod tests {
         assert_eq!(safe_join(dest, "nul.txt"), None);
         assert_eq!(safe_join(dest, "a./b.txt"), None);
         assert_eq!(safe_join(dest, "a /b.txt"), None);
+        assert_eq!(safe_join(dest, "COM\u{00b9}.txt"), None);
+        assert_eq!(safe_join(dest, "lpt\u{00b3}"), None);
+        assert_eq!(safe_join(dest, "..\\evil"), None);
+        assert_eq!(safe_join(dest, "a\\..\\evil"), None);
         assert_eq!(safe_join(dest, ""), None);
         assert!(safe_join(dest, "console.txt").is_some());
     }

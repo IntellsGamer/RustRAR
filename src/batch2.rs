@@ -136,6 +136,8 @@ fn bundle_unescape(v: &str) -> String {
 
 pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut seen_sections: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut sec = "core".to_string();
     for (i, line) in text.lines().enumerate() {
         // Only the line ending is framing: a value's leading
@@ -158,6 +160,18 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
                 .to_ascii_lowercase();
             if sec.is_empty() {
                 return Err(format!("settings bundle line {}: empty section name", i + 1));
+            }
+            // A repeated bundle section would merge two
+            // blocks into one, with the later keys
+            // silently winning; the encoder never writes
+            // one, so a bundle carrying one is not exact.
+            // The core section is settings grammar, where
+            // a repeated header simply continues it.
+            if sec != "core" && !seen_sections.insert(sec.clone()) {
+                return Err(format!(
+                    "settings bundle line {}: duplicate section [{sec}]",
+                    i + 1
+                ));
             }
             out.entry(sec.clone()).or_default();
             continue;
@@ -183,9 +197,18 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
         if key.is_empty() {
             return Err(format!("settings bundle line {}: empty key", i + 1));
         }
-        out.entry(sec.clone())
-            .or_default()
-            .insert(key, bundle_unescape(&line[at + 1..]));
+        // A repeated bundle key would silently keep
+        // only the later value; the encoder never
+        // writes one. Core keys keep settings grammar,
+        // where the later value wins.
+        let section = out.entry(sec.clone()).or_default();
+        if sec != "core" && section.contains_key(&key) {
+            return Err(format!(
+                "settings bundle line {}: duplicate key {key:?}",
+                i + 1
+            ));
+        }
+        section.insert(key, bundle_unescape(&line[at + 1..]));
     }
     if out.is_empty() { return Err("settings bundle is empty".into()); }
     Ok(out)
@@ -546,6 +569,14 @@ mod tests {
         assert!(bundle_decode("[extra\nk=v\n").is_err());
         assert!(bundle_decode("[]\nk=v\n").is_err());
         assert!(bundle_decode("[extra]\n=v\n").is_err());
+        // A repeated bundle section or key is not exact:
+        // merging would silently keep only later values.
+        // Core settings keep last-wins grammar.
+        assert!(bundle_decode("[extra]\nk=v\n[EXTRA]\nj=w\n").is_err());
+        assert!(bundle_decode("[extra]\nk=v\nk=w\n").is_err());
+        assert!(bundle_decode("[favorites]\nfav0=a\nfav0=b\n").is_err());
+        let core = bundle_decode("level=1\nlevel=2\n[extra]\nk=v\n").unwrap();
+        assert_eq!(core["core"]["level"], "2");
         // Favorites: only fav<index> keys, one entry per
         // slot, canonical spelling wins.
         let favs: BTreeMap<String, String> = [

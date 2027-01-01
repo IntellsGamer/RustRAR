@@ -21608,7 +21608,10 @@ fn sfx_var_is_secret(name: &str) -> bool {
     if normalized.starts_with("RUSTAR")
         || normalized.starts_with("RARINI")
         || [
-            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "APIKEY",
+            "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
+            "SECRET", "TOKEN", "APIKEY", "MASTERKEY",
+            "ENCRYPTIONKEY", "KEYSTORE", "KEYFILE", "KEYPAIR",
+            "MNEMONIC", "SEEDPHRASE",
             "PRIVATEKEY", "CREDENTIAL", "AUTHKEY", "ACCESSKEY",
             "SESSION", "COOKIE", "BEARER", "CERTIFICATE",
             "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
@@ -22944,11 +22947,27 @@ fn small_sfx_stub_eligible(format: Format, payload: Option<&Path>) -> bool {
     };
     records.len() < 0xFFFF
         && records.iter().all(|r| {
+            // Every component must pass the same check
+            // the small stub extracts by, or the creator
+            // picks a stub that then refuses its own
+            // payload (reserved names, illegal
+            // characters, trailing dots and spaces).
             let safe_name = !r.name.starts_with(['/', '\\'])
                 && !r.name.contains(':')
-                && r.name
-                    .split(['/', '\\'])
-                    .all(|part| part != ".." && !part.is_empty() || r.name.ends_with('/'));
+                && r.name.split(['/', '\\']).all(|part| {
+                    (part.is_empty() && r.name.ends_with('/'))
+                        || (part != ".."
+                            && part != "."
+                            && !part.is_empty()
+                            && !part.chars().any(|c| {
+                                matches!(
+                                    c,
+                                    '<' | '>' | '"' | '|' | '?' | '*'
+                                ) || c.is_control()
+                            })
+                            && !part.ends_with(['.', ' '])
+                            && !is_reserved_device_name(part))
+                });
             matches!(r.method, 0 | 8)
                 && r.flags & 0x2041 == 0
                 && r.comp < 0xFFFF_FFFF
@@ -26161,7 +26180,12 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         extract(path, tmp.clone(), true)?;
         let mut files: Vec<PathBuf> = Vec::new();
-        fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+        let mut special = 0usize;
+        fn walk(
+            dir: &Path,
+            out: &mut Vec<PathBuf>,
+            special: &mut usize,
+        ) -> io::Result<()> {
             for e in fs::read_dir(dir)? {
                 let e = e?;
                 let ft = e.file_type()?;
@@ -26169,14 +26193,24 @@ pub fn scan_archive(path: &Path) -> io::Result<()> {
                     // Never scan through a planted/extracted symlink.
                     eprintln!("warning: scan skips symlink {}", e.path().display());
                 } else if ft.is_dir() {
-                    walk(&e.path(), out)?;
+                    walk(&e.path(), out, special)?;
                 } else if ft.is_file() {
                     out.push(e.path());
+                } else {
+                    // A fifo, device, or socket entry has
+                    // no scannable contents; reporting the
+                    // archive clean would skip it silently.
+                    *special += 1;
                 }
             }
             Ok(())
         }
-        walk(&tmp, &mut files)?;
+        walk(&tmp, &mut files, &mut special)?;
+        if special > 0 {
+            return Err(bad(&format!(
+                "scan cannot examine {special} special file(s) in the archive; refusing to report it clean"
+            )));
+        }
         files.sort();
         if files.is_empty() {
             return Err(bad("nothing extracted to scan"));
@@ -28197,6 +28231,90 @@ fn tar_trailing_len(path: &Path, file_len: u64) -> Option<u64> {
 /// appended bytes silently, so it refuses on Some(n > 0);
 /// listing, testing and extracting warn and proceed with
 /// the archive that is there.
+/// Bytes after a ZIP end record that does not sit at the
+/// effective end. The end-record parser requires the
+/// record at the end, so appended junk makes it fail
+/// outright; without this measure the appended-data guard
+/// saw no verdict and a rewrite dropped the tail. The
+/// latest candidate whose directory bounds and signature
+/// agree is the archive's end; anything past its comment
+/// is appended data, however large.
+fn zip_appended_tail_len(path: &Path, effective: u64) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut candidates: Vec<u64> = Vec::new();
+    let mut base: u64 = 0;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 1024 * 1024];
+    while base < effective {
+        let want = ((effective - base) as usize).min(chunk.len());
+        let n = file.read(&mut chunk[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        let mut data = tail.clone();
+        data.extend_from_slice(&chunk[..n]);
+        let data_base = base - tail.len() as u64;
+        for i in 0..data.len().saturating_sub(3) {
+            if &data[i..i + 4] == b"PK\x05\x06" {
+                candidates.push(data_base + i as u64);
+                if candidates.len() > 64 {
+                    candidates.remove(0);
+                }
+            }
+        }
+        let keep = 3.min(data.len());
+        tail = data[data.len() - keep..].to_vec();
+        base += n as u64;
+    }
+    for pos in candidates.iter().rev() {
+        let mut rec = [0u8; 22];
+        if read_exact_at(&mut file, *pos, &mut rec).is_err() {
+            continue;
+        }
+        let comment_len = u16le(&rec, 20) as u64;
+        let end = pos + 22 + comment_len;
+        if end >= effective
+            || u16le(&rec, 4) != 0
+            || u16le(&rec, 6) != 0
+            || rec[8..10] != rec[10..12]
+        {
+            continue;
+        }
+        let total = u16le(&rec, 10);
+        let cd_size = u32le(&rec, 12) as u64;
+        let cd_off = u32le(&rec, 16) as u64;
+        let sentinel = total == 0xFFFF
+            || cd_size == 0xFFFF_FFFF
+            || cd_off == 0xFFFF_FFFF;
+        let mut locator = [0u8; 4];
+        let has_locator = *pos >= 20
+            && read_exact_at(&mut file, pos - 20, &mut locator).is_ok()
+            && &locator == b"PK\x06\x07";
+        if sentinel {
+            if has_locator {
+                return Some(effective - end);
+            }
+            continue;
+        }
+        let Some(offset) = pos.checked_sub(cd_off + cd_size) else {
+            continue;
+        };
+        if total == 0 {
+            if cd_size == 0 {
+                return Some(effective - end);
+            }
+            continue;
+        }
+        let mut sig = [0u8; 4];
+        if read_exact_at(&mut file, offset + cd_off, &mut sig).is_ok()
+            && &sig == b"PK\x01\x02"
+        {
+            return Some(effective - end);
+        }
+    }
+    None
+}
+
 fn trailing_data_len(path: &Path) -> Option<u64> {
     let file_len = fs::metadata(path).ok()?.len();
     if file_len == 0 {
@@ -28208,11 +28326,14 @@ fn trailing_data_len(path: &Path) -> Option<u64> {
             // The end record must sit at the effective end;
             // a nonzero offset is an SFX or a concatenation
             // the SFX guard already refuses to modify.
-            let eocd = parse_zip_eocd(path)?;
-            if eocd.offset > 0 {
-                return None;
+            // Junk after the end record makes the parser
+            // fail instead: measure the tail past the last
+            // valid end record so the guard still refuses.
+            match parse_zip_eocd(path) {
+                Some(eocd) if eocd.offset > 0 => None,
+                Some(_) => Some(0),
+                None => zip_appended_tail_len(path, effective),
             }
-            Some(0)
         }
         Format::Rar => {
             if rar_offset(path)? > 0 {
@@ -29115,6 +29236,214 @@ fn damaged_executable(head: &[u8]) -> bool {
     false
 }
 
+/// A container or disk-image signature at the start of
+/// `rest`, judged structurally where the magic alone is
+/// short enough to occur by chance. These containers can
+/// carry a stored ZIP/RAR entry that looks like an SFX
+/// payload; stripping or rebuilding over the container
+/// would drop every other entry in it.
+fn container_signature(rest: &[u8]) -> Option<&'static str> {
+    // WIM: magic, then the fixed 208-byte header size.
+    if rest.len() >= 16
+        && rest.starts_with(b"MSWIM\0\0\0")
+        && u32le(rest, 8) >= 208
+        && u32le(rest, 12) >= 1
+    {
+        return Some("WIM");
+    }
+    // OLE compound file (MSI and other structured
+    // storage): magic, byte order, sector shifts.
+    if rest.len() >= 32
+        && rest.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+        && rest[28..30] == [0xfe, 0xff]
+        && matches!(u16le(rest, 30), 9 | 12)
+    {
+        return Some("OLE compound file");
+    }
+    // cpio new ASCII: the 110-byte header is all hex.
+    if rest.len() >= 110
+        && (rest.starts_with(b"070701") || rest.starts_with(b"070702"))
+        && rest[6..110].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        return Some("cpio");
+    }
+    // ar: global magic plus a member header ending in
+    // the backtick-newline terminator at a fixed offset.
+    if rest.len() >= 68
+        && rest.starts_with(b"!<arch>\n")
+        && &rest[66..68] == b"`\n"
+    {
+        return Some("ar");
+    }
+    // SquashFS: magic, a power-of-two block size whose
+    // log2 agrees, and the 4.0 format version.
+    if rest.len() >= 32 && rest.starts_with(b"hsqs") {
+        let block_size = u32le(rest, 12);
+        let block_log = u16le(rest, 22) as u32;
+        if block_size.is_power_of_two()
+            && (4096..=1024 * 1024).contains(&block_size)
+            && block_size.trailing_zeros() == block_log
+            && u16le(rest, 28) == 4
+            && u16le(rest, 30) == 0
+        {
+            return Some("SquashFS");
+        }
+    }
+    // LZ4 frame: magic plus a frame descriptor whose
+    // version and reserved bits are the only legal form.
+    if rest.len() >= 7
+        && rest.starts_with(&[0x04, 0x22, 0x4d, 0x18])
+        && rest[4] & 0xc0 == 0x40
+        && rest[4] & 0x02 == 0
+        && rest[5] & 0x8f == 0
+        && (rest[5] >> 4) <= 7
+    {
+        return Some("lz4");
+    }
+    // ACE: the signature sits seven bytes into the
+    // header, behind its CRC and size fields.
+    if rest.len() >= 14 && &rest[7..14] == b"**ACE**" {
+        return Some("ACE");
+    }
+    // RPM: magic, format major, package type.
+    if rest.len() >= 8
+        && rest.starts_with(&[0xed, 0xab, 0xee, 0xdb])
+        && matches!(rest[4], 3 | 4)
+        && matches!(rest[5], 0 | 1)
+    {
+        return Some("RPM");
+    }
+    // XAR: magic, header size, format version.
+    if rest.len() >= 28
+        && rest.starts_with(b"xar!")
+        && u16::from_be_bytes([rest[4], rest[5]]) >= 28
+        && u16::from_be_bytes([rest[6], rest[7]]) == 1
+    {
+        return Some("XAR");
+    }
+    // QCOW2: magic, format version, cluster size bits.
+    if rest.len() >= 24
+        && rest.starts_with(b"QFI\xfb")
+        && matches!(u32::from_be_bytes(rest[4..8].try_into().unwrap()), 2 | 3)
+        && (9..=21)
+            .contains(&u32::from_be_bytes(rest[20..24].try_into().unwrap()))
+    {
+        return Some("QCOW2 image");
+    }
+    // VMDK sparse extent: magic and format version.
+    if rest.len() >= 8
+        && rest.starts_with(b"KDMV")
+        && (1..=3).contains(&u32le(rest, 4))
+    {
+        return Some("VMDK image");
+    }
+    None
+}
+
+/// A disk-image structure that only proves itself at a
+/// fixed offset: filesystem boot sectors and superblocks
+/// at the start, VHD and DMG trailers at the end. A
+/// payload stored inside such an image is not an SFX
+/// payload, and the image is not a prefix to strip.
+fn disk_image_signature(path: &Path) -> Option<&'static str> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut head = [0u8; 512];
+    let got = file.read(&mut head).ok()?;
+    let head = &head[..got];
+    if head.len() >= 512 && head[510..512] == [0x55, 0xaa] {
+        if &head[3..11] == b"NTFS    " {
+            return Some("NTFS image");
+        }
+        if &head[3..11] == b"EXFAT   " {
+            return Some("exFAT image");
+        }
+        if &head[54..62] == b"FAT12   "
+            || &head[54..62] == b"FAT16   "
+            || &head[82..90] == b"FAT32   "
+        {
+            return Some("FAT image");
+        }
+    }
+    // ext2/3/4 superblock magic at byte 1080, with a
+    // nonzero inode count beside it.
+    let mut ext = [0u8; 8];
+    if read_exact_at(&mut file, 1024, &mut ext).is_ok()
+        && u32le(&ext, 0) > 0
+        && read_exact_at(&mut file, 1080, &mut ext[..2]).is_ok()
+        && ext[..2] == [0x53, 0xef]
+    {
+        return Some("ext filesystem image");
+    }
+    // HFS+/HFSX volume header at byte 1024: signature,
+    // format version, and a power-of-two block size.
+    let mut hfs = [0u8; 48];
+    if read_exact_at(&mut file, 1024, &mut hfs).is_ok()
+        && matches!(&hfs[..2], b"H+" | b"HX")
+        && matches!(u16::from_be_bytes([hfs[2], hfs[3]]), 4 | 5)
+        && u32::from_be_bytes(hfs[40..44].try_into().unwrap())
+            .is_power_of_two()
+        && u32::from_be_bytes(hfs[40..44].try_into().unwrap()) >= 512
+        && u32::from_be_bytes(hfs[44..48].try_into().unwrap()) > 0
+    {
+        return Some("HFS image");
+    }
+    // APFS container superblock magic at byte 32, with
+    // its block size beside it.
+    let mut apfs = [0u8; 8];
+    if read_exact_at(&mut file, 32, &mut apfs).is_ok()
+        && &apfs[..4] == b"NXSB"
+        && u32le(&apfs, 4).is_power_of_two()
+        && (4096..=65536).contains(&u32le(&apfs, 4))
+    {
+        return Some("APFS image");
+    }
+    // UDF volume recognition sequence at sector 16.
+    let mut udf = [0u8; 7];
+    if read_exact_at(&mut file, 32768, &mut udf).is_ok()
+        && matches!(&udf[1..6], b"NSR02" | b"NSR03" | b"BEA01")
+        && udf[6] == 1
+    {
+        return Some("ISO/UDF");
+    }
+    if file_len >= 512 {
+        let mut trailer = [0u8; 512];
+        if read_exact_at(&mut file, file_len - 512, &mut trailer).is_ok() {
+            // VHD footer: the cookie plus the ones-
+            // complement checksum over the whole footer.
+            if &trailer[..8] == b"conectix" {
+                let stored = u32::from_be_bytes(
+                    trailer[64..68].try_into().unwrap(),
+                );
+                let sum: u32 = trailer
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        if (64..68).contains(&i) {
+                            0
+                        } else {
+                            *b as u32
+                        }
+                    })
+                    .sum();
+                if stored == !sum {
+                    return Some("VHD image");
+                }
+            }
+            // DMG trailer: koly magic, version, and the
+            // fixed 512-byte header size.
+            if &trailer[..4] == b"koly"
+                && u32::from_be_bytes(trailer[4..8].try_into().unwrap()) == 4
+                && u32::from_be_bytes(trailer[8..12].try_into().unwrap())
+                    == 512
+            {
+                return Some("DMG image");
+            }
+        }
+    }
+    None
+}
+
 /// An archive signature embedded anywhere in the file, for
 /// a payload hiding behind a prefix detection cannot see
 /// past: garbage, an executable stub, or another format's
@@ -29176,8 +29505,12 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             if rest.starts_with(b"PK\x03\x04")
                 || rest.starts_with(b"PK\x05\x06")
                 || rest.starts_with(b"PK\x07\x08")
+                || rest.starts_with(b"PK\x01\x02")
             {
                 return Some("ZIP");
+            }
+            if let Some(label) = container_signature(rest) {
+                return Some(label);
             }
             if rest.len() >= 3 && rest[0] == 0x1f && rest[1] == 0x8b && rest[2] == 8 {
                 return Some("gzip");
@@ -29243,6 +29576,9 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             i += 1;
         }
         None
+    }
+    if let Some(label) = disk_image_signature(path) {
+        return Some(label);
     }
     let mut file = File::open(path).ok()?;
     let mut tail: Vec<u8> = Vec::new();
@@ -37084,6 +37420,9 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 return Some("ISO/UDF");
             }
         }
+        if let Some(label) = disk_image_signature(path) {
+            return Some(label);
+        }
     }
     fn stream_layer_at(
         path: &Path,
@@ -37255,6 +37594,9 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 {
                     return Some("ARJ");
                 }
+            }
+            if let Some(label) = container_signature(rest) {
+                return Some(label);
             }
             if rest.len() >= 7
                 && rest[2] == b'-'
@@ -37707,6 +38049,12 @@ fn crc32_file(path: &Path) -> io::Result<(u32, u64)> {
 fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 32], [u8; 12]) {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
+    // The count byte comes from an untrusted header on
+    // some paths: past the decoder's own limit the shift
+    // below would overflow and the iteration count would
+    // hang the process. Clamping derives the wrong keys,
+    // so the password check fails closed instead.
+    let kdf = kdf.min(24);
     let pw = password.as_bytes();
     let mut msg = salt.to_vec();
     msg.extend_from_slice(&1u32.to_be_bytes());
@@ -50293,6 +50641,207 @@ mod tests {
         env::remove_var("RUSTAR_WORKDIR");
         assert!(refused.is_err(), "unvalidatable prefix layer");
         assert_eq!(fs::read(&layered_exe).unwrap(), layered_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_image_zip_tail_var_stub_variants() {
+        let dir = unique_temp_dir("rustrar-gate-variants").unwrap();
+        let src = dir.join("a.txt");
+        fs::write(&src, b"hello").unwrap();
+        let inputs = vec![src.to_string_lossy().into_owned()];
+        let plain = dir.join("plain.zip");
+        create_archive(&plain, &inputs).unwrap();
+        let zip_bytes = fs::read(&plain).unwrap();
+
+        // Junk after the ZIP end record is appended data
+        // even though the end-record parser cannot run:
+        // -af add, delete, and rename all refuse and the
+        // file stays byte-identical, at any tail size.
+        for tail_len in [8usize, 200_000] {
+            let mut bytes = zip_bytes.clone();
+            bytes.extend(std::iter::repeat(b'j').take(tail_len));
+            let tailed = dir.join(format!("tailed-{tail_len}.zip"));
+            fs::write(&tailed, &bytes).unwrap();
+            assert_eq!(
+                trailing_data_len(&tailed),
+                Some(tail_len as u64),
+                "tail {tail_len}"
+            );
+            env::set_var("RUSTAR_AF", "rar");
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let add = create_archive_inner(&tailed, &inputs);
+            env::remove_var("RUSTAR_CLI_ADD");
+            env::remove_var("RUSTAR_AF");
+            assert!(add.is_err(), "-af add tail {tail_len}");
+            assert!(delete_entries(&tailed, &["a.txt".into()]).is_err());
+            assert!(rename_entry(&tailed, "a.txt", "b.txt").is_err());
+            assert_eq!(fs::read(&tailed).unwrap(), bytes);
+        }
+        // A comment-bearing end record with junk after it
+        // measures from the comment end, not the record.
+        let commented = dir.join("commented.zip");
+        fs::copy(&plain, &commented).unwrap();
+        set_zip_comment(&commented, "note").unwrap();
+        let mut bytes = fs::read(&commented).unwrap();
+        bytes.extend_from_slice(b"tailtail");
+        fs::write(&commented, &bytes).unwrap();
+        assert_eq!(trailing_data_len(&commented), Some(8));
+
+        // Container and disk-image layers before a payload
+        // refuse s- instead of being stripped with the
+        // prefix, and refuse add under an archive name
+        // instead of being rebuilt over.
+        let mut wim = b"MSWIM\0\0\0".to_vec();
+        wim.extend_from_slice(&208u32.to_le_bytes());
+        wim.extend_from_slice(&1u32.to_le_bytes());
+        wim.resize(208, 0);
+        let mut ole = vec![0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+        ole.resize(512, 0);
+        ole[28] = 0xfe;
+        ole[29] = 0xff;
+        ole[30] = 9;
+        let mut cpio = b"070701".to_vec();
+        cpio.extend(std::iter::repeat(b'0').take(104));
+        let mut ar = b"!<arch>\n".to_vec();
+        ar.resize(66, b' ');
+        ar.extend_from_slice(b"`\n");
+        let mut squash = vec![0u8; 96];
+        squash[..4].copy_from_slice(b"hsqs");
+        squash[12..16].copy_from_slice(&131072u32.to_le_bytes());
+        squash[22..24].copy_from_slice(&17u16.to_le_bytes());
+        squash[28..30].copy_from_slice(&4u16.to_le_bytes());
+        let mut fat = vec![0u8; 512];
+        fat[54..62].copy_from_slice(b"FAT16   ");
+        fat[510] = 0x55;
+        fat[511] = 0xaa;
+        let mut ext = vec![0u8; 2048];
+        ext[1024..1028].copy_from_slice(&1024u32.to_le_bytes());
+        ext[1080] = 0x53;
+        ext[1081] = 0xef;
+        for (label, mut prefix) in [
+            ("wim", wim),
+            ("ole", ole),
+            ("cpio", cpio),
+            ("ar", ar),
+            ("squash", squash),
+            ("fat", fat),
+            ("ext", ext),
+        ] {
+            let exe = dir.join(format!("{label}.exe"));
+            let mut bytes = prefix.clone();
+            bytes.extend_from_slice(&zip_bytes);
+            fs::write(&exe, &bytes).unwrap();
+            assert!(
+                prefix_archive_layer(&exe, prefix.len() as u64).is_some(),
+                "{label} layer"
+            );
+            assert!(convert_from_sfx(&exe).is_err(), "{label} s-");
+            assert_eq!(fs::read(&exe).unwrap(), bytes, "{label} kept");
+            // The container alone under a ZIP name is not
+            // a garbage placeholder an add may replace.
+            prefix.extend_from_slice(b"payload");
+            let named = dir.join(format!("{label}.zip"));
+            fs::write(&named, &prefix).unwrap();
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let add = create_archive_inner(&named, &inputs);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(add.is_err(), "{label} add");
+            assert_eq!(fs::read(&named).unwrap(), prefix, "{label} add kept");
+        }
+        // A VHD footer at the end of the file is an image
+        // claim even with a payload stored before it.
+        let mut vhd = zip_bytes.clone();
+        let mut footer = vec![0u8; 512];
+        footer[..8].copy_from_slice(b"conectix");
+        let sum: u32 = footer.iter().map(|b| *b as u32).sum();
+        footer[64..68].copy_from_slice(&(!sum).to_be_bytes());
+        vhd.extend_from_slice(&footer);
+        let vhd_path = dir.join("disk.zip");
+        fs::write(&vhd_path, &vhd).unwrap();
+        assert_eq!(disk_image_signature(&vhd_path), Some("VHD image"));
+
+        // Secret-looking variable spellings stay literal.
+        for name in [
+            "EXAMPLE_PASSPHRASE_X",
+            "EXAMPLE_PASSCODE_X",
+            "EXAMPLE_MASTERKEY_X",
+            "EXAMPLE_KEYSTORE_X",
+            "EXAMPLE_MNEMONIC_X",
+        ] {
+            env::set_var(name, "held-value");
+            assert_eq!(
+                expand_sfx_vars(&format!("%{name}%")),
+                format!("%{name}%"),
+                "{name}"
+            );
+            env::remove_var(name);
+        }
+
+        // An untrusted KDF count byte cannot overflow or
+        // hang key derivation; it derives wrong keys and
+        // the password check fails closed.
+        let salt = [7u8; 16];
+        assert_eq!(
+            rar5_keys("pw", &salt, 255),
+            rar5_keys("pw", &salt, 24)
+        );
+
+        // The small stub is not chosen for names its own
+        // extraction refuses.
+        let reserved = dir.join("reserved.zip");
+        let name = "COM\u{00b9}.txt".as_bytes();
+        let data = b"x";
+        let crc = crc32(data);
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x800u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0x21u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(data);
+        let cd_at = zip.len() as u32;
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x800u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0x21u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(name);
+        let cd_size = zip.len() as u32 - cd_at;
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_at.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(&reserved, &zip).unwrap();
+        assert!(!small_sfx_stub_eligible(
+            Format::Zip,
+            Some(&reserved)
+        ));
+        assert!(small_sfx_stub_eligible(Format::Zip, Some(&plain)));
 
         let _ = fs::remove_dir_all(&dir);
     }
