@@ -4121,11 +4121,25 @@ fn iso_parse(path: &Path) -> io::Result<Vec<Parsed>> {
         let root_extent = u32le(&root[2..6]) as u64;
         let root_size = u32le(&root[10..14]) as u64;
         match desc[0] {
-            1 => primary = Some((block_size, root_extent, root_size)),
+            1 => {
+                if primary.is_some() {
+                    return Err(corrupt(
+                        Kind::Iso,
+                        "duplicate primary volume descriptor",
+                    ));
+                }
+                primary = Some((block_size, root_extent, root_size))
+            }
             2 => {
                 // Joliet escape sequences %/@, %/C, %/E.
                 let esc = &desc[88..120];
                 if esc.windows(3).any(|w| w == b"%/@" || w == b"%/C" || w == b"%/E") {
+                    if joliet.is_some() {
+                        return Err(corrupt(
+                            Kind::Iso,
+                            "duplicate Joliet volume descriptor",
+                        ));
+                    }
                     joliet = Some((block_size, root_extent, root_size));
                 }
             }
@@ -4249,7 +4263,7 @@ fn iso_walk(
                 link_target = rr_link;
             }
         }
-        if name.is_empty() || name.contains('/') {
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
             return Err(corrupt(Kind::Iso, "invalid entry name"));
         }
         let full = if dir.path.is_empty() {
@@ -4271,34 +4285,47 @@ fn iso_walk(
             base - (d[6] as i8 as i64) * 900
         };
         if is_dir {
+            if continuing.is_some() || multi {
+                return Err(corrupt(
+                    Kind::Iso,
+                    "multi-extent file is not continued",
+                ));
+            }
             let mut info = LegacyEntry::file(full.clone(), 0);
             info.is_dir = true;
             info.mtime = mtime;
             info.mode = mode;
             entries.push(Parsed { info, data: DataRef::Iso { extents: Vec::new() } });
             subdirs.push(IsoDir { extent, size, path: full });
-            continuing = None;
         } else if let Some((prev_name, idx)) = &continuing {
-            if *prev_name == full {
-                // Next extent of the same multi-extent file.
-                let more = iso_extents(extent, size, block_size, interleave, file_len)?;
-                entries[*idx].info.size += size;
-                if let DataRef::Iso { extents } = &mut entries[*idx].data {
-                    extents.extend(more);
-                }
-                if !multi {
-                    continuing = None;
-                }
-                continue;
+            if *prev_name != full {
+                return Err(corrupt(
+                    Kind::Iso,
+                    "multi-extent file is not continued",
+                ));
             }
-            continuing = None;
-            iso_push_file(entries, full, size, extent, block_size, file_len, mtime, mode, link_target, multi, interleave, &mut continuing)?;
+            // Next extent of the same multi-extent file.
+            let more = iso_extents(extent, size, block_size, interleave, file_len)?;
+            entries[*idx].info.size += size;
+            if let DataRef::Iso { extents } = &mut entries[*idx].data {
+                extents.extend(more);
+            }
+            if !multi {
+                continuing = None;
+            }
+            continue;
         } else {
             iso_push_file(entries, full, size, extent, block_size, file_len, mtime, mode, link_target, multi, interleave, &mut continuing)?;
         }
         if entries.len() > 1_000_000 {
             return Err(corrupt(Kind::Iso, "too many entries"));
         }
+    }
+    if continuing.is_some() {
+        return Err(corrupt(
+            Kind::Iso,
+            "multi-extent file is not continued",
+        ));
     }
     for sub in subdirs {
         iso_walk(file, file_len, block_size, joliet, sub, depth + 1, visited, entries)?;
@@ -4601,6 +4628,10 @@ fn udf_file_entry(
     let mode = {
         let kind_bits = match file_type {
             4 => 0o040000,
+            6 => 0o060000,
+            7 => 0o020000,
+            9 => 0o010000,
+            10 => 0o140000,
             12 => 0o120000,
             _ => 0o100000,
         };
@@ -4626,8 +4657,13 @@ fn udf_file_entry(
     };
     if ad_type == 3 {
         // Inline data in the allocation descriptor area.
-        let take = (size as usize).min(ads.len());
-        entry.inline = Some(ads[..take].to_vec());
+        if size > ads.len() as u64 {
+            return Err(corrupt(
+                Kind::Udf,
+                "inline data past end of file entry",
+            ));
+        }
+        entry.inline = Some(ads[..size as usize].to_vec());
         return Ok(entry);
     }
     let ad_size = match ad_type {
@@ -4674,6 +4710,16 @@ fn udf_file_entry(
             entry.extents.push((u64::MAX, take));
         }
         remaining -= take;
+    }
+    // The descriptors must account for the whole file:
+    // a short chain would list at full size and extract
+    // truncated, or convert a subset as the whole entry.
+    let accounted: u64 = entry.extents.iter().map(|(_, len)| *len).sum();
+    if accounted < size {
+        return Err(corrupt(
+            Kind::Udf,
+            "allocation descriptors do not cover the file size",
+        ));
     }
     Ok(entry)
 }
@@ -4903,7 +4949,17 @@ fn udf_walk(
     while pos + 38 <= data.len() {
         let fid = &data[pos..];
         if udf_tag(fid) != 257 {
-            break;
+            // Trailing zero padding ends a directory; any
+            // other descriptor where a file identifier
+            // belongs is damage, and stopping there would
+            // silently drop every entry after it.
+            if fid.iter().all(|b| *b == 0) {
+                break;
+            }
+            return Err(corrupt(
+                Kind::Udf,
+                "expected file identifier in directory",
+            ));
         }
         let characteristics = fid[18];
         let name_len = fid[19] as usize;
@@ -4923,8 +4979,8 @@ fn udf_walk(
             continue; // deleted
         }
         let name = udf_decode_name(raw_name);
-        if name.is_empty() || name.contains('/') {
-            continue;
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            return Err(corrupt(Kind::Udf, "invalid entry name"));
         }
         let full = if dir_path.is_empty() {
             name.clone()
@@ -7281,5 +7337,73 @@ mod tests {
             assert_eq!(copy_bytes(&path, Kind::Udf, 3).unwrap(), b"inner udf data");
             assert_eq!(test_all(&path, Kind::Udf).unwrap(), 3);
         }
+    }
+
+    #[test]
+    fn forged_iso_udf_images_refuse() {
+        // A multi-extent ISO file whose continuation record
+        // names a different file is truncated, not two
+        // entries; a second primary descriptor cannot
+        // silently replace the first tree.
+        let root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+            iso_record(b"MULTI.BIN;1", 22, 3, 128, &[]),
+            iso_record(b"OTHER.BIN;1", 23, 4, 0, &[]),
+        ]);
+        let image = iso_image(&[
+            (16, iso_descriptor(1, 20, false)),
+            (17, iso_descriptor(255, 0, false)),
+            (20, root),
+            (22, b"abc".to_vec()),
+            (23, b"defg".to_vec()),
+        ]);
+        let path = temp_file("multi.iso", &image);
+        assert!(list(&path, Kind::Iso).is_err());
+        let image = iso_image(&[
+            (16, iso_descriptor(1, 20, false)),
+            (17, iso_descriptor(1, 20, false)),
+            (18, iso_descriptor(255, 0, false)),
+            (20, dir_sector(&[
+                iso_record(&[0], 20, 2048, 2, &[]),
+                iso_record(&[1], 20, 2048, 2, &[]),
+                iso_record(b"FILE.TXT;1", 22, 5, 0, &[]),
+            ])),
+            (22, b"hello".to_vec()),
+        ]);
+        let path = temp_file("dup.iso", &image);
+        assert!(list(&path, Kind::Iso).is_err());
+
+        // UDF: an invalid entry name, a non-FID descriptor
+        // in a directory, inline data past the entry, and
+        // allocation descriptors short of the file size
+        // all refuse instead of dropping or truncating.
+        let base = udf_image(false);
+        let find = |image: &[u8], needle: &[u8]| {
+            image
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap()
+        };
+        let mut image = base.clone();
+        let at = find(&image, b"file.txt");
+        image[at] = b'/';
+        let path = temp_file("slash.udf", &image);
+        assert!(list(&path, Kind::Udf).is_err());
+        let mut image = base.clone();
+        let at = find(&image, b"file.txt") - 39;
+        image[at..at + 2].copy_from_slice(&999u16.to_le_bytes());
+        let path = temp_file("tag.udf", &image);
+        assert!(list(&path, Kind::Udf).is_err());
+        let mut image = base.clone();
+        image[45 * 2048 + 56..45 * 2048 + 64]
+            .copy_from_slice(&9999u64.to_le_bytes());
+        let path = temp_file("inline.udf", &image);
+        assert!(list(&path, Kind::Udf).is_err());
+        let mut image = base;
+        image[43 * 2048 + 176..43 * 2048 + 180]
+            .copy_from_slice(&2u32.to_le_bytes());
+        let path = temp_file("short.udf", &image);
+        assert!(list(&path, Kind::Udf).is_err());
     }
 }
