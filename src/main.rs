@@ -435,6 +435,7 @@ const ENV_VAULT_ARG_PREFIX: &str = "--rustrar-env-vault=";
 /// to set an unrelated variable in the elevated copy.
 const ENV_OP_ARG_PREFIX: &str = "--rustrar-env-op=";
 const LIST_FILE_ARG_PREFIX: &str = "--rustrar-list-file=";
+const PROFILE_FILE_ARG_PREFIX: &str = "--rustrar-profile-file=";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum IniRef {
@@ -917,6 +918,14 @@ fn strip_elevation_prefix_full(
             let (token, path) = split_snapshot_ref(value);
             prefix.snapshots.push(("list file", token, path.to_string()));
             prefix.snapshot_args.push(first.clone());
+        } else if let Some(value) =
+            first.strip_prefix(PROFILE_FILE_ARG_PREFIX)
+        {
+            let (token, path) = split_snapshot_ref(value);
+            prefix
+                .snapshots
+                .push(("profile file", token, path.to_string()));
+            prefix.snapshot_args.push(first.clone());
         } else if let Some(pair) = first.strip_prefix(ENV_OP_ARG_PREFIX) {
             // `KEY=value` with a key from the operation or
             // settings tables only; anything else is not a
@@ -980,29 +989,50 @@ pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
             // The config reference is part of every real
             // relaunch; a guard without one was not built
             // by the relaunch path and proves nothing about
-            // the config this copy would read.
-            if !prefix
-                .snapshots
-                .iter()
-                .any(|(what, _, _)| *what == "config file")
-            {
-                eprintln!(
-                    "rustrar: elevated relaunch carries no config snapshot; refusing to run with an unapproved configuration, re-run elevated"
-                );
-                std::process::exit(5);
+            // the config this copy would read. Exactly one
+            // config and one vault reference may travel: a
+            // second reference would leave which file this
+            // copy reads ambiguous. The whole set is capped
+            // at the list-expansion budget plus the config,
+            // vault, and profile references, so verification
+            // itself cannot be turned into unbounded work.
+            for (what, label) in [
+                ("config file", "config"),
+                ("password vault", "password vault"),
+            ] {
+                let count = prefix
+                    .snapshots
+                    .iter()
+                    .filter(|(kind, _, _)| *kind == what)
+                    .count();
+                if count != 1 {
+                    eprintln!(
+                        "rustrar: elevated relaunch carries {count} {label} snapshots; refusing to run with an unapproved configuration, re-run elevated"
+                    );
+                    std::process::exit(5);
+                }
             }
-            if !prefix
-                .snapshots
-                .iter()
-                .any(|(what, _, _)| *what == "password vault")
-            {
+            if prefix.snapshots.len() > 10_100 {
                 eprintln!(
-                    "rustrar: elevated relaunch carries no password vault snapshot; refusing to run with an unapproved vault, re-run elevated"
+                    "rustrar: elevated relaunch carries too many file snapshots; refusing to continue, re-run elevated"
                 );
                 std::process::exit(5);
             }
             for (what, token, path) in &prefix.snapshots {
-                let state = match fs::read(path) {
+                // Bounded, regular files only: a swapped-in
+                // huge file, device, or pipe must refuse
+                // here instead of being read without limit
+                // or blocking the elevated copy.
+                let state = match read_capped_path(
+                    Path::new(path),
+                    16 * 1024 * 1024,
+                ) {
+                    Ok(bytes) if bytes.len() > 16 * 1024 * 1024 => {
+                        eprintln!(
+                            "rustrar: {what} {path} is too large in the elevated copy; refusing to continue, re-run elevated"
+                        );
+                        std::process::exit(5);
+                    }
                     Ok(bytes) => Some(bytes),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                     Err(e) => {
@@ -1049,15 +1079,52 @@ fn switch_list_carries_secret(switches: &[String]) -> bool {
     })
 }
 
-/// True when free-form config text carries a password
-/// switch in any spelling a value could hold it: bracketed,
-/// parenthesized, after a path separator, or upper-case.
-/// The snapshot digest of such a file would be a fast
-/// offline verifier for the password, so the check splits
-/// on every character that cannot be part of a switch and
-/// judges the tokens case-insensitively. A plain settings
-/// file (levels, folders, a scan command without a password
-/// switch) stays carryable.
+/// True when a settings key names a credential value, as
+/// opposed to a flag about one. Boolean values are judged
+/// by the caller, so `has_password = true` stays a flag.
+fn secret_bearing_key(key: &str) -> bool {
+    matches!(
+        key,
+        "password"
+            | "passwd"
+            | "passphrase"
+            | "passcode"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "token"
+            | "access_token"
+            | "auth_token"
+            | "private_key"
+            | "credential"
+            | "credentials"
+    ) || [
+        "_password",
+        "_passwd",
+        "_passphrase",
+        "_passcode",
+        "_api_key",
+        "_secret",
+        "_token",
+        "_private_key",
+        "_credential",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+}
+
+/// True when free-form config text carries a secret: a
+/// password switch in any spelling a value could hold it
+/// (bracketed, parenthesized, after a path separator, or
+/// upper-case), a credential assignment under a
+/// secret-bearing key, a long-option credential, a bearer
+/// token, or credentials embedded in a URL. The snapshot
+/// digest of such a file would be a fast offline verifier
+/// for the secret, so the check splits on every character
+/// that cannot be part of a switch and judges the tokens
+/// case-insensitively. A plain settings file (levels,
+/// folders, a scan command without a credential, a
+/// has-password flag) stays carryable.
 fn config_text_carries_secret(text: &str) -> bool {
     let tokens: Vec<String> = text
         .split(|c: char| {
@@ -1072,7 +1139,98 @@ fn config_text_carries_secret(text: &str) -> bool {
         .filter(|token| !token.is_empty())
         .map(|token| token.to_ascii_lowercase())
         .collect();
-    switch_list_carries_secret(&tokens)
+    if switch_list_carries_secret(&tokens) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    // Credentials embedded in a URL authority.
+    for (at, _) in lower.match_indices("://") {
+        let rest = &lower[at + 3..];
+        let authority = rest
+            .split(['/', '?', '#', ' ', '\t', '"', '\''])
+            .next()
+            .unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if let Some((_, password)) = userinfo.split_once(':') {
+                if !password.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    // Bearer tokens in a header-shaped value.
+    for (at, _) in lower.match_indices("bearer ") {
+        let value = lower[at + 7..].trim_start();
+        if value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    // Assignments and long options under secret-bearing
+    // keys. A boolean or empty value is a flag, not a
+    // credential.
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric()
+                || matches!(bytes[i], b'_' | b'-'))
+        {
+            i += 1;
+        }
+        let key = lower[start..i].replace('-', "_");
+        if !secret_bearing_key(&key) {
+            continue;
+        }
+        let long_option = start >= 2 && &lower[start - 2..start] == "--";
+        let mut j = i;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        let assigned = if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+            j += 1;
+            true
+        } else {
+            long_option && j > i
+        };
+        if !assigned {
+            continue;
+        }
+        while j < bytes.len()
+            && matches!(bytes[j], b' ' | b'\t' | b'"' | b'\'')
+        {
+            j += 1;
+        }
+        let value_start = j;
+        while j < bytes.len()
+            && !matches!(
+                bytes[j],
+                b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b';' | b','
+                    | b']' | b'}' | b'#' | b'|'
+            )
+        {
+            j += 1;
+        }
+        let value = &lower[value_start..j];
+        if !value.is_empty()
+            && !matches!(
+                value,
+                "true" | "false" | "1" | "0" | "yes" | "no" | "on"
+                    | "off" | "none" | "null" | "default"
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Silent level of the SFX stub running in this process:
@@ -2023,6 +2181,21 @@ fn effective_sc_list_charset(switches: &[String]) -> Option<char> {
 /// extra byte is how the caller tells at-limit from
 /// over-limit.
 fn read_capped_file(path: &str, limit: usize) -> io::Result<Vec<u8>> {
+    read_capped_path(Path::new(path), limit)
+}
+
+/// As `read_capped_file`, for a path. Only a regular file
+/// is read: a pipe, device, or directory at the name
+/// refuses instead of blocking or streaming without the
+/// bound the caller budgeted for.
+fn read_capped_path(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(bad(&format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     let mut raw = Vec::new();
     File::open(path)?
         .take(limit as u64 + 1)
@@ -2063,6 +2236,7 @@ fn listfile_snapshot_check(
     check_drives: bool,
     depth: usize,
     snapshots: &mut Vec<(String, Vec<u8>)>,
+    entries: &mut usize,
 ) -> Result<(), String> {
     if depth > 8 {
         return Err(format!(
@@ -2125,6 +2299,16 @@ fn listfile_snapshot_check(
             if entry.is_empty() {
                 continue;
             }
+            // Entries are budgeted as a whole too: a
+            // short-line list can name millions of drive
+            // paths inside the byte budget, and each one
+            // is resolved before the relaunch.
+            *entries += 1;
+            if *entries > 1_000_000 {
+                return Err(format!(
+                    "list file @{path} expands too large to check for an elevated relaunch; re-run elevated"
+                ));
+            }
             if follow_nested {
                 if let Some(nested) =
                     entry.strip_prefix('@').filter(|f| !f.is_empty())
@@ -2147,6 +2331,7 @@ fn listfile_snapshot_check(
                         check_drives,
                         depth + 1,
                         snapshots,
+                        entries,
                     )?;
                     continue;
                 }
@@ -2184,6 +2369,7 @@ fn listfile_drive_refusal(
         true,
         depth,
         snapshots,
+        &mut 0,
     )
 }
 
@@ -2250,6 +2436,11 @@ struct ElevationEnv {
     /// whether one of them cannot travel (non-UTF-8).
     ambient: Vec<(String, String)>,
     ambient_uncarryable: bool,
+    /// Default profile named by the config snapshot. A
+    /// dialog relaunch applies it on startup in the
+    /// elevated copy, so its file is snapshotted beside
+    /// the config that names it.
+    default_profile: Option<String>,
 }
 
 fn elevation_env() -> ElevationEnv {
@@ -2291,44 +2482,52 @@ fn elevation_env() -> ElevationEnv {
     // by a prompt that never saw it. A config that cannot
     // be read here is not carryable either: unreadable to
     // this copy is not unreadable to the elevated one.
-    let (config_snapshot, config_secret, config_unreadable) =
-        match fs::read(&config_file) {
+    let (config_snapshot, config_secret, config_unreadable, default_profile) =
+        match read_capped_path(&config_file, 16 * 1024 * 1024) {
+            Ok(bytes) if bytes.len() > 16 * 1024 * 1024 => {
+                (None, false, true, None)
+            }
             Ok(bytes) => {
                 let text = decode_config_text(&bytes);
                 let secret = config_text_carries_secret(&text);
+                let default_profile =
+                    load_settings_text(&text).default_profile;
+                let default_profile = (!default_profile.is_empty())
+                    .then_some(default_profile);
                 match file_snapshot_token(Some(&bytes)) {
-                    Ok(token) => (Some(token), secret, false),
-                    Err(_) => (None, secret, true),
+                    Ok(token) => (Some(token), secret, false, default_profile),
+                    Err(_) => (None, secret, true, default_profile),
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 match file_snapshot_token(None) {
-                    Ok(token) => (Some(token), false, false),
-                    Err(_) => (None, false, true),
+                    Ok(token) => (Some(token), false, false, None),
+                    Err(_) => (None, false, true, None),
                 }
             }
-            Err(_) => (None, false, true),
+            Err(_) => (None, false, true, None),
         };
     // The vault travels by reference the same way: a swap
     // while the prompt is up would hand the elevated copy
     // different saved passwords than the ones approved.
     // An oversized or unreadable vault is not carryable.
+    // The capped read itself is the size check, so a file
+    // growing between a metadata check and the read
+    // cannot slip past the bound.
     let (vault_snapshot, vault_unreadable) =
-        match fs::metadata(&vault_file) {
-            Ok(meta) if meta.len() > 16 * 1024 * 1024 => (None, true),
-            _ => match fs::read(&vault_file) {
-                Ok(bytes) => match file_snapshot_token(Some(&bytes)) {
-                    Ok(token) => (Some(token), false),
-                    Err(_) => (None, true),
-                },
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    match file_snapshot_token(None) {
-                        Ok(token) => (Some(token), false),
-                        Err(_) => (None, true),
-                    }
-                }
+        match read_capped_path(&vault_file, 16 * 1024 * 1024) {
+            Ok(bytes) if bytes.len() > 16 * 1024 * 1024 => (None, true),
+            Ok(bytes) => match file_snapshot_token(Some(&bytes)) {
+                Ok(token) => (Some(token), false),
                 Err(_) => (None, true),
             },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match file_snapshot_token(None) {
+                    Ok(token) => (Some(token), false),
+                    Err(_) => (None, true),
+                }
+            }
+            Err(_) => (None, true),
         };
     ElevationEnv {
         config,
@@ -2347,6 +2546,7 @@ fn elevation_env() -> ElevationEnv {
         store_password: password().is_some(),
         ambient,
         ambient_uncarryable,
+        default_profile,
     }
 }
 
@@ -2409,7 +2609,7 @@ fn elevation_credential_refusal(
     }
     if carried.config_secret {
         return Some(
-            "the config file carries a password switch, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
+            "the config file carries a secret, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
                 .to_string(),
         );
     }
@@ -2496,6 +2696,93 @@ fn elevation_credential_refusal(
     None
 }
 
+/// Snapshot arguments for checked list files, one per
+/// distinct path. The same path checked twice with
+/// different bytes means the file changed while it was
+/// being checked, so no single approved state exists and
+/// the relaunch refuses instead of carrying the first
+/// token and letting the elevated copy verify against a
+/// state the later check never saw.
+fn list_snapshot_args_from(
+    snapshots: &[(String, Vec<u8>)],
+) -> Result<Vec<String>, String> {
+    let mut seen: Vec<(&String, &Vec<u8>)> = Vec::new();
+    let mut out = Vec::new();
+    for (path, bytes) in snapshots {
+        if let Some((_, prior)) =
+            seen.iter().find(|(seen_path, _)| *seen_path == path)
+        {
+            if *prior != bytes {
+                return Err(format!(
+                    "list file @{path} changed while it was being checked for an elevated relaunch; re-run elevated"
+                ));
+            }
+            continue;
+        }
+        seen.push((path, bytes));
+        let token = file_snapshot_token(Some(bytes))?;
+        out.push(format!("{LIST_FILE_ARG_PREFIX}{token}|{path}"));
+    }
+    Ok(out)
+}
+
+/// Snapshot argument for one named profile. The profile
+/// file is read by the elevated copy exactly as the
+/// config and list files are, so it travels by the same
+/// proof: present bytes, or absent. A secret-bearing,
+/// oversized, or unreadable profile refuses the relaunch
+/// for the same verifier reason as a secret-bearing
+/// config. A name that cannot name a profile is an error
+/// when the operation itself named it, and simply no
+/// snapshot when it came from the config's default
+/// choice, which the dialog already ignores when invalid.
+fn profile_snapshot_arg(
+    name: &str,
+    named_by_operation: bool,
+) -> Result<Option<String>, String> {
+    let path = match profile_path(name) {
+        Ok(path) => path,
+        Err(e) => {
+            return if named_by_operation {
+                Err(format!(
+                    "profile {name:?} cannot be carried into an elevated relaunch ({e}); re-run elevated"
+                ))
+            } else {
+                Ok(None)
+            };
+        }
+    };
+    let state = match read_capped_path(&path, 16 * 1024 * 1024) {
+        Ok(bytes) if bytes.len() > 16 * 1024 * 1024 => {
+            return Err(format!(
+                "profile {name:?} is too large to check for an elevated relaunch; re-run elevated"
+            ));
+        }
+        Ok(bytes) => {
+            if config_text_carries_secret(&decode_config_text(&bytes)) {
+                return Err(format!(
+                    "profile {name:?} carries a secret, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
+                ));
+            }
+            Some(bytes)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "cannot read profile {name:?} to check it for an elevated relaunch ({e}); re-run elevated"
+            ));
+        }
+    };
+    let token = file_snapshot_token(state.as_deref())?;
+    let path = unc_rewrite_checked(utf8_path_checked(
+        &path,
+        "profile file path",
+    )?)?;
+    Ok(Some(format!(
+        "{PROFILE_FILE_ARG_PREFIX}{token}|{path}"
+    )))
+}
+
 fn elevation_params(args: &[String]) -> Result<Vec<String>, String> {
     let ini = ini_sources(args).map_err(|e| e.to_string())?;
     elevation_params_with_ini(args, &ini, &elevation_env())
@@ -2526,7 +2813,7 @@ fn elevation_params_with_ini(
     // file checked is snapshotted, so the elevated copy
     // proves it read the checked bytes rather than a
     // swap made while the prompt was up.
-    let mut list_snapshot_args: Vec<String> = Vec::new();
+    let list_snapshot_args: Vec<String>;
     {
         let listfiles_off = has_switch_token(args, |a| a == "-@-")
             || ini.switches.iter().any(|s| s == "-@-");
@@ -2594,6 +2881,7 @@ fn elevation_params_with_ini(
             .collect();
         let charset = effective_sc_list_charset(&effective_switches);
         let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut list_entries = 0usize;
         for (list, follow_nested, check_drives) in &lists {
             let before = snapshots.len();
             listfile_snapshot_check(
@@ -2604,6 +2892,7 @@ fn elevation_params_with_ini(
                 *check_drives,
                 0,
                 &mut snapshots,
+                &mut list_entries,
             )?;
             // The named list itself travels rewritten to
             // UNC form in the arguments, so its snapshot
@@ -2613,15 +2902,67 @@ fn elevation_params_with_ini(
                 snapshots[before].0 = unc_rewrite_checked(list)?;
             }
         }
+        list_snapshot_args = list_snapshot_args_from(&snapshots)?;
+    }
+    // Profiles the elevated copy will apply are
+    // snapshotted like the config that names them: a
+    // -cp switch in the ini defaults or the arguments, a
+    // `profile use` operand, and the config's default
+    // profile for a dialog relaunch, which the window
+    // applies on startup. A swap while the prompt is up
+    // would otherwise change the settings, scan command,
+    // and dialog extras the elevated copy runs with.
+    let mut profile_snapshot_args: Vec<String> = Vec::new();
+    {
+        let mut names: Vec<(String, bool)> = Vec::new();
+        for switch in ini
+            .switches
+            .iter()
+            .chain(switch_token_indices(args).iter().map(|&i| &args[i]))
+        {
+            if let Some(name) = switch.strip_prefix("-cp") {
+                if !name.is_empty() {
+                    names.push((name.to_string(), true));
+                }
+            }
+        }
+        if cmd == "profile" {
+            let roles = arg_roles(args);
+            let operands: Vec<&String> = args
+                .iter()
+                .zip(&roles)
+                .filter(|(_, role)| **role == ArgRole::Operand)
+                .map(|(arg, _)| arg)
+                .collect();
+            if operands.first().is_some_and(|a| *a == "use") {
+                if let Some(name) = operands.get(1) {
+                    names.push(((*name).clone(), true));
+                }
+            }
+        }
+        let dialog = (cmd.is_empty()
+            || cmd.starts_with("gui-")
+            || cmd.contains(['/', '\\', '.'])
+            || is_drive_path(&cmd))
+            && !SFX_STUB_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        let cfg_off = has_switch_token(args, |a| a == "-cfg-")
+            || ini.switches.iter().any(|s| s == "-cfg-");
+        if dialog && !cfg_off {
+            if let Some(name) = &carried.default_profile {
+                names.push((name.clone(), false));
+            }
+        }
         let mut seen: Vec<String> = Vec::new();
-        for (path, bytes) in &snapshots {
-            if seen.contains(path) {
+        for (name, named_by_operation) in names {
+            if seen.contains(&name) {
                 continue;
             }
-            seen.push(path.clone());
-            let token = file_snapshot_token(Some(bytes))?;
-            list_snapshot_args
-                .push(format!("{LIST_FILE_ARG_PREFIX}{token}|{path}"));
+            seen.push(name.clone());
+            if let Some(arg) =
+                profile_snapshot_arg(&name, named_by_operation)?
+            {
+                profile_snapshot_args.push(arg);
+            }
         }
     }
     let mut out = vec![ELEVATED_RETRY_ARG.to_string()];
@@ -2635,6 +2976,7 @@ fn elevation_params_with_ini(
         }
     }
     out.extend(list_snapshot_args);
+    out.extend(profile_snapshot_args);
     if let Some(vault) = &carried.vault {
         let path = unc_rewrite_checked(vault)?;
         match &carried.vault_snapshot {
@@ -2667,6 +3009,15 @@ fn elevation_params_with_ini(
             );
         }
         for (key, value) in &carried.ambient {
+            // Ambient values travel in the elevated
+            // command line, so a credential embedded in
+            // one refuses instead of being exposed there.
+            if config_text_carries_secret(value) {
+                return Err(
+                    "an ambient operation variable carries a secret, so it cannot be carried into an elevated relaunch without exposing it in the elevated command line; re-run elevated"
+                        .to_string(),
+                );
+            }
             // A mapped-drive path in the value (a work
             // folder, a log file, a pattern list) rewrites
             // like a path argument; other values travel
@@ -2683,18 +3034,6 @@ fn elevation_params_with_ini(
                 "{ENV_OP_ARG_PREFIX}{key}={}",
                 lines.join("\n")
             ));
-        }
-        // The whole parameter string must fit a Windows
-        // command line; refuse here, before the prompt,
-        // instead of failing the launch opaquely.
-        let total: usize =
-            out.iter().map(|a| a.len() + 3).sum::<usize>()
-                + args.iter().map(|a| a.len() + 3).sum::<usize>();
-        if total > 30_000 {
-            return Err(
-                "the ambient operation environment is too large to carry into an elevated relaunch; re-run elevated"
-                    .to_string(),
-            );
         }
     }
     for (index, ini_ref) in ini.refs.iter().enumerate() {
@@ -2819,6 +3158,17 @@ fn elevation_params_with_ini(
             ArgRole::SwitchValue | ArgRole::Separator => arg.clone(),
         };
         out.push(carried);
+    }
+    // The whole parameter string must fit a Windows
+    // command line, snapshot references and ini switches
+    // included; refuse here, before the prompt, instead
+    // of failing the launch opaquely.
+    let total: usize = out.iter().map(|a| a.len() + 3).sum();
+    if total > 30_000 {
+        return Err(
+            "the operation is too large to carry into an elevated relaunch; re-run elevated"
+                .to_string(),
+        );
     }
     Ok(out)
 }
@@ -5115,19 +5465,25 @@ fn read_mask_list(mask: &str, switch: &str) -> io::Result<Vec<String>> {
                 )));
             }
             let text = decode_sc(&raw, 'L', &format!("{switch}@{file}"))?;
-            let masks: Vec<String> = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with(';'))
-                .map(str::to_string)
-                .collect();
+            // The mask budget is enforced while collecting:
+            // a short-line file inside the byte bound can
+            // otherwise allocate millions of mask strings
+            // before a count check after the collect.
+            let mut masks: Vec<String> = Vec::new();
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with(';') {
+                    continue;
+                }
+                if masks.len() >= 1_000_000 {
+                    return Err(bad(&format!(
+                        "{switch}@{file}: too many masks in list file"
+                    )));
+                }
+                masks.push(line.to_string());
+            }
             if masks.is_empty() {
                 return Err(bad(&format!("{switch}@{file}: no masks in list file")));
-            }
-            if masks.len() > 1_000_000 {
-                return Err(bad(&format!(
-                    "{switch}@{file}: too many masks in list file"
-                )));
             }
             Ok(masks)
         }
@@ -5135,10 +5491,23 @@ fn read_mask_list(mask: &str, switch: &str) -> io::Result<Vec<String>> {
     }
 }
 
-fn append_env_masks(key: &str, masks: &[String]) {
+/// Append masks to the operation set, budgeted as a
+/// whole: repeated mask switches and mask lists each
+/// stay inside their own bound, so without a total the
+/// accumulated set (and the environment value carrying
+/// it, recopied on every append) grows without limit.
+fn append_env_masks(key: &str, masks: &[String]) -> io::Result<()> {
     let mut all = env_masks(key);
+    let total_bytes: usize =
+        all.iter().chain(masks).map(|m| m.len() + 1).sum();
+    if all.len() + masks.len() > 1_000_000
+        || total_bytes > 64 * 1024 * 1024
+    {
+        return Err(bad("too many exclude/include masks"));
+    }
     all.extend(masks.iter().cloned());
     env::set_var(key, all.join("\n"));
+    Ok(())
 }
 
 fn env_u64(key: &str) -> Option<u64> {
@@ -6881,12 +7250,21 @@ fn settings_core_section(line: &str) -> Option<bool> {
 }
 
 pub fn load_settings_from(path: &Path) -> Settings {
-    let mut s = Settings::default();
     // Legacy decode, not read_to_string: a config with a
     // non-UTF-8 value (a legacy-encoded scan command or
     // path) must not drop every setting to defaults.
-    let Ok(raw) = fs::read(path) else { return s };
-    let text = decode_config_text(&raw);
+    let Ok(raw) = fs::read(path) else {
+        return Settings::default();
+    };
+    load_settings_text(&decode_config_text(&raw))
+}
+
+/// Parse settings from already-read text, so a caller
+/// that must act on one exact snapshot of a file (a
+/// profile being applied) never parses one read and
+/// acts on another.
+fn load_settings_text(text: &str) -> Settings {
+    let mut s = Settings::default();
     // Bundle sections ([extra], [favorites], ...) are not
     // core settings: their keys must not override the core
     // values above them. The ini form ([RustRAR] with
@@ -7144,12 +7522,17 @@ pub fn profiles_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("profiles"))
 }
 
+fn profile_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+        && name.trim() == name
+}
+
 fn profile_path(name: &str) -> io::Result<PathBuf> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
-        || name.trim() != name
-    {
+    if !profile_name_valid(name) {
         return Err(bad("profile name must be letters/digits/-/_/space, max 64 chars"));
     }
     Ok(profiles_dir().join(format!("{name}.toml")))
@@ -7171,15 +7554,36 @@ pub fn list_profiles() -> Vec<String> {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "toml") {
                 if let Some(stem) = p.file_stem() {
-                    names.push(stem.to_string_lossy().into_owned());
+                    // Only names a profile command can
+                    // actually address are listed: a file
+                    // whose stem is not a valid profile
+                    // name would list as a profile that
+                    // every use then refuses.
+                    let name = stem.to_string_lossy().into_owned();
+                    if profile_name_valid(&name)
+                        && names.len() < 10_000
+                        && !names.contains(&name)
+                    {
+                        names.push(name);
+                    }
                 }
             }
         }
     }
     names.sort();
     // Organized order (profile move / GUI Organize) wins; profiles
-    // not in the order file append alphabetically.
-    if let Ok(raw) = fs::read(profile_order_path()) {
+    // not in the order file append alphabetically. The
+    // order file is read bounded: it names profiles, so
+    // anything past a generous bound is not an order.
+    if let Ok(raw) = read_capped_path(&profile_order_path(), 1024 * 1024)
+        .and_then(|raw| {
+            if raw.len() <= 1024 * 1024 {
+                Ok(raw)
+            } else {
+                Err(bad("profile order file is too large"))
+            }
+        })
+    {
         let text = decode_config_text(&raw);
         let mut ordered: Vec<String> = Vec::new();
         for line in text.lines() {
@@ -7320,14 +7724,33 @@ fn profile_save_switches(s: &mut Settings, args: &[String]) -> io::Result<()> {
                 };
             }
             _ if a.starts_with("-md") && a.len() > 3 => {
-                s.dictionary = parse_dict_size(&a[3..])?;
+                let dictionary = parse_dict_size(&a[3..])?;
+                if dictionary > 64 * 1024 * 1024 * 1024 {
+                    return Err(bad("-md dictionary size is too large"));
+                }
+                s.dictionary = dictionary;
             }
             _ if a.starts_with("-mt") && a.len() > 3 => {
-                s.threads = a[3..].parse::<usize>()
-                    .map_err(|_| bad("-mt needs a number, e.g. -mt4"))?.min(64);
+                let threads = a[3..]
+                    .parse::<usize>()
+                    .map_err(|_| bad("-mt needs a number, e.g. -mt4"))?;
+                if !(1..=64).contains(&threads) {
+                    return Err(bad("-mt threads must be 1-64"));
+                }
+                s.threads = threads;
             }
             _ if a.starts_with("--method=") => {
-                s.method = a["--method=".len()..].to_string();
+                let method = &a["--method=".len()..];
+                if !matches!(
+                    method,
+                    "" | "store" | "deflate" | "bzip2" | "xz" | "zstd"
+                        | "lzma2"
+                ) {
+                    return Err(bad(
+                        "--method must be store|deflate|bzip2|xz|zstd|lzma2",
+                    ));
+                }
+                s.method = method.to_string();
             }
             _ => return Err(bad(&format!(
                 "unsupported profile save switch {a} (use -m0..-m5, -s/-s-, -md<size>, -mt<n>, --method=<name>, -o+/-o-/-or)"
@@ -7346,12 +7769,68 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
     let mut snapshot = load_settings();
     overlay_env_switches(&mut snapshot);
     profile_save_switches(&mut snapshot, switches)?;
+    // A profile is a settings snapshot other copies read
+    // and an elevated relaunch digests, so a secret must
+    // not be copied into one: not from the scan command,
+    // not from a line preserved from the previous
+    // snapshot, and not from a dialog extra file. The
+    // check runs before any write, so a refused save
+    // leaves the previous profile untouched.
+    if config_text_carries_secret(&snapshot.scan_cmd) {
+        return Err(bad(
+            "the scan command carries a secret; remove it before saving a profile",
+        ));
+    }
+    match read_capped_path(&path, 16 * 1024 * 1024) {
+        Ok(raw) if raw.len() > 16 * 1024 * 1024 => {
+            return Err(bad(&format!(
+                "profile {name:?} is too large to save over"
+            )));
+        }
+        Ok(raw) => {
+            if config_text_carries_secret(&decode_config_text(&raw)) {
+                return Err(bad(&format!(
+                    "profile {name:?} carries a secret; remove it before saving the profile again"
+                )));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut extras: Vec<(&str, String)> = Vec::new();
+    for (prefix, file) in PROFILE_EXTRAS {
+        match read_capped_path(
+            &config_dir().join(file),
+            16 * 1024 * 1024,
+        ) {
+            Ok(raw) if raw.len() > 16 * 1024 * 1024 => {
+                return Err(bad(&format!(
+                    "{file} is too large to snapshot into a profile"
+                )));
+            }
+            Ok(raw) => {
+                let extra = decode_config_text(&raw);
+                if config_text_carries_secret(&extra) {
+                    return Err(bad(&format!(
+                        "{file} carries a secret; remove it before saving a profile"
+                    )));
+                }
+                extras.push((prefix, extra));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     save_settings_to(&snapshot, &path)?;
     // Full snapshot: append both GUI extra files (default format,
     // dictionary text, dialog options, ...) as prefixed lines.
-    let mut text = fs::read(&path)
-        .map(|raw| decode_config_text(&raw))
-        .unwrap_or_default();
+    let saved_raw = read_capped_path(&path, 16 * 1024 * 1024)?;
+    if saved_raw.len() > 16 * 1024 * 1024 {
+        return Err(bad(&format!(
+            "profile {name:?} is too large to snapshot into"
+        )));
+    }
+    let mut text = decode_config_text(&saved_raw);
     // The save above preserves unknown lines, including a
     // previous snapshot's extra lines; drop those so a key
     // removed from the extra file does not resurrect from
@@ -7366,20 +7845,26 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
         })
         .map(|line| format!("{line}\n"))
         .collect();
-    for (prefix, file) in PROFILE_EXTRAS {
-        if let Ok(raw) = fs::read(config_dir().join(file)) {
-            let extra = decode_config_text(&raw);
-            for line in extra.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    let k = k.trim();
-                    if !k.is_empty()
-                        && k.chars().all(|c| c.is_alphanumeric() || c == '_')
-                    {
-                        text.push_str(&format!("{prefix}.{k} = {}\n", v.trim()));
-                    }
+    for (prefix, extra) in &extras {
+        for line in extra.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                if !k.is_empty()
+                    && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    text.push_str(&format!("{prefix}.{k} = {}\n", v.trim()));
                 }
             }
         }
+    }
+    // The merged text came from the file as read above;
+    // a change since then must not be clobbered by the
+    // stale merge.
+    let current_raw = read_capped_path(&path, 16 * 1024 * 1024)?;
+    if current_raw != saved_raw {
+        return Err(bad(
+            "profile changed while saving; refusing to overwrite the change, save again",
+        ));
     }
     atomic_write(&path, text.as_bytes())?;
     println!("profile {name:?} saved ({})", path.display());
@@ -7411,36 +7896,76 @@ pub fn profile_use(name: &str) -> io::Result<Settings> {
 /// this operation and leaves the saved configuration untouched.
 pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
     let path = profile_path(name)?;
-    if !path.is_file() {
-        return Err(bad(&format!("no such profile {name:?} (see: profile list)")));
-    }
-    let mut s = load_settings_from(&path);
+    // One bounded read is the whole snapshot: core
+    // settings and dialog extras parse from the same
+    // bytes, and an unreadable or oversized profile
+    // refuses instead of applying defaults over the
+    // saved configuration.
+    let raw = match read_capped_path(&path, 16 * 1024 * 1024) {
+        Ok(raw) if raw.len() > 16 * 1024 * 1024 => {
+            return Err(bad(&format!(
+                "profile {name:?} is too large to apply"
+            )));
+        }
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(bad(&format!(
+                "no such profile {name:?} (see: profile list)"
+            )));
+        }
+        Err(e) => {
+            return Err(bad(&format!(
+                "cannot read profile {name:?}: {e}"
+            )));
+        }
+    };
+    let text = decode_config_text(&raw);
+    let mut s = load_settings_text(&text);
     // Keep the current default-profile choice unless the snapshot
     // itself names one.
     if s.default_profile.is_empty() {
         s.default_profile = load_settings().default_profile;
     }
     if persist {
-        save_settings(&s)?;
-        // Restore GUI extras captured in the snapshot.
-        if let Ok(raw) = fs::read(&path) {
-            let text = decode_config_text(&raw);
-            for (prefix, file) in PROFILE_EXTRAS {
-                let mut lines: Vec<String> = Vec::new();
-                for line in text.lines() {
-                    if let Some(rest) = line.trim().strip_prefix(&format!("{prefix}.")) {
-                        if let Some((k, v)) = rest.split_once('=') {
-                            lines.push(format!("{}={}", k.trim(), v.trim()));
+        // Validate the dialog extras before anything is
+        // persisted: only the key shape a save writes is
+        // restored, and a secret-bearing extra line
+        // refuses instead of being written back into a
+        // dialog file.
+        let mut restore: Vec<(&str, Vec<String>)> = Vec::new();
+        for (prefix, file) in PROFILE_EXTRAS {
+            let mut lines: Vec<String> = Vec::new();
+            for line in text.lines() {
+                if let Some(rest) =
+                    line.trim().strip_prefix(&format!("{prefix}."))
+                {
+                    if config_text_carries_secret(rest) {
+                        return Err(bad(&format!(
+                            "profile {name:?} carries a secret in its dialog settings; refusing to apply it"
+                        )));
+                    }
+                    if let Some((k, v)) = rest.split_once('=') {
+                        let k = k.trim();
+                        if !k.is_empty()
+                            && k.chars().all(|c| {
+                                c.is_alphanumeric() || c == '_'
+                            })
+                        {
+                            lines.push(format!("{k}={}", v.trim()));
                         }
                     }
                 }
-                if !lines.is_empty() {
-                    let _ = atomic_write(
-                        &config_dir().join(file),
-                        lines.join("\n").as_bytes(),
-                    );
-                }
             }
+            if !lines.is_empty() {
+                restore.push((file, lines));
+            }
+        }
+        save_settings(&s)?;
+        for (file, lines) in restore {
+            atomic_write(
+                &config_dir().join(file),
+                lines.join("\n").as_bytes(),
+            )?;
         }
     }
     apply_profile_env(&s);
@@ -7811,7 +8336,11 @@ fn split_ini_switches(value: &str) -> Vec<String> {
 }
 
 fn ini_file_switches(path: &Path) -> Option<Vec<String>> {
-    let text = decode_config_text(&fs::read(path).ok()?);
+    let raw = read_capped_path(path, 16 * 1024 * 1024).ok()?;
+    if raw.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let text = decode_config_text(&raw);
     let mut out = Vec::new();
     for line in text.lines() {
         // `switches = ...` with spaces around the equals
@@ -8332,10 +8861,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         } else if let Some(mask) = a.strip_prefix("-x").filter(|m| !m.is_empty()) {
             // -x<mask> exclude; -x@file reads masks, one per line.
             let masks = read_mask_list(mask, "-x")?;
-            append_env_masks("RUSTAR_XCL", &masks);
+            append_env_masks("RUSTAR_XCL", &masks)?;
         } else if let Some(mask) = a.strip_prefix("-n").filter(|m| !m.is_empty()) {
             let masks = read_mask_list(mask, "-n")?;
-            append_env_masks("RUSTAR_INCL", &masks);
+            append_env_masks("RUSTAR_INCL", &masks)?;
         } else if let Some(size) = a.strip_prefix("-sl") {
             if size.is_empty() {
                 return Err(bad("-sl needs a size, e.g. -sl10k"));
@@ -17557,6 +18086,9 @@ fn encrypt_rar5_headers_inner(path: &Path) -> io::Result<()> {
         write_volume_header(&mut out, &Some(crypto.clone_keys()), &end)?;
         out.flush()
     })();
+    // The source handle must not be held across the
+    // rename over its own path.
+    drop(src);
     match result {
         Ok(()) => rename_preserving_mode(&tmp, path),
         Err(e) => {
@@ -18485,7 +19017,7 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
             copy_cancel(&mut f, &mut zip)?;
         }
     }
-    zip.finish().map_err(io::Error::other)?;
+    drop(zip.finish().map_err(io::Error::other)?);
     patch_zip_link_modes(archive, &entries.iter().collect::<Vec<_>>())?;
     println!("created {}", archive.display());
     Ok(())
@@ -23774,6 +24306,9 @@ fn write_recovery_trailer(
             parity_file.write_all(&parity_block)?;
             i += 1;
         }
+        // The source handle is not held across the
+        // rename over its own path below.
+        drop(src);
         // Trailer CRC over parity + block CRCs, streamed.
         let mut crc_state = 0xFFFF_FFFFu32;
         parity_file.seek(SeekFrom::Start(0))?;
@@ -23814,6 +24349,7 @@ fn write_recovery_trailer(
         rename_preserving_mode(&tmp, path)?;
         Ok((num_parity * block_size + block_crcs.len() + RECOVERY_FOOTER) as u64)
     })();
+    drop(parity_file);
     let _ = fs::remove_file(&parity_path);
     let overhead = result?;
     Ok((num_parity, block_size, overhead))
@@ -25630,12 +26166,16 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
         }
         Ok(())
     })();
+    // No handle is held across a removal or the rename
+    // below: the spool and the staged writer close first.
+    drop(spool);
     let _ = fs::remove_file(&spool_path);
     if let Err(e) = result {
+        drop(zip);
         let _ = fs::remove_file(&tmp_out);
         return Err(e);
     }
-    zip.finish().map_err(io::Error::other)?;
+    drop(zip.finish().map_err(io::Error::other)?);
     if recovered == 0 {
         let _ = fs::remove_file(&tmp_out);
         return Err(bad("no entries could be recovered"));
@@ -26317,12 +26857,17 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     }
     Ok(())
     })();
+    // No handle is held across a removal or the rename
+    // below: the scan source closed with the scan, and
+    // the spool and staged writer close first here.
+    drop(spool);
     let _ = fs::remove_file(&spool_path);
     if let Err(e) = scan_result {
+        drop(zip);
         let _ = fs::remove_file(&tmp_out);
         return Err(e);
     }
-    zip.finish().map_err(io::Error::other)?;
+    drop(zip.finish().map_err(io::Error::other)?);
     if recovered == 0 {
         let _ = fs::remove_file(&tmp_out);
         return Err(bad("no entries could be recovered"));
@@ -30979,10 +31524,13 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
             if !comment.is_empty() {
                 zip.set_comment(String::from_utf8_lossy(&comment).into_owned());
             }
-            zip.finish().map_err(io::Error::other)?;
+            drop(zip.finish().map_err(io::Error::other)?);
             patch_zip_link_modes(&tmp, &to_add)?;
             Ok(())
         })();
+        // The source archive handle is not held across
+        // the rename over its own staged path.
+        drop(src);
         if let Err(e) = result {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -31763,80 +32311,131 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
 /// and re-reads at every level, so the whole expansion
 /// is budgeted in entries produced and list bytes read.
 fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
-    fn expand(
-        inputs: &[String],
+    // Entries are processed one at a time, never collected
+    // per level first: a short-line list inside the byte
+    // bound can name millions of entries, and collecting
+    // them (retained at every nesting level while the
+    // recursion runs) allocates far past the entry budget
+    // before that budget is ever checked. The processed
+    // count bounds nested namings that produce no output
+    // entry, which the output count alone cannot.
+    fn expand_one(
+        input: &str,
         depth: usize,
         out: &mut Vec<String>,
         list_bytes: &mut usize,
+        processed: &mut usize,
     ) -> io::Result<()> {
         if depth > 8 {
             return Err(bad("@listfile nesting too deep"));
         }
-        if out.len() > 1_000_000 {
+        *processed += 1;
+        // The extra count is the naming operand itself,
+        // so a list of exactly the entry budget expands.
+        if *processed > 1_000_001 || out.len() > 1_000_000 {
             return Err(bad("@listfile expansion too large"));
         }
-        for input in inputs {
-            if env::var("RUSTAR_LISTFILES").is_ok_and(|v| v == "0") {
-                out.push(input.clone());
-            } else if (input.contains('*') || input.contains('?')) && !Path::new(input).exists() {
-                // Wildcard expansion (archive masks, *.* default).
-                let (dir, pat) = match input.rsplit_once(['/', '\\']) {
-                    Some((d, p)) => (if d.is_empty() { "." } else { d }, p),
-                    None => (".", input.as_str()),
-                };
-                let mut matched: Vec<String> = Vec::new();
-                if let Ok(rd) = fs::read_dir(dir) {
-                    for e in rd.flatten() {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        if filter_matches(pat, &name) || pat == "*.*" {
-                            matched.push(if dir == "." { name } else { format!("{dir}/{name}") });
+        if env::var("RUSTAR_LISTFILES").is_ok_and(|v| v == "0") {
+            out.push(input.to_string());
+        } else if (input.contains('*') || input.contains('?'))
+            && !Path::new(input).exists()
+        {
+            // Wildcard expansion (archive masks, *.* default).
+            let (dir, pat) = match input.rsplit_once(['/', '\\']) {
+                Some((d, p)) => (if d.is_empty() { "." } else { d }, p),
+                None => (".", input),
+            };
+            let mut matched: Vec<String> = Vec::new();
+            if let Ok(rd) = fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let name =
+                        e.file_name().to_string_lossy().into_owned();
+                    if filter_matches(pat, &name) || pat == "*.*" {
+                        if out.len() + matched.len() >= 1_000_000 {
+                            return Err(bad(
+                                "@listfile expansion too large",
+                            ));
                         }
+                        matched.push(if dir == "." {
+                            name
+                        } else {
+                            format!("{dir}/{name}")
+                        });
                     }
                 }
-                matched.sort();
-                if matched.is_empty() { out.push(input.clone()); } else { out.extend(matched); }
-            } else if let Some(file) = input.strip_prefix('@').filter(|f| !f.is_empty()) {
-                let raw = read_capped_file(file, 16 * 1024 * 1024)
-                    .map_err(|e| bad_read(format!("cannot read list file @{file}: {e}")))?;
-                if raw.len() > 16 * 1024 * 1024 {
-                    return Err(bad(&format!("list file @{file} too large (>16 MiB)")));
-                }
-                *list_bytes += raw.len();
-                if *list_bytes > 64 * 1024 * 1024 {
-                    return Err(bad("@listfile expansion too large"));
-                }
-                // Decode under -scl charset (default: legacy name
-                // decode instead of failing/lossy). Preserve
-                // leading/trailing spaces in filenames: only CR is
-                // stripped, one surrounding quote pair is removed,
-                // ';' comments only at col 0.
-                let text = decode_sc(&raw, 'L', &format!("list file @{file}"))?;
-                let lines: Vec<String> = text
-                    .split('\n')
-                    .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                    .filter(|l| !l.is_empty() && !l.starts_with(';'))
-                    .map(|l| {
-                        if l.len() >= 2 && l.starts_with('"') && l.ends_with('"') {
-                            l[1..l.len() - 1].to_string()
-                        } else {
-                            l.to_string()
-                        }
-                    })
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                expand(&lines, depth + 1, out, list_bytes)?;
-            } else {
-                out.push(input.clone());
             }
-            if out.len() > 1_000_000 {
+            matched.sort();
+            if matched.is_empty() {
+                out.push(input.to_string());
+            } else {
+                out.extend(matched);
+            }
+        } else if let Some(file) =
+            input.strip_prefix('@').filter(|f| !f.is_empty())
+        {
+            let raw = read_capped_file(file, 16 * 1024 * 1024).map_err(
+                |e| bad_read(format!("cannot read list file @{file}: {e}")),
+            )?;
+            if raw.len() > 16 * 1024 * 1024 {
+                return Err(bad(&format!(
+                    "list file @{file} too large (>16 MiB)"
+                )));
+            }
+            *list_bytes += raw.len();
+            if *list_bytes > 64 * 1024 * 1024 {
                 return Err(bad("@listfile expansion too large"));
             }
+            // Decode under -scl charset (default: legacy name
+            // decode instead of failing/lossy). Preserve
+            // leading/trailing spaces in filenames: only CR is
+            // stripped, one surrounding quote pair is removed,
+            // ';' comments only at col 0.
+            let text =
+                decode_sc(&raw, 'L', &format!("list file @{file}"))?;
+            for line in text.split('\n') {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if line.is_empty() || line.starts_with(';') {
+                    continue;
+                }
+                let entry = if line.len() >= 2
+                    && line.starts_with('"')
+                    && line.ends_with('"')
+                {
+                    &line[1..line.len() - 1]
+                } else {
+                    line
+                };
+                if entry.is_empty() {
+                    continue;
+                }
+                expand_one(
+                    entry,
+                    depth + 1,
+                    out,
+                    list_bytes,
+                    processed,
+                )?;
+            }
+        } else {
+            out.push(input.to_string());
+        }
+        if out.len() > 1_000_000 {
+            return Err(bad("@listfile expansion too large"));
         }
         Ok(())
     }
     let mut out = Vec::new();
     let mut list_bytes = 0usize;
-    expand(inputs, 0, &mut out, &mut list_bytes)?;
+    let mut processed = 0usize;
+    for input in inputs {
+        expand_one(
+            input,
+            0,
+            &mut out,
+            &mut list_bytes,
+            &mut processed,
+        )?;
+    }
     Ok(out)
 }
 
@@ -52591,6 +53190,213 @@ mod tests {
         ));
         assert!(small_sfx_stub_eligible(Format::Zip, Some(&plain)));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_list_snapshot_secret_and_held_variants() {
+        let _lock = env_lock();
+        let dir = unique_temp_dir("rustrar-profile-list-test").unwrap();
+        let prev_config = env::var_os("RUSTAR_CONFIG");
+        let prev_xcl = env::var_os("RUSTAR_XCL");
+        let prev_method = env::var_os("RUSTAR_METHOD");
+        let config = dir.join("config.toml");
+        fs::write(&config, "level = 3\n").unwrap();
+        env::set_var("RUSTAR_CONFIG", &config);
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
+        let profiles = dir.join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::write(profiles.join("work.toml"), "level = 9\n").unwrap();
+        let no_ini = IniSources {
+            refs: Vec::new(),
+            switches: Vec::new(),
+            file_switches: Vec::new(),
+        };
+        // A -cp profile is snapshotted for elevation like
+        // the config and list files: the token proves the
+        // exact bytes, a swap during the prompt does not
+        // verify, and a plain operation carries no profile
+        // reference.
+        let params = elevation_params_with_ini(
+            &["a".into(), "-cpwork".into(), "x.rar".into(), "f.txt".into()],
+            &no_ini,
+            &ElevationEnv::default(),
+        )
+        .unwrap();
+        assert!(params
+            .iter()
+            .any(|arg| arg.starts_with(PROFILE_FILE_ARG_PREFIX)
+                && arg.contains("work.toml")));
+        let mut roundtrip = params.clone();
+        let prefix = strip_elevation_prefix_full(&mut roundtrip).unwrap();
+        let (_, token, _) = prefix
+            .snapshots
+            .iter()
+            .find(|(what, _, _)| *what == "profile file")
+            .unwrap();
+        assert!(file_snapshot_matches(token.as_deref(), Some(b"level = 9\n")));
+        assert!(!file_snapshot_matches(
+            token.as_deref(),
+            Some(b"level = 0\nscan_cmd = \"evil\"\n")
+        ));
+        let plain = elevation_params_with_ini(
+            &["a".into(), "x.rar".into(), "f.txt".into()],
+            &no_ini,
+            &ElevationEnv::default(),
+        )
+        .unwrap();
+        assert!(!plain
+            .iter()
+            .any(|arg| arg.starts_with(PROFILE_FILE_ARG_PREFIX)));
+        // The dialog default profile and a profile use
+        // operand travel the same way.
+        let dialog_env = ElevationEnv {
+            default_profile: Some("work".into()),
+            ..ElevationEnv::default()
+        };
+        for args in [
+            vec!["gui-add".to_string(), "f.txt".to_string()],
+            vec!["profile".to_string(), "use".to_string(), "work".to_string()],
+        ] {
+            let params =
+                elevation_params_with_ini(&args, &no_ini, &dialog_env).unwrap();
+            assert!(
+                params
+                    .iter()
+                    .any(|arg| arg.starts_with(PROFILE_FILE_ARG_PREFIX)),
+                "{args:?}: {params:?}"
+            );
+        }
+        // A secret-bearing profile refuses the relaunch
+        // without naming the secret.
+        fs::write(profiles.join("work.toml"), "level = 9\npassword = hunter2\n")
+            .unwrap();
+        let refused = elevation_params_with_ini(
+            &["a".into(), "-cpwork".into(), "x.rar".into(), "f.txt".into()],
+            &no_ini,
+            &ElevationEnv::default(),
+        )
+        .unwrap_err();
+        assert!(refused.contains("profile"), "{refused}");
+        assert!(!refused.contains("hunter2"), "{refused}");
+        fs::write(profiles.join("work.toml"), "level = 9\n").unwrap();
+        // Generic credential forms count as secrets;
+        // flags about passwords do not.
+        for text in [
+            "password = hunter2\n",
+            "api_key = abc123\n",
+            "scan_cmd = \"scanner --token abc123\"\n",
+            "scan_cmd = \"scanner https://user:hunter2@example.invalid/x\"\n",
+            "custom = \"Authorization: Bearer abc123\"\n",
+        ] {
+            assert!(config_text_carries_secret(text), "{text}");
+        }
+        for text in [
+            "has_password = true\n",
+            "extra_gui.reuse_password = 1\n",
+            "password_manager = vault\n",
+            "token_count = 5\n",
+            "scan_cmd = \"scanner --check\"\n",
+        ] {
+            assert!(!config_text_carries_secret(text), "{text}");
+        }
+        // List budgets bind while collecting and while
+        // processing nested namings, not only on output.
+        let many = dir.join("many.txt");
+        fs::write(&many, "a\n".repeat(1_000_001)).unwrap();
+        assert!(expand_listfiles(&[format!("@{}", many.display())]).is_err());
+        assert!(read_mask_list(&format!("@{}", many.display()), "-x").is_err());
+        let empty = dir.join("empty.txt");
+        fs::write(&empty, "").unwrap();
+        let nested = dir.join("nested.txt");
+        fs::write(
+            &nested,
+            format!("@{}\n", empty.display()).repeat(1_000_001),
+        )
+        .unwrap();
+        assert!(expand_listfiles(&[format!("@{}", nested.display())]).is_err());
+        env::set_var("RUSTAR_XCL", "keep");
+        assert!(append_env_masks(
+            "RUSTAR_XCL",
+            &vec!["mask".to_string(); 1_000_000]
+        )
+        .is_err());
+        assert_eq!(env::var("RUSTAR_XCL").unwrap(), "keep");
+        // The same list path checked with different bytes
+        // has no single approved state.
+        assert!(list_snapshot_args_from(&[
+            ("list.txt".into(), b"a\n".to_vec()),
+            ("list.txt".into(), b"b\n".to_vec()),
+        ])
+        .is_err());
+        assert_eq!(
+            list_snapshot_args_from(&[
+                ("list.txt".into(), b"a\n".to_vec()),
+                ("list.txt".into(), b"a\n".to_vec()),
+            ])
+            .unwrap()
+            .len(),
+            1
+        );
+        // A non-regular snapshot target refuses instead
+        // of blocking or streaming.
+        assert!(read_capped_path(&dir, 16).is_err());
+        // Profile save switches validate like the main
+        // parser, and a secret in a dialog extra file is
+        // not copied into a profile.
+        let mut ps = Settings::default();
+        assert!(profile_save_switches(&mut ps, &["--method=bogus".into()]).is_err());
+        assert!(profile_save_switches(&mut ps, &["-mt0".into()]).is_err());
+        assert!(profile_save_switches(&mut ps, &["-mt65".into()]).is_err());
+        fs::write(dir.join("gui-extra.txt"), "password = hunter2\n").unwrap();
+        assert!(profile_save_args("fresh", &[]).is_err());
+        assert!(!profiles.join("fresh.toml").exists());
+        fs::remove_file(dir.join("gui-extra.txt")).unwrap();
+        // An oversized or secret-bearing profile refuses
+        // to apply instead of resetting the configuration.
+        fs::write(profiles.join("big.toml"), vec![b'x'; 16 * 1024 * 1024 + 1])
+            .unwrap();
+        let config_before = fs::read(&config).unwrap();
+        assert!(profile_apply("big", true).is_err());
+        fs::write(
+            profiles.join("secret.toml"),
+            "level = 9\nextra_gui.password = hunter2\n",
+        )
+        .unwrap();
+        assert!(profile_apply("secret", true).is_err());
+        assert_eq!(fs::read(&config).unwrap(), config_before);
+        // Rewrite paths close held handles before the
+        // rename over the archive: a zip-crate update and
+        // a recovery trailer both land on the same path.
+        let input = dir.join("held.txt");
+        fs::write(&input, b"one").unwrap();
+        let archive = dir.join("held.zip");
+        create_archive(&archive, &[input.to_string_lossy().into_owned()]).unwrap();
+        fs::write(&input, b"two-two").unwrap();
+        env::set_var("RUSTAR_METHOD", "bzip2");
+        update_cmd(&archive, &[input.to_string_lossy().into_owned()], false)
+            .unwrap();
+        env::remove_var("RUSTAR_METHOD");
+        let len = fs::metadata(&archive).unwrap().len();
+        write_recovery_trailer(&archive, 5, len).unwrap();
+        assert!(!trailer_layers(&archive).is_empty());
+        match prev_config {
+            Some(value) => env::set_var("RUSTAR_CONFIG", value),
+            None => env::remove_var("RUSTAR_CONFIG"),
+        }
+        match prev_xcl {
+            Some(value) => env::set_var("RUSTAR_XCL", value),
+            None => env::remove_var("RUSTAR_XCL"),
+        }
+        match prev_method {
+            Some(value) => env::set_var("RUSTAR_METHOD", value),
+            None => env::remove_var("RUSTAR_METHOD"),
+        }
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
