@@ -1952,6 +1952,19 @@ fn effective_sc_list_charset(switches: &[String]) -> Option<char> {
     charset
 }
 
+/// Read at most `limit + 1` bytes of a list file, so
+/// the size refusal that follows is reached without
+/// first loading an unbounded file into memory. The
+/// extra byte is how the caller tells at-limit from
+/// over-limit.
+fn read_capped_file(path: &str, limit: usize) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
 /// Refusal when a list file's entries name mapped or
 /// SUBST drives. The list file's own path rewrites for an
 /// elevated relaunch, but its contents travel verbatim:
@@ -1960,7 +1973,14 @@ fn effective_sc_list_charset(switches: &[String]) -> Option<char> {
 /// list files are followed the same way the expansion
 /// follows them, and every file read is recorded in
 /// `snapshots` so the elevated copy can prove it read
-/// the same bytes that were checked.
+/// the same bytes that were checked. Entry-name lists
+/// (extraction and delete operands, extraction mask
+/// lists) are snapshotted the same way with
+/// `check_drives` off: their entries name archive
+/// entries, not disk paths, but a swap while the
+/// prompt is up would still change which entries the
+/// elevated copy acts on. A nested list file is a disk
+/// path in either form and is drive-checked always.
 ///
 /// A list file that cannot be read or decoded here
 /// refuses the relaunch: unreadable to this copy is not
@@ -1970,11 +1990,12 @@ fn effective_sc_list_charset(switches: &[String]) -> Option<char> {
 /// name, so a BOM-less UTF-16 list under -sclu is judged
 /// as the entries it will expand to, not as NUL-laden
 /// legacy text with no drive letter in sight.
-fn listfile_drive_refusal(
+fn listfile_snapshot_check(
     path: &str,
     resolve: &dyn Fn(&str) -> Result<String, String>,
     charset: Option<char>,
     follow_nested: bool,
+    check_drives: bool,
     depth: usize,
     snapshots: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
@@ -1983,7 +2004,7 @@ fn listfile_drive_refusal(
             "list file @{path} nests too deep to check for an elevated relaunch; re-run elevated"
         ));
     }
-    let raw = fs::read(path).map_err(|e| {
+    let raw = read_capped_file(path, 16 * 1024 * 1024).map_err(|e| {
         format!(
             "cannot read list file @{path} to check it for an elevated relaunch ({e}); re-run elevated"
         )
@@ -1991,6 +2012,19 @@ fn listfile_drive_refusal(
     if raw.len() > 16 * 1024 * 1024 {
         return Err(format!(
             "list file @{path} is too large to check for an elevated relaunch; re-run elevated"
+        ));
+    }
+    // Nested lists amplify: a list naming itself many
+    // times per level is checked at every naming, so
+    // the snapshot set is budgeted as a whole, not per
+    // file.
+    let snapshot_bytes: usize =
+        snapshots.iter().map(|(_, bytes)| bytes.len()).sum();
+    if snapshots.len() >= 10000
+        || snapshot_bytes + raw.len() > 64 * 1024 * 1024
+    {
+        return Err(format!(
+            "list file @{path} expands too large to check for an elevated relaunch; re-run elevated"
         ));
     }
     snapshots.push((path.to_string(), raw.clone()));
@@ -2040,18 +2074,19 @@ fn listfile_drive_refusal(
                             }
                         }
                     }
-                    listfile_drive_refusal(
+                    listfile_snapshot_check(
                         nested,
                         resolve,
                         charset,
                         follow_nested,
+                        check_drives,
                         depth + 1,
                         snapshots,
                     )?;
                     continue;
                 }
             }
-            if is_drive_path(entry) {
+            if check_drives && is_drive_path(entry) {
                 match resolve(entry) {
                     Ok(rewritten) if rewritten == entry => {}
                     _ => {
@@ -2064,6 +2099,27 @@ fn listfile_drive_refusal(
         }
     }
     Ok(())
+}
+
+/// The drive-checking form, for lists whose entries
+/// name files on disk.
+fn listfile_drive_refusal(
+    path: &str,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
+    charset: Option<char>,
+    follow_nested: bool,
+    depth: usize,
+    snapshots: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    listfile_snapshot_check(
+        path,
+        resolve,
+        charset,
+        follow_nested,
+        true,
+        depth,
+        snapshots,
+    )
 }
 
 /// Whether operand `index` (0-based) names a filesystem
@@ -2376,10 +2432,14 @@ fn elevation_params_with_ini(
     // or SUBST entry refuses the relaunch. Archiving
     // @list operands and -x@/-n@ mask lists (whose masks
     // match the rewritten input paths) are the ones read
-    // that way; extraction lists name archive entries.
-    // Every list file checked is snapshotted, so the
-    // elevated copy proves it read the checked bytes
-    // rather than a swap made while the prompt was up.
+    // that way. Extraction and delete lists name archive
+    // entries, so their entries are not drive-checked,
+    // but they are snapshotted like the rest: a swap
+    // while the prompt is up would change which entries
+    // the elevated copy extracts or deletes. Every list
+    // file checked is snapshotted, so the elevated copy
+    // proves it read the checked bytes rather than a
+    // swap made while the prompt was up.
     let mut list_snapshot_args: Vec<String> = Vec::new();
     {
         let listfiles_off = has_switch_token(args, |a| a == "-@-")
@@ -2390,35 +2450,46 @@ fn elevation_params_with_ini(
                 | "move" | "sfx" | "s" | "add-to" | "add-to-zip"
                 | "add-to-rar" | "compress-email" | "compress-rar-email"
         );
-        // (list file, follow nested @lists): mask lists
-        // hold masks, so an @entry there is a mask, while
-        // an archiving list's @entry is a nested list.
-        let mut lists: Vec<(String, bool)> = Vec::new();
-        if !extract_cmd {
-            for switch in ini
-                .switches
-                .iter()
-                .chain(switch_token_indices(args).iter().map(|&i| &args[i]))
-            {
-                for prefix in ["-x@", "-n@"] {
-                    if let Some(file) = switch.strip_prefix(prefix) {
-                        if !file.is_empty() {
-                            lists.push((file.to_string(), false));
-                        }
+        // (list file, follow nested @lists, drive-check
+        // entries): mask lists hold masks, so an @entry
+        // there is a mask, while an operand list's
+        // @entry is a nested list.
+        let mut lists: Vec<(String, bool, bool)> = Vec::new();
+        for switch in ini
+            .switches
+            .iter()
+            .chain(switch_token_indices(args).iter().map(|&i| &args[i]))
+        {
+            for prefix in ["-x@", "-n@"] {
+                if let Some(file) = switch.strip_prefix(prefix) {
+                    if !file.is_empty() {
+                        lists.push((
+                            file.to_string(),
+                            false,
+                            !extract_cmd,
+                        ));
                     }
                 }
             }
         }
-        if archiving && !listfiles_off {
+        let entry_list = matches!(cmd.as_str(), "d" | "delete")
+            || extract_cmd;
+        if (archiving || entry_list || cmd == "estimate")
+            && !listfiles_off
+        {
             let roles = arg_roles(args);
             let mut operands_seen = 0usize;
             for (arg, role) in args.iter().zip(&roles) {
                 if *role == ArgRole::Operand {
-                    if operands_seen > 0 {
+                    if operands_seen > 0 || cmd == "estimate" {
                         if let Some(file) =
                             arg.strip_prefix('@').filter(|f| !f.is_empty())
                         {
-                            lists.push((file.to_string(), true));
+                            lists.push((
+                                file.to_string(),
+                                true,
+                                !entry_list,
+                            ));
                         }
                     }
                     operands_seen += 1;
@@ -2437,13 +2508,14 @@ fn elevation_params_with_ini(
             .collect();
         let charset = effective_sc_list_charset(&effective_switches);
         let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
-        for (list, follow_nested) in &lists {
+        for (list, follow_nested, check_drives) in &lists {
             let before = snapshots.len();
-            listfile_drive_refusal(
+            listfile_snapshot_check(
                 list,
                 &unc_rewrite_checked,
                 charset,
                 *follow_nested,
+                *check_drives,
                 0,
                 &mut snapshots,
             )?;
@@ -4943,8 +5015,16 @@ fn encode_sc(text: &str, object: char, lossy: bool) -> io::Result<Vec<u8>> {
 fn read_mask_list(mask: &str, switch: &str) -> io::Result<Vec<String>> {
     match mask.strip_prefix('@') {
         Some(file) => {
-            let raw = fs::read(file)
+            // The same bound as an operand list file,
+            // reached without loading an unbounded file
+            // first.
+            let raw = read_capped_file(file, 16 * 1024 * 1024)
                 .map_err(|e| bad(&format!("{switch}@{file}: {e}")))?;
+            if raw.len() > 16 * 1024 * 1024 {
+                return Err(bad(&format!(
+                    "{switch}@{file}: list file too large (>16 MiB)"
+                )));
+            }
             let text = decode_sc(&raw, 'L', &format!("{switch}@{file}"))?;
             let masks: Vec<String> = text
                 .lines()
@@ -4954,6 +5034,11 @@ fn read_mask_list(mask: &str, switch: &str) -> io::Result<Vec<String>> {
                 .collect();
             if masks.is_empty() {
                 return Err(bad(&format!("{switch}@{file}: no masks in list file")));
+            }
+            if masks.len() > 1_000_000 {
+                return Err(bad(&format!(
+                    "{switch}@{file}: too many masks in list file"
+                )));
             }
             Ok(masks)
         }
@@ -15753,6 +15838,8 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     {
         if af.is_empty() {
             ensure_no_foreign_magic_set(archive, "add/update")?;
+        } else {
+            ensure_recreate_target_set(archive, "add/update")?;
         }
         ensure_no_trailing_data_set(archive, "add/update")?;
     }
@@ -21608,11 +21695,16 @@ fn sfx_var_is_secret(name: &str) -> bool {
     if normalized.starts_with("RUSTAR")
         || normalized.starts_with("RARINI")
         || [
-            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "APIKEY",
+            "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
+            "SECRET", "TOKEN", "APIKEY",
             "PRIVATEKEY", "CREDENTIAL", "AUTHKEY", "ACCESSKEY",
             "SESSION", "COOKIE", "BEARER", "CERTIFICATE",
             "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
             "AMQPURL", "MONGODBURI", "WEBHOOK", "KUBECONFIG",
+            "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
+            "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
+            "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
+            "BANKACCOUNT", "ROUTINGNUMBER",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
@@ -21642,11 +21734,15 @@ fn sfx_var_is_secret(name: &str) -> bool {
         tokens.push(token);
     }
     tokens.iter().any(|token| {
+        // A numbered secret is the same secret:
+        // PASS1, KEY2 and OTP2 judge as their word.
+        let word = token.trim_end_matches(|c: char| c.is_ascii_digit());
         matches!(
-            token.as_str(),
+            word,
             "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "CERT"
-                | "JWT" | "OTP" | "MFA" | "PIN" | "DSN" | "SALT"
-                | "VAULT" | "OAUTH" | "PGP"
+                | "JWT" | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN"
+                | "DSN" | "SALT" | "VAULT" | "OAUTH" | "PGP"
+                | "GPG" | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
         )
     })
 }
@@ -27578,20 +27674,36 @@ fn update_split_volume_set(
         return Err(bad(&format!("{} is a directory", base.display())));
     }
     let existing = existing_volume_files(&base);
-    // First part in whatever split naming the set uses
-    // (.001, .part001, .part1.zip); output is normalized to
-    // .001 and the old naming is removed with the set.
-    let first = existing.iter().find_map(|p| {
-        let fname = p.file_name()?.to_string_lossy().into_owned();
-        let (prefix, num, width, suffix, parsed_base) = parse_volume_name(&fname)?;
-        (num == 1 && parsed_base.eq_ignore_ascii_case(&base_name))
-            .then_some((p.clone(), prefix, width, suffix))
-    });
+    // The contiguous sequence in whatever split naming
+    // the set uses (.001, .part001, .part1.zip); output
+    // is normalized to .001 and the old naming is
+    // removed with the set. A part no sequence accounts
+    // for (beyond a gap, a second scheme, a case or
+    // width variant) refuses here, before anything is
+    // replaced: replacing the set whole would delete it
+    // without ever reading it.
+    let (scheme, unaccounted) = byte_split_parts(&base, &existing);
+    if !unaccounted.is_empty() {
+        return Err(unaccounted_parts_refusal(&base, "update", &unaccounted));
+    }
+    let sequence: Vec<PathBuf> = scheme
+        .map(|(_, _, _, sequence)| sequence)
+        .unwrap_or_default();
+    let first = sequence.first().cloned();
+    // A plain archive beside the set is deleted with
+    // the set below, so it is checked like the set: its
+    // appended data must not drop with the replacement.
+    if first.is_some()
+        && fs::symlink_metadata(&base)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    {
+        ensure_no_trailing_data(&base, "update")?;
+    }
     let sizes = {
         let requested = volume_sizes();
         if !requested.is_empty() {
             requested
-        } else if let Some((first_path, _, _, _)) = &first {
+        } else if let Some(first_path) = &first {
             vec![fs::metadata(first_path).map(|m| m.len()).unwrap_or(0).max(1)]
         } else {
             return Err(bad(&format!("{} does not exist", base.display())));
@@ -27602,23 +27714,14 @@ fn update_split_volume_set(
         let tmp_arc = tmp_dir.join(&base_name);
         {
             let mut out = create_private_file(&tmp_arc)?;
-            if let Some((_, prefix, width, suffix)) = &first {
-                // Contiguous parts only: a gapped stale tail
-                // beyond the real set is not reassembled (and
-                // is removed below); a genuinely missing middle
-                // part makes the gated update fail on the
-                // truncated archive before anything is replaced.
-                let mut part = 1u32;
-                loop {
-                    let p = dir.join(format!("{prefix}{part:0width$}{suffix}"));
-                    if !p.is_file() {
-                        break;
-                    }
-                    copy_cancel(&mut File::open(&p)?, &mut out)?;
-                    part += 1;
-                    if part > 10000 {
-                        break;
-                    }
+            if first.is_some() {
+                // The contiguous sequence only; unaccounted
+                // parts refused above, and a genuinely
+                // missing middle part makes the gated
+                // update fail on the truncated archive
+                // before anything is replaced.
+                for part in &sequence {
+                    copy_cancel(&mut File::open(part)?, &mut out)?;
                 }
             } else if base.is_file() {
                 copy_cancel(&mut File::open(&base)?, &mut out)?;
@@ -28230,16 +28333,17 @@ fn trailing_data_len(path: &Path) -> Option<u64> {
             }
         }
         Format::SevenZ => {
-            let check = check_7z_header(path).ok()?;
-            if check.corrupt {
-                return None;
-            }
+            // The declared end is measured even when a
+            // header CRC is damaged: damage to the header
+            // does not make bytes after the declared end
+            // part of the archive.
+            check_7z_header(path).ok()?;
             let mut head = [0u8; 32];
             File::open(path).ok()?.read_exact(&mut head).ok()?;
             let next_off = u64::from_le_bytes(head[12..20].try_into().ok()?);
             let next_size = u64::from_le_bytes(head[20..28].try_into().ok()?);
             let end = 32u64.checked_add(next_off)?.checked_add(next_size)?;
-            Some(effective.saturating_sub(end))
+            (end <= effective).then_some(effective - end)
         }
         Format::Tar => tar_trailing_len(path, effective),
         _ => None,
@@ -28510,6 +28614,56 @@ fn ensure_no_trailing_data(path: &Path, what: &str) -> io::Result<()> {
     ensure_no_trailing_data_inner(path, what, true)
 }
 
+/// True when the archive end cannot be proven: junk
+/// after a ZIP end record makes the record unfindable
+/// at the effective end, a header-encrypted or damaged
+/// RAR cannot be walked to its end block, and a stream
+/// that does not decode to its end may carry appended
+/// bytes a decoder ignores. Such an archive is not
+/// verified clean, and rebuilding it would drop the
+/// unaccounted bytes with a success exit. A part of a
+/// multi-part set is truncated by design and is judged
+/// as a set, not here; an SFX payload is judged by the
+/// stub guard. A garbage placeholder detects as no
+/// format and keeps its fresh-create behavior.
+fn archive_end_unprovable(path: &Path) -> bool {
+    let part_named = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .is_some_and(|name| parse_volume_name(&name).is_some());
+    let multi_part = part_named
+        && volume_sibling_parts(path)
+            .iter()
+            .any(|part| part != path);
+    !multi_part
+        && fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        && sfx_offset_of(path) == 0
+        && match detect(path) {
+            Ok(Format::Zip) => {
+                !plain_archive_contents(path, Format::Zip)
+            }
+            Ok(Format::Rar) | Ok(Format::SevenZ) => {
+                trailing_data_len(path).is_none()
+            }
+            Ok(
+                format @ (Format::Gz
+                | Format::TarGz
+                | Format::Bz2
+                | Format::TarBz2
+                | Format::Xz
+                | Format::TarXz
+                | Format::Zst
+                | Format::TarZst),
+            ) => !plain_archive_contents(path, format),
+            Ok(Format::Tar) => {
+                trailing_data_len(path).is_none()
+                    && plain_archive_contents(path, Format::Tar)
+            }
+            _ => false,
+        }
+}
+
 fn ensure_no_trailing_data_inner(
     path: &Path,
     what: &str,
@@ -28531,6 +28685,12 @@ fn ensure_no_trailing_data_inner(
             )));
         }
     }
+    if archive_end_unprovable(path) {
+        return Err(bad(&format!(
+            "{what} cannot verify {} for appended data; refusing to modify it unverified (supply the password for encrypted headers, or repair the archive first)",
+            path.display()
+        )));
+    }
     if check_siblings {
         for part in volume_sibling_parts(path) {
             if part == path {
@@ -28550,6 +28710,129 @@ fn ensure_no_trailing_data_inner(
     Ok(())
 }
 
+/// Classify the existing parts beside `archive` by their
+/// actual naming, never by the format a switch asks to
+/// produce: a byte-split set under a RAR name is still
+/// byte-split, and native RAR parts are still native,
+/// whatever product format was requested. Returns the
+/// byte-split scheme and its contiguous part sequence
+/// when one exists, plus every part no sequence accounts
+/// for: a part beyond a gap, a second naming scheme or
+/// a case/width variant of the same set, a part zero, a
+/// missing first part, or native parts mixed with
+/// byte-split parts. Replacing a set whole deletes those
+/// parts too, so an unaccounted part is data a rebuild
+/// would drop without ever reading it. Recovery volumes
+/// are parity for the set and are accounted by it.
+fn byte_split_parts(
+    archive: &Path,
+    existing: &[PathBuf],
+) -> (Option<(String, usize, String, Vec<PathBuf>)>, Vec<PathBuf>) {
+    let fname = archive
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let dir = archive
+        .parent()
+        .map(|d| d.to_path_buf())
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut native: Vec<PathBuf> = Vec::new();
+    let mut unaccounted: Vec<PathBuf> = Vec::new();
+    for part in existing {
+        if !part.is_file()
+            || ends_with_ci(&part.to_string_lossy(), ".rev")
+        {
+            continue;
+        }
+        let name = part
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        match parse_volume_name(&name) {
+            Some((_, _, _, suffix, base))
+                if base.eq_ignore_ascii_case(&fname)
+                    && !suffix.eq_ignore_ascii_case(".rar")
+                    && !suffix.eq_ignore_ascii_case(".exe") =>
+            {
+                candidates.push(part.clone());
+            }
+            Some((_, _, _, _, base))
+                if base.eq_ignore_ascii_case(&fname) =>
+            {
+                native.push(part.clone());
+            }
+            _ if is_old_volume_part(&name) => {
+                native.push(part.clone());
+            }
+            _ => unaccounted.push(part.clone()),
+        }
+    }
+    if candidates.is_empty() {
+        // A native or old-naming set alone is accounted
+        // per part; anything else beside it is not.
+        return (None, unaccounted);
+    }
+    if !native.is_empty() {
+        unaccounted.extend(native);
+    }
+    let firsts: Vec<(String, usize, String)> = candidates
+        .iter()
+        .filter_map(|part| {
+            let name = part.file_name()?.to_string_lossy().into_owned();
+            let (prefix, num, width, suffix, _) =
+                parse_volume_name(&name)?;
+            (num == 1).then_some((prefix, width, suffix))
+        })
+        .collect();
+    if firsts.len() != 1 {
+        unaccounted.extend(candidates);
+        unaccounted.sort();
+        unaccounted.dedup();
+        return (None, unaccounted);
+    }
+    let (prefix, width, suffix) = firsts.into_iter().next().unwrap();
+    let mut sequence: Vec<PathBuf> = Vec::new();
+    let mut num = 1u32;
+    loop {
+        let part = dir.join(format!("{prefix}{num:0width$}{suffix}"));
+        if !part.is_file() || num > 10000 {
+            break;
+        }
+        sequence.push(part);
+        num += 1;
+    }
+    for candidate in candidates {
+        if !sequence.contains(&candidate) {
+            unaccounted.push(candidate);
+        }
+    }
+    unaccounted.sort();
+    unaccounted.dedup();
+    (Some((prefix, width, suffix, sequence)), unaccounted)
+}
+
+/// Refusal for parts no contiguous sequence accounts
+/// for, naming them so they can be moved aside first.
+fn unaccounted_parts_refusal(
+    archive: &Path,
+    what: &str,
+    unaccounted: &[PathBuf],
+) -> io::Error {
+    let names: Vec<String> = unaccounted
+        .iter()
+        .map(|part| part.display().to_string())
+        .collect();
+    bad(&format!(
+        "{what} cannot modify {} in place: volume parts {} are not part of the contiguous set and would be lost; move them aside first",
+        archive.display(),
+        names.join(", ")
+    ))
+}
+
 /// The set form: the archive file itself when it exists,
 /// otherwise every existing part. Either way every volume
 /// of the set is checked, because a concatenated tail on
@@ -28557,10 +28840,30 @@ fn ensure_no_trailing_data_inner(
 /// and naming the base or the first part must not exempt
 /// it.
 fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
-    if fs::symlink_metadata(archive).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
-        return ensure_no_trailing_data(archive, what);
+    let plain_exists = fs::symlink_metadata(archive)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+    if plain_exists {
+        ensure_no_trailing_data(archive, what)?;
     }
     let parts = existing_volume_files(archive);
+    if parts.is_empty() {
+        return Ok(());
+    }
+    // A plain archive beside a set is the target of a
+    // plain add/update, and the set beside it stays
+    // untouched. The set is the target when no plain
+    // archive exists, or when the operation replaces
+    // the set whole (freshen-add removal, a volume
+    // recreate, an explicit-format recreate): then the
+    // set is checked whole, plain file or not, because
+    // replacing it deletes every part.
+    let set_is_target = !plain_exists
+        || env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1")
+        || volume_size().is_some()
+        || env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty());
+    if !set_is_target {
+        return Ok(());
+    }
     for part in &parts {
         if part.is_file() && !ends_with_ci(&part.to_string_lossy(), ".rev") {
             ensure_no_trailing_data(part, what)?;
@@ -28573,6 +28876,8 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
     // contiguous parts and check the whole. Native RAR
     // volumes are archives per part and were checked
     // above; concatenating them would not be one archive.
+    // Which kind of set this is comes from the parts
+    // themselves, not from the requested product format.
     // A check that cannot run refuses: proceeding would
     // drop exactly the data this guard exists to keep.
     let fname = archive
@@ -28580,23 +28885,13 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    if native_rar_volumes(archive) {
-        return Ok(());
+    let (scheme, unaccounted) = byte_split_parts(archive, &parts);
+    if !unaccounted.is_empty() {
+        return Err(unaccounted_parts_refusal(archive, what, &unaccounted));
     }
-    let first = parts.iter().find_map(|p| {
-        let name = p.file_name()?.to_string_lossy().into_owned();
-        let (prefix, num, width, suffix, base) = parse_volume_name(&name)?;
-        (num == 1 && base.eq_ignore_ascii_case(&fname))
-            .then_some((prefix, width, suffix))
-    });
-    let Some((prefix, width, suffix)) = first else {
+    let Some((_, _, _, sequence)) = scheme else {
         return Ok(());
     };
-    let dir = archive
-        .parent()
-        .map(|d| d.to_path_buf())
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("."));
     let (tmp, tmp_file) = unique_temp_file(
         "rustrar-split-check",
         &format!(".{fname}"),
@@ -28609,17 +28904,8 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
     })?;
     let checked = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
-        let mut part = 1u32;
-        loop {
-            let p = dir.join(format!("{prefix}{part:0width$}{suffix}"));
-            if !p.is_file() {
-                break;
-            }
-            copy_cancel(&mut File::open(&p)?, &mut out)?;
-            part += 1;
-            if part > 10000 {
-                break;
-            }
+        for part in &sequence {
+            copy_cancel(&mut File::open(part)?, &mut out)?;
         }
         out.flush()?;
         drop(out);
@@ -28632,6 +28918,12 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
         if let Some(n) = internal_gap_len(&tmp).filter(|n| *n > 0) {
             return Err(bad(&format!(
                 "{what} cannot modify {} in place: {n} bytes of data inside the archive are not part of any entry and would be lost; split the unaccounted data off first",
+                archive.display()
+            )));
+        }
+        if archive_end_unprovable(&tmp) {
+            return Err(bad(&format!(
+                "{what} cannot verify {} for appended data; refusing to modify the set unverified (supply the password for encrypted headers, or repair the archive first)",
                 archive.display()
             )));
         }
@@ -28858,7 +29150,23 @@ fn ensure_not_sfx(path: &Path, what: &str) -> io::Result<()> {
 /// stream, which is how the first part of a split tar set
 /// detects.
 fn ensure_no_foreign_magic(path: &Path, what: &str) -> io::Result<()> {
-    ensure_no_foreign_magic_named(path, path, what)
+    ensure_no_foreign_magic_named(path, path, what, false)
+}
+
+/// The deliberate-recreate form (an explicit product
+/// format): a plain archive of another format may be
+/// replaced, because choosing the product format is the
+/// point of the switch. Everything else the check above
+/// refuses still refuses: magic in front of other data,
+/// an executable or SFX stub, a payload behind a prefix,
+/// a damaged signature, or a large zero-filled file is
+/// not a plain archive of any format, and recreating
+/// over it would destroy data the format choice never
+/// named. Appended data after a plain archive's end
+/// makes it not plain, so it refuses here as well as in
+/// the trailing-data check.
+fn ensure_recreate_target(path: &Path, what: &str) -> io::Result<()> {
+    ensure_no_foreign_magic_named(path, path, what, true)
 }
 
 /// True when the file is a plain, parseable archive of
@@ -29293,6 +29601,7 @@ fn ensure_no_foreign_magic_named(
     named_path: &Path,
     contents_path: &Path,
     what: &str,
+    allow_plain_cross_format: bool,
 ) -> io::Result<()> {
     fn format_label(format: Format) -> &'static str {
         match format {
@@ -29393,12 +29702,25 @@ fn ensure_no_foreign_magic_named(
     };
     if let Some(contents) = contents {
         if !same_family(named, contents) {
-            return Err(bad(&format!(
-                "{what} cannot modify {} in place: its contents are {}, not the {} its name suggests; rename it to match its contents first",
-                named_path.display(),
-                format_label(contents),
-                format_label(named)
-            )));
+            // A deliberate recreate may replace a plain
+            // archive of another format. A volume part is
+            // truncated by design and cannot prove plain,
+            // so the set-level verdict stays with the
+            // trailing-data set check; a whole file must
+            // prove plain here, which appended data after
+            // its end defeats.
+            let plain_cross = allow_plain_cross_format
+                && (named_path != contents_path
+                    || is_volume_set(contents_path)
+                    || plain_archive_contents(contents_path, contents));
+            if !plain_cross {
+                return Err(bad(&format!(
+                    "{what} cannot modify {} in place: its contents are {}, not the {} its name suggests; rename it to match its contents first",
+                    named_path.display(),
+                    format_label(contents),
+                    format_label(named)
+                )));
+            }
         }
     }
     // A volume part is a truncated archive by design; the
@@ -29515,14 +29837,39 @@ fn ensure_no_foreign_magic_named(
 /// volume set named by its base: the archive file itself
 /// when it exists, otherwise the first existing part.
 fn ensure_no_foreign_magic_set(archive: &Path, what: &str) -> io::Result<()> {
+    ensure_foreign_magic_set(archive, what, false)
+}
+
+/// The deliberate-recreate set form: see
+/// `ensure_recreate_target`. A set named by its base is
+/// judged by its first part, as above.
+fn ensure_recreate_target_set(archive: &Path, what: &str) -> io::Result<()> {
+    ensure_foreign_magic_set(archive, what, true)
+}
+
+fn ensure_foreign_magic_set(
+    archive: &Path,
+    what: &str,
+    allow_plain_cross_format: bool,
+) -> io::Result<()> {
     if fs::symlink_metadata(archive).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
-        return ensure_no_foreign_magic(archive, what);
+        return ensure_no_foreign_magic_named(
+            archive,
+            archive,
+            what,
+            allow_plain_cross_format,
+        );
     }
     if let Some(part) = existing_volume_files(archive)
         .into_iter()
         .find(|p| p.is_file() && !ends_with_ci(&p.to_string_lossy(), ".rev"))
     {
-        return ensure_no_foreign_magic_named(archive, &part, what);
+        return ensure_no_foreign_magic_named(
+            archive,
+            &part,
+            what,
+            allow_plain_cross_format,
+        );
     }
     Ok(())
 }
@@ -30899,10 +31246,22 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
 
 /// Expand @listfile operands (one input per line; blank lines and
 /// ';' comment lines skipped, surrounding quotes stripped).
+/// Nesting depth alone does not bound expansion: a list
+/// naming itself many times per level multiplies entries
+/// and re-reads at every level, so the whole expansion
+/// is budgeted in entries produced and list bytes read.
 fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
-    fn expand(inputs: &[String], depth: usize, out: &mut Vec<String>) -> io::Result<()> {
+    fn expand(
+        inputs: &[String],
+        depth: usize,
+        out: &mut Vec<String>,
+        list_bytes: &mut usize,
+    ) -> io::Result<()> {
         if depth > 8 {
             return Err(bad("@listfile nesting too deep"));
+        }
+        if out.len() > 1_000_000 {
+            return Err(bad("@listfile expansion too large"));
         }
         for input in inputs {
             if env::var("RUSTAR_LISTFILES").is_ok_and(|v| v == "0") {
@@ -30925,10 +31284,14 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
                 matched.sort();
                 if matched.is_empty() { out.push(input.clone()); } else { out.extend(matched); }
             } else if let Some(file) = input.strip_prefix('@').filter(|f| !f.is_empty()) {
-                let raw = fs::read(file)
+                let raw = read_capped_file(file, 16 * 1024 * 1024)
                     .map_err(|e| bad_read(format!("cannot read list file @{file}: {e}")))?;
                 if raw.len() > 16 * 1024 * 1024 {
                     return Err(bad(&format!("list file @{file} too large (>16 MiB)")));
+                }
+                *list_bytes += raw.len();
+                if *list_bytes > 64 * 1024 * 1024 {
+                    return Err(bad("@listfile expansion too large"));
                 }
                 // Decode under -scl charset (default: legacy name
                 // decode instead of failing/lossy). Preserve
@@ -30949,15 +31312,19 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
                     })
                     .filter(|l| !l.is_empty())
                     .collect();
-                expand(&lines, depth + 1, out)?;
+                expand(&lines, depth + 1, out, list_bytes)?;
             } else {
                 out.push(input.clone());
+            }
+            if out.len() > 1_000_000 {
+                return Err(bad("@listfile expansion too large"));
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
-    expand(inputs, 0, &mut out)?;
+    let mut list_bytes = 0usize;
+    expand(inputs, 0, &mut out, &mut list_bytes)?;
     Ok(out)
 }
 
@@ -31876,7 +32243,9 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     if archive.is_file() {
         ensure_not_sfx(archive, "update")?;
     }
-    if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+    if env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+        ensure_recreate_target_set(archive, "update")?;
+    } else {
         ensure_no_foreign_magic_set(archive, "update")?;
     }
     // -af names the product format; it does not waive the
@@ -31972,7 +32341,9 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     // that name. An explicit -af format below is a
     // deliberate recreate, but it waives only that refusal:
     // appended data still refuses, as in update_cmd.
-    if !env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+    if env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+        ensure_recreate_target(archive, "update")?;
+    } else {
         ensure_no_foreign_magic(archive, "update")?;
     }
     ensure_no_trailing_data(archive, "update")?;
@@ -36871,12 +37242,54 @@ fn executable_image_end(path: &Path) -> Option<u64> {
             0x10b => 96usize,
             _ => return None,
         };
-        let mut end = pe_at + 24 + opt_size + sections * 40;
+        let headers_end = pe_at + 24 + opt_size + sections * 40;
+        let file_len = file.metadata().ok()?.len();
+        let mut end = headers_end;
         if opt.len() >= dirs_at + 40 {
             let cert_at = u32le(&opt, dirs_at + 32) as u64;
             let cert_size = u32le(&opt, dirs_at + 36) as u64;
-            if cert_at > 0 && cert_size > 0 {
-                end = end.max(cert_at + cert_size);
+            if cert_at > 0 || cert_size > 0 {
+                // A certificate table claim is only as
+                // good as its entries: each entry carries
+                // its length, revision and type, padded
+                // to an 8-byte boundary, tiling the table
+                // exactly. A claim that does not tile is
+                // not a certificate table, and the bytes
+                // it covers stay overlay to be scanned,
+                // so a forged claim cannot hide a layer
+                // inside the image end.
+                let mut at = cert_at;
+                let cert_end = cert_at.checked_add(cert_size);
+                let mut valid = cert_at >= headers_end
+                    && cert_at % 8 == 0
+                    && cert_size >= 8
+                    && cert_end.is_some_and(|end| end <= file_len);
+                while valid && at < cert_at + cert_size {
+                    let mut entry = [0u8; 8];
+                    if read_exact_at(&mut file, at, &mut entry).is_err() {
+                        valid = false;
+                        break;
+                    }
+                    let entry_len = u32le(&entry, 0) as u64;
+                    let revision = u16le(&entry, 4);
+                    let kind = u16le(&entry, 6);
+                    if entry_len < 8
+                        || !matches!(revision, 0x0100 | 0x0200)
+                        || !matches!(kind, 1 | 2 | 0x0ef0)
+                        || at + entry_len > cert_at + cert_size
+                    {
+                        valid = false;
+                        break;
+                    }
+                    // Entries pad to an 8-byte boundary;
+                    // a final entry may end unpadded at
+                    // the table end.
+                    at = (at + entry_len.div_ceil(8) * 8)
+                        .min(cert_at + cert_size);
+                }
+                if valid && at == cert_at + cert_size {
+                    end = end.max(cert_at + cert_size);
+                }
             }
         }
         for i in 0..sections {
@@ -36889,7 +37302,18 @@ fn executable_image_end(path: &Path) -> Option<u64> {
             .ok()?;
             let raw_size = u32le(&section, 16) as u64;
             let raw_at = u32le(&section, 20) as u64;
-            if raw_size > 0 {
+            let characteristics = u32le(&section, 36);
+            // A section claim outside the file, over the
+            // headers, or with no characteristics is not
+            // image data; ignoring the claim leaves the
+            // bytes it covers in the scanned overlay.
+            if raw_size > 0
+                && characteristics != 0
+                && raw_at >= headers_end
+                && raw_at
+                    .checked_add(raw_size)
+                    .is_some_and(|end| end <= file_len)
+            {
                 end = end.max(raw_at + raw_size);
             }
         }
@@ -36961,12 +37385,39 @@ fn executable_image_end(path: &Path) -> Option<u64> {
                 read_exact_at(&mut file, ph_at + i * ph_size, &mut ph[..want])
                     .ok()?;
                 if read_u32(&ph, 0) == Some(1) {
-                    let (off, filesz) = if class == 2 {
-                        (read_u64(&ph, 8)?, read_u64(&ph, 32)?)
-                    } else {
-                        (read_u64(&ph, 4)?, read_u64(&ph, 16)?)
-                    };
-                    end = end.max(off + filesz);
+                    let (off, vaddr, filesz, memsz, align) =
+                        if class == 2 {
+                            (
+                                read_u64(&ph, 8)?,
+                                read_u64(&ph, 16)?,
+                                read_u64(&ph, 32)?,
+                                read_u64(&ph, 40)?,
+                                read_u64(&ph, 48)?,
+                            )
+                        } else {
+                            (
+                                read_u64(&ph, 4)?,
+                                read_u64(&ph, 8)?,
+                                read_u64(&ph, 16)?,
+                                read_u64(&ph, 20)?,
+                                read_u64(&ph, 28)?,
+                            )
+                        };
+                    // A segment claim that cannot be mapped
+                    // as declared is not image data; the
+                    // bytes it covers stay in the overlay.
+                    let file_len =
+                        file.metadata().map(|m| m.len()).unwrap_or(0);
+                    if filesz <= memsz
+                        && off
+                            .checked_add(filesz)
+                            .is_some_and(|end| end <= file_len)
+                        && (align <= 1
+                            || (align.is_power_of_two()
+                                && off % align == vaddr % align))
+                    {
+                        end = end.max(off + filesz);
+                    }
                 }
             }
         }
@@ -37015,14 +37466,38 @@ fn executable_image_end(path: &Path) -> Option<u64> {
             if size < 8 {
                 return None;
             }
+            // A segment claim that cannot be mapped as
+            // declared is not image data; the bytes it
+            // covers stay in the scanned overlay.
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
             if kind == 0x19 && size >= 72 {
                 read_exact_at(&mut file, at, &mut cmd).ok()?;
-                end = end.max(read_u64(&cmd, 40)? + read_u64(&cmd, 48)?);
+                let fileoff = read_u64(&cmd, 40)?;
+                let filesize = read_u64(&cmd, 48)?;
+                if filesize <= read_u64(&cmd, 32)?
+                    && fileoff
+                        .checked_add(filesize)
+                        .is_some_and(|end| end <= file_len)
+                    && read_u32(&cmd, 56)? <= 7
+                    && read_u32(&cmd, 60)? <= 7
+                    && size >= 72 + read_u32(&cmd, 64)? as u64 * 80
+                {
+                    end = end.max(fileoff + filesize);
+                }
             } else if kind == 0x1 && size >= 56 {
                 read_exact_at(&mut file, at, &mut cmd[..56]).ok()?;
-                end = end.max(
-                    read_u32(&cmd, 32)? as u64 + read_u32(&cmd, 36)? as u64,
-                );
+                let fileoff = read_u32(&cmd, 32)? as u64;
+                let filesize = read_u32(&cmd, 36)? as u64;
+                if filesize <= read_u32(&cmd, 28)? as u64
+                    && fileoff
+                        .checked_add(filesize)
+                        .is_some_and(|end| end <= file_len)
+                    && read_u32(&cmd, 40)? <= 7
+                    && read_u32(&cmd, 44)? <= 7
+                    && size >= 56 + read_u32(&cmd, 48)? as u64 * 68
+                {
+                    end = end.max(fileoff + filesize);
+                }
             }
             at += size;
             end = end.max(at);
@@ -37088,13 +37563,14 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
     fn stream_layer_at(
         path: &Path,
         candidate: u64,
-        offset: u64,
+        limit: u64,
+        payload_offset: u64,
         kind: &str,
     ) -> bool {
         let section = |path: &Path| -> Option<io::Take<File>> {
             let mut file = File::open(path).ok()?;
             file.seek(SeekFrom::Start(candidate)).ok()?;
-            Some(file.take(offset - candidate))
+            Some(file.take(limit - candidate))
         };
         fn decode_capped(decoder: &mut dyn Read) -> bool {
             let mut buf = [0u8; 64 * 1024];
@@ -37114,7 +37590,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
         }
         match kind {
             "gzip" => {
-                gzip_member_end(path, candidate, offset, true, 64 * 1024 * 1024)
+                gzip_member_end(path, candidate, limit, true, 64 * 1024 * 1024)
                     .is_some()
             }
             "bzip2" => {
@@ -37136,9 +37612,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 // code, so framing alone is not proof. A
                 // skippable frame has no content to decode,
                 // so it counts only where its placement is
-                // exact: at the start of the file, or ending
-                // where the payload begins, with a payload
-                // of its own.
+                // exact: at the start of the file, ending
+                // where the payload begins, or extending
+                // past the payload around it, with a
+                // payload of its own.
                 let Ok(mut file) = File::open(path) else { return false };
                 let mut magic = [0u8; 4];
                 if read_exact_at(&mut file, candidate, &mut magic).is_err() {
@@ -37147,7 +37624,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 let magic = u32::from_le_bytes(magic);
                 if (0x184d_2a50..=0x184d_2a5f).contains(&magic) {
                     let mut size = [0u8; 4];
-                    if candidate + 8 > offset
+                    if candidate + 8 > limit
                         || read_exact_at(&mut file, candidate + 4, &mut size)
                             .is_err()
                     {
@@ -37156,8 +37633,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     let size = u32::from_le_bytes(size) as u64;
                     let end = candidate + 8 + size;
                     return size > 0
-                        && end <= offset
-                        && (candidate == 0 || end == offset);
+                        && end <= limit
+                        && (candidate == 0
+                            || end == payload_offset
+                            || end > payload_offset);
                 }
                 let Some(section) = section(path) else { return false };
                 match zstd::Decoder::new(section) {
@@ -37174,6 +37653,16 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
     let mut zip_ends: Vec<u64> = Vec::new();
     let mut sevenz_at: Vec<u64> = Vec::new();
     let mut streams: Vec<(u64, &'static str)> = Vec::new();
+    // Candidate floods: more candidates than the
+    // validation budget holds means some candidate was
+    // never judged, and an unjudged candidate may be
+    // the layer a flood of forged candidates was hiding.
+    // Overflow therefore counts as a layer below, the
+    // same verdict as a candidate that cannot be
+    // validated at all.
+    let mut zip_overflow = false;
+    let mut sevenz_overflow = false;
+    let mut streams_overflow = false;
     let mut file = File::open(path).ok()?;
     file.seek(SeekFrom::Start(scan_start)).ok()?;
     let mut base: u64 = scan_start;
@@ -37211,17 +37700,23 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     && rest[8..10] == rest[10..12]
                     && (sentinel || cd_off + cd_size <= at)
                     && !zip_ends.contains(&end)
-                    && zip_ends.len() < 64
                 {
-                    zip_ends.push(end);
+                    if zip_ends.len() < 64 {
+                        zip_ends.push(end);
+                    } else {
+                        zip_overflow = true;
+                    }
                 }
             }
             if rest[0] == b'7'
                 && rest.starts_with(b"7z\xbc\xaf\x27\x1c")
                 && !sevenz_at.contains(&at)
-                && sevenz_at.len() < 32
             {
-                sevenz_at.push(at);
+                if sevenz_at.len() < 32 {
+                    sevenz_at.push(at);
+                } else {
+                    sevenz_overflow = true;
+                }
             }
             if rest.len() >= 512
                 && rest[500] == 0
@@ -37232,15 +37727,18 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 return Some("tar");
             }
             if rest[0] == b'M' && rest.starts_with(b"MSCF") && rest.len() >= 36 {
+                // A cabinet extending past the payload is a
+                // container holding it, not only a cabinet
+                // ending before it: either way stripping
+                // the prefix drops the cabinet whole.
                 let size = u32le(rest, 8) as u64;
                 if rest[4..8] == [0, 0, 0, 0]
                     && rest[12..16] == [0, 0, 0, 0]
                     && rest[20..24] == [0, 0, 0, 0]
                     && size >= 36
-                    && at + size <= offset
                     && rest[24] == 1
                     && rest[25] == 3
-                    && u32le(rest, 16) as u64 <= size
+                    && (36..=size).contains(&(u32le(rest, 16) as u64))
                     && u16le(rest, 26) > 0
                     && u32le(rest, 28) > 0
                 {
@@ -37297,6 +37795,129 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             {
                 return Some("UUE");
             }
+            // Further containers, each judged by header
+            // structure rather than magic alone. A
+            // container in the prefix holds data stripping
+            // would drop, whether it ends before the
+            // payload or extends past it around a stored
+            // copy of the payload.
+            if (rest.starts_with(b"070701") || rest.starts_with(b"070702"))
+                && rest.len() >= 110
+                && rest[6..110].iter().all(|b| b.is_ascii_hexdigit())
+                && rest[94..102]
+                    .iter()
+                    .fold(0u32, |v, b| {
+                        v * 16
+                            + (*b as char).to_digit(16).unwrap_or(0)
+                    })
+                    > 0
+            {
+                return Some("cpio");
+            }
+            if rest.starts_with(b"!<arch>\n")
+                && rest.len() >= 68
+                && &rest[66..68] == b"`\n"
+                && rest[56..66]
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || *b == b' ')
+                && rest[56..66].iter().any(|b| b.is_ascii_digit())
+            {
+                return Some("ar");
+            }
+            if rest.starts_with(&[
+                0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1,
+            ]) && rest.len() >= 76
+                && rest[28..30] == [0xfe, 0xff]
+                && matches!(u16le(rest, 30), 9 | 12)
+                && u16le(rest, 32) == 6
+                && rest[34..40].iter().all(|b| *b == 0)
+                && u32le(rest, 56) == 4096
+            {
+                return Some("OLE compound");
+            }
+            if rest.starts_with(b"MSWIM\0\0\0")
+                && rest.len() >= 48
+                && u32le(rest, 8) == 208
+                && u16le(rest, 40) >= 1
+                && u16le(rest, 42) >= u16le(rest, 40)
+                && u32le(rest, 44) > 0
+            {
+                return Some("WIM");
+            }
+            if rest.starts_with(b"hsqs")
+                && rest.len() >= 48
+                && u32le(rest, 4) > 0
+                && (4096..=1024 * 1024).contains(&u32le(rest, 12))
+                && u32le(rest, 12).is_power_of_two()
+                && u16le(rest, 20) as u32 == u32le(rest, 12).trailing_zeros()
+                && u16le(rest, 26) == 4
+                && u16le(rest, 28) == 0
+                && u64::from_le_bytes(rest[40..48].try_into().unwrap())
+                    >= 96
+            {
+                return Some("SquashFS");
+            }
+            if rest.starts_with(&[0xed, 0xab, 0xee, 0xdb])
+                && rest.len() >= 96
+                && matches!(rest[4], 3 | 4)
+                && u16::from_be_bytes([rest[6], rest[7]]) <= 1
+                && rest[10..76]
+                    .iter()
+                    .all(|b| *b == 0 || (0x20..0x7f).contains(b))
+            {
+                return Some("RPM");
+            }
+            if rest.starts_with(b"QFI\xfb")
+                && rest.len() >= 32
+                && matches!(
+                    u32::from_be_bytes(rest[4..8].try_into().unwrap()),
+                    2 | 3
+                )
+                && (9..=21).contains(&u32::from_be_bytes(
+                    rest[20..24].try_into().unwrap(),
+                ))
+            {
+                return Some("QCOW");
+            }
+            if rest.starts_with(b"conectix")
+                && rest.len() >= 64
+                && u32::from_be_bytes(rest[12..16].try_into().unwrap())
+                    == 0x0001_0000
+                && matches!(
+                    u32::from_be_bytes(rest[60..64].try_into().unwrap()),
+                    2 | 3 | 4
+                )
+            {
+                return Some("VHD");
+            }
+            if rest.starts_with(b"koly")
+                && rest.len() >= 12
+                && u32::from_be_bytes(rest[4..8].try_into().unwrap()) == 4
+                && u32::from_be_bytes(rest[8..12].try_into().unwrap())
+                    == 512
+            {
+                return Some("DMG");
+            }
+            if rest.starts_with(b"%PDF-")
+                && rest.len() >= 8
+                && rest[5].is_ascii_digit()
+                && rest[6] == b'.'
+                && rest[7].is_ascii_digit()
+            {
+                return Some("PDF");
+            }
+            if at > scan_start
+                && rest.len() >= 64
+                && (rest.starts_with(b"MZ")
+                    || rest.starts_with(&[0x7f, b'E', b'L', b'F'])
+                    || rest.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+                    || rest.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+                    || rest.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+                    || rest.starts_with(&[0xca, 0xfe, 0xba, 0xbe]))
+                && damaged_executable(rest)
+            {
+                return Some("executable");
+            }
             let stream_kind = if rest.len() >= 3
                 && rest[0] == 0x1f
                 && rest[1] == 0x8b
@@ -37321,8 +37942,12 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 None
             };
             if let Some(kind) = stream_kind {
-                if streams.len() < 64 && !streams.contains(&(at, kind)) {
-                    streams.push((at, kind));
+                if !streams.contains(&(at, kind)) {
+                    if streams.len() < 64 {
+                        streams.push((at, kind));
+                    } else {
+                        streams_overflow = true;
+                    }
                 }
             }
             i += 1;
@@ -37359,6 +37984,13 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             return Some("ZIP");
         }
     }
+    if zip_overflow || zip_ends.len() > 8 {
+        // Candidates past the validation budget were
+        // never judged; a flood of forged end records
+        // after a real layer must not push the real
+        // layer out of the judged set.
+        return Some("ZIP");
+    }
     // 7z layers: signature header and next header CRCs.
     for at in &sevenz_at {
         let mut head = [0u8; 32];
@@ -37375,19 +38007,19 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             .checked_add(32)
             .and_then(|v| v.checked_add(next_off))
         else {
-            continue;
+            return Some("7z");
         };
-        // A 7z archive at offset 0 is a container, not a
-        // stub, even when it extends past the payload.
-        let limit = if *at == 0 {
-            fs::metadata(path).map(|m| m.len()).unwrap_or(offset)
-        } else {
-            offset
-        };
+        // A 7z archive extending past the payload is a
+        // container holding it, at any offset, not only
+        // at offset 0. A signature header whose CRC
+        // checks out but whose next header cannot be
+        // read inside the file is a damaged layer, not
+        // a signature literal.
+        let limit = fs::metadata(path).map(|m| m.len()).unwrap_or(offset);
         if next_size > 512 * 1024 * 1024
             || header_at.checked_add(next_size).is_none_or(|end| end > limit)
         {
-            continue;
+            return Some("7z");
         }
         let mut next = vec![0u8; next_size as usize];
         if read_exact_at(&mut f, header_at, &mut next).is_ok()
@@ -37396,17 +38028,20 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             return Some("7z");
         }
     }
+    if sevenz_overflow {
+        return Some("7z");
+    }
     for (at, kind) in &streams {
-        // A stream at offset 0 is a container, not a stub,
-        // even when it extends past the payload offset.
-        let limit = if *at == 0 {
-            fs::metadata(path).map(|m| m.len()).unwrap_or(offset)
-        } else {
-            offset
-        };
-        if stream_layer_at(path, *at, limit, kind) {
+        // A stream extending past the payload is a
+        // container holding it, at any offset, not only
+        // at offset 0.
+        let limit = fs::metadata(path).map(|m| m.len()).unwrap_or(offset);
+        if stream_layer_at(path, *at, limit, offset, kind) {
             return Some(kind);
         }
+    }
+    if streams_overflow {
+        return Some("stream");
     }
     None
 }
@@ -50293,6 +50928,495 @@ mod tests {
         env::remove_var("RUSTAR_WORKDIR");
         assert!(refused.is_err(), "unvalidatable prefix layer");
         assert_eq!(fs::read(&layered_exe).unwrap(), layered_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forged_prefix_zip_af_bytesplit_var_list() {
+        let dir = unique_temp_dir("rustrar-forged-prefix").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        fs::write(&b, vec![b'B'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        let b_in = b.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_FRESHEN_ADD", "RUSTAR_AS", "RUSTAR_VOLUME",
+            "RUSTAR_VOLUME_LIST", "RUSTAR_LEVEL", "RUSTAR_HP", "RUSTAR_OVERWRITE",
+            "RUSTAR_SFX", "RUSTAR_SFX_FORMAT", "RUSTAR_SFX_MODULE",
+            "RUSTAR_LISTFILES",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let plain_zip = dir.join("plain.zip");
+        create_archive(&plain_zip, &[a_in.clone()]).unwrap();
+        let zip_bytes = fs::read(&plain_zip).unwrap();
+        let plain_rar = dir.join("plain.rar");
+        create_archive(&plain_rar, &[a_in.clone()]).unwrap();
+        let rar_bytes = fs::read(&plain_rar).unwrap();
+        let plain_7z = dir.join("plain.7z");
+        create_archive(&plain_7z, &[a_in.clone()]).unwrap();
+        let sevenz_bytes = fs::read(&plain_7z).unwrap();
+
+        // An explicit product format waives only replacing
+        // a plain archive of another format. A ZIP with
+        // appended junk is not plain under any name or
+        // product format: add and update refuse it
+        // byte-identical, as do an SFX with junk after
+        // its payload, a stream with junk after its end,
+        // and a header-encrypted archive whose end cannot
+        // be proven without the password.
+        for (label, bytes) in [
+            ("junk.zip", [zip_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            ("junk.rar", [zip_bytes.as_slice(), b"junkjunk".as_slice()].concat()),
+            (
+                "sfx-junk.zip",
+                [b"MZstubstub".as_slice(), zip_bytes.as_slice(), b"junkjunk".as_slice()]
+                    .concat(),
+            ),
+        ] {
+            let path = dir.join(label);
+            fs::write(&path, &bytes).unwrap();
+            for af in ["zip", "rar", "7z"] {
+                env::set_var("RUSTAR_AF", af);
+                env::set_var("RUSTAR_CLI_ADD", "1");
+                let refused = create_archive_inner(&path, &[b_in.clone()]);
+                env::remove_var("RUSTAR_CLI_ADD");
+                assert!(refused.is_err(), "add -af{af} {label}");
+                assert_eq!(fs::read(&path).unwrap(), bytes, "add -af{af} {label}");
+                let refused = update_archive(&path, &[b_in.clone()], false);
+                env::remove_var("RUSTAR_AF");
+                assert!(refused.is_err(), "update -af{af} {label}");
+                assert_eq!(fs::read(&path).unwrap(), bytes, "update -af{af} {label}");
+            }
+        }
+        let targz = dir.join("plain.tar.gz");
+        create_archive(&targz, &[a_in.clone()]).unwrap();
+        let mut targz_junk = fs::read(&targz).unwrap();
+        targz_junk.extend_from_slice(b"junkjunk");
+        fs::write(&targz, &targz_junk).unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&targz, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err(), "stream junk -afzip add");
+        assert_eq!(fs::read(&targz).unwrap(), targz_junk);
+        let hp = dir.join("hp.rar");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("hppw".to_string()));
+        let created = create_archive(&hp, &[a_in.clone()]);
+        env::remove_var("RUSTAR_HP");
+        set_password(None);
+        created.unwrap();
+        let mut hp_junk = fs::read(&hp).unwrap();
+        hp_junk.extend_from_slice(b"junkjunk");
+        fs::write(&hp, &hp_junk).unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&hp, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err(), "header-encrypted junk -afzip add");
+        assert_eq!(fs::read(&hp).unwrap(), hp_junk);
+        // A plain archive of another format still
+        // recreates under an explicit product format.
+        let recreate = dir.join("recreate.rar");
+        fs::write(&recreate, &rar_bytes).unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let created = create_archive_inner(&recreate, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        created.unwrap();
+        assert_eq!(&fs::read(&recreate).unwrap()[..2], b"PK");
+
+        // Byte-split sets: a part beyond a gap and a
+        // second naming scheme are unaccounted parts a
+        // set replacement would delete unread, so add
+        // and update refuse with every part untouched.
+        let half = zip_bytes.len() / 2;
+        let gap_base = dir.join("gap.zip");
+        fs::write(dir.join("gap.zip.001"), &zip_bytes[..half]).unwrap();
+        fs::write(dir.join("gap.zip.002"), &zip_bytes[half..]).unwrap();
+        fs::write(dir.join("gap.zip.004"), b"stale tail data").unwrap();
+        let gap_snapshot: Vec<(PathBuf, Vec<u8>)> = [
+            "gap.zip.001", "gap.zip.002", "gap.zip.004",
+        ]
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&gap_base, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "gap tail add");
+        assert!(update_cmd(&gap_base, &[b_in.clone()], false).is_err(), "gap tail update");
+        assert!(!gap_base.exists(), "gap tail base");
+        for (path, bytes) in &gap_snapshot {
+            assert_eq!(&fs::read(path).unwrap(), bytes, "gap tail {path:?}");
+        }
+        let dup_base = dir.join("dup.zip");
+        fs::write(dir.join("dup.zip.001"), &zip_bytes[..half]).unwrap();
+        fs::write(dir.join("dup.zip.002"), &zip_bytes[half..]).unwrap();
+        fs::write(dir.join("dup.part1.zip"), &zip_bytes).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&dup_base, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "duplicate scheme add");
+        assert!(!dup_base.exists(), "duplicate scheme base");
+        assert_eq!(fs::read(dir.join("dup.part1.zip")).unwrap(), zip_bytes);
+        // The set kind comes from the parts, not the
+        // requested product: a byte-split ZIP set under
+        // a RAR name with junk in its last part refuses
+        // a native-format volume recreate, and a native
+        // set with junk in its last part refuses a
+        // byte-split-format volume recreate.
+        let mut junked_zip = zip_bytes.clone();
+        junked_zip.extend_from_slice(b"junkjunk");
+        let half = junked_zip.len() / 2;
+        let bs_base = dir.join("bs.rar");
+        fs::write(dir.join("bs.rar.001"), &junked_zip[..half]).unwrap();
+        fs::write(dir.join("bs.rar.002"), &junked_zip[half..]).unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_FORCE", "1");
+        let refused = create_archive_inner(&bs_base, &[b_in.clone()]);
+        for key in ["RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_VOLUME", "RUSTAR_FORCE"] {
+            env::remove_var(key);
+        }
+        assert!(refused.is_err(), "byte-split set -afrar recreate");
+        assert!(!bs_base.exists(), "byte-split set base");
+        assert_eq!(fs::read(dir.join("bs.rar.001")).unwrap(), &junked_zip[..half]);
+        assert_eq!(fs::read(dir.join("bs.rar.002")).unwrap(), &junked_zip[half..]);
+        let big = dir.join("big.bin");
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i * 37 % 251) as u8).collect();
+        fs::write(&big, &data).unwrap();
+        let vol_base = dir.join("vol.rar");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_LEVEL", "0");
+        let created = create_archive(&vol_base, &[big.to_string_lossy().into_owned()]);
+        env::remove_var("RUSTAR_VOLUME");
+        env::remove_var("RUSTAR_LEVEL");
+        created.unwrap();
+        let parts = rar_part_siblings(&vol_base, "vol");
+        assert!(parts.len() >= 3, "native parts {parts:?}");
+        let last = parts.last().unwrap().1.clone();
+        let mut last_junked = fs::read(&last).unwrap();
+        last_junked.extend_from_slice(b"junkjunk");
+        fs::write(&last, &last_junked).unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_FORCE", "1");
+        let refused = create_archive_inner(&vol_base, &[b_in.clone()]);
+        for key in ["RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_VOLUME", "RUSTAR_FORCE"] {
+            env::remove_var(key);
+        }
+        assert!(refused.is_err(), "native set -afzip recreate");
+        assert_eq!(fs::read(&last).unwrap(), last_junked);
+        // A plain archive beside a junked byte-split set
+        // does not exempt the set when the operation
+        // replaces it whole.
+        let beside_base = dir.join("beside.zip");
+        fs::write(&beside_base, &zip_bytes).unwrap();
+        let half = junked_zip.len() / 2;
+        fs::write(dir.join("beside.zip.001"), &junked_zip[..half]).unwrap();
+        fs::write(dir.join("beside.zip.002"), &junked_zip[half..]).unwrap();
+        env::set_var("RUSTAR_FRESHEN_ADD", "1");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&beside_base, &[b_in.clone()]);
+        env::remove_var("RUSTAR_FRESHEN_ADD");
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "freshen-add beside junked set");
+        assert_eq!(fs::read(&beside_base).unwrap(), zip_bytes);
+        assert_eq!(fs::read(dir.join("beside.zip.002")).unwrap(), &junked_zip[half..]);
+
+        // Forged prefix containers: a flood of forged
+        // end records after a real ZIP layer, containers
+        // of further formats, a cabinet and a 7z archive
+        // extending past the payload around it, and a
+        // forged certificate-table claim covering a ZIP
+        // layer all refuse module removal byte-identical.
+        let mut flood = zip_bytes.clone();
+        for _ in 0..16 {
+            let mut eocd = b"PK\x05\x06".to_vec();
+            eocd.extend_from_slice(&[0u8; 4]);
+            eocd.extend_from_slice(&1u16.to_le_bytes());
+            eocd.extend_from_slice(&1u16.to_le_bytes());
+            eocd.extend_from_slice(&46u32.to_le_bytes());
+            eocd.extend_from_slice(&0u32.to_le_bytes());
+            eocd.extend_from_slice(&0u16.to_le_bytes());
+            flood.extend_from_slice(&eocd);
+        }
+        flood.extend_from_slice(&zip_bytes);
+        let cpio = {
+            let mut v = b"070701".to_vec();
+            v.extend_from_slice(b"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002".as_slice());
+            v.resize(110, b'0');
+            v[94..102].copy_from_slice(b"00000002");
+            v.extend_from_slice(b"x\0\0\0");
+            v
+        };
+        let ar = {
+            let mut v = b"!<arch>\n".to_vec();
+            v.extend_from_slice(b"x/              0           0     0     100644  0         `\n");
+            v
+        };
+        let ole = {
+            let mut v = vec![0u8; 512];
+            v[..8].copy_from_slice(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+            v[28..30].copy_from_slice(&[0xfe, 0xff]);
+            v[30..32].copy_from_slice(&9u16.to_le_bytes());
+            v[32..34].copy_from_slice(&6u16.to_le_bytes());
+            v[56..60].copy_from_slice(&4096u32.to_le_bytes());
+            v
+        };
+        let wim = {
+            let mut v = vec![0u8; 208];
+            v[..8].copy_from_slice(b"MSWIM\0\0\0");
+            v[8..12].copy_from_slice(&208u32.to_le_bytes());
+            v[40..42].copy_from_slice(&1u16.to_le_bytes());
+            v[42..44].copy_from_slice(&1u16.to_le_bytes());
+            v[44..48].copy_from_slice(&1u32.to_le_bytes());
+            v
+        };
+        let squashfs = {
+            let mut v = vec![0u8; 96];
+            v[..4].copy_from_slice(b"hsqs");
+            v[4..8].copy_from_slice(&1u32.to_le_bytes());
+            v[12..16].copy_from_slice(&131072u32.to_le_bytes());
+            v[20..22].copy_from_slice(&17u16.to_le_bytes());
+            v[26..28].copy_from_slice(&4u16.to_le_bytes());
+            v[40..48].copy_from_slice(&96u64.to_le_bytes());
+            v
+        };
+        let cab_container = {
+            let mut v = b"junkjunkjunkjunk".to_vec();
+            let mut head = vec![0u8; 36];
+            head[..4].copy_from_slice(b"MSCF");
+            head[8..12]
+                .copy_from_slice(&((36 + zip_bytes.len()) as u32).to_le_bytes());
+            head[16..20].copy_from_slice(&36u32.to_le_bytes());
+            head[24] = 1;
+            head[25] = 3;
+            head[26..28].copy_from_slice(&1u16.to_le_bytes());
+            head[28..32].copy_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&head);
+            v
+        };
+        let sevenz_container = {
+            // The payload sits between the packed data
+            // and the next header, inside the archive.
+            let next_off =
+                u64::from_le_bytes(sevenz_bytes[12..20].try_into().unwrap())
+                    as usize;
+            let split = 32 + next_off;
+            let mut v = b"junkjunk".to_vec();
+            v.extend_from_slice(&sevenz_bytes[..split]);
+            let payload_at = v.len() as u64;
+            v.extend_from_slice(&zip_bytes);
+            v.extend_from_slice(&sevenz_bytes[split..]);
+            let new_next_off = next_off + zip_bytes.len();
+            v[8 + 12..8 + 20]
+                .copy_from_slice(&(new_next_off as u64).to_le_bytes());
+            let start_crc = crc32(&v[8 + 12..8 + 32]);
+            v[8 + 8..8 + 12].copy_from_slice(&start_crc.to_le_bytes());
+            assert_eq!(
+                prefix_archive_layer(
+                    &{
+                        let probe = dir.join("sevenz-container.bin");
+                        fs::write(&probe, &v).unwrap();
+                        probe
+                    },
+                    payload_at,
+                ),
+                Some("7z")
+            );
+            v
+        };
+        let pe_cert_forged = {
+            // Minimal PE whose certificate-table claim
+            // covers a ZIP layer; the claim does not
+            // tile as certificate entries, so the layer
+            // stays in the scanned overlay.
+            let mut v = vec![0u8; 384];
+            v[..2].copy_from_slice(b"MZ");
+            v[60..64].copy_from_slice(&64u32.to_le_bytes());
+            v[64..68].copy_from_slice(b"PE\0\0");
+            v[64 + 6..64 + 8].copy_from_slice(&1u16.to_le_bytes());
+            v[64 + 20..64 + 22].copy_from_slice(&240u16.to_le_bytes());
+            let opt = 64 + 24;
+            v[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+            let cert_dir = opt + 112 + 32;
+            let cert_size = zip_bytes.len().div_ceil(8) * 8;
+            v[cert_dir..cert_dir + 4]
+                .copy_from_slice(&384u32.to_le_bytes());
+            v[cert_dir + 4..cert_dir + 8]
+                .copy_from_slice(&(cert_size as u32).to_le_bytes());
+            let section = opt + 240;
+            v[section + 16..section + 20]
+                .copy_from_slice(&16u32.to_le_bytes());
+            v[section + 20..section + 24]
+                .copy_from_slice(&368u32.to_le_bytes());
+            v[section + 36..section + 40]
+                .copy_from_slice(&0x4000_0040u32.to_le_bytes());
+            v.extend_from_slice(&zip_bytes);
+            v.resize(384 + cert_size, 0);
+            v
+        };
+        for (label, prefix) in [
+            ("flood", flood),
+            ("cpio", [cpio.as_slice(), zip_bytes.as_slice()].concat()),
+            ("ar", [ar.as_slice(), zip_bytes.as_slice()].concat()),
+            ("ole", [ole.as_slice(), zip_bytes.as_slice()].concat()),
+            ("wim", [wim.as_slice(), zip_bytes.as_slice()].concat()),
+            (
+                "squashfs",
+                [squashfs.as_slice(), zip_bytes.as_slice()].concat(),
+            ),
+            (
+                "pdf",
+                [b"%PDF-1.7\n".as_slice(), zip_bytes.as_slice()].concat(),
+            ),
+            (
+                "cab-container",
+                [cab_container.as_slice(), zip_bytes.as_slice()].concat(),
+            ),
+            ("sevenz-container", sevenz_container),
+            (
+                "pe-cert",
+                [pe_cert_forged.as_slice(), zip_bytes.as_slice()].concat(),
+            ),
+        ] {
+            let exe = dir.join(format!("forged-{label}.exe"));
+            fs::write(&exe, &prefix).unwrap();
+            if label != "sevenz-container" {
+                // The 7z container case is judged by the
+                // direct prefix check above: its payload
+                // sits inside the container, so no payload
+                // end record reaches the file end for the
+                // hybrid check to find.
+                assert!(hybrid_sfx_layers(&exe), "hybrid {label}");
+            }
+            assert!(convert_from_sfx(&exe).is_err(), "s- {label}");
+            assert_eq!(fs::read(&exe).unwrap(), prefix, "s- {label}");
+            assert!(
+                !dir.join(format!("forged-{label}.zip")).exists(),
+                "s- {label}"
+            );
+        }
+
+        // Secret-looking variable names stay literal in
+        // SFX script expansion, numbered forms included,
+        // while ordinary names still expand.
+        for name in [
+            "EXAMPLE_PASSPHRASE_X",
+            "EXAMPLE_PASSCODE_X",
+            "EXAMPLE_TOTP_X",
+            "EXAMPLE_RECOVERY_CODE_X",
+            "EXAMPLE_PASS1_X",
+            "EXAMPLE_KEY2_X",
+            "EXAMPLE_MNEMONIC_X",
+        ] {
+            env::set_var(name, "s3cr3t-value");
+            assert_eq!(
+                expand_sfx_vars(&format!("%{name}%")),
+                format!("%{name}%"),
+                "{name}"
+            );
+            env::remove_var(name);
+        }
+        env::set_var("EXAMPLE_COMPASS_X", "north");
+        assert_eq!(expand_sfx_vars("%EXAMPLE_COMPASS_X%"), "north");
+        env::remove_var("EXAMPLE_COMPASS_X");
+
+        // List expansion is budgeted as a whole: a list
+        // naming itself many times per level refuses
+        // instead of multiplying without bound, and a
+        // mask list over the size bound refuses.
+        // A chain of lists within the nesting depth,
+        // each naming the next many times: depth alone
+        // allows the multiplication, the budget refuses.
+        for level in (0..8).rev() {
+            let path = dir.join(format!("amplify{level}.txt"));
+            let mut text = String::new();
+            if level == 7 {
+                for _ in 0..20 {
+                    text.push_str("a.txt\n");
+                }
+            } else {
+                let next = dir.join(format!("amplify{}.txt", level + 1));
+                for _ in 0..20 {
+                    text.push_str(&format!("@{}\n", next.display()));
+                }
+            }
+            fs::write(&path, &text).unwrap();
+        }
+        assert!(
+            expand_listfiles(&[format!(
+                "@{}",
+                dir.join("amplify0.txt").display()
+            )])
+            .is_err(),
+            "list amplification"
+        );
+        let big_mask = dir.join("big-mask.txt");
+        fs::write(&big_mask, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+        assert!(
+            read_mask_list(&format!("@{}", big_mask.display()), "-x").is_err(),
+            "mask list bound"
+        );
+        // Entry-name lists are snapshotted for an
+        // elevated relaunch like archiving lists, so a
+        // swap during the prompt cannot change which
+        // entries are deleted or extracted.
+        let entry_list = dir.join("entries.txt");
+        fs::write(&entry_list, "a.txt\n").unwrap();
+        let no_ini = IniSources {
+            refs: Vec::new(),
+            switches: Vec::new(),
+            file_switches: Vec::new(),
+        };
+        for args in [
+            vec![
+                "d".to_string(),
+                plain_zip.to_string_lossy().into_owned(),
+                format!("@{}", entry_list.display()),
+            ],
+            vec![
+                "x".to_string(),
+                plain_zip.to_string_lossy().into_owned(),
+                dir.to_string_lossy().into_owned(),
+                format!("@{}", entry_list.display()),
+            ],
+            vec![
+                "x".to_string(),
+                plain_zip.to_string_lossy().into_owned(),
+                dir.to_string_lossy().into_owned(),
+                format!("-x@{}", entry_list.display()),
+            ],
+        ] {
+            let params = elevation_params_with_ini(
+                &args,
+                &no_ini,
+                &ElevationEnv::default(),
+            )
+            .unwrap();
+            assert!(
+                params
+                    .iter()
+                    .any(|arg| arg.starts_with(LIST_FILE_ARG_PREFIX)),
+                "list snapshot {args:?}: {params:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

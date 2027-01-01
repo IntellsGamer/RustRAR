@@ -270,11 +270,16 @@ fn var_is_secret(name: &str) -> bool {
     if normalized.starts_with("RUSTAR")
         || normalized.starts_with("RARINI")
         || [
-            "PASSWORD", "PASSWD", "SECRET", "TOKEN", "APIKEY",
+            "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
+            "SECRET", "TOKEN", "APIKEY",
             "PRIVATEKEY", "CREDENTIAL", "AUTHKEY", "ACCESSKEY",
             "SESSION", "COOKIE", "BEARER", "CERTIFICATE",
             "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
             "AMQPURL", "MONGODBURI", "WEBHOOK", "KUBECONFIG",
+            "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
+            "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
+            "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
+            "BANKACCOUNT", "ROUTINGNUMBER",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
@@ -302,11 +307,15 @@ fn var_is_secret(name: &str) -> bool {
         tokens.push(token);
     }
     tokens.iter().any(|token| {
+        // A numbered secret is the same secret:
+        // PASS1, KEY2 and OTP2 judge as their word.
+        let word = token.trim_end_matches(|c: char| c.is_ascii_digit());
         matches!(
-            token.as_str(),
+            word,
             "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "CERT"
-                | "JWT" | "OTP" | "MFA" | "PIN" | "DSN" | "SALT"
-                | "VAULT" | "OAUTH" | "PGP"
+                | "JWT" | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN"
+                | "DSN" | "SALT" | "VAULT" | "OAUTH" | "PGP"
+                | "GPG" | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
         )
     })
 }
@@ -2443,6 +2452,10 @@ mod tests {
         for name in [
             "PASS_WORD_X", "DB_PASS_X", "SSH_KEY_X",
             "DATABASE_URL_X", "EXAMPLE_ALIAS_X",
+            "EXAMPLE_PASSPHRASE_X", "EXAMPLE_PASSCODE_X",
+            "EXAMPLE_TOTP_X", "EXAMPLE_RECOVERY_CODE_X",
+            "EXAMPLE_PASS1_X", "EXAMPLE_KEY2_X",
+            "EXAMPLE_MNEMONIC_X",
         ] {
             env::set_var(name, "hunter2");
             assert_eq!(
