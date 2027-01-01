@@ -52,16 +52,61 @@ pub fn favorite_move(favs: &mut Vec<String>, idx: usize, delta: isize) -> Result
 /// decoding is a single left-to-right pass, so a literal
 /// backslash-n in a value round-trips instead of becoming
 /// a newline. Unknown escapes stay literal.
+fn bundle_escape_name(name: &str) -> String {
+    // Keys and section names escape every character the
+    // line grammar treats specially, so a name holding
+    // '=', '[', ']', '#', ';', or edge spaces round-trips
+    // instead of splitting, commenting out, or trimming.
+    let mut out = String::with_capacity(name.len());
+    for (i, c) in name.chars().enumerate() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '=' | '[' | ']' | '#' | ';' => {
+                out.push('\\');
+                out.push(c);
+            }
+            ' ' if i == 0 || i + 1 == name.chars().count() => {
+                out.push_str("\\s");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn bundle_unescape_name(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('s') => out.push(' '),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 pub fn bundle_encode(sections: &BTreeMap<String, BTreeMap<String, String>>) -> String {
     let mut out = String::from("# RustRAR settings bundle v1\n");
     for (sec, kv) in sections {
-        out.push_str(&format!("[{sec}]\n"));
+        out.push_str(&format!("[{}]\n", bundle_escape_name(sec)));
         for (k, v) in kv {
             let escaped = v
                 .replace('\\', "\\\\")
                 .replace('\n', "\\n")
                 .replace('\r', "\\r");
-            out.push_str(&format!("{k}={escaped}\n"));
+            out.push_str(&format!("{}={escaped}\n", bundle_escape_name(k)));
         }
     }
     out
@@ -97,34 +142,143 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
         // or trailing spaces are part of the value.
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') { continue; }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            sec = trimmed[1..trimmed.len()-1].trim().to_string();
+        if trimmed.starts_with('[') {
+            // A section header is the whole line. A malformed
+            // header refuses instead of letting its keys fall
+            // into the previous section. Section names are
+            // case-insensitive, so [EXTRA] and [extra] are
+            // one section, never two that consumers pick
+            // between. An empty section is recorded: it is
+            // how a bundle says "clear this", distinct from
+            // the section being absent.
+            if !trimmed.ends_with(']') || trimmed.len() < 3 {
+                return Err(format!("settings bundle line {}: malformed section header", i + 1));
+            }
+            sec = bundle_unescape_name(trimmed[1..trimmed.len() - 1].trim())
+                .to_ascii_lowercase();
+            if sec.is_empty() {
+                return Err(format!("settings bundle line {}: empty section name", i + 1));
+            }
+            out.entry(sec.clone()).or_default();
             continue;
         }
-        let (k, v) = line.split_once('=').ok_or_else(|| format!("settings bundle line {}: expected key=value", i+1))?;
-        out.entry(sec.clone()).or_default().insert(k.trim().into(), bundle_unescape(v));
+        // The first unescaped '=' splits key from value; an
+        // escaped one is part of the key.
+        let mut split = None;
+        let mut escaped = false;
+        for (at, c) in line.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '=' {
+                split = Some(at);
+                break;
+            }
+        }
+        let at = split.ok_or_else(|| {
+            format!("settings bundle line {}: expected key=value", i + 1)
+        })?;
+        let key = bundle_unescape_name(line[..at].trim());
+        if key.is_empty() {
+            return Err(format!("settings bundle line {}: empty key", i + 1));
+        }
+        out.entry(sec.clone())
+            .or_default()
+            .insert(key, bundle_unescape(&line[at + 1..]));
     }
     if out.is_empty() { return Err("settings bundle is empty".into()); }
     Ok(out)
 }
 
+/// The bundle sections of a settings file, when it carries
+/// any: Some(bundle) when [extra] or [favorites] is present
+/// (an empty section counts, it clears), None for a plain
+/// core/ini file, and Err when a bundle section is present
+/// but malformed, so import refuses whole instead of
+/// applying the core values and silently dropping the rest.
+pub fn bundle_sections(
+    text: &str,
+) -> Result<Option<BTreeMap<String, BTreeMap<String, String>>>, String> {
+    match bundle_decode(text) {
+        Ok(bundle) => {
+            if bundle.contains_key("extra") || bundle.contains_key("favorites") {
+                Ok(Some(bundle))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) => {
+            let claims_bundle = text.lines().any(|line| {
+                let line = line.trim();
+                line.strip_prefix('[')
+                    .and_then(|rest| rest.split(']').next())
+                    .is_some_and(|name| {
+                        matches!(
+                            name.trim().to_ascii_lowercase().as_str(),
+                            "extra" | "favorites"
+                        )
+                    })
+            });
+            if claims_bundle {
+                Err(e)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Favorites from a bundle section, in list order. Keys are
 /// fav<index>; sorting them as text scrambles the list
 /// past nine entries (fav10 before fav2), so the numeric
-/// suffix decides. Non-numeric keys keep text order after.
+/// suffix decides.
 pub fn bundle_favorites(section: &BTreeMap<String, String>) -> Vec<String> {
-    let mut items: Vec<(usize, &String, &String)> = section
+    // Only fav<index> keys are favorites; any other key in
+    // the section is not a path and must not become one.
+    // fav01 and fav1 name one slot: the canonical spelling
+    // wins, so the list never gains a duplicate entry.
+    let mut by_index: BTreeMap<usize, (bool, &String)> = BTreeMap::new();
+    for (k, v) in section {
+        let Some(index) = k
+            .strip_prefix("fav")
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let canonical = *k == format!("fav{index}");
+        match by_index.get(&index) {
+            Some(&(existing_canonical, _)) if existing_canonical || !canonical => {}
+            _ => {
+                by_index.insert(index, (canonical, v));
+            }
+        }
+    }
+    // Favorites persist one per line; a value carrying a
+    // line break would split into two favorites on save.
+    by_index
+        .into_values()
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.contains(['\n', '\r']))
+        .collect()
+}
+
+/// Extra-section entries safe to persist in the line-based
+/// extra file: identifier keys and single-line values. A
+/// bundle value carrying a line break, or a key carrying
+/// '=', would otherwise inject further settings on save.
+pub fn bundle_extra(
+    section: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    section
         .iter()
-        .map(|(k, v)| {
-            let index = k
-                .strip_prefix("fav")
-                .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or(usize::MAX);
-            (index, k, v)
+        .filter(|(k, v)| {
+            !k.is_empty()
+                && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && !v.contains(['\n', '\r'])
         })
-        .collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    items.into_iter().map(|(_, _, v)| v.clone()).collect()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Theme package: a folder/zip-name with theme.txt key=value colors.
@@ -372,6 +526,38 @@ mod tests {
             bundle_favorites(&favs),
             (0..12).map(|i| format!("path{i}")).collect::<Vec<_>>()
         );
+        // Hostile names round-trip; empty sections survive
+        // as "clear this"; section case is canonical.
+        let mut s = BTreeMap::new();
+        let mut kv = BTreeMap::new();
+        kv.insert("a=b".into(), "v".into());
+        kv.insert("#hash".into(), "v".into());
+        kv.insert(" padded ".into(), "v".into());
+        kv.insert("[bracket]".into(), "v".into());
+        s.insert("extra".into(), kv);
+        s.insert("favorites".into(), BTreeMap::new());
+        assert_eq!(bundle_decode(&bundle_encode(&s)).unwrap(), s);
+        let decoded = bundle_decode("[EXTRA]\nk=v\n[Favorites]\n").unwrap();
+        assert_eq!(decoded["extra"]["k"], "v");
+        assert!(decoded["favorites"].is_empty());
+        // Malformed headers and empty keys refuse instead
+        // of leaking keys into the previous section.
+        assert!(bundle_decode("[extra] junk\nk=v\n").is_err());
+        assert!(bundle_decode("[extra\nk=v\n").is_err());
+        assert!(bundle_decode("[]\nk=v\n").is_err());
+        assert!(bundle_decode("[extra]\n=v\n").is_err());
+        // Favorites: only fav<index> keys, one entry per
+        // slot, canonical spelling wins.
+        let favs: BTreeMap<String, String> = [
+            ("fav01".into(), "padded".into()),
+            ("fav1".into(), "canonical".into()),
+            ("fav0".into(), "first".into()),
+            ("note".into(), "not-a-path".into()),
+            ("favx".into(), "nope".into()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(bundle_favorites(&favs), vec!["first", "canonical"]);
     }
     #[test] fn security_consumers() {
         assert!(prohibited_blocked("x.EXE", true, "*.exe;*.bat"));

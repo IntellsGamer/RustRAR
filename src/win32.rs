@@ -12629,27 +12629,65 @@ fn import_settings(app: *mut App) {
             &[("Settings", "*.toml;*.ini"), ("All files", "*.*")],
             None,
         ) {
-            // Full bundle: [core] toml-ish + [extra] + [favorites]
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                if text.contains("[extra]") || text.contains("[favorites]") {
-                    if let Ok(bundle) = crate::batch2::bundle_decode(&text) {
-                        if let Some(extra) = bundle.get("extra") {
-                            let map: HashMap<String,String> = extra.iter().map(|(k,v)|(k.clone(),v.clone())).collect();
-                            let _ = save_kv(&extra_path(), &map);
-                        }
-                        if let Some(favs) = bundle.get("favorites") {
-                            let lines = crate::batch2::bundle_favorites(favs);
-                            let _ = save_lines(&favorites_path(), &lines);
-                            (*app).favorites = lines;
-                        }
+            // Full bundle: [core] toml-ish + [extra] +
+            // [favorites]. Legacy-decoded like the core
+            // settings, so a non-UTF-8 value cannot drop
+            // the bundle half; a malformed bundle refuses
+            // whole instead of importing partially. Core
+            // lands first, so a failed core save leaves the
+            // current extra/favorites untouched.
+            let bundle = match std::fs::read(&p) {
+                Ok(raw) => match crate::batch2::bundle_sections(
+                    &crate::decode_config_text(&raw),
+                ) {
+                    Ok(bundle) => bundle,
+                    Err(e) => {
+                        err_box((*app).hwnd, &format!("Import failed: {e}"));
+                        return;
                     }
+                },
+                Err(e) => {
+                    err_box((*app).hwnd, &format!("Import failed: {e}"));
+                    return;
                 }
-            }
+            };
             let settings = crate::load_settings_from(&p);
             match crate::save_settings(&settings) {
                 Ok(()) => {
+                    let mut failure: Option<String> = None;
+                    if let Some(bundle) = bundle {
+                        // An empty section clears; an absent
+                        // one leaves current values alone.
+                        if let Some(extra) = bundle.get("extra") {
+                            let map: HashMap<String, String> =
+                                crate::batch2::bundle_extra(extra)
+                                    .into_iter()
+                                    .collect();
+                            if let Err(e) = save_kv(&extra_path(), &map) {
+                                failure = Some(e.to_string());
+                            }
+                        }
+                        if failure.is_none() {
+                            if let Some(favs) = bundle.get("favorites") {
+                                let lines = crate::batch2::bundle_favorites(favs);
+                                match save_lines(&favorites_path(), &lines) {
+                                    Ok(()) => (*app).favorites = lines,
+                                    Err(e) => failure = Some(e.to_string()),
+                                }
+                            }
+                        }
+                    }
                     apply_settings_env(&settings);
-                    info_box((*app).hwnd, &format!("Settings imported from {}", p.display()));
+                    match failure {
+                        Some(e) => err_box(
+                            (*app).hwnd,
+                            &format!("Core settings imported, bundle failed: {e}"),
+                        ),
+                        None => info_box(
+                            (*app).hwnd,
+                            &format!("Settings imported from {}", p.display()),
+                        ),
+                    }
                 }
                 Err(e) => err_box((*app).hwnd, &format!("Import failed: {e}")),
             }
@@ -12712,16 +12750,17 @@ fn export_settings(app: *mut App, ini: bool) {
                 }
                 return;
             }
+            // One atomic write of core + bundle: reading
+            // the file back and rewriting it in place
+            // truncated the export on a read failure and
+            // followed a planted symlink at the target.
             let bundle_result = (|| -> io::Result<()> {
-                crate::save_settings_to(&settings, &path)?;
                 let mut sections = std::collections::BTreeMap::new();
                 let extra: std::collections::BTreeMap<String,String> = load_kv(&extra_path()).into_iter().collect();
                 sections.insert("extra".to_string(), extra);
                 let favs: std::collections::BTreeMap<String,String> = (*app).favorites.iter().enumerate().map(|(i,f)|(format!("fav{i}"), f.clone())).collect();
                 sections.insert("favorites".to_string(), favs);
-                let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-                text.push_str(&crate::batch2::bundle_encode(&sections));
-                std::fs::write(&path, text)
+                crate::save_settings_bundle_to(&settings, &path, &sections)
             })();
             match bundle_result {
                 Ok(()) => info_box((*app).hwnd, &format!("Settings exported to {}", path.display())),
