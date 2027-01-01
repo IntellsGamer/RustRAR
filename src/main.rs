@@ -675,13 +675,36 @@ pub(crate) fn scrub_external_env(
     for key in OP_ENV_EXCLUSIONS {
         cmd.env_remove(key);
     }
+    // The lists above name the variables known today; the
+    // namespace is the boundary. A variable under this
+    // program's own prefixes that no list names yet (a new
+    // option, a differently-cased spelling on a system
+    // whose environment is case-insensitive) is still this
+    // program's state, not the child's configuration.
+    for key in own_env_keys_present() {
+        cmd.env_remove(&key);
+    }
     cmd
+}
+
+/// Environment keys present in this process under this
+/// program's own prefixes, whatever their spelling.
+fn own_env_keys_present() -> Vec<std::ffi::OsString> {
+    env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            upper.starts_with("RUSTAR_")
+                || upper.starts_with("RUSTRAR_")
+                || upper.starts_with("RARINI")
+        })
+        .collect()
 }
 
 /// Every variable `scrub_external_env` removes, for the
 /// launches that inherit the environment implicitly.
-fn external_env_keys() -> Vec<&'static str> {
-    let mut keys: Vec<&'static str> = Vec::new();
+fn external_env_keys() -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
     for key in CREDENTIAL_ENV_VARS
         .iter()
         .chain(CANONICAL_OP_ENV.iter())
@@ -689,13 +712,19 @@ fn external_env_keys() -> Vec<&'static str> {
         .chain(GUI_ENV_VARS.iter())
         .chain(OP_ENV_EXCLUSIONS.iter())
     {
-        if !keys.contains(key) {
-            keys.push(key);
+        if !keys.iter().any(|k| k == key) {
+            keys.push((*key).to_string());
         }
     }
     for (_, env_key) in SETTINGS_ENV_PROJECTION {
-        if !keys.contains(env_key) {
-            keys.push(env_key);
+        if !keys.iter().any(|k| k == env_key) {
+            keys.push((*env_key).to_string());
+        }
+    }
+    for key in own_env_keys_present() {
+        let key = key.to_string_lossy().into_owned();
+        if !keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+            keys.push(key);
         }
     }
     keys
@@ -785,15 +814,19 @@ pub(crate) fn with_credential_env_scrubbed<T>(
 ) -> Option<T> {
     let _lock = env_try_lock()?;
     let keys = external_env_keys();
-    let saved: Vec<(&str, Option<std::ffi::OsString>)> =
-        keys.iter().map(|k| (*k, env::var_os(k))).collect();
+    let saved: Vec<(String, Option<std::ffi::OsString>)> =
+        keys.iter().map(|k| (k.clone(), env::var_os(k))).collect();
     for key in &keys {
         env::remove_var(key);
     }
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
     for (key, value) in saved {
-        if key != "RARINISWITCHES" && CREDENTIAL_ENV_VARS.contains(&key) {
+        if !key.eq_ignore_ascii_case("RARINISWITCHES")
+            && CREDENTIAL_ENV_VARS
+                .iter()
+                .any(|held| held.eq_ignore_ascii_case(&key))
+        {
             continue;
         }
         match value {
@@ -5641,10 +5674,20 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
     let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
     let fname = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // The set may be named by a part (`vol.zip.001`,
+    // `vol.part1.rar`) as well as by its base (`vol.zip`,
+    // `vol.rar`): parts carry the base, so scan for that
+    // either way. Scanning for the part name itself found
+    // no siblings, and a replacement then left the rest
+    // of the set stale beside the new archive.
+    let native = native_rar_volumes(archive) || is_rar_volume_name(&fname);
+    let fname = parse_volume_name(&fname)
+        .map(|(_, _, _, _, base)| base)
+        .filter(|base| !base.is_empty())
+        .unwrap_or(fname);
     let stem = archive_stem(&fname);
     // An SFX first volume (`stem.part1.exe`) heads a native set
     // whose remaining parts are `.rar`; they are siblings too.
-    let native = native_rar_volumes(archive) || is_rar_volume_name(&fname);
     let split_prefix = format!("{}.", fname.to_lowercase());
     let part_prefix = format!("{}.part", stem.to_lowercase());
     let stem_lower = stem.to_lowercase();
@@ -5685,7 +5728,18 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
                         })
                 })
             });
-            if byte_split || native_part || old_part || recovery {
+            // Spanned ZIP parts (`stem.z01` beside the final
+            // `stem.zip`) belong to the set too: leaving them
+            // out of the scan made them invisible to every
+            // set guard, so a replacement left them stale
+            // and unaccounted beside the new archive.
+            let spanned = is_zip_name(&fname)
+                && lower
+                    .strip_prefix(&format!("{stem_lower}.z"))
+                    .is_some_and(|d| {
+                        d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit())
+                    });
+            if byte_split || native_part || old_part || recovery || spanned {
                 out.push(e.path());
             }
         }
@@ -15980,6 +16034,14 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // waives only the foreign-format refusal: appended data
     // after the archive end is not the format being chosen,
     // and recreating over it would drop it silently.
+    // An explicit-format plain recreate replaces the set
+    // beside the plain name whole (the trailing-data set
+    // check treats it as the target): capture its parts
+    // by identity once the checks pass, and remove them
+    // once the new archive is built. Leaving them behind
+    // shadowed the new archive with a stale set whose
+    // entries no longer matched anything.
+    let mut replaced_set_parts: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
     if env::var("RUSTAR_CLI_ADD").is_ok_and(|v| v == "1")
         || env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1")
         || env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1")
@@ -15992,6 +16054,19 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             ensure_recreate_target_set(archive, "add/update")?;
         }
         ensure_no_trailing_data_set(archive, "add/update")?;
+        if !af.is_empty()
+            && volume_size().is_none()
+            && env::var("RUSTAR_VOLUME_ACTIVE").is_err()
+        {
+            replaced_set_parts = existing_volume_files(archive)
+                .into_iter()
+                .filter(|part| !same_path(part, archive))
+                .map(|part| {
+                    let id = stable_file_identity(&part);
+                    (part, id)
+                })
+                .collect();
+        }
     }
     if password().is_some() && tar_name {
         return Err(bad("tar formats cannot be encrypted; use rar, zip or 7z for password protection"));
@@ -16081,7 +16156,13 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
                 return Err(bad("-as synchronize cannot be combined with volumes (-v)"));
             }
             let freshen = env::var("RUSTAR_FRESHEN").is_ok_and(|v| v == "1");
-            if freshen || env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1") {
+            // An explicit product format recreates the set
+            // in that format; the gated-update routes below
+            // preserve the existing format and its entries,
+            // so they must not preempt it.
+            if af.is_empty()
+                && (freshen || env::var("RUSTAR_UPDATE").is_ok_and(|v| v == "1"))
+            {
                 // -u/-f with -v: gated update of the existing
                 // set, repacked at the requested volume size
                 // (stale tail removed by the repack), or a
@@ -16199,11 +16280,18 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             env::var("RUSTAR_OVERWRITE").as_deref(),
             Ok("skip") | Ok("ask")
         );
+    // An explicit product format on an update/freshen is
+    // a deliberate recreate in that format, exactly as on
+    // `a`: without this, the update routes below preserved
+    // the existing format and entries (a solid RAR repack
+    // under `-afzip`, a byte-split resplit under `-afrar`)
+    // and the requested product never happened.
     let format_mismatch = existing_regular
-        && !update_mode
-        && (direct_create
-            || (cli_add && (!af.is_empty() || detect_mismatch))
-            || (!af.is_empty() && detect_mismatch));
+        && ((!update_mode
+            && (direct_create
+                || (cli_add && (!af.is_empty() || detect_mismatch))
+                || (!af.is_empty() && detect_mismatch)))
+            || (!af.is_empty() && update_mode));
     // Add/update onto an SFX archive would rebuild the
     // payload at offset 0 and silently strip the stub, for
     // RAR as much as ZIP. That holds when the file was
@@ -16274,6 +16362,31 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     };
     if result.is_ok() {
         progress_finish_create(archive);
+        // The recreate replaced the set whole: remove its
+        // parts now that the new archive exists. A part
+        // that changed during the build is not deleted;
+        // the failure names it instead of leaving a stale
+        // set silently beside the new archive.
+        let mut stale_failures = Vec::new();
+        for (part, id) in &replaced_set_parts {
+            match remove_staged_file_id(part, *id) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if fs::symlink_metadata(part).is_ok() {
+                        stale_failures
+                            .push(format!("{} ({e})", part.display()));
+                    }
+                }
+            }
+        }
+        if !stale_failures.is_empty() {
+            return Err(bad(&format!(
+                "recreated {} but the previous volume set could not be removed: {}",
+                archive.display(),
+                stale_failures.join("; ")
+            )));
+        }
     }
     result
 }
@@ -21180,6 +21293,19 @@ fn sfx_setup_parts(setup: &str) -> Vec<String> {
     parts
 }
 
+/// A Setup command as program and arguments with %VAR%
+/// references expanded. The command is split first and
+/// each part expanded on its own: expanding the whole
+/// string first let a value containing spaces or quotes
+/// move the program boundary and inject arguments the
+/// script never wrote.
+fn sfx_setup_parts_expanded(setup: &str) -> Vec<String> {
+    sfx_setup_parts(setup)
+        .iter()
+        .map(|part| expand_sfx_vars(part))
+        .collect()
+}
+
 impl SfxOptions {
     fn any(&self) -> bool {
         self.title.is_some()
@@ -21906,15 +22032,34 @@ fn sfx_var_is_secret(name: &str) -> bool {
 
 /// True when `value` is a credential this process holds,
 /// whatever name it was read through: an alias variable
-/// carrying the same password is the same secret.
+/// carrying the same password is the same secret. The
+/// held set is the credential environment variables and
+/// the in-memory password store: the store is where the
+/// password actually lives once startup has scrubbed it
+/// out of the environment (and where a switch, a saved
+/// password, or an SFX argv password puts it), so judging
+/// by the environment alone missed the real password.
+/// Containment runs both ways: a value embedding the
+/// credential, and a value that is the credential
+/// embedded in a carrier string such as an ini switch
+/// list, are both the secret.
 fn sfx_value_is_credential(value: &str) -> bool {
-    !value.is_empty()
-        && CREDENTIAL_ENV_VARS.iter().any(|key| {
-            env::var(key).is_ok_and(|held| {
-                held == value
-                    || (held.len() >= 4 && value.contains(&held))
-            })
-        })
+    if value.is_empty() {
+        return false;
+    }
+    let mut held: Vec<String> = CREDENTIAL_ENV_VARS
+        .iter()
+        .filter_map(|key| env::var(key).ok())
+        .collect();
+    if let Some(pw) = password() {
+        held.push(pw);
+    }
+    held.iter().any(|held| {
+        !held.is_empty()
+            && (held == value
+                || (held.len() >= 4 && value.contains(held.as_str()))
+                || (value.len() >= 4 && held.contains(value)))
+    })
 }
 
 /// Expand %VAR% environment references in SFX script values
@@ -22846,6 +22991,12 @@ fn run_sfx_stub_argv(exe: &Path, argv: &SfxArgv) -> io::Result<()> {
         true,
         std::sync::atomic::Ordering::Relaxed,
     );
+    // The attempted flag is this run's state: a Setup
+    // attempted by an earlier stub run in the same process
+    // must not block this run's elevation rerun, and this
+    // run's attempt must still be visible to the caller
+    // afterwards so it never reruns Setup elevated.
+    SFX_SETUP_ATTEMPTED.store(false, std::sync::atomic::Ordering::Relaxed);
     let prev_quiet = QUIET_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
     match opts.silent_level {
         // No stdout progress, no warnings, no error text:
@@ -22874,7 +23025,7 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
     // A malformed script fails before prompts or extraction,
     // never after files are already written.
     if let Some(setup) = &opts.setup {
-        if sfx_setup_parts(&expand_sfx_vars(setup)).is_empty() {
+        if sfx_setup_parts_expanded(setup).is_empty() {
             return Err(bad("SFX Setup command is empty"));
         }
     }
@@ -23076,14 +23227,13 @@ fn run_sfx_stub_inner(exe: &Path, opts: &SfxOptions) -> io::Result<()> {
             // during extraction; prove the payload end
             // again before any of it runs.
             ensure_sfx_setup_payload_proven(exe)?;
-            let setup = expand_sfx_vars(script_setup);
             if opts.silent_level != 1 {
                 // The script text, not the expanded form:
                 // expanded values belong to this machine's
                 // environment, not to the console or a log.
                 println!("Running setup: {script_setup}");
             }
-            let parts = sfx_setup_parts(&setup);
+            let parts = sfx_setup_parts_expanded(script_setup);
             let Some((program, args)) = parts.split_first() else {
                 return Err(bad("SFX Setup command is empty"));
             };
@@ -29232,9 +29382,19 @@ fn byte_split_parts(
     let mut native: Vec<PathBuf> = Vec::new();
     let mut unaccounted: Vec<PathBuf> = Vec::new();
     for part in existing {
-        if !part.is_file()
-            || ends_with_ci(&part.to_string_lossy(), ".rev")
-        {
+        // A part that is not a regular file (a directory, a
+        // symlink, a fifo) is not a part a sequence can
+        // account for: reading through it or deleting it
+        // unread is exactly what the unaccounted refusal
+        // exists to prevent, so it refuses like a gap part
+        // instead of being skipped over.
+        let regular = fs::symlink_metadata(part)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+        if !regular {
+            unaccounted.push(part.clone());
+            continue;
+        }
+        if ends_with_ci(&part.to_string_lossy(), ".rev") {
             continue;
         }
         let name = part
@@ -29380,8 +29540,31 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
         return Err(unaccounted_parts_refusal(archive, what, &unaccounted));
     }
     let Some((_, _, _, sequence)) = scheme else {
+        // A native or old-naming set: the first volume
+        // carries any stub. Replacing the set whole would
+        // strip it exactly as rebuilding a plain SFX
+        // archive would, so it refuses the same way
+        // instead of passing because the stub is packaged
+        // as a volume.
+        for part in &parts {
+            let name = part
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if parse_volume_name(&name).is_some_and(|(_, num, _, _, _)| num == 1) {
+                ensure_not_sfx(part, what)?;
+            }
+        }
         return Ok(());
     };
+    // The reassembled whole is judged under the set's
+    // base name, not a part name: a part suffix names no
+    // format, and judging by it would exempt the whole.
+    let fname = parse_volume_name(&fname)
+        .map(|(_, _, _, _, base)| base)
+        .filter(|base| !base.is_empty())
+        .unwrap_or(fname);
     let (tmp, tmp_file) = unique_temp_file(
         "rustrar-split-check",
         &format!(".{fname}"),
@@ -29417,6 +29600,20 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
                 archive.display()
             )));
         }
+        // The reassembled whole must also be a plain
+        // archive (or a small garbage placeholder), the
+        // same verdict a plain file gets: an executable,
+        // an SFX payload behind a stub, or format magic
+        // in front of other data does not become
+        // replaceable by being byte-split into parts.
+        // A plain archive of another format may be
+        // replaced, as on the plain-file path.
+        ensure_no_foreign_magic_named(&tmp, &tmp, what, true).map_err(|e| {
+            bad(&format!(
+                "{what} cannot modify {} in place: its volume set is not a plain archive ({e})",
+                archive.display()
+            ))
+        })?;
         Ok(())
     })();
     let _ = fs::remove_file(&tmp);
@@ -30486,7 +30683,26 @@ fn ensure_no_foreign_magic_named(
     } else {
         None
     };
-    let Some(named) = named else { return Ok(()) };
+    // A name that names no format (`out.bin`, `out.exe`,
+    // a first part) is still judged on a deliberate
+    // recreate: the explicit product format names what
+    // will replace the file, and returning early here let
+    // that switch waive the executable, damaged-signature
+    // and embedded-payload refusals along with the
+    // cross-format one. Only the plain-archive waiver
+    // applies, under any name.
+    let (named, named_label) = match named {
+        Some(named) => (named, format_label(named)),
+        None if allow_plain_cross_format => {
+            match env::var("RUSTAR_AF").unwrap_or_default().as_str() {
+                "zip" => (Format::Zip, "ZIP"),
+                "rar" => (Format::Rar, "RAR"),
+                "7z" => (Format::SevenZ, "7z"),
+                _ => (Format::Zip, "archive"),
+            }
+        }
+        None => return Ok(()),
+    };
     // Plain tar is detected by name alone, so sniff its
     // header directly: tar contents under another name are
     // still a real archive, not a garbage placeholder. A
@@ -30541,7 +30757,7 @@ fn ensure_no_foreign_magic_named(
                     "{what} cannot modify {} in place: its contents are {}, not the {} its name suggests; rename it to match its contents first",
                     named_path.display(),
                     format_label(contents),
-                    format_label(named)
+                    named_label
                 )));
             }
         }
@@ -30599,7 +30815,7 @@ fn ensure_no_foreign_magic_named(
         return Err(bad(&format!(
             "{what} cannot modify {} in place: its contents are an executable, not the {} its name suggests; refusing to rebuild over it",
             named_path.display(),
-            format_label(named)
+            named_label
         )));
     }
     // A damaged signature is still a signature: a flipped
@@ -30643,14 +30859,14 @@ fn ensure_no_foreign_magic_named(
         return Err(bad(&format!(
             "{what} cannot modify {} in place: it is a large zero-filled file, not the {} its name suggests; refusing to rebuild over it",
             named_path.display(),
-            format_label(named)
+            named_label
         )));
     }
     if let Some(label) = embedded_archive_signature(contents_path) {
         return Err(bad(&format!(
             "{what} cannot modify {} in place: it carries a {label} payload behind a prefix, not the {} its name suggests; refusing to rebuild over it",
             named_path.display(),
-            format_label(named)
+            named_label
         )));
     }
     Ok(())
@@ -33027,7 +33243,11 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     // the first part so `u -v<size> vol.rar` updates the set
     // at the requested volume size instead of failing rc7.
     let set_path;
+    // An explicit product format recreates at the name
+    // given, so a native set named by its base stays
+    // named by its base instead of resolving to part 1.
     let archive = if !archive.is_file()
+        && env::var("RUSTAR_AF").map_or(true, |v| v.is_empty())
         && native_rar_volumes(archive)
         && first_volume_path(archive).is_file()
     {
@@ -33074,7 +33294,33 @@ fn update_cmd(archive: &Path, inputs: &[String], freshen_only: bool) -> io::Resu
     // -af names the product format; it does not waive the
     // appended-data refusal.
     ensure_no_trailing_data_set(archive, "update")?;
-    let updated = if archive.is_file()
+    // An explicit product format is a deliberate recreate
+    // in that format. The repack and resplit routes below
+    // preserve the existing format and entries, so they
+    // must not preempt it: a plain archive recreates
+    // through update_archive, a set named by its base (or
+    // a volume recreate) through create_archive_inner
+    // with the update flag set so its guards and set
+    // replacement run.
+    let updated = if env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+        if archive.is_file() && volume_size().is_none() {
+            update_archive(archive, inputs, freshen_only)
+        } else if freshen_only
+            && !archive.is_file()
+            && existing_volume_files(archive).is_empty()
+        {
+            Err(bad(&format!("{} does not exist", archive.display())))
+        } else {
+            let prev_update = env::var("RUSTAR_UPDATE").ok();
+            env::set_var("RUSTAR_UPDATE", "1");
+            let recreated = create_archive_inner(archive, inputs);
+            match prev_update {
+                Some(v) => env::set_var("RUSTAR_UPDATE", v),
+                None => env::remove_var("RUSTAR_UPDATE"),
+            }
+            recreated
+        }
+    } else if archive.is_file()
         && matches!(detect(archive), Ok(Format::Rar))
         && (is_volume_set(archive)
             || volume_size().is_some()
@@ -33171,13 +33417,24 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     }
     ensure_no_trailing_data(archive, "update")?;
     ensure_unlocked(archive)?;
-    if is_volume_set(archive) {
-        return Err(bad("cannot update a volume set in place; reassemble it first"));
-    }
     // Explicit -af<format> names the product format: recreate it
     // fresh instead of updating the stale archive in place and
     // carrying its entries over (same rule as `a -afrar`).
+    // The set beside the plain name is replaced whole too:
+    // it is checked as a set first, captured by identity,
+    // and removed once the new archive is built, instead
+    // of being left stale beside it.
     if env::var("RUSTAR_AF").is_ok_and(|v| !v.is_empty()) {
+        ensure_no_trailing_data_set(archive, "update")?;
+        let replaced_set_parts: Vec<(PathBuf, Option<(u64, u64)>)> =
+            existing_volume_files(archive)
+                .into_iter()
+                .filter(|part| !same_path(part, archive))
+                .map(|part| {
+                    let id = stable_file_identity(&part);
+                    (part, id)
+                })
+                .collect();
         let prev_update = env::var("RUSTAR_UPDATE").ok();
         let prev_freshen = env::var("RUSTAR_FRESHEN").ok();
         let prev_cli_add = env::var("RUSTAR_CLI_ADD").ok();
@@ -33197,7 +33454,31 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
             Some(v) => env::set_var("RUSTAR_CLI_ADD", v),
             None => env::remove_var("RUSTAR_CLI_ADD"),
         }
-        return r;
+        r?;
+        let mut stale_failures = Vec::new();
+        for (part, id) in &replaced_set_parts {
+            match remove_staged_file_id(part, *id) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if fs::symlink_metadata(part).is_ok() {
+                        stale_failures
+                            .push(format!("{} ({e})", part.display()));
+                    }
+                }
+            }
+        }
+        if !stale_failures.is_empty() {
+            return Err(bad(&format!(
+                "recreated {} but the previous volume set could not be removed: {}",
+                archive.display(),
+                stale_failures.join("; ")
+            )));
+        }
+        return Ok(());
+    }
+    if is_volume_set(archive) {
+        return Err(bad("cannot update a volume set in place; reassemble it first"));
     }
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     if oh_active() && !ends_with_ci(&name, ".rar") && !is_tar_name(&name) {
@@ -52782,6 +53063,300 @@ mod tests {
                 "list snapshot {args:?}: {params:?}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn af_recreate_set_secret_setup_guards() {
+        let dir = unique_temp_dir("rustrar-af-set-guards").unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, vec![b'A'; 3000]).unwrap();
+        fs::write(&b, vec![b'B'; 3000]).unwrap();
+        let a_in = a.to_string_lossy().into_owned();
+        let b_in = b.to_string_lossy().into_owned();
+        for key in [
+            "RUSTAR_FORCE", "RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_UPDATE",
+            "RUSTAR_FRESHEN", "RUSTAR_FRESHEN_ADD", "RUSTAR_AS", "RUSTAR_VOLUME",
+            "RUSTAR_VOLUME_LIST", "RUSTAR_LEVEL", "RUSTAR_HP", "RUSTAR_OVERWRITE",
+            "RUSTAR_SFX", "RUSTAR_SFX_FORMAT", "RARINISWITCHES",
+            "RUSTAR_PASSWORD", "EXAMPLE_ALIAS_X", "EXAMPLE_DIR_X",
+            "RUSTAR_FUTURE_X", "rustar_lower_x", "RUSTRAR_FUTURE_X",
+        ] {
+            env::remove_var(key);
+        }
+        set_password(None);
+        let plain_zip = dir.join("plain.zip");
+        create_archive(&plain_zip, &[a_in.clone()]).unwrap();
+        let zip_bytes = fs::read(&plain_zip).unwrap();
+        let half = zip_bytes.len() / 2;
+        let names_of = |path: &Path| -> Vec<String> {
+            list_entry_infos(path)
+                .unwrap()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        };
+
+        // A name that names no format does not waive the
+        // executable / SFX / damaged-signature refusals
+        // under an explicit product format; a plain
+        // archive under such a name still recreates.
+        for (label, bytes) in [
+            ("victim.bin", b"MZstubstub".to_vec()),
+            (
+                "victim.exe",
+                [b"MZstubstub".as_slice(), zip_bytes.as_slice()].concat(),
+            ),
+            ("damaged.bin", b"PX\x03\x04junkjunk".to_vec()),
+        ] {
+            let path = dir.join(label);
+            fs::write(&path, &bytes).unwrap();
+            env::set_var("RUSTAR_AF", "zip");
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused = create_archive_inner(&path, &[b_in.clone()]);
+            env::remove_var("RUSTAR_CLI_ADD");
+            env::remove_var("RUSTAR_AF");
+            assert!(refused.is_err(), "unnamed -afzip {label}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "unnamed {label}");
+        }
+        let plain_bin = dir.join("plain.bin");
+        fs::write(&plain_bin, &zip_bytes).unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let created = create_archive_inner(&plain_bin, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        created.unwrap();
+        assert_eq!(detect(&plain_bin).unwrap(), Format::Rar);
+        assert_eq!(names_of(&plain_bin), ["b.txt"]);
+
+        // Packaging does not waive the plain-archive
+        // verdict: a byte-split SFX or executable set
+        // refuses an explicit-format recreate, plain and
+        // volume forms alike, with every part untouched.
+        let sfx_bytes =
+            [b"MZstubstub".as_slice(), zip_bytes.as_slice()].concat();
+        let sfx_half = sfx_bytes.len() / 2;
+        fs::write(dir.join("sfxset.zip.001"), &sfx_bytes[..sfx_half]).unwrap();
+        fs::write(dir.join("sfxset.zip.002"), &sfx_bytes[sfx_half..]).unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_FORCE", "1");
+        let refused =
+            create_archive_inner(&dir.join("sfxset.zip"), &[b_in.clone()]);
+        for key in ["RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_VOLUME", "RUSTAR_FORCE"] {
+            env::remove_var(key);
+        }
+        assert!(refused.is_err(), "byte-split SFX set -afrar volume");
+        assert_eq!(
+            fs::read(dir.join("sfxset.zip.001")).unwrap(),
+            &sfx_bytes[..sfx_half]
+        );
+        assert!(!dir.join("sfxset.zip").exists());
+        let exe_bytes = [b"MZ".as_slice(), vec![0u8; 4000].as_slice()].concat();
+        fs::write(dir.join("exeset.zip.001"), &exe_bytes[..2000]).unwrap();
+        fs::write(dir.join("exeset.zip.002"), &exe_bytes[2000..]).unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused =
+            create_archive_inner(&dir.join("exeset.zip"), &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err(), "byte-split executable set -afzip");
+        assert!(!dir.join("exeset.zip").exists());
+
+        // A set named by its first part is judged as a
+        // set: junk in the last part refuses, parts kept.
+        let mut junked = zip_bytes.clone();
+        junked.extend_from_slice(b"junkjunk");
+        let junk_half = junked.len() / 2;
+        fs::write(dir.join("first.zip.001"), &junked[..junk_half]).unwrap();
+        fs::write(dir.join("first.zip.002"), &junked[junk_half..]).unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused =
+            create_archive_inner(&dir.join("first.zip.001"), &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err(), "first-part junked set -afrar");
+        assert_eq!(
+            fs::read(dir.join("first.zip.002")).unwrap(),
+            &junked[junk_half..]
+        );
+
+        // Parts no sequence accounts for refuse instead
+        // of being skipped: a directory part, a spanned
+        // ZIP part, and a symlinked part.
+        fs::write(dir.join("dirpart.zip.001"), &zip_bytes[..half]).unwrap();
+        fs::write(dir.join("dirpart.zip.002"), &zip_bytes[half..]).unwrap();
+        fs::create_dir(dir.join("dirpart.zip.004")).unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused =
+            create_archive_inner(&dir.join("dirpart.zip"), &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "directory part add");
+        assert!(dir.join("dirpart.zip.004").is_dir());
+        assert!(!dir.join("dirpart.zip").exists());
+        let span = dir.join("span.zip");
+        fs::write(&span, &zip_bytes).unwrap();
+        fs::write(dir.join("span.z01"), b"spanned part").unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&span, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err(), "spanned part -afrar");
+        assert_eq!(fs::read(&span).unwrap(), zip_bytes);
+        assert_eq!(fs::read(dir.join("span.z01")).unwrap(), b"spanned part");
+        #[cfg(unix)]
+        {
+            let target = dir.join("link-target.bin");
+            fs::write(&target, &zip_bytes[..half]).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("linkset.zip.001"))
+                .unwrap();
+            fs::write(dir.join("linkset.zip.002"), &zip_bytes[half..]).unwrap();
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused =
+                create_archive_inner(&dir.join("linkset.zip"), &[b_in.clone()]);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(refused.is_err(), "symlink part add");
+            assert_eq!(fs::read(&target).unwrap(), &zip_bytes[..half]);
+            assert!(!dir.join("linkset.zip").exists());
+        }
+
+        // An explicit-format plain recreate replaces the
+        // set beside it whole: the parts are removed once
+        // the new archive is built, not left stale.
+        let beside = dir.join("beside.zip");
+        fs::write(&beside, &zip_bytes).unwrap();
+        fs::write(dir.join("beside.zip.001"), &zip_bytes[..half]).unwrap();
+        fs::write(dir.join("beside.zip.002"), &zip_bytes[half..]).unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let created = create_archive_inner(&beside, &[b_in.clone()]);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        created.unwrap();
+        assert_eq!(detect(&beside).unwrap(), Format::Rar);
+        assert_eq!(names_of(&beside), ["b.txt"]);
+        assert!(!dir.join("beside.zip.001").exists(), "beside set removed");
+        assert!(!dir.join("beside.zip.002").exists(), "beside set removed");
+        // The same through update, set named by its base.
+        fs::write(dir.join("setonly.zip.001"), &zip_bytes[..half]).unwrap();
+        fs::write(dir.join("setonly.zip.002"), &zip_bytes[half..]).unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        let updated = update_cmd(&dir.join("setonly.zip"), &[b_in.clone()], false);
+        env::remove_var("RUSTAR_AF");
+        updated.unwrap();
+        assert_eq!(detect(&dir.join("setonly.zip")).unwrap(), Format::Rar);
+        assert_eq!(names_of(&dir.join("setonly.zip")), ["b.txt"]);
+        assert!(!dir.join("setonly.zip.001").exists(), "setonly removed");
+        assert!(!dir.join("setonly.zip.002").exists(), "setonly removed");
+
+        // An explicit product format on update recreates
+        // in that format: the password-RAR repack route
+        // and the byte-split resplit route preserve the
+        // existing format and must not preempt it.
+        let enc = dir.join("enc.rar");
+        set_password(Some("enc-password".to_string()));
+        create_archive(&enc, &[a_in.clone()]).unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        let updated = update_cmd(&enc, &[b_in.clone()], false);
+        env::remove_var("RUSTAR_AF");
+        updated.unwrap();
+        assert_eq!(detect(&enc).unwrap(), Format::Zip);
+        assert_eq!(names_of(&enc), ["b.txt"]);
+        set_password(None);
+        fs::write(dir.join("bsvol.zip.001"), &zip_bytes[..half]).unwrap();
+        fs::write(dir.join("bsvol.zip.002"), &zip_bytes[half..]).unwrap();
+        env::set_var("RUSTAR_AF", "rar");
+        env::set_var("RUSTAR_VOLUME", "10240");
+        env::set_var("RUSTAR_FORCE", "1");
+        let updated =
+            update_cmd(&dir.join("bsvol.zip"), &[b_in.clone()], false);
+        for key in ["RUSTAR_AF", "RUSTAR_VOLUME", "RUSTAR_FORCE"] {
+            env::remove_var(key);
+        }
+        updated.unwrap();
+        assert!(dir.join("bsvol.part1.rar").is_file(), "native product");
+        assert!(!dir.join("bsvol.zip.001").exists(), "byte-split removed");
+        assert_eq!(names_of(&dir.join("bsvol.part1.rar")), ["b.txt"]);
+
+        // The held password lives in the in-memory store
+        // once the environment is scrubbed: an alias
+        // carrying it, or embedding it, stays literal, as
+        // does the password embedded in an ini switch
+        // string. Benign names still expand.
+        set_password(Some("store-secret-value".to_string()));
+        for value in ["store-secret-value", "prefix store-secret-value suffix"] {
+            env::set_var("EXAMPLE_ALIAS_X", value);
+            assert_eq!(
+                expand_sfx_vars("setup.exe %EXAMPLE_ALIAS_X%"),
+                "setup.exe %EXAMPLE_ALIAS_X%",
+                "store alias {value}"
+            );
+        }
+        env::remove_var("EXAMPLE_ALIAS_X");
+        set_password(None);
+        env::set_var("RARINISWITCHES", "-hpini-secret-value");
+        env::set_var("EXAMPLE_ALIAS_X", "ini-secret-value");
+        assert_eq!(
+            expand_sfx_vars("%EXAMPLE_ALIAS_X%"),
+            "%EXAMPLE_ALIAS_X%",
+            "ini-embedded alias"
+        );
+        env::remove_var("EXAMPLE_ALIAS_X");
+        env::remove_var("RARINISWITCHES");
+        env::set_var("EXAMPLE_DIR_X", "north");
+        assert_eq!(expand_sfx_vars("%EXAMPLE_DIR_X%"), "north");
+        // Expansion cannot inject Setup arguments: the
+        // command is split first, each part expanded.
+        env::set_var("EXAMPLE_DIR_X", "C:\\a b\" /evil");
+        assert_eq!(
+            sfx_setup_parts_expanded("setup.exe %EXAMPLE_DIR_X%"),
+            ["setup.exe", "C:\\a b\" /evil"]
+        );
+        assert_eq!(
+            sfx_setup_parts_expanded("\"%EXAMPLE_DIR_X%\\setup.exe\" /quiet"),
+            ["C:\\a b\" /evil\\setup.exe", "/quiet"]
+        );
+        env::remove_var("EXAMPLE_DIR_X");
+
+        // A child program inherits nothing under this
+        // program's own prefixes, listed or not, whatever
+        // the spelling.
+        env::set_var("RUSTAR_FUTURE_X", "1");
+        env::set_var("rustar_lower_x", "1");
+        env::set_var("RUSTRAR_FUTURE_X", "1");
+        let mut cmd = std::process::Command::new("true");
+        scrub_external_env(&mut cmd);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for key in ["RUSTAR_FUTURE_X", "rustar_lower_x", "RUSTRAR_FUTURE_X"] {
+            assert!(removed.iter().any(|k| k == key), "scrub {key}");
+            env::remove_var(key);
+        }
+
+        // The Setup-attempted flag is per stub run: an
+        // attempt by an earlier run in this process does
+        // not carry into the next run.
+        SFX_SETUP_ATTEMPTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let dest = dir.join("sfx-dest");
+        let argv = SfxArgv {
+            silent_level: 1,
+            dest: Some(dest.to_string_lossy().into_owned()),
+            overwrite: Some("overwrite".to_string()),
+            password: None,
+        };
+        run_sfx_stub_argv(&plain_zip, &argv).unwrap();
+        assert!(!sfx_setup_attempted(), "attempted flag reset per run");
+        assert!(dest.join("a.txt").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

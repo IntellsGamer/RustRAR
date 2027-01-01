@@ -324,6 +324,10 @@ fn var_is_secret(name: &str) -> bool {
 /// True when `value` is a credential this process holds,
 /// whatever name it was read through: an alias variable
 /// carrying the same password is the same secret.
+/// Containment runs both ways: a value embedding the
+/// credential, and a value that is the credential
+/// embedded in a carrier string such as an ini switch
+/// list, are both the secret.
 fn value_is_credential(value: &str) -> bool {
     !value.is_empty()
         && [
@@ -336,8 +340,10 @@ fn value_is_credential(value: &str) -> bool {
         .iter()
         .any(|key| {
             env::var(key).is_ok_and(|held| {
-                held == value
-                    || (held.len() >= 4 && value.contains(&held))
+                !held.is_empty()
+                    && (held == value
+                        || (held.len() >= 4 && value.contains(&held))
+                        || (value.len() >= 4 && held.contains(value)))
             })
         })
 }
@@ -1499,6 +1505,19 @@ fn setup_parts(setup: &str) -> Vec<String> {
     parts
 }
 
+/// A Setup command as program and arguments with %VAR%
+/// references expanded. The command is split first and
+/// each part expanded on its own: expanding the whole
+/// string first let a value containing spaces or quotes
+/// move the program boundary and inject arguments the
+/// script never wrote.
+fn setup_parts_expanded(setup: &str) -> Vec<String> {
+    setup_parts(setup)
+        .iter()
+        .map(|part| expand_vars(part))
+        .collect()
+}
+
 fn probe_dir(dir: &Path) -> io::Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1964,7 +1983,7 @@ fn setup_drive_refusal(
     setup: &str,
     resolve: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<(), String> {
-    for token in setup_parts(&expand_vars(setup)) {
+    for token in setup_parts_expanded(setup) {
         let candidate = token.rsplit('=').next().unwrap_or(&token);
         if is_drive_path(candidate) && resolve(candidate)? != candidate {
             return Err(
@@ -2069,7 +2088,7 @@ fn run() -> io::Result<()> {
     // A malformed script fails before prompts or extraction,
     // never after files are already written.
     if let Some(setup) = &script.setup {
-        if setup_parts(&expand_vars(setup)).is_empty() {
+        if setup_parts_expanded(setup).is_empty() {
             return Err(bad("SFX Setup command is empty"));
         }
     }
@@ -2221,8 +2240,7 @@ fn run() -> io::Result<()> {
             eprintln!("{msg}");
         }
         if let Some(script_setup) = &script.setup {
-            let setup = expand_vars(script_setup);
-            let parts = setup_parts(&setup);
+            let parts = setup_parts_expanded(script_setup);
             let Some((program, args)) = parts.split_first() else {
                 return Err(bad("SFX Setup command is empty"));
             };
@@ -2240,11 +2258,16 @@ fn run() -> io::Result<()> {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             // Setup is another program: it inherits no
             // credential or operation environment. Every
-            // RUSTAR_* variable is operation state for this
-            // stub, not configuration for the child.
+            // variable under this program's own prefixes,
+            // whatever its spelling, is operation state for
+            // this stub, not configuration for the child.
             let mut setup_cmd = std::process::Command::new(&program_path);
             for (key, _) in env::vars_os() {
-                if key.to_string_lossy().starts_with("RUSTAR_") {
+                let upper = key.to_string_lossy().to_ascii_uppercase();
+                if upper.starts_with("RUSTAR_")
+                    || upper.starts_with("RUSTRAR_")
+                    || upper.starts_with("RARINI")
+                {
                     setup_cmd.env_remove(&key);
                 }
             }
@@ -2535,9 +2558,32 @@ mod tests {
         }
         env::remove_var("RUSTAR_PASSWORD");
         env::remove_var("EXAMPLE_API_TOKEN");
+        // The password embedded in an ini switch string
+        // is the same secret through an alias name.
+        env::set_var("RARINISWITCHES", "-hpini-secret-value");
+        env::set_var("EXAMPLE_ALIAS_X", "ini-secret-value");
+        assert_eq!(
+            expand_vars("%EXAMPLE_ALIAS_X%"),
+            "%EXAMPLE_ALIAS_X%",
+            "ini-embedded alias"
+        );
+        env::remove_var("EXAMPLE_ALIAS_X");
+        env::remove_var("RARINISWITCHES");
         env::set_var("EXAMPLE_COMPASS_X", "north");
         assert_eq!(expand_vars("%EXAMPLE_COMPASS_X%"), "north");
         env::remove_var("EXAMPLE_COMPASS_X");
+        // Expansion cannot inject Setup arguments: the
+        // command is split first, each part expanded.
+        env::set_var("EXAMPLE_DIR_X", "C:\\a b\" /evil");
+        assert_eq!(
+            setup_parts_expanded("setup.exe %EXAMPLE_DIR_X%"),
+            ["setup.exe", "C:\\a b\" /evil"]
+        );
+        assert_eq!(
+            setup_parts_expanded("\"%EXAMPLE_DIR_X%\\setup.exe\" /quiet"),
+            ["C:\\a b\" /evil\\setup.exe", "/quiet"]
+        );
+        env::remove_var("EXAMPLE_DIR_X");
         // Classic argv overrides parse; the guard counts
         // only leading; unknown arguments refuse.
         let (elevated, retry, argv, carry) = parse_stub_argv(&[
