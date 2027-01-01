@@ -50359,7 +50359,10 @@ mod tests {
         let mut entry = zip
             .by_index_decrypt(0, b"repairpw")
             .unwrap();
-        assert_eq!(entry.compression(), zip::CompressionMethod::Aes);
+        // The zip reader reports the underlying compression
+        // method; encryption is the separate flag.
+        assert!(entry.encrypted());
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
         let mut text = String::new();
         entry.read_to_string(&mut text).unwrap();
         assert_eq!(text, "salvage secret payload");
