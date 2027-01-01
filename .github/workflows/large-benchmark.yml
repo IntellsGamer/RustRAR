@@ -27,6 +27,8 @@ on:
         description: Extract with RustRAR native decoder (the only decoder; kept for dispatch compatibility)
         type: boolean
         default: true
+permissions:
+  contents: read
 jobs:
   large:
     runs-on: windows-latest

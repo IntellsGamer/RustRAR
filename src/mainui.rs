@@ -231,6 +231,30 @@ pub fn activate_show_command(iconic: bool) -> i32 {
     }
 }
 
+/// Wrapped line count of a message-box text at roughly
+/// 52 characters per line, the dark dialog's measure. The
+/// dark box caps its height, so a text needing more lines
+/// than the cap must go to the native box instead: an
+/// error the user cannot read in full (the tail of a long
+/// path, the actual failure after a preamble) is worse
+/// than a light box in a dark theme.
+pub fn msg_box_wrapped_lines(text: &str) -> usize {
+    text.lines()
+        .map(|line| {
+            let chars = line.chars().count();
+            (chars / 52).max(1)
+                + usize::from(chars % 52 > 0 && chars > 52)
+        })
+        .sum::<usize>()
+        .max(1)
+}
+
+/// Whether the themed dark message box can show the whole
+/// text within its height cap.
+pub fn dark_msg_box_fits(text: &str) -> bool {
+    msg_box_wrapped_lines(text) <= 18
+}
+
 /// Address-bar history: most recent first, deduplicated
 /// case-insensitively (Windows paths), capped.
 pub fn push_address_history(history: &mut Vec<String>, entry: &str, cap: usize) {
@@ -570,6 +594,17 @@ mod tests {
         // minimized, otherwise show as-is (maximized stays so).
         assert_eq!(activate_show_command(true), 9); // SW_RESTORE
         assert_eq!(activate_show_command(false), 5); // SW_SHOW
+    }
+
+    #[test]
+    fn dark_msg_box_only_when_text_fits() {
+        assert!(dark_msg_box_fits("short error"));
+        assert!(dark_msg_box_fits(&"x".repeat(52 * 18)));
+        // Past the height cap the native box takes over
+        // instead of clipping the tail of the error.
+        assert!(!dark_msg_box_fits(&"x".repeat(52 * 18 + 1)));
+        assert!(!dark_msg_box_fits(&"line\n".repeat(19)));
+        assert_eq!(msg_box_wrapped_lines(""), 1);
     }
 
     #[test]

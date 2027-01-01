@@ -1024,12 +1024,14 @@ fn dark_msg_box(owner: HWND, text: &str, caption: &str, style: u32) -> Option<i3
         4 => IDNO,
         _ => IDCANCEL,
     };
-    // Height from wrapped lines at ~52 chars per line in 210 DU.
-    let lines: usize = text
-        .lines()
-        .map(|l| (l.chars().count() / 52).max(1) + usize::from(l.chars().count() % 52 > 0 && l.chars().count() > 52))
-        .sum::<usize>()
-        .clamp(1, 18);
+    // Height from wrapped lines at ~52 chars per line in
+    // 210 DU. A text past the height cap falls back to
+    // the native box, which grows: clipping the tail of
+    // a long error hides the part that matters.
+    if !crate::mainui::dark_msg_box_fits(text) {
+        return None;
+    }
+    let lines: usize = crate::mainui::msg_box_wrapped_lines(text).clamp(1, 18);
     let text_h = (lines as i32) * 9 + 4;
     let mut spec = DlgSpec::new(caption, 226, text_h + 34);
     spec.no_buttons = true;
@@ -1481,7 +1483,7 @@ fn load_kv(path: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
     // Legacy decode: one non-UTF-8 value must not drop
     // every saved setting to defaults.
-    if let Ok(raw) = std::fs::read(path) {
+    if let Some(raw) = crate::read_small_config(path) {
         let text = crate::decode_config_text(&raw);
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -1510,7 +1512,7 @@ fn save_kv(path: &Path, map: &HashMap<String, String>) -> io::Result<()> {
     crate::atomic_write(path, text.as_bytes())
 }
 fn load_lines(path: &Path) -> Vec<String> {
-    std::fs::read(path)
+    crate::read_small_config(path)
         .map(|raw| {
             crate::decode_config_text(&raw)
                 .lines()
@@ -12736,33 +12738,15 @@ fn import_settings(app: *mut App) {
             // whole instead of importing partially. Core
             // lands first, so a failed core save leaves the
             // current extra/favorites untouched.
-            let bundle = match std::fs::read(&p) {
-                Ok(raw) => {
-                    let text = crate::decode_config_text(&raw);
-                    // A file carrying no settings at all
-                    // must not import as defaults over the
-                    // current settings.
-                    if !crate::settings_text_recognized(&text) {
-                        err_box(
-                            (*app).hwnd,
-                            "Import failed: no settings found in that file",
-                        );
-                        return;
-                    }
-                    match crate::batch2::bundle_sections(&text) {
-                        Ok(bundle) => bundle,
-                        Err(e) => {
-                            err_box((*app).hwnd, &format!("Import failed: {e}"));
-                            return;
-                        }
-                    }
-                }
+            // One bounded read is the whole import: core
+            // and bundle parse from the same bytes.
+            let (settings, bundle) = match crate::read_settings_import(&p) {
+                Ok(import) => import,
                 Err(e) => {
                     err_box((*app).hwnd, &format!("Import failed: {e}"));
                     return;
                 }
             };
-            let settings = crate::load_settings_from(&p);
             match crate::save_settings(&settings) {
                 Ok(()) => {
                     let mut failure: Option<String> = None;
@@ -19514,7 +19498,10 @@ pub fn create_sfx_shortcut(
     };
     let name = crate::sfx_shortcut_name(&raw_name)
         .ok_or_else(|| io::Error::other("SFX shortcut name is not a plain file name"))?;
-    let link_path = folder.join(format!("{name}.lnk"));
+    let link_path = folder.join(format!(
+        "{}.lnk",
+        crate::sfx_shortcut_link_name(&name)
+    ));
     // Whatever sits at the .lnk name is removed itself,
     // never saved through: a link or junction would
     // redirect the save to its target outside the known

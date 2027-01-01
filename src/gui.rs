@@ -183,7 +183,7 @@ fn load_extra() -> HashMap<String, String> {
     let mut map = HashMap::new();
     // Legacy decode: one non-UTF-8 value must not drop
     // every saved setting to defaults.
-    if let Ok(raw) = std::fs::read(extra_path()) {
+    if let Some(raw) = crate::read_small_config(&extra_path()) {
         let text = crate::decode_config_text(&raw);
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -226,7 +226,7 @@ fn lines_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 fn load_lines(name: &str) -> Vec<String> {
-    std::fs::read(lines_path(name))
+    crate::read_small_config(&lines_path(name))
         .map(|raw| {
             crate::decode_config_text(&raw)
                 .lines()
@@ -2718,31 +2718,15 @@ impl App {
         // non-UTF-8 value cannot drop the bundle half, and
         // a malformed bundle refuses whole instead of
         // importing partially over the current settings.
-        let bundle = match std::fs::read(&path) {
-            Ok(raw) => {
-                let text = crate::decode_config_text(&raw);
-                // A file carrying no settings at all must
-                // not import as defaults over the current
-                // settings.
-                if !crate::settings_text_recognized(&text) {
-                    self.status =
-                        "Cannot import settings: no settings found in that file".into();
-                    return;
-                }
-                match crate::batch2::bundle_sections(&text) {
-                    Ok(bundle) => bundle,
-                    Err(e) => {
-                        self.status = format!("Cannot import settings: {e}");
-                        return;
-                    }
-                }
-            }
+        // One bounded read is the whole import: core and
+        // bundle parse from the same bytes.
+        let (settings, bundle) = match crate::read_settings_import(&path) {
+            Ok(import) => import,
             Err(e) => {
                 self.status = format!("Cannot import settings: {e}");
                 return;
             }
         };
-        let settings = crate::load_settings_from(&path);
         if let Err(e) = crate::save_settings(&settings) {
             self.status = format!("Cannot import settings: {e}");
             return;
@@ -6146,12 +6130,21 @@ impl App {
                                             },
                                         ),
                                         (
+                                            // The snapshot states
+                                            // the checkbox both
+                                            // ways, so no ambient
+                                            // value can decide
+                                            // whether names are
+                                            // encrypted.
                                             "RUSTAR_HP",
-                                            if self.add_encrypt_names {
-                                                Some("1".into())
-                                            } else {
-                                                None
-                                            },
+                                            Some(
+                                                if self.add_encrypt_names {
+                                                    "1"
+                                                } else {
+                                                    "0"
+                                                }
+                                                .into(),
+                                            ),
                                         ),
                                         (
                                             "RUSTAR_HT",
@@ -6711,64 +6704,85 @@ fn format_number(n: u64) -> String {
     out
 }
 
+/// Whether a failed Glow start may fall back at all, and
+/// whether the software-rendering relaunch is the next
+/// step. A session that already started (the app was
+/// created) and then errored is not a renderer failure:
+/// falling back would resurrect a window the user may
+/// have just closed. The relaunch runs once (its marker
+/// is set in the child) and only when software rendering
+/// was not already in force, since relaunching into the
+/// same configuration can only fail the same way.
+fn render_fallback(
+    started: bool,
+    mesa_marker_present: bool,
+    already_software: bool,
+) -> (bool, bool) {
+    let fallback = !started;
+    (fallback, fallback && !mesa_marker_present && !already_software)
+}
+
 pub fn run(archive: Option<PathBuf>) -> std::io::Result<()> {
-    // Native OpenGL (glow) preferred. Mesa software OpenGL only when
-    // native OpenGL fails (RDP, old VMs, missing GPU drivers): its DLLs
-    // live in mesa\ beside the exe, never beside the exe itself, so a
-    // PC with a real GPU never loads them. wgpu is the last fallback.
-    match run_with(eframe::Renderer::Glow, archive.clone()) {
+    // Native OpenGL (glow) preferred. Mesa software OpenGL
+    // only when native OpenGL fails to start (remote
+    // desktops, old VMs, missing GPU drivers), by
+    // relaunching this same executable with the software
+    // rasterizer forced; wgpu is the last fallback. This
+    // front end is the non-Windows one, so there are no
+    // Mesa DLLs to stage: the system Mesa reads the
+    // environment below.
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    match run_with(eframe::Renderer::Glow, archive.clone(), &started) {
         Ok(()) => Ok(()),
         Err(e) => {
-            if std::env::var_os("RUSTRAR_MESA").is_none() && relaunch_with_mesa(&archive) {
+            let (fallback, relaunch) = render_fallback(
+                started.load(std::sync::atomic::Ordering::SeqCst),
+                std::env::var_os("RUSTRAR_MESA").is_some(),
+                std::env::var("LIBGL_ALWAYS_SOFTWARE").is_ok_and(|v| v == "1"),
+            );
+            if !fallback {
+                return Err(e);
+            }
+            if relaunch && relaunch_with_mesa(&archive) {
                 return Ok(());
             }
             eprintln!("rustrar: OpenGL failed ({e}), trying wgpu");
-            run_with(eframe::Renderer::Wgpu, archive)
+            run_with(eframe::Renderer::Wgpu, archive, &started)
         }
     }
 }
 
-/// Relaunch self from a staging folder with Mesa DLLs beside the exe
-/// copy, so opengl32.dll resolves to Mesa. PATH does not work: the
-/// loader finds System32 opengl32 first. Returns true when spawned.
+/// Relaunch this same executable with Mesa's software
+/// rasterizer forced, so a broken or absent GPU driver
+/// does not decide whether the window opens. Running the
+/// same path keeps portable-mode config resolution and
+/// every other exe-relative lookup identical to this
+/// copy. Returns true when spawned; the child carries
+/// the marker, so its own failure falls through to wgpu
+/// instead of relaunching again.
 fn relaunch_with_mesa(archive: &Option<PathBuf>) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    let Some(dir) = exe.parent() else { return false };
-    let mesa = dir.join("mesa");
-    if !mesa.join("opengl32.dll").exists() {
-        return false;
-    }
-    let stage = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RustRAR-mesa");
-    if std::fs::create_dir_all(&stage).is_err() {
-        return false;
-    }
-    let staged_exe = stage.join("rustrar.exe");
-    if std::fs::copy(&exe, &staged_exe).is_err() {
-        return false;
-    }
-    for dll in ["opengl32.dll", "libgallium_wgl.dll", "libglapi.dll"] {
-        if std::fs::copy(mesa.join(dll), stage.join(dll)).is_err() {
-            return false;
-        }
-    }
-    let mut cmd = std::process::Command::new(&staged_exe);
+    let mut cmd = std::process::Command::new(&exe);
     // A fresh GUI copy: no credentials, and none of the
     // launching process's operation choices or role guards
     // (background/elevated-retry) leak into it. Config and
     // vault locations stay, so it opens the same settings.
     crate::scrub_credential_env(&mut cmd);
     crate::scrub_operation_env(&mut cmd);
-    cmd.env("RUSTRAR_MESA", "1").env("GALLIUM_DRIVER", "llvmpipe");
+    cmd.env("RUSTRAR_MESA", "1")
+        .env("LIBGL_ALWAYS_SOFTWARE", "1")
+        .env("GALLIUM_DRIVER", "llvmpipe");
     if let Some(a) = archive {
         cmd.arg(a);
     }
     cmd.spawn().is_ok()
 }
 
-fn run_with(renderer: eframe::Renderer, archive: Option<PathBuf>) -> std::io::Result<()> {
+fn run_with(
+    renderer: eframe::Renderer,
+    archive: Option<PathBuf>,
+    started: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
     // RustRAR logo as window icon.
     let icon = image::load_from_memory(APP_ICON_PNG).ok().map(|img| {
         let rgba = img.to_rgba8();
@@ -6788,10 +6802,15 @@ fn run_with(renderer: eframe::Renderer, archive: Option<PathBuf>) -> std::io::Re
         renderer,
         ..Default::default()
     };
+    let started = started.clone();
     eframe::run_native(
         "RustRAR",
         options,
         Box::new(move |cc| {
+            // The app is being created: from here an error
+            // is a session error, not a renderer start
+            // failure, and must not fall back.
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
             // Segoe UI from Windows itself when present, softer than
             // egui's bundled font.
             if let Ok(font) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
@@ -6821,6 +6840,20 @@ fn run_with(renderer: eframe::Renderer, archive: Option<PathBuf>) -> std::io::Re
 
 #[cfg(test)]
 mod decode_tests {
+    #[test]
+    fn render_fallback_only_before_start_and_relaunch_once() {
+        // Glow never started: fall back, relaunching into
+        // software rendering first.
+        assert_eq!(super::render_fallback(false, false, false), (true, true));
+        // The relaunched copy (marker set) or a copy
+        // already on software rendering goes to wgpu.
+        assert_eq!(super::render_fallback(false, true, false), (true, false));
+        assert_eq!(super::render_fallback(false, false, true), (true, false));
+        // A session that started and then errored is not
+        // a renderer failure: no fallback resurrects it.
+        assert_eq!(super::render_fallback(true, false, false), (false, false));
+    }
+
     #[test]
     fn neutral_op_env_injects_no_compression_choices() {
         let env = super::neutral_op_env(Some("secret".into()), true);

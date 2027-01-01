@@ -303,11 +303,11 @@ Exit codes follow the classic convention (`0` success, `6` missing archive,
 
 RustRAR is built in the open and moving fast — new releases land
 constantly, the manually dispatched CI build workflow captures
-dialog screenshots in light and dark theme and drives the key
-dialogs with hard assertions, and interoperability is byte-checked
-both ways against the original archiver in the decoder-oracle
-workflow (manually dispatched, and on pushes that touch the RAR
-decoders): the most recent recorded oracle run was
+dialog screenshots in light and dark theme as evidence and drives
+the key dialogs in separate steps with hard assertions, and
+interoperability is byte-checked both ways against the original
+archiver in the manually dispatched decoder-oracle workflow: the
+most recent recorded oracle run was
 **442 pass / 0 fail** (24 documented skips where the
 original console tool cannot read a format at all) covering
 solid/encrypted/header-encrypted/volume/recovery/comment/SFX
@@ -692,11 +692,11 @@ where rarpar is installed locally — rarpar is not in the Ubuntu
 archives, so that leg skips (and says so) in CI and is covered
 there by the `.rev` spec-conformance unit test instead.
 
-CI is not per-push: the build, benchmark and release workflows
-are manually dispatched (`workflow_dispatch`), and the
-decoder-oracle workflow additionally runs on pushes that touch
-the RAR decoders. A green badge therefore means the last
-dispatched run passed, not that every commit was built by CI.
+CI is not per-push: every workflow (build, benchmark,
+decoder-oracle and release) is manually dispatched
+(`workflow_dispatch`) only. A green badge therefore means the
+last dispatched run passed, not that every commit was built
+by CI.
 
 ## License
 
