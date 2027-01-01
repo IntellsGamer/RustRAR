@@ -29,6 +29,10 @@ static CREDENTIAL_STORE: std::sync::Mutex<[Option<String>; 3]> =
     std::sync::Mutex::new([None, None, None]);
 
 pub fn scrub_credential_env() {
+    // Environment mutation takes the shared lock, like
+    // every other path that rewrites variables around an
+    // operation or a launch.
+    let _lock = crate::env_lock();
     for (slot, key) in CREDENTIAL_ENV_KEYS.iter().enumerate() {
         // var_os, not var: a non-UTF-8 credential value is
         // still a credential. Reading it with var() would
@@ -48,22 +52,6 @@ pub fn scrub_credential_env() {
             std::env::remove_var(key);
         }
     }
-}
-
-/// Stored credentials as environment pairs, for relaunching
-/// this same executable (elevated or background copy) which
-/// needs them to repeat the operation. External programs
-/// never receive these.
-pub fn credential_env_pairs() -> Vec<(&'static str, String)> {
-    scrub_credential_env();
-    let Ok(store) = CREDENTIAL_STORE.lock() else {
-        return Vec::new();
-    };
-    CREDENTIAL_ENV_KEYS
-        .iter()
-        .zip(store.iter())
-        .filter_map(|(key, value)| value.clone().map(|value| (*key, value)))
-        .collect()
 }
 
 /// Whether a credential variable was supplied, in the

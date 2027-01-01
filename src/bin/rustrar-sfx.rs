@@ -1192,7 +1192,14 @@ mod win {
     /// wait for it, and report its exit code. This is the
     /// only elevation prompt a run ever shows: the guard
     /// argument keeps the elevated copy from prompting again.
-    pub fn relaunch_elevated(exe: &std::path::Path, guard: &str) -> Elevation {
+    /// The executable and working directory arrive already
+    /// resolved off any mapped or substituted drive, which
+    /// the elevated copy cannot see.
+    pub fn relaunch_elevated(
+        exe: &std::path::Path,
+        guard: &str,
+        directory_path: &std::path::Path,
+    ) -> Elevation {
         let verb = wide("runas");
         let file: Vec<u16> = exe
             .as_os_str()
@@ -1200,8 +1207,7 @@ mod win {
             .chain(std::iter::once(0))
             .collect();
         let params = wide(guard);
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let directory: Vec<u16> = cwd
+        let directory: Vec<u16> = directory_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
@@ -1531,7 +1537,7 @@ fn parse_stub_argv(
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\r', '"']) {
         return arg.to_string();
     }
     let mut out = String::from("\"");
@@ -1556,16 +1562,350 @@ fn quote_arg(arg: &str) -> String {
     out
 }
 
+fn is_drive_path(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Drive-relative form (`Z:foo`, `Z:`): relative to the
+/// current directory on that drive, not to its root.
+#[allow(dead_code)]
+fn is_drive_relative(arg: &str) -> bool {
+    is_drive_path(arg)
+        && (arg.len() == 2 || !matches!(arg.as_bytes()[2], b'\\' | b'/'))
+}
+
+/// Record one drive letter in a substitution resolution
+/// chain. A repeat is a cycle and refuses instead of
+/// recursing until the stack gives out.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn drive_visit(
+    visited: &mut Vec<char>,
+    drive: char,
+    arg: &str,
+) -> Result<(), String> {
+    let drive = drive.to_ascii_uppercase();
+    if visited.contains(&drive) {
+        return Err(format!(
+            "drive {drive}: resolves through a SUBST cycle, so {arg} cannot be carried into an elevated relaunch; use a UNC or local path or re-run elevated"
+        ));
+    }
+    visited.push(drive);
+    Ok(())
+}
+
+/// Rewrite a mapped or substituted drive path to the form
+/// the elevated copy can see (UNC for a network mapping,
+/// the target path for a substitution). A drive whose
+/// mapping cannot be resolved is an error, never a
+/// pass-through: the same letter in the elevated copy is
+/// absent or points somewhere else.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_drive_path(arg: &str) -> Result<String, String> {
+    resolve_drive_inner(arg, &mut Vec::new(), 0)
+}
+
+fn resolve_drive_inner(
+    arg: &str,
+    #[cfg_attr(not(windows), allow(unused_variables))] visited: &mut Vec<char>,
+    depth: u32,
+) -> Result<String, String> {
+    if depth > 16 {
+        return Err(format!(
+            "drive mapping for {arg} resolves in a circle or through too many substitutions, so it cannot be carried into an elevated relaunch; use the UNC or local path or re-run elevated"
+        ));
+    }
+    #[cfg(windows)]
+    {
+        for prefix in ["\\\\?\\", "\\\\.\\"] {
+            if let Some(inner) = arg.strip_prefix(prefix) {
+                if is_drive_path(inner) {
+                    let resolved =
+                        resolve_drive_inner(inner, visited, depth + 1)?;
+                    if resolved == inner {
+                        return Ok(arg.to_string());
+                    }
+                    return Ok(match resolved.strip_prefix("\\\\") {
+                        Some(unc) => format!("\\\\?\\UNC\\{unc}"),
+                        None => resolved,
+                    });
+                }
+                return Ok(arg.to_string());
+            }
+        }
+        if is_drive_relative(arg) {
+            extern "system" {
+                fn GetFullPathNameW(
+                    file: *const u16,
+                    len: u32,
+                    buffer: *mut u16,
+                    file_part: *mut *mut u16,
+                ) -> u32;
+            }
+            let wide_arg: Vec<u16> =
+                arg.encode_utf16().chain([0]).collect();
+            let mut buf = vec![0u16; 32768];
+            let got = unsafe {
+                GetFullPathNameW(
+                    wide_arg.as_ptr(),
+                    buf.len() as u32,
+                    buf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if got > 0 && (got as usize) < buf.len() {
+                let full = String::from_utf16_lossy(&buf[..got as usize]);
+                if !is_drive_relative(&full) {
+                    return resolve_drive_inner(&full, visited, depth + 1);
+                }
+            }
+            return Err(format!(
+                "cannot resolve drive-relative path {arg} for an elevated relaunch; use a full path or re-run elevated"
+            ));
+        }
+        if is_drive_path(arg) {
+            extern "system" {
+                fn WNetGetConnectionW(
+                    local: *const u16,
+                    remote: *mut u16,
+                    len: *mut u32,
+                ) -> u32;
+                fn QueryDosDeviceW(
+                    device: *const u16,
+                    target: *mut u16,
+                    max: u32,
+                ) -> u32;
+            }
+            let drive = arg.as_bytes()[0] as char;
+            drive_visit(visited, drive, arg)?;
+            let local: Vec<u16> =
+                format!("{drive}:").encode_utf16().chain([0]).collect();
+            let rest = &arg[2..];
+            let suffix = if rest.is_empty() {
+                "\\".to_string()
+            } else if rest.starts_with(['\\', '/']) {
+                rest.to_string()
+            } else {
+                format!("\\{rest}")
+            };
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let mut rc = unsafe {
+                WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len)
+            };
+            if rc == 234 && len > buf.len() as u32 {
+                buf = vec![0u16; len as usize];
+                rc = unsafe {
+                    WNetGetConnectionW(
+                        local.as_ptr(),
+                        buf.as_mut_ptr(),
+                        &mut len,
+                    )
+                };
+            }
+            if rc == 0 {
+                let end =
+                    buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let unc = String::from_utf16_lossy(&buf[..end]);
+                if unc.starts_with("\\\\") {
+                    return Ok(format!(
+                        "{}{}",
+                        unc.trim_end_matches('\\'),
+                        suffix
+                    ));
+                }
+            }
+            let mut dev = vec![0u16; 32768];
+            let got = unsafe {
+                QueryDosDeviceW(
+                    local.as_ptr(),
+                    dev.as_mut_ptr(),
+                    dev.len() as u32,
+                )
+            };
+            if got == 0 {
+                return Err(format!(
+                    "drive {drive}: is not present in this session, so {arg} cannot be carried into an elevated relaunch; use a UNC or local path or re-run elevated"
+                ));
+            }
+            let end = dev.iter().position(|&c| c == 0).unwrap_or(dev.len());
+            let target = String::from_utf16_lossy(&dev[..end]);
+            if let Some(path) = target.strip_prefix("\\??\\") {
+                if let Some(unc) = path.strip_prefix("UNC\\") {
+                    return Ok(format!(
+                        "\\\\{}{}",
+                        unc.trim_end_matches('\\'),
+                        suffix
+                    ));
+                }
+                if is_drive_path(path) {
+                    let base = resolve_drive_inner(
+                        path.trim_end_matches('\\'),
+                        visited,
+                        depth + 1,
+                    )?;
+                    return Ok(format!(
+                        "{}{}",
+                        base.trim_end_matches('\\'),
+                        suffix
+                    ));
+                }
+            }
+            for redirector in
+                ["\\Device\\LanmanRedirector\\", "\\Device\\Mup\\"]
+            {
+                if let Some(rest) = target.strip_prefix(redirector) {
+                    let rest = if let Some(tagged) = rest.strip_prefix(';') {
+                        tagged.split_once('\\').map(|(_, r)| r).unwrap_or("")
+                    } else {
+                        rest
+                    };
+                    let mut parts = rest.splitn(3, '\\');
+                    if let (Some(server), Some(share)) =
+                        (parts.next(), parts.next())
+                    {
+                        if !server.is_empty() && !share.is_empty() {
+                            let tail = parts.next().unwrap_or("");
+                            let tail = if tail.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\\{}", tail.trim_end_matches('\\'))
+                            };
+                            return Ok(format!(
+                                "\\\\{server}\\{share}{tail}{suffix}"
+                            ));
+                        }
+                    }
+                    return Err(format!(
+                        "drive {drive}: is a network mapping whose UNC target cannot be determined, so {arg} cannot be carried into an elevated relaunch; use the UNC path or re-run elevated"
+                    ));
+                }
+            }
+            if target.starts_with("\\Device\\HarddiskVolume")
+                || target.starts_with("\\Device\\CdRom")
+                || target.starts_with("\\Device\\Floppy")
+                || target.starts_with("\\Device\\Ramdisk")
+                || target.starts_with("\\Device\\Vhd")
+            {
+                return Ok(arg.to_string());
+            }
+            return Err(format!(
+                "drive {drive}: resolves to an unrecognised device ({target}), so {arg} cannot be carried into an elevated relaunch; use a UNC or local path or re-run elevated"
+            ));
+        }
+    }
+    Ok(arg.to_string())
+}
+
+/// The carried SFX overrides with every destination
+/// resolved off a mapped or substituted drive. When the
+/// effective destination is known (script path or the
+/// folder the user picked) it replaces any carried `-d`,
+/// so the elevated copy installs to the same folder
+/// instead of re-deriving a script path it cannot see.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rewrite_elevation_carry(
+    carry: &[String],
+    dest_override: Option<&str>,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<Vec<String>, String> {
+    let resolved_dest = match dest_override {
+        Some(dest) => Some(resolve(dest)?),
+        None => None,
+    };
+    let mut out = Vec::with_capacity(carry.len() + 1);
+    let mut dest_seen = false;
+    let mut i = 0;
+    while i < carry.len() {
+        let arg = &carry[i];
+        if arg == "-d" {
+            dest_seen = true;
+            let value = carry.get(i + 1).cloned().unwrap_or_default();
+            let dest = match &resolved_dest {
+                Some(dest) => dest.clone(),
+                None => resolve(&value)?,
+            };
+            out.push(format!("-d{dest}"));
+            i += 2;
+        } else if let Some(value) =
+            arg.strip_prefix("-d").filter(|v| !v.is_empty())
+        {
+            dest_seen = true;
+            let dest = match &resolved_dest {
+                Some(dest) => dest.clone(),
+                None => resolve(value)?,
+            };
+            out.push(format!("-d{dest}"));
+            i += 1;
+        } else {
+            out.push(arg.clone());
+            i += 1;
+        }
+    }
+    if !dest_seen {
+        if let Some(dest) = resolved_dest {
+            out.push(format!("-d{dest}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Refusal when the script Setup command names a mapped
+/// or substituted drive: the script travels inside the
+/// payload unchanged, so the elevated copy would look for
+/// the program on a drive it cannot see, after extracting.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn setup_drive_refusal(
+    setup: &str,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    for token in setup_parts(&expand_vars(setup)) {
+        let candidate = token.rsplit('=').next().unwrap_or(&token);
+        if is_drive_path(candidate) && resolve(candidate)? != candidate {
+            return Err(
+                "the SFX Setup command names a mapped or SUBST drive, which an elevated relaunch cannot carry; use a UNC or local path in the script or re-run elevated"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn elevate_once(
     exe: &Path,
     guard: &str,
     carry: &[String],
+    dest: Option<&Path>,
+    setup: Option<&str>,
     already: bool,
     denied: io::Error,
 ) -> io::Result<()> {
     #[cfg(windows)]
     {
         if !already && !win::is_elevated() {
+            // The executable, working directory, and
+            // destination may sit on a mapped or substituted
+            // drive the elevated copy cannot see: resolve
+            // each before the prompt, and refuse clearly
+            // when one cannot be resolved instead of
+            // launching a copy that installs elsewhere.
+            let exe_resolved = resolve_drive_path(&exe.to_string_lossy())
+                .map_err(|e| bad(&e))?;
+            let cwd = env::current_dir().unwrap_or_default();
+            let cwd_resolved =
+                resolve_drive_path(&cwd.to_string_lossy())
+                    .map_err(|e| bad(&e))?;
+            if let Some(setup) = setup {
+                setup_drive_refusal(setup, &resolve_drive_path)
+                    .map_err(|e| bad(&e))?;
+            }
+            let dest_text = dest.map(|d| d.to_string_lossy().into_owned());
+            let carry = rewrite_elevation_carry(
+                carry,
+                dest_text.as_deref(),
+                &resolve_drive_path,
+            )
+            .map_err(|e| bad(&e))?;
             // The guard leads; the SFX overrides follow, so
             // the elevated copy installs to the same place
             // with the same silence and overwrite mode.
@@ -1576,7 +1916,11 @@ fn elevate_once(
                 .map(|a| quote_arg(a))
                 .collect::<Vec<_>>()
                 .join(" ");
-            match win::relaunch_elevated(exe, &params) {
+            match win::relaunch_elevated(
+                Path::new(&exe_resolved),
+                &params,
+                Path::new(&cwd_resolved),
+            ) {
                 win::Elevation::Ran(code) => std::process::exit(code as i32),
                 win::Elevation::Declined => {
                     return Err(bad(
@@ -1589,7 +1933,7 @@ fn elevate_once(
     }
     #[cfg(not(windows))]
     {
-        let _ = (exe, guard, carry, already);
+        let _ = (exe, guard, carry, dest, setup, already);
     }
     Err(denied)
 }
@@ -1739,6 +2083,15 @@ fn run() -> io::Result<()> {
                     &exe,
                     ELEVATED_ARG,
                     &carry,
+                    // TempMode recreates its folder in the
+                    // elevated copy; any other destination
+                    // is carried explicitly.
+                    if script.temp_mode {
+                        None
+                    } else {
+                        Some(dest.as_path())
+                    },
+                    script.setup.as_deref(),
                     elevated || elevated_retry,
                     e,
                 );
@@ -1826,6 +2179,12 @@ fn run() -> io::Result<()> {
                 &exe,
                 ELEVATED_RETRY_ARG,
                 &carry,
+                if script.temp_mode {
+                    None
+                } else {
+                    Some(dest.as_path())
+                },
+                script.setup.as_deref(),
                 elevated || elevated_retry,
                 e,
             );
@@ -2035,6 +2394,76 @@ mod tests {
         assert!(parse_stub_argv(&["--help".into()]).is_err());
         assert!(parse_stub_argv(&["-s".into(), ELEVATED_ARG.into()]).is_err());
         assert!(parse_stub_argv(&["-psecret".into()]).is_err());
+    }
+
+    #[test]
+    fn elevation_carry_resolves_mapped_drives() {
+        let fake_resolve = |arg: &str| -> Result<String, String> {
+            Ok(match arg.strip_prefix("Z:\\") {
+                Some(rest) => format!("\\\\server\\share\\{rest}"),
+                None => arg.to_string(),
+            })
+        };
+        // Attached and separate -d forms both resolve; the
+        // effective destination replaces a carried -d and
+        // is appended when none was carried.
+        assert_eq!(
+            rewrite_elevation_carry(
+                &["-s".into(), "-dZ:\\app".into()],
+                None,
+                &fake_resolve,
+            )
+            .unwrap(),
+            ["-s", "-d\\\\server\\share\\app"]
+        );
+        assert_eq!(
+            rewrite_elevation_carry(
+                &["-d".into(), "Z:\\app".into(), "-o+".into()],
+                None,
+                &fake_resolve,
+            )
+            .unwrap(),
+            ["-d\\\\server\\share\\app", "-o+"]
+        );
+        assert_eq!(
+            rewrite_elevation_carry(
+                &["-s".into()],
+                Some("Z:\\picked"),
+                &fake_resolve,
+            )
+            .unwrap(),
+            ["-s", "-d\\\\server\\share\\picked"]
+        );
+        assert_eq!(
+            rewrite_elevation_carry(
+                &["-dC:\\old".into()],
+                Some("Z:\\picked"),
+                &fake_resolve,
+            )
+            .unwrap(),
+            ["-d\\\\server\\share\\picked"]
+        );
+        // A Setup command on a mapped drive refuses before
+        // the prompt; a local or destination-relative one
+        // carries.
+        assert!(
+            setup_drive_refusal("Z:\\setup.exe /quiet", &fake_resolve)
+                .is_err()
+        );
+        assert!(
+            setup_drive_refusal("setup.exe /dest=Z:\\app", &fake_resolve)
+                .is_err()
+        );
+        assert!(
+            setup_drive_refusal("setup.exe /quiet", &fake_resolve).is_ok()
+        );
+        assert!(
+            setup_drive_refusal("C:\\setup.exe", &fake_resolve).is_ok()
+        );
+        // A substitution cycle refuses instead of recursing.
+        let mut visited = Vec::new();
+        assert!(drive_visit(&mut visited, 'Z', "Z:\\a").is_ok());
+        assert!(drive_visit(&mut visited, 'z', "Z:\\a").is_err());
     }
 
     fn zip_sfx(comment: &str, total: u16, junk: &[u8]) -> Vec<u8> {

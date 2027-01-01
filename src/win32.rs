@@ -1128,6 +1128,30 @@ fn elevation_args_choice(
     }
     recorded.unwrap_or(argv)
 }
+/// Modal dialogs and operation workers alive anywhere in
+/// the process. Process-global, not read from the main
+/// window state: an error shown from another thread, or
+/// before the main window exists, must still see a running
+/// worker, and a worker can outlive its progress dialog
+/// (the dialog loop ends on a quit message while the
+/// worker is still writing), so the two counts are tracked
+/// separately.
+static MODAL_DEPTH_GLOBAL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WORKER_ACTIVE_GLOBAL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// An elevation offer or manual relaunch is between its
+/// check and its exit. A second offer re-entered through
+/// the confirm dialog's message pump must not race it.
+static ELEVATION_EXIT_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn modal_or_worker_active() -> bool {
+    MODAL_DEPTH_GLOBAL.load(std::sync::atomic::Ordering::SeqCst) > 0
+        || WORKER_ACTIVE_GLOBAL.load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+}
+
 /// Whether an error may offer the elevation relaunch.
 /// Never while a modal dialog or its worker is running:
 /// accepting exits this copy, which would kill the worker
@@ -1138,9 +1162,14 @@ fn elevation_offer_allowed(
     should_offer: bool,
     spaced: bool,
     modal_depth: usize,
+    worker_active: usize,
     closing: bool,
 ) -> bool {
-    should_offer && spaced && modal_depth == 0 && !closing
+    should_offer
+        && spaced
+        && modal_depth == 0
+        && worker_active == 0
+        && !closing
 }
 
 fn err_box(owner: HWND, text: &str) {
@@ -1160,22 +1189,36 @@ fn err_box(owner: HWND, text: &str) {
         .unwrap_or(0);
     let last_offer = ELEVATION_OFFERED_AT.load(std::sync::atomic::Ordering::SeqCst);
     let app_state = main_app();
-    let (modal_depth, closing) = if app_state.is_null() {
-        (0, false)
-    } else {
-        unsafe { ((*app_state).modal_depth, (*app_state).closing) }
-    };
-    if elevation_offer_allowed(
+    let closing = !app_state.is_null() && unsafe { (*app_state).closing };
+    // Claim the offer before showing the confirm: its
+    // message pump can dispatch another error, and two
+    // offers must not both reach the relaunch-and-exit.
+    let claimed = elevation_offer_allowed(
         crate::gui_should_offer_elevation(text),
         now_ms.saturating_sub(last_offer) > 60_000,
-        modal_depth,
+        MODAL_DEPTH_GLOBAL.load(std::sync::atomic::Ordering::SeqCst),
+        WORKER_ACTIVE_GLOBAL.load(std::sync::atomic::Ordering::SeqCst),
         closing,
-    ) {
+    ) && !ELEVATION_EXIT_IN_PROGRESS
+        .swap(true, std::sync::atomic::Ordering::SeqCst);
+    if claimed {
         ELEVATION_OFFERED_AT.store(now_ms, std::sync::atomic::Ordering::SeqCst);
-        if !confirm(
+        // The state checked above can change while the
+        // confirm is up: its pump dispatches posted
+        // commands, which can start a modal operation and
+        // its worker. Re-check after the answer, before
+        // any relaunch, and fall back to the plain error
+        // instead of exiting over that worker.
+        let accepted = confirm(
             owner,
             "Access to the destination folder was denied. It needs administrator rights.\n\nRestart RustRAR as administrator and try again?",
-        ) {
+        );
+        let app_now = main_app();
+        let closing_now =
+            !app_now.is_null() && unsafe { (*app_now).closing };
+        if !accepted || closing_now || modal_or_worker_active() {
+            ELEVATION_EXIT_IN_PROGRESS
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             // Declining is remembered briefly (see above): a
             // batch must not re-prompt for every remaining
             // archive.
@@ -1244,6 +1287,8 @@ fn err_box(owner: HWND, text: &str) {
                     std::process::exit(code as i32);
                 }
                 Err(e) => {
+                    ELEVATION_EXIT_IN_PROGRESS
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                     // The offer stamp above also covers failure:
                     // a batch must not re-prompt per archive.
                     if was_visible {
@@ -1274,7 +1319,14 @@ fn request_admin_access(app: *mut App) {
         }
         // Never relaunch out from under a modal operation:
         // closing this copy would kill its worker mid-write.
-        if (*app).modal_depth > 0 {
+        // The counts are process-global: a worker can
+        // outlive its progress dialog, and another elevation
+        // exit may already be in progress.
+        if (*app).closing
+            || modal_or_worker_active()
+            || ELEVATION_EXIT_IN_PROGRESS
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             info_box(
                 (*app).hwnd,
                 "Another operation is running; wait for it to finish before requesting administrative access.",
@@ -1298,6 +1350,21 @@ fn request_admin_access(app: *mut App) {
         crate::strip_elevation_prefix(&mut args);
         match crate::relaunch_elevated(&args, false) {
             Ok(_) => {
+                // Re-check before closing: messages pumped
+                // during the consent prompt can have started
+                // a modal operation, and destroying the main
+                // window would kill its worker. The elevated
+                // copy is already running either way; this
+                // copy stays open to finish its operation.
+                if modal_or_worker_active() {
+                    ELEVATION_EXIT_IN_PROGRESS
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    info_box(
+                        (*app).hwnd,
+                        "RustRAR was restarted as administrator, and this copy stays open until its running operation finishes.",
+                    );
+                    return;
+                }
                 // DestroyWindow bypasses the close handler,
                 // so do its cleanup here: decrypted view
                 // temps must not survive as plaintext, and
@@ -1309,8 +1376,13 @@ fn request_admin_access(app: *mut App) {
                 (*app).cleanup_view_temps();
                 let _ = DestroyWindow((*app).hwnd);
             }
-            Err(e) if crate::elevation_was_declined(&e) => {}
+            Err(e) if crate::elevation_was_declined(&e) => {
+                ELEVATION_EXIT_IN_PROGRESS
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             Err(e) => {
+                ELEVATION_EXIT_IN_PROGRESS
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 msg_box((*app).hwnd, &e.to_string(), "RustRAR", MB_OK | MB_ICONERROR);
             }
         }
@@ -1483,10 +1555,11 @@ fn set_env(pairs: &[(&str, Option<&str>)]) {
 use crate::{CANONICAL_OP_ENV, SETTINGS_ENV_PROJECTION};
 
 /// Process-global env is shared by every worker: one operation
-/// at a time may hold it. A backgrounded operation keeps the
-/// lock until it finishes; the next operation's worker waits
-/// instead of racing the env (and the password store) under it.
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// at a time may hold it, under the shared environment lock
+/// (crate::env_lock, the same lock launch-time scrubbing
+/// takes). A backgrounded operation keeps the lock until it
+/// finishes; the next operation's worker waits instead of
+/// racing the env (and the password store) under it.
 /// Guards alive on any thread; settings env application from
 /// another thread defers while this is nonzero.
 static ENV_OP_ACTIVE: std::sync::atomic::AtomicUsize =
@@ -1513,13 +1586,14 @@ fn env_guard_depth() -> usize {
 /// their previous state on drop (including early returns and panics),
 /// so a dialog password, FORCE flag, or TMP override for one operation
 /// never leaks into the next one or into child processes afterwards.
-/// The outermost guard holds ENV_LOCK for the whole operation,
-/// clears the canonical operation env, and re-applies persisted
-/// settings on top; dialog values layer over that via `set`.
+/// The outermost guard holds the environment lock for the
+/// whole operation, clears the canonical operation env, and
+/// re-applies persisted settings on top; dialog values layer
+/// over that via `set`.
 struct EnvGuard {
     saved: Vec<(String, Option<std::ffi::OsString>)>,
     outermost: bool,
-    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+    _lock: Option<crate::EnvLockGuard>,
 }
 impl EnvGuard {
     fn new() -> Self {
@@ -1538,7 +1612,7 @@ impl EnvGuard {
     fn with_settings(apply_settings: bool) -> Self {
         let outermost = env_guard_depth() == 0;
         let lock = if outermost {
-            Some(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+            Some(crate::env_lock())
         } else {
             None
         };
@@ -1595,7 +1669,7 @@ impl Drop for EnvGuard {
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             if let Some(settings) = pending {
-                // This guard still holds ENV_LOCK here.
+                // This guard still holds the environment lock here.
                 apply_settings_env_locked(&settings);
             }
         }
@@ -1618,6 +1692,7 @@ impl PasswordGuard {
         // them; the store is authoritative. RARINISWITCHES
         // stays: it is configuration an elevation relaunch
         // still captures, and child launches scrub it.
+        let _lock = crate::env_lock();
         for key in crate::CREDENTIAL_ENV_VARS {
             if *key != "RARINISWITCHES" {
                 std::env::remove_var(key);
@@ -3062,6 +3137,8 @@ fn shell_open(owner: HWND, verb: &str, file: &Path) -> bool {
     let f = path_wide(file);
     // ShellExecute inherits this process's environment, so
     // credential variables are removed for the launch.
+    // While an operation worker holds the environment the
+    // launch is refused rather than scrubbing under it.
     let r = crate::with_credential_env_scrubbed(|| unsafe {
         ShellExecuteW(
             valid_owner(owner),
@@ -3072,7 +3149,7 @@ fn shell_open(owner: HWND, verb: &str, file: &Path) -> bool {
             SW_SHOWNORMAL,
         )
     });
-    (r.0 as isize) > 32
+    r.is_some_and(|handle| (handle.0 as isize) > 32)
 }
 fn shell_open_url(owner: HWND, url: &str) -> bool {
     shell_open(owner, "open", Path::new(url))
@@ -3091,7 +3168,7 @@ fn shell_execute_params(owner: HWND, program: &str, params: &str) -> bool {
             SW_SHOWNORMAL,
         )
     });
-    (r.0 as isize) > 32
+    r.is_some_and(|handle| (handle.0 as isize) > 32)
 }
 
 // ---------------------------------------------------------------------------
@@ -9252,6 +9329,7 @@ fn run_dialog_inner(
         if !app.is_null() {
             (*app).modal_depth += 1;
         }
+        MODAL_DEPTH_GLOBAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
         // Focus first edit/combo/list, else OK.
@@ -9311,6 +9389,8 @@ fn run_dialog_inner(
                     send(*h, 0x0402, 0, 0); // PBM_SETPOS
                 }
             }
+            WORKER_ACTIVE_GLOBAL
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let spawned = std::thread::Builder::new()
                 .name("rustrar-worker".into())
                 .spawn(move || {
@@ -9335,6 +9415,13 @@ fn run_dialog_inner(
                             result
                         });
                     }
+                    // The worker count drops only once the
+                    // result is stored: an elevation exit
+                    // must never be offered over a worker
+                    // that is still writing, even if its
+                    // dialog loop already ended.
+                    WORKER_ACTIVE_GLOBAL
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     CoUninitialize();
                     let _ = PostMessageW(
                         HWND(dialog_hwnd as *mut c_void),
@@ -9344,6 +9431,8 @@ fn run_dialog_inner(
                     );
                 });
             if let Err(e) = spawned {
+                WORKER_ACTIVE_GLOBAL
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 if let Ok(mut slot) = (*state_ptr).worker_result.lock() {
                     *slot = Some(Err(format!("cannot start worker: {e}")));
                 }
@@ -9368,6 +9457,7 @@ fn run_dialog_inner(
         if !app.is_null() && (*app).modal_depth > 0 {
             (*app).modal_depth -= 1;
         }
+        MODAL_DEPTH_GLOBAL.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if owner_was_enabled && IsWindow(owner).as_bool() {
             let _ = EnableWindow(owner, true);
             let _ = SetForegroundWindow(owner);
@@ -12652,9 +12742,9 @@ fn apply_settings_env(s: &crate::Settings) {
         apply_settings_env_locked(s);
         return;
     }
-    match ENV_LOCK.try_lock() {
-        Ok(_lock) => apply_settings_env_locked(s),
-        Err(_) => {
+    match crate::env_try_lock() {
+        Some(_lock) => apply_settings_env_locked(s),
+        None => {
             *PENDING_SETTINGS_ENV
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
@@ -18714,13 +18804,10 @@ fn profile_use_guarded(name: &str) -> io::Result<crate::Settings> {
     // profile_use sets process env itself; never under a running
     // operation. The caller applies the returned settings via
     // apply_settings_env, which defers the same way.
-    let _lock = match ENV_LOCK.try_lock() {
-        Ok(lock) => lock,
-        Err(_) => {
-            return Err(io::Error::other(
-                "an operation is running; wait for it to finish before using a profile",
-            ));
-        }
+    let Some(_lock) = crate::env_try_lock() else {
+        return Err(io::Error::other(
+            "an operation is running; wait for it to finish before using a profile",
+        ));
     };
     let keys = [
         "RUSTAR_LEVEL",
@@ -19416,14 +19503,16 @@ mod tests {
 
     #[test]
     fn elevation_offer_never_kills_a_modal_operation() {
-        assert!(elevation_offer_allowed(true, true, 0, false));
+        assert!(elevation_offer_allowed(true, true, 0, 0, false));
         // A running modal dialog/worker or a closing window
         // gets the plain error, never the exit-the-copy
-        // relaunch.
-        assert!(!elevation_offer_allowed(true, true, 1, false));
-        assert!(!elevation_offer_allowed(true, true, 0, true));
-        assert!(!elevation_offer_allowed(false, true, 0, false));
-        assert!(!elevation_offer_allowed(true, false, 0, false));
+        // relaunch. A worker that outlived its dialog (the
+        // loop ended on a quit message) counts on its own.
+        assert!(!elevation_offer_allowed(true, true, 1, 0, false));
+        assert!(!elevation_offer_allowed(true, true, 0, 1, false));
+        assert!(!elevation_offer_allowed(true, true, 0, 0, true));
+        assert!(!elevation_offer_allowed(false, true, 0, 0, false));
+        assert!(!elevation_offer_allowed(true, false, 0, 0, false));
     }
 
     #[test]
