@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.45-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.46-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -55,7 +55,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.45 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.46 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -63,9 +63,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.45-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.45/RustRAR-10.8.45-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.45-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.45/RustRAR-10.8.45-Portable.zip) |
-| **Source** | [RustRAR-10.8.45-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.45/RustRAR-10.8.45-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.46-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.46/RustRAR-10.8.46-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.46-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.46/RustRAR-10.8.46-Portable.zip) |
+| **Source** | [RustRAR-10.8.46-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.46/RustRAR-10.8.46-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -79,6 +79,51 @@ machine-wide defaults for them outright. It also adds the Explorer
 context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.46
+
+- **Header-encrypted and prefixed payloads proven.**
+  Header-encrypted RAR4 and RAR5 payloads, including
+  behind an SFX prefix, are walked with password proof
+  and header CRCs before Setup, protect, recovery
+  removal or strip trusts them; appended junk, volume
+  and locked forms refuse byte-identical. Prefix
+  candidate scans run under count and byte budgets, and
+  an inconclusive flood refuses instead of reading as
+  no payload.
+- **Vault, lists, salvage and bare stems bounded.**
+  The password vault, saved passwords, secret input
+  lines and list expansion are size- and count-budgeted
+  before derivation or allocation; salvage copies stop
+  at declared entry sizes, duplicate renaming is
+  linear, bare-stem scans are budgeted, and release
+  assets must match the version that was built.
+  Salvage of encrypted RAR, 7z and garbled legacy
+  archives stays encrypted instead of downgrading.
+- **Convert and scan snapshot the input.** Convert
+  validates forged, duplicate, colliding, link and
+  special entries, digest-snapshots input and parts,
+  builds staged beside the destination, verifies the
+  product, and installs only then; locked or
+  trailer-carrying archives refuse in-place convert.
+  Disk-image output formats refuse up front, forged
+  ISO/UDF structures refuse, and scan refuses a clean
+  verdict over an unexamined alternate directory tree.
+- **Secrets, KDF and service state confined.** Ambient
+  secret variables and credential aliases are scrubbed
+  from every child process, forged key-derivation
+  counts refuse before derivation under an aggregate
+  budget, duplicate or hybrid service blocks are
+  canonicalized or refused instead of copied, rename
+  is bound to the listed archive identity, and
+  `-ierr` routes operation messages to stderr.
+- **Import, rendering and legacy gaps closed.**
+  Settings import parses one bounded snapshot, 7z
+  header encryption follows the explicit choice,
+  long errors fall back to a growing message box,
+  list charsets honor explicit selection, UUE names
+  and terminators parse strictly, and every workflow
+  is manual-dispatch only.
 
 ## What's new in 10.8.45
 
@@ -121,46 +166,6 @@ context-menu cascade. Windows 11 may still show its one-time
 - **Docs and help match behavior.** Help and docs state
   the layered-archive convert refusal and the other
   behaviors above as they actually work.
-
-## What's new in 10.8.44
-
-- **Forged prefixes and containers refuse.** A container
-  or disk-image layer (WIM, OLE, cpio, ar, SquashFS,
-  lz4, ACE, RPM, XAR, QCOW2, VMDK and more) before a
-  payload, a forged executable image claiming overlay
-  bytes as its own, or junk after a ZIP end record now
-  refuses `s-`, add, delete and rename with the input
-  byte-identical instead of being stripped or dropped.
-  An explicit format waives only replacing a plain
-  archive of another format, and byte-split sets are
-  judged by their actual part naming, so parts no
-  contiguous sequence accounts for refuse replacement.
-- **Secret names stay literal, lists stay bounded.**
-  Script variable expansion refuses to expand
-  passphrase, passcode, one-time-code, recovery-code,
-  master-key and keystore spellings in both expanders,
-  list expansion is budgeted as a whole against
-  amplification, and entry-name lists are snapshotted
-  for an elevated relaunch like archiving lists.
-- **Shortcuts, vault and KDF, confined.** A regular
-  file at a shortcut name is never deleted to make
-  room, the Windows shortcut is unlinked before saving
-  so a hard link cannot redirect it, an elevated
-  relaunch snapshots and verifies the password vault
-  beside the config and lists, a password switch in
-  config text refuses in every spelling, and a forged
-  RAR5 key-derivation count refuses before derivation.
-- **Bundle and settings exactness.** A repeated bundle
-  section or a case-variant duplicate key with a
-  different value refuses instead of silently keeping
-  later values (core settings keep last-wins grammar,
-  an exact repeat is harmless), settings paths stay
-  lossless, front-end environment is scrubbed, and
-  bare stems fold consistently.
-- **Docs and help match behavior.** Switch help states
-  what the switches do (`-se`, `-ierr`, SFX payload
-  format, dictionary and owner/group ranges), and
-  switches outside their command refuse.
 
 ## Screenshots
 
@@ -727,4 +732,4 @@ unar 1.10.1 fails one compressed-RAR corpus file that the other
 readers extract byte-identical, which the script reports as an
 unar decoder limit rather than a failure.
 
-Version 10.8.45.
+Version 10.8.46.
