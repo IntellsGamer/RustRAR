@@ -952,23 +952,53 @@ fn safe_join(dest: &Path, name: &str) -> Option<PathBuf> {
 /// `dest` is a symlink resolving outside the destination
 /// (or nowhere): writing through it would extract outside
 /// the folder the user chose.
+#[cfg(test)]
 fn symlink_escape(dest: &Path, target: &Path) -> bool {
     let Ok(dest_canon) = fs::canonicalize(dest) else {
         return false;
     };
+    symlink_escape_cached(
+        dest,
+        &dest_canon,
+        target,
+        &mut std::collections::HashMap::new(),
+    )
+}
+
+/// As `symlink_escape`, with the destination canonicalized
+/// once and each component's verdict cached: many entries
+/// under one folder otherwise re-canonicalize the same
+/// components per entry.
+fn symlink_escape_cached(
+    dest: &Path,
+    dest_canon: &Path,
+    target: &Path,
+    cache: &mut std::collections::HashMap<PathBuf, bool>,
+) -> bool {
     let Ok(rel) = target.strip_prefix(dest) else {
         return true;
     };
     let mut cur = dest.to_path_buf();
     for comp in rel.components() {
         cur.push(comp.as_os_str());
+        if let Some(&escape) = cache.get(&cur) {
+            if escape {
+                return true;
+            }
+            continue;
+        }
+        let mut escape = false;
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
                 match fs::canonicalize(&cur) {
-                    Ok(resolved) if resolved.starts_with(&dest_canon) => {}
-                    _ => return true,
+                    Ok(resolved) if resolved.starts_with(dest_canon) => {}
+                    _ => escape = true,
                 }
             }
+        }
+        cache.insert(cur.clone(), escape);
+        if escape {
+            return true;
         }
     }
     false
@@ -985,6 +1015,20 @@ fn extract(
     // Every entry is checked before any file is written, so
     // an entry this stub cannot honor fails the payload
     // whole instead of leaving a partial extraction behind.
+    if fs::metadata(dest).is_ok_and(|m| !m.is_dir()) {
+        return Err(bad("extraction destination is not a folder"));
+    }
+    let dest_canon = fs::canonicalize(dest).ok();
+    let exe_canon = fs::canonicalize(exe).ok();
+    let mut symlink_cache: std::collections::HashMap<PathBuf, bool> =
+        std::collections::HashMap::new();
+    // Target kinds by folded relative path: a file where
+    // another entry needs a folder (or the reverse) cannot
+    // extract whole, in either order, and must fail here
+    // rather than midway with a partial set behind it.
+    // Duplicate files keep the first-wins rule below.
+    let mut kinds: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     for entry in entries {
         if entry.flags & 1 != 0 {
             return Err(bad(
@@ -1002,11 +1046,16 @@ fn extract(
                 entry.method
             )));
         }
-        if safe_join(dest, &entry.name).is_none() {
+        let Some(target) = safe_join(dest, &entry.name) else {
             return Err(bad(&format!("unsafe path in payload: {}", entry.name)));
-        }
-        if let Some(target) = safe_join(dest, &entry.name) {
-            if symlink_escape(dest, &target) {
+        };
+        if let Some(dest_canon) = &dest_canon {
+            if symlink_escape_cached(
+                dest,
+                dest_canon,
+                &target,
+                &mut symlink_cache,
+            ) {
                 return Err(bad(&format!(
                     "refusing to extract {} through a symlink outside the destination",
                     entry.name
@@ -1016,15 +1065,82 @@ fn extract(
         // An entry landing on the running SFX file itself
         // is never extracted over it, whatever the
         // overwrite mode.
-        if let Some(target) = safe_join(dest, &entry.name) {
-            if fs::canonicalize(&target).is_ok()
-                && fs::canonicalize(&target).ok() == fs::canonicalize(exe).ok()
+        if exe_canon.is_some()
+            && fs::canonicalize(&target).ok() == exe_canon
+        {
+            return Err(bad(&format!(
+                "entry {} would overwrite the running SFX archive; refusing to extract it",
+                entry.name
+            )));
+        }
+        let is_dir = entry.name.ends_with('/');
+        let rel = target.strip_prefix(dest).unwrap_or(&target);
+        let raw_parts: Vec<std::ffi::OsString> = rel
+            .components()
+            .map(|c| c.as_os_str().to_os_string())
+            .collect();
+        let parts: Vec<String> = raw_parts
+            .iter()
+            .map(|c| c.to_string_lossy().to_lowercase())
+            .collect();
+        let key = parts.join("/");
+        if !is_dir && kinds.get(&key) == Some(&false) {
+            continue; // duplicate file: first wins below
+        }
+        for depth in 1..parts.len() {
+            let ancestor = parts[..depth].join("/");
+            match kinds.get(&ancestor) {
+                Some(false) => {
+                    return Err(bad(&format!(
+                        "corrupt ZIP payload (entry {} is below a file entry)",
+                        entry.name
+                    )));
+                }
+                Some(true) => {}
+                None => {
+                    kinds.insert(ancestor, true);
+                }
+            }
+            let ancestor_path: PathBuf =
+                dest.join(raw_parts[..depth].iter().collect::<PathBuf>());
+            if fs::metadata(&ancestor_path)
+                .is_ok_and(|m| !m.is_dir())
             {
                 return Err(bad(&format!(
-                    "entry {} would overwrite the running SFX archive; refusing to extract it",
-                    entry.name
+                    "cannot extract {}: {} is not a folder",
+                    entry.name,
+                    ancestor_path.display()
                 )));
             }
+        }
+        match kinds.get(&key) {
+            Some(&was_dir) if was_dir != is_dir => {
+                return Err(bad(&format!(
+                    "corrupt ZIP payload (entry {} collides with a {} entry)",
+                    entry.name,
+                    if was_dir { "folder" } else { "file" }
+                )));
+            }
+            _ => {
+                kinds.insert(key, is_dir);
+            }
+        }
+        if is_dir {
+            if fs::metadata(&target).is_ok_and(|m| !m.is_dir()) {
+                return Err(bad(&format!(
+                    "cannot extract {}: {} is not a folder",
+                    entry.name,
+                    target.display()
+                )));
+            }
+        } else if overwrite
+            && fs::metadata(&target).is_ok_and(|m| m.is_dir())
+        {
+            return Err(bad(&format!(
+                "cannot extract {}: {} is a folder",
+                entry.name,
+                target.display()
+            )));
         }
     }
     let mut skipped = 0usize;
@@ -2814,6 +2930,63 @@ mod tests {
         assert_eq!(safe_join(dest, "a\\..\\evil"), None);
         assert_eq!(safe_join(dest, ""), None);
         assert!(safe_join(dest, "console.txt").is_some());
+    }
+
+    #[test]
+    fn extract_collisions_fail_before_writing() {
+        let dir = env::temp_dir().join(format!(
+            "rustrar-sfx-collision-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let exe = dir.join("app.exe");
+        fs::write(&exe, zip_sfx("", 1, b"")).unwrap();
+        let entry = |name: &str| Entry {
+            name: name.to_string(),
+            method: 0,
+            flags: 0,
+            crc: 0,
+            comp: 0,
+            uncomp: 0,
+            local_off: 0,
+            mode: 0,
+            cd_zip64: false,
+        };
+        // A file where another entry needs a folder, in
+        // either order, and a folder/file pair under one
+        // name all refuse before anything is written.
+        for entries in [
+            vec![entry("a"), entry("a/b.txt")],
+            vec![entry("a/b.txt"), entry("a")],
+            vec![entry("a/"), entry("a")],
+            vec![entry("a"), entry("a/")],
+        ] {
+            assert!(
+                extract(&exe, &entries, 7, &dest, true, false).is_err(),
+                "{:?}",
+                entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+            );
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        }
+        // An existing file where a folder is needed also
+        // refuses up front.
+        fs::write(dest.join("blocker"), b"x").unwrap();
+        assert!(extract(
+            &exe,
+            &[entry("blocker/b.txt")],
+            7,
+            &dest,
+            true,
+            false
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(dest.join("blocker")).unwrap(),
+            b"x"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

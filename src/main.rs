@@ -2270,6 +2270,8 @@ fn listfile_snapshot_check(
     depth: usize,
     snapshots: &mut Vec<(String, Vec<u8>)>,
     entries: &mut usize,
+    snapshot_bytes: &mut usize,
+    resolved: &mut HashMap<String, Result<String, String>>,
 ) -> Result<(), String> {
     if depth > 8 {
         return Err(format!(
@@ -2289,16 +2291,17 @@ fn listfile_snapshot_check(
     // Nested lists amplify: a list naming itself many
     // times per level is checked at every naming, so
     // the snapshot set is budgeted as a whole, not per
-    // file.
-    let snapshot_bytes: usize =
-        snapshots.iter().map(|(_, bytes)| bytes.len()).sum();
+    // file. The byte total is carried, not re-summed per
+    // naming: re-summing made the check quadratic in the
+    // snapshot count it was budgeting.
     if snapshots.len() >= 10000
-        || snapshot_bytes + raw.len() > 64 * 1024 * 1024
+        || *snapshot_bytes + raw.len() > 64 * 1024 * 1024
     {
         return Err(format!(
             "list file @{path} expands too large to check for an elevated relaunch; re-run elevated"
         ));
     }
+    *snapshot_bytes += raw.len();
     snapshots.push((path.to_string(), raw.clone()));
     let text = decode_sc_with(&raw, 'L', charset, &format!("list file @{path}"))
         .map_err(|e| {
@@ -2347,7 +2350,14 @@ fn listfile_snapshot_check(
                     entry.strip_prefix('@').filter(|f| !f.is_empty())
                 {
                     if is_drive_path(nested) {
-                        match resolve(nested) {
+                        // Drive resolution is cached per path:
+                        // a list naming one drive path many
+                        // times resolves it once.
+                        let verdict = resolved
+                            .entry(nested.to_string())
+                            .or_insert_with(|| resolve(nested))
+                            .clone();
+                        match verdict {
                             Ok(rewritten) if rewritten == nested => {}
                             _ => {
                                 return Err(format!(
@@ -2365,12 +2375,18 @@ fn listfile_snapshot_check(
                         depth + 1,
                         snapshots,
                         entries,
+                        snapshot_bytes,
+                        resolved,
                     )?;
                     continue;
                 }
             }
             if check_drives && is_drive_path(entry) {
-                match resolve(entry) {
+                let verdict = resolved
+                    .entry(entry.to_string())
+                    .or_insert_with(|| resolve(entry))
+                    .clone();
+                match verdict {
                     Ok(rewritten) if rewritten == entry => {}
                     _ => {
                         return Err(format!(
@@ -2394,6 +2410,8 @@ fn listfile_drive_refusal(
     depth: usize,
     snapshots: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
+    let mut snapshot_bytes: usize =
+        snapshots.iter().map(|(_, bytes)| bytes.len()).sum();
     listfile_snapshot_check(
         path,
         resolve,
@@ -2403,6 +2421,8 @@ fn listfile_drive_refusal(
         depth,
         snapshots,
         &mut 0,
+        &mut snapshot_bytes,
+        &mut HashMap::new(),
     )
 }
 
@@ -2915,6 +2935,9 @@ fn elevation_params_with_ini(
         let charset = effective_sc_list_charset(&effective_switches);
         let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
         let mut list_entries = 0usize;
+        let mut snapshot_bytes = 0usize;
+        let mut resolved: HashMap<String, Result<String, String>> =
+            HashMap::new();
         for (list, follow_nested, check_drives) in &lists {
             let before = snapshots.len();
             listfile_snapshot_check(
@@ -2926,6 +2949,8 @@ fn elevation_params_with_ini(
                 0,
                 &mut snapshots,
                 &mut list_entries,
+                &mut snapshot_bytes,
+                &mut resolved,
             )?;
             // The named list itself travels rewritten to
             // UNC form in the arguments, so its snapshot
@@ -5517,12 +5542,27 @@ fn read_mask_list(mask: &str, switch: &str) -> io::Result<Vec<String>> {
                 if line.is_empty() || line.starts_with(';') {
                     continue;
                 }
+                // One surrounding quote pair is framing, as
+                // in an operand list file: a quoted mask
+                // keeps its inner spaces and does not match
+                // with the quotes as literal characters.
+                let mask = if line.len() >= 2
+                    && line.starts_with('"')
+                    && line.ends_with('"')
+                {
+                    &line[1..line.len() - 1]
+                } else {
+                    line
+                };
+                if mask.is_empty() {
+                    continue;
+                }
                 if masks.len() >= 1_000_000 {
                     return Err(bad(&format!(
                         "{switch}@{file}: too many masks in list file"
                     )));
                 }
-                masks.push(line.to_string());
+                masks.push(mask.to_string());
             }
             if masks.is_empty() {
                 return Err(bad(&format!("{switch}@{file}: no masks in list file")));
@@ -5539,6 +5579,15 @@ fn read_mask_list(mask: &str, switch: &str) -> io::Result<Vec<String>> {
 /// accumulated set (and the environment value carrying
 /// it, recopied on every append) grows without limit.
 fn append_env_masks(key: &str, masks: &[String]) -> io::Result<()> {
+    // Masks travel newline-joined in the environment, so a
+    // mask carrying a line break would arrive as two masks
+    // the switch never named. Refuse it instead of
+    // splitting it.
+    if masks.iter().any(|m| m.contains(['\n', '\r'])) {
+        return Err(bad(
+            "exclude/include mask cannot contain a line break",
+        ));
+    }
     let mut all = env_masks(key);
     let total_bytes: usize =
         all.iter().chain(masks).map(|m| m.len() + 1).sum();
@@ -8565,6 +8614,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     let mut owned: Vec<String> = Vec::new();
     let mut it = raw_args.iter();
     let mut switches_done = false;
+    // Each -pm lookup derives the vault key (600k PBKDF2
+    // rounds). Only the last password switch takes effect,
+    // so a switch list naming saved passwords over and
+    // over is budgeted instead of deriving per naming.
+    let mut saved_password_lookups = 0usize;
     while let Some(a) = it.next() {
         if (a == "--" || a == "-") && !switches_done {
             // '-' / '--' stop switch scanning: everything after is literal,
@@ -9197,6 +9251,12 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             // or stdin; wrong master fails closed before any work.
             if name.is_empty() {
                 return Err(bad("-pm needs a saved-password name, e.g. -pmwork"));
+            }
+            saved_password_lookups += 1;
+            if saved_password_lookups > 16 {
+                return Err(bad(
+                    "too many -pm saved-password switches; only the last password switch takes effect",
+                ));
             }
             let master = master_from_env_or_stdin()?;
             let saved = vault_get(&master, name)?;
@@ -18760,24 +18820,48 @@ fn create_zip_parallel(
 /// PBKDF2-HMAC-SHA1(password, salt, 1000) -> 2*key_len+2 bytes:
 /// encryption key, MAC key, 2-byte password verifier.
 fn winzip_aes_derive(password: &str, salt: &[u8], key_len: usize) -> io::Result<Vec<u8>> {
-    use hmac::{Hmac, Mac};
-    use sha1::Sha1;
-    type HmacSha1 = Hmac<Sha1>;
+    use sha1::{Digest, Sha1};
+    // The HMAC key pads are hashed once and the digest
+    // states cloned per round: rebuilding an HMAC from
+    // the password every round re-hashes a long password
+    // a thousand times per block.
+    let mut key_block = [0u8; 64];
+    if password.len() > 64 {
+        let hashed = Sha1::digest(password.as_bytes());
+        key_block[..20].copy_from_slice(&hashed);
+    } else {
+        key_block[..password.len()].copy_from_slice(password.as_bytes());
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    wipe_bytes(&mut key_block);
+    let inner0 = Sha1::new().chain_update(ipad);
+    let outer0 = Sha1::new().chain_update(opad);
+    wipe_bytes(&mut ipad);
+    wipe_bytes(&mut opad);
+    let hmac = |parts: &[&[u8]]| -> [u8; 20] {
+        let mut inner = inner0.clone();
+        for part in parts {
+            inner.update(part);
+        }
+        outer0
+            .clone()
+            .chain_update(inner.finalize())
+            .finalize()
+            .into()
+    };
     let mut dk = vec![0u8; 2 * key_len + 2];
     let mut block_idx = 1u32;
     let mut filled = 0usize;
     while filled < dk.len() {
-        let mut mac = <HmacSha1 as Mac>::new_from_slice(password.as_bytes())
-            .map_err(io::Error::other)?;
-        mac.update(salt);
-        mac.update(&block_idx.to_be_bytes());
-        let mut u = mac.finalize().into_bytes();
+        let mut u = hmac(&[salt, &block_idx.to_be_bytes()]);
         let mut t = u;
         for _ in 1..1000 {
-            let mut mac = <HmacSha1 as Mac>::new_from_slice(password.as_bytes())
-                .map_err(io::Error::other)?;
-            mac.update(&u);
-            u = mac.finalize().into_bytes();
+            u = hmac(&[&u]);
             for i in 0..20 {
                 t[i] ^= u[i];
             }
@@ -26384,14 +26468,19 @@ fn repair_rar4(path: &Path, out: Option<&Path>) -> io::Result<bool> {
 /// different format, so a failed exact repair can never replace
 /// an .exe/.rar with ZIP bytes under the same name.
 fn salvage_output_guard(out_path: &Path) -> io::Result<()> {
+    // Trailing dots and spaces are stripped by some
+    // filesystems, so `fixed.exe ` and `fixed.exe.` name
+    // the executable just as `fixed.exe` does.
     let name = out_path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
+    let name = name.trim_end_matches(['.', ' ']);
     if [
-        ".exe", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".tgz",
-        ".tbz2", ".txz", ".tzst",
+        ".exe", ".com", ".scr", ".msi", ".rar", ".7z", ".tar", ".gz",
+        ".bz2", ".xz", ".zst", ".tgz", ".tbz2", ".txz", ".tzst", ".cab",
+        ".iso", ".dmg", ".pkg", ".deb", ".rpm", ".appimage",
     ]
     .iter()
     .any(|ext| name.ends_with(ext))
@@ -26582,6 +26671,60 @@ fn salvage_input_encrypted(path: &Path) -> bool {
     }
 }
 
+/// A recovered name that does not collide with one
+/// already written: the name itself, or `stem (n)ext`
+/// with the smallest free n. The next suffix per stem is
+/// carried in `counters`, so many duplicates of one name
+/// rename in linear time instead of rescanning every
+/// suffix from 1 for each duplicate. Only the final
+/// component splits into stem and extension: a dot in a
+/// directory part is not an extension separator.
+fn salvage_unique_name(
+    name: &str,
+    used: &mut HashSet<String>,
+    counters: &mut HashMap<String, usize>,
+) -> String {
+    if used.insert(name.to_string()) {
+        return name.to_string();
+    }
+    let (base, slash) = match name.strip_suffix('/') {
+        Some(base) => (base, "/"),
+        None => (name, ""),
+    };
+    let (dir, file) = match base.rsplit_once('/') {
+        Some((dir, file)) => (format!("{dir}/"), file),
+        None => (String::new(), base),
+    };
+    let (stem, ext) = match file.rfind('.') {
+        Some(idx) if idx > 0 => (&file[..idx], &file[idx..]),
+        _ => (file, ""),
+    };
+    let key = format!("{dir}{stem}\0{ext}\0{slash}");
+    let next = counters.entry(key).or_insert(1);
+    loop {
+        let candidate = format!("{dir}{stem} ({}){ext}{slash}", *next);
+        *next += 1;
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
+/// Copy decoded salvage bytes into the spool, stopping at
+/// the declared size when the header carries one.
+fn copy_to_spool<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    limit: Option<u64>,
+) -> io::Result<u64> {
+    match limit {
+        Some(limit) => {
+            copy_cancel_limited(reader, writer, limit, "salvage entry")
+        }
+        None => copy_cancel(reader, writer),
+    }
+}
+
 fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
     salvage_output_guard(out_path)?;
     let mut inputs = vec![path.to_path_buf()];
@@ -26660,6 +26803,7 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
         skipped += 1;
     }
     let mut used_names: HashSet<String> = HashSet::new();
+    let mut name_counters: HashMap<String, usize> = HashMap::new();
     let result = (|| -> io::Result<()> {
         for entry in &infos {
             check_cancel()?;
@@ -26685,7 +26829,20 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
             spool.seek(SeekFrom::Start(0))?;
             let copied = {
                 let mut crc_out = CrcWriter::new(&mut spool);
-                match copy_entry_by_index(path, entry.index, &mut crc_out) {
+                // The declared size is the spool budget: a
+                // decoder producing more than the entry
+                // declares stops at that size instead of
+                // filling the disk and being judged after.
+                let copy_result = {
+                    let mut limited = LimitWriter {
+                        inner: &mut crc_out,
+                        limit: entry.size,
+                        written: 0,
+                        what: "salvage entry".to_string(),
+                    };
+                    copy_entry_by_index(path, entry.index, &mut limited)
+                };
+                match copy_result {
                     Ok(_) => Some((crc_out.written, crc_out.crc())),
                     Err(e) => {
                         if cancel_requested() {
@@ -26729,20 +26886,12 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
                     skipped += 1;
                 }
             }
-            let mut out_name = entry.name.clone();
-            if !used_names.insert(out_name.clone()) {
-                let (stem, ext) = match entry.name.rsplit_once('.') {
-                    Some((a, b)) => (a.to_string(), format!(".{b}")),
-                    None => (entry.name.clone(), String::new()),
-                };
-                let mut n = 1;
-                loop {
-                    out_name = format!("{stem} ({n}){ext}");
-                    if used_names.insert(out_name.clone()) {
-                        break;
-                    }
-                    n += 1;
-                }
+            let out_name = salvage_unique_name(
+                &entry.name,
+                &mut used_names,
+                &mut name_counters,
+            );
+            if out_name != entry.name {
                 println!("warning: duplicate entry {} recovered as {out_name}", entry.name);
             }
             zip.start_file(&out_name, options.clone())
@@ -26965,21 +27114,43 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     }
     let effective_len = sign_orig_len_at(path, file_len).unwrap_or(file_len);
     let explicit_out = out.is_some();
-    let mut out_path: PathBuf = match out {
-        Some(p) => p.to_path_buf(),
-        None => {
-            // Exact reconstruction keeps the input format/name
-            // under a fixed. prefix; the salvage fallback
-            // retargets to rebuilt.<stem>.zip below.
-            if recovery_info_at(path, effective_len).is_some()
-                || matches!(detect(path), Ok(Format::Rar))
-            {
-                fixed_repair_name(path)
-            } else {
-                rebuilt_repair_name(path)
-            }
-        }
+    // An existing directory as the output names the folder
+    // the repaired archive lands in, under its default
+    // name; treating the directory itself as the output
+    // file failed only after the repair work was done.
+    let explicit_out_dir: Option<PathBuf> =
+        out.filter(|p| p.is_dir()).map(|p| p.to_path_buf());
+    let default_out = if recovery_info_at(path, effective_len).is_some()
+        || matches!(detect(path), Ok(Format::Rar))
+    {
+        // Exact reconstruction keeps the input format/name
+        // under a fixed. prefix; the salvage fallback
+        // retargets to rebuilt.<stem>.zip below.
+        fixed_repair_name(path)
+    } else {
+        rebuilt_repair_name(path)
     };
+    let mut out_path: PathBuf = match out {
+        Some(p) if p.is_dir() => p.join(
+            default_out
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        Some(p) => p.to_path_buf(),
+        None => default_out,
+    };
+    {
+        let mut inputs = vec![path.to_path_buf()];
+        inputs.extend(rar_repair_parts(path));
+        inputs.extend(existing_volume_files(path));
+        if inputs.iter().any(|p| same_path(p, &out_path)) {
+            return Err(bad(
+                "repair output must differ from the input archive; choose another output name",
+            ));
+        }
+    }
     // RAR4 recovery records are per volume: repair every part
     // of the set from its own record. Salvaging entries from a
     // damaged solid set cannot recover anything, so this runs
@@ -26998,6 +27169,13 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     // the protected bytes beats salvaging entries into a ZIP.
     if matches!(detect(path), Ok(Format::Rar)) {
         let rar_out: PathBuf = match out {
+            Some(p) if p.is_dir() => p.join(
+                fixed_repair_name(path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             Some(p) => p.to_path_buf(),
             None => fixed_repair_name(path),
         };
@@ -27095,10 +27273,20 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
         }
         println!("recovery record present but damage exceeds parity; falling back to header scan");
     }
-    if !explicit_out {
+    if !explicit_out || explicit_out_dir.is_some() {
         // Salvage rebuilds into a new ZIP, whatever the input
         // format was.
-        out_path = rebuilt_repair_name(path);
+        let rebuilt = rebuilt_repair_name(path);
+        out_path = match &explicit_out_dir {
+            Some(dir) => dir.join(
+                rebuilt
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            None => rebuilt,
+        };
     }
     // Header-encrypted with no usable recovery record and no
     // password: say so, instead of blaming header damage.
@@ -27139,6 +27327,7 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     let mut skipped = 0usize;
     let mut incomplete = 0usize;
     let mut used_names: HashSet<String> = HashSet::new();
+    let mut name_counters: HashMap<String, usize> = HashMap::new();
     // Entry contents are spooled to a reusable temp file (streamed,
     // CRC'd on the way) so a broken entry never half-writes into the
     // output zip and huge entries never sit in RAM.
@@ -27218,6 +27407,15 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
             comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF;
         let has_descriptor = flags & 0x08 != 0;
         let sizes_known = !(has_descriptor && comp_size == 0 && uncomp_size == 0);
+        // The declared unpacked size is the spool budget
+        // when the header carries one. A descriptor entry
+        // with a zero placeholder declares none yet.
+        let declared_limit =
+            if has_descriptor && uncomp_size == 0 {
+                None
+            } else {
+                Some(uncomp_size)
+            };
         // Decode the entry into the spool file, streaming. Content is
         // Some((len, crc)) on success; consumed = compressed bytes.
         spool.set_len(0)?;
@@ -27254,8 +27452,31 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                                 .unwrap_or(avail)
                         };
                         src.seek(SeekFrom::Start(data_start))?;
-                        copy_cancel(&mut Read::by_ref(src).take(n), &mut crc_out)?;
-                        return Ok((Some((crc_out.written, crc_out.crc())), n));
+                        let copied = match declared_limit {
+                            Some(limit) => copy_cancel_limited(
+                                &mut Read::by_ref(src).take(n),
+                                &mut crc_out,
+                                limit,
+                                "salvage entry",
+                            ),
+                            None => copy_cancel(
+                                &mut Read::by_ref(src).take(n),
+                                &mut crc_out,
+                            ),
+                        };
+                        match copied {
+                            Ok(_) => {
+                                return Ok((
+                                    Some((crc_out.written, crc_out.crc())),
+                                    n,
+                                ));
+                            }
+                            Err(e) if cancel_requested() => return Err(e),
+                            Err(e) => {
+                                println!("skipping {name}: {e}");
+                                return Ok((None, n));
+                            }
+                        }
                     }
                     8 if sizes_known => {
                         let n = comp_size.min(avail);
@@ -27263,7 +27484,16 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                         let mut d = flate2::read::DeflateDecoder::new(
                             Read::by_ref(src).take(n),
                         );
-                        match copy_cancel(&mut d, &mut crc_out) {
+                        let copied = match declared_limit {
+                            Some(limit) => copy_cancel_limited(
+                                &mut d,
+                                &mut crc_out,
+                                limit,
+                                "salvage entry",
+                            ),
+                            None => copy_cancel(&mut d, &mut crc_out),
+                        };
+                        match copied {
                             Ok(_) => return Ok((Some((crc_out.written, crc_out.crc())), n)),
                             Err(e) => Err(e),
                         }
@@ -27289,21 +27519,28 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                         src.seek(SeekFrom::Start(data_start))?;
                         let limited = Read::by_ref(src).take(n);
                         let r = match method {
-                            9 => copy_cancel(
+                            9 => copy_to_spool(
                                 &mut legacy::Deflate64Decoder::new(limited),
                                 &mut crc_out,
+                                declared_limit,
                             ),
-                            12 => copy_cancel(
+                            12 => copy_to_spool(
                                 &mut bzip2::read::BzDecoder::new(limited),
                                 &mut crc_out,
+                                declared_limit,
                             ),
                             93 => match zstd::Decoder::new(limited) {
-                                Ok(mut d) => copy_cancel(&mut d, &mut crc_out),
+                                Ok(mut d) => copy_to_spool(
+                                    &mut d,
+                                    &mut crc_out,
+                                    declared_limit,
+                                ),
                                 Err(e) => Err(e),
                             },
-                            95 => copy_cancel(
+                            95 => copy_to_spool(
                                 &mut xz2::read::XzDecoder::new_multi_decoder(limited),
                                 &mut crc_out,
+                                declared_limit,
                             ),
                             _ => Err(bad("lzma zip entries not supported in repair")),
                         };
@@ -27382,18 +27619,12 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
                     incomplete += 1;
                 }
                 // Duplicate entry names: keep both under a unique name.
-                let mut out_name = name.clone();
-                if !used_names.insert(out_name.clone()) {
-                    let (stem, ext) = match name.rsplit_once('.') {
-                        Some((a, b)) if !name.ends_with('/') => (a.to_string(), format!(".{b}")),
-                        _ => (name.trim_end_matches('/').to_string(), String::new()),
-                    };
-                    let mut n = 1;
-                    loop {
-                        out_name = format!("{stem} ({n}){ext}{}", if name.ends_with('/') { "/" } else { "" });
-                        if used_names.insert(out_name.clone()) { break; }
-                        n += 1;
-                    }
+                let out_name = salvage_unique_name(
+                    &name,
+                    &mut used_names,
+                    &mut name_counters,
+                );
+                if out_name != name {
                     println!("warning: duplicate entry {name} recovered as {out_name}");
                 }
                 if out_name.ends_with('/') {
@@ -33344,14 +33575,29 @@ pub fn copy_entry_by_index(
                         seen += 1;
                         hit
                     };
+                // Declared sizes budget both the target and
+                // the entries streamed past to reach it: a
+                // decoder producing more than declared
+                // stops there instead of running unbounded
+                // into the sink or the output.
                 if mine {
-                    match copy_cancel(r, &mut *out) {
+                    match copy_cancel_limited(
+                        r,
+                        &mut *out,
+                        entry.size(),
+                        "corrupt 7z entry",
+                    ) {
                         Ok(n) => found = Some(n),
                         Err(e) => copy_err = Some(e),
                     }
                     Ok(false)
                 } else {
-                    copy_cancel(r, &mut io::sink())?;
+                    copy_cancel_limited(
+                        r,
+                        &mut io::sink(),
+                        entry.size(),
+                        "corrupt 7z entry",
+                    )?;
                     Ok(true)
                 }
             });
@@ -33686,6 +33932,7 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
         out: &mut Vec<String>,
         list_bytes: &mut usize,
         processed: &mut usize,
+        scanned: &mut usize,
     ) -> io::Result<()> {
         if depth > 8 {
             return Err(bad("@listfile nesting too deep"));
@@ -33699,8 +33946,13 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
         if env::var("RUSTAR_LISTFILES").is_ok_and(|v| v == "0") {
             out.push(input.to_string());
         } else if (input.contains('*') || input.contains('?'))
+            && !input.starts_with('@')
             && !Path::new(input).exists()
         {
+            // The @ prefix names a list file first: a list
+            // file whose own name carries a wildcard
+            // character (@my*list.txt) is that file, not a
+            // pattern to expand against the directory.
             // Wildcard expansion (archive masks, *.* default).
             let (dir, pat) = match input.rsplit_once(['/', '\\']) {
                 Some((d, p)) => (if d.is_empty() { "." } else { d }, p),
@@ -33709,6 +33961,18 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
             let mut matched: Vec<String> = Vec::new();
             if let Ok(rd) = fs::read_dir(dir) {
                 for e in rd.flatten() {
+                    // Directory entries scanned are budgeted
+                    // across the whole expansion: a list
+                    // naming a non-matching pattern many
+                    // times otherwise rescans a huge
+                    // directory per naming, producing no
+                    // output the entry budget can see.
+                    *scanned += 1;
+                    if *scanned > 1_000_000 {
+                        return Err(bad(
+                            "@listfile expansion too large",
+                        ));
+                    }
                     let name =
                         e.file_name().to_string_lossy().into_owned();
                     if filter_matches(pat, &name) || pat == "*.*" {
@@ -33775,6 +34039,7 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
                     out,
                     list_bytes,
                     processed,
+                    scanned,
                 )?;
             }
         } else {
@@ -33788,6 +34053,7 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
     let mut list_bytes = 0usize;
     let mut processed = 0usize;
+    let mut scanned = 0usize;
     for input in inputs {
         expand_one(
             input,
@@ -33795,6 +34061,7 @@ fn expand_listfiles(inputs: &[String]) -> io::Result<Vec<String>> {
             &mut out,
             &mut list_bytes,
             &mut processed,
+            &mut scanned,
         )?;
     }
     Ok(out)
@@ -39703,31 +39970,110 @@ fn resolve_sfx_stem(path: &Path, extensions: &[&str]) -> io::Result<PathBuf> {
     if stem_bytes.is_empty() {
         return Ok(path.to_path_buf());
     }
+    // A volume set's first part is a candidate too, so a
+    // bare stem beside setup.part1.exe reaches the volume
+    // refusal instead of a plain not-found. For s the
+    // first part may carry the stub (.exe) even though a
+    // plain .exe is not a conversion source.
+    let mut volume_extensions: Vec<&str> = extensions.to_vec();
+    if extensions.contains(&"rar") && !volume_extensions.contains(&"exe") {
+        volume_extensions.push("exe");
+    }
+    let wanted: Vec<String> = match &stem {
+        Some(stem) => extensions
+            .iter()
+            .map(|want| fold_key(&format!("{stem}.{want}")))
+            .collect(),
+        None => Vec::new(),
+    };
+    let stem_fold = stem.as_deref().map(fold_key);
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = fs::read_dir(&parent) {
+        let mut scanned = 0usize;
         for entry in rd.flatten() {
+            // The directory scan is budgeted, and two
+            // candidates already decide ambiguity: neither
+            // a huge directory nor a crowd of spelling
+            // variants is scanned or listed whole.
+            scanned += 1;
+            if scanned > 1_000_000 {
+                return Err(bad(&format!(
+                    "too many files beside bare stem {} to resolve it; name the archive file",
+                    path.display()
+                )));
+            }
             let name_os = entry.file_name();
-            let matches = extensions.iter().any(|want| {
-                if let (Some(stem), Some(name)) = (&stem, name_os.to_str()) {
-                    fold_key(name.trim_end_matches(['.', ' ']))
-                        == fold_key(&format!("{stem}.{want}"))
-                } else {
-                    let name_bytes = os_bytes(&name_os);
-                    let name_bytes = name_bytes
-                        .iter()
-                        .rposition(|b| *b != b'.' && *b != b' ')
-                        .map(|end| &name_bytes[..=end])
-                        .unwrap_or(&[]);
+            let matches = if let (Some(stem_fold), Some(name)) =
+                (&stem_fold, name_os.to_str())
+            {
+                let folded =
+                    fold_key(name.trim_end_matches(['.', ' ']));
+                wanted.contains(&folded)
+                    || folded
+                        .strip_prefix(&format!("{stem_fold}.part"))
+                        .and_then(|rest| rest.split_once('.'))
+                        .is_some_and(|(digits, ext)| {
+                            !digits.is_empty()
+                                && digits.len() <= 10
+                                && digits
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit())
+                                && digits.parse::<u32>() == Ok(1)
+                                && volume_extensions
+                                    .iter()
+                                    .any(|want| ext == *want)
+                        })
+            } else {
+                let name_bytes = os_bytes(&name_os);
+                let name_bytes = name_bytes
+                    .iter()
+                    .rposition(|b| *b != b'.' && *b != b' ')
+                    .map(|end| &name_bytes[..=end])
+                    .unwrap_or(&[]);
+                let plain = extensions.iter().any(|want| {
                     name_bytes.len() == stem_bytes.len() + 1 + want.len()
                         && name_bytes[..stem_bytes.len()]
                             .eq_ignore_ascii_case(stem_bytes)
                         && name_bytes[stem_bytes.len()] == b'.'
                         && name_bytes[stem_bytes.len() + 1..]
                             .eq_ignore_ascii_case(want.as_bytes())
-                }
-            });
+                });
+                let volume = name_bytes.len() > stem_bytes.len() + 5
+                    && name_bytes[..stem_bytes.len()]
+                        .eq_ignore_ascii_case(stem_bytes)
+                    && name_bytes[stem_bytes.len()..stem_bytes.len() + 5]
+                        .eq_ignore_ascii_case(b".part")
+                    && {
+                        let rest = &name_bytes[stem_bytes.len() + 5..];
+                        match rest.iter().position(|b| *b == b'.') {
+                            Some(dot) => {
+                                let digits = &rest[..dot];
+                                let ext = &rest[dot + 1..];
+                                !digits.is_empty()
+                                    && digits.len() <= 10
+                                    && digits
+                                        .iter()
+                                        .all(|b| b.is_ascii_digit())
+                                    && std::str::from_utf8(digits)
+                                        .ok()
+                                        .and_then(|d| d.parse::<u32>().ok())
+                                        == Some(1)
+                                    && volume_extensions.iter().any(|want| {
+                                        ext.eq_ignore_ascii_case(
+                                            want.as_bytes(),
+                                        )
+                                    })
+                            }
+                            None => false,
+                        }
+                    };
+                plain || volume
+            };
             if matches && entry.path().is_file() {
                 candidates.push(entry.path());
+                if candidates.len() >= 2 {
+                    break;
+                }
             }
         }
     }
@@ -42213,10 +42559,19 @@ fn parse_rev_file_strict(path: &Path) -> Result<RevInfo, String> {
     // cannot balloon RAM.
     let mut header_bytes: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
+    // Search only the bytes each read added (plus the one
+    // byte before them, for a terminator split across
+    // reads): rescanning the whole header per chunk made
+    // a forged header without a terminator quadratic.
+    let mut searched = 0usize;
     let split = loop {
-        if let Some(p) = header_bytes.windows(2).position(|w| w == b"\n\n") {
-            break p;
+        if let Some(p) = header_bytes[searched..]
+            .windows(2)
+            .position(|w| w == b"\n\n")
+        {
+            break searched + p;
         }
+        searched = header_bytes.len().saturating_sub(1);
         if header_bytes.len() > 16 * 1024 * 1024 {
             return Err(garbage("header is implausibly large"));
         }
@@ -42681,11 +43036,11 @@ fn existing_rev_files(
 ) -> Vec<(PathBuf, Option<(u64, u64)>)> {
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
     let mut out = Vec::new();
+    let stem_l = fold_key(stem);
     if let Ok(rd) = fs::read_dir(&scan) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let lower = fold_key(&name);
-            let stem_l = fold_key(stem);
             let rar_rev = lower
                 .strip_prefix(&format!("{stem_l}.part"))
                 .and_then(|rest| rest.strip_suffix(".rev"))
@@ -43411,9 +43766,9 @@ fn rc_cmd(path: &Path) -> io::Result<()> {
     // never silently skipped or counted as another index.
     let mut revs: Vec<RevInfo> = Vec::new();
     let mut corrupt_revs: Vec<String> = Vec::new();
+    let stem_l = fold_key(&stem);
     for (fname, p) in sibling_entries(path) {
         let lower = fold_key(&fname);
-        let stem_l = fold_key(&stem);
         let is_rev_name = lower
             .strip_prefix(&stem_l)
             .and_then(|rest| rest.strip_suffix(".rev"))
@@ -55889,6 +56244,157 @@ mod tests {
         macho[20..24].copy_from_slice(&16u32.to_le_bytes());
         fs::write(&path, &macho).unwrap();
         assert_eq!(executable_image_end(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn master_list_stub_salvage_bare_release_budgets() {
+        let _lock = env_lock();
+        let dir = unique_temp_dir("rustrar-arm46b-test").unwrap();
+        // A list file whose name carries a wildcard
+        // character is read as that file, not expanded as
+        // a pattern against the directory.
+        let list = dir.join("my*list.txt");
+        fs::write(&list, "one.txt\ntwo.txt\n").unwrap();
+        let expanded = expand_listfiles(&[format!(
+            "@{}",
+            list.to_string_lossy()
+        )])
+        .unwrap();
+        assert_eq!(expanded, ["one.txt", "two.txt"]);
+        // Quoted mask-list entries keep inner spaces and
+        // lose the framing quotes; a mask carrying a line
+        // break refuses instead of splitting in the
+        // environment into two masks.
+        let masks_file = dir.join("masks.txt");
+        fs::write(&masks_file, "\"*.tmp\"\n\"a b.*\"\nplain\n").unwrap();
+        assert_eq!(
+            read_mask_list(
+                &format!("@{}", masks_file.to_string_lossy()),
+                "-x"
+            )
+            .unwrap(),
+            ["*.tmp", "a b.*", "plain"]
+        );
+        let prev_xcl = env::var_os("RUSTAR_XCL");
+        env::set_var("RUSTAR_XCL", "keep");
+        assert!(append_env_masks(
+            "RUSTAR_XCL",
+            &["*.tmp\n*.log".to_string()]
+        )
+        .is_err());
+        assert_eq!(env::var("RUSTAR_XCL").unwrap(), "keep");
+        match prev_xcl {
+            Some(value) => env::set_var("RUSTAR_XCL", value),
+            None => env::remove_var("RUSTAR_XCL"),
+        }
+        // Duplicate salvage names rename by basename stem,
+        // in order, without a dot in a directory part
+        // becoming the extension.
+        let mut used: HashSet<String> = HashSet::new();
+        let mut counters: HashMap<String, usize> = HashMap::new();
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            names.push(salvage_unique_name(
+                "dir.with.dots/file.txt",
+                &mut used,
+                &mut counters,
+            ));
+        }
+        assert_eq!(
+            names,
+            [
+                "dir.with.dots/file.txt",
+                "dir.with.dots/file (1).txt",
+                "dir.with.dots/file (2).txt"
+            ]
+        );
+        assert_eq!(
+            salvage_unique_name(".hidden", &mut used, &mut counters),
+            ".hidden"
+        );
+        assert_eq!(
+            salvage_unique_name(".hidden", &mut used, &mut counters),
+            ".hidden (1)"
+        );
+        // Salvage output names that promise an executable
+        // or another format refuse, trailing dots/spaces
+        // and less common executable extensions included.
+        for name in [
+            "fixed.exe ",
+            "fixed.exe.",
+            "fixed.com",
+            "fixed.scr",
+            "fixed.msi",
+            "fixed.cab",
+        ] {
+            assert!(
+                salvage_output_guard(Path::new(name)).is_err(),
+                "{name}"
+            );
+        }
+        assert!(salvage_output_guard(Path::new("rebuilt.zip")).is_ok());
+        // A bare stem beside a volume set's first part
+        // resolves to that part, so the volume refusal
+        // names the real set.
+        let part = dir.join("setup.part01.exe");
+        fs::write(&part, b"stub").unwrap();
+        assert_eq!(
+            resolve_sfx_stem(&dir.join("setup"), &["exe"]).unwrap(),
+            part
+        );
+        assert_eq!(
+            resolve_sfx_stem(&dir.join("setup"), &["rar", "zip"])
+                .unwrap(),
+            part
+        );
+        // Repair into an existing directory lands under
+        // the default rebuilt name inside it.
+        let input = dir.join("hello.txt");
+        fs::write(&input, b"hello salvage").unwrap();
+        let archive = dir.join("broken.zip");
+        create_archive(
+            &archive,
+            &[input.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let mut bytes = fs::read(&archive).unwrap();
+        // Damage the central directory signature so repair
+        // falls back to the local-header scan.
+        let cd = bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        bytes[cd + 3] = 0xff;
+        fs::write(&archive, &bytes).unwrap();
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        repair(&archive, Some(&out_dir)).unwrap();
+        assert!(out_dir.join("rebuilt.broken.zip").is_file());
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        // A forged recovery header without a terminator is
+        // refused by the size cap, not by quadratic
+        // rescanning.
+        let rev = dir.join("forged.rev");
+        let mut forged = b"RUSTAR-REV1\n".to_vec();
+        forged.resize(17 * 1024 * 1024, b'x');
+        fs::write(&rev, &forged).unwrap();
+        let err = parse_rev_file_strict(&rev).unwrap_err();
+        assert!(err.contains("implausibly large"), "{err}");
+        // Key derivation output is unchanged by hashing
+        // the HMAC pads once, for short and long passwords.
+        let salt: Vec<u8> = (0u8..16).collect();
+        let to_hex = |bytes: &[u8]| -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        assert_eq!(
+            to_hex(&winzip_aes_derive("password", &salt, 32).unwrap()),
+            "0309e2fe4e0bdfe7d0fe4828d41c234416e2d9bfb61cdd8f643a11cfbfdfc119e78b0eb3d9243415743b2fe4f5e67c6689bd2c3e512d0fda622dd7d1b0565b83256b"
+        );
+        assert_eq!(
+            to_hex(&winzip_aes_derive(&"x".repeat(100), &salt, 16).unwrap()),
+            "c11dad0df341d0fd009d6a96ca3d36c8b26ff2d9d584bb8437c3face45f906b1621a"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
