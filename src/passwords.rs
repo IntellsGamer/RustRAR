@@ -14,6 +14,17 @@ use std::path::PathBuf;
 
 const MAGIC: &[u8; 8] = b"RRVAULT1";
 const ROUNDS: u32 = 600_000;
+/// The vault is read whole for its MAC, so its size is
+/// budgeted like the other snapshot files: a forged or
+/// swapped multi-gigabyte file refuses before it is loaded
+/// or a key is derived from it.
+const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ENTRIES: usize = 10_000;
+const MAX_SAVED_PASSWORD_BYTES: usize = 1024 * 1024;
+/// A secret typed or piped on stdin is one line; reading it
+/// without a bound lets a pipe fill memory before any
+/// validation runs.
+const MAX_SECRET_LINE_BYTES: usize = 1024 * 1024;
 
 /// Credential environment variables, moved into memory at
 /// startup and removed from the environment so child
@@ -108,24 +119,50 @@ fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// PBKDF2-HMAC-SHA256, dk_len <= 64 (two blocks).
+/// PBKDF2-HMAC-SHA256, dk_len <= 64 (two blocks). The
+/// HMAC key pads are hashed once and the two digest states
+/// cloned per round: rebuilding an HMAC from the master
+/// password every round re-hashes a long master password
+/// 1.2 million times, so derivation time grew with master
+/// length instead of only with the round count.
 fn derive(master: &str, salt: &[u8]) -> [u8; 64] {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    type HmacSha256 = Hmac<Sha256>;
+    use sha2::{Digest, Sha256};
+    let mut key_block = [0u8; 64];
+    if master.len() > 64 {
+        let hashed = Sha256::digest(master.as_bytes());
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..master.len()].copy_from_slice(master.as_bytes());
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    wipe(&mut key_block);
+    let inner0 = Sha256::new().chain_update(ipad);
+    let outer0 = Sha256::new().chain_update(opad);
+    wipe(&mut ipad);
+    wipe(&mut opad);
+    let hmac = |parts: &[&[u8]]| -> [u8; 32] {
+        let mut inner = inner0.clone();
+        for part in parts {
+            inner.update(part);
+        }
+        let inner_hash = inner.finalize();
+        outer0
+            .clone()
+            .chain_update(inner_hash)
+            .finalize()
+            .into()
+    };
     let mut out = [0u8; 64];
     for block in 1..=2u32 {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(master.as_bytes())
-            .expect("HMAC accepts any key length");
-        mac.update(salt);
-        mac.update(&block.to_be_bytes());
-        let mut u = mac.finalize().into_bytes();
+        let mut u = hmac(&[salt, &block.to_be_bytes()]);
         let mut t = u;
         for _ in 1..ROUNDS {
-            let mut mac = <HmacSha256 as Mac>::new_from_slice(master.as_bytes())
-                .expect("HMAC accepts any key length");
-            mac.update(&u);
-            u = mac.finalize().into_bytes();
+            u = hmac(&[&u]);
             for i in 0..32 {
                 t[i] ^= u[i];
             }
@@ -195,15 +232,26 @@ fn deserialize(data: &[u8]) -> io::Result<Vec<(String, String)>> {
         Ok(v)
     };
     let count = u32::from_be_bytes(take(data, &mut pos, 4)?.try_into().unwrap()) as usize;
-    if count > 10_000 {
+    if count > MAX_ENTRIES {
         return Err(bad("password vault is corrupt"));
     }
-    let mut entries = Vec::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
     for _ in 0..count {
         let nl = u32::from_be_bytes(take(data, &mut pos, 4)?.try_into().unwrap()) as usize;
+        if nl == 0 || nl > 128 {
+            return Err(bad("password vault is corrupt"));
+        }
         let name = String::from_utf8(take(data, &mut pos, nl)?)
             .map_err(|_| bad("password vault is corrupt"))?;
+        if valid_name(&name).is_err() || !seen_names.insert(name.clone())
+        {
+            return Err(bad("password vault is corrupt"));
+        }
         let pl = u32::from_be_bytes(take(data, &mut pos, 4)?.try_into().unwrap()) as usize;
+        if pl == 0 || pl > MAX_SAVED_PASSWORD_BYTES {
+            return Err(bad("password vault is corrupt"));
+        }
         let pw = String::from_utf8(take(data, &mut pos, pl)?)
             .map_err(|_| bad("password vault is corrupt"))?;
         entries.push((name, pw));
@@ -215,9 +263,27 @@ fn deserialize(data: &[u8]) -> io::Result<Vec<(String, String)>> {
 }
 
 fn load(master: &str) -> io::Result<Vec<(String, String)>> {
+    if master.is_empty() {
+        return Err(bad("master password must not be empty"));
+    }
     let path = vault_path();
-    let raw = fs::read(&path)
-        .map_err(|_| bad("no password vault yet; add one first (passwords add <name>)"))?;
+    let raw = match crate::read_capped_path(&path, MAX_VAULT_BYTES) {
+        Ok(raw) if raw.len() > MAX_VAULT_BYTES => {
+            return Err(bad("password vault is too large to read"));
+        }
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(bad(
+                "no password vault yet; add one first (passwords add <name>)",
+            ));
+        }
+        Err(e) => {
+            return Err(bad(&format!(
+                "cannot read password vault {}: {e}",
+                path.display()
+            )));
+        }
+    };
     if raw.len() < 8 + 16 + 16 + 16 + 32 || &raw[..8] != MAGIC {
         return Err(bad("password vault is corrupt or not a RustRAR vault"));
     }
@@ -255,6 +321,29 @@ fn load(master: &str) -> io::Result<Vec<(String, String)>> {
 fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
     if master.is_empty() {
         return Err(bad("master password must not be empty"));
+    }
+    // The same budgets load enforces, checked before any
+    // derivation or write: a vault this build writes must
+    // always be one it can read back.
+    if entries.len() > MAX_ENTRIES {
+        return Err(bad("too many saved passwords in the vault"));
+    }
+    let mut total = 4usize;
+    for (name, password) in entries {
+        valid_name(name)?;
+        if password.is_empty() || password.len() > MAX_SAVED_PASSWORD_BYTES {
+            return Err(bad(
+                "saved password must be 1 byte to 1 MiB",
+            ));
+        }
+        total = total
+            .checked_add(8 + name.len() + password.len())
+            .ok_or_else(|| bad("password vault is too large to write"))?;
+    }
+    // Magic, salt, IV, tag, and one padding block ride
+    // along with the serialized entries.
+    if total + 8 + 16 + 16 + 32 + 16 > MAX_VAULT_BYTES {
+        return Err(bad("password vault is too large to write"));
     }
     let salt = random_bytes(16)?;
     let iv = random_bytes(16)?;
@@ -294,6 +383,9 @@ pub fn vault_list(master: &str) -> io::Result<Vec<String>> {
 }
 
 pub fn vault_get(master: &str, name: &str) -> io::Result<String> {
+    // A name that cannot be in the vault fails before the
+    // expensive derivation, not after it.
+    valid_name(name)?;
     load(master)?
         .into_iter()
         .find(|(n, _)| n == name)
@@ -305,8 +397,8 @@ pub fn vault_get(master: &str, name: &str) -> io::Result<String> {
 /// (the master password given then becomes the vault's master).
 pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<()> {
     valid_name(name)?;
-    if password.is_empty() {
-        return Err(bad("saved password must not be empty"));
+    if password.is_empty() || password.len() > MAX_SAVED_PASSWORD_BYTES {
+        return Err(bad("saved password must be 1 byte to 1 MiB"));
     }
     let mut entries = if vault_exists() { load(master)? } else { Vec::new() };
     entries.retain(|(n, _)| n != name);
@@ -316,6 +408,7 @@ pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<()> {
 }
 
 pub fn vault_delete(master: &str, name: &str) -> io::Result<()> {
+    valid_name(name)?;
     let mut entries = load(master)?;
     let before = entries.len();
     entries.retain(|(n, _)| n != name);
@@ -326,8 +419,46 @@ pub fn vault_delete(master: &str, name: &str) -> io::Result<()> {
 }
 
 pub fn vault_change_master(old: &str, new: &str) -> io::Result<()> {
+    if new.is_empty() {
+        return Err(bad("master password must not be empty"));
+    }
     let entries = load(old)?;
     store(new, &entries)
+}
+
+/// One secret line from stdin, bounded. The read stops at
+/// the newline or the budget, whichever comes first, so a
+/// piped line without a newline cannot fill memory; a
+/// line past the budget refuses instead of truncating
+/// into a different secret.
+fn read_secret_line(prompt: &str) -> io::Result<String> {
+    use std::io::Read as _;
+    eprint!("{prompt}");
+    let stdin = std::io::stdin();
+    let mut locked = stdin.lock();
+    let mut raw = Vec::new();
+    // Read byte-wise through the buffered lock until the
+    // newline: a bulk take() could buffer past it and
+    // swallow the next prompt's line.
+    let mut byte = [0u8; 1];
+    loop {
+        let n = locked.read(&mut byte)?;
+        if n == 0 || byte[0] == b'\n' {
+            break;
+        }
+        raw.push(byte[0]);
+        if raw.len() > MAX_SECRET_LINE_BYTES + 1 {
+            return Err(bad("secret line is too long"));
+        }
+    }
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    if raw.len() > MAX_SECRET_LINE_BYTES {
+        return Err(bad("secret line is too long"));
+    }
+    String::from_utf8(raw)
+        .map_err(|_| bad("secret line is not valid UTF-8"))
 }
 
 /// Master password from RUSTAR_MASTER_PASSWORD, else one stdin line.
@@ -338,10 +469,7 @@ pub fn master_from_env_or_stdin() -> io::Result<String> {
     if let Some(pw) = credential_env("RUSTAR_MASTER_PASSWORD") {
         return Ok(pw);
     }
-    eprint!("Master password: ");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    let pw = line.trim_end_matches(['\r', '\n']).to_string();
+    let pw = read_secret_line("Master password: ")?;
     if pw.is_empty() {
         return Err(bad("master password must not be empty"));
     }
@@ -354,6 +482,9 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
     match sub {
         "list" => {
+            if args.len() > 2 {
+                return Err(bad("passwords list takes no arguments"));
+            }
             let master = master_from_env_or_stdin()?;
             let names = vault_list(&master)?;
             if names.is_empty() {
@@ -369,15 +500,13 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
             if args.len() > 3 {
                 return Err(bad("passwords add takes only a name; the password comes from RUSTAR_SAVED_PASSWORD or stdin, never argv"));
             }
+            valid_name(name)?;
             let master = master_from_env_or_stdin()?;
             let saved = match credential_env("RUSTAR_SAVED_PASSWORD") {
                 Some(pw) => pw,
-                None => {
-                    eprint!("Password to save for {name:?}: ");
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
-                    line.trim_end_matches(['\r', '\n']).to_string()
-                }
+                None => read_secret_line(&format!(
+                    "Password to save for {name:?}: "
+                ))?,
             };
             vault_add(&master, name, &saved)?;
             println!("saved password {name:?}");
@@ -385,21 +514,27 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
         }
         "delete" | "remove" => {
             let name = args.get(2).ok_or_else(|| bad("passwords delete needs a name"))?;
+            if args.len() > 3 {
+                return Err(bad(
+                    "passwords delete takes only a name; refusing to delete with extra arguments present",
+                ));
+            }
+            valid_name(name)?;
             let master = master_from_env_or_stdin()?;
             vault_delete(&master, name)?;
             println!("deleted saved password {name:?}");
             Ok(())
         }
         "change-master" => {
+            if args.len() > 2 {
+                return Err(bad(
+                    "passwords change-master takes no arguments; the new master password comes from RUSTAR_NEW_MASTER_PASSWORD or stdin, never argv",
+                ));
+            }
             let old = master_from_env_or_stdin()?;
             let new = match credential_env("RUSTAR_NEW_MASTER_PASSWORD") {
                 Some(pw) => pw,
-                None => {
-                    eprint!("New master password: ");
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
-                    line.trim_end_matches(['\r', '\n']).to_string()
-                }
+                None => read_secret_line("New master password: ")?,
             };
             vault_change_master(&old, &new)?;
             println!("master password changed");
@@ -408,5 +543,86 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
         _ => Err(bad(
             "usage: passwords list | add <name> | delete <name> | change-master (use a saved password with -pm<name>)",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn derive_matches_pbkdf2_vector() {
+        let salt: Vec<u8> = (0u8..16).collect();
+        assert_eq!(
+            hex(&derive("master", &salt)),
+            "9391f1dd435af16c2648e49db9ad8a7ce16f97b86f62c5f9f72e6656c53fd2c617c1aa600c37c9fef5eb1794e3f58cb47ba14f7f552623b8f327c499399b532b"
+        );
+        // A master past the HMAC block size takes the
+        // hashed-key path and still round-trips.
+        let long = "m".repeat(5000);
+        assert_ne!(derive(&long, &salt), derive("master", &salt));
+    }
+
+    #[test]
+    fn deserialize_rejects_duplicates_and_oversize() {
+        let dup = serialize(&[
+            ("a".to_string(), "one".to_string()),
+            ("a".to_string(), "two".to_string()),
+        ]);
+        assert!(deserialize(&dup).is_err());
+        let big = serialize(&[(
+            "a".to_string(),
+            "x".repeat(MAX_SAVED_PASSWORD_BYTES + 1),
+        )]);
+        assert!(deserialize(&big).is_err());
+        let ok = serialize(&[("a".to_string(), "one".to_string())]);
+        assert_eq!(deserialize(&ok).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn store_and_load_budgets() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustrar-vault-budget-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vault = dir.join("passwords.vault");
+        std::env::set_var("RUSTAR_VAULT", &vault);
+        // Oversize saved password refuses before a vault
+        // file appears.
+        assert!(vault_add(
+            "master",
+            "work",
+            &"x".repeat(MAX_SAVED_PASSWORD_BYTES + 1)
+        )
+        .is_err());
+        assert!(!vault.exists());
+        vault_add("master", "work", "saved").unwrap();
+        assert_eq!(vault_get("master", "work").unwrap(), "saved");
+        // A swapped-in oversize file refuses by size, and
+        // the refusal leaves it byte-identical.
+        let huge = vec![0u8; MAX_VAULT_BYTES + 1];
+        fs::write(&vault, &huge).unwrap();
+        let err = vault_list("master").unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+        assert_eq!(fs::read(&vault).unwrap().len(), huge.len());
+        // Extra arguments refuse before any prompt or
+        // deletion.
+        for args in [
+            vec!["passwords", "list", "extra"],
+            vec!["passwords", "delete", "work", "extra"],
+            vec!["passwords", "change-master", "extra"],
+        ] {
+            let args: Vec<String> =
+                args.into_iter().map(str::to_string).collect();
+            assert!(passwords_cmd(&args).is_err(), "{args:?}");
+        }
+        std::env::remove_var("RUSTAR_VAULT");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

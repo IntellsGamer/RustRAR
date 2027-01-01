@@ -17,7 +17,12 @@ jobs:
       # the build workflow: artifacts upload even when a
       # later drive step fails, and an arbitrary run id
       # must not publish whatever it happened to produce
-      # under a release tag. Inputs travel through the
+      # under a release tag. The tag must also be the
+      # version the source run built, read from Cargo.toml
+      # at that run's commit: renaming an older build's
+      # assets to a newer version would publish a release
+      # whose binaries report a different version than
+      # their names. Inputs travel through the
       # environment, never interpolated into the script.
       - name: Verify source run
         env:
@@ -28,17 +33,35 @@ jobs:
           case "$RUN_ID" in
             ''|*[!0-9]*) echo "run_id is not a number: $RUN_ID" >&2; exit 1 ;;
           esac
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+          # Whole-string match in the shell, not grep: a
+          # line-based match accepts a tag whose first line
+          # is a version and whose rest is anything.
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "tag is not a release version: $TAG" >&2; exit 1 ;;
+          esac
+          ver="${TAG#v}"
+          case "$ver" in
+            *[!0-9.]*|*..*|.*|*.) echo "tag is not a release version: $TAG" >&2; exit 1 ;;
+          esac
+          dots=$(printf '%s' "$ver" | tr -cd '.' | wc -c)
+          if [ "$dots" -ne 2 ]; then
             echo "tag is not a release version: $TAG" >&2; exit 1
           fi
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
-            --jq '[.name, .status, .conclusion] | @tsv')
-          echo "source run: $run"
-          name=$(printf '%s' "$run" | cut -f1)
-          status=$(printf '%s' "$run" | cut -f2)
-          conclusion=$(printf '%s' "$run" | cut -f3)
-          if [ "$name" != "build" ] || [ "$status" != "completed" ] || [ "$conclusion" != "success" ]; then
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            --jq 'select(.name == "build" and .status == "completed" and .conclusion == "success") | .head_sha')
+          if [ -z "$sha" ]; then
             echo "source run is not a successful build run" >&2; exit 1
+          fi
+          echo "source run commit: $sha"
+          cargo_toml=$(gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$sha")
+          built=$(printf '%s\n' "$cargo_toml" \
+            | sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' \
+            | head -n 1)
+          if [ -z "$built" ] || [ "$built" != "$ver" ]; then
+            echo "tag $TAG does not match the version the source run built ($built)" >&2
+            exit 1
           fi
       - uses: actions/download-artifact@v4
         with:
@@ -52,17 +75,21 @@ jobs:
         run: |
           ls -R art
           ver="${TAG#v}"
-          # Exactly one of each asset, non-empty: picking
-          # the first of several matches could publish a
-          # stale copy from another artifact in the run.
-          setup_count=$(find art -name 'RustRAR-Setup.exe' | wc -l)
-          portable_count=$(find art -name 'RustRAR-Portable.zip' | wc -l)
-          if [ "$setup_count" -ne 1 ] || [ "$portable_count" -ne 1 ]; then
-            echo "want exactly one Setup and one Portable, got $setup_count/$portable_count" >&2
+          # Exactly one of each asset, a regular file,
+          # non-empty: picking the first of several matches
+          # could publish a stale copy from another artifact
+          # in the run, and a symlink or a name carrying a
+          # newline must not be counted or copied as the
+          # asset. Paths travel NUL-separated for the same
+          # reason.
+          mapfile -d '' setups < <(find art -type f -name 'RustRAR-Setup.exe' -print0)
+          mapfile -d '' portables < <(find art -type f -name 'RustRAR-Portable.zip' -print0)
+          if [ "${#setups[@]}" -ne 1 ] || [ "${#portables[@]}" -ne 1 ]; then
+            echo "want exactly one Setup and one Portable, got ${#setups[@]}/${#portables[@]}" >&2
             exit 1
           fi
-          setup=$(find art -name 'RustRAR-Setup.exe')
-          portable=$(find art -name 'RustRAR-Portable.zip')
+          setup="${setups[0]}"
+          portable="${portables[0]}"
           test -s "$setup"
           test -s "$portable"
           cp "$setup" "RustRAR-$ver-Setup.exe"
