@@ -7744,7 +7744,7 @@ pub(crate) fn decode_config_text(raw: &[u8]) -> String {
                     }
                 })
                 .collect();
-            let mut text = String::from_utf16_lossy(&units).into_owned();
+            let mut text = String::from_utf16_lossy(&units);
             if rest.len() % 2 != 0 {
                 text.push('\u{fffd}');
             }
