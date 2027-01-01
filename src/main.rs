@@ -884,10 +884,14 @@ fn strip_elevation_prefix_full(
                 .push(("RUSTAR_CONFIG", path.to_string()));
             prefix.snapshots.push(("config file", token, path.to_string()));
             prefix.snapshot_args.push(first.clone());
-        } else if let Some(path) = first.strip_prefix(ENV_VAULT_ARG_PREFIX) {
+        } else if let Some(value) = first.strip_prefix(ENV_VAULT_ARG_PREFIX) {
+            let (token, path) = split_snapshot_ref(value);
             prefix
                 .carried_env
                 .push(("RUSTAR_VAULT", path.to_string()));
+            prefix
+                .snapshots
+                .push(("password vault", token, path.to_string()));
             prefix.snapshot_args.push(first.clone());
         } else if let Some(value) = first.strip_prefix(LIST_FILE_ARG_PREFIX) {
             let (token, path) = split_snapshot_ref(value);
@@ -967,6 +971,16 @@ pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
                 );
                 std::process::exit(5);
             }
+            if !prefix
+                .snapshots
+                .iter()
+                .any(|(what, _, _)| *what == "password vault")
+            {
+                eprintln!(
+                    "rustrar: elevated relaunch carries no password vault snapshot; refusing to run with an unapproved vault, re-run elevated"
+                );
+                std::process::exit(5);
+            }
             for (what, token, path) in &prefix.snapshots {
                 let state = match fs::read(path) {
                     Ok(bytes) => Some(bytes),
@@ -1013,6 +1027,32 @@ fn switch_list_carries_secret(switches: &[String]) -> bool {
                     .get(i + 1)
                     .is_some_and(|next| !next.starts_with('-')))
     })
+}
+
+/// True when free-form config text carries a password
+/// switch in any spelling a value could hold it: bracketed,
+/// parenthesized, after a path separator, or upper-case.
+/// The snapshot digest of such a file would be a fast
+/// offline verifier for the password, so the check splits
+/// on every character that cannot be part of a switch and
+/// judges the tokens case-insensitively. A plain settings
+/// file (levels, folders, a scan command without a password
+/// switch) stays carryable.
+fn config_text_carries_secret(text: &str) -> bool {
+    let tokens: Vec<String> = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '=' | '"' | '\'' | ';' | ',' | '[' | ']' | '(' | ')'
+                        | '{' | '}' | '<' | '>' | '#' | ':' | '/' | '\\'
+                        | '|'
+                )
+        })
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_ascii_lowercase())
+        .collect();
+    switch_list_carries_secret(&tokens)
 }
 
 /// Silent level of the SFX stub running in this process:
@@ -1666,6 +1706,7 @@ fn unc_rewrite_inner(
         // current directory first; treating Z:foo as Z:\foo
         // points the elevated copy at a different file.
         if is_drive_relative(arg) {
+            #[link(name = "kernel32")]
             extern "system" {
                 fn GetFullPathNameW(
                     file: *const u16,
@@ -1695,9 +1736,10 @@ fn unc_rewrite_inner(
             ));
         }
         if is_drive_path(arg) {
-            // WNetGetConnectionW lives in mpr.dll, which is
-            // not linked by default; QueryDosDeviceW is in
-            // kernel32.
+            // Each import is declared under the library
+            // that provides it: WNetGetConnectionW lives in
+            // mpr.dll, which is not linked by default, and
+            // QueryDosDeviceW is in kernel32.
             #[link(name = "mpr")]
             extern "system" {
                 fn WNetGetConnectionW(
@@ -1705,6 +1747,9 @@ fn unc_rewrite_inner(
                     remote: *mut u16,
                     len: *mut u32,
                 ) -> u32;
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
                 fn QueryDosDeviceW(
                     device: *const u16,
                     target: *mut u16,
@@ -2167,6 +2212,11 @@ struct ElevationEnv {
     /// snapshot digest would be a verifier for it.
     config_secret: bool,
     vault: Option<String>,
+    /// Snapshot token for the vault file's exact state
+    /// (present bytes, or absent) before the prompt. The
+    /// vault is encrypted at rest, so its digest verifies
+    /// the ciphertext, not a password.
+    vault_snapshot: Option<String>,
     /// A resolved config or vault path that cannot travel
     /// in a command line without mangling (non-UTF-8), or
     /// a config that cannot be read to snapshot it.
@@ -2211,7 +2261,8 @@ fn elevation_env() -> ElevationEnv {
     };
     let config_file = config_path();
     let (config, config_uncarryable) = location(config_file.clone());
-    let (vault, vault_uncarryable) = location(vault_path());
+    let vault_file = vault_path();
+    let (vault, vault_uncarryable) = location(vault_file.clone());
     let (ambient, ambient_uncarryable) = ambient_op_env();
     // Snapshot the config's exact state now, before the
     // prompt: the elevated copy re-reads it by reference,
@@ -2224,15 +2275,7 @@ fn elevation_env() -> ElevationEnv {
         match fs::read(&config_file) {
             Ok(bytes) => {
                 let text = decode_config_text(&bytes);
-                let tokens: Vec<String> = text
-                    .split(|c: char| {
-                        c.is_whitespace()
-                            || matches!(c, '=' | '"' | '\'' | ';' | ',')
-                    })
-                    .filter(|token| !token.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                let secret = switch_list_carries_secret(&tokens);
+                let secret = config_text_carries_secret(&text);
                 match file_snapshot_token(Some(&bytes)) {
                     Ok(token) => (Some(token), secret, false),
                     Err(_) => (None, secret, true),
@@ -2246,14 +2289,37 @@ fn elevation_env() -> ElevationEnv {
             }
             Err(_) => (None, false, true),
         };
+    // The vault travels by reference the same way: a swap
+    // while the prompt is up would hand the elevated copy
+    // different saved passwords than the ones approved.
+    // An oversized or unreadable vault is not carryable.
+    let (vault_snapshot, vault_unreadable) =
+        match fs::metadata(&vault_file) {
+            Ok(meta) if meta.len() > 16 * 1024 * 1024 => (None, true),
+            _ => match fs::read(&vault_file) {
+                Ok(bytes) => match file_snapshot_token(Some(&bytes)) {
+                    Ok(token) => (Some(token), false),
+                    Err(_) => (None, true),
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    match file_snapshot_token(None) {
+                        Ok(token) => (Some(token), false),
+                        Err(_) => (None, true),
+                    }
+                }
+                Err(_) => (None, true),
+            },
+        };
     ElevationEnv {
         config,
         config_snapshot,
         config_secret,
         vault,
+        vault_snapshot,
         location_uncarryable: config_uncarryable
             || vault_uncarryable
-            || config_unreadable,
+            || config_unreadable
+            || vault_unreadable,
         env_password: present("RUSTAR_PASSWORD"),
         master_password: credential("RUSTAR_MASTER_PASSWORD"),
         saved_password: credential("RUSTAR_SAVED_PASSWORD"),
@@ -2550,10 +2616,13 @@ fn elevation_params_with_ini(
     }
     out.extend(list_snapshot_args);
     if let Some(vault) = &carried.vault {
-        out.push(format!(
-            "{ENV_VAULT_ARG_PREFIX}{}",
-            unc_rewrite_checked(vault)?
-        ));
+        let path = unc_rewrite_checked(vault)?;
+        match &carried.vault_snapshot {
+            Some(token) => {
+                out.push(format!("{ENV_VAULT_ARG_PREFIX}{token}|{path}"))
+            }
+            None => out.push(format!("{ENV_VAULT_ARG_PREFIX}{path}")),
+        }
     }
     // Ambient operation variables travel for a command
     // that executes on launch: they are the defaults under
@@ -21957,6 +22026,20 @@ pub(crate) fn ensure_sfx_shortcut_folder(
     Ok(folder)
 }
 
+/// Known folder for a Shortcut= destination off Windows,
+/// from the user's home. An absent or relative home names
+/// no known folder: joining it anyway would place (and
+/// replace) links under the working directory instead.
+#[cfg_attr(windows, allow(dead_code))]
+fn sfx_shortcut_base(dest_type: char, home: Option<PathBuf>) -> Option<PathBuf> {
+    let home = home.filter(|home| home.is_absolute())?;
+    Some(match dest_type {
+        'D' => home.join("Desktop"),
+        'T' => home.join(".config/autostart"),
+        _ => home.join(".local/share/applications"),
+    })
+}
+
 /// Create one Shortcut= after extraction. Windows makes a real
 /// .lnk (IShellLink); elsewhere a symlink in the matching user
 /// folder (Desktop / applications / autostart) is the honest
@@ -21994,11 +22077,14 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
     #[cfg(not(windows))]
     {
         let _ = icon_rel;
-        let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let base = match s.dest_type {
-            'D' => home.join("Desktop"),
-            'T' => home.join(".config/autostart"),
-            _ => home.join(".local/share/applications"),
+        let Some(base) =
+            sfx_shortcut_base(s.dest_type, env::var_os("HOME").map(PathBuf::from))
+        else {
+            eprintln!(
+                "warning: SFX shortcut {} skipped: no absolute home folder",
+                s.src
+            );
+            return;
         };
         let folder_rel = if s.dest_folder.is_empty() {
             None
@@ -22037,8 +22123,18 @@ fn create_sfx_shortcut(s: &SfxShortcut, dest: &Path, default_icon: Option<&Path>
                                 "SFX shortcut name is an existing folder",
                             ));
                         }
-                        // A link at the name is unlinked
-                        // itself, never followed.
+                        // Only a link at the name is replaced
+                        // (unlinked itself, never followed):
+                        // the name carries no shortcut suffix
+                        // here, so a regular file at it is the
+                        // user's own file, not a previous
+                        // shortcut, and deleting it would lose
+                        // data the script never named.
+                        if !meta.file_type().is_symlink() {
+                            return Err(bad(
+                                "SFX shortcut name is an existing file",
+                            ));
+                        }
                         fs::remove_file(&link)?;
                     }
                     std::os::unix::fs::symlink(&src, &link)?;
@@ -28141,6 +28237,9 @@ fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
     read_vint(body, &mut bp)?;
     let flags = read_vint(body, &mut bp)?;
     let kdf = *body.get(bp)?;
+    if !rar5_kdf_in_range(kdf) {
+        return None;
+    }
     bp += 1;
     let salt: [u8; 16] = body.get(bp..bp + 16)?.try_into().ok()?;
     bp += 16;
@@ -36527,6 +36626,9 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
     let flags = read_vint(body, &mut bp)
         .ok_or_else(|| bad("corrupt RAR5 encryption header"))?;
     let kdf = *body.get(bp).ok_or_else(|| bad("corrupt RAR5 encryption header"))?;
+    if !rar5_kdf_in_range(kdf) {
+        return Err(bad("corrupt RAR5 encryption header"));
+    }
     bp += 1;
     let salt: [u8; 16] = body
         .get(bp..bp + 16)
@@ -37245,25 +37347,25 @@ fn executable_image_end(path: &Path) -> Option<u64> {
         let headers_end = pe_at + 24 + opt_size + sections * 40;
         let file_len = file.metadata().ok()?.len();
         let mut end = headers_end;
-        if opt.len() >= dirs_at + 40 {
+        // The certificate entry (directory 4) counts only
+        // when the header declares that many directories,
+        // and a declared claim is only as good as its
+        // entries: each carries its length, revision and
+        // type, padded to an 8-byte boundary, tiling the
+        // table exactly. A claim that does not tile makes
+        // the image end unprovable, so the whole prefix is
+        // scanned and a forged claim cannot hide a layer.
+        let mut cert_range: Option<(u64, u64)> = None;
+        if opt.len() >= dirs_at + 40 && u32le(&opt, dirs_at - 4) > 4 {
             let cert_at = u32le(&opt, dirs_at + 32) as u64;
             let cert_size = u32le(&opt, dirs_at + 36) as u64;
             if cert_at > 0 || cert_size > 0 {
-                // A certificate table claim is only as
-                // good as its entries: each entry carries
-                // its length, revision and type, padded
-                // to an 8-byte boundary, tiling the table
-                // exactly. A claim that does not tile is
-                // not a certificate table, and the bytes
-                // it covers stay overlay to be scanned,
-                // so a forged claim cannot hide a layer
-                // inside the image end.
                 let mut at = cert_at;
                 let cert_end = cert_at.checked_add(cert_size);
                 let mut valid = cert_at >= headers_end
                     && cert_at % 8 == 0
                     && cert_size >= 8
-                    && cert_end.is_some_and(|end| end <= file_len);
+                    && cert_end.is_some_and(|e| e <= file_len);
                 while valid && at < cert_at + cert_size {
                     let mut entry = [0u8; 8];
                     if read_exact_at(&mut file, at, &mut entry).is_err() {
@@ -37281,15 +37383,16 @@ fn executable_image_end(path: &Path) -> Option<u64> {
                         valid = false;
                         break;
                     }
-                    // Entries pad to an 8-byte boundary;
-                    // a final entry may end unpadded at
-                    // the table end.
                     at = (at + entry_len.div_ceil(8) * 8)
                         .min(cert_at + cert_size);
                 }
-                if valid && at == cert_at + cert_size {
-                    end = end.max(cert_at + cert_size);
+                if !valid || at != cert_at + cert_size {
+                    return None;
                 }
+                cert_range = Some((cert_at, cert_at + cert_size));
+                end = end.max(cert_at + cert_size);
+            }
+        }
             }
         }
         for i in 0..sections {
@@ -37303,18 +37406,29 @@ fn executable_image_end(path: &Path) -> Option<u64> {
             let raw_size = u32le(&section, 16) as u64;
             let raw_at = u32le(&section, 20) as u64;
             let characteristics = u32le(&section, 36);
-            // A section claim outside the file, over the
-            // headers, or with no characteristics is not
-            // image data; ignoring the claim leaves the
-            // bytes it covers in the scanned overlay.
-            if raw_size > 0
-                && characteristics != 0
-                && raw_at >= headers_end
-                && raw_at
-                    .checked_add(raw_size)
-                    .is_some_and(|end| end <= file_len)
-            {
-                end = end.max(raw_at + raw_size);
+            if raw_size > 0 {
+                // Raw data overlapping the headers (a zero
+                // pointer included) or the certificate
+                // table makes the image end unprovable. A
+                // claim outside the file or with no
+                // characteristics is not image data;
+                // ignoring it leaves the bytes it covers
+                // in the scanned overlay.
+                if raw_at < headers_end {
+                    return None;
+                }
+                if let Some((cert_at, cert_end)) = cert_range {
+                    if raw_at < cert_end && cert_at < raw_at + raw_size {
+                        return None;
+                    }
+                }
+                if characteristics != 0
+                    && raw_at
+                        .checked_add(raw_size)
+                        .is_some_and(|e| e <= file_len)
+                {
+                    end = end.max(raw_at + raw_size);
+                }
             }
         }
         return Some(end);
@@ -38331,6 +38445,16 @@ fn crc32_file(path: &Path) -> io::Result<(u32, u64)> {
         }
     }
     Ok((crc ^ 0xFFFF_FFFF, size))
+}
+
+/// True when a RAR5 KDF count byte is in the range a real
+/// archive carries (the encoder writes 15). The count is
+/// archive-controlled: 2^24 rounds is already far beyond
+/// any real archive, and a forged larger count must refuse
+/// before key derivation instead of hanging the operation
+/// (or overflowing the shift that computes the rounds).
+fn rar5_kdf_in_range(kdf: u8) -> bool {
+    kdf <= 24
 }
 
 /// RAR5 encryption keys: PBKDF2-HMAC-SHA256, 2^kdf iterations for
@@ -43961,6 +44085,233 @@ mod tests {
         assert!(!hp.exists());
         assert_eq!(list_entry_infos(&exe).unwrap().len(), 1);
         set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcut_file_home_config_vault_kdf_pe_section_variants() {
+        // A regular file at the shortcut name off Windows
+        // is the user's own file (the name has no shortcut
+        // suffix there): the shortcut refuses instead of
+        // deleting it. A previous shortcut link at the name
+        // still replaces, and an absent or relative home
+        // names no known folder at all.
+        assert_eq!(sfx_shortcut_base('D', None), None);
+        assert_eq!(
+            sfx_shortcut_base('D', Some(PathBuf::from("relative/home"))),
+            None
+        );
+        assert_eq!(
+            sfx_shortcut_base('T', Some(PathBuf::from("/home/example"))),
+            Some(PathBuf::from("/home/example/.config/autostart"))
+        );
+        #[cfg(unix)]
+        {
+            let home = unique_temp_dir("rustrar-shortcut-file-home").unwrap();
+            let dest = unique_temp_dir("rustrar-shortcut-file-dest").unwrap();
+            fs::write(dest.join("app.exe"), b"app").unwrap();
+            fs::create_dir_all(home.join("Desktop")).unwrap();
+            fs::write(home.join("Desktop/My App"), b"keep me").unwrap();
+            let prev_home = env::var_os("HOME");
+            env::set_var("HOME", &home);
+            let shortcut = SfxShortcut {
+                dest_type: 'D',
+                src: "app.exe".into(),
+                dest_folder: String::new(),
+                description: String::new(),
+                name: "My App".into(),
+                icon: String::new(),
+            };
+            create_sfx_shortcut(&shortcut, &dest, None);
+            assert_eq!(
+                fs::read(home.join("Desktop/My App")).unwrap(),
+                b"keep me"
+            );
+            fs::remove_file(home.join("Desktop/My App")).unwrap();
+            create_sfx_shortcut(&shortcut, &dest, None);
+            create_sfx_shortcut(&shortcut, &dest, None);
+            assert!(home
+                .join("Desktop/My App")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            match prev_home {
+                Some(value) => env::set_var("HOME", value),
+                None => env::remove_var("HOME"),
+            }
+            let _ = fs::remove_dir_all(&home);
+            let _ = fs::remove_dir_all(&dest);
+        }
+
+        // A password switch in config text refuses the
+        // snapshot in every spelling a value could hold
+        // it, not only the whitespace-separated form.
+        for text in [
+            "scan_cmd = \"scanner [-hpsecret]\"\n",
+            "scan_cmd = \"scanner (-psecret)\"\n",
+            "custom = {-HPsecret}\n",
+            "custom = C:\\tools\\-hpsecret\n",
+            "custom = x:-psecret\n",
+            "switches = -hp secret\n",
+        ] {
+            assert!(config_text_carries_secret(text), "{text}");
+        }
+        for text in [
+            "level = 3\n",
+            "scan_cmd = \"scanner --check\"\n",
+            "method = hp\n",
+            "custom = -pmname\n",
+        ] {
+            assert!(!config_text_carries_secret(text), "{text}");
+        }
+
+        // The vault travels with a snapshot token like the
+        // config: the carried reference strips back to the
+        // path, the token proves the exact bytes, and a
+        // bare reference carries no proof.
+        let no_ini = IniSources {
+            refs: Vec::new(),
+            switches: Vec::new(),
+            file_switches: Vec::new(),
+        };
+        let config_token = file_snapshot_token(Some(b"level = 3\n")).unwrap();
+        let vault_token = file_snapshot_token(Some(b"vault-bytes")).unwrap();
+        let carried = ElevationEnv {
+            config: Some("C:\\work\\rustrar.toml".into()),
+            config_snapshot: Some(config_token),
+            vault: Some("C:\\work\\passwords.vault".into()),
+            vault_snapshot: Some(vault_token.clone()),
+            ..ElevationEnv::default()
+        };
+        let params = elevation_params_with_ini(
+            &["a".into(), "x.rar".into()],
+            &no_ini,
+            &carried,
+        )
+        .unwrap();
+        assert!(params.iter().any(|arg| {
+            arg == &format!(
+                "{ENV_VAULT_ARG_PREFIX}{vault_token}|C:\\work\\passwords.vault"
+            )
+        }));
+        let mut roundtrip = params.clone();
+        let prefix = strip_elevation_prefix_full(&mut roundtrip).unwrap();
+        let vault_snapshot = prefix
+            .snapshots
+            .iter()
+            .find(|(what, _, _)| *what == "password vault")
+            .unwrap();
+        assert!(file_snapshot_matches(
+            vault_snapshot.1.as_deref(),
+            Some(b"vault-bytes")
+        ));
+        assert!(!file_snapshot_matches(
+            vault_snapshot.1.as_deref(),
+            Some(b"swapped-vault")
+        ));
+        assert!(!file_snapshot_matches(vault_snapshot.1.as_deref(), None));
+        let mut bare = vec![
+            ELEVATED_RETRY_ARG.to_string(),
+            format!("{ENV_VAULT_ARG_PREFIX}C:\\work\\passwords.vault"),
+            "a".into(),
+        ];
+        let prefix = strip_elevation_prefix_full(&mut bare).unwrap();
+        assert!(prefix
+            .snapshots
+            .iter()
+            .any(|(what, token, _)| *what == "password vault" && token.is_none()));
+
+        // A forged KDF count in a header-encrypted archive
+        // refuses before key derivation instead of hanging
+        // the payload-end proof.
+        assert!(rar5_kdf_in_range(15));
+        assert!(rar5_kdf_in_range(24));
+        assert!(!rar5_kdf_in_range(25));
+        assert!(!rar5_kdf_in_range(255));
+        let dir = unique_temp_dir("rustrar-kdf-pe-test").unwrap();
+        let mut hp = Vec::new();
+        hp.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        // Encryption header: type 4, no extra/data, body of
+        // version, flags, the forged count, and a salt.
+        let mut header = vec![4u8, 0, 0, 0, 31];
+        header.extend_from_slice(&[0u8; 16]);
+        hp.extend_from_slice(&[0u8; 4]);
+        hp.push(header.len() as u8);
+        hp.extend_from_slice(&header);
+        hp.extend_from_slice(&[0u8; 64]);
+        let hp_path = dir.join("forged-kdf.rar");
+        fs::write(&hp_path, &hp).unwrap();
+        set_password(Some("kdf-probe-pw".to_string()));
+        assert_eq!(
+            hp_rar_payload_end(&hp_path, 0, hp.len() as u64),
+            None
+        );
+        set_password(None);
+
+        // PE image end: a certificate entry past the
+        // declared directory count is padding, not a
+        // table; a declared table must parse as one and
+        // stay clear of section data; section raw data
+        // overlapping the headers proves nothing.
+        let make_pe = |dirs: u32,
+                       cert_at: u32,
+                       cert_size: u32,
+                       raw_at: u32,
+                       raw_size: u32,
+                       cert_header: bool|
+         -> Vec<u8> {
+            let mut pe = vec![0u8; 1024];
+            pe[0] = b'M';
+            pe[1] = b'Z';
+            pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+            pe[64..68].copy_from_slice(b"PE\0\0");
+            pe[70..72].copy_from_slice(&1u16.to_le_bytes());
+            pe[84..86].copy_from_slice(&240u16.to_le_bytes());
+            let opt = 64 + 24;
+            pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+            pe[opt + 108..opt + 112].copy_from_slice(&dirs.to_le_bytes());
+            pe[opt + 144..opt + 148].copy_from_slice(&cert_at.to_le_bytes());
+            pe[opt + 148..opt + 152]
+                .copy_from_slice(&cert_size.to_le_bytes());
+            let section = opt + 240;
+            pe[section + 16..section + 20]
+                .copy_from_slice(&raw_size.to_le_bytes());
+            pe[section + 20..section + 24]
+                .copy_from_slice(&raw_at.to_le_bytes());
+            if cert_header && cert_at > 0 {
+                let at = cert_at as usize;
+                pe[at..at + 4].copy_from_slice(&cert_size.to_le_bytes());
+                pe[at + 4..at + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+                pe[at + 6..at + 8].copy_from_slice(&0x0002u16.to_le_bytes());
+            }
+            pe
+        };
+        let pe_path = dir.join("probe.exe");
+        for (label, bytes, want) in [
+            ("clean", make_pe(16, 0, 0, 512, 16, false), Some(528)),
+            (
+                "undeclared-cert",
+                make_pe(0, 600, 16, 512, 16, true),
+                Some(528),
+            ),
+            (
+                "declared-cert",
+                make_pe(16, 600, 16, 512, 16, true),
+                Some(616),
+            ),
+            ("garbage-cert", make_pe(16, 600, 16, 512, 16, false), None),
+            ("zero-raw", make_pe(16, 0, 0, 0, 600, false), None),
+            ("header-raw", make_pe(16, 0, 0, 100, 600, false), None),
+            (
+                "cert-in-section",
+                make_pe(16, 520, 16, 512, 16, true),
+                None,
+            ),
+        ] {
+            fs::write(&pe_path, &bytes).unwrap();
+            assert_eq!(executable_image_end(&pe_path), want, "{label}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

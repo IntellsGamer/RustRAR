@@ -1175,6 +1175,8 @@ mod win {
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(p: *mut std::ffi::c_void);
+        fn OleInitialize(reserved: *mut std::ffi::c_void) -> i32;
+        fn OleUninitialize();
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -1389,18 +1391,33 @@ mod win {
             image: 0,
         };
         unsafe {
+            // BIF_NEWDIALOGSTYLE needs OLE initialized on
+            // this thread; without it the picker can fail
+            // or fall back instead of opening. S_OK and
+            // S_FALSE both pair with one uninitialize; a
+            // changed-mode error means another apartment
+            // model already owns the thread and nothing is
+            // ours to release.
+            let ole = OleInitialize(std::ptr::null_mut());
             let pidl = SHBrowseForFolderW(&mut info);
-            if pidl.is_null() {
-                return None;
+            let picked = if pidl.is_null() {
+                None
+            } else {
+                let mut buf = [0u16; 32_768];
+                let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+                CoTaskMemFree(pidl);
+                if ok == 0 {
+                    None
+                } else {
+                    let len =
+                        buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+                }
+            };
+            if ole == 0 || ole == 1 {
+                OleUninitialize();
             }
-            let mut buf = [0u16; 32_768];
-            let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
-            CoTaskMemFree(pidl);
-            if ok == 0 {
-                return None;
-            }
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+            picked
         }
     }
 }
@@ -1701,6 +1718,7 @@ fn resolve_drive_inner(
             }
         }
         if is_drive_relative(arg) {
+            #[link(name = "kernel32")]
             extern "system" {
                 fn GetFullPathNameW(
                     file: *const u16,
@@ -1731,9 +1749,10 @@ fn resolve_drive_inner(
             ));
         }
         if is_drive_path(arg) {
-            // WNetGetConnectionW lives in mpr.dll, which is
-            // not linked by default; QueryDosDeviceW is in
-            // kernel32.
+            // Each import is declared under the library
+            // that provides it: WNetGetConnectionW lives in
+            // mpr.dll, which is not linked by default, and
+            // QueryDosDeviceW is in kernel32.
             #[link(name = "mpr")]
             extern "system" {
                 fn WNetGetConnectionW(
@@ -1741,6 +1760,9 @@ fn resolve_drive_inner(
                     remote: *mut u16,
                     len: *mut u32,
                 ) -> u32;
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
                 fn QueryDosDeviceW(
                     device: *const u16,
                     target: *mut u16,
@@ -2290,6 +2312,39 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win32_imports_declared_under_their_library() {
+        // Each import sits in a block linked against the
+        // library that provides it, and the folder picker
+        // initializes OLE for its dialog style. The blocks
+        // are Windows-only, so the declaration shape is
+        // checked in the source the Windows build compiles.
+        let source = include_str!("rustrar-sfx.rs");
+        for (library, import) in [
+            ("ole32", "fn OleInitialize"),
+            ("ole32", "fn OleUninitialize"),
+            ("ole32", "fn CoTaskMemFree"),
+            ("mpr", "fn WNetGetConnectionW"),
+            ("kernel32", "fn QueryDosDeviceW"),
+            ("kernel32", "fn GetFullPathNameW"),
+            ("shell32", "fn SHBrowseForFolderW"),
+            ("shell32", "fn ShellExecuteExW"),
+            ("advapi32", "fn OpenProcessToken"),
+            ("user32", "fn MessageBoxW"),
+        ] {
+            let block = format!("#[link(name = \"{library}\")]");
+            let declared = source.match_indices(&block).any(|(at, _)| {
+                let rest = &source[at..];
+                let end = rest.find("\n            }").unwrap_or(rest.len());
+                let end = end.min(rest.find("\n    }").unwrap_or(rest.len()));
+                rest[..end].contains(import)
+            });
+            assert!(declared, "{import} not declared under {library}");
+        }
+        assert!(source.contains("OleInitialize(std::ptr::null_mut())"));
+        assert!(source.contains("OleUninitialize()"));
+    }
 
     #[test]
     fn script_forms_parse() {
