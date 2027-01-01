@@ -4456,6 +4456,7 @@ fn prompt_password() -> io::Result<String> {
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
     let pw = line.trim_end_matches(['\r','\n']).to_string();
+    wipe_string(&mut line);
     if pw.is_empty() { return Err(bad("wrong password: empty password")); }
     Ok(pw)
 }
@@ -25478,6 +25479,95 @@ fn salvage_output_guard(out_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// True when the archive's entries or headers are
+/// encrypted, as far as plain headers can tell: RAR5
+/// header encryption or an encryption record on a file
+/// block, RAR4 header encryption or the password flag on
+/// a file header. Salvage uses this to keep the rebuilt
+/// archive encrypted instead of silently downgrading it
+/// to plaintext.
+fn salvage_input_encrypted(path: &Path) -> bool {
+    if rar5_service::service_info(path).header_encrypted {
+        return true;
+    }
+    if let Ok(scan) = rar5_service::scan(path) {
+        let encrypted = scan.blocks.iter().any(|block| {
+            if block.htype != 2 && block.htype != 3 {
+                return false;
+            }
+            let extra = &block.extra;
+            let mut ep = 0usize;
+            while ep < extra.len() {
+                let Some(rec_size) = read_vint(extra, &mut ep) else {
+                    return false;
+                };
+                let rec_start = ep;
+                let Some(rec_end) = rec_start
+                    .checked_add(rec_size as usize)
+                    .filter(|end| *end <= extra.len())
+                else {
+                    return false;
+                };
+                let mut rp = rec_start;
+                if read_vint(extra, &mut rp) == Some(1) {
+                    return true;
+                }
+                ep = rec_end;
+            }
+            false
+        });
+        if encrypted {
+            return true;
+        }
+    }
+    // RAR4 plain walk: main-header header-encryption flag,
+    // then the password flag on each file header.
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut sig = [0u8; 7];
+    if file.read_exact(&mut sig).is_err() || &sig != b"Rar!\x1a\x07\x00" {
+        return false;
+    }
+    let mut pos = 7u64;
+    loop {
+        if pos + 7 > file_len {
+            return false;
+        }
+        let mut head = [0u8; 11];
+        let want = ((file_len - pos).min(11)) as usize;
+        if read_exact_at(&mut file, pos, &mut head[..want]).is_err() {
+            return false;
+        }
+        let btype = head[2];
+        let flags = u16::from_le_bytes([head[3], head[4]]);
+        let hsize = u16::from_le_bytes([head[5], head[6]]) as u64;
+        if btype == 0x73 && flags & 0x0080 != 0 {
+            return true;
+        }
+        if btype == 0x74 && flags & 0x0004 != 0 {
+            return true;
+        }
+        if btype == 0x7b || hsize < 7 {
+            return false;
+        }
+        let mut total = hsize;
+        if flags & 0x8000 != 0 {
+            if want < 11 {
+                return false;
+            }
+            total += u32::from_le_bytes(head[7..11].try_into().unwrap()) as u64;
+        }
+        if total == 0 || pos + total > file_len {
+            return false;
+        }
+        pos += total;
+    }
+}
+
 fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
     salvage_output_guard(out_path)?;
     let mut inputs = vec![path.to_path_buf()];
@@ -25529,9 +25619,27 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
     drop(spool_file);
     let mut spool = OpenOptions::new().read(true).write(true).open(&spool_path)?;
     let mut zip = zip::ZipWriter::new(tmp_file);
-    let options = zip::write::SimpleFileOptions::default()
+    // Salvaging an encrypted archive must not silently
+    // produce a plaintext copy: encrypt the rebuilt ZIP
+    // with the same password. ZIP cannot hide entry
+    // names, and that loss is said out loud.
+    let salvage_pw = if salvage_input_encrypted(path) {
+        password()
+    } else {
+        None
+    };
+    if salvage_pw.is_some() {
+        eprintln!(
+            "warning: the rebuilt archive is encrypted with the same password; ZIP entry names stay visible"
+        );
+    }
+    let options = zip::write::FullFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .compression_level(Some(compression_level().max(1)));
+    let options = match salvage_pw.as_deref() {
+        Some(pw) => options.with_aes_encryption(zip::AesMode::Aes256, pw),
+        None => options,
+    };
     let (mut recovered, mut skipped) = (0usize, 0usize);
     if let Some(err) = &listing_err {
         println!("warning: archive listing is incomplete ({err}); salvaging what was found");
@@ -25548,7 +25656,8 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
                     format!("{}/", entry.name)
                 };
                 if used_names.insert(name.clone()) {
-                    zip.add_directory(&name, options).map_err(io::Error::other)?;
+                    zip.add_directory(&name, options.clone())
+                        .map_err(io::Error::other)?;
                     recovered += 1;
                 }
                 continue;
@@ -25622,7 +25731,8 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
                 }
                 println!("warning: duplicate entry {} recovered as {out_name}", entry.name);
             }
-            zip.start_file(&out_name, options).map_err(io::Error::other)?;
+            zip.start_file(&out_name, options.clone())
+                .map_err(io::Error::other)?;
             spool.seek(SeekFrom::Start(0))?;
             copy_cancel(&mut Read::by_ref(&mut spool).take(len), &mut zip)?;
             println!("recovered {} ({len} bytes)", entry.name);
@@ -25630,7 +25740,9 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
         }
         Ok(())
     })();
-    let _ = fs::remove_file(&spool_path);
+    // The spool held recovered plaintext: wipe, not unlink.
+    drop(spool);
+    wipe_and_remove_temp(&spool_path, true);
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp_out);
         return Err(e);
@@ -26317,7 +26429,9 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     }
     Ok(())
     })();
-    let _ = fs::remove_file(&spool_path);
+    // The spool held recovered plaintext: wipe, not unlink.
+    drop(spool);
+    wipe_and_remove_temp(&spool_path, true);
     if let Err(e) = scan_result {
         let _ = fs::remove_file(&tmp_out);
         return Err(e);
@@ -27503,12 +27617,14 @@ fn rewrite_rar_entries_inner(
     // repack regenerates them instead of dropping both.
     let (hp_qo, hp_rr) = if info.header_encrypted && !volume {
         let (tmp, tmp_file) = sibling_temp_file(path)?;
+        let tmp_id = stable_file_identity(&tmp);
         let captured = (|| -> io::Result<(bool, Option<u32>)> {
             let qo = decrypt_rar5_headers(path, tmp_file)?;
             let native = rar5_service::service_info(&tmp);
             Ok((qo, checked_rr_percent(native.rr_percent)?))
         })();
-        let _ = fs::remove_file(&tmp);
+        // The temp holds decrypted headers: wipe, not unlink.
+        let _ = wipe_staged_file_id(&tmp, tmp_id);
         captured?
     } else {
         (false, None)
@@ -28330,16 +28446,20 @@ fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
         return None;
     }
     let hflags = read_vint(&header, &mut hp)?;
-    if hflags & 0x0001 != 0 {
-        read_vint(&header, &mut hp)?;
-    }
-    if hflags & 0x0002 != 0 {
-        read_vint(&header, &mut hp)?;
+    // Same fixed-record shape the decoder requires: no
+    // extra or data area hiding unaccounted bytes.
+    if hflags & 0x0003 != 0 {
+        return None;
     }
     let body = &header[hp..];
     let mut bp = 0usize;
-    read_vint(body, &mut bp)?;
+    if read_vint(body, &mut bp)? != 0 {
+        return None;
+    }
     let flags = read_vint(body, &mut bp)?;
+    if flags & !0x0001 != 0 {
+        return None;
+    }
     let kdf = *body.get(bp)?;
     if !rar5_kdf_in_range(kdf) {
         return None;
@@ -28350,9 +28470,13 @@ fn hp_rar_payload_end(path: &Path, offset: u64, limit: u64) -> Option<u64> {
     let (key, _hash_key, check) = rar5_keys(&pw, &salt, kdf);
     if flags & 0x0001 != 0 {
         let stored: [u8; 12] = body.get(bp..bp + 12)?.try_into().ok()?;
-        if stored != check {
+        bp += 12;
+        if !password_check_matches(&check, &stored) {
             return None;
         }
+    }
+    if bp != body.len() {
+        return None;
     }
     let mut pos = offset + 8 + p as u64 + hsize as u64;
     loop {
@@ -28917,6 +29041,15 @@ fn ensure_no_trailing_data(path: &Path, what: &str) -> io::Result<()> {
 /// stub guard. A garbage placeholder detects as no
 /// format and keeps its fresh-create behavior.
 fn archive_end_unprovable(path: &Path) -> bool {
+    archive_end_unprovable_with(path, None)
+}
+
+/// `archive_end_unprovable` with the trailing-data verdict
+/// already computed by the caller. Proving the end of a
+/// header-encrypted archive runs the password KDF, so a
+/// caller that just measured the trailing data must not
+/// pay for the same derivation again.
+fn archive_end_unprovable_with(path: &Path, trailing: Option<Option<u64>>) -> bool {
     let part_named = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -28934,7 +29067,9 @@ fn archive_end_unprovable(path: &Path) -> bool {
                 !plain_archive_contents(path, Format::Zip)
             }
             Ok(Format::Rar) | Ok(Format::SevenZ) => {
-                trailing_data_len(path).is_none()
+                trailing
+                    .unwrap_or_else(|| trailing_data_len(path))
+                    .is_none()
             }
             Ok(
                 format @ (Format::Gz
@@ -28947,7 +29082,9 @@ fn archive_end_unprovable(path: &Path) -> bool {
                 | Format::TarZst),
             ) => !plain_archive_contents(path, format),
             Ok(Format::Tar) => {
-                trailing_data_len(path).is_none()
+                trailing
+                    .unwrap_or_else(|| trailing_data_len(path))
+                    .is_none()
                     && plain_archive_contents(path, Format::Tar)
             }
             _ => false,
@@ -28959,7 +29096,8 @@ fn ensure_no_trailing_data_inner(
     what: &str,
     check_siblings: bool,
 ) -> io::Result<()> {
-    if let Some(n) = trailing_data_len(path) {
+    let trailing = trailing_data_len(path);
+    if let Some(n) = trailing {
         if n > 0 {
             return Err(bad(&format!(
                 "{what} cannot modify {} in place: {n} bytes of data after the end of the archive would be lost; split the appended data off first",
@@ -28975,7 +29113,7 @@ fn ensure_no_trailing_data_inner(
             )));
         }
     }
-    if archive_end_unprovable(path) {
+    if archive_end_unprovable_with(path, Some(trailing)) {
         return Err(bad(&format!(
             "{what} cannot verify {} for appended data; refusing to modify it unverified (supply the password for encrypted headers, or repair the archive first)",
             path.display()
@@ -29206,7 +29344,8 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
         }
         out.flush()?;
         drop(out);
-        if let Some(n) = trailing_data_len(&tmp).filter(|n| *n > 0) {
+        let trailing = trailing_data_len(&tmp);
+        if let Some(n) = trailing.filter(|n| *n > 0) {
             return Err(bad(&format!(
                 "{what} cannot modify {} in place: {n} bytes of data after the end of the archive would be lost; split the appended data off first",
                 archive.display()
@@ -29218,7 +29357,7 @@ fn ensure_no_trailing_data_set(archive: &Path, what: &str) -> io::Result<()> {
                 archive.display()
             )));
         }
-        if archive_end_unprovable(&tmp) {
+        if archive_end_unprovable_with(&tmp, Some(trailing)) {
             return Err(bad(&format!(
                 "{what} cannot verify {} for appended data; refusing to modify the set unverified (supply the password for encrypted headers, or repair the archive first)",
                 archive.display()
@@ -33225,7 +33364,8 @@ fn prove_header_encrypted_single(path: &Path, what: &str) -> io::Result<bool> {
         }
         Ok(info.rr_percent.is_some())
     });
-    let _ = remove_staged_file_id(&tmp, tmp_id);
+    // The temp holds decrypted headers: wipe, not unlink.
+    let _ = wipe_staged_file_id(&tmp, tmp_id);
     proof
 }
 
@@ -33861,6 +34001,23 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// (the path was swapped between the first check and the
 /// rename) is renamed back instead of removed.
 pub fn remove_staged_file_id(path: &Path, want: Option<(u64, u64)>) -> io::Result<()> {
+    remove_staged_file_id_inner(path, want, false)
+}
+
+/// `remove_staged_file_id` for a temp holding plaintext
+/// that was encrypted in the archive (decrypted headers):
+/// the owned file is overwritten before removal, under the
+/// same identity checks, so the plaintext does not linger
+/// in freed blocks.
+pub fn wipe_staged_file_id(path: &Path, want: Option<(u64, u64)>) -> io::Result<()> {
+    remove_staged_file_id_inner(path, want, true)
+}
+
+fn remove_staged_file_id_inner(
+    path: &Path,
+    want: Option<(u64, u64)>,
+    wipe: bool,
+) -> io::Result<()> {
     let changed = || {
         bad(&format!(
             "{} changed during the staged install; refusing to remove it",
@@ -33914,6 +34071,12 @@ pub fn remove_staged_file_id(path: &Path, want: Option<(u64, u64)>) -> io::Resul
             "staged file kept at {}; refusing to remove it",
             quarantine.display()
         )));
+    }
+    if wipe {
+        wipe_and_remove_temp(&quarantine, true);
+        if fs::symlink_metadata(&quarantine).is_err() {
+            return Ok(());
+        }
     }
     remove_staged_file(&quarantine)
 }
@@ -37027,21 +37190,26 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
     let mut hp = 0usize;
     let htype = read_vint(&header, &mut hp).unwrap_or(0);
     let hflags = read_vint(&header, &mut hp).unwrap_or(0);
-    if hflags & 0x0001 != 0 {
-        read_vint(&header, &mut hp);
-    }
-    if hflags & 0x0002 != 0 {
-        read_vint(&header, &mut hp);
-    }
     if htype != 4 {
         return Err(bad("archive headers are not encrypted"));
     }
+    // Same fixed-record shape the decoder requires: no
+    // extra or data area hiding unaccounted bytes.
+    if hflags & 0x0003 != 0 {
+        return Err(bad("corrupt RAR5 encryption header"));
+    }
     let body = &header[hp..];
     let mut bp = 0usize;
-    let _version = read_vint(body, &mut bp)
+    let version = read_vint(body, &mut bp)
         .ok_or_else(|| bad("corrupt RAR5 encryption header"))?;
+    if version != 0 {
+        return Err(bad("corrupt RAR5 encryption header"));
+    }
     let flags = read_vint(body, &mut bp)
         .ok_or_else(|| bad("corrupt RAR5 encryption header"))?;
+    if flags & !0x0001 != 0 {
+        return Err(bad("corrupt RAR5 encryption header"));
+    }
     let kdf = *body.get(bp).ok_or_else(|| bad("corrupt RAR5 encryption header"))?;
     if !rar5_kdf_in_range(kdf) {
         return Err(bad("corrupt RAR5 encryption header"));
@@ -37060,9 +37228,13 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
             .ok_or_else(|| bad("corrupt RAR5 encryption header"))?
             .try_into()
             .unwrap();
-        if stored != check {
+        bp += 12;
+        if !password_check_matches(&check, &stored) {
             return Err(bad_password("wrong password for header-encrypted archive"));
         }
+    }
+    if bp != body.len() {
+        return Err(bad("corrupt RAR5 encryption header"));
     }
     let mut out = io::BufWriter::new(out_file);
     out.write_all(&sig)?;
@@ -38910,6 +39082,17 @@ fn rar5_kdf_in_range(kdf: u8) -> bool {
     kdf <= 24
 }
 
+/// Constant-time password-check comparison: the stored
+/// value is archive-controlled, so an early-exit compare
+/// would leak how many leading bytes matched.
+fn password_check_matches(derived: &[u8; 12], stored: &[u8; 12]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..12 {
+        diff |= derived[i] ^ stored[i];
+    }
+    diff == 0
+}
+
 /// RAR5 encryption keys: PBKDF2-HMAC-SHA256, 2^kdf iterations for
 /// AES key, +16 rounds hash key, +32 password check (folded).
 /// Returns (AES key, hash key, password check). The hash key
@@ -38958,6 +39141,17 @@ fn rar5_keys(password: &str, salt: &[u8; 16], kdf: u8) -> ([u8; 32], [u8; 32], [
     use sha2::Digest;
     let digest = Sha256::digest(&check[..8]);
     check[8..].copy_from_slice(&digest[..4]);
+    // Intermediates hold derived key material; do not leave
+    // them in freed heap or dead stack slots.
+    for byte in t.iter_mut().chain(msg.iter_mut()) {
+        // SAFETY: volatile writes keep the wipe from being
+        // optimized away; buffers stay valid throughout.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    for byte in u.iter_mut() {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::hint::black_box(&t);
     (key, hash_key, check)
 }
 
@@ -48787,6 +48981,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(ibck_position(&["-ibck".into(), "a".into(), "x.rar".into()]).is_some());
         assert!(ibck_position(&["a".into(), "x.rar".into(), "f.txt".into(), "-ibck".into()]).is_none());
+    }
+
+    #[test]
+    fn repair_salvage_of_header_encrypted_stays_encrypted() {
+        // Salvage rebuilds into ZIP; for a header-encrypted
+        // archive the rebuilt copy must stay encrypted with
+        // the same password, never a silent plaintext copy.
+        let dir = unique_temp_dir("rustrar-repair-hp-test").unwrap();
+        let src = dir.join("secret.txt");
+        fs::write(&src, b"salvage secret payload").unwrap();
+        let arc = dir.join("hp.rar");
+        env::set_var("RUSTAR_HP", "1");
+        set_password(Some("repairpw".to_string()));
+        let created = create_archive(&arc, &[src.to_string_lossy().into_owned()]);
+        env::remove_var("RUSTAR_HP");
+        created.unwrap();
+        assert!(rar5_service::service_info(&arc).header_encrypted);
+        assert!(salvage_input_encrypted(&arc));
+        let out = dir.join("rebuilt.hp.zip");
+        repair(&arc, Some(&out)).unwrap();
+        // The rebuilt ZIP carries AES-encrypted entries
+        // (method 99), readable only with the password.
+        let mut zip = zip::ZipArchive::new(File::open(&out).unwrap()).unwrap();
+        assert_eq!(zip.len(), 1);
+        let mut entry = zip
+            .by_index_decrypt(0, b"repairpw")
+            .unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Aes);
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "salvage secret payload");
+        drop(entry);
+        // Without the password the entry does not open.
+        let mut zip = zip::ZipArchive::new(File::open(&out).unwrap()).unwrap();
+        assert!(zip.by_index(0).is_err());
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3522,7 +3522,26 @@ pub struct Archive {
     /// Derived (key, iv) cache by salt: header encryption
     /// uses a fresh salt per header, file data one per
     /// entry; the SHA-1 derivation is deliberately slow.
+    /// Bounded: fresh salts per header must not grow this
+    /// without limit or make each lookup scan every salt
+    /// seen so far, which turns listing quadratic.
     key_cache: Vec<([u8; 8], [u8; 16], [u8; 16])>,
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        if let Some(password) = &mut self.password {
+            crate::wipe_string(password);
+        }
+        for (_, key, iv) in &mut self.key_cache {
+            for byte in key.iter_mut().chain(iv.iter_mut()) {
+                // SAFETY: volatile writes keep the wipe from
+                // being optimized away; buffers stay valid.
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+        }
+        self.key_cache.clear();
+    }
 }
 
 impl Archive {
@@ -3588,6 +3607,14 @@ impl Archive {
         }
         let password = self.password.as_deref().ok_or_else(password_required)?;
         let (key, iv) = rar4_keys(password, salt);
+        if self.key_cache.len() >= 64 {
+            let (_, mut old_key, mut old_iv) = self.key_cache.remove(0);
+            for byte in old_key.iter_mut().chain(old_iv.iter_mut()) {
+                // SAFETY: see Drop for Archive.
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+            std::hint::black_box(&old_key);
+        }
         self.key_cache.push((*salt, key, iv));
         Ok((key, iv))
     }
@@ -3703,16 +3730,17 @@ impl Archive {
             // indistinguishable at this point.
             return Err(wrong_password());
         }
-        let mut plain = Vec::with_capacity(cipher_len);
-        plain.extend_from_slice(&first);
-        let mut read = 16usize;
-        while read < cipher_len {
-            let mut block = [0u8; 16];
-            self.read_exact_at(self.pos + 8 + read as u64, &mut block)
-                .map_err(|_| corrupt("truncated encrypted header"))?;
+        // One bounded read for the whole ciphertext (head
+        // size is a u16), decrypted in place: a seek and a
+        // syscall per 16 bytes is archive-controlled work.
+        let mut plain = vec![0u8; cipher_len];
+        self.read_exact_at(self.pos + 8, &mut plain)
+            .map_err(|_| corrupt("truncated encrypted header"))?;
+        prev = iv;
+        for chunk in plain.chunks_exact_mut(16) {
+            let mut block: [u8; 16] = chunk.try_into().unwrap();
             decrypt_cbc_block(&cipher, &mut prev, &mut block);
-            plain.extend_from_slice(&block);
-            read += 16;
+            chunk.copy_from_slice(&block);
         }
         if plain[head_size..].iter().any(|&b| b != 0) {
             return Err(wrong_password());

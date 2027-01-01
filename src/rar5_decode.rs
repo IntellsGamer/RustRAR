@@ -825,6 +825,36 @@ struct Keys {
     check: [u8; 12],
 }
 
+impl Keys {
+    /// Constant-time password-check comparison: the stored
+    /// value is archive-controlled, so an early-exit compare
+    /// would leak how many leading bytes matched.
+    fn check_matches(&self, stored: &[u8; 12]) -> bool {
+        let mut diff = 0u8;
+        for i in 0..12 {
+            diff |= self.check[i] ^ stored[i];
+        }
+        diff == 0
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        // Derived key material must not linger in freed heap.
+        for byte in self
+            .key
+            .iter_mut()
+            .chain(self.hash_key.iter_mut())
+            .chain(self.check.iter_mut())
+        {
+            // SAFETY: volatile writes keep the wipe from being
+            // optimized away; the buffers stay valid throughout.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::hint::black_box(&self.key);
+    }
+}
+
 fn wrong_password() -> io::Error {
     crate::bad_password("wrong password: password is incorrect for this archive")
 }
@@ -1186,7 +1216,33 @@ pub struct Archive {
     header_key: Option<[u8; 32]>,
     /// Derived-key cache by (salt, kdf): solid/encrypted chains
     /// share one salt in practice, PBKDF2 is deliberately slow.
+    /// Bounded: an archive that gives every entry a fresh salt
+    /// must not grow this without limit or make each lookup
+    /// scan every salt seen so far. Reuse is recent (one salt
+    /// per chain or volume), so the oldest entries go first.
     key_cache: Vec<([u8; 16], u8, Keys)>,
+    /// Service-block bytes materialized so far (comments).
+    /// Each block is capped on its own; the running total is
+    /// capped too, so repeated comment blocks cannot turn a
+    /// listing into unbounded decompression work.
+    service_bytes: u64,
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        if let Some(password) = &mut self.password {
+            crate::wipe_string(password);
+        }
+        if let Some(key) = &mut self.header_key {
+            for byte in key.iter_mut() {
+                // SAFETY: see Keys::drop.
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+            std::hint::black_box(key);
+        }
+        // Cached Keys wipe themselves on drop.
+        self.key_cache.clear();
+    }
 }
 
 impl Archive {
@@ -1239,6 +1295,7 @@ impl Archive {
             password,
             header_key: None,
             key_cache: Vec::new(),
+            service_bytes: 0,
         })
     }
 
@@ -1260,6 +1317,10 @@ impl Archive {
         let password = self.password.as_deref().ok_or_else(password_required)?;
         let (key, hash_key, check) = crate::rar5_keys(password, salt, kdf);
         let keys = Keys { key, hash_key, check };
+        if self.key_cache.len() >= 64 {
+            // Evicted keys wipe themselves on drop.
+            self.key_cache.remove(0);
+        }
         self.key_cache.push((*salt, kdf, keys.clone()));
         Ok(keys)
     }
@@ -1398,6 +1459,12 @@ impl Archive {
     /// volume is encrypted; verify the password here so a wrong
     /// one fails before any name or plaintext is exposed.
     fn handle_encryption_header(&mut self, block: &Block) -> io::Result<()> {
+        // The encryption header is a fixed record: no extra
+        // area and no data area. Either one would be skipped
+        // unread, hiding bytes no reader accounts for.
+        if !block.extra.is_empty() || block.data_size != 0 {
+            return Err(corrupt("encryption header carries extra or data area"));
+        }
         let body = &block.body;
         let mut p = 0usize;
         let version = read_vint(body, &mut p)
@@ -1407,6 +1474,9 @@ impl Archive {
         }
         let flags = read_vint(body, &mut p)
             .ok_or_else(|| corrupt("encryption header flags"))?;
+        if flags & !0x0001 != 0 {
+            return Err(corrupt("unknown encryption header flags"));
+        }
         let kdf = *body
             .get(p)
             .ok_or_else(|| corrupt("encryption header KDF count"))?;
@@ -1424,9 +1494,13 @@ impl Archive {
                 .ok_or_else(|| corrupt("encryption header password check"))?
                 .try_into()
                 .unwrap();
-            if check != keys.check {
+            p += 12;
+            if !keys.check_matches(&check) {
                 return Err(wrong_password());
             }
+        }
+        if p != body.len() {
+            return Err(corrupt("encryption header has trailing bytes"));
         }
         self.header_key = Some(keys.key);
         self.header_encrypted = true;
@@ -1861,23 +1935,22 @@ impl Archive {
             .checked_add(16 + cipher_len)
             .filter(|&e| e <= self.file_len)
             .ok_or_else(|| corrupt("truncated encrypted header"))?;
-        let mut plain = Vec::with_capacity(plain_len as usize);
-        plain.extend_from_slice(&first[..plain_len.min(16) as usize]);
-        let mut offset = start + 32;
-        while (plain.len() as u64) < plain_len {
-            let mut block = [0u8; 16];
-            self.read_exact_at(offset, &mut block)?;
-            offset += 16;
+        // One bounded read for the whole ciphertext (the
+        // header cap bounds it), decrypted in place. Reading
+        // block by block would cost a seek and a syscall per
+        // 16 bytes of a header the archive controls.
+        let mut plain = vec![0u8; cipher_len as usize];
+        self.read_exact_at(start + 16, &mut plain)?;
+        prev = iv;
+        for chunk in plain.chunks_exact_mut(16) {
+            let mut block: [u8; 16] = chunk.try_into().unwrap();
             decrypt_cbc_block(&cipher, &mut prev, &mut block);
-            let take = (plain_len - plain.len() as u64).min(16) as usize;
-            if block[take..].iter().any(|&b| b != 0) {
-                return Err(corrupt("encrypted header padding is not zero"));
-            }
-            plain.extend_from_slice(&block[..take]);
+            chunk.copy_from_slice(&block);
         }
-        if plain_len < 16 && first[plain_len as usize..].iter().any(|&b| b != 0) {
+        if plain[plain_len as usize..].iter().any(|&b| b != 0) {
             return Err(corrupt("encrypted header padding is not zero"));
         }
+        plain.truncate(plain_len as usize);
         let stored_crc = u32::from_le_bytes(plain[..4].try_into().unwrap());
         if crc32(&plain[4..]) != stored_crc {
             return Err(corrupt("header CRC mismatch"));
@@ -1924,12 +1997,25 @@ impl Archive {
 
     fn read_service_data(&mut self, entry: &Entry) -> io::Result<Vec<u8>> {
         // Service data (comment). Cap hard, but large comments
-        // are legitimate and must not be dropped.
-        if entry.packed_size > 256 * 1024 * 1024
-            || entry.unpacked_size > 256 * 1024 * 1024
-        {
-            return Err(corrupt("service data too large"));
-        }
+        // are legitimate and must not be dropped. The cap is
+        // cumulative across blocks: a comment is one block, so
+        // repeated blocks each expanding to the cap are a
+        // decompression bomb aimed at mere listing.
+        let charge = if entry.unknown_unpacked_size {
+            // Same expansion bound extraction applies when no
+            // unpacked size is declared.
+            entry
+                .packed_size
+                .saturating_mul(1024)
+                .saturating_add(16 * 1024 * 1024)
+        } else {
+            entry.packed_size.max(entry.unpacked_size)
+        };
+        self.service_bytes = self
+            .service_bytes
+            .checked_add(charge)
+            .filter(|total| *total <= 256 * 1024 * 1024)
+            .ok_or_else(|| corrupt("service data too large"))?;
         // Compressed service data (our CMT writer compresses
         // like the original; a stored 147 KiB comment was
         // truncated by the original's listing, interop
@@ -1947,7 +2033,7 @@ impl Archive {
             Some(enc) => {
                 let keys = self.keys_for(&enc.salt, enc.kdf)?;
                 if let Some(check) = enc.check {
-                    if check != keys.check {
+                    if !keys.check_matches(&check) {
                         return Err(wrong_password());
                     }
                 }
@@ -1957,7 +2043,7 @@ impl Archive {
         };
         let mut raw = Vec::new();
         PortionReader::new(entry, keys.as_ref()).read_to_end(&mut raw)?;
-        match (&entry.encryption, &keys) {
+        let plain = match (&entry.encryption, &keys) {
             (Some(enc), Some(keys)) => {
                 let mut reader = CbcDecryptReader::new(
                     &raw[..],
@@ -1968,10 +2054,19 @@ impl Archive {
                 let mut plain = Vec::new();
                 reader.read_to_end(&mut plain)?;
                 plain.truncate(entry.unpacked_size as usize);
-                Ok(plain)
+                plain
             }
-            _ => Ok(raw),
+            _ => raw,
+        };
+        // A stored service block whose data is shorter than
+        // its declared unpacked size is truncated, not a
+        // short comment to capture silently.
+        if !entry.unknown_unpacked_size
+            && plain.len() as u64 != entry.unpacked_size
+        {
+            return Err(corrupt("service data size mismatch"));
         }
+        Ok(plain)
     }
 
     /// Extract an entry (store or compressed methods 1-5) to
@@ -2018,7 +2113,7 @@ impl Archive {
             Some(enc) => {
                 let keys = self.keys_for(&enc.salt, enc.kdf)?;
                 if let Some(check) = enc.check {
-                    if check != keys.check {
+                    if !keys.check_matches(&check) {
                         return Err(wrong_password());
                     }
                 }
@@ -3431,6 +3526,13 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
             // password check (12). Unverified type numbering
             // against original-created archives.
             1 => {
+                // One encryption record per entry: a second
+                // record makes the salt, IV and KDF ambiguous
+                // between readers that take the first and
+                // readers that take the last.
+                if encryption.is_some() {
+                    return Err(corrupt("duplicate encryption record"));
+                }
                 let version = read_vint(extra, &mut rp)
                     .ok_or_else(|| corrupt("encryption record version"))?;
                 if version != 0 {
@@ -3438,6 +3540,9 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
                 }
                 let flags = read_vint(extra, &mut rp)
                     .ok_or_else(|| corrupt("encryption record flags"))?;
+                if flags & !0x0003 != 0 {
+                    return Err(corrupt("unknown encryption record flags"));
+                }
                 let kdf = *extra
                     .get(rp)
                     .filter(|_| rp < rec_end)
@@ -3464,14 +3569,21 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
                         .ok_or_else(|| corrupt("encryption record password check"))?
                         .try_into()
                         .unwrap();
+                    rp += 12;
                     Some(check)
                 } else {
                     None
                 };
+                if rp != rec_end {
+                    return Err(corrupt("encryption record has trailing bytes"));
+                }
                 encryption = Some(Encryption { flags, kdf, salt, iv, check });
             }
             // Hash record: type vint (0 = BLAKE2sp) + digest.
             2 => {
+                if blake2sp.is_some() {
+                    return Err(corrupt("duplicate hash record"));
+                }
                 let hash_type = read_vint(extra, &mut rp)
                     .ok_or_else(|| corrupt("hash record type"))?;
                 if hash_type == 0 {
@@ -3528,6 +3640,9 @@ fn parse_file_header(block: &Block) -> io::Result<Entry> {
             // Redirection record: kind vint, flags vint,
             // target length vint, target bytes (UTF-8).
             5 => {
+                if redirection.is_some() {
+                    return Err(corrupt("duplicate redirection record"));
+                }
                 let kind = read_vint(extra, &mut rp)
                     .ok_or_else(|| corrupt("redirection record kind"))?;
                 let flags = read_vint(extra, &mut rp)
@@ -3872,6 +3987,245 @@ mod enc_tests {
         assert!(err.to_string().contains("wrong password"), "{err}");
         assert_eq!(crate::exit_code_for(&err), 11);
         assert!(out.is_empty(), "no partial plaintext on wrong password");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Plain-header archive whose single entry carries the
+    /// given extra area, for record-shape probes.
+    fn build_with_extra(dir: &Path, extra: &[u8]) -> PathBuf {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SIGNATURE);
+        let mut main_body = Vec::new();
+        crate::write_vint(&mut main_body, 0);
+        bytes.extend_from_slice(&crate::rar5_block(1, 0, None, None, &main_body));
+        let data = b"payload";
+        let mut body = Vec::new();
+        crate::write_vint(&mut body, 0);
+        crate::write_vint(&mut body, data.len() as u64);
+        crate::write_vint(&mut body, 0o100644);
+        crate::write_vint(
+            &mut body,
+            crate::rar5_compress::compression_info(0, 0, false),
+        );
+        crate::write_vint(&mut body, 1);
+        crate::write_vint(&mut body, 5);
+        body.extend_from_slice(b"a.bin");
+        let header = crate::rar5_block(
+            2,
+            0x0002 | 0x0001,
+            Some(extra),
+            Some(data.len() as u64),
+            &body,
+        );
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(data);
+        bytes.extend_from_slice(&crate::rar_end_volume_header(false));
+        let archive = dir.join("extra.rar");
+        fs::write(&archive, &bytes).unwrap();
+        archive
+    }
+
+    fn encryption_record(flags: u64, trailing: &[u8]) -> Vec<u8> {
+        let (_, _, check) = crate::rar5_keys(PW, &SALT, KDF);
+        let mut record = Vec::new();
+        crate::write_vint(&mut record, 1);
+        crate::write_vint(&mut record, 0);
+        crate::write_vint(&mut record, flags);
+        record.push(KDF);
+        record.extend_from_slice(&SALT);
+        record.extend_from_slice(&[0xA0; 16]);
+        if flags & 0x0001 != 0 {
+            record.extend_from_slice(&check);
+        }
+        record.extend_from_slice(trailing);
+        let mut extra = Vec::new();
+        crate::write_vint(&mut extra, record.len() as u64);
+        extra.extend_from_slice(&record);
+        extra
+    }
+
+    #[test]
+    fn hybrid_encryption_records_refused() {
+        let dir = temp_dir("hybrid-records");
+        // Duplicate encryption records: salt/IV/KDF would be
+        // ambiguous between first-wins and last-wins readers.
+        let mut extra = encryption_record(0x0003, &[]);
+        extra.extend_from_slice(&encryption_record(0x0003, &[]));
+        let archive = build_with_extra(&dir, &extra);
+        let mut ar = Archive::open_with_password(&archive, Some(PW.to_string())).unwrap();
+        let err = ar.next_entry().unwrap_err();
+        assert!(err.to_string().contains("duplicate encryption"), "{err}");
+        // Unknown encryption flags.
+        let archive = build_with_extra(&dir, &encryption_record(0x0007, &[]));
+        let mut ar = Archive::open_with_password(&archive, Some(PW.to_string())).unwrap();
+        let err = ar.next_entry().unwrap_err();
+        assert!(err.to_string().contains("unknown encryption"), "{err}");
+        // Trailing bytes inside the record.
+        let archive = build_with_extra(&dir, &encryption_record(0x0003, &[0xEE]));
+        let mut ar = Archive::open_with_password(&archive, Some(PW.to_string())).unwrap();
+        let err = ar.next_entry().unwrap_err();
+        assert!(err.to_string().contains("trailing"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_encryption_header_refused() {
+        let dir = temp_dir("hybrid-header");
+        let (_, _, check) = crate::rar5_keys(PW, &SALT, KDF);
+        let build = |flags: u64, trailing: &[u8], extra: Option<&[u8]>| {
+            let mut body = Vec::new();
+            crate::write_vint(&mut body, 0);
+            crate::write_vint(&mut body, flags);
+            body.push(KDF);
+            body.extend_from_slice(&SALT);
+            if flags & 0x0001 != 0 {
+                body.extend_from_slice(&check);
+            }
+            body.extend_from_slice(trailing);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(SIGNATURE);
+            let hflags = if extra.is_some() { 0x0001 } else { 0 };
+            bytes.extend_from_slice(&crate::rar5_block(4, hflags, extra, None, &body));
+            let archive = dir.join("hp.rar");
+            fs::write(&archive, &bytes).unwrap();
+            archive
+        };
+        for archive in [
+            build(0x0003, &[], None),
+            build(0x0001, &[0xEE], None),
+            build(0x0001, &[], Some(&[1, 9])),
+        ] {
+            let mut ar =
+                Archive::open_with_password(&archive, Some(PW.to_string())).unwrap();
+            assert!(ar.next_entry().is_err(), "hybrid encryption header accepted");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_cache_bounded_under_fresh_salts() {
+        let dir = temp_dir("cache-bound");
+        let data = compressible(100);
+        let archive =
+            build_encrypted(&dir, &[("a.bin", &data, &data, 0, false)], true);
+        let mut ar =
+            Archive::open_with_password(&archive, Some(PW.to_string())).unwrap();
+        // Fresh salt per derivation, cheap KDF count: the
+        // cache must stay bounded and keep the recent salt.
+        for i in 0..200u16 {
+            let mut salt = [0u8; 16];
+            salt[..2].copy_from_slice(&i.to_le_bytes());
+            ar.keys_for(&salt, 0).unwrap();
+        }
+        assert!(ar.key_cache.len() <= 64, "cache grew to {}", ar.key_cache.len());
+        let mut last = [0u8; 16];
+        last[..2].copy_from_slice(&199u16.to_le_bytes());
+        assert!(ar.key_cache.iter().any(|(s, _, _)| *s == last));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_data_cumulative_cap() {
+        let dir = temp_dir("service-cap");
+        // One small stored CMT block before a file entry.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SIGNATURE);
+        let mut main_body = Vec::new();
+        crate::write_vint(&mut main_body, 0);
+        bytes.extend_from_slice(&crate::rar5_block(1, 0, None, None, &main_body));
+        let comment = b"hello comment";
+        let mut body = Vec::new();
+        crate::write_vint(&mut body, 0);
+        crate::write_vint(&mut body, comment.len() as u64);
+        crate::write_vint(&mut body, 0);
+        crate::write_vint(
+            &mut body,
+            crate::rar5_compress::compression_info(0, 0, false),
+        );
+        crate::write_vint(&mut body, 1);
+        crate::write_vint(&mut body, 3);
+        body.extend_from_slice(b"CMT");
+        bytes.extend_from_slice(&crate::rar5_block(
+            3,
+            0x0002,
+            None,
+            Some(comment.len() as u64),
+            &body,
+        ));
+        bytes.extend_from_slice(comment);
+        bytes.extend_from_slice(&crate::rar_end_volume_header(false));
+        let archive = dir.join("cmt.rar");
+        fs::write(&archive, &bytes).unwrap();
+        // Under the cumulative cap the comment is captured.
+        let mut ar = Archive::open(&archive).unwrap();
+        assert!(ar.next_entry().unwrap().is_none());
+        assert_eq!(ar.comment.as_deref(), Some("hello comment"));
+        // With the budget already spent by earlier blocks,
+        // one more comment block refuses instead of
+        // materializing without limit during listing.
+        let mut ar = Archive::open(&archive).unwrap();
+        ar.service_bytes = 256 * 1024 * 1024;
+        let err = ar.next_entry().unwrap_err();
+        assert!(err.to_string().contains("service data"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_encrypted_large_header_roundtrip() {
+        // A header near the size cap (large unknown extra
+        // record) under header encryption: the whole
+        // ciphertext is read and decrypted correctly.
+        let dir = temp_dir("large-header");
+        let mut record = Vec::new();
+        crate::write_vint(&mut record, 99);
+        record.extend_from_slice(&vec![0x5Au8; 1024 * 1024]);
+        let mut extra = Vec::new();
+        crate::write_vint(&mut extra, record.len() as u64);
+        extra.extend_from_slice(&record);
+        let plain = build_with_extra(&dir, &extra);
+        let plain_bytes = fs::read(&plain).unwrap();
+        // Rebuild as header-encrypted: encryption header,
+        // then IV + ciphertext per plain block header. The
+        // plain archive is main, file, end; walk it with
+        // the service scanner to find block boundaries.
+        let scan = crate::rar5_service::scan(&plain).unwrap();
+        let (key, _, check) = crate::rar5_keys(PW, &SALT, KDF);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SIGNATURE);
+        let mut body = Vec::new();
+        crate::write_vint(&mut body, 0);
+        crate::write_vint(&mut body, 1);
+        body.push(KDF);
+        body.extend_from_slice(&SALT);
+        body.extend_from_slice(&check);
+        bytes.extend_from_slice(&crate::rar5_block(4, 0, None, None, &body));
+        let mut iv_counter = 1u8;
+        for block in &scan.blocks {
+            let header = &plain_bytes[block.start as usize..block.header_end as usize];
+            let iv = [iv_counter; 16];
+            iv_counter += 1;
+            bytes.extend_from_slice(&iv);
+            bytes.extend_from_slice(&crate::aes256_cbc_encrypt(&key, &iv, header));
+            bytes.extend_from_slice(
+                &plain_bytes[block.header_end as usize..block.data_end as usize],
+            );
+        }
+        let iv = [iv_counter; 16];
+        bytes.extend_from_slice(&iv);
+        bytes.extend_from_slice(&crate::aes256_cbc_encrypt(
+            &key,
+            &iv,
+            &crate::rar_end_volume_header(false),
+        ));
+        let archive = dir.join("hp-large.rar");
+        fs::write(&archive, &bytes).unwrap();
+        let mut ar =
+            Archive::open_with_password(&archive, Some(PW.to_string())).unwrap();
+        let entry = ar.next_entry().unwrap().unwrap();
+        assert_eq!(entry.name_lossy(), "a.bin");
+        let mut out = Vec::new();
+        ar.extract_to(&entry, &mut out).unwrap();
+        assert_eq!(out, b"payload");
         let _ = fs::remove_dir_all(&dir);
     }
 }
