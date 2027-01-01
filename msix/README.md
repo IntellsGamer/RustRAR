@@ -3,9 +3,10 @@
 Unpackaged `IExplorerCommand` only appears under "Show more options".
 This sparse package registers the same CLSID for the modern menu.
 
-Status: the manifest is maintained and CI packs the unsigned
-package on every build (`RustRAR.msix` in the build artifact) so
-manifest/packaging breakage is caught early. It is **not**
+Status: the manifest is maintained and the manually dispatched CI
+build workflow packs the unsigned package (`RustRAR.msix` in the
+build artifact) so manifest/packaging breakage is caught early.
+It is **not**
 installed by the NSIS installer yet, because installing a sparse
 package requires a signature Windows trusts, and that choice has
 not been made. The options, with what each one costs and asks of
@@ -39,7 +40,7 @@ Once a certificate exists, shipping is mechanical:
    first-run step) registers it against the install folder:
    `Add-AppxPackage -Path RustRAR.msix -ExternalLocation "$INSTDIR"`.
 5. Uninstall removes it:
-   `Get-AppxPackage RustRAR.Shell | Remove-AppxPackage`.
+   `Get-AppxPackage RustRAR.ShellExtension | Remove-AppxPackage`.
 
 ## Build by hand (Windows SDK, from repo root)
 
@@ -55,4 +56,4 @@ Publisher in AppxManifest.xml must match the signing certificate
 subject. Without a trusted cert, sideloading needs developer
 mode / a trusted self-signed cert installed first; that is why
 the NSIS installer does not silently install it yet.
-Uninstall: `Get-AppxPackage RustRAR.Shell | Remove-AppxPackage`.
+Uninstall: `Get-AppxPackage RustRAR.ShellExtension | Remove-AppxPackage`.

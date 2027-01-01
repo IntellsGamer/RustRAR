@@ -203,6 +203,34 @@ pub fn restore_selection(
     (selected, focused)
 }
 
+/// ShowWindow command that undoes a temporary hide without
+/// changing the window state the user left it in. SW_SHOWNORMAL
+/// (1) would un-maximize a maximized window and un-minimize a
+/// minimized one; SW_SHOW (5) redisplays at the current size and
+/// position, and SW_SHOWMINNOACTIVE (7) puts a minimized window
+/// back minimized without stealing focus.
+pub fn reshow_command(iconic: bool) -> i32 {
+    if iconic {
+        7 // SW_SHOWMINNOACTIVE
+    } else {
+        5 // SW_SHOW
+    }
+}
+
+/// ShowWindow command that brings an existing window forward on
+/// request (a forwarded second launch): a minimized window is
+/// restored to the state it was minimized from (SW_RESTORE, 9,
+/// which returns a maximize-then-minimize window to maximized),
+/// any other window is shown as-is (SW_SHOW, 5) so a maximized
+/// window stays maximized. SW_SHOWNORMAL would shrink it.
+pub fn activate_show_command(iconic: bool) -> i32 {
+    if iconic {
+        9 // SW_RESTORE
+    } else {
+        5 // SW_SHOW
+    }
+}
+
 /// Address-bar history: most recent first, deduplicated
 /// case-insensitively (Windows paths), capped.
 pub fn push_address_history(history: &mut Vec<String>, entry: &str, cap: usize) {
@@ -530,6 +558,18 @@ mod tests {
         let (sel, foc) = restore_selection(&old, Some("gone#0"), &new);
         assert_eq!(sel, [0, 1]);
         assert_eq!(foc, None);
+    }
+
+    #[test]
+    fn window_restore_preserves_maximized_and_minimized_state() {
+        // Undoing a hide: never SW_SHOWNORMAL (1), which would
+        // un-maximize or un-minimize the window.
+        assert_eq!(reshow_command(false), 5); // SW_SHOW
+        assert_eq!(reshow_command(true), 7); // SW_SHOWMINNOACTIVE
+        // Bringing forward on request: restore only when
+        // minimized, otherwise show as-is (maximized stays so).
+        assert_eq!(activate_show_command(true), 9); // SW_RESTORE
+        assert_eq!(activate_show_command(false), 5); // SW_SHOW
     }
 
     #[test]

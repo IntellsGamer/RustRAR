@@ -46,9 +46,11 @@ loses.
 > RustRAR is an independent implementation, not affiliated with or
 > endorsed by any other archiver. Compatibility and behavior are
 > checked against the original archiver and independent readers as
-> oracles; the RAR codec is built in, and third-party dependencies
-> (including vendored sevenz-rust, Apache-2.0) are listed in NOTICE.
-> Artwork is original to this project (see [License](#license)).
+> oracles; the RAR codec is built in. The vendored sevenz-rust
+> (Apache-2.0) is credited in NOTICE; other dependencies are the
+> crates named in `Cargo.toml` and `shell/Cargo.toml`, under their
+> own licenses. Artwork is original to this project (see
+> [License](#license)).
 
 ## Download
 
@@ -67,10 +69,13 @@ loses.
 
 </div>
 
-The installer registers RustRAR in "Open with" and **Settings → Default
-apps** for ZIP, 7z, RAR, TAR, TGZ, GZ, BZ2, XZ and ZST, adds the Explorer
-context-menu cascade, and claims archive defaults outright when you select
-the file-associations component. Windows 11 may still show its one-time
+With its file-associations component selected (the default), the
+installer registers RustRAR in "Open with" and **Settings → Default
+apps** for the archive extensions it handles — ZIP, 7z, RAR, TAR and
+its compressed forms, GZ, BZ2, XZ, ZST, and the unpack-only legacy
+types (ISO, CAB, ARJ, LZH, UUE, Z) among others — and claims the
+machine-wide defaults for them outright. It also adds the Explorer
+context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
 
@@ -262,10 +267,10 @@ same right-click cascade, same CLI switches your scripts use — except:
 
 | | |
 |---|---|
-| **Formats** | Create/extract RAR, ZIP, 7z, TAR (plain/GZ/BZ2/XZ/ZST — all in the Add dialog, TAR subtype dropdown included); extract single-stream GZ, BZ2, XZ, ZST. Unpack-only legacy CAB/ARJ/LZH/UUE/Z/ISO list/extract/test — see Formats below |
-| **Native RAR decoder** | Fully built-in RAR/RAR5 decoding — solid, encrypted, header-encrypted, volumes, PPMd, filters, comments. The RAR codec itself is native; other formats use the dependencies in NOTICE |
+| **Formats** | Create/extract RAR, ZIP, 7z, TAR (plain/GZ/BZ2/XZ/ZST — all in the Add dialog, TAR subtype dropdown included); extract single-stream GZ, BZ2, XZ, ZST. Unpack-only legacy CAB/ARJ/LZH/UUE/Z/ISO/UDF list/extract/test — see Formats below |
+| **Native RAR decoder** | Fully built-in RAR/RAR5 decoding — solid, encrypted, header-encrypted, volumes, PPMd, filters, comments. The RAR codec itself is native; other formats use the crates named in `Cargo.toml` |
 | **Familiar UI** | Same menus, toolbar, dialogs, mnemonics and accelerators — native Win32, light + dark |
-| **Explorer integration** | Cascaded right-click submenu: Open / Extract files… / Extract here / Extract to folder |
+| **Explorer integration** | Cascaded right-click submenu: Open, Add to archive / RAR, compress-and-email, Extract files… / here / each / to folder (Test, Convert and Add to ZIP are opt-in in Settings) |
 | **Compression** | Store → Best, solid archives, dictionary sizes up to 64 MiB declared window (`-md`), multithreaded create and extract (`-mt`), profiles |
 | **Parallel extraction** | Non-solid archives extract across cores (capped at 8, memory-capped by dictionary); solid stays sequential, as it must |
 | **Volumes** | Native multi-volume RAR (`part1.rar`, `part2.rar`, …) plus `.rev` recovery volumes |
@@ -291,8 +296,9 @@ Exit codes follow the classic convention (`0` success, `6` missing archive,
 ## Join us ⭐
 
 RustRAR is built in the open and moving fast — new releases land
-constantly, dialogs are screenshot-tested in the manually
-dispatched CI build workflow, and interoperability is byte-checked
+constantly, the manually dispatched CI build workflow captures
+dialog screenshots in light and dark theme and drives the key
+dialogs with hard assertions, and interoperability is byte-checked
 both ways against the original archiver in the decoder-oracle
 workflow (manually dispatched, and on pushes that touch the RAR
 decoders): the most recent recorded oracle run was
@@ -318,13 +324,15 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
 ---
 
 ## Use
-- GUI: run `rustrar.exe`. After installing, RustRAR is registered in
-  "Open with" and Settings > Default apps for ZIP, 7z, RAR, TAR, TGZ,
-  GZ, BZ2, XZ and ZST; pick it there once and double-clicking those
-  archives opens RustRAR. When the file-associations component is
-  selected, the installer claims the machine-wide extension default
-  outright; it never overrides your per-user choice, which Windows
-  may still ask you to confirm once in the picker. Uninstall removes
+- GUI: run `rustrar.exe`. When the installer's file-associations
+  component is selected (the default), RustRAR is registered in
+  "Open with" and Settings > Default apps for the archive extensions
+  it handles (ZIP, 7z, RAR, TAR/TGZ and the other compressed TAR
+  forms, GZ, BZ2, XZ, ZST, ISO, CAB, ARJ, LZH, JAR, ZIPX, UUE, Z,
+  REV, 001 and more), and the installer claims the machine-wide
+  extension defaults outright; it never overrides your per-user
+  choice, which Windows may still ask you to confirm once in the
+  picker. Uninstall removes
   the registration and clears any extension default still pointing
   at RustRAR, so no dangling ProgId is left behind.
 - CLI: `rustrar l|x|e|a|t <archive> ...`, plus `repair`, `protect`,
@@ -374,8 +382,12 @@ The familiar archive manager, rebuilt in Rust. Free for everyone, forever.
   next to the exe for portable mode); the password itself is never
   saved, only whether one was set.
 - Context menu (installer): cascading **RustRAR** menu via
-  `RustRARExt.dll`: Open with RustRAR, Extract Here, Extract to
-  folder, Test archive, Add to ZIP archive. One registered CLSID
+  `RustRARExt.dll`. By default it shows Open with RustRAR, Add to
+  archive..., Add to RAR archive, the compress-and-email items, and
+  Extract files... / Extract here / Extract each archive to
+  separate folder / Extract to folder; Test archive, Convert
+  archive... and Add to ZIP archive are opt-in (Settings, Context
+  menu items). One registered CLSID
   serves every shell role — the IExplorerCommand cascade, the
   classic IShellExtInit + IContextMenu menu (shellex
   ContextMenuHandlers), drag-drop onto archives, and Archive /
@@ -397,7 +409,7 @@ Formats: ZIP (AES-256 password), 7z, RAR/RAR5 extraction via the
 fully built-in native decoder (solid, encrypted, header-encrypted,
 multi-volume, PPMd, delta/E8/E8E9/ARM/RGB/audio filters, comments,
 redirection entries; the RAR codec is native, other formats use
-the dependencies listed in NOTICE),
+the crates named in `Cargo.toml`),
 TAR (+gz/bz2/xz/zst), single-stream gz/bz2/xz/zst.
 Unpack-only legacy formats: CAB (including multi-cabinet
 sets), ARJ (methods 0-4, garbled entries with a password,
@@ -508,8 +520,9 @@ uncompressed contents plus a combined digest.
   head/middle/tail samples; the GUI shows the estimate before create.
 - `rustrar view <archive> <entry> [--open]` extracts one entry to a
   temp folder and prints its path; GUI double-click opens the file.
-- GUI Wizard button: 3-step create flow (files, options + estimate,
-  output).
+- GUI Wizard button: choose unpack, create or add, then the archive,
+  then the destination folder (unpack) or archiving options
+  (create/add).
 - Creation and extraction run in parallel (`-mtN` / `--threads N`,
   default CPU cores up to 8, `1` = sequential): RAR/ZIP creation
   splits files and large-file chunks across workers, and non-solid

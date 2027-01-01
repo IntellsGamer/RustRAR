@@ -1614,6 +1614,19 @@ fn unc_rewrite_checked(arg: &str) -> Result<String, String> {
     unc_rewrite_inner(arg, &mut Vec::new(), 0)
 }
 
+/// A path that must travel as text (elevation relaunch
+/// arguments, executable and working directory): refuse a
+/// non-UTF-8 path instead of carrying its lossy rendering,
+/// which names a different file in the elevated copy.
+fn utf8_path_checked<'a>(path: &'a Path, what: &str) -> Result<&'a str, String> {
+    path.to_str().ok_or_else(|| {
+        format!(
+            "{what} is not valid UTF-8 ({}), so it cannot be carried into an elevated relaunch; re-run elevated",
+            path.display()
+        )
+    })
+}
+
 fn unc_rewrite_inner(
     arg: &str,
     #[cfg_attr(not(windows), allow(unused_variables))] visited: &mut Vec<char>,
@@ -2585,7 +2598,10 @@ fn elevation_params_with_ini(
                     let token = ini_snapshot_token(&switches)?;
                     out.push(format!(
                         "{INI_FILE_ARG_PREFIX}{token}|{}",
-                        unc_rewrite_checked(&path.to_string_lossy())?
+                        unc_rewrite_checked(utf8_path_checked(
+                            &path,
+                            "ini file path",
+                        )?)?
                     ));
                 }
             }
@@ -2704,7 +2720,10 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
             .map_err(|e| bad_write(format!("cannot locate own executable to elevate: {e}")))?;
         // The executable and working directory may themselves
         // sit on a mapped drive the elevated copy cannot see.
-        let exe = unc_rewrite_checked(&exe.to_string_lossy()).map_err(bad_write)?;
+        let exe = unc_rewrite_checked(
+            utf8_path_checked(&exe, "executable path").map_err(bad_write)?,
+        )
+        .map_err(bad_write)?;
         let params = params
             .iter()
             .map(|a| quote_windows_arg(a))
@@ -2717,7 +2736,11 @@ pub fn relaunch_elevated(args: &[String], wait: bool) -> io::Result<u8> {
         let cwd = env::current_dir()
             .map_err(|e| bad_write(format!("cannot determine working directory to elevate: {e}")))?;
         let directory = wide(
-            &unc_rewrite_checked(&cwd.to_string_lossy()).map_err(bad_write)?,
+            &unc_rewrite_checked(
+                utf8_path_checked(&cwd, "working directory")
+                    .map_err(bad_write)?,
+            )
+            .map_err(bad_write)?,
         );
         let mut info = ShellExecuteInfoW {
             cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
@@ -41028,6 +41051,19 @@ mod tests {
         // Printed version always matches Cargo.toml (was hardcoded
         // 1.6.0 through 1.8.0).
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        // Paths carried as text into an elevated relaunch refuse
+        // non-UTF-8 instead of traveling lossily.
+        assert_eq!(
+            utf8_path_checked(Path::new("plain/a.rar"), "archive").unwrap(),
+            "plain/a.rar"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = Path::new(std::ffi::OsStr::from_bytes(b"bad-\xff.rar"));
+            let err = utf8_path_checked(bad, "archive").unwrap_err();
+            assert!(err.contains("not valid UTF-8"), "{err}");
+        }
         // 7z split-volume names parse as a volume set.
         let (prefix, num, _w, suffix, base) = parse_volume_name("test.7z.001").unwrap();
         assert_eq!((prefix.as_str(), num, suffix.as_str(), base.as_str()), ("test.7z.", 1, "", "test.7z"));
