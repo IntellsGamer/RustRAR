@@ -1695,6 +1695,10 @@ fn unc_rewrite_inner(
             ));
         }
         if is_drive_path(arg) {
+            // WNetGetConnectionW lives in mpr.dll, which is
+            // not linked by default; QueryDosDeviceW is in
+            // kernel32.
+            #[link(name = "mpr")]
             extern "system" {
                 fn WNetGetConnectionW(
                     local: *const u16,
