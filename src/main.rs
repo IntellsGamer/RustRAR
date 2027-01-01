@@ -37831,8 +37831,6 @@ fn executable_image_end(path: &Path) -> Option<u64> {
                 end = end.max(cert_at + cert_size);
             }
         }
-            }
-        }
         for i in 0..sections {
             let mut section = [0u8; 40];
             read_exact_at(
