@@ -211,15 +211,18 @@ jobs:
             echo "setup asset has no PE header" >&2; exit 1
           fi
           # The COFF machine field right after the PE
-          # signature must be x86-64 (0x8664, little-endian
-          # bytes 64 86): a 32-bit or foreign-architecture
-          # installer under this name would not be the
-          # shipped build.
+          # signature must name a known architecture: the
+          # installer stub is 32-bit x86 (0x014c, bytes
+          # 4c 01) carrying the 64-bit payload, whose own
+          # machine is checked in the Portable below. A
+          # foreign-architecture executable under this
+          # name would not be the shipped build.
           pe_machine=$(dd if="$setup" bs=1 skip=$((pe_off + 4)) count=2 2>/dev/null \
             | od -An -tx1 | tr -d ' \n')
-          if [ "$pe_machine" != "6486" ]; then
-            echo "setup asset is not an x86-64 PE executable" >&2; exit 1
-          fi
+          case "$pe_machine" in
+            4c01|6486) ;;
+            *) echo "setup asset has an unknown PE machine: $pe_machine" >&2; exit 1 ;;
+          esac
           zip_magic=$(head -c 4 "$portable" | od -An -tx1 | tr -d ' \n')
           case "$zip_magic" in
             504b0304|504b0506) ;;
@@ -288,6 +291,12 @@ jobs:
               exe = z.read("rustrar.exe")
               if exe[:2] != b"MZ":
                   sys.exit("portable rustrar.exe is not a PE executable")
+              pe_off = struct.unpack_from("<I", exe, 60)[0]
+              if exe[pe_off:pe_off + 4] != b"PE\0\0":
+                  sys.exit("portable rustrar.exe has no PE header")
+              machine = struct.unpack_from("<H", exe, pe_off + 4)[0]
+              if machine != 0x8664:
+                  sys.exit("portable rustrar.exe is not an x86-64 executable")
           with zipfile.ZipFile(os.environ["SOURCE"]) as z:
               names = z.namelist()
               for needed in ("Cargo.toml", "README.md", "LICENSE", "src/main.rs"):
