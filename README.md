@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.49-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.50-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -55,7 +55,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.49 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.50 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -63,9 +63,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.49-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.49/RustRAR-10.8.49-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.49-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.49/RustRAR-10.8.49-Portable.zip) |
-| **Source** | [RustRAR-10.8.49-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.49/RustRAR-10.8.49-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.50-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.50/RustRAR-10.8.50-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.50-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.50/RustRAR-10.8.50-Portable.zip) |
+| **Source** | [RustRAR-10.8.50-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.50/RustRAR-10.8.50-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -80,6 +80,39 @@ machine-wide defaults for them outright. It also adds the Explorer
 context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.50
+
+- **Rebuilds never drop hidden data.** Compressed
+  cabinet, ARJ and LZH entries with junk past the
+  decoded data, layered archives, tar padding junk
+  and missing end blocks, and damaged tar headers
+  are refused byte-identical instead of recreated
+  without the extra bytes.
+- **Recreation is staged.** A failed rebuild leaves
+  the previous archive untouched, the output archive
+  is excluded from its own inputs even under another
+  name, and post-extraction owner, mode and marking
+  steps only touch entries that were extracted.
+- **Dialog settings travel safely.** Elevation
+  relaunches carry dialog settings as verified
+  snapshots, an environment password keeps its
+  provenance through dialogs, and held secrets are
+  refused when dialog settings are saved.
+- **Secrets in more spellings stay out.** Fused,
+  slash-separated and space-separated credential
+  keys judge the same in the main program and the
+  self-extracting stub.
+- **Release and vault binding.** Installer payloads
+  are checked against the portable set, vault paths
+  through linked folders are refused, and password
+  hashing budgets are scoped per operation.
+- **Shell and associations.** Fresh installs match
+  the Settings defaults, self-extracting detection
+  validates archive structure, and UDF, TBZ, UU and
+  LHA files are registered like the other formats.
+  Cabinet folders now decode block by block, so
+  memory stays bounded on large folders.
 
 ## What's new in 10.8.49
 
@@ -120,41 +153,6 @@ context-menu cascade. Windows 11 may still show its one-time
   being overwritten, `.udf` images open like `.iso`
   ones, and appended data after a signed-checksum tar
   is reported instead of dropped.
-
-## What's new in 10.8.48
-
-- **Damaged and disguised archives fail closed.**
-  Truncated files, archives glued together or hidden
-  behind other data, and hybrid disc images are now
-  recognized for what they are and refused or reported
-  incomplete, instead of reading as clean. Salvaging a
-  damaged archive says so when part of it had to be
-  dropped.
-- **Encryption stays encryption.** Salvaging or
-  converting an encrypted archive never quietly turns
-  it into a plain one, header encryption (`-hp`) always
-  hides the file names, and every encrypted folder of a
-  7z archive gets its own fresh salt and IV. A password
-  vault file (or its lock file) that is itself a link
-  is refused instead of followed.
-- **Work limits cover the whole operation.** In the
-  formats where the archive chooses the password-hash
-  cost (RAR and 7z), forged archives that demand
-  endless hashing are stopped by one shared budget
-  across the archives, entries and retries of an
-  operation, so reopening a file cannot restart the
-  allowance.
-- **Decisions apply to the file you saw.** Rename,
-  archive-information and dialog actions that act on a
-  listed archive re-check it against the exact archive
-  version that was listed; if the file changed
-  underneath, the operation refuses instead of acting
-  on different bytes.
-- **Releases carry their source.** Each release now
-  publishes the Source archive built from the same
-  tagged commit as the installer and portable builds,
-  and re-running a release never replaces published
-  files with different ones.
 
 ## Screenshots
 
@@ -796,4 +794,4 @@ unar 1.10.1 fails one compressed-RAR corpus file that the other
 readers extract byte-identical, which the script reports as an
 unar decoder limit rather than a failure.
 
-Version 10.8.49.
+Version 10.8.50.
