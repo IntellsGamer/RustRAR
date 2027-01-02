@@ -912,26 +912,60 @@ pub fn sniff(path: &Path, head: &[u8]) -> Option<Kind> {
 /// behind a longer ISO descriptor run or a terminator.
 /// Stopping early would miss the UDF tree of such an
 /// image and let a whole-image operation drop it.
-fn recognition_ids(path: &Path) -> Vec<[u8; 5]> {
-    let mut ids = Vec::new();
-    let Ok(mut f) = File::open(path) else {
-        return ids;
+/// One volume descriptor at a sector start: its type
+/// byte and identifier, when the sector carries a
+/// descriptor claim at all.
+fn descriptor_at(file: &mut File, sector: u64) -> Option<(u8, [u8; 5])> {
+    let mut buf = [0u8; 7];
+    read_at(file, sector * 2048, &mut buf).ok()?;
+    if buf[6] != 1 {
+        return None;
+    }
+    let id: [u8; 5] = buf[1..6].try_into().unwrap();
+    let known = match &id {
+        b"CD001" => matches!(buf[0], 0 | 1 | 2 | 3 | 255),
+        b"BEA01" | b"NSR02" | b"NSR03" | b"TEA01" | b"BOOT2" | b"CDW02" => {
+            buf[0] == 0
+        }
+        _ => false,
     };
-    for sector in 16..64u64 {
-        let mut buf = [0u8; 7];
-        if read_at(&mut f, sector * 2048, &mut buf).is_err() {
-            break;
+    known.then_some((buf[0], id))
+}
+
+/// The contiguous descriptor sequence from sector 16:
+/// every descriptor sector until the first sector that
+/// carries no descriptor claim, terminators included.
+/// A fixed sector cap would miss a second tree behind
+/// a longer descriptor run; scanning into the data
+/// area would judge file data as descriptors. The
+/// sequence is bounded, and a sequence past the bound
+/// is unjudged: callers fail closed on the flag.
+fn descriptor_sequence(path: &Path) -> (Vec<(u64, u8, [u8; 5])>, bool) {
+    let mut sequence = Vec::new();
+    let Ok(mut file) = File::open(path) else {
+        return (sequence, false);
+    };
+    let mut sector = 16u64;
+    loop {
+        let Some((kind, id)) = descriptor_at(&mut file, sector) else {
+            return (sequence, false);
+        };
+        if sequence.len() >= 8192 {
+            return (sequence, true);
         }
-        if buf[6] != 1 {
-            continue;
-        }
-        if matches!(
-            &buf[1..6],
-            b"BEA01" | b"NSR02" | b"NSR03" | b"TEA01" | b"BOOT2" | b"CD001"
-                | b"CDW02"
-        ) {
-            ids.push(buf[1..6].try_into().unwrap());
-        }
+        sequence.push((sector, kind, id));
+        sector += 1;
+    }
+}
+
+fn recognition_ids(path: &Path) -> Vec<[u8; 5]> {
+    let (sequence, unjudged) = descriptor_sequence(path);
+    let mut ids: Vec<[u8; 5]> =
+        sequence.into_iter().map(|(_, _, id)| id).collect();
+    if unjudged {
+        // A recognition sequence past the scan bound
+        // may carry the claim the scan could not reach.
+        ids.push(*b"NSR03");
     }
     ids
 }
@@ -1260,6 +1294,7 @@ pub fn plain_archive(path: &Path, kind: Kind) -> bool {
                 && arj_parse_one(path).is_ok_and(|one| {
                     one.offset == 0
                         && one.end_marker
+                        && one.plain_ok
                         && !one.main_volume
                         && one
                             .entries
@@ -1275,9 +1310,84 @@ pub fn plain_archive(path: &Path, kind: Kind) -> bool {
             .is_ok_and(|(_, end, tiled)| tiled && end == file_len),
         Kind::Z => false,
         Kind::Iso | Kind::Udf => {
-            parse(path, kind).is_ok() && alternate_tree(path, kind).is_none()
+            alternate_tree(path, kind).is_none()
+                && image_parse_accounted(path, kind).is_ok_and(|image| {
+                    image.plain_ok
+                        && ranges_tile_file(path, &image.ranges, file_len)
+                })
         }
     }
+}
+
+/// True when every nonzero byte of the file sits in an
+/// accounted range: a descriptor, a directory, or an
+/// entry extent the reader carries. A nonzero sector
+/// no structure references (a second tree, a deleted
+/// entry, data in a gap or the system area) is content
+/// a rebuild would drop, however cleanly the listed
+/// tree parses. Zero ranges are alignment.
+fn ranges_tile_file(path: &Path, ranges: &[(u64, u64)], file_len: u64) -> bool {
+    let mut sorted: Vec<(u64, u64)> = ranges
+        .iter()
+        .filter(|(start, len)| *len > 0 && *start < file_len)
+        .map(|(start, len)| (*start, start.saturating_add(*len).min(file_len)))
+        .collect();
+    if ranges
+        .iter()
+        .any(|(start, len)| start.checked_add(*len).is_none_or(|end| end > file_len))
+    {
+        return false;
+    }
+    sorted.sort_unstable();
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut accounted_end = 0u64;
+    for (start, end) in sorted {
+        if start > accounted_end
+            && range_has_nonzero(&mut file, accounted_end, start)
+        {
+            return false;
+        }
+        accounted_end = accounted_end.max(end);
+    }
+    accounted_end >= file_len
+        || !range_has_nonzero(&mut file, accounted_end, file_len)
+}
+
+/// One parsed disk image with the byte ranges its
+/// structures and entries account for, and whether
+/// every structure is one the entry list carries
+/// whole (no deleted entry, extended attribute area,
+/// or unknown system-use content beside the entries).
+struct ImageParse {
+    entries: Vec<Parsed>,
+    ranges: Vec<(u64, u64)>,
+    plain_ok: bool,
+}
+
+fn image_parse_accounted(path: &Path, kind: Kind) -> io::Result<ImageParse> {
+    match kind {
+        Kind::Iso => iso_parse_accounted(path),
+        Kind::Udf => udf_parse_accounted(path),
+        _ => Err(bad("not a disk image")),
+    }
+}
+
+fn range_has_nonzero(file: &mut File, start: u64, end: u64) -> bool {
+    let mut at = start;
+    let mut buf = vec![0u8; 256 * 1024];
+    while at < end {
+        let want = ((end - at) as usize).min(buf.len());
+        if read_at(file, at, &mut buf[..want]).is_err() {
+            return true;
+        }
+        if buf[..want].iter().any(|b| *b != 0) {
+            return true;
+        }
+        at += want as u64;
+    }
+    false
 }
 
 /// True when a cabinet's structures tile the file with
@@ -1300,6 +1410,22 @@ fn cab_tiles(path: &Path, one: &CabOne) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
+    // Reserve areas hold no entry data: nonzero bytes
+    // there are content a rebuild drops. The header
+    // reserve sits behind the reserve-size fields, a
+    // folder reserve behind each folder entry, and a
+    // data reserve behind each block header.
+    if range_has_nonzero(&mut file, 40, 40 + one.header_reserve) {
+        return false;
+    }
+    for index in 0..one.folders.len() {
+        let at = one.folder_table_start
+            + index as u64 * (8 + one.folder_reserve as u64)
+            + 8;
+        if range_has_nonzero(&mut file, at, at + one.folder_reserve as u64) {
+            return false;
+        }
+    }
     let mut pos = one.file_table_end;
     let mut total_blocks: u64 = 0;
     let mut folder_spans: Vec<u64> = Vec::new();
@@ -1334,6 +1460,22 @@ fn cab_tiles(path: &Path, one: &CabOne) -> bool {
             if cb_uncomp > 32768 {
                 return false;
             }
+            // A block with no output carries no data, and
+            // a stored block is exactly its output: bytes
+            // past either claim are dropped by decoding.
+            if cb_uncomp == 0 && cb_data != 0 {
+                return false;
+            }
+            if folder.compression & 0x000f == 0 && cb_data != cb_uncomp {
+                return false;
+            }
+            if range_has_nonzero(
+                &mut file,
+                pos + 8,
+                pos + 8 + one.data_reserve as u64,
+            ) {
+                return false;
+            }
             span += cb_uncomp;
             pos += 8 + one.data_reserve as u64 + cb_data;
             if pos > one.declared_size {
@@ -1345,17 +1487,45 @@ fn cab_tiles(path: &Path, one: &CabOne) -> bool {
     if pos != one.declared_size {
         return false;
     }
+    // Every entry sits inside its folder's span, a
+    // directory entry carries no data, and the entries
+    // cover each folder span whole: a gap between
+    // entries is folder data no entry accounts for.
+    for (index, span) in folder_spans.iter().enumerate() {
+        let mut intervals: Vec<(u64, u64)> = Vec::new();
+        for entry in &one.entries {
+            if entry.i_folder as usize != index {
+                continue;
+            }
+            if entry.info.is_dir && entry.info.size != 0 {
+                return false;
+            }
+            let Some(end) = entry.offset.checked_add(entry.info.size) else {
+                return false;
+            };
+            if end > *span {
+                return false;
+            }
+            if entry.info.size > 0 {
+                intervals.push((entry.offset, end));
+            }
+        }
+        intervals.sort_unstable();
+        let mut covered = 0u64;
+        for (start, end) in intervals {
+            if start > covered {
+                return false;
+            }
+            covered = covered.max(end);
+        }
+        if covered != *span {
+            return false;
+        }
+    }
     one.entries.iter().all(|entry| {
         !entry.info.name.is_empty()
-            && match entry.i_folder {
-                0xFFFD | 0xFFFE | 0xFFFF => false,
-                i => folder_spans
-                    .get(i as usize)
-                    .is_some_and(|span| {
-                        entry.offset.checked_add(entry.info.size)
-                            .is_some_and(|end| end <= *span)
-                    }),
-            }
+            && !matches!(entry.i_folder, 0xFFFD | 0xFFFE | 0xFFFF)
+            && (entry.i_folder as usize) < folder_spans.len()
     })
 }
 
@@ -1367,15 +1537,17 @@ fn cab_tiles(path: &Path, one: &CabOne) -> bool {
 fn iso_archive_end(path: &Path) -> Option<u64> {
     let mut file = File::open(path).ok()?;
     let mut end: Option<u64> = None;
-    for sector in 16..64u64 {
+    let (sequence, unjudged) = descriptor_sequence(path);
+    if unjudged {
+        return None;
+    }
+    for (sector, kind, id) in sequence {
+        if &id != b"CD001" {
+            continue;
+        }
         let mut desc = [0u8; 2048];
-        if read_at(&mut file, sector * 2048, &mut desc).is_err() {
-            break;
-        }
-        if &desc[1..6] != b"CD001" || desc[6] != 1 {
-            break;
-        }
-        if matches!(desc[0], 1 | 2) {
+        read_at(&mut file, sector * 2048, &mut desc).ok()?;
+        if matches!(kind, 1 | 2) {
             let space_le = u32le(&desc[80..84]) as u64;
             let space_be =
                 u32::from_be_bytes(desc[84..88].try_into().ok()?) as u64;
@@ -1398,9 +1570,6 @@ fn iso_archive_end(path: &Path) -> Option<u64> {
                 Some(prev) if prev != candidate => return None,
                 _ => end = Some(candidate),
             }
-        }
-        if desc[0] == 255 {
-            break;
         }
     }
     end
@@ -1642,22 +1811,25 @@ pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
             // Joliet one), a boot record, or a partition
             // descriptor, exactly as a Joliet tree omits
             // the primary. The scan covers the whole
-            // descriptor area: a second descriptor run
-            // behind the terminator, or behind a sector
-            // that is not a CD001 descriptor, is still a
-            // tree the listing does not show. A duplicate
+            // contiguous descriptor sequence: a second
+            // descriptor run behind the terminator is
+            // still a tree the listing does not show. A duplicate
             // primary or Joliet descriptor is a second
             // tree of the same kind.
             let mut other: Option<&'static str> = None;
-            for sector in 16..64u64 {
+            let (sequence, unjudged) = descriptor_sequence(path);
+            if unjudged {
+                return Some("volume descriptor");
+            }
+            for (sector, kind, id) in sequence {
+                if &id != b"CD001" {
+                    continue;
+                }
                 let mut desc = [0u8; 2048];
                 if read_at(&mut file, sector * 2048, &mut desc).is_err() {
                     break;
                 }
-                if &desc[1..6] != b"CD001" || desc[6] != 1 {
-                    continue;
-                }
-                match desc[0] {
+                match kind {
                     0 => other = other.or(Some("boot")),
                     1 => {
                         if primary {
@@ -1745,6 +1917,13 @@ fn udf_alternate_sequence(path: &Path) -> Option<&'static str> {
         }
         out
     };
+    if u32le(&anchor[16..20]) > 1024 * 2048
+        || u32le(&anchor[24..28]) > 1024 * 2048
+    {
+        // A descriptor sequence past the scan bound
+        // may describe content the scan cannot reach.
+        return Some("second volume descriptor sequence");
+    }
     let main = sequence(
         &mut file,
         u32le(&anchor[16..20]),
@@ -2169,6 +2348,12 @@ struct CabOne {
     header_end: u64,
     file_table_end: u64,
     header_form_ok: bool,
+    /// Reserve area sizes and where the folder table
+    /// starts, so the tiling check can judge the
+    /// reserve bytes themselves.
+    header_reserve: u64,
+    folder_reserve: usize,
+    folder_table_start: u64,
 }
 
 fn cab_checksum(data: &[u8], mut seed: u32) -> u32 {
@@ -2216,10 +2401,11 @@ fn cab_parse_one(path: &Path) -> io::Result<CabOne> {
     let flags = u16le(&header[30..32]);
     let mut pos = 36u64;
     let (mut folder_reserve, mut data_reserve) = (0usize, 0usize);
+    let mut header_reserve = 0u64;
     if flags & 0x0004 != 0 {
         let mut reserve = [0u8; 4];
         read_at(&mut file, pos, &mut reserve)?;
-        let header_reserve = u16le(&reserve[0..2]) as u64;
+        header_reserve = u16le(&reserve[0..2]) as u64;
         folder_reserve = reserve[2] as usize;
         data_reserve = reserve[3] as usize;
         pos += 4 + header_reserve;
@@ -2234,6 +2420,7 @@ fn cab_parse_one(path: &Path) -> io::Result<CabOne> {
         next = Some(decode_name(&cab_read_cstring(&mut file, &mut pos)?));
         cab_read_cstring(&mut file, &mut pos)?; // next disk
     }
+    let folder_table_start = pos;
     let mut folders = Vec::new();
     for _ in 0..c_folders {
         let mut fh = [0u8; 8];
@@ -2302,6 +2489,9 @@ fn cab_parse_one(path: &Path) -> io::Result<CabOne> {
         header_end: pos,
         file_table_end: fpos,
         header_form_ok,
+        header_reserve,
+        folder_reserve,
+        folder_table_start,
     })
 }
 
@@ -3225,6 +3415,11 @@ struct ArjOne {
     /// that merely ran out of file is truncated, not
     /// a complete archive.
     end_marker: bool,
+    /// True when every header is one the entry list
+    /// carries whole: no comment or label header, no
+    /// extended header, no header comment, and no data
+    /// behind a directory or zero-size entry.
+    plain_ok: bool,
 }
 
 fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
@@ -3238,6 +3433,7 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
     let mut main_volume = false;
     let mut end = file_len;
     let mut end_marker = false;
+    let mut plain_ok = true;
     loop {
         let mut magic = [0u8; 4];
         if read_at(&mut file, pos, &mut magic).is_err() {
@@ -3322,13 +3518,53 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
         if first_hdr_size < 30 || first_hdr_size > basic_size {
             return Err(corrupt(Kind::Arj, "invalid first header size"));
         }
+        // Content the entry list does not carry: an
+        // extended header, a comment or label header, a
+        // comment after the header name, bytes after
+        // that comment, nonzero fields past the fixed
+        // header, unknown flag bits, and data behind a
+        // directory or zero-size entry. Listing still
+        // shows the entries; the archive is not plain.
+        if ext_count > 0
+            || basic[30..first_hdr_size].iter().any(|b| *b != 0)
+        {
+            plain_ok = false;
+        }
+        {
+            let name_area = &basic[first_hdr_size..];
+            match name_area.iter().position(|&b| b == 0) {
+                None => plain_ok = false,
+                Some(name_end) => {
+                    let comment = &name_area[name_end + 1..];
+                    match comment.iter().position(|&b| b == 0) {
+                        Some(comment_end)
+                            if comment_end == 0
+                                && comment[comment_end + 1..]
+                                    .iter()
+                                    .all(|b| *b == 0) => {}
+                        _ => plain_ok = false,
+                    }
+                }
+            }
+        }
         if is_main {
             main_volume = flags & 0x04 != 0;
+            if comp_size != 0 || orig_size != 0 || flags & !0x04 != 0 {
+                plain_ok = false;
+            }
         } else if file_type == 4 || file_type == 5 {
             // volume / chapter label: not a file entry
+            plain_ok = false;
         } else if file_type == 2 {
             // comment header: not a file entry
+            plain_ok = false;
         } else {
+            if flags & !0x0f != 0
+                || (orig_size == 0 && comp_size != 0)
+                || (method == 0 && comp_size != orig_size)
+            {
+                plain_ok = false;
+            }
             if entries.len() >= 1_000_000 {
                 return Err(corrupt(Kind::Arj, "too many entries"));
             }
@@ -3341,6 +3577,9 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
                 return Err(corrupt(Kind::Arj, "entry with an empty name"));
             }
             let is_dir = file_type == 3 || name.ends_with('/');
+            if is_dir && (comp_size != 0 || orig_size != 0) {
+                plain_ok = false;
+            }
             let mut info = LegacyEntry::file(name, orig_size);
             info.packed = Some(comp_size);
             info.is_dir = is_dir;
@@ -3377,7 +3616,7 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
         }
         pos = data_pos + comp_size;
     }
-    Ok(ArjOne { entries, main_volume, offset, end, end_marker })
+    Ok(ArjOne { entries, main_volume, offset, end, end_marker, plain_ok })
 }
 
 /// Volume file name for index `n` of a set whose first volume
@@ -3811,17 +4050,32 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
                     dos_to_unix(u16le(&head[17..19]), u16le(&head[15..17]))
                 };
                 mode = 0o100644;
+                if head[19] != 0 {
+                    internal_ok = false;
+                }
                 if level == 1 {
                     // Extended headers follow the basic header
                     // (rest..basic_total holds the OS id byte).
-                    let (ext, ext_name, ext_dir, ext_crc, ext_mtime, ext_mode) =
+                    let (ext, ext_name, ext_dir, ext_crc, ext_mtime, ext_mode, ext_ok) =
                         lzh_ext_headers(&mut file, pos + basic_total, file_len, None)?;
                     ext_total = ext;
+                    internal_ok &= ext_ok;
                     if let Some(n) = ext_name {
+                        // The basic name is a second name
+                        // claim beside the extended one.
+                        if name != n {
+                            internal_ok = false;
+                        }
                         name = n;
                     }
                     if let Some(d) = ext_dir {
                         name = format!("{}/{}", d.trim_end_matches('/'), name);
+                    }
+                    if crc16.is_some()
+                        && ext_crc.is_some()
+                        && crc16 != ext_crc
+                    {
+                        internal_ok = false;
                     }
                     if crc16.is_none() {
                         crc16 = ext_crc;
@@ -3855,11 +4109,18 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
                 mtime = u32le(&head[15..19]) as i64;
                 mode = 0o100644;
                 name = String::new();
+                if head[19] != 0 {
+                    internal_ok = false;
+                }
                 // Extended headers fill the rest of the header;
                 // the chain is bounded by the header size.
-                let (ext, ext_name, ext_dir, _c, ext_mtime, ext_mode) =
+                let (ext, ext_name, ext_dir, ext_crc, ext_mtime, ext_mode, ext_ok) =
                     lzh_ext_headers(&mut file, pos + 24, pos + total, Some(total - 24))?;
                 ext_total = ext;
+                internal_ok &= ext_ok;
+                if ext_crc.is_some() && ext_crc != crc16 {
+                    internal_ok = false;
+                }
                 if let Some(n) = ext_name {
                     name = n;
                 }
@@ -3910,6 +4171,13 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
             return Err(corrupt(Kind::Lzh, "stored entry size mismatch"));
         }
         let is_dir = &method == b"-lhd-" || name.ends_with('/');
+        // Data behind a directory or zero-size entry
+        // is not carried by the entry list.
+        if (is_dir && (orig_size != 0 || data_size != 0))
+            || (orig_size == 0 && data_size != 0)
+        {
+            internal_ok = false;
+        }
         let mut info = LegacyEntry::file(name, orig_size);
         info.packed = Some(data_size);
         info.is_dir = is_dir;
@@ -3932,16 +4200,29 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
 
 /// Parse an extended-header chain. Returns (total bytes consumed
 /// including the terminating zero size, filename, dirname, crc16,
-/// mtime, mode). `bounded` is the chain's byte budget (level 2).
+/// mtime, mode, accounted). `bounded` is the chain's byte budget
+/// (level 2). Accounted is false when a header carries content
+/// the entry does not: an unknown or duplicate type, or a known
+/// type longer than the field it names.
 #[allow(clippy::type_complexity)]
 fn lzh_ext_headers(
     file: &mut File,
     start: u64,
     limit: u64,
     bounded: Option<u64>,
-) -> io::Result<(u64, Option<String>, Option<String>, Option<u16>, Option<i64>, Option<u32>)> {
+) -> io::Result<(
+    u64,
+    Option<String>,
+    Option<String>,
+    Option<u16>,
+    Option<i64>,
+    Option<u32>,
+    bool,
+)> {
     let mut pos = start;
     let (mut name, mut dir, mut crc, mut mtime, mut mode) = (None, None, None, None, None);
+    let mut accounted = true;
+    let mut seen: Vec<u8> = Vec::new();
     let mut count = 0u32;
     loop {
         count += 1;
@@ -3965,20 +4246,50 @@ fn lzh_ext_headers(
         read_at(file, pos, &mut ext)?;
         pos += size - 2;
         let (etype, data) = (ext[0], &ext[1..]);
+        if seen.contains(&etype) {
+            accounted = false;
+        }
+        seen.push(etype);
         match etype {
-            0x01 => name = Some(decode_name(data)),
-            0x02 => dir = Some(decode_name(data).replace('\u{ff}', "/")),
+            0x01 => {
+                if data.is_empty() || data.contains(&0) {
+                    accounted = false;
+                }
+                name = Some(decode_name(data));
+            }
+            0x02 => {
+                if data.is_empty() || data.contains(&0) {
+                    accounted = false;
+                }
+                dir = Some(decode_name(data).replace('\u{ff}', "/"));
+            }
             0x00 => {
-                // Common header: optional CRC16 of the file data.
+                // Common header: CRC16 of the file data.
+                if data.len() != 2 {
+                    accounted = false;
+                }
                 if data.len() >= 2 {
                     crc = Some(u16le(&data[0..2]));
                 }
             }
-            0x50 if data.len() >= 2 => {
-                mode = Some(0o100000 | (u16le(&data[0..2]) as u32 & 0o7777));
+            0x50 => {
+                if data.len() != 2 {
+                    accounted = false;
+                }
+                if data.len() >= 2 {
+                    mode =
+                        Some(0o100000 | (u16le(&data[0..2]) as u32 & 0o7777));
+                }
             }
-            0x54 if data.len() >= 4 => mtime = Some(u32le(&data[0..4]) as i64),
-            _ => {}
+            0x54 => {
+                if data.len() != 4 {
+                    accounted = false;
+                }
+                if data.len() >= 4 {
+                    mtime = Some(u32le(&data[0..4]) as i64);
+                }
+            }
+            _ => accounted = false,
         }
         if let Some(budget) = bounded {
             if pos - start > budget {
@@ -3986,7 +4297,7 @@ fn lzh_ext_headers(
             }
         }
     }
-    Ok((pos - start, name, dir, crc, mtime, mode))
+    Ok((pos - start, name, dir, crc, mtime, mode, accounted))
 }
 
 fn lzh_copy(path: &Path, entry: &Parsed, out: &mut dyn Write) -> io::Result<u64> {
@@ -4777,7 +5088,7 @@ fn uue_parse_begin(line: &[u8]) -> Option<(u32, String, bool)> {
     let split = rest.iter().position(|b| matches!(b, b' ' | b'\t'))?;
     let (mode_bytes, name_bytes) = rest.split_at(split);
     if mode_bytes.is_empty()
-        || mode_bytes.len() > 4
+        || mode_bytes.len() > 6
         || !mode_bytes.iter().all(|b| (b'0'..=b'7').contains(b))
     {
         return None;
@@ -4946,11 +5257,30 @@ fn uue_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
             };
             if base64 {
                 if terminator == b"====" {
+                    if l != terminator {
+                        tiled = false;
+                    }
                     data_end = Some(inner_start);
                     break;
                 }
+                // A base64 section tiles only as encoder
+                // lines: whole groups of four characters,
+                // no blank lines, and no whitespace the
+                // decoder would skip over. Anything else
+                // decodes the same but carries bytes no
+                // entry accounts for.
+                if l.is_empty()
+                    || l.len() % 4 != 0
+                    || l.len() > 76
+                    || l.iter().any(|b| matches!(b, b' ' | b'\t'))
+                {
+                    tiled = false;
+                }
                 // Exact size is measured by decoding below.
             } else if terminator == b"end" {
+                if l != terminator {
+                    tiled = false;
+                }
                 data_end = Some(inner_start);
                 break;
             } else if !l.is_empty() {
@@ -4965,6 +5295,35 @@ fn uue_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
                 let count = uue_line_count(l)?;
                 if count == 0 {
                     zero_line = true;
+                    if l.len() > 1 {
+                        tiled = false;
+                    }
+                }
+                // Padding spaces past the characters the
+                // count needs, and nonzero bits in the
+                // part of the last group the count does
+                // not use, are bytes the decoded entry
+                // does not account for.
+                let needed = count.div_ceil(3) * 4;
+                if l.len() - 1 > needed {
+                    tiled = false;
+                }
+                if count % 3 != 0 && count > 0 {
+                    let value = |index: usize| -> u8 {
+                        l.get(1 + needed - 4 + index)
+                            .map(|c| (c - 32) & 63)
+                            .unwrap_or(0)
+                    };
+                    let unused = if count % 3 == 1 {
+                        value(1) & 0x0f != 0
+                            || value(2) != 0
+                            || value(3) != 0
+                    } else {
+                        value(2) & 0x03 != 0 || value(3) != 0
+                    };
+                    if unused {
+                        tiled = false;
+                    }
                 }
                 size += count as u64;
             } else {
@@ -5143,29 +5502,34 @@ struct IsoDir {
 }
 
 fn iso_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    Ok(iso_parse_accounted(path)?.entries)
+}
+
+fn iso_parse_accounted(path: &Path) -> io::Result<ImageParse> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut primary: Option<(u64, u64, u64)> = None; // block size, root extent, root size
+    let mut primary_desc: Option<[u8; 2048]> = None;
     let mut joliet: Option<(u64, u64, u64)> = None;
-    for sector in 16..64u64 {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut plain_ok = true;
+    let (sequence, unjudged) = descriptor_sequence(path);
+    if unjudged {
+        plain_ok = false;
+    }
+    for (sector, kind, id) in sequence {
+        if &id != b"CD001" {
+            break;
+        }
         let mut desc = [0u8; 2048];
         if read_at(&mut file, sector * 2048, &mut desc).is_err() {
             break;
-        }
-        if &desc[1..6] != b"CD001" {
-            break;
-        }
-        if desc[6] != 1 {
-            return Err(corrupt(
-                Kind::Iso,
-                "unsupported volume descriptor version",
-            ));
         }
         let block_size = u16le(&desc[128..130]) as u64;
         let root = &desc[156..156 + 34];
         let root_extent = u32le(&root[2..6]) as u64;
         let root_size = u32le(&root[10..14]) as u64;
-        match desc[0] {
+        match kind {
             1 => {
                 if primary.is_some() {
                     return Err(corrupt(
@@ -5173,7 +5537,9 @@ fn iso_parse(path: &Path) -> io::Result<Vec<Parsed>> {
                         "duplicate primary volume descriptor",
                     ));
                 }
-                primary = Some((block_size, root_extent, root_size))
+                primary = Some((block_size, root_extent, root_size));
+                primary_desc = Some(desc);
+                ranges.push((sector * 2048, 2048));
             }
             2 => {
                 // Joliet escape sequences %/@, %/C, %/E.
@@ -5188,7 +5554,15 @@ fn iso_parse(path: &Path) -> io::Result<Vec<Parsed>> {
                     joliet = Some((block_size, root_extent, root_size));
                 }
             }
-            255 => break,
+            255 => {
+                // The terminator closing the listed
+                // descriptor sequence is structure; a
+                // descriptor run past it is a second
+                // sequence the alternate check judges.
+                if primary.is_some() && ranges.len() == 1 {
+                    ranges.push((sector * 2048, 2048));
+                }
+            }
             _ => {}
         }
     }
@@ -5206,6 +5580,7 @@ fn iso_parse(path: &Path) -> io::Result<Vec<Parsed>> {
     }
     let mut entries = Vec::new();
     let mut visited: HashSet<u64> = HashSet::new();
+    let mut dir_ranges: Vec<(u64, u64)> = Vec::new();
     iso_walk(
         &mut file,
         file_len,
@@ -5215,11 +5590,127 @@ fn iso_parse(path: &Path) -> io::Result<Vec<Parsed>> {
         0,
         &mut visited,
         &mut entries,
+        &mut dir_ranges,
+        &mut plain_ok,
     )?;
     if entries.is_empty() {
         return Err(corrupt(Kind::Iso, "no entries found"));
     }
-    Ok(entries)
+    ranges.extend_from_slice(&dir_ranges);
+    for entry in &entries {
+        if let DataRef::Iso { extents } = &entry.data {
+            ranges.extend_from_slice(extents);
+        }
+    }
+    // Path tables beside the primary descriptor are
+    // structure only when their records tile the
+    // declared size and name directories the walk
+    // visited; a table pointing elsewhere accounts
+    // for nothing.
+    if let Some(desc) = primary_desc {
+        let table_size = u32le(&desc[132..136]) as u64;
+        let table_size_be =
+            u32::from_be_bytes(desc[136..140].try_into().unwrap()) as u64;
+        if table_size != table_size_be {
+            plain_ok = false;
+        }
+        let dir_starts: HashSet<u64> =
+            dir_ranges.iter().map(|(start, _)| *start).collect();
+        for (loc, big_endian) in [
+            (u32le(&desc[140..144]) as u64, false),
+            (u32le(&desc[144..148]) as u64, false),
+            (
+                u32::from_be_bytes(desc[148..152].try_into().unwrap())
+                    as u64,
+                true,
+            ),
+            (
+                u32::from_be_bytes(desc[152..156].try_into().unwrap())
+                    as u64,
+                true,
+            ),
+        ] {
+            if loc == 0 {
+                if table_size != 0 && loc == u32le(&desc[140..144]) as u64 {
+                    plain_ok = false;
+                }
+                continue;
+            }
+            if table_size == 0
+                || !iso_path_table_ok(
+                    &mut file,
+                    loc * block_size,
+                    table_size,
+                    block_size,
+                    big_endian,
+                    &dir_starts,
+                )
+            {
+                plain_ok = false;
+            } else {
+                ranges.push((loc * block_size, table_size));
+            }
+        }
+    }
+    Ok(ImageParse { entries, ranges, plain_ok })
+}
+
+/// A path table whose records tile its declared size
+/// exactly, each naming a visited directory extent
+/// with no extended attribute record beside it.
+fn iso_path_table_ok(
+    file: &mut File,
+    start: u64,
+    size: u64,
+    block_size: u64,
+    big_endian: bool,
+    dir_starts: &HashSet<u64>,
+) -> bool {
+    if size > 256 * 1024 * 1024 {
+        return false;
+    }
+    let mut data = vec![0u8; size as usize];
+    if read_at(file, start, &mut data).is_err() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut records = 0usize;
+    while pos < data.len() {
+        if pos + 8 > data.len() {
+            return false;
+        }
+        let name_len = data[pos] as usize;
+        let ext_attr_len = data[pos + 1];
+        let extent = if big_endian {
+            u32::from_be_bytes(data[pos + 2..pos + 6].try_into().unwrap())
+                as u64
+        } else {
+            u32le(&data[pos + 2..pos + 6]) as u64
+        };
+        let parent = if big_endian {
+            u16::from_be_bytes(data[pos + 6..pos + 8].try_into().unwrap())
+        } else {
+            u16le(&data[pos + 6..pos + 8])
+        };
+        let record_len = 8 + name_len + if name_len % 2 == 1 { 1 } else { 0 };
+        if name_len == 0
+            || ext_attr_len != 0
+            || parent == 0
+            || pos + record_len > data.len()
+            || !dir_starts.contains(&(extent * block_size))
+        {
+            return false;
+        }
+        if name_len % 2 == 1 && data[pos + 8 + name_len] != 0 {
+            return false;
+        }
+        pos += record_len;
+        records += 1;
+        if records > 1_000_000 {
+            return false;
+        }
+    }
+    pos == data.len() && records > 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5232,6 +5723,8 @@ fn iso_walk(
     depth: usize,
     visited: &mut HashSet<u64>,
     entries: &mut Vec<Parsed>,
+    ranges: &mut Vec<(u64, u64)>,
+    plain_ok: &mut bool,
 ) -> io::Result<()> {
     if depth > 64 {
         return Err(corrupt(Kind::Iso, "directory nesting too deep"));
@@ -5242,6 +5735,7 @@ fn iso_walk(
     if dir.size > 256 * 1024 * 1024 {
         return Err(corrupt(Kind::Iso, "directory record area too large"));
     }
+    ranges.push((dir.extent * block_size, dir.size));
     let mut data = vec![0u8; dir.size as usize];
     read_at(file, dir.extent * block_size, &mut data)
         .map_err(|_| corrupt(Kind::Iso, "directory extent past end of image"))?;
@@ -5289,6 +5783,12 @@ fn iso_walk(
                 "directory record endian halves disagree",
             ));
         }
+        // An extended attribute record before the data,
+        // a hidden entry, and an associated file are
+        // not carried by the entry list.
+        if rec[1] != 0 || rec[25] & 0x05 != 0 {
+            *plain_ok = false;
+        }
         let flags = rec[25];
         if flags & 0x60 != 0 {
             return Err(corrupt(
@@ -5331,8 +5831,14 @@ fn iso_walk(
         if !joliet {
             let su_start = 33 + name_len + if name_len % 2 == 0 { 1 } else { 0 };
             if su_start < rec.len() {
-                let (rr_name, rr_mode, rr_link) =
-                    iso_rock_ridge(file, block_size, &rec[su_start..], 0)?;
+                let (rr_name, rr_mode, rr_link) = iso_rock_ridge(
+                    file,
+                    block_size,
+                    &rec[su_start..],
+                    0,
+                    ranges,
+                    plain_ok,
+                )?;
                 if let Some(n) = rr_name {
                     if !n.is_empty() {
                         name = n;
@@ -5409,7 +5915,18 @@ fn iso_walk(
         ));
     }
     for sub in subdirs {
-        iso_walk(file, file_len, block_size, joliet, sub, depth + 1, visited, entries)?;
+        iso_walk(
+            file,
+            file_len,
+            block_size,
+            joliet,
+            sub,
+            depth + 1,
+            visited,
+            entries,
+            ranges,
+            plain_ok,
+        )?;
     }
     Ok(())
 }
@@ -5493,6 +6010,8 @@ fn iso_rock_ridge(
     block_size: u64,
     area: &[u8],
     depth: usize,
+    ranges: &mut Vec<(u64, u64)>,
+    plain_ok: &mut bool,
 ) -> io::Result<(Option<String>, Option<u32>, Option<String>)> {
     let (mut name, mut mode, mut link) = (None::<String>, None, None);
     let mut pos = 0usize;
@@ -5500,12 +6019,19 @@ fn iso_rock_ridge(
         let sig = &area[pos..pos + 2];
         let len = area[pos + 2] as usize;
         if len < 4 || pos + len > area.len() {
+            if area[pos..].iter().any(|b| *b != 0) {
+                *plain_ok = false;
+            }
+            pos = area.len();
             break;
         }
         let entry = &area[pos..pos + len];
         match sig {
             b"NM" if len >= 5 => {
                 let flags = entry[4];
+                if flags & 0x0e != 0 {
+                    *plain_ok = false;
+                }
                 if flags & 0x06 == 0 {
                     let part = decode_name(&entry[5..]);
                     match &mut name {
@@ -5516,6 +6042,15 @@ fn iso_rock_ridge(
             }
             b"PX" if len >= 12 => {
                 mode = Some(u32le(&entry[4..8]));
+                // Link count, owner, and group beside
+                // the mode are not carried.
+                if len >= 44
+                    && (u32le(&entry[12..16]) > 1
+                        || u32le(&entry[20..24]) != 0
+                        || u32le(&entry[28..32]) != 0)
+                {
+                    *plain_ok = false;
+                }
             }
             b"SL" if len >= 5 => {
                 let mut target = String::new();
@@ -5550,15 +6085,28 @@ fn iso_rock_ridge(
                     link = Some(target);
                 }
             }
-            b"CE" if len >= 28 && depth < 8 => {
+            b"CE" if len >= 28 => {
                 let block = u32le(&entry[4..8]) as u64;
                 let offset = u32le(&entry[12..16]) as u64;
                 let length = u32le(&entry[20..24]) as u64;
-                if length <= 1024 * 1024 {
+                ranges.push((block * block_size + offset, length));
+                if depth >= 8 || length > 1024 * 1024 {
+                    *plain_ok = false;
+                } else {
                     let mut cont = vec![0u8; length as usize];
-                    if read_at(file, block * block_size + offset, &mut cont).is_ok() {
-                        let (n, m, l) =
-                            iso_rock_ridge(file, block_size, &cont, depth + 1)?;
+                    if read_at(file, block * block_size + offset, &mut cont)
+                        .is_err()
+                    {
+                        *plain_ok = false;
+                    } else {
+                        let (n, m, l) = iso_rock_ridge(
+                            file,
+                            block_size,
+                            &cont,
+                            depth + 1,
+                            ranges,
+                            plain_ok,
+                        )?;
                         if name.is_none() {
                             name = n;
                         } else if let Some(extra) = n {
@@ -5573,10 +6121,25 @@ fn iso_rock_ridge(
                     }
                 }
             }
-            b"ST" => break,
-            _ => {}
+            b"ST" => {
+                if area[pos + len..].iter().any(|b| *b != 0) {
+                    *plain_ok = false;
+                }
+                pos = area.len();
+                break;
+            }
+            // Signature and protocol entries carry no
+            // entry content. Any other system-use entry
+            // (timestamps, device numbers, relocated
+            // directories, sparse data) is content the
+            // entry list does not carry.
+            b"SP" | b"ER" | b"RR" => {}
+            _ => *plain_ok = false,
         }
         pos += len;
+    }
+    if pos < area.len() && area[pos..].iter().any(|b| *b != 0) {
+        *plain_ok = false;
     }
     Ok((name, mode, link))
 }
@@ -5668,6 +6231,10 @@ struct UdfEntry {
     mode: u32,
     extents: Vec<(u64, u64)>,
     inline: Option<Vec<u8>>,
+    /// Byte ranges this entry's descriptor block and
+    /// recorded data account for.
+    accounted: Vec<(u64, u64)>,
+    plain_ok: bool,
 }
 
 /// Parse one file entry at (part_ref, block), resolving its
@@ -5728,6 +6295,16 @@ fn udf_file_entry(
         }
         kind_bits | if perm == 0 { 0o644 } else { perm }
     };
+    // Extended attributes, an owner or group, a link
+    // count past one, and nonzero bytes past the
+    // allocation descriptors are content the entry
+    // list does not carry.
+    let mut plain_ok = ea_len == 0
+        && u32le(&data[36..40]) == 0
+        && u32le(&data[40..44]) == 0
+        && u16le(&data[48..50]) <= 1
+        && data[ad_start + ad_len..].iter().all(|b| *b == 0);
+    let fe_offset = udf.byte_offset(part_ref, block)?;
     let mut entry = UdfEntry {
         file_type,
         size,
@@ -5735,6 +6312,8 @@ fn udf_file_entry(
         mode,
         extents: Vec::new(),
         inline: None,
+        accounted: vec![(fe_offset, udf.block_size)],
+        plain_ok: true,
     };
     if ad_type == 3 {
         // Inline data in the allocation descriptor area.
@@ -5744,7 +6323,11 @@ fn udf_file_entry(
                 "inline data past end of file entry",
             ));
         }
+        if ads[size as usize..].iter().any(|b| *b != 0) {
+            plain_ok = false;
+        }
         entry.inline = Some(ads[..size as usize].to_vec());
+        entry.plain_ok = plain_ok;
         return Ok(entry);
     }
     let ad_size = match ad_type {
@@ -5780,12 +6363,16 @@ fn udf_file_entry(
             // Next extent holds more allocation descriptors.
             let next = udf_file_entry(udf, file, extent_part, extent_block, depth + 1)?;
             entry.extents.extend(next.extents);
+            entry.accounted.extend(next.accounted);
+            plain_ok &= next.plain_ok;
+            remaining = 0;
             break;
         }
         let take = len.min(remaining);
         if kind == 0 {
             let off = udf.byte_offset(extent_part, extent_block)?;
             entry.extents.push((off, take));
+            entry.accounted.push((off, take));
         } else {
             // Allocated-but-not-recorded / not allocated: zeros.
             entry.extents.push((u64::MAX, take));
@@ -5802,6 +6389,10 @@ fn udf_file_entry(
             "allocation descriptors do not cover the file size",
         ));
     }
+    if ads[pos..].iter().any(|b| *b != 0) {
+        plain_ok = false;
+    }
+    entry.plain_ok = plain_ok;
     Ok(entry)
 }
 
@@ -5832,6 +6423,10 @@ fn udf_read_entry_data(
 }
 
 fn udf_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    Ok(udf_parse_accounted(path)?.entries)
+}
+
+fn udf_parse_accounted(path: &Path) -> io::Result<ImageParse> {
     // The extension alone does not make an image UDF: the
     // recognition sequence must be present and well formed,
     // whichever route selected this reader.
@@ -5843,19 +6438,77 @@ fn udf_parse(path: &Path) -> io::Result<Vec<Parsed>> {
     }
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    // Anchor volume descriptor pointer at sector 256 (also
-    // allowed at 512 / last sector; 256 is the norm).
-    let mut anchor = vec![0u8; 2048];
-    let mut vds: Option<(u32, u32)> = None;
-    for sector in [256u64, 512] {
-        if read_at(&mut file, sector * 2048, &mut anchor).is_ok() && udf_tag(&anchor) == 2 {
-            vds = Some((u32le(&anchor[16..20]), u32le(&anchor[20..24])));
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut plain_ok = true;
+    // Recognition sequence sectors are structure.
+    let (sequence, unjudged) = descriptor_sequence(path);
+    if unjudged {
+        plain_ok = false;
+    }
+    for (sector, _, id) in sequence {
+        if matches!(&id, b"BEA01" | b"NSR02" | b"NSR03" | b"TEA01") {
+            ranges.push((sector * 2048, 2048));
+            if &id == b"TEA01" {
+                break;
+            }
+        } else {
             break;
         }
     }
-    let (vds_len, vds_loc) = vds.ok_or_else(|| {
+    // Anchor volume descriptor pointer at sector 256 (also
+    // allowed at 512 / last sector; 256 is the norm).
+    // Every anchor copy with a valid tag checksum is
+    // structure, not only the one read here.
+    let mut anchor = vec![0u8; 2048];
+    let mut vds: Option<(u32, u32, u32, u32)> = None;
+    let last_sector = file_len / 2048;
+    let mut anchor_sectors = vec![256u64, 512];
+    if last_sector > 0 {
+        anchor_sectors.push(last_sector - 1);
+    }
+    if last_sector > 256 {
+        anchor_sectors.push(last_sector - 257);
+    }
+    anchor_sectors.sort_unstable();
+    anchor_sectors.dedup();
+    for sector in anchor_sectors {
+        let mut copy = vec![0u8; 2048];
+        if read_at(&mut file, sector * 2048, &mut copy).is_ok()
+            && udf_tag(&copy) == 2
+            && (sector == 256
+                || sector == 512
+                || copy[4]
+                    == copy[..16]
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != 4)
+                        .fold(0u8, |sum, (_, b)| sum.wrapping_add(*b)))
+        {
+            ranges.push((sector * 2048, 2048));
+            if (sector == 256 || sector == 512) && vds.is_none() {
+                anchor = copy;
+                vds = Some((
+                    u32le(&anchor[16..20]),
+                    u32le(&anchor[20..24]),
+                    u32le(&anchor[24..28]),
+                    u32le(&anchor[28..32]),
+                ));
+            }
+        }
+    }
+    let (vds_len, vds_loc, reserve_len, reserve_loc) = vds.ok_or_else(|| {
         corrupt(Kind::Udf, "no anchor volume descriptor pointer (not a UDF image?)")
     })?;
+    // Main and reserve descriptor sequences are
+    // structure at their declared extents.
+    for (len, loc) in [(vds_len, vds_loc), (reserve_len, reserve_loc)] {
+        if len > 0 {
+            if len as u64 > 1024 * 2048 {
+                plain_ok = false;
+            }
+            ranges.push((loc as u64 * 2048, len as u64));
+        }
+    }
     let mut physical: Vec<(u16, u64, u64)> = Vec::new(); // number, start block, blocks
     let mut block_size = 2048u64;
     let mut partition_maps: Vec<Vec<u8>> = Vec::new();
@@ -5876,6 +6529,12 @@ fn udf_parse(path: &Path) -> io::Result<Vec<Parsed>> {
             6 => {
                 // Logical volume descriptor.
                 block_size = u32le(&desc[212..216]) as u64;
+                // Integrity sequence extent beside it.
+                let integrity_len = u32le(&desc[432..436]) as u64;
+                let integrity_loc = u32le(&desc[436..440]) as u64;
+                if integrity_len > 0 {
+                    ranges.push((integrity_loc * 2048, integrity_len));
+                }
                 let map_count = u32le(&desc[268..272]) as usize;
                 let map_len = u32le(&desc[272..276]) as usize;
                 let mut pos = 440usize;
@@ -5959,6 +6618,14 @@ fn udf_parse(path: &Path) -> io::Result<Vec<Parsed>> {
         let metadata = udf_file_entry(&udf, &mut file, idx as u16, metadata_location, 0);
         udf.partitions[idx] = saved;
         let metadata = metadata?;
+        // The metadata file entry block is structure;
+        // its data blocks are accounted one by one as
+        // entries reference them, so an unreferenced
+        // metadata block is not silently carried.
+        if let Some(fe_range) = metadata.accounted.first() {
+            ranges.push(*fe_range);
+        }
+        plain_ok &= metadata.plain_ok;
         let mut extents = Vec::new();
         let mut first_block = 0u64;
         for &(off, len) in &metadata.extents {
@@ -5985,6 +6652,9 @@ fn udf_parse(path: &Path) -> io::Result<Vec<Parsed>> {
             };
             if udf_tag(&data) == 256 {
                 let (_, root_block, root_part) = udf_long_ad(&data[400..416]);
+                if let Ok(off) = udf.byte_offset(part_ref as u16, block) {
+                    ranges.push((off, udf.block_size));
+                }
                 root = Some((root_part, root_block));
                 break 'scan;
             }
@@ -6004,11 +6674,13 @@ fn udf_parse(path: &Path) -> io::Result<Vec<Parsed>> {
         0,
         &mut visited,
         &mut entries,
+        &mut ranges,
+        &mut plain_ok,
     )?;
     if entries.is_empty() {
         return Err(corrupt(Kind::Udf, "no entries found"));
     }
-    Ok(entries)
+    Ok(ImageParse { entries, ranges, plain_ok })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6022,6 +6694,8 @@ fn udf_walk(
     depth: usize,
     visited: &mut HashSet<(u16, u32)>,
     entries: &mut Vec<Parsed>,
+    ranges: &mut Vec<(u64, u64)>,
+    plain_ok: &mut bool,
 ) -> io::Result<()> {
     if depth > 64 {
         return Err(corrupt(Kind::Udf, "directory nesting too deep"));
@@ -6033,6 +6707,8 @@ fn udf_walk(
     if dir.file_type != 4 {
         return Err(corrupt(Kind::Udf, "root/directory ICB is not a directory"));
     }
+    ranges.extend_from_slice(&dir.accounted);
+    *plain_ok &= dir.plain_ok;
     let data = udf_read_entry_data(file, &dir, 256 * 1024 * 1024)?;
     let mut pos = 0usize;
     let mut subdirs: Vec<(u16, u32, String)> = Vec::new();
@@ -6061,11 +6737,25 @@ fn udf_walk(
         }
         let raw_name = &fid[name_start..name_start + name_len];
         let record_len = (name_start + name_len + 3) & !3;
+        // Implementation-use bytes, nonzero record
+        // padding, and a hidden entry are not carried
+        // by the entry list.
+        if impl_len > 0
+            || characteristics & 0x01 != 0
+            || fid[name_start + name_len..record_len.min(fid.len())]
+                .iter()
+                .any(|b| *b != 0)
+        {
+            *plain_ok = false;
+        }
         pos += record_len;
         if characteristics & 0x08 != 0 {
             continue; // parent entry
         }
         if characteristics & 0x04 != 0 {
+            // A deleted entry still names a file entry
+            // and data a rewrite would drop.
+            *plain_ok = false;
             continue; // deleted
         }
         let name = udf_decode_name(raw_name);
@@ -6078,6 +6768,8 @@ fn udf_walk(
             format!("{dir_path}/{name}")
         };
         let entry = udf_file_entry(udf, file, icb_part, icb_block, 0)?;
+        ranges.extend_from_slice(&entry.accounted);
+        *plain_ok &= entry.plain_ok;
         let is_dir = entry.file_type == 4;
         let mut info = LegacyEntry::file(full.clone(), if is_dir { 0 } else { entry.size });
         info.is_dir = is_dir;
@@ -6106,8 +6798,23 @@ fn udf_walk(
             subdirs.push((icb_part, icb_block, full));
         }
     }
+    if data[pos.min(data.len())..].iter().any(|b| *b != 0) {
+        *plain_ok = false;
+    }
     for (part, blk, path) in subdirs {
-        udf_walk(udf, file, file_len, part, blk, &path, depth + 1, visited, entries)?;
+        udf_walk(
+            udf,
+            file,
+            file_len,
+            part,
+            blk,
+            &path,
+            depth + 1,
+            visited,
+            entries,
+            ranges,
+            plain_ok,
+        )?;
     }
     Ok(())
 }
@@ -8922,5 +9629,433 @@ mod tests {
         ]);
         let path = temp_file("endian.iso", &image);
         assert!(list(&path, Kind::Iso).is_err());
+    }
+
+    #[test]
+    fn legacy_tiling_unaccounted_ranges_are_not_plain() {
+        // CAB reserve areas are bytes no entry accounts
+        // for: nonzero header, folder, or data reserve
+        // content is not plain, however cleanly the
+        // cabinet lists. A folder span no entry covers,
+        // a directory entry carrying data, and a stored
+        // block longer than its uncompressed size are
+        // the same dropped range in other shapes.
+        let cab_with_reserve = |header_reserve: &[u8],
+                                folder_reserve: &[u8],
+                                data_reserve: &[u8]|
+         -> Vec<u8> {
+            let payload = b"cab payload";
+            let coff_files = 36
+                + 4
+                + header_reserve.len()
+                + 8
+                + folder_reserve.len();
+            let mut file_table = Vec::new();
+            file_table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            file_table.extend_from_slice(&0u32.to_le_bytes());
+            file_table.extend_from_slice(&0u16.to_le_bytes());
+            file_table.extend_from_slice(&0x5821u16.to_le_bytes());
+            file_table.extend_from_slice(&0x4a21u16.to_le_bytes());
+            file_table.extend_from_slice(&0x20u16.to_le_bytes());
+            file_table.extend_from_slice(b"a.txt\0");
+            let data_start = coff_files + file_table.len();
+            let mut block = Vec::new();
+            let mut covered = Vec::new();
+            covered.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            covered.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            covered.extend_from_slice(data_reserve);
+            covered.extend_from_slice(payload);
+            block.extend_from_slice(&cab_checksum(&covered, 0).to_le_bytes());
+            block.extend_from_slice(&covered);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"MSCF");
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(coff_files as u32).to_le_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.push(3);
+            out.push(1);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x0004u16.to_le_bytes());
+            out.extend_from_slice(&0x1234u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(header_reserve.len() as u16).to_le_bytes());
+            out.push(folder_reserve.len() as u8);
+            out.push(data_reserve.len() as u8);
+            out.extend_from_slice(header_reserve);
+            out.extend_from_slice(&(data_start as u32).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(folder_reserve);
+            out.extend_from_slice(&file_table);
+            out.extend_from_slice(&block);
+            let total = out.len() as u32;
+            out[8..12].copy_from_slice(&total.to_le_bytes());
+            out
+        };
+        for (label, cab) in [
+            ("zero reserve", cab_with_reserve(&[0; 4], &[0; 2], &[0; 3])),
+            ("header reserve", cab_with_reserve(b"JUNK", &[], &[])),
+            ("folder reserve", cab_with_reserve(&[], b"JK", &[])),
+            ("data reserve", cab_with_reserve(&[], &[], b"JNK")),
+        ] {
+            let path = temp_file("reserve.cab", &cab);
+            assert_eq!(list(&path, Kind::Cab).unwrap().len(), 1, "{label}");
+            assert_eq!(
+                plain_archive(&path, Kind::Cab),
+                label == "zero reserve",
+                "{label}"
+            );
+        }
+        let gap = build_cab(
+            &[(0, vec![cab_block(b"cab payload", 11)])],
+            &[("a.txt", 6, 0, 5)],
+        );
+        let path = temp_file("folder-gap.cab", &gap);
+        assert!(!plain_archive(&path, Kind::Cab), "folder gap");
+        let dir_data = build_cab(
+            &[(0, vec![cab_block(b"cab payload", 11)])],
+            &[("sub/", 11, 0, 0)],
+        );
+        let path = temp_file("dir-data.cab", &dir_data);
+        assert!(!plain_archive(&path, Kind::Cab), "directory data");
+        let stored_extra = build_cab(
+            &[(0, vec![cab_block(b"cab payloadJUNK", 11)])],
+            &[("a.txt", 11, 0, 0)],
+        );
+        let path = temp_file("stored-extra.cab", &stored_extra);
+        assert!(!plain_archive(&path, Kind::Cab), "stored extra");
+
+        // ARJ comment and label headers, extended
+        // headers, header comments, and directory or
+        // empty-entry data are content the entry list
+        // does not carry.
+        let data = b"arj payload";
+        let plain_arj = |extra: Vec<u8>| -> Vec<u8> {
+            let mut arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+            arj.extend_from_slice(&extra);
+            arj.extend_from_slice(&arj_header(
+                "a.txt",
+                0,
+                0,
+                0,
+                data.len() as u32,
+                data.len() as u32,
+                crc32(data),
+            ));
+            arj.extend_from_slice(data);
+            arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            arj
+        };
+        let path = temp_file("plain.arj", &plain_arj(Vec::new()));
+        assert!(plain_archive(&path, Kind::Arj), "plain arj");
+        for (label, extra) in [
+            ("comment header", arj_header("note", 0, 2, 0, 4, 4, 0)),
+            ("volume label", arj_header("label", 0, 4, 0, 4, 4, 0)),
+            ("chapter label", arj_header("label", 0, 5, 0, 4, 4, 0)),
+        ] {
+            let mut extra = extra;
+            extra.extend_from_slice(b"JUNK");
+            let path = temp_file("extra.arj", &plain_arj(extra));
+            assert_eq!(list(&path, Kind::Arj).unwrap().len(), 1, "{label}");
+            assert!(!plain_archive(&path, Kind::Arj), "{label}");
+        }
+        let mut ext_entry = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+        ext_entry.extend_from_slice(&arj_header_full(
+            "a.txt",
+            0,
+            0,
+            0,
+            data.len() as u32,
+            data.len() as u32,
+            crc32(data),
+            0,
+            0,
+            b"extension payload",
+        ));
+        ext_entry.extend_from_slice(data);
+        ext_entry.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let path = temp_file("ext.arj", &ext_entry);
+        assert_eq!(list(&path, Kind::Arj).unwrap().len(), 1);
+        assert!(!plain_archive(&path, Kind::Arj), "extended header");
+        // A comment after the entry name, a comment on
+        // the main header, directory data, and data
+        // behind a zero-size entry.
+        let commented = |main: bool| -> Vec<u8> {
+            let mut basic = vec![0u8; 30];
+            basic[0] = 30;
+            basic[6] = if main { 2 } else { 0 };
+            if !main {
+                basic[12..16]
+                    .copy_from_slice(&(data.len() as u32).to_le_bytes());
+                basic[16..20]
+                    .copy_from_slice(&(data.len() as u32).to_le_bytes());
+                basic[20..24].copy_from_slice(&crc32(data).to_le_bytes());
+            }
+            basic.extend_from_slice(b"a.txt\0comment payload\0");
+            let mut out = vec![0x60, 0xea];
+            out.extend_from_slice(&(basic.len() as u16).to_le_bytes());
+            out.extend_from_slice(&basic);
+            out.extend_from_slice(&crc32(&basic).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            if main {
+                out.extend_from_slice(&arj_header(
+                    "a.txt",
+                    0,
+                    0,
+                    0,
+                    data.len() as u32,
+                    data.len() as u32,
+                    crc32(data),
+                ));
+            }
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0x60, 0xea, 0, 0]);
+            out
+        };
+        for (label, arj) in [
+            ("entry comment", commented(false)),
+            ("main comment", commented(true)),
+        ] {
+            let path = temp_file("comment.arj", &arj);
+            assert_eq!(list(&path, Kind::Arj).unwrap().len(), 1, "{label}");
+            assert!(!plain_archive(&path, Kind::Arj), "{label}");
+        }
+        let mut dir_arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+        dir_arj.extend_from_slice(&arj_header(
+            "sub/",
+            0,
+            3,
+            0,
+            data.len() as u32,
+            data.len() as u32,
+            crc32(data),
+        ));
+        dir_arj.extend_from_slice(data);
+        dir_arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let path = temp_file("dir.arj", &dir_arj);
+        assert!(!plain_archive(&path, Kind::Arj), "directory data");
+        let mut empty_arj = arj_header("test.arj", 0, 2, 0, 0, 0, 0);
+        empty_arj.extend_from_slice(&arj_header("a.txt", 0, 0, 0, 4, 0, 0));
+        empty_arj.extend_from_slice(b"JUNK");
+        empty_arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let path = temp_file("empty-data.arj", &empty_arj);
+        assert!(!plain_archive(&path, Kind::Arj), "empty entry data");
+
+        // LZH extended headers the reader does not
+        // carry, duplicate or over-long known headers,
+        // and directory or empty-entry data.
+        let lzh_level1 = |exts: &[(u8, &[u8])], method: &[u8; 5], orig: u32| -> Vec<u8> {
+            let mut ext = Vec::new();
+            for (etype, payload) in exts {
+                ext.extend_from_slice(&((payload.len() + 3) as u16).to_le_bytes());
+                ext.push(*etype);
+                ext.extend_from_slice(payload);
+            }
+            ext.extend_from_slice(&0u16.to_le_bytes());
+            let name = "a.txt";
+            let basic_total = 22 + name.len() + 2 + 1;
+            let mut out = vec![0u8; basic_total];
+            out[0] = (basic_total - 2) as u8;
+            out[2..7].copy_from_slice(method);
+            out[7..11]
+                .copy_from_slice(&((data.len() + ext.len()) as u32).to_le_bytes());
+            out[11..15].copy_from_slice(&orig.to_le_bytes());
+            out[15..19].copy_from_slice(&1_700_000_000u32.to_le_bytes());
+            out[20] = 1;
+            out[21] = name.len() as u8;
+            out[22..22 + name.len()].copy_from_slice(name.as_bytes());
+            out[22 + name.len()..24 + name.len()]
+                .copy_from_slice(&crc16_lha_update(0, data).to_le_bytes());
+            out[24 + name.len()] = b'U';
+            out[1] = out[2..].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            out.extend_from_slice(&ext);
+            out.extend_from_slice(data);
+            out.push(0);
+            out
+        };
+        for (label, lzh, plain) in [
+            (
+                "known ext",
+                lzh_level1(&[(0x01, b"a.txt")], b"-lh0-", data.len() as u32),
+                true,
+            ),
+            (
+                "unknown ext",
+                lzh_level1(
+                    &[(0x01, b"a.txt"), (0x03, b"comment payload")],
+                    b"-lh0-",
+                    data.len() as u32,
+                ),
+                false,
+            ),
+            (
+                "duplicate ext",
+                lzh_level1(
+                    &[(0x01, b"first.txt"), (0x01, b"a.txt")],
+                    b"-lh0-",
+                    data.len() as u32,
+                ),
+                false,
+            ),
+            (
+                "over-long ext",
+                lzh_level1(
+                    &[(0x01, b"a.txt"), (0x54, b"\x00\x00\x00\x00JUNK")],
+                    b"-lh0-",
+                    data.len() as u32,
+                ),
+                false,
+            ),
+            (
+                "directory data",
+                lzh_level1(&[(0x01, b"sub/")], b"-lhd-", data.len() as u32),
+                false,
+            ),
+            (
+                "empty entry data",
+                lzh_level1(&[(0x01, b"a.txt")], b"-lh5-", 0),
+                false,
+            ),
+        ] {
+            let path = temp_file("ext.lzh", &lzh);
+            assert_eq!(list(&path, Kind::Lzh).unwrap().len(), 1, "{label}");
+            assert_eq!(plain_archive(&path, Kind::Lzh), plain, "{label}");
+        }
+
+        // UUE tiling: whitespace, blank lines, and
+        // ragged lines inside a base64 section, and
+        // unused-bit or padding-space payload in a
+        // plain section, decode but do not tile.
+        for (label, text, plain) in [
+            (
+                "base64 plain",
+                "begin-base64 644 a.txt\nQ2F0\n====\n",
+                true,
+            ),
+            (
+                "base64 blank",
+                "begin-base64 644 a.txt\nQ2F0\n\n====\n",
+                false,
+            ),
+            (
+                "base64 spaces",
+                "begin-base64 644 a.txt\nQ2 F0\n====\n",
+                false,
+            ),
+            (
+                "base64 ragged",
+                "begin-base64 644 a.txt\nQ2\nF0\n====\n",
+                false,
+            ),
+            (
+                "base64 trailing",
+                "begin-base64 644 a.txt\nQ2F0  \n====\n",
+                false,
+            ),
+            ("plain plain", "begin 644 a.txt\n#0V%T\n`\nend\n", true),
+            (
+                "plain extra spaces",
+                "begin 644 a.txt\n#0V%T   \n`\nend\n",
+                false,
+            ),
+            // One byte in the line: the low bits of the
+            // second encoded character and the last two
+            // characters carry no data.
+            (
+                "plain unused bits",
+                "begin 644 a.txt\n!0V%T\n`\nend\n",
+                false,
+            ),
+        ] {
+            let path = temp_file("tile.uue", text.as_bytes());
+            assert_eq!(list(&path, Kind::Uue).unwrap().len(), 1, "{label}");
+            assert_eq!(plain_archive(&path, Kind::Uue), plain, "{label}");
+        }
+
+        // ISO and UDF images: a nonzero sector no
+        // descriptor, directory, or entry references
+        // is content a rebuild drops, including a
+        // second descriptor tree past the old scan
+        // area or behind a run of terminators.
+        let root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+            iso_record(b"A.TXT;1", 21, 5, 0, &[]),
+        ]);
+        let iso_with = |extra: &[(usize, Vec<u8>)], space: u32| -> Vec<u8> {
+            let mut desc = iso_descriptor(1, 20, false);
+            desc[80..84].copy_from_slice(&space.to_le_bytes());
+            desc[84..88].copy_from_slice(&space.to_be_bytes());
+            let mut sectors = vec![
+                (16, desc),
+                (17, iso_descriptor(255, 0, false)),
+                (20, root.clone()),
+                (21, b"hello".to_vec()),
+            ];
+            sectors.extend_from_slice(extra);
+            let mut image = iso_image(&sectors);
+            image.resize(space as usize * 2048, 0);
+            image
+        };
+        let path = temp_file("plain.iso", &iso_with(&[], 22));
+        assert!(plain_archive(&path, Kind::Iso), "plain iso");
+        let path = temp_file(
+            "gap-sector.iso",
+            &iso_with(&[(19, b"UNREFERENCED".to_vec())], 22),
+        );
+        assert_eq!(list(&path, Kind::Iso).unwrap().len(), 1);
+        assert!(!plain_archive(&path, Kind::Iso), "gap sector");
+        let path = temp_file(
+            "system-area.iso",
+            &iso_with(&[(0, b"BOOT".to_vec())], 22),
+        );
+        assert!(!plain_archive(&path, Kind::Iso), "system area");
+        let mut joliet = iso_descriptor(2, 20, true);
+        joliet[80..84].copy_from_slice(&66u32.to_le_bytes());
+        joliet[84..88].copy_from_slice(&66u32.to_be_bytes());
+        let path = temp_file("far-tree.iso", &iso_with(&[(64, joliet)], 66));
+        assert_eq!(list(&path, Kind::Iso).unwrap().len(), 1);
+        assert!(!plain_archive(&path, Kind::Iso), "far second tree");
+        // A descriptor sequence that runs past sector
+        // 64 behind terminators still names its tree.
+        let mut sectors: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut desc = iso_descriptor(1, 80, false);
+        desc[80..84].copy_from_slice(&82u32.to_le_bytes());
+        desc[84..88].copy_from_slice(&82u32.to_be_bytes());
+        sectors.push((16, desc));
+        for sector in 17..64 {
+            sectors.push((sector, iso_descriptor(255, 0, false)));
+        }
+        let mut joliet = iso_descriptor(2, 80, true);
+        joliet[80..84].copy_from_slice(&82u32.to_le_bytes());
+        joliet[84..88].copy_from_slice(&82u32.to_be_bytes());
+        sectors.push((64, joliet));
+        sectors.push((65, iso_descriptor(255, 0, false)));
+        let far_root = dir_sector(&[
+            iso_record(&[0], 80, 2048, 2, &[]),
+            iso_record(&[1], 80, 2048, 2, &[]),
+            iso_record(b"A.TXT;1", 81, 5, 0, &[]),
+        ]);
+        sectors.push((80, far_root));
+        sectors.push((81, b"hello".to_vec()));
+        let path = temp_file("long-sequence.iso", &iso_image(&sectors));
+        assert!(alternate_tree(&path, Kind::Iso).is_some());
+        assert!(!plain_archive(&path, Kind::Iso), "long sequence");
+
+        let image = udf_image(false);
+        let path = temp_file("plain.udf", &image);
+        assert!(plain_archive(&path, Kind::Udf), "plain udf");
+        let mut gap = image.clone();
+        gap[55 * 2048..55 * 2048 + 12].copy_from_slice(b"UNREFERENCED");
+        let path = temp_file("gap-sector.udf", &gap);
+        assert_eq!(list(&path, Kind::Udf).unwrap().len(), 4);
+        assert!(!plain_archive(&path, Kind::Udf), "udf gap sector");
+        let mut system = image;
+        system[..4].copy_from_slice(b"BOOT");
+        let path = temp_file("system-area.udf", &system);
+        assert!(!plain_archive(&path, Kind::Udf), "udf system area");
     }
 }

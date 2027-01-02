@@ -35582,29 +35582,7 @@ fn sfx_offset_of(path: &Path) -> u64 {
                 .and_then(|mut f| f.read_exact(&mut head))
                 .is_ok()
                 && (&head[257..262] == b"ustar"
-                    || {
-                        // Pre-ustar tar: the header checksum
-                        // is the byte sum with its own field
-                        // counted as spaces.
-                        let stored = std::str::from_utf8(&head[148..156])
-                            .ok()
-                            .and_then(|s| {
-                                u64::from_str_radix(s.trim_matches([' ', '\0']), 8)
-                                    .ok()
-                            });
-                        let sum: u64 = head
-                            .iter()
-                            .enumerate()
-                            .map(|(i, b)| {
-                                if (148..156).contains(&i) {
-                                    b' ' as u64
-                                } else {
-                                    *b as u64
-                                }
-                            })
-                            .sum();
-                        stored == Some(sum)
-                    });
+                    || tar_header_checksum_ok(&head));
             if plain_tar {
                 // A payload stored as an entry sits inside
                 // the tar stream; one at or after the tar
@@ -35694,13 +35672,52 @@ fn ensure_recreate_target(path: &Path, what: &str) -> io::Result<()> {
     ensure_no_foreign_magic_named(path, path, what, true)
 }
 
+/// True when a 512-byte block carries a tar header
+/// checksum, signed or unsigned, matching its bytes.
+/// The checksum is the claim: field shapes an encoder
+/// variant writes differently (a base-256 time, an
+/// unfamiliar type flag or magic area, bytes after a
+/// name terminator) do not unmake a header whose
+/// checksum verifies.
+fn tar_header_checksum_ok(head: &[u8]) -> bool {
+    if head.len() < 512 {
+        return false;
+    }
+    let head = &head[..512];
+    if !head[148..156]
+        .iter()
+        .all(|b| (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0)
+        || !head[148..156].iter().any(|b| (b'0'..=b'7').contains(b))
+    {
+        return false;
+    }
+    let stored = std::str::from_utf8(&head[148..156])
+        .ok()
+        .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok());
+    let sum = |signed: bool| -> u64 {
+        head.iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if (148..156).contains(&i) {
+                    b' ' as i64
+                } else if signed {
+                    *b as i8 as i64
+                } else {
+                    *b as i64
+                }
+            })
+            .sum::<i64>() as u64
+    };
+    stored.is_some_and(|s| s == sum(false) || s == sum(true))
+}
+
 /// True when a bare compression stream either carries
 /// no tar at all, or carries one complete tar archive.
-/// The first decompressed block decides: a plausible tar
-/// header (or the zero end blocks of an empty tar)
-/// claims the stream as a compressed tar, and then the
-/// whole tar must tile the stream with nothing after
-/// its end blocks.
+/// The first decompressed block decides: a header
+/// checksum that verifies (or the zero end blocks of
+/// an empty tar) claims the stream as a compressed
+/// tar, and then the whole tar must tile the stream
+/// with nothing after its end blocks.
 fn stream_tar_complete_if_tar(path: &Path, format: Format) -> bool {
     let tar_format = match format {
         Format::Gz => Format::TarGz,
@@ -35724,7 +35741,7 @@ fn stream_tar_complete_if_tar(path: &Path, format: Format) -> bool {
     if got < 512 {
         return true;
     }
-    if !tar_header_plausible(&head) && head.iter().any(|b| *b != 0) {
+    if !tar_header_checksum_ok(&head) && head.iter().any(|b| *b != 0) {
         return true;
     }
     tar_stream_complete(path, tar_format).is_ok()
@@ -35784,15 +35801,7 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
             if head.iter().all(|b| *b == 0) {
                 return fs::metadata(path).is_ok_and(|m| m.len() <= 10240);
             }
-            let stored = std::str::from_utf8(&head[148..156])
-                .ok()
-                .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok());
-            let sum: u64 = head
-                .iter()
-                .enumerate()
-                .map(|(i, b)| if (148..156).contains(&i) { b' ' as u64 } else { *b as u64 })
-                .sum();
-            stored == Some(sum)
+            tar_header_checksum_ok(&head)
                 && tar_stream_complete(path, Format::Tar).is_ok()
         }
         // A legacy container is plain only when it parses
@@ -35804,6 +35813,32 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
         // appended data does for the other formats.
         Format::Legacy(kind) => legacy::plain_archive(path, kind),
     }
+}
+
+/// Cheap gate before validating a possible tar header
+/// at a scan offset: a name, an octal checksum field
+/// with a digit in it, and numeric mode, size, and
+/// time fields. The magic area is not part of the
+/// gate: a variant magic still heads a tar layer, and
+/// the checksum validation behind the gate decides.
+fn tar_header_candidate(head: &[u8]) -> bool {
+    if head.len() < 512 || head[0] == 0 {
+        return false;
+    }
+    let numeric = |field: &[u8]| {
+        field[0] == 0x80
+            || field[0] == 0xff
+            || field
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0)
+    };
+    head[148..156]
+        .iter()
+        .all(|b| (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0)
+        && head[148..156].iter().any(|b| (b'0'..=b'7').contains(b))
+        && numeric(&head[100..108])
+        && numeric(&head[124..136])
+        && numeric(&head[136..148])
 }
 
 /// True when a 512-byte block is a tar header, ustar or
@@ -35829,8 +35864,20 @@ fn tar_header_plausible(head: &[u8]) -> bool {
     if head.iter().all(|b| *b == 0) {
         return false;
     }
-    let magic_ok = &head[257..262] == b"ustar"
-        || head[257..265].iter().all(|b| *b == 0);
+    // The magic area names the variant: ustar, zero in
+    // pre-ustar headers, or another text magic an
+    // encoder variant writes there. The checksum and
+    // numeric fields below are the structural claim.
+    let magic_end = head[257..265]
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(8);
+    let magic_ok = head[257..265].iter().all(|b| *b == 0)
+        || (magic_end >= 2
+            && head[257..257 + magic_end]
+                .iter()
+                .all(|b| (0x20..0x7f).contains(b))
+            && head[257 + magic_end..265].iter().all(|b| *b == 0));
     if !magic_ok {
         return false;
     }
@@ -35839,17 +35886,22 @@ fn tar_header_plausible(head: &[u8]) -> bool {
             .iter()
             .all(|b| (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0)
     };
+    // A numeric field is octal text or base-256 binary
+    // with the high bit set on its first byte.
+    let numeric = |field: &[u8]| {
+        octal(field) || field[0] == 0x80 || field[0] == 0xff
+    };
     if !octal(&head[148..156])
         || !head[148..156].iter().any(|b| (b'0'..=b'7').contains(b))
     {
         return false;
     }
+    // Bytes after a field's terminator are not part of
+    // the field; encoders that leave earlier content
+    // there still wrote the header the checksum covers.
     let text_field = |field: &[u8]| {
         let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
-        field[end..].iter().all(|b| *b == 0)
-            && field[..end]
-                .iter()
-                .all(|b| *b >= 0x20 && *b != 0x7f)
+        end == field.len() || end > 0 || field.iter().all(|b| *b == 0)
     };
     if head[0] == 0
         || !text_field(&head[0..100])
@@ -35860,43 +35912,23 @@ fn tar_header_plausible(head: &[u8]) -> bool {
     {
         return false;
     }
-    if !octal(&head[100..108])
-        || !octal(&head[108..116])
-        || !octal(&head[116..124])
-        || !octal(&head[136..148])
-        || !octal(&head[329..337])
-        || !octal(&head[337..345])
+    if !numeric(&head[100..108])
+        || !numeric(&head[108..116])
+        || !numeric(&head[116..124])
+        || !numeric(&head[124..136])
+        || !numeric(&head[136..148])
+        || !numeric(&head[329..337])
+        || !numeric(&head[337..345])
     {
         return false;
     }
-    if head[124] & 0x80 == 0 && !octal(&head[124..136]) {
+    // Type flags are a digit or a letter naming the
+    // entry kind; unfamiliar letters are an encoder
+    // variant's entry, not a non-header.
+    if !(head[156] == 0 || head[156].is_ascii_alphanumeric()) {
         return false;
     }
-    if !matches!(
-        head[156],
-        0 | b'0'..=b'7' | b'x' | b'g' | b'L' | b'K' | b'D' | b'M' | b'N'
-            | b'S' | b'V' | b'A'..=b'Z'
-    ) {
-        return false;
-    }
-    let stored = std::str::from_utf8(&head[148..156])
-        .ok()
-        .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok());
-    let sum = |signed: bool| -> u64 {
-        head.iter()
-            .enumerate()
-            .map(|(i, b)| {
-                if (148..156).contains(&i) {
-                    b' ' as i64
-                } else if signed {
-                    *b as i8 as i64
-                } else {
-                    *b as i64
-                }
-            })
-            .sum::<i64>() as u64
-    };
-    stored.is_some_and(|s| s == sum(false) || s == sum(true))
+    tar_header_checksum_ok(head)
 }
 
 /// True when the bytes at the start of `head` are an
@@ -36288,7 +36320,7 @@ fn container_signature(rest: &[u8]) -> Option<&'static str> {
 }
 
 /// True when `rest` starts a uuencode entry header: the
-/// plain and base64 forms, an octal mode of one to four
+/// plain and base64 forms, an octal mode of one to six
 /// digits (the forms the entry parser accepts), and a
 /// name. Judging only the three-digit plain form let
 /// the other spellings carry a payload behind a prefix
@@ -36311,7 +36343,7 @@ fn uue_begin_line(rest: &[u8]) -> bool {
         .iter()
         .take_while(|b| (b'0'..=b'7').contains(b))
         .count();
-    (1..=4).contains(&digits)
+    (1..=6).contains(&digits)
         && after
             .get(digits)
             .is_some_and(|b| *b == b' ' || *b == b'\t')
@@ -36470,7 +36502,7 @@ fn disk_image_signature(path: &Path) -> Option<&'static str> {
     // UDF volume recognition sequence from sector 16:
     // BEA01/BOOT2/CDW02/TEA01 descriptors may precede
     // the NSR02/NSR03 that names the filesystem.
-    for sector in 16..24u64 {
+    for sector in 16..16 + 8192u64 {
         let mut udf = [0u8; 64];
         if read_exact_at(&mut file, sector * 2048, &mut udf).is_err() {
             break;
@@ -36614,6 +36646,7 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             }
             if rest.starts_with(b"Rar!\x1a\x07\x00")
                 || rest.starts_with(b"Rar!\x1a\x07\x01\x00")
+                || rest.starts_with(b"RE~^")
             {
                 return Some("RAR");
             }
@@ -36621,6 +36654,8 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
                 || rest.starts_with(b"PK\x05\x06")
                 || rest.starts_with(b"PK\x07\x08")
                 || rest.starts_with(b"PK\x01\x02")
+                || rest.starts_with(b"PK\x06\x06")
+                || rest.starts_with(b"PK\x06\x07")
             {
                 return Some("ZIP");
             }
@@ -36633,14 +36668,17 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
             if let Some(label) = container_signature(rest) {
                 return Some(label);
             }
-            if rest.len() >= 3 && rest[0] == 0x1f && rest[1] == 0x8b && rest[2] == 8 {
+            if rest.len() >= 3 && rest[0] == 0x1f && rest[1] == 0x8b {
+                // The method byte is 8 in every gzip
+                // stream written; another value is a
+                // damaged gzip claim, not plain data.
                 return Some("gzip");
             }
             if rest.len() >= 4
                 && rest.starts_with(b"BZh")
                 && rest[3].is_ascii_digit()
-                && rest[3] != b'0'
             {
+                // Block size 0 is a damaged bzip2 claim.
                 return Some("bzip2");
             }
             if rest.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
@@ -36667,18 +36705,14 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
                 && (rest.starts_with(b"CD001")
                     || rest.starts_with(b"NSR02")
                     || rest.starts_with(b"NSR03")
-                    || rest.starts_with(b"BEA01"))
+                    || rest.starts_with(b"BEA01")
+                    || rest.starts_with(b"TEA01")
+                    || rest.starts_with(b"BOOT2")
+                    || rest.starts_with(b"CDW02"))
             {
                 return Some("ISO/UDF");
             }
-            if rest.len() >= 512
-                && rest[0] != 0
-                && (&rest[257..262] == b"ustar"
-                    || rest[257..265].iter().all(|b| *b == 0))
-                && rest[148..156].iter().all(|b| {
-                    (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0
-                })
-            {
+            if tar_header_candidate(rest) {
                 *header_validations += 1;
                 if *header_validations > 4096 {
                     return Some("tar");
@@ -36981,9 +37015,13 @@ fn ensure_no_foreign_magic_named(
     let signatures: &[&[u8]] = &[
         b"Rar!\x1a\x07\x01\x00",
         b"Rar!\x1a\x07\x00",
+        b"RE~^",
         b"PK\x03\x04",
         b"PK\x05\x06",
         b"PK\x07\x08",
+        b"PK\x01\x02",
+        b"PK\x06\x06",
+        b"PK\x06\x07",
         b"7z\xbc\xaf\x27\x1c",
         &[0x1f, 0x8b, 8],
         b"BZh",
@@ -45620,6 +45658,122 @@ fn truncated_rar_prefix(path: &Path, start: u64, offset: u64) -> bool {
     false
 }
 
+/// A signature the payload boundary cuts off: the
+/// bytes at the end of the prefix are a prefix of a
+/// known archive or container magic, so the layer
+/// it headed is truncated by the payload rather than
+/// absent. Two bytes are the smallest claim judged
+/// inside a longer prefix; a one-byte prefix is judged
+/// only when it is the whole prefix, where a stub tail
+/// cannot explain it.
+fn partial_magic_layer(rest: &[u8], whole_prefix: bool) -> Option<&'static str> {
+    const SIGNATURES: &[(&[u8], &str)] = &[
+        (b"PK\x03\x04", "ZIP"),
+        (b"PK\x05\x06", "ZIP"),
+        (b"PK\x07\x08", "ZIP"),
+        (b"PK\x01\x02", "ZIP"),
+        (b"PK\x06\x06", "ZIP"),
+        (b"PK\x06\x07", "ZIP"),
+        (b"Rar!\x1a\x07\x00", "RAR"),
+        (b"Rar!\x1a\x07\x01\x00", "RAR"),
+        (b"RE~^", "RAR"),
+        (b"7z\xbc\xaf\x27\x1c", "7z"),
+        (b"MSCF", "CAB"),
+        (&[0x1f, 0x8b], "gzip"),
+        (b"BZh", "bzip2"),
+        (&[0xfd, b'7', b'z', b'X', b'Z', 0x00], "xz"),
+        (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
+        (&[0x1f, 0x9d], "Z"),
+        (&[0x60, 0xea], "ARJ"),
+        (b"070701", "cpio"),
+        (b"070702", "cpio"),
+        (b"!<arch>\n", "ar"),
+        (
+            &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1],
+            "OLE compound file",
+        ),
+        (b"MSWIM\0\0\0", "WIM"),
+        (b"hsqs", "SquashFS"),
+        (b"sqsh", "SquashFS"),
+        (&[0x04, 0x22, 0x4d, 0x18], "lz4"),
+        (&[0xed, 0xab, 0xee, 0xdb], "RPM"),
+        (b"xar!", "XAR"),
+        (b"LUKS\xba\xbe", "LUKS image"),
+        (b"EFI PART", "GPT image"),
+        (&[0x3a, 0xff, 0x26, 0xed], "Android sparse image"),
+        (b"UBI#", "UBIFS image"),
+        (b"WithoutFreeSpace", "Parallels image"),
+        (b"WithouFreSpacExt", "Parallels image"),
+        (b"# Disk DescriptorFile", "VMDK image"),
+        (b"KDMV", "VMDK image"),
+        (b"ANDROID!", "Android boot image"),
+        (b"VNDRBOOT", "Android vendor boot image"),
+        (
+            &[0x45, 0x56, 0x46, 0x09, 0x0d, 0x0a, 0xff, 0x00],
+            "EWF image",
+        ),
+        (b"AFF10\r\n", "AFF image"),
+        (b"AFF10\x00", "AFF image"),
+        (&[0xd0, 0x0d, 0xfe, 0xed], "device tree image"),
+        (&[0x27, 0x05, 0x19, 0x56], "U-Boot image"),
+        (b"QFI\xfb", "QCOW2 image"),
+        (b"vhdxfile", "VHDX image"),
+        (
+            b"<<< Oracle VM VirtualBox Disk Image >>>",
+            "VDI image",
+        ),
+        (b"conectix", "VHD image"),
+        (b"koly", "DMG image"),
+        (b"%PDF-", "PDF"),
+        (b"=ybegin ", "yEnc"),
+        (b"-----BEGIN PGP MESSAGE-----", "PGP message"),
+        (b"-----BEGIN PGP SIGNED MESSAGE-----", "PGP message"),
+        (b"age-encryption.org/v1", "age file"),
+        (b"(This file must be converted with BinHex", "BinHex"),
+        (b"begin-base64", "UUE"),
+        (b"begin", "UUE"),
+    ];
+    if rest.len() >= 2 {
+        for (magic, label) in SIGNATURES {
+            if rest.len() <= magic.len() && magic.starts_with(rest) {
+                return Some(label);
+            }
+        }
+        // A zstd skippable frame magic cut off after
+        // its variable first byte.
+        if rest.len() < 4
+            && (0x50..=0x5f).contains(&rest[0])
+            && [0x2a, 0x4d, 0x18].starts_with(&rest[1..])
+        {
+            return Some("zstd");
+        }
+        // An LZH header cut off inside its method
+        // field: size and checksum bytes, then a
+        // proper prefix of a method name.
+        if rest.len() >= 3 && rest[2] == b'-' {
+            const METHODS: &[&[u8]] = &[
+                b"-lh0-", b"-lh1-", b"-lh2-", b"-lh3-", b"-lh4-",
+                b"-lh5-", b"-lh6-", b"-lh7-", b"-lhd-", b"-lzs-",
+                b"-lz4-", b"-lz5-", b"-lhx-", b"-pm0-", b"-pm1-",
+                b"-pm2-",
+            ];
+            if METHODS
+                .iter()
+                .any(|m| m.len() > rest.len() - 2 && m.starts_with(&rest[2..]))
+            {
+                return Some("LZH");
+            }
+        }
+    } else if whole_prefix && rest.len() == 1 {
+        for (magic, label) in SIGNATURES {
+            if magic[0] == rest[0] {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
 /// A validated archive layer inside the prefix before an
 /// SFX payload at `offset`: a complete ZIP ending anywhere
 /// in the prefix (adjacent to the payload, behind a stub,
@@ -45687,7 +45841,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             // behind a longer descriptor run, a
             // terminator, or an interleaved descriptor
             // is still an image layer.
-            for sector_no in 16..64u64 {
+            for sector_no in 16..16 + 8192u64 {
+                if sector_no * 2048 + 7 > offset {
+                    break;
+                }
                 let mut sector = [0u8; 64];
                 if read_exact_at(&mut f, sector_no * 2048, &mut sector)
                     .is_err()
@@ -45704,6 +45861,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     && matches!(
                         &sector[1..6],
                         b"NSR02" | b"NSR03" | b"BEA01" | b"TEA01"
+                            | b"BOOT2" | b"CDW02"
                     )
                     && sector[6] == 1
                     && sector[7..].iter().all(|b| *b == 0)
@@ -45962,6 +46120,13 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             // a truncated layer, judged by the fields
             // that fit in the prefix.
             let boundary = at + rest.len() as u64 >= offset;
+            if boundary {
+                if let Some(label) =
+                    partial_magic_layer(rest, at == scan_start)
+                {
+                    return Some(label);
+                }
+            }
             if rest[0] == b'P' && rest.starts_with(b"PK\x05\x06") && rest.len() >= 22 {
                 let comment_len = u16le(rest, 20) as u64;
                 let end = at + 22 + comment_len;
@@ -46064,14 +46229,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                     sevenz_overflow = true;
                 }
             }
-            if rest.len() >= 512
-                && rest[0] != 0
-                && (&rest[257..262] == b"ustar"
-                    || rest[257..265].iter().all(|b| *b == 0))
-                && rest[148..156]
-                    .iter()
-                    .all(|b| (b'0'..=b'7').contains(b) || *b == b' ' || *b == 0)
-            {
+            if tar_header_candidate(rest) {
                 header_validations += 1;
                 if header_validations > 4096 {
                     return Some("tar");
@@ -46312,7 +46470,10 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             if ((rest[0] == b'N'
                 && (rest.starts_with(b"NSR02")
                     || rest.starts_with(b"NSR03")))
-                || (rest[0] == b'B' && rest.starts_with(b"BEA01"))
+                || (rest[0] == b'B'
+                    && (rest.starts_with(b"BEA01")
+                        || rest.starts_with(b"BOOT2")))
+                || (rest[0] == b'C' && rest.starts_with(b"CDW02"))
                 || (rest[0] == b'T' && rest.starts_with(b"TEA01")))
                 && i > 0
                 && data[i - 1] == 0
@@ -46335,14 +46496,22 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
             // A descriptor identifier itself cut off by
             // the payload at a sector start.
             if boundary
-                && rest.len() >= 3
+                && rest.len() >= 2
                 && rest.len() < 6
                 && i > 0
                 && matches!(data[i - 1], 0 | 1 | 2 | 3 | 255)
                 && at >= 32769
-                && [b"CD001".as_slice(), b"NSR02", b"NSR03", b"BEA01", b"TEA01"]
-                    .iter()
-                    .any(|id| id.starts_with(rest))
+                && [
+                    b"CD001".as_slice(),
+                    b"NSR02",
+                    b"NSR03",
+                    b"BEA01",
+                    b"TEA01",
+                    b"BOOT2",
+                    b"CDW02",
+                ]
+                .iter()
+                .any(|id| id.starts_with(rest))
             {
                 return Some("ISO/UDF");
             }
@@ -46381,7 +46550,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                                 .iter()
                                 .take_while(|b| (b'0'..=b'7').contains(b))
                                 .count();
-                            (1..=4).contains(&digits)
+                            (1..=6).contains(&digits)
                                 && after[digits..]
                                     .iter()
                                     .all(|b| *b == b' ' || *b == b'\t')
@@ -56725,6 +56894,247 @@ mod tests {
         .unwrap();
         let repaired = dir.join("uue-repaired.zip");
         assert!(repair_salvage(&uue, &repaired).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_stream_implausible_tar_and_partial_magic_prefix() {
+        let dir = unique_temp_dir("rustrar-bare-implausible").unwrap();
+        let src = dir.join("payload.txt");
+        fs::write(&src, b"payload marker").unwrap();
+        let zip_path = dir.join("payload.zip");
+        create_archive(&zip_path, &[src.to_string_lossy().into_owned()])
+            .unwrap();
+        let zip_bytes = fs::read(&zip_path).unwrap();
+
+        // A tar header whose fields a strict shape check
+        // rejects (base-256 numeric field, a lowercase
+        // type flag, junk after a name terminator, an
+        // unknown magic area, a control byte in the
+        // name) is still a tar header when its checksum
+        // and size walk: a concatenated second tar
+        // behind it must refuse an explicit-format
+        // recreate under a foreign or unnamed name, for
+        // every wrapper. One complete tar, and a stream
+        // carrying no tar, keep the deliberate-recreate
+        // behaviour.
+        let tar_entry = |mutate: &dyn Fn(&mut [u8])| -> Vec<u8> {
+            let data = b"first marker";
+            let mut head = vec![0u8; 512];
+            head[..7].copy_from_slice(b"one.txt");
+            head[100..108].copy_from_slice(b"0000644\0");
+            head[124..136]
+                .copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            head[136..148].copy_from_slice(b"00000000000\0");
+            head[156] = b'0';
+            head[257..263].copy_from_slice(b"ustar\0");
+            mutate(&mut head);
+            for b in &mut head[148..156] {
+                *b = b' ';
+            }
+            let sum: u32 = head.iter().map(|b| *b as u32).sum();
+            head[148..156]
+                .copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            let mut out = head;
+            out.extend_from_slice(data);
+            while out.len() % 512 != 0 {
+                out.push(0);
+            }
+            out
+        };
+        let second = tar_entry(&|_| {});
+        let variants: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "base-256 mtime",
+                tar_entry(&|head| {
+                    head[136] = 0x80;
+                    head[137..148].copy_from_slice(&[0; 11]);
+                    head[147] = 1;
+                }),
+            ),
+            (
+                "lowercase type",
+                tar_entry(&|head| head[156] = b'a'),
+            ),
+            (
+                "junk after terminator",
+                tar_entry(&|head| {
+                    head[265..270].copy_from_slice(b"user\0");
+                    head[270..274].copy_from_slice(b"JUNK");
+                }),
+            ),
+            (
+                "unknown magic",
+                tar_entry(&|head| {
+                    head[257..265].copy_from_slice(b"XXXXXXX\0")
+                }),
+            ),
+            (
+                "control in name",
+                tar_entry(&|head| head[3] = 1),
+            ),
+        ];
+        let wrap = |data: &[u8], kind: &str| -> Vec<u8> {
+            match kind {
+                "gz" => {
+                    let mut enc = flate2::write::GzEncoder::new(
+                        Vec::new(),
+                        flate2::Compression::default(),
+                    );
+                    enc.write_all(data).unwrap();
+                    enc.finish().unwrap()
+                }
+                "bz2" => {
+                    let mut enc = bzip2::write::BzEncoder::new(
+                        Vec::new(),
+                        bzip2::Compression::default(),
+                    );
+                    enc.write_all(data).unwrap();
+                    enc.finish().unwrap()
+                }
+                "xz" => {
+                    let mut enc =
+                        xz2::write::XzEncoder::new(Vec::new(), 6);
+                    enc.write_all(data).unwrap();
+                    enc.finish().unwrap()
+                }
+                _ => zstd::encode_all(data, 3).unwrap(),
+            }
+        };
+        let new_in = dir.join("new.txt");
+        fs::write(&new_in, b"new marker").unwrap();
+        let new_inputs = vec![new_in.to_string_lossy().into_owned()];
+        for (label, first) in &variants {
+            let mut concat = first.clone();
+            concat.extend_from_slice(&[0u8; 1024]);
+            concat.extend_from_slice(&second);
+            concat.extend_from_slice(&[0u8; 1024]);
+            for kind in ["gz", "bz2", "xz", "zst"] {
+                let bytes = wrap(&concat, kind);
+                for name in ["victim.zip", "victim.bin"] {
+                    let path = dir.join(name);
+                    fs::write(&path, &bytes).unwrap();
+                    env::set_var("RUSTAR_AF", "zip");
+                    env::set_var("RUSTAR_CLI_ADD", "1");
+                    let refused =
+                        create_archive_inner(&path, &new_inputs);
+                    env::remove_var("RUSTAR_CLI_ADD");
+                    env::remove_var("RUSTAR_AF");
+                    assert!(
+                        refused.is_err(),
+                        "{label} {kind} {name}"
+                    );
+                    assert_eq!(
+                        fs::read(&path).unwrap(),
+                        bytes,
+                        "{label} {kind} {name}"
+                    );
+                }
+            }
+            // The same first archive alone is one
+            // complete tar: the deliberate recreate
+            // replaces it.
+            let mut single = first.clone();
+            single.extend_from_slice(&[0u8; 1024]);
+            let path = dir.join("single.bin");
+            fs::write(&path, wrap(&single, "gz")).unwrap();
+            env::set_var("RUSTAR_AF", "zip");
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let created = create_archive_inner(&path, &new_inputs);
+            env::remove_var("RUSTAR_CLI_ADD");
+            env::remove_var("RUSTAR_AF");
+            assert!(created.is_ok(), "{label} single: {created:?}");
+        }
+        // A bare stream carrying no tar at all is plain
+        // stream data for the same recreate.
+        let path = dir.join("text.bin");
+        fs::write(&path, wrap(b"plain stream text, not a tar", "gz"))
+            .unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let created = create_archive_inner(&path, &new_inputs);
+        env::remove_var("RUSTAR_CLI_ADD");
+        env::remove_var("RUSTAR_AF");
+        assert!(created.is_ok(), "plain stream: {created:?}");
+
+        // A prefix that is only the start of a format
+        // signature, cut off by the payload, is a layer
+        // stripping would drop whole.
+        let layer = |prefix: &[u8]| -> Option<&'static str> {
+            let path = dir.join("probe.exe");
+            let mut bytes = prefix.to_vec();
+            bytes.extend_from_slice(&zip_bytes);
+            fs::write(&path, &bytes).unwrap();
+            prefix_archive_layer(&path, prefix.len() as u64)
+        };
+        for (label, prefix) in [
+            ("zip", b"PK".as_slice()),
+            ("7z", b"7z".as_slice()),
+            ("cab", b"MSC".as_slice()),
+            ("rar5", b"Rar!\x1a\x07\x01".as_slice()),
+            ("rar4", b"Rar!\x1a".as_slice()),
+            ("gzip", b"\x1f\x8b".as_slice()),
+            ("bzip2", b"BZh".as_slice()),
+            ("xz", b"\xfd7zXZ".as_slice()),
+            ("zstd", b"\x28\xb5\x2f".as_slice()),
+            ("zstd skippable", b"\x50\x2a\x4d".as_slice()),
+            ("arj", b"\x60".as_slice()),
+            ("lzh", &[30, 0, b'-', b'l', b'h'][..]),
+            ("uue", b"beg".as_slice()),
+            ("uue base64", b"begin-bas".as_slice()),
+            ("cpio", b"07070".as_slice()),
+            ("ar", b"!<arch>".as_slice()),
+            ("pdf", b"%PDF".as_slice()),
+        ] {
+            assert!(layer(prefix).is_some(), "{label} partial magic");
+        }
+        // A descriptor identifier cut to two bytes at a
+        // sector start.
+        let mut iso_prefix = vec![0u8; 32768];
+        iso_prefix.push(1);
+        iso_prefix.extend_from_slice(b"CD");
+        assert_eq!(layer(&iso_prefix), Some("ISO/UDF"));
+        // s- over a partial-magic prefix refuses and
+        // leaves the input byte-identical.
+        for prefix in [b"PK".as_slice(), b"MSC".as_slice(), b"7z".as_slice()] {
+            let exe = dir.join("partial.exe");
+            let mut exe_bytes = prefix.to_vec();
+            exe_bytes.extend_from_slice(&zip_bytes);
+            fs::write(&exe, &exe_bytes).unwrap();
+            assert!(convert_from_sfx(&exe).is_err());
+            assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
+            assert!(!dir.join("partial.zip").exists());
+        }
+
+        // An image layer before the payload whose
+        // second descriptor tree sits past sector 64:
+        // stripping refuses instead of dropping the
+        // image whole.
+        let mut image = vec![0u8; 66 * 2048];
+        let descriptor = |image: &mut [u8], sector: usize, kind: u8, joliet: bool| {
+            let at = sector * 2048;
+            image[at] = kind;
+            image[at + 1..at + 6].copy_from_slice(b"CD001");
+            image[at + 6] = 1;
+            if joliet {
+                image[at + 88..at + 91].copy_from_slice(b"%/@");
+            }
+            image[at + 128..at + 130]
+                .copy_from_slice(&2048u16.to_le_bytes());
+            image[at + 130..at + 132]
+                .copy_from_slice(&2048u16.to_be_bytes());
+        };
+        descriptor(&mut image, 16, 1, false);
+        descriptor(&mut image, 17, 255, false);
+        descriptor(&mut image, 64, 2, true);
+        descriptor(&mut image, 65, 255, false);
+        let exe = dir.join("imaged.exe");
+        let mut exe_bytes = image;
+        exe_bytes.extend_from_slice(&zip_bytes);
+        fs::write(&exe, &exe_bytes).unwrap();
+        assert!(convert_from_sfx(&exe).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), exe_bytes);
+        assert!(!dir.join("imaged.zip").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
