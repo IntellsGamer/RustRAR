@@ -31,7 +31,7 @@ pub fn unsupported_switch(env: &dyn Fn(&str) -> Option<String>) -> Option<String
     if let Some(v) = env("RUSTAR_MC") { let v = if v == "<bare>" { "" } else { &v }; return Some(format!("-mc{v} (compression parameters) is not supported; use -m/-md/-ms instead")); }
     if let Some(v) = env("RUSTAR_ME") { let v = if v == "<bare>" { "" } else { &v }; return Some(format!("-me{v} (multimedia compression) is not supported; refusing instead of ignoring it")); }
     if env("RUSTAR_MA").as_deref() == Some("4") { return Some("-ma4 (RAR4 archive creation) is not supported; RustRAR creates RAR5 (-ma5)".into()); }
-    if let Some(m) = env("RUSTAR_SFX_MODULE") { if !m.is_empty() && m != "default" { return Some(format!("-sfx{m}: custom SFX module '{m}' not found/supported; use bare -sfx for the built-in stub")); } }
+    if let Some(m) = env("RUSTAR_SFX_MODULE") { if !m.is_empty() && m != "default" { return Some("-sfx<module>: a custom SFX module is not supported; use bare -sfx for the built-in stub".into()); } }
     None
 }
 
