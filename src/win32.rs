@@ -13013,7 +13013,13 @@ fn export_settings(app: *mut App, ini: bool) {
                     crate::ini_settings_value(&settings.default_profile),
                     crate::ini_settings_value(&settings.default_format),
                 );
-                match crate::atomic_write(&path, text.as_bytes()) {
+                // The fixed ini name still gets the
+                // live-file and alias-spelling refusal: a
+                // config redirected onto this path must not
+                // be replaced by the export subset.
+                match crate::check_settings_export_target(&path)
+                    .and_then(|()| crate::atomic_write(&path, text.as_bytes()))
+                {
                     Ok(()) => info_box(
                         (*app).hwnd,
                         &format!("Settings exported to {}", path.display()),

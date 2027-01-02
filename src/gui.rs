@@ -3028,7 +3028,14 @@ impl App {
             self.wipe_temp as u8,
             self.priority
         );
-        match crate::atomic_write(&out, text.as_bytes()) {
+        // The chosen target gets the same live-file and
+        // alias-spelling refusal as a bundle export: an
+        // ini written over a live settings file, or under
+        // a spelling Windows resolves onto one, corrupts
+        // the file the next load reads.
+        match crate::check_settings_export_target(&out)
+            .and_then(|()| crate::atomic_write(&out, text.as_bytes()))
+        {
             Ok(()) => self.status = format!("Created {}", out.display()),
             Err(e) => self.status = format!("Cannot create RustRAR.ini: {e}"),
         }
