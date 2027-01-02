@@ -532,10 +532,32 @@ pub fn theme_parse(text: &str) -> Result<BTreeMap<String, String>, String> {
     bundle.get("theme").or_else(|| bundle.get("core")).cloned()
         .ok_or_else(|| "theme package has no [theme] section".to_string())
 }
+/// Read a theme file within its 64 KiB budget: the cap is
+/// enforced by the read itself, so a file growing past a
+/// metadata check, or a non-regular file at the name,
+/// refuses instead of loading without bound.
+fn read_theme_text(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("theme file is not a regular file".into());
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(64 * 1024 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() > 64 * 1024 {
+        return Err("theme file is too large".into());
+    }
+    Ok(text)
+}
+
 /// Load an installed theme's validated keys.
 pub fn theme_load(dir: &Path, name: &str) -> Result<BTreeMap<String, String>, String> {
     if name.contains(['/', '\\']) || name == "." || name == ".." { return Err("bad theme name".into()); }
-    let text = std::fs::read_to_string(dir.join(name).join("theme.txt")).map_err(|e| e.to_string())?;
+    let text = read_theme_text(&dir.join(name).join("theme.txt"))?;
     let kv = theme_parse(&text)?;
     theme_validate(name, &kv)?;
     Ok(kv)
@@ -567,10 +589,7 @@ pub fn theme_install_package(dir: &Path, package: &Path) -> Result<String, Strin
         }
         found.ok_or("theme package has no theme.txt")?
     } else {
-        if std::fs::metadata(package).map(|m| m.len()).unwrap_or(0) > 64 * 1024 {
-            return Err("theme file is too large".into());
-        }
-        std::fs::read_to_string(package).map_err(|e| e.to_string())?
+        read_theme_text(package)?
     };
     theme_install(dir, &name, &text)?;
     Ok(name)
@@ -582,6 +601,9 @@ pub fn theme_remove(dir: &Path, name: &str) -> Result<(), String> {
     std::fs::remove_dir_all(dir.join(name)).map_err(|e| e.to_string())
 }
 pub fn theme_install(dir: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
+    if text.len() > 64 * 1024 {
+        return Err("theme file is too large".into());
+    }
     let bundle = bundle_decode(text)?;
     let kv = bundle.get("theme").or_else(|| bundle.get("core")).ok_or("theme package has no [theme] section")?;
     theme_validate(name, kv)?;
@@ -851,5 +873,14 @@ mod tests {
         assert!(theme_load(&dir.join("themes"), "..").is_err());
         theme_remove(&dir.join("themes"), "ocean").unwrap();
         assert_eq!(theme_list(&dir.join("themes")), vec!["sunset"]);
+        // An oversized plain theme file refuses at install
+        // and at load, within the same 64 KiB budget the
+        // zip form already enforced.
+        let big = dir.join("big.txt");
+        std::fs::write(&big, format!("[theme]\ntheme=dark\n#{}", "x".repeat(70 * 1024))).unwrap();
+        assert!(theme_install_package(&dir.join("themes"), &big).is_err());
+        let installed = dir.join("themes").join("sunset").join("theme.txt");
+        std::fs::write(&installed, "x".repeat(70 * 1024)).unwrap();
+        assert!(theme_load(&dir.join("themes"), "sunset").is_err());
     }
 }

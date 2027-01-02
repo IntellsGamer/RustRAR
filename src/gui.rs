@@ -3032,8 +3032,13 @@ impl App {
             .parent()
             .map(|d| d.join("rustrar.log"))
             .unwrap_or_else(|| PathBuf::from("rustrar.log"));
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|_| "(log is empty)".to_string());
+        let text = match crate::read_small_config(&path) {
+            Some(raw) => crate::decode_config_text(&raw),
+            None if path.exists() => {
+                "(log is too large to display)".to_string()
+            }
+            None => "(log is empty)".to_string(),
+        };
         self.info_window = Some(("Log".into(), text));
     }
     fn clear_log(&mut self) {
@@ -4200,7 +4205,11 @@ impl eframe::App for App {
                             if n == 1 { "file" } else { "files" }
                         ));
                     } else {
-                        ui.label(&self.status);
+                        // Status text can carry an error
+                        // naming an entry or path that embeds
+                        // a credential; mask at render so
+                        // every assignment path is covered.
+                        ui.label(crate::mask_secret_text(&self.status));
                     }
                     let job_info = self.job.as_ref().map(|j| {
                         (
@@ -7002,6 +7011,10 @@ fn relaunch_with_mesa(
     // vault locations stay, so it opens the same settings.
     crate::scrub_credential_env(&mut cmd);
     crate::scrub_operation_env(&mut cmd);
+    // An innocuous alias variable carrying the master
+    // password goes too: the fresh copy holds no
+    // credential store to judge it against later.
+    crate::scrub_ambient_secret_env(&mut cmd, false);
     cmd.env("RUSTRAR_MESA", "1")
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .env("GALLIUM_DRIVER", "llvmpipe");
