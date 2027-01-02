@@ -843,12 +843,15 @@ fn drive_is_removable(path: &Path) -> bool {
 fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
     // Settings > Paths temp folder; with "Use only for removable
     // disks" it applies only while the open archive is removable.
+    // Both keys come from one extra snapshot.
+    let extra = extra_snapshot();
     let custom_applies = crate::wizard_settings::temp_folder_applies(
-        extra_get("temp_removable_only").as_deref() == Some("1"),
+        extra.get("temp_removable_only").map(|v| v.as_str()) == Some("1"),
         ARCHIVE_ON_REMOVABLE.load(std::sync::atomic::Ordering::Relaxed),
     );
     let base = if custom_applies {
-        extra_get("temp_folder")
+        extra
+            .get("temp_folder")
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
@@ -856,6 +859,12 @@ fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
     } else {
         std::env::temp_dir()
     };
+    // Create inside the canonical base and prove it is
+    // still that folder afterwards: a base swapped for a
+    // link between the check and the create would place
+    // staged plaintext in the link target instead.
+    let base = std::fs::canonicalize(&base).unwrap_or(base);
+    let base_identity = crate::stable_file_identity(&base);
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..100 {
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -870,6 +879,12 @@ fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
         ));
         match std::fs::create_dir(&dir) {
             Ok(()) => {
+                if base_identity.is_some() && crate::stable_file_identity(&base) != base_identity {
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err(io::Error::other(
+                        "the temp folder changed while creating a temporary folder",
+                    ));
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1584,21 +1599,36 @@ fn save_lines(path: &Path, lines: &[String]) -> io::Result<()> {
     crate::atomic_write(path, text.as_bytes())
 }
 fn log_line(text: &str) {
-    if extra_get("write_log").as_deref() == Some("0") {
+    // One extra snapshot decides whether, where, and how
+    // much to log: rereading each key by path could pair
+    // one version's log file with another's limit.
+    let extra = extra_snapshot();
+    if extra.get("write_log").map(|v| v.as_str()) == Some("0") {
         return;
     }
-    let path = log_path();
+    let path = match extra.get("log_file").filter(|s| !s.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => config_dir().join("rustrar.log"),
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    use std::io::{Read, Seek, SeekFrom,Write};
+    // Append and limit through the one opened file: a
+    // path swapped after the open is never the file
+    // truncated, and the tail read is the file appended.
+    let Ok(mut f) = std::fs::OpenOptions::new().read(true)
+        .create(true).append(true).open(&path)
+    else {
+        return;
+    };
         let _ = writeln!(f, "{text}");
-    }
+    
     // Settings > System "Limit log file size": keep the newest
     // whole lines within the configured KiB budget.
-    if extra_get("limit_log_size").as_deref() == Some("1") {
-        let limit_kb: usize = extra_get("log_limit_kb")
+    if extra.get("limit_log_size").map(|v| v.as_str()) == Some("1") {
+        let limit_kb: usize = extra
+            .get("log_limit_kb")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(100)
             .clamp(1, 100_000);
@@ -1606,34 +1636,60 @@ fn log_line(text: &str) {
         // keep the file small, so enforcing it must not
         // load an unbounded file whole first.
         let budget = limit_kb * 1024;
-        let size = std::fs::metadata(&path)
+        let size = f.metadata()
             .map(|m| m.len())
             .unwrap_or(0);
         if size > budget as u64 {
-            use std::io::{Read, Seek, SeekFrom};
-            let tail_text = std::fs::File::open(&path).and_then(
-                |mut file| {
-                    file.seek(SeekFrom::End(
+            
+            let tail_text = (|| -> io::Result<String> {
+                    f.seek(SeekFrom::End(
                         -(budget as i64 + 1),
                     ))?;
                     let mut raw = Vec::new();
-                    file.take(budget as u64 + 1)
+                    (&f).take(budget as u64 + 1)
                         .read_to_end(&mut raw)?;
                     Ok(crate::decode_config_text(&raw))
                 },
-            );
+            )();
             if let Ok(current) = tail_text {
                 let tail =
                     crate::wizard_settings::truncate_log_tail(
                         &current, budget,
                     );
-                let _ = crate::atomic_write(&path, tail.as_bytes());
+                if f.set_len(0).is_ok() && f.seek(SeekFrom::Start(0)).is_ok() {
+                let _ = f.write_all( tail.as_bytes());
             }
         }
     }
 }
+}
+/// Identity of the file a log path currently names, by
+/// handle, so a later clear can prove it is clearing
+/// the file that was shown or confirmed.
+fn log_file_identity(path: &Path) -> Option<(u64, u64)> {
+    crate::stable_file_identity(path)
+}
+fn clear_log_at(path: &Path, expected: Option<(u64, u64)>) -> io::Result<()> {
+    if let Some(expected) = expected {
+        if crate::stable_file_identity(path) != Some(expected) {
+            return Err(io::Error::other(
+                "the log file changed; refusing to clear a different file",
+            ));
+        }
+    }
+    // Atomic replace, never a truncating write through a
+    // link at the log path.
+    crate::atomic_write(path, b"")
+}
 fn extra_get(key: &str) -> Option<String> {
     load_kv(&extra_path()).get(key).cloned()
+}
+/// One read of the dialog settings file. Consumers that
+/// decide from several keys (viewer, Setup, temp, log)
+/// take this snapshot instead of rereading the file per
+/// key, so a swap mid-decision cannot mix two versions.
+fn extra_snapshot() -> HashMap<String, String> {
+    load_kv(&extra_path())
 }
 fn extra_set(pairs: &[(&str, &str)]) {
     // Merge over the current file with a change check,
@@ -3774,7 +3830,7 @@ struct App {
     notify_suppress: usize,
     layout_depth: usize,
     closing: bool,
-    view_temp_dirs: Vec<PathBuf>,
+    view_temp_dirs: Vec<(PathBuf, Option<(u64, u64)>)>,
     last_view_file: Option<PathBuf>,
     password_bound: Option<PathBuf>,
     /// Tooltip control for the Up button (toolbar has its own).
@@ -5983,8 +6039,8 @@ impl App {
         let wipe = wipe_temp_now(
             crate::password().is_some() || self.password_bound.is_some(),
         );
-        for dir in self.view_temp_dirs.drain(..) {
-            remove_temp_tree(&dir, wipe);
+        for ( dir, identity) in self.view_temp_dirs.drain(..) {
+            crate::remove_temp_tree_id(&dir, identity, wipe);
         }
         self.last_view_file = None;
     }
@@ -10901,8 +10957,10 @@ fn handle_command(app: *mut App, id: i32, notify: u32, _from: HWND) {
             cmd::ENCODING_CP1256 => set_encoding(app, "cp1256"),
             cmd::VIEW_LOG => view_log(app),
             cmd::CLEAR_LOG => {
+                let path = log_path();
+                let identity = log_file_identity(&path);
                 if confirm((*app).hwnd, "Clear the log file?") {
-                    match std::fs::write(log_path(), "") {
+                    match clear_log_at(&path, identity) {
                         Ok(()) => info_box((*app).hwnd, "Log cleared."),
                         Err(e) => err_box((*app).hwnd, &format!("Cannot clear log: {e}")),
                     }
@@ -11774,10 +11832,10 @@ fn view_entry_worker(
     archive: PathBuf,
     entry: crate::EntryInfo,
     open: bool,
-) -> Option<Result<PathBuf, String>> {
+) -> Option<Result<(PathBuf, Option<(u64, u64)>), String>> {
     let owner = unsafe { (*app).hwnd };
     let slot = std::sync::Arc::new(std::sync::Mutex::new(
-        None::<Result<(PathBuf, PathBuf), String>>,
+        None::<Result<(PathBuf, PathBuf, Option<(u64, u64)>), String>>,
     ));
     let slot_worker = slot.clone();
     let reuse = if extra_flag("reuse_viewer") {
@@ -11787,7 +11845,7 @@ fn view_entry_worker(
     };
     let outcome = run_worker(owner, "Opening file", move |_cancel| {
         let _guard = EnvGuard::new();
-        let result = (|| -> Result<(PathBuf, PathBuf), String> {
+        let result = (|| -> Result<(PathBuf, PathBuf, Option<(u64, u64)>), String> {
             let base = entry
                 .name
                 .replace('\\', "/")
@@ -11808,20 +11866,20 @@ fn view_entry_worker(
                     ));
                 }
             }
-            let (dir, out) = match &reuse {
-                Some(prev) if prev.parent().map(|p| p.is_dir()).unwrap_or(false) => {
-                    let dir = prev.parent().unwrap().to_path_buf();
-                    let out = dir.join(&base);
+            let (dir, out) = match reuse .as_deref().and_then(|prev| crate::reuse_view_dir(prev, &base)){
+                Some(dir) => {
+                    let  out = dir.join(&base);
                     (dir, out)
                 }
-                _ => {
+                None => {
                     let dir = unique_temp_dir("view").map_err(|e| e.to_string())?;
                     let out = dir.join(&base);
                     (dir, out)
                 }
             };
             stream_entry_to(&archive, entry.index, &dir, &out, false)?;
-            Ok((dir, out))
+            let identity = crate::stable_file_identity(&out);
+            Ok((dir, out, identity))
         })();
         if let Ok(mut s) = slot_worker.lock() {
             *s = Some(result);
@@ -11830,17 +11888,19 @@ fn view_entry_worker(
     });
     let _ = outcome?;
     match slot.lock().ok().and_then(|mut s| s.take()) {
-        Some(Ok((dir, out))) => {
+        Some(Ok((dir, out, identity))) => {
             unsafe {
-                if !(*app).view_temp_dirs.contains(&dir) {
-                    (*app).view_temp_dirs.push(dir);
+                if !(*app).view_temp_dirs.iter().any(|(d, _)| d ==&dir) {
+                    let dir_identity = crate::stable_file_identity(&dir);
+                    (*app).view_temp_dirs.push((dir, dir_identity));
                 }
                 (*app).last_view_file = Some(out.clone());
             }
-            if open && !shell_open(owner, "open", &out) {
+            if open && (!crate::file_identity_matches(&out, identity)
+                    || !shell_open(owner, "open", &out)) {
                 return Some(Err(format!("cannot open {}", out.display())));
             }
-            Some(Ok(out))
+            Some(Ok((out, identity)))
         }
         Some(Err(e)) => Some(Err(e)),
         None => None,
@@ -11864,12 +11924,26 @@ fn selected_file(app: *mut App) -> Option<crate::EntryInfo> {
 }
 /// Internal viewer: read-only text window honoring the Viewer
 /// settings (autodetect encoding, word wrap, tab size).
-fn internal_viewer_dialog(app: *mut App, entry_name: &str, file: &Path) {
+fn internal_viewer_dialog(app: *mut App, entry_name: &str, file: &Path,
+    identity: Option<(u64, u64)>,) {
     unsafe {
         use std::io::Read;
+        // Read the file the identity was captured from,
+        // proven by the opened handle, with the viewer
+        // settings from one extra snapshot.
+        let extra = extra_snapshot();
+        let flag = |key: &str| {
+            crate::wizard_settings::flag_or_default(extra.get(key).map(|v| v.as_str()), key)
+        };
         let mut bytes = Vec::new();
-        let read = std::fs::File::open(file).and_then(|f| {
+        let read = std::fs::File::open(file).and_then(|f| { {
+            if crate::handle_file_identity(&f) != identity || crate::is_reparse_point(file) {
+                return Err(io::Error::other(
+                    "the viewed file changed before it could be opened",
+                ));
+            }
             f.take(4 * 1024 * 1024).read_to_end(&mut bytes)
+        }
         });
         if let Err(e) = read {
             err_box((*app).hwnd, &format!("View failed: {e}"));
@@ -11877,9 +11951,10 @@ fn internal_viewer_dialog(app: *mut App, entry_name: &str, file: &Path) {
         }
         let text = crate::wizard_settings::decode_viewer_text(
             &bytes,
-            setting_flag("viewer_autodetect_encoding"),
+            flag("viewer_autodetect_encoding")
         );
-        let tab_size: usize = extra_get("viewer_tab_size")
+        let tab_size: usize = extra
+            .get("viewer_tab_size")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(8);
         let text = crate::wizard_settings::expand_tabs(&text, tab_size);
@@ -11898,7 +11973,7 @@ fn internal_viewer_dialog(app: *mut App, entry_name: &str, file: &Path) {
             252,
             "",
         );
-        edit.no_wrap = !setting_flag("viewer_word_wrap");
+        edit.no_wrap = !flag("viewer_word_wrap");
         spec.controls = vec![edit];
         spec.ok_text = "Close";
         spec.cancel_text = None;
@@ -11914,11 +11989,14 @@ fn do_view(app: *mut App) {
         use crate::wizard_settings::ViewerAction;
         let Some(archive) = require_archive(app) else { return };
         let Some(entry) = selected_file(app) else { return };
-        let viewer = extra_get("viewer_program").unwrap_or_default();
+        // Viewer program, type, and the unpack/ignore
+        // lists decide together from one extra snapshot.
+        let extra = extra_snapshot();
+        let viewer = extra.get("viewer_program").cloned().unwrap_or_default();
         // viewer_type is the persisted radio; internal_viewer is
         // its legacy mirror for older config files.
-        let kind = extra_get("viewer_type").unwrap_or_else(|| {
-            if extra_get("internal_viewer").as_deref() == Some("0") {
+        let kind = extra.get("viewer_type").cloned().unwrap_or_else(|| {
+            if extra.get("internal_viewer").map(|v| v.as_str()) == Some("0") {
                 "external".to_string()
             } else {
                 "internal".to_string()
@@ -11927,8 +12005,12 @@ fn do_view(app: *mut App) {
         let mut action = crate::wizard_settings::viewer_action(
             &kind,
             &entry.name,
-            &extra_get("unpack_everything_for").unwrap_or_default(),
-            &extra_get("ignore_modifications_for").unwrap_or_default(),
+            extra
+                .get("unpack_everything_for").map(|v| v.as_str())
+                .unwrap_or_default(),
+            extra
+                .get("ignore_modifications_for").map(|v| v.as_str())
+                .unwrap_or_default(),
         );
         if action == ViewerAction::Ask {
             // "Ask": choose the viewer for this file.
@@ -11998,9 +12080,12 @@ fn do_view(app: *mut App) {
             match slot.lock().ok().and_then(|mut s| s.take()) {
                 Some(Ok(dir)) => {
                     let out = dir.join(entry.name.replace('\\', "/"));
-                    (*app).view_temp_dirs.push(dir);
+                    let dir_identity = crate::stable_file_identity(&dir);
+                    (*app).view_temp_dirs.push((dir, dir_identity));
                     (*app).last_view_file = Some(out.clone());
-                    if shell_open(owner, "open", &out) {
+                    let identity = crate::stable_file_identity(&out);
+                    if crate::file_identity_matches(&out, identity)
+                        && shell_open(owner, "open", &out) {
                         log_line(&format!("Viewed {} -> {}", entry.name, out.display()));
                     } else {
                         err_box(owner, &format!("cannot open {}", out.display()));
@@ -12013,12 +12098,14 @@ fn do_view(app: *mut App) {
         }
         if action == ViewerAction::External && !viewer.is_empty() {
             match view_entry_worker(app, archive, entry.clone(), false) {
-                Some(Ok(out)) => {
-                    if shell_execute_params(
-                        (*app).hwnd,
-                        &viewer,
-                        &format!("\"{}\"", out.display()),
-                    ) {
+                Some(Ok((out, identity))) => {
+                    if crate::file_identity_matches(&out, identity)
+                        && shell_execute_params(
+                            (*app).hwnd,
+                            &viewer,
+                            &format!("\"{}\"", out.display()),
+                        )
+                    {
                         log_line(&format!("Viewed {} -> {}", entry.name, out.display()));
                     } else {
                         err_box(
@@ -12034,9 +12121,10 @@ fn do_view(app: *mut App) {
         }
         if action == ViewerAction::Internal {
             match view_entry_worker(app, archive, entry.clone(), false) {
-                Some(Ok(out)) => {
+                Some(Ok(
+                        ( out, identity))) => {
                     log_line(&format!("Viewed {} -> {}", entry.name, out.display()));
-                    internal_viewer_dialog(app, &entry.name, &out);
+                    internal_viewer_dialog(app, &entry.name, &out, identity);
                 }
                 Some(Err(e)) => err_box((*app).hwnd, &format!("View failed: {e}")),
                 None => {}
@@ -12047,7 +12135,7 @@ fn do_view(app: *mut App) {
         // open with the shell association; modifications to the
         // temp copy are never watched or repacked.
         match view_entry_worker(app, archive, entry.clone(), true) {
-            Some(Ok(out)) => {
+            Some(Ok((out, _identity))) => { {
                 log_line(&format!("Viewed {} -> {}", entry.name, out.display()))
             }
             Some(Err(e)) => err_box((*app).hwnd, &format!("View failed: {e}")),
@@ -12244,8 +12332,9 @@ fn do_print(app: *mut App) {
         let Some(archive) = require_archive(app) else { return };
         let Some(entry) = selected_file(app) else { return };
         match view_entry_worker(app, archive, entry.clone(), false) {
-            Some(Ok(out)) => {
-                if shell_open((*app).hwnd, "print", &out) {
+            Some(Ok((out, identity))) => {
+                if crate::file_identity_matches(&out, identity)
+                    && shell_open((*app).hwnd, "print", &out) {
                     log_line(&format!("Printed {}", entry.name));
                 } else {
                     err_box(
@@ -12926,7 +13015,7 @@ fn import_settings(app: *mut App) {
                     return;
                 }
             };
-            match crate::save_settings(&settings) {
+            match crate::persist_imported_settings(&settings) {
                 Ok(()) => {
                     let mut failure: Option<String> = None;
                     if let Some(bundle) = bundle {
@@ -13013,6 +13102,10 @@ fn export_settings(app: *mut App, ini: bool) {
                     crate::ini_settings_value(&settings.default_profile),
                     crate::ini_settings_value(&settings.default_format),
                 );
+                if crate::config_text_carries_secret_or_held(&text) {
+                    err_box((*app).hwnd, "Export failed: the settings carry a secret");
+                    return;
+                }
                 match crate::atomic_write(&path, text.as_bytes()) {
                     Ok(()) => info_box(
                         (*app).hwnd,
@@ -13113,6 +13206,8 @@ fn clear_history(app: *mut App, owner: HWND) {
         ];
         let mut initial = DlgResult::default();
         initial.checked.insert(101, true);
+        let log = log_path();
+        let log_identity = log_file_identity(&log);
         if let Some(result) = run_dialog(owner, spec, initial, HashMap::new(), None) {
             if result.is_checked(101) {
                 (*app).history.clear();
@@ -13123,7 +13218,7 @@ fn clear_history(app: *mut App, owner: HWND) {
                 let _ = save_lines(&favorites_path(), &(*app).favorites);
             }
             if result.is_checked(103) {
-                let _ = std::fs::write(log_path(), "");
+                let _ = clear_log_at(&log, log_identity);
             }
             info_box(owner, "History cleared.");
         }
@@ -13132,9 +13227,10 @@ fn clear_history(app: *mut App, owner: HWND) {
 fn view_log(app: *mut App) {
     unsafe {
         let path = log_path();
-        if !path.exists() {
-            let _ = std::fs::write(&path, "");
+        if std::fs::symlink_metadata(&path).is_err() {
+            let _ = crate::atomic_write(&path, b"");
         }
+        let identity = log_file_identity(&path);
         let text = match crate::read_small_config(&path) {
             Some(raw) => crate::decode_config_text(&raw),
             None => "(log is too large to display)".to_string(),
@@ -13166,13 +13262,15 @@ fn view_log(app: *mut App) {
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             match id {
                 102 => {
-                    if !shell_open(ctx.hwnd, "open", &path_cb) {
+                    if log_file_identity(&path_cb) != identity
+                        || !shell_open(ctx.hwnd, "open", &path_cb) {
                         err_box(ctx.hwnd, "Cannot open the log file.");
                     }
                 }
                 103 => {
-                    let _ = std::fs::write(&path_cb, "");
+                    if clear_log_at(&path_cb, identity).is_ok() {
                     ctx.set(101, "");
+                }
                 }
                 _ => {}
             }
@@ -13275,7 +13373,11 @@ fn archive_identity(path: &Path) -> Option<crate::ArchiveIdentity> {
 /// change underneath the open dialog is never applied
 /// on the strength of a confirmation that never saw it.
 fn sfx_env_snapshot() -> Vec<(&'static str, Option<String>)> {
-    let non_empty = |key: &str| extra_get(key).filter(|v| !v.is_empty());
+    // One extra snapshot: the Setup command and the
+    // fields around it come from one version, never a
+    // mixture a swap between per-key rereads could pair.
+    let extra = extra_snapshot();
+    let non_empty = |key: &str| extra.get(key).filter(|v| !v.is_empty()).cloned();
     vec![
         ("RUSTAR_SFX_TITLE", non_empty("sfx_title")),
         ("RUSTAR_SFX_TEXT", non_empty("sfx_text")),
@@ -13283,7 +13385,7 @@ fn sfx_env_snapshot() -> Vec<(&'static str, Option<String>)> {
         ("RUSTAR_SFX_SETUP", non_empty("sfx_setup")),
         (
             "RUSTAR_SFX_SILENT",
-            Some(if extra_flag("sfx_silent") { "1" } else { "0" }.to_string()),
+            Some(if extra.get("sfx_silent").map(|v| v.as_str()) == Some("1") { "1" } else { "0" }.to_string(),),
         ),
         (
             "RUSTAR_SFX_OVERWRITE",
@@ -13340,11 +13442,25 @@ fn info_dialog(app: *mut App) {
                             .unwrap_or_default(),
                     )
                 };
-                let _ = std::fs::remove_file(&copy);
+                crate::remove_snapshot_copy(&copy);
+                if crate::snapshot_set_recheck(&archive, 1).is_err()
+                    || archive_identity(&archive) != Some(identity)
+                {
+                    err_box(
+                        (*app).hwnd,
+                        "The archive changed while its information was being read; nothing was shown. Try again.",
+                    );
+                    return;
+                }
                 (Some(identity), read.0, read.1)
             }
             Ok(None) => {
+                // A set is bracketed by every part's
+                // digest, not only the first file's
+                // identity: an extra or swapped neighbour
+                // during the reads refuses.
                 let identity = archive_identity(&archive);
+                let snapshot = crate::convert_snapshot_for_dialog(&archive);
                 let read = {
                     let _guard = EnvGuard::neutral();
                     (
@@ -13355,7 +13471,10 @@ fn info_dialog(app: *mut App) {
                             .unwrap_or_default(),
                     )
                 };
-                if archive_identity(&archive) != identity {
+                let verified = snapshot
+                    .and_then(|snapshot| crate::convert_snapshot_verify_for_dialog(&snapshot))
+                    .is_ok();
+                if !verified || archive_identity(&archive) != identity {
                     err_box(
                         (*app).hwnd,
                         "The archive changed while its information was being read; nothing was shown. Try again.",
@@ -14116,7 +14235,8 @@ fn copy_files_to_clipboard(app: *mut App) {
             );
             return;
         }
-        (*app).view_temp_dirs.push(dir.clone());
+        let identity = crate::stable_file_identity(&dir);
+        (*app).view_temp_dirs.push((dir.clone(), identity));
         if clipboard_set_files((*app).hwnd, &files) {
             log_line(&format!("Copied {} files to clipboard", files.len()));
             if !errors.is_empty() {
@@ -19265,14 +19385,22 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
         ];
         spec.ok_text = "Close";
         spec.cancel_text = None;
+        // The list shown is the list acted on: selection
+        // indexes the captured names, never a reread that
+        // could name a different profile at that index.
+        let names = std::rc::Rc::new(std::cell::RefCell::new(crate::list_profiles()));
         let mut lists = HashMap::new();
-        lists.insert(101, crate::list_profiles());
+        lists.insert(101, names.borrow().clone());
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> = Box::new(move |ctx, id| {
             let owner = ctx.hwnd;
             let selected_name = ctx
                 .list_sel(101)
                 .first()
-                .and_then(|&i| crate::list_profiles().get(i).cloned());
+                .and_then(|&i| names.borrow().get(i).cloned());
+            let refresh = |ctx: &DlgCtx| {
+                *names.borrow_mut() = crate::list_profiles();
+                ctx.list_items(101, &names.borrow());
+            };
             match id {
                 101 => {
                     // Double-click a profile to use it.
@@ -19293,7 +19421,7 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
                     } else {
                         match crate::profile_save(&name) {
                             Ok(()) => {
-                                ctx.list_items(101, &crate::list_profiles());
+                                refresh(ctx);
                                 info_box(owner, &format!("Profile \"{name}\" saved."));
                             }
                             Err(e) => err_box(owner, &format!("Profile failed: {e}")),
@@ -19314,7 +19442,7 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
                     Some(name) => {
                         if confirm(owner, &format!("Delete profile \"{name}\"?")) {
                             match crate::profile_delete(&name) {
-                                Ok(()) => ctx.list_items(101, &crate::list_profiles()),
+                                Ok(()) => refresh(ctx),
                                 Err(e) => err_box(owner, &format!("Profile failed: {e}")),
                             }
                         }
@@ -19328,7 +19456,7 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
                             err_box(owner, "Enter the new profile name first.");
                         } else {
                             match crate::profile_rename(&name, &new_name) {
-                                Ok(()) => ctx.list_items(101, &crate::list_profiles()),
+                                Ok(()) => refresh(ctx),
                                 Err(e) => err_box(owner, &format!("Profile failed: {e}")),
                             }
                         }
@@ -19346,7 +19474,7 @@ fn profiles_dialog(_app: *mut App, owner: HWND) {
                     Some(name) => {
                         let delta = if id == 108 { -1 } else { 1 };
                         match crate::profile_move(&name, delta) {
-                            Ok(()) => ctx.list_items(101, &crate::list_profiles()),
+                            Ok(()) => refresh(ctx),
                             Err(e) => err_box(owner, &format!("Profile failed: {e}")),
                         }
                     }
