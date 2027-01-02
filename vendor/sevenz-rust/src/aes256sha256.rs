@@ -581,7 +581,7 @@ mod tests {
         // A 1 MiB password at a modest cycle count hashes
         // gigabytes: refused before deriving, not after.
         let long = vec![b'x'; 1024 * 1024];
-        assert!(get_aes_key(&[12 | 0x40, 0x10, 1, 2], &long).is_err());
+        assert!(get_aes_key(&[15 | 0x40, 0x10, 1, 2], &long).is_err());
         // An ordinary derivation succeeds and is cached:
         // the identical coder under the same password
         // reuses it even with the budget spent, while a
