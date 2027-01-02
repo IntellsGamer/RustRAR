@@ -7123,6 +7123,7 @@ mod decode_tests {
             size: 100,
             modified: Some((3, 4)),
             changed: Some((5, 6)),
+            digest: Some([7; 32]),
         };
         let changed = crate::ArchiveIdentity {
             size: 101,

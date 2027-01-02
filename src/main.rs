@@ -7568,6 +7568,20 @@ fn existing_rar_part_numbers(archive: &Path) -> Vec<u32> {
 /// naming did exactly that. Returns actual paths so removal
 /// never reconstructs a name in the wrong scheme.
 pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
+    existing_volume_files_bounded(archive, None)
+        .unwrap_or_default()
+}
+
+/// As `existing_volume_files`, refusing (None) once the
+/// directory scan or the match count passes the bound:
+/// a snapshot that must prove the whole set cannot treat
+/// a truncated scan as the set, and an unbounded scan of
+/// a hostile directory is unbounded work before any
+/// validation runs.
+fn existing_volume_files_bounded(
+    archive: &Path,
+    bound: Option<(usize, usize)>,
+) -> Option<Vec<PathBuf>> {
     let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
     let scan = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
     let fname = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -7591,7 +7605,12 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
     let fname_fold = volume_fold_key(&fname);
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(&scan) {
+        let mut scanned = 0usize;
         for e in rd.flatten() {
+            scanned += 1;
+            if bound.is_some_and(|(_, max_scan)| scanned > max_scan) {
+                return None;
+            }
             let name = e.file_name().to_string_lossy().into_owned();
             let lower = volume_fold_key(&name);
             let byte_split = lower
@@ -7639,11 +7658,14 @@ pub fn existing_volume_files(archive: &Path) -> Vec<PathBuf> {
                     });
             if byte_split || native_part || old_part || recovery || spanned {
                 out.push(e.path());
+                if bound.is_some_and(|(max_out, _)| out.len() > max_out) {
+                    return None;
+                }
             }
         }
     }
     out.sort();
-    out
+    Some(out)
 }
 
 /// -ver[n]: file version control. When an archiving update replaces
@@ -21936,17 +21958,85 @@ pub fn list_entry_infos_verified(path: &Path) -> io::Result<Vec<EntryInfo>> {
     Ok(infos)
 }
 
-/// Verified listing bracketed by the archive identity, for
-/// front ends that cache the entries: the returned identity
-/// is the version the entries came from, and a file replaced
-/// during the listing refuses instead of caching a mixture.
-/// Later pages compare the stored identity before combining
-/// cached entries with fresh metadata.
+/// A private copy of one archive file whose digest is
+/// proven to be the digest of the file at `path` when
+/// the copy finished, with that identity. Reading the
+/// copy binds the values shown to the exact bytes a
+/// later confirmation acts on: bracketing reads of the
+/// path itself with identity checks cannot do that,
+/// because a replacement swapped in for the reads and
+/// swapped back before the second check pairs one
+/// version's values with another version's identity.
+/// None when extraction reads neighbour files (a volume
+/// or legacy chain set), where one copy is not the set;
+/// those callers bracket with the set snapshot instead.
+/// The caller removes the copy.
+pub fn archive_snapshot_copy(
+    path: &Path,
+) -> io::Result<Option<(PathBuf, ArchiveIdentity)>> {
+    if volume_parts(path).is_some() {
+        return Ok(None);
+    }
+    let set = snapshot_set_paths(path)?;
+    if set.len() != 1 {
+        return Ok(None);
+    }
+    let (copy, copy_file) = staged_edit_file(path)?;
+    let result = (|| -> io::Result<ArchiveIdentity> {
+        let mut src = File::open(path)?;
+        let mut out = io::BufWriter::new(copy_file);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            check_cancel()?;
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        out.flush()?;
+        drop(out);
+        let identity = archive_identity(path)?;
+        if identity.digest != Some(hasher.finalize()) {
+            return Err(bad(&format!(
+                "{} changed while it was being read; refusing to show a mixed snapshot",
+                path.display()
+            )));
+        }
+        Ok(identity)
+    })();
+    match result {
+        Ok(identity) => Ok(Some((copy, identity))),
+        Err(e) => {
+            let _ = fs::remove_file(&copy);
+            Err(e)
+        }
+    }
+}
+
+/// Verified listing of one archive version, for front
+/// ends that cache the entries: the returned identity
+/// (digest included) is the version the entries came
+/// from. A single file is listed from a snapshot copy,
+/// so a replacement swapped in and back during the
+/// listing cannot pair its entries with the original's
+/// identity; a set is bracketed by every part's digest.
+/// Later pages compare the stored identity before
+/// combining cached entries with fresh metadata.
 pub fn list_entry_infos_snapshot(
     path: &Path,
 ) -> io::Result<(Vec<EntryInfo>, ArchiveIdentity)> {
+    if let Some((copy, identity)) = archive_snapshot_copy(path)? {
+        let infos = list_entry_infos_verified(&copy);
+        let _ = fs::remove_file(&copy);
+        return Ok((infos?, identity));
+    }
     let before = archive_identity(path)?;
+    let snapshot = convert_snapshot(path)?;
     let infos = list_entry_infos_verified(path)?;
+    convert_snapshot_verify(&snapshot, "listing")?;
     if archive_identity(path)? != before {
         return Err(bad(&format!(
             "{} changed while it was being opened; refusing to cache a mixed listing",
@@ -30479,43 +30569,67 @@ struct ConvertSnapshotFile {
     digest: [u8; 32],
 }
 
-fn convert_snapshot(input: &Path) -> io::Result<Vec<ConvertSnapshotFile>> {
-    let mut paths = vec![input.to_path_buf()];
-    for part in volume_sibling_parts(input) {
-        // Cap before the alias scan, not after it: the
-        // scan is quadratic in look-alike names, so a cap
-        // checked only once the list is built bounds
-        // nothing.
-        if paths.len() > 10_000 {
+/// Snapshot bounds: the snapshot digests every part
+/// twice more before install, so both the part count
+/// and the directory scan that finds them are capped
+/// before the work starts, not after an unbounded list
+/// is built.
+const SNAPSHOT_MAX_PARTS: usize = 10_000;
+const SNAPSHOT_MAX_SCAN: usize = 200_000;
+
+/// Every file extraction of `input` may read, bounded:
+/// volume siblings plus the legacy cabinet/ARJ chain
+/// neighbours, which carry entry bytes exactly as
+/// volume parts do. A set too large to prove whole
+/// refuses instead of snapshotting a truncated subset.
+fn snapshot_set_paths(input: &Path) -> io::Result<Vec<PathBuf>> {
+    let siblings = volume_sibling_parts_bounded(
+        input,
+        Some((SNAPSHOT_MAX_PARTS, SNAPSHOT_MAX_SCAN)),
+    )
+    .ok_or_else(|| {
+        bad("volume set has too many parts to snapshot for convert")
+    })?;
+    let mut candidates = vec![input.to_path_buf()];
+    candidates.extend(siblings);
+    if let Ok(Format::Legacy(kind)) = detect(input) {
+        candidates.extend(legacy::set_files(input, kind));
+    }
+    let case_insensitive =
+        cfg!(any(windows, target_os = "macos", target_os = "ios"));
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for part in candidates {
+        if !seen.insert(alias_location_key(&part, case_insensitive)) {
+            continue;
+        }
+        if paths.len() >= SNAPSHOT_MAX_PARTS {
             return Err(bad(
                 "volume set has too many parts to snapshot for convert",
             ));
         }
-        if !paths.iter().any(|p| paths_alias(p, &part)) {
-            // A volume part reached through a link reads
-            // bytes from wherever the link points, outside
-            // the set being converted; refuse instead of
-            // snapshotting and extracting through it.
-            if fs::symlink_metadata(&part)
+        // A part reached through a link reads bytes from
+        // wherever the link points, outside the set being
+        // converted; refuse instead of snapshotting and
+        // extracting through it. The named input itself
+        // may be a link the user pointed at directly.
+        if part != input
+            && fs::symlink_metadata(&part)
                 .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
-            {
-                return Err(bad(&format!(
-                    "volume part {} is not a regular file; refusing to convert through it",
-                    part.display()
-                )));
-            }
-            paths.push(part);
+        {
+            return Err(bad(&format!(
+                "volume part {} is not a regular file; refusing to convert through it",
+                part.display()
+            )));
         }
+        paths.push(part);
     }
-    // The snapshot digests every part twice more before
-    // install; an unbounded sibling scan would turn a
-    // directory full of look-alike names into unbounded
-    // work before any entry is even listed.
-    if paths.len() > 10_000 {
-        return Err(bad(
-            "volume set has too many parts to snapshot for convert",
-        ));
-    }
+    Ok(paths)
+}
+
+fn convert_snapshot(input: &Path) -> io::Result<Vec<ConvertSnapshotFile>> {
+    let paths = snapshot_set_paths(input)?;
     let mut snapshot = Vec::new();
     for path in paths {
         snapshot.push(ConvertSnapshotFile {
@@ -30552,18 +30666,17 @@ fn convert_snapshot_verify(
                 .entry(alias_location_key(&file.path, case_insensitive))
                 .or_default() += 1;
         }
-        let mut now = vec![first.path.clone()];
-        let mut seen_locations: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        seen_locations
-            .insert(alias_location_key(&first.path, case_insensitive));
-        for part in volume_sibling_parts(&first.path) {
-            if seen_locations
-                .insert(alias_location_key(&part, case_insensitive))
-            {
-                now.push(part);
-            }
-        }
+        // The same bounded set computation as the
+        // snapshot itself, legacy chain neighbours
+        // included: a neighbour that appeared, vanished,
+        // or grew the set past the bound is a changed
+        // set, never a truncated list read as complete.
+        let now = snapshot_set_paths(&first.path).map_err(|_| {
+            bad(&format!(
+                "the volume set beside {} changed during the operation; refusing to install a result built from a mixed {what} snapshot",
+                first.path.display()
+            ))
+        })?;
         let same_set = now.len() == snapshot.len()
             && now.iter().all(|part| {
                 match locations.get_mut(&alias_location_key(
@@ -32034,6 +32147,33 @@ fn rewrite_zip_manual_expected(
     allow_locked: bool,
     expected: Option<[u8; 32]>,
 ) -> io::Result<(usize, usize)> {
+    rewrite_zip_manual_validated(
+        path,
+        decide,
+        comment_override,
+        append,
+        allow_locked,
+        expected,
+        |_| Ok(()),
+    )
+}
+
+/// As `rewrite_zip_manual_expected`, with a validation
+/// run on the staged copy before it is rewritten: the
+/// staged bytes are the bytes acted on and installed,
+/// so a decision validated against an earlier listing
+/// is rechecked against exactly those bytes, whatever
+/// was swapped in and back at the archive path while
+/// the listing was read.
+fn rewrite_zip_manual_validated(
+    path: &Path,
+    decide: impl FnMut(&ZipCdRecord) -> ZipKeep,
+    comment_override: Option<&[u8]>,
+    append: &[&CollectEntry],
+    allow_locked: bool,
+    expected: Option<[u8; 32]>,
+    validate: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<(usize, usize)> {
     if detect(path)? != Format::Zip {
         return Err(bad("only ZIP archives can be modified in place"));
     }
@@ -32048,6 +32188,7 @@ fn rewrite_zip_manual_expected(
         "modifying the archive",
         expected,
         |staged| {
+            validate(staged)?;
             rewrite_zip_manual_raw(staged, &mut decide, comment_override, append, allow_locked)
         },
     )
@@ -34379,6 +34520,16 @@ fn internal_gap_len(path: &Path) -> Option<u64> {
 /// excluded: their bytes are parity for the set, checked
 /// by the recovery commands themselves.
 fn volume_sibling_parts(path: &Path) -> Vec<PathBuf> {
+    volume_sibling_parts_bounded(path, None).unwrap_or_default()
+}
+
+/// Bounded sibling scan for snapshot validation: None
+/// when the directory or the set is too large to prove
+/// whole, instead of a truncated list read as complete.
+fn volume_sibling_parts_bounded(
+    path: &Path,
+    bound: Option<(usize, usize)>,
+) -> Option<Vec<PathBuf>> {
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -34398,17 +34549,20 @@ fn volume_sibling_parts(path: &Path) -> Vec<PathBuf> {
     }
     let mut parts: Vec<PathBuf> = Vec::new();
     for base in &bases {
-        for part in existing_volume_files(base) {
+        for part in existing_volume_files_bounded(base, bound)? {
             if part.is_file()
                 && !ends_with_ci(&part.to_string_lossy(), ".rev")
                 && !parts.contains(&part)
             {
                 parts.push(part);
+                if bound.is_some_and(|(max_out, _)| parts.len() > max_out) {
+                    return None;
+                }
             }
         }
     }
     parts.sort();
-    parts
+    Some(parts)
 }
 
 /// Refuse an in-place edit that would drop appended or
@@ -36661,11 +36815,18 @@ pub fn delete_entries(path: &Path, names: &[String]) -> io::Result<()> {
 /// uppercase mapping is multi-character (ß, ligatures)
 /// stays itself, as NTFS keeps it distinct. Trailing
 /// dots/spaces in a component are insignificant unless
-/// incompatible names are allowed.
+/// incompatible names are allowed. Both separators
+/// split (a backslash spelling extracts as the slash
+/// spelling on Windows), empty and dot components name
+/// the same path, and a colon component is an alternate
+/// stream of the name before it, so each folds to that
+/// name.
 fn rename_fold_key(name: &str, allow_incompatible: bool) -> String {
-    name.trim_end_matches('/')
-        .split('/')
+    name.trim_end_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
         .map(|part| {
+            let part = part.split(':').next().unwrap_or(part);
             let part = if allow_incompatible {
                 part
             } else {
@@ -36691,6 +36852,121 @@ fn rename_fold_key(name: &str, allow_incompatible: bool) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Map one entry name through rename pairs by its
+/// original name: the pair index and the final name.
+fn rename_map_name(
+    renames: &[(String, String)],
+    name: &str,
+) -> Option<(usize, String)> {
+    let base = name.trim_end_matches('/');
+    for (idx, (old, new)) in renames.iter().enumerate() {
+        if base == old {
+            let slash = if name.ends_with('/') { "/" } else { "" };
+            return Some((idx, format!("{new}{slash}")));
+        }
+        let old_prefix = format!("{old}/");
+        if let Some(rest) = name.strip_prefix(&old_prefix) {
+            return Some((idx, format!("{new}/{rest}")));
+        }
+    }
+    None
+}
+
+/// Validate rename pairs against one exact namespace:
+/// every source present, every resulting ZIP name
+/// within the u16 fields, and no collision in the final
+/// namespace (duplicate targets, an unchanged entry at
+/// or under a target, a file standing where a target
+/// parent directory must go, fold variants). Entries
+/// renamed by the same pair keep their relative names
+/// and do not collide with each other. Run on the
+/// listing and again on the bytes actually rewritten,
+/// so a namespace swapped in for the listing and back
+/// before the rewrite cannot smuggle an unchecked
+/// collision into the result.
+fn validate_rename_namespace(
+    entries: &[(String, bool)],
+    renames: &[(String, String)],
+    zip: bool,
+    display: &Path,
+) -> io::Result<()> {
+    for (old, _) in renames {
+        let old_prefix = format!("{old}/");
+        let found = entries.iter().any(|(name, _)| {
+            name.trim_end_matches('/') == old
+                || name.starts_with(&old_prefix)
+        });
+        if !found {
+            return Err(bad(&format!(
+                "entry {old} not found in {}",
+                display.display()
+            )));
+        }
+    }
+    // (final name, is_dir, source pair when renamed)
+    let finals: Vec<(String, bool, Option<usize>)> = entries
+        .iter()
+        .map(|(name, is_dir)| match rename_map_name(renames, name) {
+            Some((idx, final_name)) => (final_name, *is_dir, Some(idx)),
+            None => (name.clone(), *is_dir, None),
+        })
+        .collect();
+    if zip {
+        for (final_name, _, pair) in &finals {
+            if pair.is_some() && final_name.len() > 0xFFFF {
+                return Err(bad(&format!(
+                    "entry name too long for ZIP (over 65535 bytes): {}...",
+                    final_name.chars().take(64).collect::<String>()
+                )));
+            }
+        }
+    }
+    let allow_incompatible =
+        env::var("RUSTAR_ONI").is_ok_and(|v| v == "1");
+    let fold_keys: Vec<String> = finals
+        .iter()
+        .map(|(name, _, _)| rename_fold_key(name, allow_incompatible))
+        .collect();
+    // A target directory that already holds unchanged
+    // entries is a collision even when the archive stores
+    // no explicit directory entry for it.
+    for (_, new) in renames {
+        let target = rename_fold_key(new, allow_incompatible);
+        if finals.iter().zip(fold_keys.iter()).any(|((_, _, pair), key)| {
+            pair.is_none()
+                && (key == &target
+                    || key.starts_with(&format!("{target}/")))
+        }) {
+            return Err(bad(&format!("entry {new} already exists")));
+        }
+    }
+    for (i, (final_name, is_dir, pair)) in finals.iter().enumerate() {
+        let Some(pair) = pair else { continue };
+        for (j, (_, other_is_dir, other_pair)) in
+            finals.iter().enumerate()
+        {
+            if i == j || *other_pair == Some(*pair) {
+                continue;
+            }
+            let (mine, theirs) = (&fold_keys[i], &fold_keys[j]);
+            let collision = mine == theirs
+                || (other_pair.is_none()
+                    && theirs.starts_with(&format!("{mine}/")))
+                || (!other_is_dir
+                    && mine.starts_with(&format!("{theirs}/")))
+                || (!is_dir
+                    && theirs.starts_with(&format!("{mine}/")));
+            if collision {
+                return Err(bad(&format!(
+                    "entry {} already exists",
+                    final_name.trim_end_matches('/')
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn rename_entry(path: &Path, old: &str, new: &str) -> io::Result<()> {
@@ -36811,10 +37087,17 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
     // was never checked.
     let expected: Vec<(PathBuf, [u8; 32])> = {
         let mut files = vec![path.to_path_buf()];
-        files.extend(volume_sibling_parts(path));
+        let siblings = volume_sibling_parts_bounded(
+            path,
+            Some((SNAPSHOT_MAX_PARTS, SNAPSHOT_MAX_SCAN)),
+        )
+        .ok_or_else(|| {
+            bad("volume set has too many parts to validate for rename")
+        })?;
+        files.extend(siblings);
         files.sort();
         files.dedup();
-        if files.len() > 10_000 {
+        if files.len() > SNAPSHOT_MAX_PARTS {
             return Err(bad(
                 "volume set has too many parts to validate for rename",
             ));
@@ -36826,103 +37109,78 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
         digests
     };
     let infos = list_entry_infos(path)?;
-    for (old, _) in &renames {
-        let old_prefix = format!("{old}/");
-        let found = infos
-            .iter()
-            .any(|e| e.name.trim_end_matches('/') == old || e.name.starts_with(&old_prefix));
-        if !found {
-            // No rewrite on a missing entry.
-            return Err(bad(&format!("entry {old} not found in {}", path.display())));
+    // Bracket the listing with the digests: a version
+    // swapped in for the listing and left in place
+    // refuses here, and the rewrite revalidates the
+    // namespace of the exact bytes it acts on, which
+    // covers a swap back before this check.
+    for (file, want) in &expected {
+        if file_digest(file).ok() != Some(*want) {
+            return Err(bad(&format!(
+                "{} changed since it was validated; refusing to rename in a different version",
+                file.display()
+            )));
         }
     }
-    // Map every entry through the pairs by its original name.
-    let map_name = |name: &str| -> Option<(usize, String)> {
-        let base = name.trim_end_matches('/');
-        for (idx, (old, new)) in renames.iter().enumerate() {
-            if base == old {
-                let slash = if name.ends_with('/') { "/" } else { "" };
-                return Some((idx, format!("{new}{slash}")));
-            }
-            let old_prefix = format!("{old}/");
-            if let Some(rest) = name.strip_prefix(&old_prefix) {
-                return Some((idx, format!("{new}/{rest}")));
-            }
-        }
-        None
-    };
-    // (final name, is_dir, source pair when renamed)
-    let finals: Vec<(String, bool, Option<usize>)> = infos
+    let entries: Vec<(String, bool)> = infos
         .iter()
-        .map(|e| match map_name(&e.name) {
-            Some((idx, final_name)) => (final_name, e.is_dir, Some(idx)),
-            None => (e.name.clone(), e.is_dir, None),
-        })
+        .map(|e| (e.name.clone(), e.is_dir))
         .collect();
-    if format == Format::Zip {
-        // Every resulting name must fit the u16 name-length
-        // fields, including children lengthened by a renamed
-        // parent directory.
-        for (final_name, _, pair) in &finals {
-            if pair.is_some() && final_name.len() > 0xFFFF {
-                return Err(bad(&format!(
-                    "entry name too long for ZIP (over 65535 bytes): {}...",
-                    final_name.chars().take(64).collect::<String>()
-                )));
-            }
-        }
-    }
-    // Collision precheck against the final namespace, before
-    // any rewrite: duplicate targets, an unchanged entry at
-    // or under a target, a file standing where a target
-    // parent directory must go, and fold variants (NTFS
-    // folds case and trailing dots/spaces, so a staging
-    // rename onto such a variant would delete that entry).
-    // Entries renamed by the same pair (a directory and its
-    // children, duplicate copies of one entry) keep their
-    // relative names and do not collide with each other.
-    let allow_incompatible = env::var("RUSTAR_ONI").is_ok_and(|v| v == "1");
-    let fold_keys: Vec<String> = finals
-        .iter()
-        .map(|(name, _, _)| rename_fold_key(name, allow_incompatible))
-        .collect();
-    // A target directory that already holds unchanged
-    // entries is a collision even when the archive stores
-    // no explicit directory entry for it.
-    for (_, new) in &renames {
-        let target = rename_fold_key(new, allow_incompatible);
-        if finals.iter().zip(fold_keys.iter()).any(|((_, _, pair), key)| {
-            pair.is_none() && (key == &target || key.starts_with(&format!("{target}/")))
-        }) {
-            return Err(bad(&format!("entry {new} already exists")));
-        }
-    }
-    for (i, (final_name, is_dir, pair)) in finals.iter().enumerate() {
-        let Some(pair) = pair else { continue };
-        for (j, (_, other_is_dir, other_pair)) in finals.iter().enumerate() {
-            if i == j || *other_pair == Some(*pair) {
-                continue;
-            }
-            let (mine, theirs) = (&fold_keys[i], &fold_keys[j]);
-            let collision = mine == theirs
-                || (other_pair.is_none() && theirs.starts_with(&format!("{mine}/")))
-                || (!other_is_dir && mine.starts_with(&format!("{theirs}/")))
-                || (!is_dir && theirs.starts_with(&format!("{mine}/")));
-            if collision {
-                return Err(bad(&format!(
-                    "entry {} already exists",
-                    final_name.trim_end_matches('/')
-                )));
-            }
-        }
-    }
+    validate_rename_namespace(
+        &entries,
+        &renames,
+        format == Format::Zip,
+        path,
+    )?;
     if format == Format::Rar {
         // Repack preserves solid/encryption/volumes. Sources
         // move to staging names first so swaps and chains do
         // not collide with destinations that are themselves
         // being renamed away.
         let renames_c = renames.clone();
-        rewrite_rar_entries_expected(path, true, &expected, |staging, _infos| {
+        let display = path.to_path_buf();
+        rewrite_rar_entries_expected(path, true, &expected, |staging, infos| {
+            // Revalidate against the acted namespace: the
+            // extracted tree is what gets renamed and
+            // repacked, so a listing read from a version
+            // swapped in and back cannot leave a fold
+            // collision unchecked in the tree. The listed
+            // entries are checked too, for duplicates the
+            // tree collapses.
+            let listed: Vec<(String, bool)> = infos
+                .iter()
+                .map(|e| (e.name.clone(), e.is_dir))
+                .collect();
+            validate_rename_namespace(
+                &listed,
+                &renames_c,
+                false,
+                &display,
+            )?;
+            let mut tree: Vec<(String, bool)> = Vec::new();
+            let mut stack = vec![staging.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let meta = fs::symlink_metadata(entry.path())?;
+                    let rel = entry
+                        .path()
+                        .strip_prefix(staging)
+                        .unwrap_or(&entry.path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    tree.push((rel, meta.is_dir()));
+                    if meta.is_dir() {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+            validate_rename_namespace(
+                &tree,
+                &renames_c,
+                false,
+                &display,
+            )?;
             let mut temps: Vec<PathBuf> = Vec::with_capacity(renames_c.len());
             for (idx, (old, _)) in renames_c.iter().enumerate() {
                 let src = staging.join(old);
@@ -36957,9 +37215,11 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
             .iter()
             .find(|(file, _)| file == path)
             .map(|(_, digest)| *digest);
-        let (_copied, changed) = rewrite_zip_manual_expected(
+        let renames_c = renames.clone();
+        let display = path.to_path_buf();
+        let (_copied, changed) = rewrite_zip_manual_validated(
             path,
-            |rec| match map_name(&rec.name) {
+            |rec| match rename_map_name(&renames, &rec.name) {
                 Some((_, final_name)) => ZipKeep::Rename(final_name),
                 None => ZipKeep::Keep,
             },
@@ -36967,6 +37227,22 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
             &[],
             false,
             expected_digest,
+            |staged| {
+                // The staged records are the exact set
+                // being renamed; validate their namespace,
+                // not only the earlier listing's.
+                let records = zip_cd_records(staged)?;
+                let entries: Vec<(String, bool)> = records
+                    .iter()
+                    .map(|r| (r.name.clone(), r.is_dir))
+                    .collect();
+                validate_rename_namespace(
+                    &entries,
+                    &renames_c,
+                    true,
+                    &display,
+                )
+            },
         )?;
         if changed == 0 {
             return Err(bad(&format!(
@@ -40449,17 +40725,29 @@ fn paths_alias(a: &Path, b: &Path) -> bool {
 
 /// Identity of an archive file for snapshot bracketing:
 /// stable file identity, size, and modification/change
-/// times. Size and mtime alone are weak (a same-size
-/// replacement can restore both); the stable identity
-/// catches replacement and the change time catches an
-/// in-place edit with a restored mtime, since setting
-/// times itself updates the change time.
+/// times, and the content digest. Size and mtime alone
+/// are weak (a same-size replacement can restore both),
+/// the stable identity catches replacement, and the
+/// change time catches an in-place edit with a restored
+/// mtime where the platform reports one; on platforms
+/// whose change time is really the creation time, a
+/// same-size in-place edit with restored times forges
+/// every field but the digest, so the digest is part of
+/// the identity a dialog confirmation binds to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArchiveIdentity {
     pub stable: Option<(u64, u64)>,
     pub size: u64,
     pub modified: Option<(i64, u32)>,
     pub changed: Option<(i64, u32)>,
+    pub digest: Option<[u8; 32]>,
+}
+
+/// Content digest of one archive file, for binding a
+/// confirmed decision to the exact bytes it was made
+/// against.
+pub fn archive_digest(path: &Path) -> io::Result<[u8; 32]> {
+    file_digest(path)
 }
 
 pub fn archive_identity(path: &Path) -> io::Result<ArchiveIdentity> {
@@ -40487,12 +40775,226 @@ pub fn archive_identity(path: &Path) -> io::Result<ArchiveIdentity> {
     };
     #[cfg(not(any(unix, windows)))]
     let (modified, changed) = (None, None);
+    // Only a regular file is digested: opening a fifo or
+    // device to hash it would block or stream, and such
+    // a path is never the archive a dialog confirmed.
+    let digest = if meta.is_file() {
+        Some(file_digest(path)?)
+    } else {
+        None
+    };
     Ok(ArchiveIdentity {
         stable: stable_file_identity(path),
         size: meta.len(),
         modified,
         changed,
+        digest,
     })
+}
+
+/// The edits one Archive information confirmation asks
+/// for, applied as one bound operation.
+pub struct ArchiveInfoActions {
+    pub unlock: bool,
+    pub comment: Option<String>,
+    pub sfx_add: bool,
+    pub sfx_remove: bool,
+    pub protect_percent: Option<u32>,
+    pub recovery_volumes: u32,
+    pub lock: bool,
+}
+
+/// Apply Archive information edits to the exact archive
+/// version the dialog showed. The digest is rechecked
+/// before the first edit and against the known
+/// intermediate digest before every later one, so a
+/// version swapped in under the open dialog (or between
+/// steps) is never edited on the strength of decisions
+/// made against another version. A digest-verified
+/// backup is taken first; a failed step rolls the
+/// archive back to it, removing a created SFX/recovery
+/// output only while it is still the file this
+/// operation made, and never overwriting a file that
+/// changed underneath the rollback.
+pub fn apply_archive_info_actions(
+    path: &Path,
+    expected_digest: [u8; 32],
+    actions: &ArchiveInfoActions,
+) -> Result<(PathBuf, Vec<String>), String> {
+    if archive_digest(path).ok() != Some(expected_digest) {
+        return Err(
+            "The archive changed while Archive information was open; nothing was applied. Reopen Archive information to review the current state."
+                .to_string(),
+        );
+    }
+    let (backup, backup_file) =
+        staged_edit_file(path).map_err(|e| e.to_string())?;
+    let backup_result = (|| -> io::Result<()> {
+        let mut out = io::BufWriter::new(backup_file);
+        copy_cancel(&mut File::open(path)?, &mut out)?;
+        out.flush()
+    })();
+    if let Err(e) = backup_result {
+        let _ = fs::remove_file(&backup);
+        return Err(format!("Cannot back up the archive: {e}"));
+    }
+    if archive_digest(&backup).ok() != Some(expected_digest)
+        || archive_digest(path).ok() != Some(expected_digest)
+    {
+        let _ = fs::remove_file(&backup);
+        return Err(
+            "The archive changed while Archive information was open; nothing was applied. Reopen Archive information to review the current state."
+                .to_string(),
+        );
+    }
+    let mut current = path.to_path_buf();
+    let mut current_digest = expected_digest;
+    let mut created: Vec<(PathBuf, [u8; 32])> = Vec::new();
+    let mut done: Vec<String> = Vec::new();
+    let mut run = |current: &mut PathBuf,
+                   current_digest: &mut [u8; 32],
+                   created: &mut Vec<(PathBuf, [u8; 32])>,
+                   done: &mut Vec<String>|
+     -> Result<(), String> {
+        let mut step = |name: &str,
+                        current: &Path,
+                        current_digest: &mut [u8; 32],
+                        action: &dyn Fn(&Path) -> io::Result<()>|
+         -> Result<(), String> {
+            // Recheck before acting, never after: the
+            // step must run on the known intermediate
+            // bytes, not on whatever replaced them.
+            if archive_digest(current).ok() != Some(*current_digest) {
+                return Err(
+                    "The archive changed while its options were being applied; the original was restored."
+                        .to_string(),
+                );
+            }
+            action(current)
+                .map_err(|e| format!("{name} failed: {e}"))?;
+            *current_digest = archive_digest(current)
+                .map_err(|e| format!("{name} failed: {e}"))?;
+            Ok(())
+        };
+        if actions.unlock {
+            step("Unlock", current, current_digest, &|p| {
+                lock_archive(p, false)
+            })?;
+            done.push("unlocked".to_string());
+        }
+        if let Some(text) = &actions.comment {
+            step("Set comment", current, current_digest, &|p| {
+                comment(p, Some(text))
+            })?;
+            done.push("comment set".to_string());
+        }
+        if actions.sfx_add {
+            if archive_digest(current).ok() != Some(*current_digest) {
+                return Err(
+                    "The archive changed while its options were being applied; the original was restored."
+                        .to_string(),
+                );
+            }
+            let next = convert_to_sfx(current)
+                .map_err(|e| format!("Add SFX module failed: {e}"))?;
+            *current_digest = archive_digest(&next)
+                .map_err(|e| format!("Add SFX module failed: {e}"))?;
+            created.push((next.clone(), *current_digest));
+            *current = next;
+            done.push("SFX module added".to_string());
+        }
+        if actions.sfx_remove {
+            if archive_digest(current).ok() != Some(*current_digest) {
+                return Err(
+                    "The archive changed while its options were being applied; the original was restored."
+                        .to_string(),
+                );
+            }
+            let next = convert_from_sfx(current)
+                .map_err(|e| format!("Remove SFX module failed: {e}"))?;
+            *current_digest = archive_digest(&next)
+                .map_err(|e| format!("Remove SFX module failed: {e}"))?;
+            created.push((next.clone(), *current_digest));
+            *current = next;
+            done.push("SFX module removed".to_string());
+        }
+        if let Some(percent) = actions.protect_percent {
+            step("Protect", current, current_digest, &|p| {
+                protect(p, percent)
+            })?;
+            done.push(format!("recovery record {percent}%"));
+        }
+        if actions.recovery_volumes > 0 {
+            let before: std::collections::HashSet<PathBuf> =
+                existing_volume_files(current).into_iter().collect();
+            step("Recovery volumes", current, current_digest, &|p| {
+                rv_cmd(p, actions.recovery_volumes)
+            })?;
+            for part in existing_volume_files(current) {
+                if !before.contains(&part) {
+                    if let Ok(digest) = archive_digest(&part) {
+                        created.push((part, digest));
+                    }
+                }
+            }
+            done.push(format!(
+                "{} recovery volume(s)",
+                actions.recovery_volumes
+            ));
+        }
+        if actions.lock {
+            step("Lock", current, current_digest, &|p| {
+                lock_archive(p, true)
+            })?;
+            done.push("locked".to_string());
+        }
+        Ok(())
+    };
+    match run(&mut current, &mut current_digest, &mut created, &mut done) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok((current, done))
+        }
+        Err(e) => {
+            // Roll back only over files still provably
+            // this operation's: the current archive at its
+            // known intermediate digest, created outputs
+            // at theirs. Anything else is left alone and
+            // the backup is kept beside the archive.
+            let mut restored = true;
+            for (file, digest) in created.iter().rev() {
+                if file != path
+                    && archive_digest(file).ok() == Some(*digest)
+                {
+                    restored &= fs::remove_file(file).is_ok();
+                }
+            }
+            let original_state = archive_digest(path).ok();
+            if original_state == Some(expected_digest) {
+                let _ = fs::remove_file(&backup);
+            } else if original_state.is_none()
+                && fs::symlink_metadata(path).is_err()
+                || (current == path
+                    && original_state == Some(current_digest))
+            {
+                restored &=
+                    rename_preserving_mode(&backup, path).is_ok();
+                if restored {
+                    return Err(e);
+                }
+            } else {
+                restored = false;
+            }
+            if restored {
+                Err(e)
+            } else {
+                Err(format!(
+                    "{e}; the original could not be restored in place and its backup is kept at {}",
+                    backup.display()
+                ))
+            }
+        }
+    }
 }
 
 /// One target's staged-install state, for identity-aware
@@ -53852,6 +54354,119 @@ mod tests {
             .map(|e| e.name.clone())
             .collect();
         assert!(names.iter().any(|n| n.ends_with("B.txt")), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_dialog_rename_identity_guards() {
+        let _lock = env_lock();
+        env::remove_var("RUSTAR_ONI");
+        set_password(None);
+        let dir = unique_temp_dir("rustrar-snapshot-identity").unwrap();
+        let a = dir.join("a.txt");
+        fs::write(&a, b"alpha").unwrap();
+        let arc = dir.join("arc.zip");
+        create_archive(&arc, &[a.to_string_lossy().into_owned()]).unwrap();
+        let intact = fs::read(&arc).unwrap();
+
+        // Fold equivalence covers both separators, dot
+        // components, and alternate-stream spellings, not
+        // only case.
+        assert_eq!(
+            rename_fold_key("dir\\File.txt", false),
+            rename_fold_key("dir/./file.txt", false)
+        );
+        assert_eq!(
+            rename_fold_key("file.txt:stream", false),
+            rename_fold_key("FILE.txt", false)
+        );
+        // A namespace swapped in for the listing and back
+        // before the rewrite is judged on the acted
+        // entries: the collision only they carry refuses.
+        let renames = vec![("a.txt".to_string(), "b.txt".to_string())];
+        let listed = vec![("a.txt".to_string(), false)];
+        validate_rename_namespace(&listed, &renames, true, &arc).unwrap();
+        let acted = vec![
+            ("a.txt".to_string(), false),
+            ("B.txt".to_string(), false),
+        ];
+        assert!(
+            validate_rename_namespace(&acted, &renames, true, &arc)
+                .is_err()
+        );
+        let acted_backslash = vec![
+            ("a.txt".to_string(), false),
+            ("dir\\b.txt".to_string(), false),
+        ];
+        let renames_dir =
+            vec![("a.txt".to_string(), "dir/b.txt".to_string())];
+        assert!(validate_rename_namespace(
+            &acted_backslash,
+            &renames_dir,
+            true,
+            &arc
+        )
+        .is_err());
+
+        // Identity carries the digest: a same-size
+        // in-place edit is a different version even with
+        // every metadata field restored.
+        let before = archive_identity(&arc).unwrap();
+        let mut forged = intact.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        fs::write(&arc, &forged).unwrap();
+        assert_ne!(archive_identity(&arc).unwrap(), before);
+        fs::write(&arc, &intact).unwrap();
+
+        // The snapshot copy is digest-proven against the
+        // path and lists the same entries.
+        let (copy, identity) = archive_snapshot_copy(&arc)
+            .unwrap()
+            .expect("single archive snapshot copy");
+        assert_eq!(identity.digest, Some(archive_digest(&arc).unwrap()));
+        assert_eq!(list_entry_infos(&copy).unwrap().len(), 1);
+        let _ = fs::remove_file(&copy);
+
+        // Dialog actions bind to the confirmed digest and
+        // roll back a partial application byte-identical.
+        let digest = archive_digest(&arc).unwrap();
+        let actions = ArchiveInfoActions {
+            unlock: false,
+            comment: Some("new comment".to_string()),
+            sfx_add: false,
+            sfx_remove: false,
+            protect_percent: Some(0),
+            recovery_volumes: 0,
+            lock: false,
+        };
+        assert!(apply_archive_info_actions(&arc, [0; 32], &actions)
+            .is_err());
+        assert_eq!(fs::read(&arc).unwrap(), intact);
+        assert!(apply_archive_info_actions(&arc, digest, &actions)
+            .is_err());
+        assert_eq!(fs::read(&arc).unwrap(), intact);
+
+        // The bounded sibling scan refuses a truncated
+        // set instead of returning it as complete.
+        for n in 1..=3 {
+            fs::write(dir.join(format!("arc.zip.{n:03}")), b"x").unwrap();
+        }
+        assert!(existing_volume_files_bounded(&arc, Some((2, 100)))
+            .is_none());
+        assert!(existing_volume_files_bounded(&arc, Some((10, 2)))
+            .is_none());
+        assert!(snapshot_set_paths(&arc).is_ok());
+
+        // Rename through a symlink refuses and leaves the
+        // target byte-identical.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.zip");
+            std::os::unix::fs::symlink(&arc, &link).unwrap();
+            assert!(rename_entry(&link, "a.txt", "b.txt").is_err());
+            assert_eq!(fs::read(&arc).unwrap(), intact);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

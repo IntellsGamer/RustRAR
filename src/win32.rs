@@ -13261,6 +13261,30 @@ fn archive_identity(path: &Path) -> Option<crate::ArchiveIdentity> {
 /// they are shown as Archive / File to tell them apart).
 /// Comment, Options and SFX pages are editable actions, applied
 /// on OK through the core operations.
+/// SFX script options as environment pairs, read from
+/// the persisted settings at one moment. A dialog
+/// captures them when it opens (and again only when its
+/// own Advanced options page returns), so a settings
+/// change underneath the open dialog is never applied
+/// on the strength of a confirmation that never saw it.
+fn sfx_env_snapshot() -> Vec<(&'static str, Option<String>)> {
+    let non_empty = |key: &str| extra_get(key).filter(|v| !v.is_empty());
+    vec![
+        ("RUSTAR_SFX_TITLE", non_empty("sfx_title")),
+        ("RUSTAR_SFX_TEXT", non_empty("sfx_text")),
+        ("RUSTAR_SFX_PATH", non_empty("sfx_path")),
+        ("RUSTAR_SFX_SETUP", non_empty("sfx_setup")),
+        (
+            "RUSTAR_SFX_SILENT",
+            Some(if extra_flag("sfx_silent") { "1" } else { "0" }.to_string()),
+        ),
+        (
+            "RUSTAR_SFX_OVERWRITE",
+            non_empty("sfx_overwrite").filter(|v| v != "0"),
+        ),
+    ]
+}
+
 fn info_dialog(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
@@ -13283,31 +13307,66 @@ fn info_dialog(app: *mut App) {
         // percent, lock, SFX size), so applying them after
         // the archive changed underneath the open dialog
         // would overwrite the newer state with stale
-        // decisions. The identity brackets the snapshot reads
-        // on both sides: a change during the reads would pair
-        // values from one version with the identity of
-        // another, so it refuses instead of opening. The
-        // worker revalidates the same way before applying.
-        // The neutral guard keeps dialog/carried operation
+        // decisions. The identity carries the content
+        // digest, and a single archive is read from a
+        // digest-proven snapshot copy: bracketing path
+        // reads with identity checks would pair values
+        // from a version swapped in for the reads and
+        // back before the second check with the original's
+        // identity. The worker revalidates the digest
+        // before applying, with rollback on failure. The
+        // neutral guard keeps dialog/carried operation
         // options out of the reads.
-        let snapshot_identity = archive_identity(&archive);
-        let (meta, comment) = {
+        let snapshot_copy = {
             let _guard = EnvGuard::neutral();
-            (
-                crate::archive_meta(&archive),
-                crate::get_comment(&archive)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-            )
+            crate::archive_snapshot_copy(&archive)
         };
-        if archive_identity(&archive) != snapshot_identity {
-            err_box(
-                (*app).hwnd,
-                "The archive changed while its information was being read; nothing was shown. Try again.",
-            );
-            return;
-        }
+        let (snapshot_identity, meta, comment) = match snapshot_copy {
+            Ok(Some((copy, identity))) => {
+                let read = {
+                    let _guard = EnvGuard::neutral();
+                    (
+                        crate::archive_meta(&copy),
+                        crate::get_comment(&copy)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                    )
+                };
+                let _ = std::fs::remove_file(&copy);
+                (Some(identity), read.0, read.1)
+            }
+            Ok(None) => {
+                let identity = archive_identity(&archive);
+                let read = {
+                    let _guard = EnvGuard::neutral();
+                    (
+                        crate::archive_meta(&archive),
+                        crate::get_comment(&archive)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                    )
+                };
+                if archive_identity(&archive) != identity {
+                    err_box(
+                        (*app).hwnd,
+                        "The archive changed while its information was being read; nothing was shown. Try again.",
+                    );
+                    return;
+                }
+                (identity, read.0, read.1)
+            }
+            Err(_) => {
+                err_box(
+                    (*app).hwnd,
+                    "The archive changed while its information was being read; nothing was shown. Try again.",
+                );
+                return;
+            }
+        };
+        let snapshot_digest =
+            snapshot_identity.and_then(|identity| identity.digest);
         // The cached entries and totals pair only with the
         // archive version they were listed from; an external
         // replacement since opening must not mix its fresh
@@ -13319,9 +13378,6 @@ fn info_dialog(app: *mut App) {
             );
             return;
         }
-        let snapshot_comment = comment.clone();
-        let snapshot_locked = meta.locked;
-        let snapshot_sfx_size = meta.sfx_size;
         let (files, total, packed) = (*app).totals();
         let folders = entries.iter().filter(|e| e.is_dir).count();
         let ratio = if total > 0 {
@@ -13728,6 +13784,12 @@ fn info_dialog(app: *mut App) {
             prognosis_packed.clone(),
         );
         let copy_items = original_items.clone();
+        // SFX options captured at open; only this
+        // dialog's Advanced page refreshes the capture.
+        let sfx_capture = std::rc::Rc::new(std::cell::RefCell::new(
+            sfx_env_snapshot(),
+        ));
+        let sfx_capture_cb = sfx_capture.clone();
         let callback: Box<dyn FnMut(&DlgCtx, i32) -> DlgAction> =
             Box::new(move |ctx, id| {
                 match id {
@@ -13768,7 +13830,11 @@ fn info_dialog(app: *mut App) {
                             err_box(ctx.hwnd, "Cannot access the clipboard.");
                         }
                     }
-                    5107 => sfx_options_kv_dialog(ctx.hwnd),
+                    5107 => {
+                        sfx_options_kv_dialog(ctx.hwnd);
+                        *sfx_capture_cb.borrow_mut() =
+                            sfx_env_snapshot();
+                    }
                     _ => {}
                 }
                 DlgAction::Stay
@@ -13778,10 +13844,15 @@ fn info_dialog(app: *mut App) {
         else {
             return;
         };
-        extra_set(&[(
-            "info_estimate_auto",
-            if result.is_checked(3118) { "1" } else { "0" },
-        )]);
+        // Persist only an actual change from the value
+        // the dialog opened with, so confirming does not
+        // overwrite a settings change made underneath it.
+        if result.is_checked(3118) != estimate_auto {
+            extra_set(&[(
+                "info_estimate_auto",
+                if result.is_checked(3118) { "1" } else { "0" },
+            )]);
+        }
         let new_comment = result.get(2102).replace("\r\n", "\n");
         let comment_changed = new_comment != comment;
         let percent: u32 = result.get(4101).trim().parse().unwrap_or(0);
@@ -13798,30 +13869,36 @@ fn info_dialog(app: *mut App) {
         {
             return;
         }
-        // SFX script options travel through the environment, as in
-        // the Add flow. The guard is created inside the worker:
-        // holding it (and the env lock) on the UI thread across
-        // run_worker would deadlock against the worker's own guard.
+        // SFX script options travel through the
+        // environment, as in the Add flow, from the
+        // capture taken when the dialog opened (refreshed
+        // only by its Advanced page), never reread from
+        // settings after the confirmation. The guard is
+        // created inside the worker: holding it (and the
+        // env lock) on the UI thread across run_worker
+        // would deadlock against the worker's own guard.
         let sfx_env: Vec<(&'static str, Option<String>)> = if sfx_add {
-            let non_empty = |key: &str| {
-                extra_get(key).filter(|v| !v.is_empty())
-            };
-            vec![
-                ("RUSTAR_SFX_TITLE", non_empty("sfx_title")),
-                ("RUSTAR_SFX_TEXT", non_empty("sfx_text")),
-                ("RUSTAR_SFX_PATH", non_empty("sfx_path")),
-                ("RUSTAR_SFX_SETUP", non_empty("sfx_setup")),
-                (
-                    "RUSTAR_SFX_SILENT",
-                    Some(if extra_flag("sfx_silent") { "1" } else { "0" }.to_string()),
-                ),
-                (
-                    "RUSTAR_SFX_OVERWRITE",
-                    non_empty("sfx_overwrite").filter(|v| v != "0"),
-                ),
-            ]
+            sfx_capture.borrow().clone()
         } else {
             Vec::new()
+        };
+        let Some(snapshot_digest) = snapshot_digest else {
+            err_box(
+                (*app).hwnd,
+                "The archive changed since it was opened; reopen it before applying archive information.",
+            );
+            return;
+        };
+        let actions = crate::ArchiveInfoActions {
+            unlock: lock_changed && !result.is_checked(4106),
+            comment: comment_changed.then(|| new_comment.clone()),
+            sfx_add,
+            sfx_remove,
+            protect_percent: (percent != current_recovery
+                && percent > 0)
+                .then_some(percent),
+            recovery_volumes: volumes,
+            lock: lock_changed && result.is_checked(4106),
         };
         let owner = (*app).hwnd;
         let archive_worker = archive.clone();
@@ -13836,73 +13913,15 @@ fn info_dialog(app: *mut App) {
             let refs: Vec<(&str, Option<&str>)> =
                 sfx_env.iter().map(|(k, v)| (*k, v.as_deref())).collect();
             guard.set(&refs);
-            // Revalidate the pending snapshot: if the archive
-            // changed while the dialog was open (another
-            // operation, an external edit), the decisions
-            // computed from the stale snapshot must not be
-            // applied over the newer state. The identity
-            // brackets the fresh reads on both sides, so a
-            // change during them cannot slip through either.
-            {
-                let identity = archive_identity(&archive_worker);
-                let fresh_meta = crate::archive_meta(&archive_worker);
-                let fresh_comment = crate::get_comment(&archive_worker)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                if identity != snapshot_identity
-                    || archive_identity(&archive_worker) != snapshot_identity
-                    || fresh_comment != snapshot_comment
-                    || fresh_meta.recovery_percent.unwrap_or(0) != current_recovery
-                    || fresh_meta.locked != snapshot_locked
-                    || fresh_meta.sfx_size != snapshot_sfx_size
-                {
-                    return Err(
-                        "The archive changed while Archive information was open; nothing was applied. Reopen Archive information to review the current state."
-                            .to_string(),
-                    );
-                }
-            }
-            let mut current = archive_worker.clone();
-            let mut done: Vec<String> = Vec::new();
-            let step = |name: &str, r: io::Result<()>| -> Result<(), String> {
-                r.map_err(|e| format!("{name} failed: {e}"))
-            };
-            // Unlock first, lock last: the other operations refuse
-            // a locked archive.
-            if lock_changed && !result.is_checked(4106) {
-                step("Unlock", crate::lock_archive(&current, false))?;
-                done.push("unlocked".to_string());
-            }
-            if comment_changed {
-                step(
-                    "Set comment",
-                    crate::comment(&current, Some(&new_comment)),
-                )?;
-                done.push("comment set".to_string());
-            }
-            if sfx_add {
-                current = crate::convert_to_sfx(&current)
-                    .map_err(|e| format!("Add SFX module failed: {e}"))?;
-                done.push("SFX module added".to_string());
-            }
-            if sfx_remove {
-                current = crate::convert_from_sfx(&current)
-                    .map_err(|e| format!("Remove SFX module failed: {e}"))?;
-                done.push("SFX module removed".to_string());
-            }
-            if percent != current_recovery && percent > 0 {
-                step("Protect", crate::protect(&current, percent))?;
-                done.push(format!("recovery record {percent}%"));
-            }
-            if volumes > 0 {
-                step("Recovery volumes", crate::rv_cmd(&current, volumes))?;
-                done.push(format!("{volumes} recovery volume(s)"));
-            }
-            if lock_changed && result.is_checked(4106) {
-                step("Lock", crate::lock_archive(&current, true))?;
-                done.push("locked".to_string());
-            }
+            // Digest-bound application with rollback: the
+            // edits run only on the exact version the
+            // dialog showed, rechecked before every step,
+            // and a failed step restores the original.
+            let (current, done) = crate::apply_archive_info_actions(
+                &archive_worker,
+                snapshot_digest,
+                &actions,
+            )?;
             if let Ok(mut s) = slot_worker.lock() {
                 *s = Some(current.clone());
             }
@@ -14330,12 +14349,30 @@ fn repair_dialog(app: *mut App) {
             err_box((*app).hwnd, "The repaired archive would overwrite the source.");
             return;
         }
+        // The confirmation binds to these exact versions
+        // (digest included): a source or destination
+        // swapped after the dialog is not repaired over.
+        let src_identity = archive_identity(&src);
+        let out_identity = archive_identity(&out);
+        let out_exists = std::fs::symlink_metadata(&out).is_ok();
         let owner = (*app).hwnd;
         let src_worker = src.clone();
         let out_worker = out.clone();
         let outcome = run_worker(owner, "Repairing archive", move |_cancel| {
-            let mut guard = EnvGuard::new();
+            // Neutral guard: carried dialog operation
+            // options never bind a fixed repair action.
+            let mut guard = EnvGuard::neutral();
             guard.set(&[("RUSTAR_FORCE", Some("1"))]);
+            if archive_identity(&src_worker) != src_identity
+                || std::fs::symlink_metadata(&out_worker).is_ok()
+                    != out_exists
+                || archive_identity(&out_worker) != out_identity
+            {
+                return Err(
+                    "Repair failed: the archive or destination changed before repair started"
+                        .into(),
+                );
+            }
             crate::repair(&src_worker, Some(&out_worker))
                 .map(|()| {
                     format!(
@@ -14364,6 +14401,7 @@ fn repair_dialog(app: *mut App) {
 fn protect_dialog(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
+        let archive_identity_open = archive_identity(&archive);
         let mut spec = DlgSpec::new("Protect archive from damage", 300, 110);
         spec.controls = vec![
             label(ALWAYS, 8, 8, 284, "Recovery record size, percent of archive size:"),
@@ -14384,11 +14422,23 @@ fn protect_dialog(app: *mut App) {
                     return;
                 }
             };
-            extra_set(&[("recovery_percent", &percent.to_string())]);
+            if extra_get("recovery_percent").as_deref()
+                != Some(percent.to_string().as_str())
+            {
+                extra_set(&[("recovery_percent", &percent.to_string())]);
+            }
             let owner = (*app).hwnd;
             let archive_worker = archive.clone();
             let outcome = run_worker(owner, "Adding recovery record", move |_cancel| {
-                let _guard = EnvGuard::new();
+                let _guard = EnvGuard::neutral();
+                if archive_identity(&archive_worker)
+                    != archive_identity_open
+                {
+                    return Err(
+                        "Protect failed: the archive changed while the dialog was open"
+                            .into(),
+                    );
+                }
                 crate::protect(&archive_worker, percent)
                     .map(|()| {
                         format!(
@@ -14413,7 +14463,15 @@ fn protect_dialog(app: *mut App) {
 fn lock_dialog(app: *mut App) {
     unsafe {
         let Some(archive) = require_archive(app) else { return };
+        let archive_identity_open = archive_identity(&archive);
         let locked = crate::archive_locked(&archive);
+        if archive_identity(&archive) != archive_identity_open {
+            err_box(
+                (*app).hwnd,
+                "The archive changed while it was being read; try again.",
+            );
+            return;
+        }
         let question = if locked {
             format!(
                 "{} is locked. Unlock it so it can be modified again?",
@@ -14431,7 +14489,16 @@ fn lock_dialog(app: *mut App) {
         let owner = (*app).hwnd;
         let archive_worker = archive.clone();
         let outcome = run_worker(owner, "Locking archive", move |_cancel| {
-            let _guard = EnvGuard::new();
+            let _guard = EnvGuard::neutral();
+            if archive_identity(&archive_worker)
+                != archive_identity_open
+                || crate::archive_locked(&archive_worker) != locked
+            {
+                return Err(
+                    "Lock failed: the archive changed while the dialog was open"
+                        .into(),
+                );
+            }
             crate::lock_archive(&archive_worker, !locked)
                 .map(|()| {
                     format!(
