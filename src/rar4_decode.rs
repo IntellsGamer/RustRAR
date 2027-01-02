@@ -3539,6 +3539,13 @@ pub struct Archive {
     /// without limit or make each lookup scan every salt
     /// seen so far, which turns listing quadratic.
     key_cache: Vec<([u8; 8], [u8; 16], [u8; 16])>,
+    /// Derivations performed in this archive pass, charged
+    /// in operation-budget units (see `keys_for`). Header
+    /// encryption uses a fresh salt per header, so the
+    /// count grows with the entry count; the cap bounds a
+    /// flood of tiny forged headers demanding unbounded
+    /// hashing from a small archive.
+    kdf_work: u64,
 }
 
 impl Drop for Archive {
@@ -3611,6 +3618,7 @@ impl Archive {
             extraction_begun: false,
             password,
             key_cache: Vec::new(),
+            kdf_work: 0,
         })
     }
 
@@ -3619,6 +3627,28 @@ impl Archive {
             return Ok((*key, *iv));
         }
         let password = self.password.as_deref().ok_or_else(password_required)?;
+        // Aggregate budget, per archive and per operation:
+        // one derivation is 262144 SHA-1 rounds, charged as
+        // 4096 operation units, so the shared cap allows
+        // 16384 fresh-salt derivations (a large archive
+        // with encrypted headers derives once per header)
+        // and refuses a flood past that instead of hashing
+        // without bound. Reopening the archive, parallel
+        // workers and retries charge the same operation
+        // total and cannot restart the count.
+        const WORK_PER_DERIVATION: u64 = 1 << 12;
+        self.kdf_work = self
+            .kdf_work
+            .checked_add(WORK_PER_DERIVATION)
+            .filter(|total| *total <= crate::KDF_OPERATION_LIMIT)
+            .ok_or_else(|| {
+                corrupt("encryption key derivation work limit exceeded")
+            })?;
+        if !crate::charge_kdf_operation(WORK_PER_DERIVATION) {
+            return Err(corrupt(
+                "encryption key derivation work limit exceeded",
+            ));
+        }
         let (key, iv) = rar4_keys(password, salt);
         if self.key_cache.len() >= 64 {
             let (_, mut old_key, mut old_iv) = self.key_cache.remove(0);
@@ -3790,8 +3820,26 @@ impl Archive {
     fn advance_volume(&mut self) -> io::Result<()> {
         let next = self.volume + 1;
         let candidates = volume_candidates(&self.first_path, next, self.new_naming);
+        // Fold-aware resolution, matching the set scans:
+        // a part under a fold-equivalent spelling is this
+        // volume, and duplicate spellings refuse as
+        // ambiguous instead of picking the first.
+        let resolved = match crate::resolve_volume_candidate(&candidates) {
+            Ok(resolved) => resolved,
+            Err(ambiguous) => {
+                return Err(bad(format!(
+                    "ambiguous volume {next}: {} files match ({}) (bad archive)",
+                    ambiguous.len(),
+                    ambiguous
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        };
         let mut saw_old_rar = false;
-        for candidate in &candidates {
+        for candidate in resolved.iter() {
             if let Ok(mut file) = File::open(candidate) {
                 let mut sig = [0u8; 7];
                 let sig_len = file.read(&mut sig).unwrap_or(0);
@@ -5518,6 +5566,37 @@ mod tests {
             out.push((entry.name_lossy(), data));
         }
         Ok(out)
+    }
+
+    #[test]
+    fn kdf_budget_bounds_fresh_salt_flood() {
+        let dir = temp_dir("kdf-budget");
+        let path = write_archive(
+            &dir,
+            "a.rar",
+            &[main_block(0), end_block(0)],
+        );
+        let mut archive =
+            Archive::open_with_password(&path, Some("pw".to_string()))
+                .unwrap();
+        // With the per-archive budget spent, a fresh salt
+        // refuses instead of deriving; a cached salt still
+        // serves.
+        let cached = archive.keys_for(&[1u8; 8]).unwrap();
+        archive.kdf_work = crate::KDF_OPERATION_LIMIT;
+        assert!(archive.keys_for(&[2u8; 8]).is_err());
+        assert_eq!(archive.keys_for(&[1u8; 8]).unwrap(), cached);
+        // Reopening does not restart the operation budget.
+        let _operation = crate::KdfOperationGuard::begin();
+        assert!(crate::charge_kdf_operation(
+            crate::KDF_OPERATION_LIMIT
+        ));
+        let mut reopened =
+            Archive::open_with_password(&path, Some("pw".to_string()))
+                .unwrap();
+        assert!(reopened.keys_for(&[3u8; 8]).is_err());
+        drop(_operation);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

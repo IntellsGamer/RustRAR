@@ -126,8 +126,13 @@ impl<R: Read + Seek> Seek for Aes256Sha256Decoder<R> {
 /// tens of MiB) and still bounds a forged one to seconds.
 /// Identical coder properties under the same password
 /// derive once and reuse the key, so duplicated folders
-/// cost nothing extra. The budget resets when a new
-/// archive is opened or written (see `reset_kdf_budget`).
+/// cost nothing extra. The budget is scoped to one user
+/// operation, not one archive open: reopening an archive,
+/// listing then extracting, or converting between formats
+/// must not restart the count, so opening or writing an
+/// archive only drops cached keys and the caller resets
+/// the work total at the operation boundary (see
+/// `reset_kdf_budget`).
 const KDF_WORK_BUDGET: u64 = 1 << 31;
 const KDF_CACHE_ENTRIES: usize = 64;
 
@@ -144,22 +149,36 @@ thread_local! {
 }
 
 /// Start a fresh aggregate derivation budget, dropping any
-/// cached keys. Called when an archive is opened or a new
-/// one is written, so one archive's folders share a budget
-/// and the next archive is not charged for the last.
+/// cached keys. Called by the application at the boundary
+/// of one user operation; every archive opened or written
+/// inside that operation shares the budget.
 pub fn reset_kdf_budget() {
     KDF_STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.work = 0;
-        for (_, _, key, _) in state.cache.iter_mut() {
-            for byte in key.iter_mut() {
-                // SAFETY: volatile writes keep the wipe from
-                // being optimized away; the buffer is valid.
-                unsafe { std::ptr::write_volatile(byte, 0) };
-            }
-        }
-        state.cache.clear();
+        wipe_kdf_cache(&mut state);
     });
+}
+
+/// Drop cached keys without resetting the work total.
+/// Opening or writing an archive calls this so derived keys
+/// are not retained across archives, while the aggregate
+/// work budget keeps counting across the whole operation.
+pub(crate) fn clear_kdf_cache() {
+    KDF_STATE.with(|state| {
+        wipe_kdf_cache(&mut state.borrow_mut());
+    });
+}
+
+fn wipe_kdf_cache(state: &mut KdfState) {
+    for (_, _, key, _) in state.cache.iter_mut() {
+        for byte in key.iter_mut() {
+            // SAFETY: volatile writes keep the wipe from
+            // being optimized away; the buffer is valid.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+    state.cache.clear();
 }
 
 fn get_aes_key(properties: &[u8], password: &[u8]) -> Result<([u8; 32], [u8; 16]), crate::Error> {
@@ -503,7 +522,13 @@ mod tests {
         KDF_STATE.with(|state| state.borrow_mut().work = KDF_WORK_BUDGET);
         assert_eq!(get_aes_key(&[8, 0x10, 1], b"password").unwrap(), first);
         assert!(get_aes_key(&[8, 0x10, 2], b"password").is_err());
-        // A fresh archive pass resets the budget.
+        // Opening another archive drops cached keys but
+        // must not restart the work count: the same coder
+        // now re-derives and is charged, so it refuses
+        // while the operation budget is spent.
+        clear_kdf_cache();
+        assert!(get_aes_key(&[8, 0x10, 1], b"password").is_err());
+        // Only a fresh operation resets the budget.
         reset_kdf_budget();
         assert!(get_aes_key(&[8, 0x10, 2], b"password").is_ok());
         // Short passwords charge a block per cycle, not

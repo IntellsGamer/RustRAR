@@ -1208,7 +1208,55 @@ fn partial_service_info(path: &Path) -> ServiceInfo {
 }
 
 /// Best-effort service summary for info/display; never errors.
+///
+/// One operation asks for the summary many times (info,
+/// volume checks, mutation planning, listing), and each
+/// answer is a full header scan with its own retained
+/// budget. Results are cached by file identity (stable
+/// identity, size and timestamps), so repeated questions
+/// about the same unchanged file cost one scan; any
+/// replacement or edit changes the identity and rescans.
 pub fn service_info(path: &Path) -> ServiceInfo {
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            Vec<(crate::ArchiveIdentity, ServiceInfo)>,
+        > = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let identity = crate::archive_identity(path)
+        .ok()
+        .filter(|id| id.stable.is_some());
+    if let Some(id) = identity {
+        let hit = CACHE.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|(cached, _)| *cached == id)
+                .map(|(_, info)| info.clone())
+        });
+        if let Some(info) = hit {
+            return info;
+        }
+    }
+    let info = service_info_uncached(path);
+    if let Some(id) = identity {
+        // Cache only when the file did not change under
+        // the scan, so a mixed read is never served later
+        // as the summary of either version.
+        if crate::archive_identity(path).ok() == Some(id) {
+            CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                cache.retain(|(cached, _)| *cached != id);
+                if cache.len() >= 32 {
+                    cache.remove(0);
+                }
+                cache.push((id, info.clone()));
+            });
+        }
+    }
+    info
+}
+
+fn service_info_uncached(path: &Path) -> ServiceInfo {
     // Header-encrypted archives still deserve the flag: scan()
     // errors on the encryption header, so probe the signature and
     // first block type directly.
@@ -1336,6 +1384,12 @@ pub fn parse_qo_data(data: &[u8], qo_pos: u64) -> Option<Vec<(u64, Vec<u8>)>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut last_pos: Option<u64> = None;
+    // Copy budget: the cached headers duplicate the data
+    // payload, so bound the total copied bytes and record
+    // count to what a real archive's retained headers can
+    // reach; past it the caller falls back to walking the
+    // real headers.
+    let mut copied = 0usize;
     while pos < data.len() {
         if data.len() - pos < 7 {
             return None;
@@ -1355,6 +1409,10 @@ pub fn parse_qo_data(data: &[u8], qo_pos: u64) -> Option<Vec<(u64, Vec<u8>)>> {
         let offset = vint(data, &mut rp)?;
         let header_size = vint(data, &mut rp)? as usize;
         if header_size > 2 * 1024 * 1024 || rp + header_size != rec_end {
+            return None;
+        }
+        copied = copied.checked_add(header_size)?;
+        if copied > 160 * 1024 * 1024 || out.len() >= 2_000_000 {
             return None;
         }
         let header = data[rp..rec_end].to_vec();
@@ -1482,9 +1540,9 @@ fn decode_cached_header(header: &[u8]) -> Option<Option<QoEntry>> {
             }
             3 => {
                 // Time record, in the flag layout this writer
-                // emits and rar5_entry_times reads (bit3 Unix,
-                // bits 0/1/2 = m/c/a present), so QO listing and
-                // header-walk listing agree.
+                // emits and the metadata walk reads (bit3
+                // Unix, bits 0/1/2 = m/c/a present), so QO
+                // listing and header-walk listing agree.
                 if let Some(flags) = vint(rec_body, &mut rp) {
                     let (unix, m_bit, c_bit, a_bit) = (flags & 0x08 != 0, 0x01, 0x02, 0x04);
                     let take = |bit: u64, rp: &mut usize| -> i64 {
@@ -1578,7 +1636,12 @@ pub fn qo_entries(path: &Path) -> Option<Vec<QoEntry>> {
         b.start == qo_pos && b.htype == 3 && b.name.as_deref() == Some("QO")
     })?;
     let data_len = qo.data_end - qo.header_end;
-    if data_len > 512 * 1024 * 1024 {
+    // The cached headers are bounded by the scan's retained
+    // budget (128 MiB of headers plus per-record framing),
+    // so a larger QO payload cannot describe this archive;
+    // fall back to the header walk instead of allocating
+    // it whole.
+    if data_len > 192 * 1024 * 1024 {
         return None;
     }
     let mut f = File::open(path).ok()?;
@@ -1609,10 +1672,17 @@ pub fn qo_entries(path: &Path) -> Option<Vec<QoEntry>> {
     if cached.len() != eligible.len() {
         return None;
     }
-    for b in eligible {
-        let Some((_, header)) = cached.iter().find(|(pos, _)| *pos == b.start) else {
+    // Both sequences are in archive order (cached positions
+    // strictly increase, enforced while parsing; eligible
+    // blocks are in scan order), so pairwise comparison is
+    // the exact-set check in linear time. Searching the
+    // cache per block would be quadratic in the block
+    // count, which a forged archive can push to the scan
+    // budget.
+    for (b, (pos, header)) in eligible.iter().zip(cached.iter()) {
+        if *pos != b.start {
             return None;
-        };
+        }
         let mut actual = vec![0u8; (b.header_end - b.start) as usize];
         read_exact_at(&mut f, b.start, &mut actual).ok()?;
         if actual != *header {

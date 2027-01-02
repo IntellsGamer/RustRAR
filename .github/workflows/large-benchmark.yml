@@ -65,6 +65,7 @@ jobs:
           & $orig -? 2>&1 | Select-Object -First 3
           $runs = [int]$env:RUNS
           if ($runs -lt 1) { $runs = 1 }
+          if ($runs -gt 10) { throw "runs $runs is past the cap of 10" }
 
           $w = Join-Path $env:RUNNER_TEMP 'large-bench'
           $corpus = Join-Path $w 'corpus'

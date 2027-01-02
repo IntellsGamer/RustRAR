@@ -85,8 +85,10 @@ impl SevenZWriter<File> {
 impl<W: Write + Seek> SevenZWriter<W> {
     /// Prepares writer to write a 7z archive to
     pub fn new(mut writer: W) -> Result<Self> {
+        // As in the reader: cached keys go, the operation
+        // work budget keeps counting.
         #[cfg(feature = "aes256")]
-        crate::reset_kdf_budget();
+        crate::clear_kdf_cache();
         writer
             .seek(std::io::SeekFrom::Start(
                 crate::archive::SIGNATURE_HEADER_SIZE,
