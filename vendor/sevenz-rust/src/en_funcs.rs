@@ -33,6 +33,7 @@ pub fn compress_encypted<W: Write + Seek>(
             aes256sha256::AesEncoderOptions::new(password).into(),
             SevenZMethod::LZMA2.into(),
         ]);
+        z.set_encrypt_header(true);
     }
     let parent = if src.as_ref().is_dir() {
         src.as_ref()

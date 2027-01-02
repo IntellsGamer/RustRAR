@@ -1221,12 +1221,6 @@ pub struct Archive {
     /// scan every salt seen so far. Reuse is recent (one salt
     /// per chain or volume), so the oldest entries go first.
     key_cache: Vec<([u8; 16], u8, Keys)>,
-    /// Total PBKDF2 iterations derived so far in this
-    /// archive pass. One salt is shared in practice, so a
-    /// fresh salt per entry at a forged-high count is work
-    /// amplification: the per-derivation cap alone would
-    /// still let a small archive demand hours of hashing.
-    kdf_work: u64,
     /// Service-block bytes materialized so far (comments).
     /// Each block is capped on its own; the running total is
     /// capped too, so repeated comment blocks cannot turn a
@@ -1301,7 +1295,6 @@ impl Archive {
             password,
             header_key: None,
             key_cache: Vec::new(),
-            kdf_work: 0,
             service_bytes: 0,
         })
     }
@@ -1322,18 +1315,14 @@ impl Archive {
             return Ok(keys.clone());
         }
         let password = self.password.as_deref().ok_or_else(password_required)?;
-        // Aggregate budget: 2^26 iterations is thousands of
-        // derivations at the encoder's count (15) or a few
-        // at the forged maximum (24). Past it the archive
-        // is demanding hashing work out of proportion to
-        // any real archive, so refuse instead of hanging.
-        let work = 1u64 << kdf;
-        self.kdf_work = self
-            .kdf_work
-            .checked_add(work)
-            .filter(|total| *total <= 1 << 26)
-            .ok_or_else(|| corrupt("encryption key derivation work limit exceeded"))?;
-        let (key, hash_key, check) = crate::rar5_keys(password, salt, kdf);
+        // Charged to the operation-wide aggregate budget,
+        // not a per-archive one: reopening the archive per
+        // entry or per volume must not reset the allowance
+        // a forged fresh-salt-per-header archive can spend.
+        let (key, hash_key, check) =
+            crate::rar5_keys_charged(password, salt, kdf).ok_or_else(|| {
+                corrupt("encryption key derivation work limit exceeded")
+            })?;
         let keys = Keys { key, hash_key, check };
         if self.key_cache.len() >= 64 {
             // Evicted keys wipe themselves on drop.
@@ -4159,9 +4148,16 @@ mod enc_tests {
         // Aggregate derivation budget: with the budget
         // spent, a fresh salt refuses instead of hashing
         // without limit, while a cached salt still serves.
-        ar.kdf_work = 1 << 26;
+        // Reopening the archive does not reset it.
+        crate::exhaust_rar5_kdf_budget_for_test();
         assert!(ar.keys_for(&[9u8; 16], 0).is_err());
         assert!(ar.keys_for(&last, 0).is_ok());
+        let mut reopened =
+            Archive::open_with_password(&archive, Some(PW.to_string())).unwrap();
+        assert!(reopened.keys_for(&[10u8; 16], 0).is_err());
+        crate::reset_rar5_kdf_budget();
+        assert!(reopened.keys_for(&[10u8; 16], 0).is_ok());
+        crate::reset_rar5_kdf_budget();
         // A forged count refuses before any derivation.
         assert!(ar.keys_for(&[8u8; 16], 25).is_err());
         let _ = fs::remove_dir_all(&dir);
