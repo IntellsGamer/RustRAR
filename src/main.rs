@@ -60767,13 +60767,19 @@ mod tests {
         squash[22..24].copy_from_slice(&17u16.to_le_bytes());
         squash[28..30].copy_from_slice(&4u16.to_le_bytes());
         let mut fat = vec![0u8; 512];
+        fat[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat[13] = 1;
+        fat[14..16].copy_from_slice(&1u16.to_le_bytes());
+        fat[16] = 2;
         fat[54..62].copy_from_slice(b"FAT16   ");
         fat[510] = 0x55;
         fat[511] = 0xaa;
         let mut ext = vec![0u8; 2048];
         ext[1024..1028].copy_from_slice(&1024u32.to_le_bytes());
+        ext[1028..1032].copy_from_slice(&1024u32.to_le_bytes());
         ext[1080] = 0x53;
         ext[1081] = 0xef;
+        ext[1082..1084].copy_from_slice(&1u16.to_le_bytes());
         for (label, mut prefix) in [
             ("wim", wim),
             ("ole", ole),

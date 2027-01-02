@@ -2483,13 +2483,13 @@ fn elevate_once(
             // when one cannot be resolved (or cannot travel
             // as text without mangling) instead of launching
             // a copy that installs elsewhere.
-            let utf8 = |path: &Path, what: &str| -> io::Result<&str> {
+            fn utf8<'a>(path: &'a Path, what: &str) -> io::Result<&'a str> {
                 path.to_str().ok_or_else(|| {
                     bad(&format!(
                         "{what} is not valid UTF-8, so it cannot be carried into an elevated relaunch; re-run elevated"
                     ))
                 })
-            };
+            }
             let exe_resolved =
                 resolve_drive_path(utf8(exe, "executable path")?)
                     .map_err(|e| bad(&e))?;
