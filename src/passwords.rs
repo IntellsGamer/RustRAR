@@ -244,6 +244,19 @@ fn vault_lock() -> io::Result<VaultLock> {
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
     let lock_path = PathBuf::from(lock_name);
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // Opening and locking are separate steps: a lock
+    // file swapped between them leaves this process
+    // holding a lock on an unlinked file while another
+    // process locks the file now at the name, and both
+    // update the vault at once. The acquired lock is
+    // therefore proven to be the file the name still
+    // holds, reopening a bounded number of times when
+    // it is not.
+    let mut attempts = 0;
+    'attempt: loop {
+        attempts += 1;
     // A planted link at the lock name would lock some
     // other file while updates race on the vault itself.
     if crate::is_reparse_point(&lock_path)
@@ -290,15 +303,30 @@ fn vault_lock() -> io::Result<VaultLock> {
     // folder and let other local users hold or remove it;
     // restrict the opened file to its owner.
     crate::restrict_private_handle(&file, &lock_path)?;
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let opened_id = crate::handle_file_identity(&file);
     loop {
         match file.try_lock() {
             Ok(()) => {
-                return Ok(VaultLock {
-                    _process: process,
-                    _file: file,
-                });
+                let still_named = opened_id.is_none()
+                    || crate::stable_file_identity(&lock_path)
+                        == opened_id;
+                if still_named {
+                    refuse_vault_link(&vault_path())?;
+                    return Ok(VaultLock {
+                        _process: process,
+                        _file: file,
+                    });
+                }
+                let _ = file.unlock();
+                if attempts >= 8
+                    || std::time::Instant::now() >= deadline
+                {
+                    return Err(bad(
+                        "password vault lock changed repeatedly while locking; try again",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue 'attempt;
             }
             Err(fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
@@ -310,6 +338,7 @@ fn vault_lock() -> io::Result<VaultLock> {
             }
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
+    }
     }
 }
 
@@ -573,6 +602,11 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
     if master.is_empty() {
         return Err(bad("master password must not be empty"));
     }
+    // The predecessor this update replaces, bound into
+    // the install: a vault swapped in while the new
+    // ciphertext is derived refuses instead of being
+    // overwritten by an update built from its predecessor.
+    let expected = crate::expected_target_state(&vault_path());
     // The same budgets load enforces, checked before any
     // derivation or write: a vault this build writes must
     // always be one it can read back.
@@ -629,7 +663,7 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
     // on Windows) and verified as such, never inheriting
     // a shared folder's ACL and never keeping a
     // world-readable predecessor's mode or DACL.
-    crate::atomic_write_private(&path, &raw)?;
+    crate::atomic_write_private_expected(&path, &raw, expected)?;
     Ok(())
 }
 

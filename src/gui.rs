@@ -198,6 +198,10 @@ fn load_extra() -> HashMap<String, String> {
 }
 fn save_extra(map: &HashMap<String, String>) -> std::io::Result<()> {
     let path = extra_path();
+    // Bound to the file present as the save began: a
+    // swap during the save refuses instead of being
+    // overwritten unseen.
+    let expected = crate::expected_target_state(&path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -216,13 +220,24 @@ fn save_extra(map: &HashMap<String, String>) -> std::io::Result<()> {
             "settings text exceeds the size limit",
         ));
     }
-    crate::atomic_write(&path, text.as_bytes())
+    // Judged whole, as in the merge update: a held or
+    // secret-shaped value never persists in plain form.
+    if crate::config_text_carries_secret_or_held(&text) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the dialog settings carry a secret; remove it before saving them",
+        ));
+    }
+    crate::atomic_write_expected(&path, text.as_bytes(), expected)
 }
 fn extra_set(pairs: &[(&str, &str)]) {
+    let _ = extra_set_result(pairs);
+}
+fn extra_set_result(pairs: &[(&str, &str)]) -> std::io::Result<()> {
     // Merge over the current file with a change check,
     // so a concurrent dialog update is not clobbered by
     // a stale map.
-    let _ = crate::update_kv_file(&extra_path(), pairs);
+    crate::update_kv_file(&extra_path(), pairs)
 }
 fn lines_path(name: &str) -> PathBuf {
     crate::config_path()
@@ -589,7 +604,11 @@ fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
             std::env::remove_var(k);
         }
     }
-    let previous_password = crate::password();
+    // Value and provenance together: an empty or
+    // different operation password must not erase the
+    // environment mark of the password handed back.
+    let (previous_password, previous_env_supplied) =
+        crate::password_with_provenance();
     crate::set_password(env.password.clone());
     // The cached -ierr/-idq state follows the snapshot,
     // not the launch switches, and is restored after.
@@ -597,7 +616,10 @@ fn with_env<T>(env: &OpEnv, work: impl FnOnce() -> T) -> T {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
     drop(_message_control);
     if !env.keep_password {
-        crate::set_password(previous_password);
+        crate::restore_password_with_provenance(
+            previous_password,
+            previous_env_supplied,
+        );
     }
     for (k, v) in saved {
         // Credentials never go back into the environment,
@@ -1011,6 +1033,7 @@ fn view_entry_by_index(
     archive: &Path,
     entry: &EntryInfo,
     reuse_file: Option<&Path>,
+    reuse_dir_identity: Option<(u64, u64)>,
     open: bool,
 ) -> Result<(PathBuf, PathBuf, Option<(u64, u64)>), String> {
     let base = entry
@@ -1033,7 +1056,9 @@ fn view_entry_by_index(
             ));
         }
     }
-    let (dir, out) = match reuse_file .and_then(|prev| crate::reuse_view_dir(prev, &base)){
+    let (dir, out) = match reuse_file
+        .and_then(|prev| crate::reuse_view_dir(prev, &base, reuse_dir_identity))
+    {
         Some(dir) => {
             // Reuse viewer: same temp file path, replaced atomically,
             // so the already-open viewer reloads the new content.
@@ -1482,7 +1507,7 @@ impl App {
         self.settings_dirty_since = None;
         let _ = crate::save_settings(&self.current_settings());
         let flag = |b: bool| if b { "1" } else { "0" };
-        extra_set(&[
+        let extra_result = extra_set_result(&[
             (
                 "default_format",
                 crate::ADD_FORMATS[self.default_format.min(7)].2,
@@ -1519,6 +1544,9 @@ impl App {
             ("name_by_mask", flag(self.add_use_mask)),
             ("display_explorer", flag(self.extract_display_explorer)),
         ]);
+        if let Err(e) = extra_result {
+            self.status = format!("Settings not saved: {e}");
+        }
     }
     fn apply_priority(&mut self) {
         // Low / Normal / High via setpriority on Unix. Raising
@@ -2245,10 +2273,26 @@ impl App {
         } else {
             None
         };
+        // Reuse only the tracked folder this process
+        // created for the previous view, proven by
+        // identity at reuse time.
+        let reuse_dir_identity = reuse.as_deref().and_then(|prev| {
+            let parent = prev.parent()?;
+            self.view_temps
+                .iter()
+                .find(|(dir, _)| dir == parent)
+                .and_then(|(_, identity)| *identity)
+        });
         let viewer = self.viewer_program.clone();
         let snapshot = self.env_snapshot(&[]);
         self.spawn_job(if print { "Printing" } else { "Viewing" }, snapshot, move || {
-            let (dir, out, identity) = view_entry_by_index(&p, &entry, reuse.as_deref(), false)
+            let (dir, out, identity) = view_entry_by_index(
+                &p,
+                &entry,
+                reuse.as_deref(),
+                reuse_dir_identity,
+                false,
+            )
                 .map_err(|e| format!("View failed: {e}"))?;
             if (print || open) && !crate::file_identity_matches(&out, identity) {
                 return Err(format!(

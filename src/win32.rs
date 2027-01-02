@@ -1549,6 +1549,10 @@ fn load_kv(path: &Path) -> HashMap<String, String> {
     map
 }
 fn save_kv(path: &Path, map: &HashMap<String, String>) -> io::Result<()> {
+    // Bound to the file present as the save began: a
+    // swap during the save refuses instead of being
+    // overwritten unseen.
+    let expected = crate::expected_target_state(path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1566,7 +1570,14 @@ fn save_kv(path: &Path, map: &HashMap<String, String>) -> io::Result<()> {
             "dialog settings file is too large to save",
         ));
     }
-    crate::atomic_write(path, text.as_bytes())
+    // Judged whole, as in the merge update: a held or
+    // secret-shaped value never persists in plain form.
+    if crate::config_text_carries_secret_or_held(&text) {
+        return Err(io::Error::other(
+            "the dialog settings carry a secret; remove it before saving them",
+        ));
+    }
+    crate::atomic_write_expected(path, text.as_bytes(), expected)
 }
 fn load_lines(path: &Path) -> Vec<String> {
     crate::read_small_config(path)
@@ -1692,10 +1703,13 @@ fn extra_snapshot() -> HashMap<String, String> {
     load_kv(&extra_path())
 }
 fn extra_set(pairs: &[(&str, &str)]) {
+    let _ = extra_set_result(pairs);
+}
+fn extra_set_result(pairs: &[(&str, &str)]) -> io::Result<()> {
     // Merge over the current file with a change check,
     // so a concurrent dialog update is not clobbered by
     // a stale map.
-    let _ = crate::update_kv_file(&extra_path(), pairs);
+    crate::update_kv_file(&extra_path(), pairs)
 }
 
 /// Set (or clear) the env vars the crate operations read. A `None` value
@@ -1863,11 +1877,17 @@ impl Drop for EnvGuard {
 /// password + successful operation).
 struct PasswordGuard {
     previous: Option<String>,
+    previous_env_supplied: bool,
     keep: bool,
 }
 impl PasswordGuard {
     fn new(password: Option<String>) -> Self {
-        let previous = crate::password();
+        // Value and provenance together: an empty or
+        // different operation password must not erase the
+        // environment mark of the password handed
+        // back on drop.
+        let (previous, previous_env_supplied) =
+            crate::password_with_provenance();
         crate::set_password(password);
         // Scrub inherited credential variables so children
         // cannot inherit them and no fallback resurrects
@@ -1880,15 +1900,22 @@ impl PasswordGuard {
                 std::env::remove_var(key);
             }
         }
-        PasswordGuard { previous, keep: false }
+        PasswordGuard {
+            previous,
+            previous_env_supplied,
+            keep: false,
+        }
     }
 }
 impl Drop for PasswordGuard {
     fn drop(&mut self) {
         if !self.keep {
             // Move (not clone) so no unwiped copy is left behind;
-            // set_password wipes the replaced store value.
-            crate::set_password(self.previous.take());
+            // the restore wipes the replaced store value.
+            crate::restore_password_with_provenance(
+                self.previous.take(),
+                self.previous_env_supplied,
+            );
         } else if let Some(mut old) = self.previous.take() {
             crate::wipe_string(&mut old);
         }
@@ -11842,6 +11869,19 @@ fn view_entry_worker(
         unsafe { (*app).last_view_file.clone() }
     } else {
         None
+    // Reuse only the tracked folder this process
+    // created for the previous view, proven by
+    // identity at reuse time.
+    let reuse_dir_identity = reuse.as_deref().and_then(|prev| {
+        let parent = prev.parent()?;
+        unsafe {
+            (*app)
+                .view_temp_dirs
+                .iter()
+                .find(|(dir, _)| dir == parent)
+                .and_then(|(_, identity)| *identity)
+        }
+    });
     };
     let outcome = run_worker(owner, "Opening file", move |_cancel| {
         let _guard = EnvGuard::new();
@@ -11866,7 +11906,9 @@ fn view_entry_worker(
                     ));
                 }
             }
-            let (dir, out) = match reuse .as_deref().and_then(|prev| crate::reuse_view_dir(prev, &base)){
+            let (dir, out) = match reuse.as_deref().and_then(|prev| {
+                crate::reuse_view_dir(prev, &base, reuse_dir_identity)
+            }) {
                 Some(dir) => {
                     let  out = dir.join(&base);
                     (dir, out)
@@ -13175,18 +13217,34 @@ fn apply_settings_env(s: &crate::Settings) {
 fn apply_settings_env_locked(s: &crate::Settings) {
     // Session defaults from persisted settings. Operation-specific
     // values (dialog password, force, volume, ...) are layered with
+    // One extra snapshot for the whole projection: the
+    // viewer, temp-folder, log, and remaining choices
+    // come from one version of the file, never a mixture
+    // a swap between per-key rereads could pair.
+    let extra = extra_snapshot();
     // EnvGuard and restored to these afterwards.
     let threads = if s.threads > 0 {
         Some(s.threads.to_string())
     } else {
-        extra_get("threads").filter(|t| !t.trim().is_empty())
+        extra
+            .get("threads")
+            .filter(|t| !t.trim().is_empty())
+            .cloned()
     };
     let dictionary = if s.dictionary > 0 {
         s.dictionary.to_string()
     } else {
-        DICTIONARY_BYTES[dictionary_index()].to_string()
+        let index = extra
+            .get("dictionary")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(9usize)
+            .min(DICTIONARY_LABELS.len() - 1);
+        DICTIONARY_BYTES[index].to_string()
     };
-    let encoding = extra_get("name_encoding").unwrap_or_else(|| "auto".into());
+    let encoding = extra
+        .get("name_encoding")
+        .cloned()
+        .unwrap_or_else(|| "auto".into());
     set_env(&[
         ("RUSTAR_DICTIONARY", Some(&dictionary)),
         ("RUSTAR_NAME_ENCODING", Some(&encoding)),
@@ -13203,8 +13261,7 @@ fn apply_settings_env_locked(s: &crate::Settings) {
     // integration/interface/security/system -> env for core
     // ops, through the shared core projection table.
     for &(key, env_key) in SETTINGS_ENV_PROJECTION {
-        let value = extra_get(key);
-        match value {
+        match extra.get(key) {
             Some(v) => std::env::set_var(env_key, v),
             None => std::env::remove_var(env_key),
         }
@@ -16219,12 +16276,20 @@ fn create_from_add(
         let include_ta_worker = include_ta.clone();
         let include_tb_worker = include_tb.clone();
         let specified_worker = specified_time.clone();
-        let sfx_title = extra_get("sfx_title").filter(|v| !v.is_empty());
-        let sfx_text = extra_get("sfx_text").filter(|v| !v.is_empty());
-        let sfx_path = extra_get("sfx_path").filter(|v| !v.is_empty());
-        let sfx_setup = extra_get("sfx_setup").filter(|v| !v.is_empty());
-        let sfx_silent = extra_flag("sfx_silent");
-        let sfx_overwrite = extra_get("sfx_overwrite").filter(|v| !v.is_empty());
+        // One extra snapshot: the Setup command and the
+        // fields around it come from one version, never a
+        // mixture a swap between per-key rereads could pair.
+        let extra = extra_snapshot();
+        let extra_value = |key: &str| {
+            extra.get(key).filter(|v| !v.is_empty()).cloned()
+        };
+        let sfx_title = extra_value("sfx_title");
+        let sfx_text = extra_value("sfx_text");
+        let sfx_path = extra_value("sfx_path");
+        let sfx_setup = extra_value("sfx_setup");
+        let sfx_silent =
+            extra.get("sfx_silent").map(|v| v.as_str()) == Some("1");
+        let sfx_overwrite = extra_value("sfx_overwrite");
         let result_worker = result.clone();
         let inputs_worker = inputs.clone();
         let target_worker = target.clone();
@@ -18560,7 +18625,14 @@ fn settings_dialog(app: *mut App, start_tab: usize) {
         }
         let refs: Vec<(&str, &str)> =
             pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        extra_set(&refs);
+        if let Err(e) = extra_set_result(&refs) {
+            msg_box(
+                (*app).hwnd,
+                &format!("Settings not saved: {e}"),
+                "RustRAR",
+                MB_OK | MB_ICONERROR,
+            );
+        }
         if let Err(e) = write_shell_registry_values() {
             err_box((*app).hwnd, &e);
         }

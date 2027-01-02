@@ -579,6 +579,7 @@ const ENV_VAULT_ARG_PREFIX: &str = "--rustrar-env-vault=";
 const ENV_OP_ARG_PREFIX: &str = "--rustrar-env-op=";
 const LIST_FILE_ARG_PREFIX: &str = "--rustrar-list-file=";
 const PROFILE_FILE_ARG_PREFIX: &str = "--rustrar-profile-file=";
+const EXTRA_FILE_ARG_PREFIX: &str = "--rustrar-extra-file=";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum IniRef {
@@ -1704,6 +1705,14 @@ fn strip_elevation_prefix_full(
                 .snapshots
                 .push(("profile file", token, path.to_string()));
             prefix.snapshot_args.push(first.clone());
+        } else if let Some(value) =
+            first.strip_prefix(EXTRA_FILE_ARG_PREFIX)
+        {
+            let (token, path) = split_snapshot_ref(value);
+            prefix
+                .snapshots
+                .push(("dialog settings file", token, path.to_string()));
+            prefix.snapshot_args.push(first.clone());
         } else if let Some(pair) = first.strip_prefix(ENV_OP_ARG_PREFIX) {
             // `KEY=value` with a key from the operation or
             // settings tables only; anything else is not a
@@ -1737,6 +1746,28 @@ pub(crate) fn strip_elevation_prefix(
 ) -> Option<(Vec<IniRef>, Vec<(&'static str, String)>)> {
     strip_elevation_prefix_full(args)
         .map(|prefix| (prefix.refs, prefix.carried_env))
+}
+
+/// True when the elevated copy will read or write the
+/// dialog settings files beside the config: a window
+/// launch (no command, a shell dialog action, or a bare
+/// archive) reads the viewer, Setup, temp-folder, and
+/// log choices from them, and profile/config editing
+/// snapshots or restores them. Those files travel by
+/// snapshot proof like the config, or a swap while the
+/// consent prompt is up would hand the elevated copy
+/// choices the prompt never saw. The decision is from
+/// the arguments alone, so the relaunch builder and
+/// the elevated copy's guard always agree on the set.
+fn dialog_extra_elevation(args: &[String]) -> bool {
+    let cmd = parsed_command(args)
+        .map(|(_, cmd)| cmd.to_ascii_lowercase())
+        .unwrap_or_default();
+    cmd.is_empty()
+        || cmd.starts_with("gui-")
+        || matches!(cmd.as_str(), "config" | "profile")
+        || cmd.contains(['/', '\\', '.'])
+        || is_drive_path(&cmd)
 }
 
 /// Startup form: strip the prefix, record the carried ini
@@ -1789,6 +1820,24 @@ pub fn take_elevation_guard(args: &mut Vec<String>) -> bool {
                     );
                     std::process::exit(5);
                 }
+            }
+            // A window or profile/config relaunch carries
+            // both dialog settings files; any other
+            // relaunch carries neither. A partial set
+            // would leave one file's viewer, Setup, temp,
+            // or log choices unproven.
+            let extra_count = prefix
+                .snapshots
+                .iter()
+                .filter(|(kind, _, _)| *kind == "dialog settings file")
+                .count();
+            let extra_want =
+                if dialog_extra_elevation(args) { 2 } else { 0 };
+            if extra_count != extra_want {
+                eprintln!(
+                    "rustrar: elevated relaunch carries {extra_count} dialog settings snapshots; refusing to run with unapproved dialog settings, re-run elevated"
+                );
+                std::process::exit(5);
             }
             if prefix.snapshots.len() > 10_100 {
                 eprintln!(
@@ -3959,11 +4008,23 @@ pub(crate) fn read_small_config(path: &Path) -> Option<Vec<u8>> {
 /// instead of overwriting it with a stale map. The
 /// result stays inside the bound every reader enforces;
 /// an oversized file or result refuses byte-identical.
+/// The merged text is judged whole before it persists:
+/// a secret-shaped line, or a credential this process
+/// holds under an innocuous key (a viewer program, a
+/// temp folder, a log file, a Setup command, a find
+/// text), refuses instead of being written in plain
+/// form, whether the line arrived in this update or
+/// was preserved from the file already there.
 pub(crate) fn update_kv_file(
     path: &Path,
     pairs: &[(&str, &str)],
 ) -> io::Result<()> {
     for _ in 0..8 {
+        // Identity bracketing the read: the install is
+        // bound to the exact file merged over, so a swap
+        // after the recheck below refuses instead of
+        // overwriting the swapped-in file.
+        let expected = expected_target_state(path);
         let existing = match read_capped_path(path, 16 * 1024 * 1024) {
             Ok(raw) if raw.len() > 16 * 1024 * 1024 => {
                 return Err(bad(&format!(
@@ -3975,6 +4036,9 @@ pub(crate) fn update_kv_file(
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        if expected_target_state(path) != expected {
+            continue;
+        }
         let mut map: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         if let Some(raw) = &existing {
@@ -4005,12 +4069,19 @@ pub(crate) fn update_kv_file(
                 path.display()
             )));
         }
+        if config_text_carries_secret_or_held(&text) {
+            return Err(bad(
+                "the dialog settings carry a secret; remove it before saving them",
+            ));
+        }
         let current = match read_capped_path(path, 16 * 1024 * 1024) {
             Ok(raw) => Some(raw),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        if current != existing {
+        if current != existing
+            || expected_target_state(path) != expected
+        {
             continue;
         }
         if let Some(parent) = path.parent() {
@@ -4018,7 +4089,7 @@ pub(crate) fn update_kv_file(
                 fs::create_dir_all(parent)?;
             }
         }
-        return atomic_write(path, text.as_bytes());
+        return atomic_write_expected(path, text.as_bytes(), expected);
     }
     Err(bad(&format!(
         "{} changed repeatedly while updating; refusing to overwrite it",
@@ -4287,6 +4358,18 @@ struct ElevationEnv {
     /// elevated copy, so its file is snapshotted beside
     /// the config that names it.
     default_profile: Option<String>,
+    /// Dialog settings files beside the config, with a
+    /// snapshot token for each exact state before the
+    /// prompt. A window relaunch reads its viewer,
+    /// Setup, temp-folder, and log choices from them.
+    extras: Vec<(String, Option<String>)>,
+    /// A dialog settings file carries a secret, so its
+    /// snapshot digest would be a verifier for it.
+    extra_secret: bool,
+    /// A dialog settings file cannot be read to
+    /// snapshot it, or its path cannot travel without
+    /// mangling.
+    extra_uncarryable: bool,
 }
 
 fn elevation_env() -> ElevationEnv {
@@ -4388,6 +4471,55 @@ fn elevation_env() -> ElevationEnv {
             }
             Err(_) => (None, true, false),
         };
+    // The dialog settings files beside the config are
+    // snapshotted the same way: a window relaunch reads
+    // its viewer program, SFX Setup command, temp
+    // folder, and log file from them, so a swap while
+    // the prompt is up must not run unapproved choices
+    // elevated. Both front ends' files travel, whichever
+    // one this copy is.
+    let mut extras: Vec<(String, Option<String>)> = Vec::new();
+    let mut extra_secret = false;
+    let mut extra_uncarryable = false;
+    for name in ["win32-extra.txt", "gui-extra.txt"] {
+        let file = config_file
+            .parent()
+            .map(|parent| parent.join(name))
+            .unwrap_or_else(|| PathBuf::from(name));
+        let (path, path_uncarryable) = location(file.clone());
+        extra_uncarryable |= path_uncarryable;
+        let token = match read_capped_path(&file, 16 * 1024 * 1024) {
+            Ok(bytes) if bytes.len() > 16 * 1024 * 1024 => {
+                extra_uncarryable = true;
+                None
+            }
+            Ok(bytes) => {
+                extra_secret |=
+                    config_bytes_carry_secret_or_held(&bytes);
+                match file_snapshot_token(Some(&bytes)) {
+                    Ok(token) => Some(token),
+                    Err(_) => {
+                        extra_uncarryable = true;
+                        None
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match file_snapshot_token(None) {
+                    Ok(token) => Some(token),
+                    Err(_) => {
+                        extra_uncarryable = true;
+                        None
+                    }
+                }
+            }
+            Err(_) => {
+                extra_uncarryable = true;
+                None
+            }
+        };
+        extras.push((path.unwrap_or_default(), token));
+    }
     ElevationEnv {
         config,
         config_snapshot,
@@ -4409,6 +4541,9 @@ fn elevation_env() -> ElevationEnv {
         ambient,
         ambient_uncarryable,
         default_profile,
+        extras,
+        extra_secret,
+        extra_uncarryable,
     }
 }
 
@@ -5091,6 +5226,40 @@ fn elevation_params_with_ini(
     }
     out.extend(list_snapshot_args);
     out.extend(profile_snapshot_args);
+    // Dialog settings travel by the same proof for a
+    // relaunch that will read or write them. A secret
+    // in one refuses instead of travelling as a
+    // snapshot verifier, and an unreadable one refuses
+    // instead of letting the elevated copy read a
+    // version this copy never saw.
+    if dialog_extra_elevation(args) {
+        if carried.extra_secret {
+            return Err(
+                "a dialog settings file carries a secret, so it cannot be carried into an elevated relaunch without exposing a verifier for it in the elevated command line; re-run elevated"
+                    .to_string(),
+            );
+        }
+        if carried.extra_uncarryable || carried.extras.len() != 2 {
+            return Err(
+                "a dialog settings file cannot be carried into an elevated relaunch without mangling it; re-run elevated"
+                    .to_string(),
+            );
+        }
+        for (path, token) in &carried.extras {
+            let path = unc_rewrite_checked(path)?;
+            match token {
+                Some(token) => out.push(format!(
+                    "{EXTRA_FILE_ARG_PREFIX}{token}|{path}"
+                )),
+                None => {
+                    return Err(
+                        "a dialog settings file cannot be carried into an elevated relaunch without mangling it; re-run elevated"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+    }
     if let Some(vault) = &carried.vault {
         let path = unc_rewrite_checked(vault)?;
         match &carried.vault_snapshot {
@@ -5313,6 +5482,7 @@ fn elevation_params_with_ini(
             ENV_OP_ARG_PREFIX,
             LIST_FILE_ARG_PREFIX,
             PROFILE_FILE_ARG_PREFIX,
+            EXTRA_FILE_ARG_PREFIX,
         ];
         if out.iter().any(|arg| {
             (carried_prefixes
@@ -7145,12 +7315,59 @@ pub(crate) fn wipe_string(s: &mut String) {
 }
 
 pub fn set_password(pw: Option<String>) {
-    // A password set through the program's own surface
-    // (a dialog field, a switch, a saved password) is
-    // no longer the environment carrier's value.
-    ENV_PASSWORD_SUPPLIED
-        .store(false, std::sync::atomic::Ordering::Relaxed);
     let pw = pw.filter(|p| !p.is_empty());
+    if let Ok(mut store) = PASSWORD_STORE.lock() {
+        // Re-setting the value already held keeps its
+        // provenance: a dialog field seeded from the
+        // environment carrier, or an operation guard
+        // restoring what it borrowed, hands back the
+        // same password, and clearing the mark there
+        // would let an elevated relaunch drop it
+        // silently. A different value, or clearing the
+        // store, is the program's own surface speaking
+        // and ends the environment provenance.
+        let same = pw.is_some() && *store == pw;
+        if !same {
+            ENV_PASSWORD_SUPPLIED
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(mut old) = store.take() {
+            wipe_string(&mut old);
+        }
+        *store = pw;
+    }
+}
+
+/// The held password with its environment provenance,
+/// for a guard that borrows the store for one operation
+/// and must hand both back exactly: restoring the value
+/// alone through `set_password` cannot tell an
+/// environment password from a typed one once a
+/// different operation password sat in between, and an
+/// empty operation password must not erase the mark
+/// either.
+pub(crate) fn password_with_provenance() -> (Option<String>, bool) {
+    // A carrier not yet scrubbed holds the value in the
+    // environment, not the store: move it in first so
+    // the pair captured is the value and its mark
+    // together, never a mark beside an empty store.
+    scrub_env_password();
+    (password(), env_password_supplied())
+}
+
+/// Restore a password and provenance captured by
+/// `password_with_provenance`. An empty value restores
+/// as no password and no provenance, whatever mark was
+/// captured beside it.
+pub(crate) fn restore_password_with_provenance(
+    pw: Option<String>,
+    env_supplied: bool,
+) {
+    let pw = pw.filter(|p| !p.is_empty());
+    ENV_PASSWORD_SUPPLIED.store(
+        env_supplied && pw.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if let Ok(mut store) = PASSWORD_STORE.lock() {
         if let Some(mut old) = store.take() {
             wipe_string(&mut old);
@@ -7161,11 +7378,9 @@ pub fn set_password(pw: Option<String>) {
 
 /// Bare -p/-hp with a password already held (the
 /// environment carrier above all): keep that password
-/// and its provenance. Re-setting the same value would
-/// clear the environment-supplied mark, and an elevated
-/// relaunch would then carry the bare switch without
-/// the password it names. Only a missing password
-/// prompts.
+/// and its provenance, so an elevated relaunch refuses
+/// rather than carrying the bare switch without the
+/// password it names. Only a missing password prompts.
 fn ensure_prompted_password() -> io::Result<()> {
     if password().is_some() {
         return Ok(());
@@ -7210,16 +7425,30 @@ fn scrub_env_password() {
     // order: which value wins never depends on
     // environment iteration order.
     for (name, raw) in carrier_env_entries("RUSTAR_PASSWORD") {
-        let pw = decode_raw_name(&os_bytes(&raw));
+        let mut pw = decode_raw_name(&os_bytes(&raw));
         if !pw.is_empty() {
-            ENV_PASSWORD_SUPPLIED
-                .store(true, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut store) = PASSWORD_STORE.lock() {
+                // The mark names the held value's origin:
+                // it is set only when the carrier value
+                // is the one held, not when a password
+                // already in the store wins over it. An
+                // empty carrier value supplies nothing
+                // and marks nothing.
                 if store.is_none() {
-                    *store = Some(pw);
+                    *store = Some(pw.clone());
+                    ENV_PASSWORD_SUPPLIED.store(
+                        true,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                } else if store.as_deref() == Some(pw.as_str()) {
+                    ENV_PASSWORD_SUPPLIED.store(
+                        true,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
             }
         }
+        wipe_string(&mut pw);
         env::remove_var(name);
     }
 }
@@ -10065,6 +10294,7 @@ pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
 /// credentials included) refuses before any write.
 pub fn persist_imported_settings(s: &Settings) -> io::Result<()> {
     let path = config_path();
+    let expected = expected_target_state(&path);
     let existing = match read_capped_path(&path, 16 * 1024 * 1024) {
         Ok(raw) if raw.len() <= 16 * 1024 * 1024 => Some(raw),
         Ok(_) => {
@@ -10089,7 +10319,9 @@ pub fn persist_imported_settings(s: &Settings) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    if current != existing {
+    if current != existing
+        || expected_target_state(&path) != expected
+    {
         return Err(bad(
             "config file changed while importing; refusing to overwrite the change, import again",
         ));
@@ -10099,7 +10331,7 @@ pub fn persist_imported_settings(s: &Settings) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    atomic_write(&path, text.as_bytes())?;
+    atomic_write_expected(&path, text.as_bytes(), expected)?;
     if let Ok(mut cache) = SETTINGS_CACHE.lock() {
         *cache = None;
     }
@@ -10350,7 +10582,16 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
             Err(e) => Err(e),
         }
     };
+    // Identity bracketing the read, bound into the
+    // install below: a swap after the byte recheck
+    // refuses instead of being overwritten unseen.
+    let expected = expected_target_state(path);
     let existing_raw = read_existing(path)?;
+    if expected_target_state(path) != expected {
+        return Err(bad(
+            "config file changed while saving; refusing to overwrite the change, save again",
+        ));
+    }
     let text = settings_text(s, existing_raw.as_deref(), bundle);
     // The merged file must stay inside the bound every
     // reader enforces: writing past it would produce a
@@ -10376,7 +10617,9 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
     // clobber that change with a stale merge. Refuse and
     // let the caller save again over the current file.
     let current_raw = read_existing(path)?;
-    if current_raw != existing_raw {
+    if current_raw != existing_raw
+        || expected_target_state(path) != expected
+    {
         return Err(bad(
             "config file changed while saving; refusing to overwrite the change, save again",
         ));
@@ -10385,7 +10628,7 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
     // planted symlink at the config path, and the settings (scan_cmd
     // included) are not world-readable. The password itself is never
     // persisted, only has_password.
-    atomic_write(path, text.as_bytes())
+    atomic_write_expected(path, text.as_bytes(), expected)
 }
 
 // ---- named profiles: settings snapshots beside the config file ----
@@ -10569,6 +10812,28 @@ pub fn profile_rename(old: &str, new: &str) -> io::Result<()> {
     {
         return Err(bad(&format!("profile {new:?} already exists")));
     }
+    // The rename is bound to the exact file resolved:
+    // a swap at the source name after this capture
+    // would otherwise be renamed and then recorded in
+    // the order and default as if it were the profile.
+    // A moved file that is not the captured one goes
+    // back to the source name, or is named where it
+    // was kept when the way back is occupied.
+    let src_id = stable_file_identity(&src);
+    let verify_moved = |moved: &Path| -> io::Result<()> {
+        if src_id.is_some() && stable_file_identity(moved) != src_id {
+            return match rename_no_replace(moved, &src) {
+                Ok(()) => Err(bad(&format!(
+                    "profile {actual:?} changed while renaming; refusing to rename the replacement"
+                ))),
+                Err(_) => Err(bad(&format!(
+                    "profile {actual:?} changed while renaming and the replacement could not be moved back; it was kept at {}",
+                    moved.display()
+                ))),
+            };
+        }
+        Ok(())
+    };
     if fold_key(&actual) == fold_key(new) {
         // Spelling-only rename: the destination is the
         // same file on a folding filesystem, so the move
@@ -10576,10 +10841,12 @@ pub fn profile_rename(old: &str, new: &str) -> io::Result<()> {
         // command can address, and rolls back on failure.
         let tmp = profiles_dir().join(format!(".rustrar-profile-rename-{}.toml", unique_suffix()));
         rename_no_replace(&src, &tmp).map_err(|e| bad(&format!("profile {new:?} cannot be created: {e}")))?;
+        verify_moved(&tmp)?;
         if let Err(e) = rename_no_replace(&tmp, &dst) {
             let _ = rename_no_replace(&tmp, &src);
         return Err(bad(&format!("profile {new:?} already exists or cannot be created: {e}")));
     }
+        verify_moved(&dst)?;
     } else {
     if fs::symlink_metadata(&dst).is_ok() {
         return Err(bad(&format!("profile {new:?} already exists")));
@@ -10590,6 +10857,7 @@ pub fn profile_rename(old: &str, new: &str) -> io::Result<()> {
     rename_no_replace(&src, &dst).map_err(|e| {
         bad(&format!("profile {new:?} already exists or cannot be created: {e}"))
     })?;
+    verify_moved(&dst)?;
     }
     let names: Vec<String> = list_profiles()
         .into_iter()
@@ -10800,11 +11068,17 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
     // snapshot. Every input is rechecked before the
     // single write, so a refusal leaves the previous
     // profile byte-identical.
+    let expected = expected_target_state(&path);
     let existing_raw = read_input(&path).map_err(|e| {
         bad(&format!(
             "profile {name:?} cannot be saved over ({e})"
         ))
     })?;
+    if expected_target_state(&path) != expected {
+        return Err(bad(
+            "profile changed while saving; refusing to overwrite the change, save again",
+        ));
+    }
     if let Some(raw) = &existing_raw {
         if config_bytes_carry_secret_or_held(raw) {
             return Err(bad(&format!(
@@ -10887,7 +11161,9 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
             "profile {name:?} snapshot is too large to save (>16 MiB)"
         )));
     }
-    if read_input(&path).ok() != Some(existing_raw.clone()) {
+    if read_input(&path).ok() != Some(existing_raw.clone())
+        || expected_target_state(&path) != expected
+    {
         return Err(bad(
             "profile changed while saving; refusing to overwrite the change, save again",
         ));
@@ -10909,7 +11185,7 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    atomic_write(&path, text.as_bytes())?;
+    atomic_write_expected(&path, text.as_bytes(), expected)?;
     println!("profile {name:?} saved ({})", path.display());
     Ok(())
 }
@@ -11069,7 +11345,14 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
         // built from those captures, never reread by path
         // at write time.
         let mut originals: Vec<Option<Vec<u8>>> = vec![config_raw.clone()];
+        // Identity of every target beside its bytes: the
+        // install is bound to the exact file captured,
+        // so a swap after the byte recheck refuses
+        // instead of being overwritten unseen.
+        let mut expecteds: Vec<ExpectedTarget> =
+            vec![expected_target_state(&targets[0])];
         for target in &targets[1..] {
+            expecteds.push(expected_target_state(target));
             match read_capped_path(target, 16 * 1024 * 1024) {
                 Ok(raw) if raw.len() <= 16 * 1024 * 1024 => {
                     originals.push(Some(raw));
@@ -11120,8 +11403,15 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
         // rechecked immediately before its write, and
         // the written bytes are verified afterwards.
         let persisted = (|| -> io::Result<()> {
-            for ((target, original), bytes) in targets.iter().zip(&originals).zip(&intended) {
-            if &read_current(target)? != original {
+            for (((target, original), bytes), expected) in targets
+                .iter()
+                .zip(&originals)
+                .zip(&intended)
+                .zip(&expecteds)
+            {
+            if &read_current(target)? != original
+                || expected_target_state(target) != *expected
+            {
                 return Err(bad(&format!(
                     "{} changed while applying the profile; refusing to overwrite the change, apply again",
                     target.display()
@@ -11133,7 +11423,7 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
             fs::create_dir_all(parent)?;
                     }
                 }
-                atomic_write(target, bytes)?;
+                atomic_write_expected(target, bytes, *expected)?;
             }
             for (target, bytes) in targets.iter().zip(
                     &intended) {
@@ -11152,13 +11442,27 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
             // since is a concurrent update, not ours to
             // overwrite with the original.
             for ((target, original), bytes) in targets.iter().zip(&originals).zip(&intended) {
-                if read_current(target).ok().flatten().as_deref() == Some(bytes.as_slice()) {
+                let installed = expected_target_state(target);
+                if read_current(target).ok().flatten().as_deref() == Some(bytes.as_slice())
+                    && expected_target_state(target) == installed
+                {
                 match original {
                     Some(original) => {
-                        let _ = atomic_write(target, original);
+                        let _ = atomic_write_expected(
+                            target,
+                            original,
+                            installed,
+                        );
                     }
                     None => {
-                        let _ = fs::remove_file(target);
+                        let installed_id = match installed {
+                            ExpectedTarget::Present(id) => id,
+                            _ => None,
+                        };
+                        let _ = remove_staged_file_id(
+                            target,
+                            installed_id,
+                        );
                     }
                 }
             }
@@ -13456,14 +13760,25 @@ pub(crate) fn wipe_and_remove_temp(path: &Path, wipe: bool) {
 /// after their contents; a directory left behind by a
 /// delete-pending file is empty once the viewer closes.
 /// The folder a reused viewer file may be replaced in,
-/// when it still holds only that file (and the incoming
-/// name): a folder swapped for a link, or holding extra
-/// files the viewer would resolve beside the entry,
-/// refuses reuse and the caller extracts to a fresh
-/// folder instead.
-pub(crate) fn reuse_view_dir(prev: &Path, base: &str) -> Option<PathBuf> {
+/// when it is still the tracked folder the previous
+/// extraction created and holds only that file (and the
+/// incoming name): a folder swapped for another folder
+/// or a link, or holding extra files the viewer would
+/// resolve beside the entry, refuses reuse and the
+/// caller extracts to a fresh folder instead. An
+/// untracked folder is never reused: its contents were
+/// not placed by this process.
+pub(crate) fn reuse_view_dir(
+    prev: &Path,
+    base: &str,
+    tracked: Option<(u64, u64)>,
+) -> Option<PathBuf> {
     let dir = prev.parent()?;
-    if is_reparse_point(dir) || !dir.is_dir() {
+    if tracked.is_none()
+        || stable_file_identity(dir) != tracked
+        || is_reparse_point(dir)
+        || !dir.is_dir()
+    {
         return None;
     }
     let prev_name = prev.file_name()?;
@@ -13491,12 +13806,42 @@ pub(crate) fn file_identity_matches(path: &Path, expected: Option<(u64, u64)>) -
 
 /// Remove a temp tree only while it is still the folder
 /// an identity was captured from: a folder swapped in at
-/// the path is left alone, extra files and all.
+/// the path is left alone, extra files and all. The
+/// check and the walk are not one step, so the folder
+/// is first moved to a unique sibling name no other
+/// process addresses, proven there, and only then
+/// walked; a swap in the window is moved back and left
+/// alone instead of being deleted by the walk. Without
+/// an identity there is nothing to prove, and the path
+/// is removed as before rather than leaking plaintext
+/// temps on a filesystem with no stable identity.
 pub(crate) fn remove_temp_tree_id(dir: &Path, identity: Option<(u64, u64)>, wipe: bool) {
-    if identity.is_some() && stable_file_identity(dir) != identity {
+    let Some(identity) = identity else {
+        remove_temp_tree(dir, wipe);
+        return;
+    };
+    if stable_file_identity(dir) != Some(identity) {
         return;
     }
-    remove_temp_tree(dir, wipe);
+    let Some(parent) = dir.parent() else {
+        return;
+    };
+    let quarantine = parent.join(format!(
+        ".rustrar-cleanup-{}",
+        unique_suffix()
+    ));
+    if rename_no_replace(dir, &quarantine).is_err() {
+        // The folder could not be claimed (gone, or a
+        // file still open in it on Windows): leave it
+        // for a later cleanup instead of walking a path
+        // a swap could redirect.
+        return;
+    }
+    if stable_file_identity(&quarantine) != Some(identity) {
+        let _ = rename_no_replace(&quarantine, dir);
+        return;
+    }
+    remove_temp_tree(&quarantine, wipe);
 }
 
 pub(crate) fn remove_temp_tree(dir: &Path, wipe: bool) {
@@ -13603,6 +13948,41 @@ fn prepare_output_file(path: &Path) -> io::Result<File> {
 /// Write `bytes` to a fresh unique sibling temp, then rename over
 /// `path` (never writing through a symlink at either name).
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_expected(path, bytes, ExpectedTarget::Any)
+}
+
+/// The target state a caller captured while reading the
+/// file it is about to replace: absent, or present with
+/// this identity (identity unknown only where the
+/// platform offers none). An install bound to it refuses
+/// a target that appeared, disappeared, or was swapped
+/// after the capture instead of overwriting the change
+/// unseen. `Any` is no expectation, and also the
+/// capture result when the target could not be
+/// inspected at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpectedTarget {
+    Any,
+    Absent,
+    Present(Option<(u64, u64)>),
+}
+
+pub(crate) fn expected_target_state(path: &Path) -> ExpectedTarget {
+    match fs::symlink_metadata(path) {
+        Ok(_) => ExpectedTarget::Present(stable_file_identity(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            ExpectedTarget::Absent
+        }
+        Err(_) => ExpectedTarget::Any,
+    }
+}
+
+/// `atomic_write` bound to a captured target state.
+pub(crate) fn atomic_write_expected(
+    path: &Path,
+    bytes: &[u8],
+    expected: ExpectedTarget,
+) -> io::Result<()> {
     let (tmp, mut f) = sibling_temp_file(path)?;
     let result = f.write_all(bytes).and_then(|()| f.flush());
     drop(f);
@@ -13610,7 +13990,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    rename_preserving_mode(&tmp, path)
+    rename_preserving_mode_inner(
+        &tmp,
+        path,
+        true,
+        RenameMeta::Target,
+        expected,
+    )
+    .map(|_| ())
 }
 
 /// Like `atomic_write`, but the installed file keeps the
@@ -13622,6 +14009,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// restrictive state is verified on the staging file
 /// before the rename and on the installed file after.
 pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_private_expected(path, bytes, ExpectedTarget::Any)
+}
+
+/// `atomic_write_private` bound to a captured target state.
+pub(crate) fn atomic_write_private_expected(
+    path: &Path,
+    bytes: &[u8],
+    expected: ExpectedTarget,
+) -> io::Result<()> {
     let (tmp, mut f) = sibling_temp_file(path)?;
     let result = f
         .write_all(bytes)
@@ -13636,7 +14032,13 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    rename_preserving_mode_inner(&tmp, path, true, RenameMeta::Private)?;
+    rename_preserving_mode_inner(
+        &tmp,
+        path,
+        true,
+        RenameMeta::Private,
+        expected,
+    )?;
     verify_private_file(path)
 }
 
@@ -27934,7 +28336,8 @@ fn run_sfx_stub_argv(exe: &Path, argv: &SfxArgv) -> io::Result<()> {
     if let Some(overwrite) = &argv.overwrite {
         opts.overwrite = Some(overwrite.clone());
     }
-    let prev_password = password();
+    let (prev_password, prev_env_supplied) =
+        password_with_provenance();
     if let Some(pw) = &argv.password {
         set_password(Some(pw.clone()));
     }
@@ -27969,7 +28372,10 @@ fn run_sfx_stub_argv(exe: &Path, argv: &SfxArgv) -> io::Result<()> {
     QUIET_LEVEL.store(prev_quiet, std::sync::atomic::Ordering::Relaxed);
     SFX_STUB_RAN.store(prev_stub, std::sync::atomic::Ordering::Relaxed);
     if argv.password.is_some() {
-        set_password(prev_password);
+        restore_password_with_provenance(
+            prev_password,
+            prev_env_supplied,
+        );
     }
     result
 }
@@ -28384,6 +28790,11 @@ fn small_sfx_stub_eligible(format: Format, payload: Option<&Path>) -> bool {
 }
 
 /// The small stub next to this executable, when installed.
+/// A link at the stub name is not followed: the stub is
+/// prepended to every SFX this process creates, so a
+/// planted link would choose that executable. The full
+/// executable is the fallback, exactly as when no small
+/// stub is installed.
 fn small_sfx_stub() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -28393,7 +28804,71 @@ fn small_sfx_stub() -> Option<PathBuf> {
         "rustrar-sfx"
     };
     let candidate = dir.join(name);
-    (candidate.is_file() && candidate != exe).then_some(candidate)
+    let regular = fs::symlink_metadata(&candidate)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        && !is_reparse_point(&candidate);
+    (regular && candidate != exe).then_some(candidate)
+}
+
+/// Stage the chosen stub into a unique temp copy and
+/// return it: the bytes prepended are the bytes proven
+/// here, not whatever the stub path names by the time
+/// the copy runs. The source is opened once and copied
+/// from the handle, its identity is proven unchanged
+/// after the copy, and the staged digest must match a
+/// fresh digest of the same handle, so an in-place
+/// change during the copy refuses instead of producing
+/// a mixed stub.
+fn stage_sfx_stub(base: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let meta = fs::symlink_metadata(base)?;
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || is_reparse_point(base)
+    {
+        return Err(bad(&format!(
+            "SFX stub {} is not a regular file; refusing to prepend it",
+            base.display()
+        )));
+    }
+    let identity = stable_file_identity(base);
+    let mut source = File::open(base)?;
+    if identity.is_some() && handle_file_identity(&source) != identity {
+        return Err(bad(
+            "SFX stub changed while it was being staged; refusing to prepend it",
+        ));
+    }
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let (tmp, mut staged) = unique_temp_file("rustrar-sfx-stub", ext)?;
+    let result = (|| -> io::Result<()> {
+        io::copy(&mut source, &mut staged)?;
+        staged.flush()?;
+        drop(staged);
+        let digest_of = |file: &mut File| -> io::Result<[u8; 32]> {
+            use std::io::{Seek, SeekFrom};
+            file.seek(SeekFrom::Start(0))?;
+            let mut hasher = Sha256::new();
+            io::copy(file, &mut hasher)?;
+            Ok(hasher.finalize().into())
+        };
+        let mut staged_read = File::open(&tmp)?;
+        if digest_of(&mut source)? != digest_of(&mut staged_read)? {
+            return Err(bad(
+                "SFX stub changed while it was being staged; refusing to prepend it",
+            ));
+        }
+        if identity.is_some() && stable_file_identity(base) != identity {
+            return Err(bad(
+                "SFX stub changed while it was being staged; refusing to prepend it",
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
 }
 
 /// The stub executable to prepend. With Icon= / --sfx-icon= on
@@ -28407,30 +28882,41 @@ fn sfx_stub_source(
     format: Format,
     payload: Option<&Path>,
 ) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    // A custom SFX module is refused at the point of
+    // use, not only in switch parsing: a module named
+    // after the archive operand, or carried in the
+    // environment by a dialog, reaches creation without
+    // passing that gate and must not be silently
+    // replaced by the built-in stub.
+    if let Ok(module) = env::var("RUSTAR_SFX_MODULE") {
+        if !module.is_empty() && module != "default" {
+            return Err(bad(
+                "-sfx<module> with a custom SFX module is not supported (only -sfx and -sfxdefault); refusing instead of using the built-in stub",
+            ));
+        }
+    }
     let exe = env::current_exe()?;
     // Eligible ZIP payloads get the small dedicated stub when
     // it is installed beside us; everything else gets this
-    // executable, exactly as before.
+    // executable, exactly as before. Either way the stub
+    // is staged and proven first (see stage_sfx_stub).
     let base = if small_sfx_stub_eligible(format, payload) {
         small_sfx_stub().unwrap_or_else(|| exe.clone())
     } else {
         exe.clone()
     };
+    let tmp = stage_sfx_stub(&base)?;
     let Some(icon) = SfxOptions::from_env().icon else {
-        return Ok((base, None));
+        return Ok((tmp.clone(), Some(tmp)));
     };
     let icon_path = PathBuf::from(&icon);
     if !icon_path.is_file() {
+        let _ = fs::remove_file(&tmp);
         return Err(bad(&format!("SFX icon {} not found", icon_path.display())));
     }
     #[cfg(windows)]
     {
-        let (tmp, tmp_file) = unique_temp_file("rustrar-sfx-stub", ".exe")?;
-        drop(tmp_file);
-        let result = fs::copy(&base, &tmp)
-            .map_err(io::Error::from)
-            .and_then(|_| win32::replace_exe_icon(&tmp, &icon_path));
-        if let Err(e) = result {
+        if let Err(e) = win32::replace_exe_icon(&tmp, &icon_path) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
@@ -28442,7 +28928,7 @@ fn sfx_stub_source(
             "note: SFX Icon={icon} is stored in the script (shortcut icon); \
              replacing the stub icon needs Windows"
         );
-        Ok((base, None))
+        Ok((tmp.clone(), Some(tmp)))
     }
 }
 
@@ -44175,7 +44661,7 @@ pub fn install_staged_set(staged: &[(PathBuf, PathBuf)]) -> io::Result<()> {
         })();
         let installed = recheck.and_then(|()| {
             let backup = backups[i].backup.as_deref();
-            rename_preserving_mode_inner(stage, out, true, RenameMeta::Staged(backup))
+            rename_preserving_mode_inner(stage, out, true, RenameMeta::Staged(backup), ExpectedTarget::Any)
         });
         match installed {
             Ok(installed_id) => {
@@ -44726,13 +45212,13 @@ fn apply_default_metadata(dst: &Path) -> io::Result<()> {
 /// sibling temp on the destination volume first, so EXDEV
 /// never loses the staged result or truncates the target.
 pub fn rename_preserving_mode(tmp: &Path, target: &Path) -> io::Result<()> {
-    rename_preserving_mode_inner(tmp, target, true, RenameMeta::Target).map(|_| ())
+    rename_preserving_mode_inner(tmp, target, true, RenameMeta::Target, ExpectedTarget::Any).map(|_| ())
 }
 
 /// Like rename_preserving_mode but keeps the staged file on
 /// failure (restore backups must survive a refused restore).
 pub fn rename_preserving_mode_keep(tmp: &Path, target: &Path) -> io::Result<()> {
-    rename_preserving_mode_inner(tmp, target, false, RenameMeta::Target).map(|_| ())
+    rename_preserving_mode_inner(tmp, target, false, RenameMeta::Target, ExpectedTarget::Any).map(|_| ())
 }
 
 /// Where a rename takes the installed file's mode/ACL from.
@@ -44759,6 +45245,7 @@ fn rename_preserving_mode_inner(
     target: &Path,
     cleanup: bool,
     meta: RenameMeta<'_>,
+    expected: ExpectedTarget,
 ) -> io::Result<Option<(u64, u64)>> {
     let tmp_id = stable_file_identity(tmp);
     let fail = |e: io::Error| -> io::Error {
@@ -44910,6 +45397,28 @@ fn rename_preserving_mode_inner(
             }
         },
     };
+    // A caller that read the target before staging binds
+    // the install to that exact state: a target that
+    // appeared, disappeared, or was swapped after the
+    // read is a concurrent change, never overwritten on
+    // the strength of the stale read. The exchange and
+    // recheck below then hold the same state through
+    // the rename itself.
+    let matches = match (expected, target_state) {
+        (ExpectedTarget::Any, _) => true,
+        (ExpectedTarget::Absent, TargetState::Absent) => true,
+        (
+            ExpectedTarget::Present(want),
+            TargetState::Present(got),
+        ) => want.is_none() || got == want,
+        _ => false,
+    };
+    if !matches {
+        return Err(fail(bad(&format!(
+            "{} changed while it was being updated; refusing to overwrite the change",
+            target.display()
+        ))));
+    }
     let recheck_target = |target_state: TargetState| -> io::Result<()> {
         match (target_state, fs::symlink_metadata(target)) {
             (TargetState::Absent, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -61750,6 +62259,16 @@ mod tests {
             (
                 ElevationEnv {
                     env_password: true,
+                    extras: vec![
+                        (
+                            "C:\\work\\win32-extra.txt".into(),
+                            file_snapshot_token(None).ok(),
+                        ),
+                        (
+                            "C:\\work\\gui-extra.txt".into(),
+                            file_snapshot_token(None).ok(),
+                        ),
+                    ],
                     ..ElevationEnv::default()
                 },
                 true,
@@ -61757,6 +62276,16 @@ mod tests {
             (
                 ElevationEnv {
                     store_password: true,
+                    extras: vec![
+                        (
+                            "C:\\work\\win32-extra.txt".into(),
+                            file_snapshot_token(None).ok(),
+                        ),
+                        (
+                            "C:\\work\\gui-extra.txt".into(),
+                            file_snapshot_token(None).ok(),
+                        ),
+                    ],
                     ..ElevationEnv::default()
                 },
                 false,
@@ -61786,6 +62315,16 @@ mod tests {
                 ("RUSTAR_OVERWRITE".into(), "skip".into()),
                 ("RUSTAR_WORKDIR".into(), "C:\\work".into()),
                 ("RUSTAR_QUIET".into(), String::new()),
+            ],
+            extras: vec![
+                (
+                    "C:\\work\\win32-extra.txt".into(),
+                    file_snapshot_token(None).ok(),
+                ),
+                (
+                    "C:\\work\\gui-extra.txt".into(),
+                    file_snapshot_token(None).ok(),
+                ),
             ],
             ..ElevationEnv::default()
         };
@@ -67582,6 +68121,16 @@ mod tests {
         // operand travel the same way.
         let dialog_env = ElevationEnv {
             default_profile: Some("work".into()),
+            extras: vec![
+                (
+                    "C:\\work\\win32-extra.txt".into(),
+                    file_snapshot_token(None).ok(),
+                ),
+                (
+                    "C:\\work\\gui-extra.txt".into(),
+                    file_snapshot_token(None).ok(),
+                ),
+            ],
             ..ElevationEnv::default()
         };
         for args in [
@@ -69673,6 +70222,236 @@ mod tests {
         if let Ok(mut cache) = SETTINGS_CACHE.lock() {
             *cache = None;
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dialog_extra_snapshot_provenance_and_persist_guards() {
+        let _lock = env_lock();
+        let dir = unique_temp_dir("rustrar-extra-guard-test").unwrap();
+        let no_ini = IniSources {
+            refs: Vec::new(),
+            switches: Vec::new(),
+            file_switches: Vec::new(),
+        };
+        // A dialog relaunch carries both dialog settings
+        // files by snapshot reference: the captured
+        // viewer/Setup/temp/log choices verify, a swap
+        // during the prompt does not, and a CLI relaunch
+        // carries neither.
+        let win32_extra = b"viewer_program=viewer-a\nsfx_setup=setup-a\ntemp_folder=temp-a\nlog_file=log-a\n";
+        let gui_extra = b"viewer_program=viewer-b\n";
+        let dialog_env = ElevationEnv {
+            extras: vec![
+                (
+                    "C:\\work\\win32-extra.txt".into(),
+                    file_snapshot_token(Some(win32_extra)).ok(),
+                ),
+                (
+                    "C:\\work\\gui-extra.txt".into(),
+                    file_snapshot_token(Some(gui_extra)).ok(),
+                ),
+            ],
+            ..ElevationEnv::default()
+        };
+        let params = elevation_params_with_ini(
+            &["gui-add".into(), "f.txt".into()],
+            &no_ini,
+            &dialog_env,
+        )
+        .unwrap();
+        let extra_refs: Vec<&String> = params
+            .iter()
+            .filter(|arg| arg.starts_with(EXTRA_FILE_ARG_PREFIX))
+            .collect();
+        assert_eq!(extra_refs.len(), 2, "{params:?}");
+        let mut roundtrip = params.clone();
+        let prefix = strip_elevation_prefix_full(&mut roundtrip).unwrap();
+        let tokens: Vec<Option<String>> = prefix
+            .snapshots
+            .iter()
+            .filter(|(what, _, _)| *what == "dialog settings file")
+            .map(|(_, token, _)| token.clone())
+            .collect();
+        assert_eq!(tokens.len(), 2);
+        assert!(file_snapshot_matches(
+            tokens[0].as_deref(),
+            Some(win32_extra)
+        ));
+        assert!(!file_snapshot_matches(
+            tokens[0].as_deref(),
+            Some(b"viewer_program=evil\nsfx_setup=evil\ntemp_folder=evil\nlog_file=evil\n")
+        ));
+        assert!(file_snapshot_matches(
+            tokens[1].as_deref(),
+            Some(gui_extra)
+        ));
+        assert_eq!(roundtrip, vec!["gui-add".to_string(), "f.txt".into()]);
+        let cli_params = elevation_params_with_ini(
+            &["a".into(), "x.rar".into()],
+            &no_ini,
+            &dialog_env,
+        )
+        .unwrap();
+        assert!(!cli_params
+            .iter()
+            .any(|arg| arg.starts_with(EXTRA_FILE_ARG_PREFIX)));
+        // A partial capture and a secret-bearing capture
+        // both refuse the dialog relaunch, without naming
+        // the secret.
+        let partial_env = ElevationEnv {
+            extras: vec![(
+                "C:\\work\\win32-extra.txt".into(),
+                file_snapshot_token(None).ok(),
+            )],
+            ..ElevationEnv::default()
+        };
+        assert!(elevation_params_with_ini(
+            &["gui-add".into(), "f.txt".into()],
+            &no_ini,
+            &partial_env,
+        )
+        .is_err());
+        let secret_env = ElevationEnv {
+            extras: dialog_env.extras.clone(),
+            extra_secret: true,
+            ..ElevationEnv::default()
+        };
+        let refused = elevation_params_with_ini(
+            &["gui-add".into(), "f.txt".into()],
+            &no_ini,
+            &secret_env,
+        )
+        .unwrap_err();
+        assert!(refused.contains("dialog settings"), "{refused}");
+        assert!(!refused.contains("viewer-a"), "{refused}");
+
+        // Environment-password provenance survives a
+        // dialog guard cycle (empty field, then a
+        // different operation password), so a later dialog
+        // elevation still refuses instead of dropping it.
+        set_password(None);
+        env::remove_var("RUSTAR_PASSWORD");
+        env::set_var("RUSTAR_PASSWORD", "env-held-secret-7");
+        scrub_env_password();
+        assert!(env_password_supplied());
+        assert!(env::var_os("RUSTAR_PASSWORD").is_none());
+        set_password(Some("env-held-secret-7".into()));
+        assert!(env_password_supplied());
+        let (saved, saved_env) = password_with_provenance();
+        set_password(None);
+        assert!(!env_password_supplied());
+        restore_password_with_provenance(saved.clone(), saved_env);
+        assert!(env_password_supplied());
+        let (saved, saved_env) = password_with_provenance();
+        set_password(Some("operation-secret-7".into()));
+        assert!(!env_password_supplied());
+        restore_password_with_provenance(saved, saved_env);
+        assert!(env_password_supplied());
+        assert!(elevation_credential_refusal(
+            &["gui-add".into(), "f.txt".into()],
+            &no_ini,
+            &elevation_env(),
+        )
+        .is_some());
+        // An empty carrier marks nothing, and a carrier
+        // beside a different held password does not claim
+        // provenance for it.
+        set_password(None);
+        env::set_var("RUSTAR_PASSWORD", "");
+        scrub_env_password();
+        assert!(!env_password_supplied());
+        set_password(Some("store-secret-7".into()));
+        env::set_var("RUSTAR_PASSWORD", "env-held-secret-7");
+        scrub_env_password();
+        assert!(!env_password_supplied());
+        assert_eq!(password().as_deref(), Some("store-secret-7"));
+
+        // Dialog settings persistence refuses a held
+        // credential under an innocuous key and a
+        // preserved secret line, leaving the file
+        // byte-identical; replacing the value with a
+        // clean one and saving password flags both work.
+        let extra_path = dir.join("win32-extra.txt");
+        for key in ["viewer_program", "temp_folder", "log_file", "sfx_setup"] {
+            let refused = update_kv_file(
+                &extra_path,
+                &[(key, "store-secret-7")],
+            )
+            .unwrap_err();
+            assert!(refused.to_string().contains("secret"), "{key}");
+            assert!(!extra_path.exists(), "{key}");
+        }
+        fs::write(&extra_path, "viewer_program=store-secret-7\n").unwrap();
+        assert!(update_kv_file(&extra_path, &[("theme", "dark")]).is_err());
+        assert_eq!(
+            fs::read_to_string(&extra_path).unwrap(),
+            "viewer_program=store-secret-7\n"
+        );
+        update_kv_file(&extra_path, &[("viewer_program", "viewer")])
+            .unwrap();
+        update_kv_file(&extra_path, &[("reuse_password", "1")]).unwrap();
+        assert!(fs::read_to_string(&extra_path)
+            .unwrap()
+            .contains("reuse_password=1"));
+        fs::write(&extra_path, "password = hunter2\n").unwrap();
+        assert!(update_kv_file(&extra_path, &[("theme", "dark")]).is_err());
+        set_password(None);
+
+        // An install bound to a captured target refuses a
+        // swapped or appeared target and accepts the
+        // captured one.
+        let target = dir.join("config.toml");
+        let absent = expected_target_state(&target);
+        fs::write(&target, "level = 3\n").unwrap();
+        assert!(atomic_write_expected(&target, b"level = 9\n", absent).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "level = 3\n");
+        let present = expected_target_state(&target);
+        atomic_write_expected(&target, b"level = 9\n", present).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "level = 9\n");
+
+        // View-temp reuse requires the tracked folder
+        // identity, and cleanup leaves a swapped folder
+        // alone while removing the tracked one.
+        let view_dir = dir.join("view");
+        fs::create_dir_all(&view_dir).unwrap();
+        let viewed = view_dir.join("entry.txt");
+        fs::write(&viewed, "one").unwrap();
+        let view_id = stable_file_identity(&view_dir);
+        assert_eq!(
+            reuse_view_dir(&viewed, "entry.txt", view_id),
+            Some(view_dir.clone())
+        );
+        assert_eq!(reuse_view_dir(&viewed, "entry.txt", None), None);
+        assert_eq!(
+            reuse_view_dir(&viewed, "entry.txt", Some((0, 0))),
+            None
+        );
+        remove_temp_tree_id(&view_dir, Some((0, 0)), false);
+        assert!(viewed.exists());
+        remove_temp_tree_id(&view_dir, view_id, false);
+        assert!(!view_dir.exists());
+
+        // The SFX stub is staged from the proven file; a
+        // link at the stub name refuses, and a custom
+        // module refuses at the point of use.
+        let stub = dir.join("stub.bin");
+        fs::write(&stub, b"stub-bytes").unwrap();
+        let staged = stage_sfx_stub(&stub).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"stub-bytes");
+        let _ = fs::remove_file(&staged);
+        #[cfg(unix)]
+        {
+            let link = dir.join("stub-link.bin");
+            std::os::unix::fs::symlink(&stub, &link).unwrap();
+            assert!(stage_sfx_stub(&link).is_err());
+        }
+        env::set_var("RUSTAR_SFX_MODULE", "custom-module-7");
+        let refused = sfx_stub_source(Format::Zip, None).unwrap_err();
+        assert!(refused.to_string().contains("custom SFX module"));
+        assert!(!refused.to_string().contains("custom-module-7"));
+        env::remove_var("RUSTAR_SFX_MODULE");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
