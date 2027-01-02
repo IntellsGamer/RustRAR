@@ -269,6 +269,46 @@ fn message_to_stderr() -> bool {
         && DATA_STDOUT_DEPTH.with(|d| d.get()) == 0
 }
 
+/// Message-control state for one GUI operation, taken from
+/// its environment snapshot. The cached switches are
+/// process-global, so clearing the variables alone leaves a
+/// launch-time -ierr/-idq redirecting or silencing every
+/// later operation; the guard applies the snapshot values
+/// and restores the previous ones afterwards.
+pub struct MessageControlGuard {
+    quiet: u8,
+    ierr: bool,
+}
+
+impl MessageControlGuard {
+    pub fn from_env() -> Self {
+        let guard = MessageControlGuard {
+            quiet: QUIET_LEVEL.load(std::sync::atomic::Ordering::Relaxed),
+            ierr: IERR_STDERR.load(std::sync::atomic::Ordering::Relaxed),
+        };
+        let quiet = if env::var("RUSTAR_INUL").is_ok_and(|v| v == "1") {
+            2
+        } else if env::var("RUSTAR_QUIET").is_ok_and(|v| v == "1") {
+            1
+        } else {
+            0
+        };
+        QUIET_LEVEL.store(quiet, std::sync::atomic::Ordering::Relaxed);
+        IERR_STDERR.store(
+            env::var("RUSTAR_IERR_STDERR").is_ok(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        guard
+    }
+}
+
+impl Drop for MessageControlGuard {
+    fn drop(&mut self) {
+        QUIET_LEVEL.store(self.quiet, std::sync::atomic::Ordering::Relaxed);
+        IERR_STDERR.store(self.ierr, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 thread_local! {
     /// Per-file messages to a pipe/file: one write syscall per
     /// entry dominated small extract/create. Buffer 64 KiB when
@@ -8361,9 +8401,15 @@ fn load_settings_text(text: &str) -> Settings {
 /// list picked by mistake, an empty file) would otherwise
 /// silently replace the current settings with defaults.
 pub(crate) fn settings_text_recognized(text: &str) -> bool {
-    if matches!(batch2::bundle_sections(text), Ok(Some(_))) {
-        return true;
-    }
+    matches!(batch2::bundle_sections(text), Ok(Some(_)))
+        || settings_core_recognized(text)
+}
+
+/// True when a settings text carries a core key an import
+/// would apply. A bundle-only file carries none, so its
+/// import keeps the current core settings instead of
+/// resetting them to defaults the file never stated.
+pub(crate) fn settings_core_recognized(text: &str) -> bool {
     let mut core_section = true;
     for line in text.lines() {
         let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
@@ -8480,7 +8526,15 @@ pub(crate) fn read_settings_import(
             }
         }
     }
-    Ok((load_settings_text(&text), bundle))
+    // A bundle-only file carries no core settings:
+    // importing it keeps the current core instead of
+    // resetting it to defaults.
+    let settings = if settings_core_recognized(&text) {
+        load_settings_text(&text)
+    } else {
+        load_settings()
+    };
+    Ok((settings, bundle))
 }
 
 pub fn save_settings(s: &Settings) -> io::Result<()> {
@@ -9372,10 +9426,14 @@ fn config_cmd(args: &[String]) -> io::Result<()> {
                 joined = args[3..].join(" ");
                 &joined
             } else {
+                // Extra words are not part of the value:
+                // saving the first and dropping the rest
+                // would report success for a command the
+                // user did not quite write.
                 if args.len() > 4 {
-                    return Err(bad(
-                        "config set takes one key and one value (only scan_cmd takes the rest of the line)",
-                    ));
+                    return Err(bad(&format!(
+                        "config set {key} takes one value (only scan_cmd takes the rest of the line)"
+                    )));
                 }
                 // Enumerated and boolean values fold case
                 // and store canonically, so a value every
@@ -14754,6 +14812,22 @@ pub fn sanitize_display(name: &str) -> String {
     out
 }
 
+/// Comment text for terminal display: line breaks and tabs
+/// are the comment's own layout and stay, every other
+/// control or format character is escaped like a name, so
+/// a crafted comment cannot drive the terminal.
+pub fn sanitize_comment_display(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            line.split('\t')
+                .map(sanitize_display)
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Map a sevenz-rust error to its typed exit class. The crate's
 /// Display is its Debug form ("MaybeBadPassword(..)",
 /// "PasswordRequired", "ChecksumVerificationFailed"), which no
@@ -14957,7 +15031,7 @@ fn list(path: &Path) -> io::Result<()> {
     if !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") && !env::var("RUSTAR_IDN").is_ok_and(|v| v == "1") {
         if let Ok(Some(text)) = get_comment(path) {
             if !text.is_empty() {
-                println!("{text}");
+                println!("{}", sanitize_comment_display(&text));
             }
         }
     }
@@ -14970,8 +15044,8 @@ fn list(path: &Path) -> io::Result<()> {
             let mut packed_total = 0u64;
             for rec in &records {
                 files += 1;
-                total += rec.uncomp;
-                packed_total += rec.comp;
+                total = total.saturating_add(rec.uncomp);
+                packed_total = packed_total.saturating_add(rec.comp);
                 println!("{:>12} {:>12}  {}", rec.uncomp, rec.comp, sanitize_display(&rec.name));
             }
             println!("{:>12} {:>12}  {}", total, packed_total, files);
@@ -15053,8 +15127,9 @@ fn list(path: &Path) -> io::Result<()> {
             let mut packed_total = 0u64;
             for e in &entries {
                 if !e.is_dir { files += 1; }
-                total += e.size;
-                packed_total += e.packed.unwrap_or(0);
+                total = total.saturating_add(e.size);
+                packed_total =
+                    packed_total.saturating_add(e.packed.unwrap_or(0));
                 println!("{:>12} {:>12}  {}", e.size, e.packed.unwrap_or(0), sanitize_display(&e.name));
             }
             println!("{:>12} {:>12}  {}", total, packed_total, files);
@@ -20684,6 +20759,14 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
 }
 
 fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
+    // Header encryption without a password would silently
+    // produce a plain archive under an -hp request; refuse
+    // before the output is touched, whichever caller asked.
+    if header_encrypt() && password().is_none() {
+        return Err(bad(
+            "-hp needs a password: use -hp<password> or set RUSTAR_PASSWORD",
+        ));
+    }
     // The sevenz-rust encoder supports LZMA2 (+AES); other methods are
     // refused clearly instead of silently producing LZMA2.
     match method().as_deref() {
@@ -22999,7 +23082,10 @@ fn info(path: &Path) -> io::Result<()> {
     {
         if let Ok(Some(text)) = get_comment(path) {
             if !text.is_empty() {
-                out.push_str(&format!("Comment: {text}\n"));
+                out.push_str(&format!(
+                "Comment: {}\n",
+                sanitize_comment_display(&text)
+            ));
             }
         }
     }
@@ -24237,6 +24323,7 @@ pub(crate) fn sfx_relative_path(field: &str, expand: bool) -> Option<PathBuf> {
             continue;
         }
         if part == ".."
+            || part.len() > 255
             || part.contains([':', '<', '>', '"', '|', '?', '*'])
             || part.ends_with(['.', ' '])
             || part.chars().any(|c| c.is_control())
@@ -24255,6 +24342,7 @@ pub(crate) fn sfx_relative_path(field: &str, expand: bool) -> Option<PathBuf> {
 pub(crate) fn sfx_shortcut_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty()
+        || sfx_shortcut_link_name(name).len() > 251
         || name == "."
         || name == ".."
         || name.len() > 255
@@ -29636,6 +29724,11 @@ enum ConvertOutputState {
     Present {
         identity: Option<(u64, u64)>,
         archive: Option<ArchiveIdentity>,
+        // Content digest: identity, size and timestamps can
+        // all be preserved by an in-place edit, so they alone
+        // cannot prove the output is the version the
+        // overwrite decision was made for.
+        digest: Option<[u8; 32]>,
         link_target: Option<PathBuf>,
         // Identity, size and times can all be forged by a
         // same-size in-place edit with restored times; the
@@ -29670,6 +29763,14 @@ fn convert_output_state(path: &Path) -> io::Result<ConvertOutputState> {
             identity: stable_file_identity(path),
             archive: if meta.is_file() || meta.file_type().is_symlink() {
                 archive_identity(path).ok()
+            } else {
+                None
+            },
+            digest: if meta.is_file()
+                || (meta.file_type().is_symlink()
+                    && fs::metadata(path).is_ok_and(|m| m.is_file()))
+            {
+                file_digest(path).ok()
             } else {
                 None
             },
@@ -30228,7 +30329,34 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
             .iter()
             .filter(|e| !e.is_dir)
             .fold(0u64, |acc, e| acc.saturating_add(e.size));
-        if got_files != want_files || got_size != want_size {
+        // Count and total alone can match a different set of
+        // entries; the staged archive must carry the same
+        // file names at the same sizes as the input listed,
+        // in the slash spelling extraction and creation
+        // both use.
+        let entry_pairs = |entries: &[EntryInfo]| {
+            let mut pairs: Vec<(String, u64)> = entries
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| {
+                    (
+                        e.name
+                            .replace('\\', "/")
+                            .split('/')
+                            .filter(|part| !part.is_empty() && *part != ".")
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                        e.size,
+                    )
+                })
+                .collect();
+            pairs.sort();
+            pairs
+        };
+        if got_files != want_files
+            || got_size != want_size
+            || entry_pairs(&converted) != entry_pairs(&infos)
+        {
             return Err(bad(&format!(
                 "converted archive carries {got_files} file entries ({got_size} bytes) where the input listed {want_files} ({want_size} bytes); refusing to install a subset"
             )));
@@ -35619,19 +35747,33 @@ pub fn rename_entries(path: &Path, pairs: &[(String, String)]) -> io::Result<()>
             return Err(bad(&format!("unsafe new entry name: {new}")));
         }
         safe_join(Path::new("."), &new)?;
-        if new.starts_with(&format!("{old}/")) {
+        // The subtree test folds like the collision check:
+        // on a case- or normalization-insensitive
+        // filesystem, renaming A to a/b is renaming it
+        // into itself even though the spellings differ.
+        let allow_incompatible =
+            env::var("RUSTAR_ONI").is_ok_and(|v| v == "1");
+        let old_key = rename_fold_key(&old, allow_incompatible);
+        let new_key = rename_fold_key(&new, allow_incompatible);
+        if new_key.starts_with(&format!("{old_key}/")) {
             return Err(bad("cannot rename an entry into its own subtree"));
         }
         renames.push((old, new));
     }
     // Overlapping sources would map one entry through two
     // pairs; refuse instead of picking a winner.
+    let allow_incompatible =
+        env::var("RUSTAR_ONI").is_ok_and(|v| v == "1");
     for i in 0..renames.len() {
         for j in i + 1..renames.len() {
             let (a, b) = (&renames[i].0, &renames[j].0);
-            if a == b
-                || a.starts_with(&format!("{b}/"))
-                || b.starts_with(&format!("{a}/"))
+            let (a_key, b_key) = (
+                rename_fold_key(a, allow_incompatible),
+                rename_fold_key(b, allow_incompatible),
+            );
+            if a_key == b_key
+                || a_key.starts_with(&format!("{b_key}/"))
+                || b_key.starts_with(&format!("{a_key}/"))
             {
                 return Err(bad(&format!(
                     "overlapping rename sources: {a} and {b}"
@@ -36757,10 +36899,15 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
             println!("{:>12} {:>12} {:>6}  {:<16} Name", "Size", "Packed", "Ratio", "Modified");
             let (mut total, mut packed_total) = (0u64, 0u64);
             for e in &entries {
-                total += e.size;
-                packed_total += e.packed.unwrap_or(e.size);
+                total = total.saturating_add(e.size);
+                packed_total =
+                    packed_total.saturating_add(e.packed.unwrap_or(e.size));
                 let ratio = if e.size > 0 {
-                    format!("{}%", e.packed.unwrap_or(e.size) * 100 / e.size)
+                    format!(
+                        "{}%",
+                        (e.packed.unwrap_or(e.size) as u128 * 100
+                            / e.size as u128)
+                    )
                 } else {
                     "-".to_string()
                 };
@@ -36783,7 +36930,10 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
             if all && !env::var("RUSTAR_C_OFF").is_ok_and(|v| v == "1") {
                 if let Ok(Some(text)) = get_comment(path) {
                     if !text.is_empty() {
-                        println!("Comment: {text}");
+                        println!(
+                            "Comment: {}",
+                            sanitize_comment_display(&text)
+                        );
                     }
                 }
             }
@@ -36794,7 +36944,7 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
                     continue;
                 }
                 shown += 1;
-                total += e.size;
+                total = total.saturating_add(e.size);
                 println!("Name: {}", sanitize_display(e.name.trim_end_matches('/')));
                 println!("Type: {}", if e.is_dir { "Folder" } else { "File" });
                 println!("Size: {}", e.size);
@@ -36802,7 +36952,10 @@ fn list_mode(path: &Path, mode: ListMode) -> io::Result<()> {
                     println!("Packed size: {packed}");
                     if verbose {
                         if e.size > 0 {
-                            println!("Ratio: {}%", packed * 100 / e.size);
+                            println!(
+                                "Ratio: {}%",
+                                packed as u128 * 100 / e.size as u128
+                            );
                         } else {
                             println!("Ratio: -");
                         }
@@ -61969,5 +62122,115 @@ mod tests {
             "extra".into(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn dialog_snapshot_and_boundary_gaps() {
+        let dir = unique_temp_dir("rustrar-boundary-test").unwrap();
+
+        // Convert output state carries a content digest:
+        // an in-place edit at the same size is a different
+        // output version even when identity and timestamps
+        // are preserved as far as the filesystem allows.
+        let out = dir.join("out.zip");
+        fs::write(&out, b"aaaa").unwrap();
+        let before = convert_output_state(&out).unwrap();
+        fs::write(&out, b"bbbb").unwrap();
+        assert!(convert_output_state(&out).unwrap() != before);
+
+        // Rename into a fold-equivalent subtree refuses,
+        // and overlapping fold-equivalent sources refuse.
+        let src = dir.join("a.txt");
+        fs::write(&src, b"payload").unwrap();
+        let archive = dir.join("rename.zip");
+        create_archive(
+            &archive,
+            &[src.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        assert!(rename_entries(
+            &archive,
+            &[("Dir".into(), "dir/inner".into())]
+        )
+        .is_err());
+        assert!(rename_entries(
+            &archive,
+            &[
+                ("Dir".into(), "one".into()),
+                ("dir".into(), "two".into()),
+            ]
+        )
+        .is_err());
+
+        // Message control follows the operation snapshot:
+        // a launch-time -ierr does not redirect a GUI
+        // operation whose snapshot cleared it, and the
+        // previous state is restored afterwards.
+        env::remove_var("RUSTAR_IERR_STDERR");
+        env::remove_var("RUSTAR_QUIET");
+        env::remove_var("RUSTAR_INUL");
+        IERR_STDERR.store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            let _guard = MessageControlGuard::from_env();
+            assert!(!message_to_stderr());
+        }
+        assert!(message_to_stderr());
+        IERR_STDERR.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // Comment display keeps layout, escapes controls.
+        assert_eq!(
+            sanitize_comment_display("one\n\t\u{1b}[31mtwo"),
+            "one\n\t?[31mtwo"
+        );
+
+        // Config set refuses extra words instead of
+        // saving the first value and dropping the rest.
+        assert!(config_cmd(&[
+            "config".into(),
+            "set".into(),
+            "level".into(),
+            "3".into(),
+            "junk".into(),
+        ])
+        .is_err());
+
+        // Shortcut fields past the filesystem component
+        // limit refuse instead of failing at save time.
+        assert!(sfx_relative_path(&"x".repeat(256), false).is_none());
+        assert!(sfx_shortcut_name(&"x".repeat(252)).is_none());
+        assert!(sfx_shortcut_name(&format!("{}.lnk", "x".repeat(251)))
+            .is_some());
+
+        // Header encryption without a password refuses in
+        // the 7z writer itself and creates no output.
+        env::set_var("RUSTAR_HP", "1");
+        set_password(None);
+        let hidden = dir.join("hidden.7z");
+        assert!(create_7z(&hidden, &[]).is_err());
+        assert!(!hidden.exists());
+        env::remove_var("RUSTAR_HP");
+
+        // A bundle-only import keeps the current core
+        // settings instead of resetting them to defaults.
+        let config = dir.join("config.txt");
+        fs::write(&config, "level = 7\n").unwrap();
+        let prev_config = env::var_os("RUSTAR_CONFIG");
+        env::set_var("RUSTAR_CONFIG", &config);
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
+        let import = dir.join("bundle.txt");
+        fs::write(&import, "[favorites]\nfav0=/tmp\n").unwrap();
+        let (settings, bundle) = read_settings_import(&import).unwrap();
+        assert_eq!(settings.level, 7);
+        assert!(bundle.is_some());
+        match prev_config {
+            Some(value) => env::set_var("RUSTAR_CONFIG", value),
+            None => env::remove_var("RUSTAR_CONFIG"),
+        }
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

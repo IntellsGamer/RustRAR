@@ -437,7 +437,9 @@ Rock Ridge trees the Joliet tree is listed (Rock Ridge
 modes/symlinks apply when no Joliet tree is present);
 hybrid ISO/UDF images list the ISO tree; UDF virtual
 (VAT) and sparable partitions are refused with a clear
-error.
+error. An ISO image must carry a primary volume descriptor
+(a Joliet descriptor alone is refused), and a UDF image
+must carry the standard volume recognition sequence.
 Deflate64 (ZIP method 9) is also supported.
 Create: ZIP, 7z, RAR5 (methods `-m0` store to `-m5` best, repeat-distance
 tokens, `-md` dictionary 64k–64g declaring a 128 KiB–64 GiB window
@@ -699,10 +701,12 @@ archives, so that leg skips (and says so) in CI and is covered
 there by the `.rev` spec-conformance unit test instead.
 
 CI is not per-push: every workflow (build, benchmark,
-decoder-oracle and release) is manually dispatched
-(`workflow_dispatch`) only. A green badge therefore means the
-last dispatched run passed, not that every commit was built
-by CI.
+large-benchmark, decoder-oracle and release-assets) is
+manually dispatched (`workflow_dispatch`) only. A green badge
+therefore means the last dispatched run passed, not that every
+commit was built by CI. Release assets are published only from
+a successful build run whose commit the release tag points at
+and whose built version matches the tag.
 
 ## License
 

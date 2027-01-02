@@ -908,16 +908,26 @@ fn is_udf(path: &Path) -> bool {
         Ok(f) => f,
         Err(_) => return false,
     };
+    // The volume recognition sequence is BEA01, then an
+    // NSR descriptor, then TEA01. An NSR identifier alone,
+    // or one at a forged descriptor version, is not a UDF
+    // image: accepting it would route an ISO (or a crafted
+    // file) to the UDF reader and hide its real tree.
+    let mut begun = false;
     for sector in 16..24u64 {
-        let mut buf = [0u8; 6];
+        let mut buf = [0u8; 7];
         if read_at(&mut f, sector * 2048, &mut buf).is_err() {
             return false;
         }
-        if matches!(&buf[1..6], b"NSR02" | b"NSR03") {
-            return true;
-        }
-        if !matches!(&buf[1..6], b"BEA01" | b"BOOT2" | b"CD001" | b"CDW02" | b"TEA01") {
+        if buf[6] != 1 {
             return false;
+        }
+        match &buf[1..6] {
+            b"BEA01" => begun = true,
+            b"NSR02" | b"NSR03" => return begun,
+            b"BOOT2" | b"CD001" | b"CDW02" => {}
+            b"TEA01" => return false,
+            _ => return false,
         }
     }
     false
@@ -928,10 +938,11 @@ fn is_iso(path: &Path) -> bool {
         Ok(f) => f,
         Err(_) => return false,
     };
-    let mut buf = [0u8; 6];
+    let mut buf = [0u8; 7];
     read_at(&mut f, 32768, &mut buf).is_ok()
         && matches!(buf[0], 0 | 1 | 2 | 3 | 255)
         && &buf[1..6] == b"CD001"
+        && buf[6] == 1
 }
 
 /// True when the archive parses whole. Salvage uses
@@ -1351,7 +1362,7 @@ pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
                 if read_at(&mut file, sector * 2048, &mut desc).is_err() {
                     break;
                 }
-                if &desc[1..6] != b"CD001" {
+                if &desc[1..6] != b"CD001" || desc[6] != 1 {
                     break;
                 }
                 match desc[0] {
@@ -4304,11 +4315,17 @@ fn uue_parse_begin(line: &[u8]) -> Option<(u32, String, bool)> {
         return None;
     }
     let mode = u32::from_str_radix(std::str::from_utf8(mode_bytes).ok()?, 8).ok()?;
-    let name = crate::decode_raw_name(name_bytes)
-        .trim()
-        .trim_matches('"')
+    let decoded = crate::decode_raw_name(name_bytes);
+    let trimmed = decoded.trim();
+    // One surrounding quote pair is framing; stripping
+    // every quote would rename an entry whose name really
+    // starts or ends with one.
+    let name = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(trimmed)
         .to_string();
-    if name.is_empty() {
+    if name.is_empty() || name.chars().any(|c| c.is_control()) {
         return None;
     }
     Some((mode, name, base64))
@@ -4375,7 +4392,14 @@ fn uue_next_line(
 /// line is the trimmed-trailing-spaces form and stays
 /// legal; junk after the needed characters is not.
 fn uue_line_count(line: &[u8]) -> io::Result<usize> {
-    let count = ((line[0].wrapping_sub(32)) & 63) as usize;
+    // The count byte itself is an encoded character: a
+    // byte outside the uuencode alphabet would alias to a
+    // plausible count through the mask and decode a line
+    // no encoder wrote.
+    if !(32..=96).contains(&line[0]) {
+        return Err(corrupt(Kind::Uue, "invalid uuencoded character"));
+    }
+    let count = ((line[0] - 32) & 63) as usize;
     if count > 45 {
         return Err(corrupt(Kind::Uue, "line length over 45"));
     }
@@ -4658,6 +4682,12 @@ fn iso_parse(path: &Path) -> io::Result<Vec<Parsed>> {
         if &desc[1..6] != b"CD001" {
             break;
         }
+        if desc[6] != 1 {
+            return Err(corrupt(
+                Kind::Iso,
+                "unsupported volume descriptor version",
+            ));
+        }
         let block_size = u16le(&desc[128..130]) as u64;
         let root = &desc[156..156 + 34];
         let root_extent = u32le(&root[2..6]) as u64;
@@ -4689,10 +4719,14 @@ fn iso_parse(path: &Path) -> io::Result<Vec<Parsed>> {
             _ => {}
         }
     }
+    // A supplementary (Joliet) descriptor supplements a
+    // primary one; alone it is a forged image, and listing
+    // its tree would present entries no primary descriptor
+    // accounts for.
     let (block_size, root_extent, root_size, use_joliet) = match (joliet, primary) {
-        (Some((b, e, s)), _) => (b, e, s, true),
+        (Some((b, e, s)), Some(_)) => (b, e, s, true),
         (None, Some((b, e, s))) => (b, e, s, false),
-        (None, None) => return Err(corrupt(Kind::Iso, "no primary volume descriptor")),
+        _ => return Err(corrupt(Kind::Iso, "no primary volume descriptor")),
     };
     if block_size == 0 || !block_size.is_power_of_two() {
         return Err(corrupt(Kind::Iso, "invalid logical block size"));
@@ -5293,6 +5327,15 @@ fn udf_read_entry_data(
 }
 
 fn udf_parse(path: &Path) -> io::Result<Vec<Parsed>> {
+    // The extension alone does not make an image UDF: the
+    // recognition sequence must be present and well formed,
+    // whichever route selected this reader.
+    if !is_udf(path) {
+        return Err(corrupt(
+            Kind::Udf,
+            "no volume recognition sequence (not a UDF image?)",
+        ));
+    }
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     // Anchor volume descriptor pointer at sector 256 (also
@@ -6952,6 +6995,9 @@ mod tests {
             ("junk.uue", "begin 644 x.txt\n#0V%TZZZZ\n`\nend\n"),
             ("after-zero.uue", "begin 644 x.txt\n`\n#0V%T\nend\n"),
             ("bad-char.uue", "begin 644 x.txt\n#0V%\x7f\n`\nend\n"),
+            // A count byte outside the alphabet aliases to
+            // a plausible count through the mask.
+            ("bad-count.uue", "begin 644 x.txt\n\x7f0V%T\n`\nend\n"),
             (
                 "pad-data.uue",
                 "begin-base64 644 x.txt\naGVsbG8=AAAA\n====\n",
@@ -7205,6 +7251,45 @@ mod tests {
         assert_eq!(copy_bytes(&path, Kind::Iso, 2).unwrap(), b"abcdefg");
         assert_eq!(copy_bytes(&path, Kind::Iso, 3).unwrap(), b"data");
         assert_eq!(test_all(&path, Kind::Iso).unwrap(), 3);
+    }
+
+    #[test]
+    fn forged_image_descriptors_refuse() {
+        // A Joliet descriptor with no primary descriptor
+        // is not an image whose tree may be listed.
+        let root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+        ]);
+        let image = iso_image(&[
+            (16, iso_descriptor(2, 20, true)),
+            (17, iso_descriptor(255, 0, false)),
+            (20, root.clone()),
+        ]);
+        let path = temp_file("joliet-only.iso", &image);
+        assert!(list(&path, Kind::Iso).is_err());
+
+        // A descriptor at a forged version refuses too.
+        let mut primary = iso_descriptor(1, 20, false);
+        primary[6] = 2;
+        let image = iso_image(&[
+            (16, primary),
+            (17, iso_descriptor(255, 0, false)),
+            (20, root),
+        ]);
+        let path = temp_file("bad-version.iso", &image);
+        assert!(list(&path, Kind::Iso).is_err());
+        assert!(!is_iso(&path));
+
+        // An NSR identifier without the BEA01 that opens
+        // the volume recognition sequence is not UDF.
+        let mut sector = vec![0u8; 2048];
+        sector[1..6].copy_from_slice(b"NSR03");
+        sector[6] = 1;
+        let image = iso_image(&[(16, sector)]);
+        let path = temp_file("nsr-only.udf", &image);
+        assert!(!is_udf(&path));
+        assert!(list(&path, Kind::Udf).is_err());
     }
 
     #[test]
@@ -7827,6 +7912,7 @@ mod tests {
         let mut recognition = |sector: usize, id: &[u8]| {
             let mut data = vec![0u8; 2048];
             data[1..6].copy_from_slice(id);
+            data[6] = 1;
             sectors.push((sector, data));
         };
         recognition(16, b"BEA01");

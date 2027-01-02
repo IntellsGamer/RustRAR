@@ -23,7 +23,12 @@ jobs:
       # at that run's commit: renaming an older build's
       # assets to a newer version would publish a release
       # whose binaries report a different version than
-      # their names. Inputs travel through the
+      # their names. The tag itself must point at that
+      # same commit, so assets built from one tree cannot
+      # be published under a tag naming another, and the
+      # run must be the build workflow file dispatched
+      # manually, not another workflow that merely shares
+      # its display name. Inputs travel through the
       # environment, never interpolated into the script.
       - name: Verify source run
         env:
@@ -50,11 +55,28 @@ jobs:
             echo "tag is not a release version: $TAG" >&2; exit 1
           fi
           sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
-            --jq 'select(.name == "build" and .status == "completed" and .conclusion == "success") | .head_sha')
+            --jq 'select(.name == "build" and .path == ".github/workflows/build.yml" and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success") | .head_sha')
           if [ -z "$sha" ]; then
             echo "source run is not a successful build run" >&2; exit 1
           fi
           echo "source run commit: $sha"
+          # Bind the tag to the built commit. A lightweight
+          # tag names the commit directly; an annotated tag
+          # names a tag object that must be dereferenced.
+          tag_type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
+            --jq '.object.type')
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
+            --jq '.object.sha')
+          if [ "$tag_type" = "tag" ]; then
+            tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" \
+              --jq '.object.sha')
+          elif [ "$tag_type" != "commit" ]; then
+            echo "tag $TAG does not name a commit" >&2; exit 1
+          fi
+          if [ -z "$tag_sha" ] || [ "$tag_sha" != "$sha" ]; then
+            echo "tag $TAG points at $tag_sha, not the built commit $sha" >&2
+            exit 1
+          fi
           cargo_toml=$(gh api -H "Accept: application/vnd.github.raw" \
             "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$sha")
           built=$(printf '%s\n' "$cargo_toml" \
@@ -64,8 +86,12 @@ jobs:
             echo "tag $TAG does not match the version the source run built ($built)" >&2
             exit 1
           fi
+      # Only the build workflow's own artifact: downloading
+      # every artifact in the run would let another job's
+      # output compete for the asset names checked below.
       - uses: actions/download-artifact@v4
         with:
+          name: RustRAR-windows
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
           path: art
