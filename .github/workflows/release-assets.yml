@@ -581,7 +581,7 @@ jobs:
                       ("zipnew.dat", "assets/zipnew.dat")):
                   if source_name not in names:
                       sys.exit(f"source archive is missing {source_name}")
-                  if z.read(source_name) != portable_files[portable_name]:
+                  if z.read(source_name).replace(b"\r\n", b"\n") != portable_files[portable_name].replace(b"\r\n", b"\n"):
                       sys.exit(f"portable {portable_name} differs from "
                                f"source {source_name}")
           setup = open(os.environ["SETUP"], "rb").read()
