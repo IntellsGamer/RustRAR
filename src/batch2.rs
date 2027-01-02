@@ -58,6 +58,9 @@ fn bundle_escape_name(name: &str) -> String {
     // '=', '[', ']', '#', ';', or edge spaces round-trips
     // instead of splitting, commenting out, or trimming.
     let mut out = String::with_capacity(name.len());
+    // The character count is taken once: recounting it for
+    // every space made escaping a long padded name quadratic.
+    let count = name.chars().count();
     for (i, c) in name.chars().enumerate() {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -68,7 +71,7 @@ fn bundle_escape_name(name: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            ' ' if i == 0 || i + 1 == name.chars().count() => {
+            ' ' if i == 0 || i + 1 == count => {
                 out.push_str("\\s");
             }
             _ => out.push(c),
@@ -144,6 +147,13 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut seen_sections: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    // Case-folded keys of the current non-core section,
+    // for the duplicate check below: scanning the section
+    // for every key made decoding a large bundle quadratic
+    // in its key count. Non-core sections never repeat, so
+    // the map resets at each section header.
+    let mut seen_keys: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
     let mut sec = "core".to_string();
     // A byte order mark is framing, not part of the first
     // line: a bundle saved by an editor that writes one
@@ -184,6 +194,7 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
                     i + 1
                 ));
             }
+            seen_keys.clear();
             out.entry(sec.clone()).or_default();
             continue;
         }
@@ -220,10 +231,8 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
         // the same way. Core keys keep settings grammar,
         // where the later value wins.
         if sec != "core" {
-            if let Some((existing_key, existing)) = section
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-            {
+            let folded = key.to_ascii_lowercase();
+            if let Some((existing_key, existing)) = seen_keys.get(&folded) {
                 if *existing != value {
                     return Err(format!(
                         "settings bundle line {}: duplicate key {existing_key} in [{sec}] with a different value",
@@ -232,6 +241,7 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
                 }
                 continue;
             }
+            seen_keys.insert(folded, (key.clone(), value.clone()));
         }
         section.insert(key, value);
     }
@@ -735,6 +745,25 @@ mod tests {
         assert!(bundle_sections("level=1\n\u{feff}[extra]\nk=v\nk=w\n").is_err());
         assert!(bundle_sections("level=1\n[\\extra]\nk=v\nk=w\n").is_err());
         assert!(bundle_sections("level=1\n[notes]\nk=v\nk=w\n").unwrap().is_none());
+        // A large section decodes through the folded-key
+        // index, and a conflicting repeat at the very end
+        // still refuses (the duplicate check is not a
+        // per-key scan of everything before it).
+        let mut big = String::from("[extra]\n");
+        for i in 0..5000 {
+            big.push_str(&format!("key{i}=v{i}\n"));
+        }
+        assert_eq!(bundle_decode(&big).unwrap()["extra"].len(), 5000);
+        big.push_str("KEY4999=other\n");
+        assert!(bundle_decode(&big).is_err());
+        // Long edge-padded names round-trip.
+        let mut s = BTreeMap::new();
+        let padded = format!("{}x{}", " ".repeat(2000), " ".repeat(2000));
+        s.insert(
+            "extra".to_string(),
+            [(padded, "v".to_string())].into_iter().collect(),
+        );
+        assert_eq!(bundle_decode(&bundle_encode(&s)).unwrap(), s);
     }
     #[test] fn security_consumers() {
         assert!(prohibited_blocked("x.EXE", true, "*.exe;*.bat"));

@@ -188,6 +188,11 @@ impl Archive {
         reader_len: u64,
         password: &[u8],
     ) -> Result<Archive, Error> {
+        // One aggregate key-derivation budget per archive:
+        // the header folder and every data folder opened
+        // from this archive share it.
+        #[cfg(feature = "aes256")]
+        crate::reset_kdf_budget();
         let mut signature = [0; 6];
         reader.read_exact(&mut signature).map_err(Error::io)?;
         if signature != SEVEN_Z_SIGNATURE {

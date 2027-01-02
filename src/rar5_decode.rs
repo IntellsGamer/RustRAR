@@ -1505,20 +1505,29 @@ impl Archive {
             .try_into()
             .unwrap();
         p += 16;
-        let keys = self.keys_for(&salt, kdf)?;
-        if flags & 0x0001 != 0 {
+        // The exact record shape is judged before any key
+        // derivation: a damaged header must not be able to
+        // spend the aggregate KDF budget on its way to a
+        // trailing-bytes refusal.
+        let check = if flags & 0x0001 != 0 {
             let check: [u8; 12] = body
                 .get(p..p + 12)
                 .ok_or_else(|| corrupt("encryption header password check"))?
                 .try_into()
                 .unwrap();
             p += 12;
+            Some(check)
+        } else {
+            None
+        };
+        if p != body.len() {
+            return Err(corrupt("encryption header has trailing bytes"));
+        }
+        let keys = self.keys_for(&salt, kdf)?;
+        if let Some(check) = check {
             if !keys.check_matches(&check) {
                 return Err(wrong_password());
             }
-        }
-        if p != body.len() {
-            return Err(corrupt("encryption header has trailing bytes"));
         }
         self.header_key = Some(keys.key);
         self.header_encrypted = true;
