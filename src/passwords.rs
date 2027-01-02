@@ -390,7 +390,10 @@ fn deserialize(data: &[u8]) -> io::Result<Vec<(String, String)>> {
     let mut seen_names = std::collections::HashSet::new();
     for _ in 0..count {
         let nl = u32::from_be_bytes(take(data, &mut pos, 4)?.try_into().unwrap()) as usize;
-        if nl == 0 || nl > 128 {
+        // 128 characters at up to four bytes each: the
+        // name limit is in characters, as valid_name
+        // states, not bytes.
+        if nl == 0 || nl > 512 {
             return Err(bad("password vault is corrupt"));
         }
         let name = String::from_utf8(take(data, &mut pos, nl)?)
@@ -522,7 +525,10 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
 }
 
 fn valid_name(name: &str) -> io::Result<()> {
-    if name.is_empty() || name.len() > 128 || name.chars().any(|c| c.is_control()) {
+    if name.is_empty()
+        || name.chars().count() > 128
+        || name.chars().any(|c| c.is_control())
+    {
         return Err(bad("password name must be 1-128 chars, no control characters"));
     }
     Ok(())
@@ -741,6 +747,14 @@ mod tests {
         assert!(deserialize(&big).is_err());
         let ok = serialize(&[("a".to_string(), "one".to_string())]);
         assert_eq!(deserialize(&ok).unwrap().len(), 1);
+        // The name limit is 128 characters, not bytes: a
+        // multibyte name inside it round-trips, and one
+        // past it refuses by name.
+        let wide = "\u{6f22}".repeat(100);
+        assert!(valid_name(&wide).is_ok());
+        let stored = serialize(&[(wide.clone(), "one".to_string())]);
+        assert_eq!(deserialize(&stored).unwrap()[0].0, wide);
+        assert!(valid_name(&"\u{6f22}".repeat(129)).is_err());
     }
 
     #[test]

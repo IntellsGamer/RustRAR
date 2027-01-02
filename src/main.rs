@@ -839,7 +839,7 @@ fn secret_env_name(name: &str) -> bool {
             "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
             "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
             "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
-            "BANKACCOUNT", "ROUTINGNUMBER",
+            "BANKACCOUNT", "ROUTINGNUMBER", "AUTHORIZATION",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
@@ -878,6 +878,15 @@ fn secret_env_name(name: &str) -> bool {
     if !token.is_empty() {
         tokens.push(token);
     }
+    // A session identifier is a credential; a session-bus
+    // address is not, so the pair decides, not SESSION
+    // alone.
+    if tokens
+        .windows(2)
+        .any(|pair| pair[0] == "SESSION" && pair[1] == "ID")
+    {
+        return true;
+    }
     tokens.iter().any(|token| {
         // A numbered secret is the same secret: PASS1,
         // KEY2 and OTP2 judge as their word.
@@ -888,7 +897,9 @@ fn secret_env_name(name: &str) -> bool {
                 | "JWT" | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN"
                 | "DSN" | "SALT" | "VAULT" | "OAUTH" | "PGP"
                 | "GPG" | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
-                | "MASTER" | "SIGNATURE"
+                | "MASTER" | "SIGNATURE" | "PAT" | "HMAC"
+                | "SEED" | "SIGNING" | "ENCRYPTION"
+                | "KUBECONFIG" | "NETRC"
         ) || token == "2FA"
     })
 }
@@ -1470,8 +1481,20 @@ fn normalized_secret_key(key: &str) -> String {
 /// opposed to a flag about one. Boolean values are judged
 /// by the caller, so `has_password = true` stays a flag.
 fn secret_bearing_key(key: &str) -> bool {
-    let key = normalized_secret_key(key);
-    let key = key.as_str();
+    let normalized = normalized_secret_key(key);
+    // Numbered, plural, and value-suffixed spellings name
+    // the same credential: password1, passwords, and
+    // master_password_value are judged as their base key.
+    let base = normalized.trim_end_matches(|c: char| c.is_ascii_digit());
+    let base = base.strip_suffix("_value").unwrap_or(base);
+    let base = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    secret_bearing_key_exact(base)
+        || base
+            .strip_suffix('s')
+            .is_some_and(secret_bearing_key_exact)
+}
+
+fn secret_bearing_key_exact(key: &str) -> bool {
     matches!(
         key,
         "password"
@@ -1517,6 +1540,47 @@ fn secret_bearing_key(key: &str) -> bool {
             | "cookie_value"
             | "token_value"
             | "bearer"
+            | "session"
+            | "pat"
+            | "hmac"
+            | "jwt"
+            | "dsn"
+            | "connection_string"
+            | "database_url"
+            | "redis_url"
+            | "amqp_url"
+            | "mongodb_uri"
+            | "webhook"
+            | "webhook_url"
+            | "key_pair"
+            | "keypair"
+            | "keystore"
+            | "key_file"
+            | "license_key"
+            | "ssh_key"
+            | "aes_key"
+            | "rsa_key"
+            | "product_key"
+            | "activation_key"
+            | "recovery_key"
+            | "backup_key"
+            | "client_key"
+            | "cert_key"
+            | "salt"
+            | "recovery_code"
+            | "backup_code"
+            | "verification_code"
+            | "security_code"
+            | "activation_code"
+            | "credit_card"
+            | "card_number"
+            | "bank_account"
+            | "routing_number"
+            | "password_hash"
+            | "passwd_hash"
+            | "secret_value"
+            | "credential_value"
+            | "api_key_value"
     ) || [
         "_password",
         "_passwd",
@@ -1536,13 +1600,40 @@ fn secret_bearing_key(key: &str) -> bool {
         "_encryption_key",
         "_signing_key",
         "_master_key",
+        "_cookie",
+        "_session",
+        "_session_id",
+        "_pat",
+        "_hmac",
+        "_bearer",
+        "_jwt",
+        "_dsn",
+        "_salt",
+        "_authorization",
+        "_signature",
+        "_license_key",
+        "_ssh_key",
         "_secret_key",
         "_auth_key",
-        "_api_key",
-        "_cookie",
-        "_signature",
-        "_session_id",
-        "_bearer",
+        "_key_pair",
+        "_keystore",
+        "_key_file",
+        "_recovery_code",
+        "_backup_code",
+        "_verification_code",
+        "_security_code",
+        "_activation_code",
+        "_credit_card",
+        "_card_number",
+        "_bank_account",
+        "_routing_number",
+        "_connection_string",
+        "_database_url",
+        "_redis_url",
+        "_amqp_url",
+        "_mongodb_uri",
+        "_webhook",
+        "_webhook_url",
     ]
     .iter()
     .any(|suffix| key.ends_with(suffix))
@@ -1680,6 +1771,58 @@ fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
     // (the `https://<token>@host` form), or a credential
     // query or fragment parameter (`?token=`, `?sig=`,
     // `#access_token=`, signed-URL signatures).
+    // A PEM private-key block is a credential with no
+    // assignment around it, and well-known token prefixes
+    // are credentials wherever they sit in the text.
+    if lower.contains("-----begin ") && lower.contains("private key-----") {
+        return true;
+    }
+    for prefix in [
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+        "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+        "xapp-", "sk-ant-", "sk-proj-", "dop_v1_", "pypi-",
+        "npm_", "hf_", "r8_", "ya29.",
+    ] {
+        for (at, _) in lower.match_indices(prefix) {
+            let rest = &lower[at + prefix.len()..];
+            if rest
+                .chars()
+                .take(8)
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .count()
+                >= 8
+            {
+                return true;
+            }
+        }
+    }
+    // An AWS access key id: AKIA (or the session form
+    // ASIA) plus sixteen upper-case alphanumerics, and a
+    // Google API key: AIza plus its fixed-length body.
+    // Both are judged on the original spelling, where
+    // their case pattern is part of the claim.
+    for marker in ["AKIA", "ASIA"] {
+        for (at, _) in text.match_indices(marker) {
+            let rest = &text[at + 4..];
+            if rest.len() >= 16
+                && rest.as_bytes()[..16]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    for (at, _) in text.match_indices("AIza") {
+        let rest = &text[at + 4..];
+        if rest.len() >= 31
+            && rest.as_bytes()[..31].iter().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+            })
+        {
+            return true;
+        }
+    }
     for (at, _) in lower.match_indices("://") {
         let rest = &lower[at + 3..];
         let url = rest
@@ -1695,14 +1838,23 @@ fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
                 if !password.is_empty() {
                     return true;
                 }
-            } else if userinfo.len() >= 20
+            } else if (userinfo.len() >= 20
                 && userinfo
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
                 || ["token", "secret", "password", "passwd"]
                     .iter()
                     .any(|word| userinfo.contains(word))
+                || (userinfo.len() >= 16
+                    && userinfo.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'.' | b'_' | b'~' | b'-' | b'%')
+                    })
+                    && userinfo.bytes().any(|b| b.is_ascii_digit())
+                    && userinfo.bytes().any(|b| b.is_ascii_alphabetic()))
             {
+                // A long token as the whole userinfo is a
+                // credential; a short user name is not.
                 return true;
             }
         }
@@ -1726,12 +1878,38 @@ fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
             }
         }
     }
+    // Credentials in a URL query or fragment under names
+    // that are only credential-shaped there (key, sig):
+    // the assignment scan below already judges the
+    // secret-bearing names, so these patterns only add
+    // the URL-specific ones, each scanned once.
+    for name in ["key", "sig", "auth", "session", "cookie"] {
+        for marker in ['?', '&', '#', ';'] {
+            let pattern = format!("{marker}{name}=");
+            for (at, _) in lower.match_indices(&pattern) {
+                let value = &lower[at + pattern.len()..];
+                if value
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    return true;
+                }
+            }
+        }
+    }
     // Bearer and Basic credentials in a header-shaped
     // value. The scheme word alone is not a credential;
     // a following alphanumeric token is.
-    for scheme in ["bearer ", "bearer\t", "basic ", "basic\t"] {
+    for scheme in ["bearer", "basic"] {
         for (at, _) in lower.match_indices(scheme) {
-            let value = lower[at + scheme.len()..].trim_start();
+            let rest = &lower[at + scheme.len()..];
+            let mut chars = rest.chars();
+            let Some(sep) = chars.next() else { continue };
+            if !matches!(sep, ' ' | '\t' | ':') {
+                continue;
+            }
+            let value = chars.as_str().trim_start();
             if value
                 .chars()
                 .next()
@@ -1759,6 +1937,10 @@ fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
         {
             i += 1;
         }
+        // Judged in snake_case inside secret_bearing_key:
+        // a camelCase key (masterPassword, clientSecret,
+        // APIKey) names the same credential as its
+        // snake_case spelling.
         let key = &text[start..i];
         if !secret_bearing_key(key) {
             continue;
@@ -16776,7 +16958,11 @@ fn ep4_strip(name: &str, prefix: &str) -> String {
                 } else {
                     want
                 };
-                case_fold(part) == case_fold(want)
+                // Decomposition too: a precomposed prefix
+                // component and its decomposed stored
+                // spelling are one component on a
+                // normalization-insensitive filesystem.
+                fold_key(part) == fold_key(want)
             },
         ) {
             matched = Some(name_skip + want.len());
@@ -27910,13 +28096,40 @@ fn salvage_output_guard(out_path: &Path) -> io::Result<()> {
         .to_string_lossy()
         .to_lowercase();
     let name = name.trim_end_matches(['.', ' ']);
-    if [
-        ".exe", ".com", ".scr", ".msi", ".rar", ".7z", ".tar", ".gz",
-        ".bz2", ".xz", ".zst", ".tgz", ".tbz2", ".txz", ".tzst", ".cab",
-        ".iso", ".dmg", ".pkg", ".deb", ".rpm", ".appimage",
-    ]
-    .iter()
-    .any(|ext| name.ends_with(ext))
+    // A colon names an alternate data stream on some
+    // filesystems: `fixed.exe:stream` writes into the
+    // executable, not beside it.
+    if name.contains(':')
+        || [
+            ".exe", ".com", ".scr", ".msi", ".rar", ".7z", ".tar",
+            ".gz", ".bz2", ".xz", ".zst", ".tgz", ".tbz2", ".txz",
+            ".tzst", ".cab", ".iso", ".dmg", ".pkg", ".deb", ".rpm",
+            ".appimage", ".bat", ".cmd", ".ps1", ".vbs", ".vbe",
+            ".js", ".jse", ".wsf", ".wsh", ".hta", ".lnk", ".jar",
+            ".msix", ".appx", ".dll", ".sys", ".cpl", ".ocx",
+            ".reg", ".inf", ".scf", ".url", ".gadget",
+            ".application", ".xbap", ".arj", ".lzh", ".ace",
+            ".msp", ".mst", ".psm1", ".psc1", ".sct", ".shb",
+            ".pif", ".msh", ".msh1", ".msh2", ".msc", ".chm",
+            ".hlp", ".ins", ".isp", ".ade", ".adp", ".bas",
+            ".crt", ".mde", ".nsh", ".pcd", ".sfx", ".shs",
+            ".vb", ".vxd", ".wsc", ".ws", ".xll", ".xnk",
+            ".apk", ".ipa", ".py", ".pyw", ".rb", ".pl", ".sh",
+            ".diagcab", ".appref-ms", ".deploy", ".vsto",
+            ".workflow", ".xaml",
+        ]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+        // Reserved device names write to the device, not
+        // to a file, whatever extension follows them.
+        || matches!(
+            name.split('.').next().unwrap_or(""),
+            "con" | "prn" | "aux" | "nul"
+                | "com1" | "com2" | "com3" | "com4" | "com5"
+                | "com6" | "com7" | "com8" | "com9"
+                | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5"
+                | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+        )
     {
         return Err(bad(&format!(
             "salvage repair produces a ZIP archive; choose a .zip output name instead of {}",
@@ -29508,6 +29721,10 @@ fn roundtrip_blockers(
         ))
     })?;
     let mut seen: HashMap<String, bool> = HashMap::new();
+    // Every ancestor of every entry seen so far, so the
+    // file-above-entries check is a set lookup instead of
+    // a rescan of all keys per file entry.
+    let mut ancestors: HashSet<String> = HashSet::new();
     for info in &infos {
         let kind = info.mode & 0o170000;
         if entry_is_symlink(info) || info.hard_link {
@@ -29571,6 +29788,15 @@ fn roundtrip_blockers(
                 sanitize_display(&info.name)
             )));
         }
+        // Ancestor bookkeeping stores one string per
+        // component prefix, so an unbounded depth is
+        // quadratic memory in the name length.
+        if parts.len() > 1024 {
+            return Err(bad(&format!(
+                "{what} cannot represent entry {} nested deeper than 1024 components; refusing rather than dropping it",
+                sanitize_display(&info.name)
+            )));
+        }
         let name = parts.join("/");
         let name = name.as_str();
         let key = rename_fold_key(name, false);
@@ -29595,16 +29821,14 @@ fn roundtrip_blockers(
                     sanitize_display(&info.name)
                 )));
             }
+            ancestors.insert(parent.to_string());
             ancestor = parent;
         }
-        if !info.is_dir {
-            let prefix = format!("{key}/");
-            if seen.keys().any(|k| k.starts_with(&prefix)) {
-                return Err(bad(&format!(
-                    "{what} cannot represent file entry {} above other entries; refusing rather than dropping one of them",
-                    sanitize_display(&info.name)
-                )));
-            }
+        if !info.is_dir && ancestors.contains(key.as_str()) {
+            return Err(bad(&format!(
+                "{what} cannot represent file entry {} above other entries; refusing rather than dropping one of them",
+                sanitize_display(&info.name)
+            )));
         }
     }
     Ok(infos)
@@ -29701,6 +29925,59 @@ fn convert_snapshot_verify(
     snapshot: &[ConvertSnapshotFile],
     what: &str,
 ) -> io::Result<()> {
+    // The set itself is part of the snapshot: a volume
+    // part that appeared (or vanished) beside the input
+    // while the operation ran changes what extraction
+    // chains, even when every snapshotted file is
+    // byte-identical.
+    if let Some(first) = snapshot.first() {
+        // Location keys, counted: comparing every current
+        // part against every snapshotted file through
+        // paths_alias stats both sides per pair, which is
+        // quadratic in the volume count. A part replaced
+        // by a hard link to another part keeps its
+        // location and is caught by the identity check
+        // below instead.
+        let case_insensitive =
+            cfg!(any(windows, target_os = "macos", target_os = "ios"));
+        let mut locations: HashMap<String, usize> = HashMap::new();
+        for file in snapshot {
+            *locations
+                .entry(alias_location_key(&file.path, case_insensitive))
+                .or_default() += 1;
+        }
+        let mut now = vec![first.path.clone()];
+        let mut seen_locations: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        seen_locations
+            .insert(alias_location_key(&first.path, case_insensitive));
+        for part in volume_sibling_parts(&first.path) {
+            if seen_locations
+                .insert(alias_location_key(&part, case_insensitive))
+            {
+                now.push(part);
+            }
+        }
+        let same_set = now.len() == snapshot.len()
+            && now.iter().all(|part| {
+                match locations.get_mut(&alias_location_key(
+                    part,
+                    case_insensitive,
+                )) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+        if !same_set {
+            return Err(bad(&format!(
+                "the volume set beside {} changed during the operation; refusing to install a result built from a mixed {what} snapshot",
+                first.path.display()
+            )));
+        }
+    }
     for file in snapshot {
         if stable_file_identity(&file.path) != file.identity
             || file_digest(&file.path).ok() != Some(file.digest)
@@ -34713,10 +34990,110 @@ fn container_signature(rest: &[u8]) -> Option<&'static str> {
     {
         return Some("XAR");
     }
-    // QCOW2: magic, format version, cluster size bits.
+    // LUKS: magic plus a format version.
+    if rest.len() >= 8
+        && rest.starts_with(b"LUKS\xba\xbe")
+        && matches!(u16::from_be_bytes([rest[6], rest[7]]), 1 | 2)
+    {
+        return Some("LUKS image");
+    }
+    // GPT header: signature, revision, and a header size
+    // inside the sector it claims.
+    if rest.len() >= 16
+        && rest.starts_with(b"EFI PART")
+        && u32le(rest, 12) >= 92
+        && u32le(rest, 12) <= 512
+    {
+        return Some("GPT image");
+    }
+    // Android sparse image: magic, format version, and
+    // the fixed header sizes.
+    if rest.len() >= 28
+        && u32le(rest, 0) == 0xed26_ff3a
+        && u16le(rest, 4) == 1
+        && u16le(rest, 8) == 28
+        && u16le(rest, 10) == 12
+    {
+        return Some("Android sparse image");
+    }
+    // SquashFS big-endian spelling, judged like the
+    // little-endian form above.
+    if rest.len() >= 32 && rest.starts_with(b"sqsh") {
+        let block_size =
+            u32::from_be_bytes(rest[12..16].try_into().unwrap());
+        let block_log =
+            u16::from_be_bytes([rest[22], rest[23]]) as u32;
+        if block_size.is_power_of_two()
+            && (4096..=1024 * 1024).contains(&block_size)
+            && block_size.trailing_zeros() == block_log
+            && u16::from_be_bytes([rest[28], rest[29]]) == 4
+            && u16::from_be_bytes([rest[30], rest[31]]) == 0
+        {
+            return Some("SquashFS");
+        }
+    }
+    // UBIFS erase-block header and the Parallels disk
+    // image cookie: long fixed magics, not coincidences.
+    if rest.starts_with(b"UBI#") {
+        return Some("UBIFS image");
+    }
+    if rest.starts_with(b"WithoutFreeSpace")
+        || rest.starts_with(b"WithouFreSpacExt")
+    {
+        return Some("Parallels image");
+    }
+    // A VMDK descriptor is a text file naming its extents.
+    if rest.starts_with(b"# Disk DescriptorFile") {
+        return Some("VMDK image");
+    }
+    // Android boot and vendor boot images: fixed magic
+    // plus a plausible header version / page size.
+    if rest.len() >= 12
+        && rest.starts_with(b"ANDROID!")
+        && u32le(rest, 8) <= 16 * 1024 * 1024
+    {
+        return Some("Android boot image");
+    }
+    if rest.len() >= 16
+        && rest.starts_with(b"VNDRBOOT")
+        && matches!(u32le(rest, 8), 3 | 4)
+        && u32le(rest, 12) >= 4096
+    {
+        return Some("Android vendor boot image");
+    }
+    // Forensic containers: EWF and AFF fixed headers.
+    if rest.starts_with(&[0x45, 0x56, 0x46, 0x09, 0x0d, 0x0a, 0xff, 0x00]) {
+        return Some("EWF image");
+    }
+    if rest.starts_with(b"AFF10\r\n") || rest.starts_with(b"AFF10\x00") {
+        return Some("AFF image");
+    }
+    // BitLocker volume: OEM identifier in the boot sector.
+    if rest.len() >= 512
+        && &rest[3..11] == b"-FVE-FS-"
+        && rest[510..512] == [0x55, 0xaa]
+    {
+        return Some("BitLocker image");
+    }
+    // Device tree blob: magic plus a total size that
+    // covers at least the fixed header.
+    if rest.len() >= 8
+        && rest.starts_with(&[0xd0, 0x0d, 0xfe, 0xed])
+        && u32::from_be_bytes(rest[4..8].try_into().unwrap()) >= 40
+    {
+        return Some("device tree image");
+    }
+    // U-Boot legacy image: magic plus header size fields.
+    if rest.len() >= 32
+        && rest.starts_with(&[0x27, 0x05, 0x19, 0x56])
+        && u32::from_be_bytes(rest[12..16].try_into().unwrap()) > 0
+    {
+        return Some("U-Boot image");
+    }
+    // QCOW/QCOW2: magic, format version, cluster size bits.
     if rest.len() >= 24
         && rest.starts_with(b"QFI\xfb")
-        && matches!(u32::from_be_bytes(rest[4..8].try_into().unwrap()), 2 | 3)
+        && matches!(u32::from_be_bytes(rest[4..8].try_into().unwrap()), 1 | 2 | 3)
         && (9..=21)
             .contains(&u32::from_be_bytes(rest[20..24].try_into().unwrap()))
     {
@@ -56072,6 +56449,159 @@ mod tests {
             "auth = true\n",
         ] {
             assert!(!config_text_carries_secret(text), "{text}");
+        }
+        // CamelCase keys, PEM blocks, known token
+        // prefixes, token-only URL userinfo, and the
+        // wider credential key names are secrets too;
+        // a short URL user name is not.
+        for text in [
+            "masterPassword = hunter2\n",
+            "clientSecret: abc123\n",
+            "APIKey = abc123\n",
+            "session_id = abc123\n",
+            "license_key = XXXX-YYYY\n",
+            "cookie = sessionid=abc123\n",
+            "key = \"-----BEGIN RSA PRIVATE KEY-----\"\n",
+            "custom = ghp_1234567890abcdef\n",
+            "custom = https://a1b2c3d4e5f6a7b8c9d0@example.invalid/x\n",
+            "scan_cmd = \"scanner -H 'Authorization:\tBearer abc123'\"\n",
+        ] {
+            assert!(config_text_carries_secret(text), "{text}");
+        }
+        for text in [
+            "custom = https://user@example.invalid/x\n",
+            "token_count = 5\n",
+            "password_manager = vault\n",
+        ] {
+            assert!(!config_text_carries_secret(text), "{text}");
+        }
+        // Ambient names: a personal access token, an
+        // authorization header, a session id, and the
+        // capability files are secrets; the session bus
+        // and an author name are not.
+        for name in [
+            "GITHUB_PAT",
+            "HTTP_AUTHORIZATION",
+            "SESSION_ID",
+            "sessionId",
+            "KUBECONFIG_PATH",
+            "NETRC_FILE",
+            "HMAC_VALUE",
+            "MASTER_VALUE",
+        ] {
+            assert!(env_name_is_secret(name), "{name}");
+            assert!(sfx_var_is_secret(name), "{name}");
+        }
+        assert!(!env_name_is_secret("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!env_name_is_secret("AUTHOR"));
+        // The two ambient detectors agree on the word
+        // tokens, and numbered, plural, and value-suffixed
+        // config keys judge as their base key. URL query
+        // credentials and known token prefixes are
+        // secrets wherever they sit.
+        for name in ["SEED_VALUE", "SIGNING_VALUE", "ENCRYPTION_VALUE"] {
+            assert!(env_name_is_secret(name), "{name}");
+            assert!(sfx_var_is_secret(name), "{name}");
+        }
+        for text in [
+            "password1 = hunter2\n",
+            "passwords = hunter2\n",
+            "masterPasswordValue = hunter2\n",
+            "custom = https://example.invalid/x?key=abc123\n",
+            "custom = https://example.invalid/x?sig=abc123\n",
+            "custom = sk-ant-abcdefgh12345678\n",
+            "custom = AIzaSyA1234567890abcdefghijklmnopqrstu\n",
+        ] {
+            assert!(config_text_carries_secret(text), "{text}");
+        }
+        // A precomposed -ep4 prefix strips a decomposed
+        // stored component, and the reverse.
+        assert_eq!(
+            ep4_strip("cafe\u{301}/file.txt", "caf\u{e9}"),
+            "file.txt"
+        );
+        assert_eq!(
+            ep4_strip("caf\u{e9}/file.txt", "cafe\u{301}"),
+            "file.txt"
+        );
+        // Salvage output names: script and executable
+        // extensions and alternate-stream spellings
+        // refuse like the plain executable form.
+        for name in [
+            "fixed.bat", "fixed.ps1", "fixed.lnk", "fixed.exe:stream",
+            "fixed.msp", "fixed.chm", "fixed.py", "con.zip", "nul",
+        ] {
+            assert!(
+                salvage_output_guard(Path::new(name)).is_err(),
+                "{name}"
+            );
+        }
+        assert!(salvage_output_guard(Path::new("fixed.zip")).is_ok());
+        // Container signatures: LUKS, GPT, Android sparse,
+        // and a VMDK descriptor are layers, not prefixes.
+        assert_eq!(
+            container_signature(b"LUKS\xba\xbe\x00\x02rest"),
+            Some("LUKS image")
+        );
+        let mut gpt = vec![0u8; 512];
+        gpt[..8].copy_from_slice(b"EFI PART");
+        gpt[12..16].copy_from_slice(&92u32.to_le_bytes());
+        assert_eq!(container_signature(&gpt), Some("GPT image"));
+        let mut sparse = vec![0u8; 28];
+        sparse[..4].copy_from_slice(&0xed26_ff3au32.to_le_bytes());
+        sparse[4..6].copy_from_slice(&1u16.to_le_bytes());
+        sparse[8..10].copy_from_slice(&28u16.to_le_bytes());
+        sparse[10..12].copy_from_slice(&12u16.to_le_bytes());
+        assert_eq!(
+            container_signature(&sparse),
+            Some("Android sparse image")
+        );
+        assert_eq!(
+            container_signature(b"# Disk DescriptorFile\nversion=1\n"),
+            Some("VMDK image")
+        );
+        let mut boot = vec![0u8; 64];
+        boot[..8].copy_from_slice(b"ANDROID!");
+        boot[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(
+            container_signature(&boot),
+            Some("Android boot image")
+        );
+        assert_eq!(
+            container_signature(
+                b"\x45\x56\x46\x09\x0d\x0a\xff\x00rest"
+            ),
+            Some("EWF image")
+        );
+        // A password past the HMAC block size derives the
+        // same keys as the plain PBKDF2 loop.
+        let long_pw = "p".repeat(5000);
+        let salt = [7u8; 16];
+        let (key, _, check) = rar5_keys(&long_pw, &salt, 2);
+        {
+            use hmac::{Hmac, Mac};
+            let mut msg = salt.to_vec();
+            msg.extend_from_slice(&1u32.to_be_bytes());
+            let mut u = {
+                let mut m =
+                    Hmac::<sha2::Sha256>::new_from_slice(long_pw.as_bytes())
+                        .unwrap();
+                m.update(&msg);
+                m.finalize().into_bytes()
+            };
+            let mut t = u;
+            for _ in 2..=4 {
+                let mut m =
+                    Hmac::<sha2::Sha256>::new_from_slice(long_pw.as_bytes())
+                        .unwrap();
+                m.update(&u);
+                u = m.finalize().into_bytes();
+                for j in 0..32 {
+                    t[j] ^= u[j];
+                }
+            }
+            assert_eq!(&key[..], &t[..]);
+            assert_ne!(check, [0u8; 12]);
         }
 
         let dir = unique_temp_dir("rustrar-hostile-gap-test").unwrap();

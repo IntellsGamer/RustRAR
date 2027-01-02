@@ -293,7 +293,7 @@ fn secret_env_name(name: &str) -> bool {
             "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
             "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
             "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
-            "BANKACCOUNT", "ROUTINGNUMBER",
+            "BANKACCOUNT", "ROUTINGNUMBER", "AUTHORIZATION",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
@@ -342,7 +342,9 @@ fn secret_env_name(name: &str) -> bool {
                 | "JWT" | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN"
                 | "DSN" | "SALT" | "VAULT" | "OAUTH" | "PGP"
                 | "GPG" | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
-                | "MASTER" | "SIGNATURE"
+                | "MASTER" | "SIGNATURE" | "PAT" | "HMAC"
+                | "KUBECONFIG" | "NETRC" | "SEED" | "SIGNING"
+                | "ENCRYPTION"
         ) || token == "2FA"
     })
 }
@@ -3079,6 +3081,15 @@ mod tests {
         assert!(env_name_is_secret("AWS_SECRET_ACCESS_KEY"));
         assert!(env_name_is_secret("SSH_AUTH_SOCK"));
         assert!(env_name_is_secret("myPassword"));
+        assert!(env_name_is_secret("GITHUB_PAT"));
+        assert!(env_name_is_secret("HTTP_AUTHORIZATION"));
+        assert!(env_name_is_secret("SESSION_ID"));
+        assert!(env_name_is_secret("KUBECONFIG_PATH"));
+        assert!(var_is_secret("GITHUB_PAT"));
+        assert!(var_is_secret("SESSION_ID"));
+        assert!(var_is_secret("SEED_VALUE"));
+        assert!(var_is_secret("SIGNING_VALUE"));
+        assert!(env_name_is_secret("ENCRYPTION_VALUE"));
         assert!(!env_name_is_secret("DBUS_SESSION_BUS_ADDRESS"));
         assert!(!env_name_is_secret("KEYBOARD_LAYOUT"));
         // Expansion cannot inject Setup arguments: the

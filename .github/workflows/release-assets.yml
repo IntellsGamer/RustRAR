@@ -31,6 +31,7 @@ jobs:
       # its display name. Inputs travel through the
       # environment, never interpolated into the script.
       - name: Verify source run
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.run_id }}
@@ -86,6 +87,36 @@ jobs:
             echo "tag $TAG does not match the version the source run built ($built)" >&2
             exit 1
           fi
+          # The tag must name the commit the source run
+          # built: uploading one commit's binaries to a
+          # release tagged at another publishes assets
+          # that do not match the tagged source. An
+          # annotated tag peels to its commit first.
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
+            --jq '.object.sha + " " + .object.type') || {
+            echo "tag $TAG does not exist" >&2; exit 1; }
+          tag_sha="${ref%% *}"
+          tag_type="${ref##* }"
+          # Peel annotated tags until a commit (or another
+          # object kind, which then fails the comparison):
+          # a tag of a tag is still a tag, and judging the
+          # inner tag object as the commit would refuse a
+          # legitimate nested tag or, worse, compare the
+          # wrong object. The bound keeps a tag cycle from
+          # looping the job.
+          peels=0
+          while [ "$tag_type" = "tag" ] && [ "$peels" -lt 8 ]; do
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" \
+              --jq '.object.sha + " " + .object.type')
+            tag_sha="${ref%% *}"
+            tag_type="${ref##* }"
+            peels=$((peels + 1))
+          done
+          if [ "$tag_type" != "commit" ] || [ "$tag_sha" != "$sha" ]; then
+            echo "tag $TAG points at $tag_sha, not the source run commit $sha" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       # Only the build workflow's own artifact: downloading
       # every artifact in the run would let another job's
       # output compete for the asset names checked below.
@@ -99,6 +130,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          SHA: ${{ steps.verify.outputs.sha }}
         run: |
           ls -R art
           ver="${TAG#v}"
@@ -119,6 +151,67 @@ jobs:
           portable="${portables[0]}"
           test -s "$setup"
           test -s "$portable"
+          # The names are claims too: the Setup is a PE
+          # executable and the Portable is a ZIP, judged
+          # structurally before either is published: a
+          # two-byte magic is a claim any file can make,
+          # so the Setup must carry a PE header at the
+          # offset its DOS stub names, and the Portable
+          # a local-file or empty-archive record.
+          [ "$(head -c 2 "$setup")" = "MZ" ] || {
+            echo "setup asset is not a PE executable" >&2; exit 1; }
+          pe_off=$(od -An -tu4 -j 60 -N 4 "$setup" | tr -d ' ')
+          case "$pe_off" in
+            ''|*[!0-9]*) echo "setup asset has no PE header offset" >&2; exit 1 ;;
+          esac
+          pe_sig=$(dd if="$setup" bs=1 skip="$pe_off" count=4 2>/dev/null \
+            | od -An -tx1 | tr -d ' \n')
+          if [ "$pe_off" -lt 64 ] || [ "$pe_off" -gt 1048576 ] \
+            || [ "$pe_sig" != "50450000" ]; then
+            echo "setup asset has no PE header" >&2; exit 1
+          fi
+          zip_magic=$(head -c 4 "$portable" | od -An -tx1 | tr -d ' \n')
+          case "$zip_magic" in
+            504b0304|504b0506) ;;
+            *) echo "portable asset is not a ZIP archive" >&2; exit 1 ;;
+          esac
           cp "$setup" "RustRAR-$ver-Setup.exe"
           cp "$portable" "RustRAR-$ver-Portable.zip"
+          # Re-running must not silently replace published
+          # assets with different bytes: an existing asset
+          # of the same name may only be overwritten by
+          # identical content, proven by digest.
+          for asset in "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip"; do
+            existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq ".assets[] | select(.name == \"$asset\") | .name + \" \" + (.digest // \"\")")
+            if [ -n "$existing" ]; then
+              local_digest="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+              if [ "${existing##* }" != "$local_digest" ]; then
+                echo "release already carries a different $asset; refusing to replace it" >&2
+                exit 1
+              fi
+            fi
+          done
+          # The tag binding is re-proven at the moment of
+          # upload, not only before the download: a tag
+          # moved while artifacts were in flight must not
+          # receive another commit's binaries.
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
+            --jq '.object.sha + " " + .object.type') || {
+            echo "tag $TAG does not exist" >&2; exit 1; }
+          tag_sha="${ref%% *}"
+          tag_type="${ref##* }"
+          peels=0
+          while [ "$tag_type" = "tag" ] && [ "$peels" -lt 8 ]; do
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" \
+              --jq '.object.sha + " " + .object.type')
+            tag_sha="${ref%% *}"
+            tag_type="${ref##* }"
+            peels=$((peels + 1))
+          done
+          if [ "$tag_type" != "commit" ] || [ "$tag_sha" != "$SHA" ]; then
+            echo "tag $TAG moved to $tag_sha during upload; refusing" >&2
+            exit 1
+          fi
           gh release upload "$TAG" "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip" --clobber --repo "$GITHUB_REPOSITORY"
