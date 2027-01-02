@@ -51,36 +51,29 @@ pub fn scrub_credential_env() {
     // run the operation without the credential it carries.
     // var_os, not var: a non-UTF-8 credential value is
     // still a credential, decoded the way non-UTF-8 argv is.
-    let present: Vec<(std::ffi::OsString, std::ffi::OsString)> =
-        std::env::vars_os().collect();
     for (slot, key) in CREDENTIAL_ENV_KEYS.iter().enumerate() {
-        let canonical: String = key
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect();
-        for (name, raw) in &present {
-            let normalized: String =
-                crate::fold_secret_spelling(&name.to_string_lossy())
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect();
-            if normalized != canonical {
-                continue;
-            }
+        // Canonical spelling first, then aliases in name
+        // order: which value wins never depends on
+        // environment iteration order, and every spelling
+        // leaves the environment.
+        let mut supplied: Option<String> = None;
+        for (name, raw) in crate::carrier_env_entries(key) {
             let value =
-                crate::decode_raw_name(&crate::os_bytes(raw));
-            if !value.is_empty() {
-                // The latest supplied value wins: keeping
-                // an earlier one would run the operation
-                // with a credential nobody just gave it,
-                // while removing the new one from the
-                // environment as if it had been taken.
-                if let Ok(mut store) = CREDENTIAL_STORE.lock() {
-                    store[slot] = Some(value);
-                }
+                crate::decode_raw_name(&crate::os_bytes(&raw));
+            if supplied.is_none() && !value.is_empty() {
+                supplied = Some(value);
             }
             std::env::remove_var(name);
+        }
+        if let Some(value) = supplied {
+            // A newly supplied value wins over the stored
+            // one: keeping an earlier one would run the
+            // operation with a credential nobody just gave
+            // it, while removing the new one from the
+            // environment as if it had been taken.
+            if let Ok(mut store) = CREDENTIAL_STORE.lock() {
+                store[slot] = Some(value);
+            }
         }
     }
 }
@@ -127,10 +120,9 @@ fn credential_env(key: &str) -> Option<String> {
 pub fn vault_path() -> PathBuf {
     // var_os: a non-UTF-8 path is still the chosen vault;
     // falling back to the default would silently swap it.
-    if let Some(p) = std::env::var_os("RUSTAR_VAULT") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    // Any spelling of the carrier names the same vault.
+    if let Some(p) = crate::carrier_env_value("RUSTAR_VAULT") {
+        return PathBuf::from(p);
     }
     crate::config_path()
         .parent()

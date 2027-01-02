@@ -12754,7 +12754,9 @@ fn passwords_dialog(app: *mut App) {
                             match crate::vault_get(&master, &name) {
                                 Ok(pw) => {
                                     crate::set_password(Some(pw));
-                                    std::env::remove_var("RUSTAR_PASSWORD");
+                                    crate::remove_carrier_env(
+                                        "RUSTAR_PASSWORD",
+                                    );
                                     (*app_ptr).password_bound = (*app_ptr).archive.clone();
                                     info_box(
                                         owner,
@@ -17092,7 +17094,7 @@ fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
         if let Some(password) = password_prompt(owner, "Enter password", true) {
             if password.is_empty() {
                 crate::set_password(None);
-                std::env::remove_var("RUSTAR_PASSWORD");
+                crate::remove_carrier_env("RUSTAR_PASSWORD");
                 (*app).password_bound = None;
                 let mut s = crate::load_settings();
                 s.has_password = false;
@@ -17100,7 +17102,7 @@ fn password_dialog(app: *mut App, owner: HWND, set_default: bool) {
                 info_box(owner, "Default password cleared.");
             } else {
                 crate::set_password(Some(password.clone()));
-                std::env::remove_var("RUSTAR_PASSWORD");
+                crate::remove_carrier_env("RUSTAR_PASSWORD");
                 (*app).password_bound = (*app).archive.clone();
                 if set_default {
                     let mut s = crate::load_settings();
