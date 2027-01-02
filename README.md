@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.48-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.49-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -55,7 +55,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.48 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.49 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -63,9 +63,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.48-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.48/RustRAR-10.8.48-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.48-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.48/RustRAR-10.8.48-Portable.zip) |
-| **Source** | [RustRAR-10.8.48-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.48/RustRAR-10.8.48-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.49-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.49/RustRAR-10.8.49-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.49-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.49/RustRAR-10.8.49-Portable.zip) |
+| **Source** | [RustRAR-10.8.49-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.49/RustRAR-10.8.49-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -79,6 +79,46 @@ machine-wide defaults for them outright. It also adds the Explorer
 context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.49
+
+- **Legacy formats tile exactly or refuse.** Cabinet
+  folders whose entries overlap or leave holes, a later
+  cabinet of a set standing alone, directory entries
+  carrying data, duplicate or oversized LZH extension
+  headers, UDF descriptor sequences past the old scan
+  bound, and uuencoded lines with nonzero padding bits
+  are no longer read as clean archives.
+- **Header encryption cannot be downgraded by a later
+  switch.** `-hp` followed by `-p` or a saved password
+  keeps file names encrypted, updating a header-encrypted
+  7z archive preserves that protection, and a real file
+  with a padding-shaped name is listed and extracted
+  like any other.
+- **Settings, profiles and the vault stay put.**
+  Exports refuse to overwrite the vault, profiles,
+  history or ini files; profile snapshots and applies
+  judge secrets in every field they persist; creating
+  a vault or changing its master password asks for
+  confirmation, replacing a saved password says so,
+  and a linked vault folder is refused.
+- **Secrets are recognized in more spellings.**
+  Assignments wrapped across lines, spaced keys, PGP
+  and age private keys, and JSON web tokens in either
+  header order are kept out of settings snapshots, and
+  a boolean value only counts as a flag under a
+  flag-shaped key.
+- **Work limits cover every derivation.** ZIP AES,
+  the password vault and archive signing now charge
+  the same shared password-hashing budget as RAR and
+  7z, and rename validation stays fast on archives
+  with very many entries.
+- **More files are recognized for what they are.**
+  SQLite, Parquet, ORC and Avro files and MBR disk
+  images are refused as foreign content instead of
+  being overwritten, `.udf` images open like `.iso`
+  ones, and appended data after a signed-checksum tar
+  is reported instead of dropped.
 
 ## What's new in 10.8.48
 
@@ -114,26 +154,6 @@ context-menu cascade. Windows 11 may still show its one-time
   tagged commit as the installer and portable builds,
   and re-running a release never replaces published
   files with different ones.
-
-## What's new in 10.8.47
-
-- Volume sets, legacy formats and archives with data
-  added before or after them refuse unverified
-  rewrites, and salvage of an encrypted archive stays
-  encrypted.
-- Convert, rename and dialogs act on the exact bytes
-  that were validated; a file swapped mid-operation
-  refuses instead of being acted on.
-- Passwords and other secrets are kept out of settings
-  snapshots, child processes and both self-extracting
-  stubs, and vault updates cannot be redirected by a
-  planted link.
-- Forged disc images and partial settings imports
-  refuse instead of reading as clean, and password
-  hashing runs under a shared work budget.
-- Release files must come from a successful build of
-  the tagged commit, and cannot be replaced with
-  different bytes afterwards.
 
 ## Screenshots
 
@@ -769,4 +789,4 @@ unar 1.10.1 fails one compressed-RAR corpus file that the other
 readers extract byte-identical, which the script reports as an
 unar decoder limit rather than a failure.
 
-Version 10.8.48.
+Version 10.8.49.

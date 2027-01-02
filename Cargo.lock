@@ -2897,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "rustrar"
-version = "10.8.48"
+version = "10.8.49"
 dependencies = [
  "aes",
  "bzip2 0.4.4",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "rustrar-shell"
-version = "10.8.48"
+version = "10.8.49"
 dependencies = [
  "windows 0.58.0",
  "windows-core 0.58.0",
