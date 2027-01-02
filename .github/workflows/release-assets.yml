@@ -1,4 +1,12 @@
 name: release-assets
+# Manual dispatch only. No token permissions at the top
+# level: the prepare job below only reads (the source
+# run, its artifact, the tagged tree and the existing
+# release), and only the publish job, which runs after
+# every content check has passed, holds contents: write.
+# Actions are pinned by commit SHA (source tag in the
+# trailing comment) so a moved tag cannot change what
+# runs here.
 on:
   workflow_dispatch:
     inputs:
@@ -6,9 +14,7 @@ on:
         required: true
       tag:
         required: true
-permissions:
-  contents: write
-  actions: read
+permissions: {}
 # One upload per tag at a time: two dispatches racing the
 # digest check could each pass it against the pre-upload
 # state and then clobber each other's assets.
@@ -16,9 +22,17 @@ concurrency:
   group: release-assets-${{ inputs.tag }}
   cancel-in-progress: false
 jobs:
-  upload:
+  prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      setup_digest: ${{ steps.stage.outputs.setup_digest }}
+      portable_digest: ${{ steps.stage.outputs.portable_digest }}
+      source_digest: ${{ steps.stage.outputs.source_digest }}
     steps:
       # The artifact must come from a successful run of
       # the build workflow: artifacts upload even when a
@@ -154,19 +168,26 @@ jobs:
       # it is archived from this checkout below, so the
       # published source is the tagged tree, not whatever
       # a branch happens to point at when the job runs.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ steps.verify.outputs.sha }}
+          persist-credentials: false
       # Only the build workflow's own artifact: downloading
       # every artifact in the run would let another job's
       # output compete for the asset names checked below.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: RustRAR-windows
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
           path: art
-      - name: Upload release assets
+      # Stage, do not publish: this job's token cannot
+      # write the release. The checked bytes and their
+      # digests go to the publish job, which re-proves
+      # the digests, the tag binding and the no-clobber
+      # rule with the only write token in the workflow.
+      - name: Stage release assets
+        id: stage
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
@@ -211,18 +232,19 @@ jobs:
             echo "setup asset has no PE header" >&2; exit 1
           fi
           # The COFF machine field right after the PE
-          # signature must name a known architecture: the
-          # installer stub is 32-bit x86 (0x014c, bytes
-          # 4c 01) carrying the 64-bit payload, whose own
-          # machine is checked in the Portable below. A
-          # foreign-architecture executable under this
-          # name would not be the shipped build.
+          # signature must be exactly the installer stub's
+          # architecture: 32-bit x86 (0x014c, bytes 4c 01)
+          # carrying the 64-bit payload, whose own machine
+          # is checked in the Portable below. Accepting
+          # x86-64 here as well would let a bare payload
+          # executable, or any other 64-bit binary renamed
+          # to the Setup name, pass as the installer.
           pe_machine=$(dd if="$setup" bs=1 skip=$((pe_off + 4)) count=2 2>/dev/null \
             | od -An -tx1 | tr -d ' \n')
-          case "$pe_machine" in
-            4c01|6486) ;;
-            *) echo "setup asset has an unknown PE machine: $pe_machine" >&2; exit 1 ;;
-          esac
+          if [ "$pe_machine" != "4c01" ]; then
+            echo "setup asset is not the 32-bit x86 installer stub: $pe_machine" >&2
+            exit 1
+          fi
           zip_magic=$(head -c 4 "$portable" | od -An -tx1 | tr -d ' \n')
           case "$zip_magic" in
             504b0304|504b0506) ;;
@@ -238,10 +260,13 @@ jobs:
           # The assets' contents are bound to the version
           # too, not only their container shapes: the
           # Portable carries exactly the shipped file set
-          # with this version's README, the Source carries
-          # this version's manifest and README, and the
-          # Setup carries this version in its version
-          # resource. An older build's assets renamed to a
+          # with this version's README and every binary's
+          # own architecture and version resource, the
+          # Source carries this version's manifest and
+          # README, and the Setup's version resource (fixed
+          # file info and string table, parsed from the
+          # resource directory) names this version. An
+          # older build's assets renamed to a
           # newer version fail here even if every outer
           # check passed. Both ZIPs must also end with a
           # well-formed end-of-central-directory record
@@ -252,6 +277,167 @@ jobs:
             SOURCE="RustRAR-$ver-Source.zip" python3 - <<'PY'
           import os, struct, sys, zipfile
           ver = os.environ["VER"]
+          ver_tuple = tuple(int(p) for p in ver.split(".")) + (0,)
+
+          def pe_version(data, label):
+              # The version resource, parsed as a resource:
+              # a version string found anywhere in the file
+              # (the payload, a comment, appended data) is
+              # not the version the binary reports, so the
+              # binding walks the PE resource directory to
+              # the RT_VERSION entry and reads its fixed
+              # file info and string table. Every bound is
+              # checked; a malformed resource fails here.
+              def fail(why):
+                  sys.exit(f"{label}: {why}")
+              if len(data) < 64 or data[:2] != b"MZ":
+                  fail("not a PE executable")
+              pe_off = struct.unpack_from("<I", data, 60)[0]
+              if pe_off < 64 or pe_off + 24 > len(data):
+                  fail("PE header offset out of bounds")
+              if data[pe_off:pe_off + 4] != b"PE\0\0":
+                  fail("no PE header")
+              machine, sections = struct.unpack_from("<HH", data, pe_off + 4)
+              opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt = pe_off + 24
+              if opt + opt_size > len(data) or opt_size < 2:
+                  fail("optional header out of bounds")
+              magic = struct.unpack_from("<H", data, opt)[0]
+              if magic == 0x10B:
+                  dirs = opt + 96
+              elif magic == 0x20B:
+                  dirs = opt + 112
+              else:
+                  fail("unknown optional header magic")
+              if dirs + 24 > opt + opt_size:
+                  fail("no resource data directory")
+              rsrc_rva, rsrc_size = struct.unpack_from("<II", data, dirs + 16)
+              if not rsrc_rva or not rsrc_size:
+                  fail("no version resource directory")
+              table = []
+              for i in range(sections):
+                  at = opt + opt_size + i * 40
+                  if at + 40 > len(data):
+                      fail("section table out of bounds")
+                  vsize, vaddr, raw_size, raw_ptr = struct.unpack_from(
+                      "<IIII", data, at + 8)
+                  table.append((vaddr, max(vsize, raw_size), raw_ptr, raw_size))
+
+              def rva_off(rva, size):
+                  for vaddr, span, raw_ptr, raw_size in table:
+                      if vaddr <= rva and rva + size <= vaddr + span:
+                          off = raw_ptr + (rva - vaddr)
+                          if off + size <= len(data) and \
+                                  rva - vaddr + size <= raw_size:
+                              return off
+                  fail("resource RVA out of bounds")
+
+              def entries(rel):
+                  at = rva_off(rsrc_rva + rel, 16)
+                  named, ids = struct.unpack_from("<HH", data, at + 12)
+                  out = []
+                  for i in range(named + ids):
+                      name, target = struct.unpack_from(
+                          "<II", data, rva_off(rsrc_rva + rel + 16 + i * 8, 8))
+                      out.append((name, target))
+                  return out
+
+              blobs = []
+              for name, target in entries(0):
+                  if name != 16 or not target & 0x80000000:
+                      continue
+                  for _name2, target2 in entries(target & 0x7FFFFFFF):
+                      if not target2 & 0x80000000:
+                          continue
+                      for _lang, target3 in entries(target2 & 0x7FFFFFFF):
+                          if target3 & 0x80000000:
+                              fail("version resource has no data entry")
+                          at = rva_off(rsrc_rva + target3, 16)
+                          data_rva, size = struct.unpack_from("<II", data, at)
+                          start = rva_off(data_rva, size)
+                          blobs.append(data[start:start + size])
+              if not blobs:
+                  fail("no version resource")
+
+              def align4(pos):
+                  return (pos + 3) & ~3
+
+              def node(blob, pos, end):
+                  if pos + 6 > end:
+                      fail("version node out of bounds")
+                  length, value_len, kind = struct.unpack_from("<HHH", blob, pos)
+                  if length < 6 or pos + length > end:
+                      fail("version node length out of bounds")
+                  stop = pos + length
+                  key_at = pos + 6
+                  chars = []
+                  while True:
+                      if key_at + 2 > stop:
+                          fail("version key out of bounds")
+                      unit = struct.unpack_from("<H", blob, key_at)[0]
+                      key_at += 2
+                      if unit == 0:
+                          break
+                      chars.append(unit)
+                  key = bytes(struct.pack("<%dH" % len(chars), *chars)).decode(
+                      "utf-16-le", "replace") if chars else ""
+                  value_at = align4(key_at)
+                  value_bytes = value_len * 2 if kind == 1 else value_len
+                  if value_at + value_bytes > stop:
+                      fail("version value out of bounds")
+                  value = blob[value_at:value_at + value_bytes]
+                  children = []
+                  child_at = align4(value_at + value_bytes)
+                  while child_at < stop and any(blob[child_at:stop]):
+                      child, child_at = node(blob, child_at, stop)
+                      children.append(child)
+                      child_at = align4(child_at)
+                  return (key, kind, value, children), stop
+
+              parsed = []
+              for blob in blobs:
+                  (key, _kind, fixed, children), _stop = node(blob, 0, len(blob))
+                  if key != "VS_VERSION_INFO" or len(fixed) < 52:
+                      fail("version resource is not VS_VERSION_INFO")
+                  words = struct.unpack_from("<13I", fixed, 0)
+                  if words[0] != 0xFEEF04BD:
+                      fail("version fixed info signature mismatch")
+                  fixed_ver = ((words[2] >> 16, words[2] & 0xFFFF,
+                                words[3] >> 16, words[3] & 0xFFFF),
+                               (words[4] >> 16, words[4] & 0xFFFF,
+                                words[5] >> 16, words[5] & 0xFFFF))
+                  strings = {}
+                  for child_key, _k, _v, tables in children:
+                      if child_key != "StringFileInfo":
+                          continue
+                      for _table_key, _k2, _v2, rows in tables:
+                          for row_key, _k3, row_value, _c in rows:
+                              text = row_value.decode("utf-16-le", "replace")
+                              strings[row_key] = text.rstrip("\0")
+                  parsed.append((fixed_ver, strings))
+              if any(p != parsed[0] for p in parsed[1:]):
+                  fail("version resources disagree")
+              return machine, parsed[0][0], parsed[0][1]
+
+          def check_pe(data, label, want_machine, original=None,
+                       description=None):
+              machine, (file_ver, product_ver), strings = pe_version(data, label)
+              if machine != want_machine:
+                  sys.exit(f"{label} has PE machine {machine:#06x}, "
+                           f"want {want_machine:#06x}")
+              if file_ver != ver_tuple or product_ver != ver_tuple:
+                  sys.exit(f"{label} fixed version is {file_ver}/{product_ver}, "
+                           f"want {ver_tuple}")
+              want = {"FileVersion": f"{ver}.0", "ProductVersion": f"{ver}.0",
+                      "ProductName": "RustRAR"}
+              if original:
+                  want["OriginalFilename"] = original
+              if description:
+                  want["FileDescription"] = description
+              for key, value in want.items():
+                  if strings.get(key) != value:
+                      sys.exit(f"{label} version {key} is "
+                               f"{strings.get(key)!r}, want {value!r}")
 
           def check_eocd(path):
               data = open(path, "rb").read()
@@ -286,17 +472,22 @@ jobs:
               if sorted(names) != sorted(expected):
                   sys.exit(f"portable contents are {sorted(names)}, want {sorted(expected)}")
               readme = z.read("README.md").decode("utf-8", "replace")
-              if f"Version {ver}." not in readme:
+              if f"Version {ver}." not in readme.splitlines():
                   sys.exit("portable README is not this version")
-              exe = z.read("rustrar.exe")
-              if exe[:2] != b"MZ":
-                  sys.exit("portable rustrar.exe is not a PE executable")
-              pe_off = struct.unpack_from("<I", exe, 60)[0]
-              if exe[pe_off:pe_off + 4] != b"PE\0\0":
-                  sys.exit("portable rustrar.exe has no PE header")
-              machine = struct.unpack_from("<H", exe, pe_off + 4)[0]
-              if machine != 0x8664:
-                  sys.exit("portable rustrar.exe is not an x86-64 executable")
+              # Every shipped binary, not only the main
+              # executable: each carries its own architecture
+              # (the 32-bit shell extension is the one x86
+              # file in the set) and its own version
+              # resource bound to this version.
+              check_pe(z.read("rustrar.exe"), "portable rustrar.exe",
+                       0x8664, "rustrar.exe", "RustRAR archive manager")
+              check_pe(z.read("rustrar-sfx.exe"), "portable rustrar-sfx.exe",
+                       0x8664)
+              check_pe(z.read("RustRARExt.dll"), "portable RustRARExt.dll",
+                       0x8664, "RustRARExt.dll", "RustRAR Explorer extension")
+              check_pe(z.read("RustRARExt32.dll"),
+                       "portable RustRARExt32.dll", 0x014C,
+                       "RustRARExt.dll", "RustRAR Explorer extension")
           with zipfile.ZipFile(os.environ["SOURCE"]) as z:
               names = z.namelist()
               for needed in ("Cargo.toml", "README.md", "LICENSE", "src/main.rs"):
@@ -306,24 +497,48 @@ jobs:
                      for n in names):
                   sys.exit("source archive carries repository or build state")
               manifest = z.read("Cargo.toml").decode("utf-8", "replace")
-              if f'version = "{ver}"' not in manifest:
+              # The [package] version only, as in the source
+              # run check: a dependency version line naming
+              # this version must not satisfy the binding.
+              in_package = False
+              built = None
+              for line in manifest.splitlines():
+                  if line.startswith("["):
+                      in_package = line.strip() == "[package]"
+                  elif in_package and line.startswith('version = "'):
+                      built = line.split('"')[1]
+                      break
+              if built != ver:
                   sys.exit("source manifest is not this version")
               readme = z.read("README.md").decode("utf-8", "replace")
-              if f"Version {ver}." not in readme:
+              if f"Version {ver}." not in readme.splitlines():
                   sys.exit("source README is not this version")
           setup = open(os.environ["SETUP"], "rb").read()
-          if f"{ver}.0".encode("utf-16-le") not in setup:
-              sys.exit("setup version resource is not this version")
+          check_pe(setup, "setup asset", 0x014C, "RustRAR-Setup.exe",
+                   "RustRAR Setup")
           PY
-          cp "$setup" "RustRAR-$ver-Setup.exe"
-          cp "$portable" "RustRAR-$ver-Portable.zip"
+          mkdir staged
+          cp "$setup" "staged/RustRAR-$ver-Setup.exe"
+          cp "$portable" "staged/RustRAR-$ver-Portable.zip"
+          cp "RustRAR-$ver-Source.zip" "staged/RustRAR-$ver-Source.zip"
+          # The digests travel as job outputs, outside the
+          # staged artifact: the publish job compares the
+          # bytes it downloaded against these, so the
+          # artifact hand-off cannot substitute different
+          # bytes for the ones checked above.
+          {
+            echo "setup_digest=sha256:$(sha256sum "staged/RustRAR-$ver-Setup.exe" | cut -d' ' -f1)"
+            echo "portable_digest=sha256:$(sha256sum "staged/RustRAR-$ver-Portable.zip" | cut -d' ' -f1)"
+            echo "source_digest=sha256:$(sha256sum "staged/RustRAR-$ver-Source.zip" | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
           # Re-running must not silently replace published
           # assets with different bytes: an existing asset
           # of the same name is kept only when its digest
           # proves it is already identical, and then it is
-          # skipped rather than overwritten. Nothing here
-          # clobbers: the check and the upload cannot race
-          # a replacement into the release.
+          # skipped rather than overwritten. Checked here
+          # with the read token so a doomed publish fails
+          # before the write job starts, and again in the
+          # publish job at the moment of upload.
           # The release the upload targets must be the
           # release for this tag, judged by its own tag
           # name rather than the lookup that found it.
@@ -333,6 +548,117 @@ jobs:
             echo "release tag is $release_tag, not $TAG" >&2
             exit 1
           fi
+          for asset in "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip" \
+              "RustRAR-$ver-Source.zip"; do
+            existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq ".assets[] | select(.name == \"$asset\") | .name + \" \" + (.digest // \"\")")
+            if [ "$(printf '%s' "$existing" | grep -c .)" -gt 1 ]; then
+              echo "release already carries duplicate $asset assets" >&2
+              exit 1
+            fi
+            if [ -n "$existing" ]; then
+              local_digest="sha256:$(sha256sum "staged/$asset" | cut -d' ' -f1)"
+              if [ "${existing##* }" != "$local_digest" ]; then
+                echo "release already carries a different $asset; refusing to replace it" >&2
+                exit 1
+              fi
+              echo "$asset already published with identical digest"
+            fi
+          done
+          # The tag binding is re-proven after staging too:
+          # a tag moved while artifacts were in flight must
+          # not receive another commit's binaries. The
+          # publish job proves it once more at upload.
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
+            --jq '.object.sha + " " + .object.type') || {
+            echo "tag $TAG does not exist" >&2; exit 1; }
+          tag_sha="${ref%% *}"
+          tag_type="${ref##* }"
+          peels=0
+          while [ "$tag_type" = "tag" ] && [ "$peels" -lt 8 ]; do
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" \
+              --jq '.object.sha + " " + .object.type')
+            tag_sha="${ref%% *}"
+            tag_type="${ref##* }"
+            peels=$((peels + 1))
+          done
+          if [ "$tag_type" != "commit" ] || [ "$tag_sha" != "$SHA" ]; then
+            echo "tag $TAG moved to $tag_sha during staging; refusing" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-assets-staged
+          path: staged/
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only write token in the workflow, held only by
+    # the job that uploads, after every check in prepare
+    # has passed. No checkout and no artifact access from
+    # other runs: the staged artifact is this run's own.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets-staged
+          path: staged
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SETUP_DIGEST: ${{ needs.prepare.outputs.setup_digest }}
+          PORTABLE_DIGEST: ${{ needs.prepare.outputs.portable_digest }}
+          SOURCE_DIGEST: ${{ needs.prepare.outputs.source_digest }}
+        run: |
+          ver="${TAG#v}"
+          case "$ver" in
+            *[!0-9.]*|*..*|.*|*.) echo "tag is not a release version: $TAG" >&2; exit 1 ;;
+          esac
+          # Exactly the three staged assets, each matching
+          # the digest prepare computed for the checked
+          # bytes: anything else in the hand-off, or a
+          # substituted file, refuses here.
+          ls -R staged
+          count=$(find staged -type f | wc -l)
+          if [ "$count" -ne 3 ]; then
+            echo "want exactly three staged assets, got $count" >&2
+            exit 1
+          fi
+          check_digest() {
+            asset="$1"
+            want="$2"
+            test -s "staged/$asset" || {
+              echo "staged $asset is missing or empty" >&2; exit 1; }
+            got="sha256:$(sha256sum "staged/$asset" | cut -d' ' -f1)"
+            if [ "$got" != "$want" ]; then
+              echo "staged $asset digest $got is not the checked $want" >&2
+              exit 1
+            fi
+          }
+          check_digest "RustRAR-$ver-Setup.exe" "$SETUP_DIGEST"
+          check_digest "RustRAR-$ver-Portable.zip" "$PORTABLE_DIGEST"
+          check_digest "RustRAR-$ver-Source.zip" "$SOURCE_DIGEST"
+          # The release the upload targets must be the
+          # release for this tag, judged by its own tag
+          # name rather than the lookup that found it.
+          release_tag=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName --jq '.tagName')
+          if [ "$release_tag" != "$TAG" ]; then
+            echo "release tag is $release_tag, not $TAG" >&2
+            exit 1
+          fi
+          # Nothing clobbers: an existing asset of the same
+          # name is kept only when its digest proves it is
+          # already identical, and then it is skipped
+          # rather than overwritten. Re-proven here, at
+          # the moment of upload, not only in prepare.
           upload=()
           for asset in "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip" \
               "RustRAR-$ver-Source.zip"; do
@@ -344,19 +670,18 @@ jobs:
               exit 1
             fi
             if [ -n "$existing" ]; then
-              local_digest="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+              local_digest="sha256:$(sha256sum "staged/$asset" | cut -d' ' -f1)"
               if [ "${existing##* }" != "$local_digest" ]; then
                 echo "release already carries a different $asset; refusing to replace it" >&2
                 exit 1
               fi
               echo "$asset already published with identical digest; skipping"
             else
-              upload+=("$asset")
+              upload+=("staged/$asset")
             fi
           done
           # The tag binding is re-proven at the moment of
-          # upload, not only before the download: a tag
-          # moved while artifacts were in flight must not
+          # upload: a tag moved since prepare must not
           # receive another commit's binaries.
           ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
             --jq '.object.sha + " " + .object.type') || {
