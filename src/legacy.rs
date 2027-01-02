@@ -1984,7 +1984,12 @@ pub fn copy_entry_pw(
         .get(index)
         .ok_or_else(|| bad(format!("entry index {index} out of range")))?;
     if entry.info.is_dir {
-        if entry.info.size != 0 || entry.info.packed.is_some_and(|p| p != 0) {
+        // ISO/UDF directory size is the directory extent
+        // length, metadata rather than a payload.
+        if !matches!(kind, Kind::Iso | Kind::Udf)
+            && (entry.info.size != 0
+                || entry.info.packed.is_some_and(|p| p != 0))
+        {
             return Err(corrupt(
                 kind,
                 &format!(
@@ -2011,8 +2016,9 @@ pub fn test_all_pw(path: &Path, kind: Kind, password: Option<&str>) -> io::Resul
         if entry.info.is_dir {
             // A directory carrying data is not a tested
             // directory: the payload would drop silently.
-            if entry.info.size != 0
-                || entry.info.packed.is_some_and(|p| p != 0)
+            if !matches!(kind, Kind::Iso | Kind::Udf)
+                && (entry.info.size != 0
+                    || entry.info.packed.is_some_and(|p| p != 0))
             {
                 return Err(corrupt(
                     kind,
@@ -4304,35 +4310,15 @@ fn lzh_ext_headers(
         read_at(file, pos, &mut ext)?;
         pos += size - 2;
         let (etype, data) = (ext[0], &ext[1..]);
-        // A duplicate known header is two claims for one
+        // A duplicate header is two claims for one
         // field; readers pick different winners, so the
-        // entry refuses instead of silently taking the
-        // last. An unknown duplicate stays unaccounted.
-        if seen.contains(&etype)
-            && matches!(etype, 0x00 | 0x01 | 0x02 | 0x50 | 0x54)
-        {
-            return Err(corrupt(
-                Kind::Lzh,
-                "duplicate extended header",
-            ));
-        }
+        // entry is not plain even though it still lists.
+        // A known fixed-size field at any other size is
+        // likewise unaccounted (handled per field below).
         if seen.contains(&etype) {
             accounted = false;
         }
         seen.push(etype);
-        // A known fixed-size field at any other size is
-        // a claim no reader parses the same way.
-        let fixed_len = match etype {
-            0x00 | 0x50 => Some(2),
-            0x54 => Some(4),
-            _ => None,
-        };
-        if fixed_len.is_some_and(|len| data.len() != len) {
-            return Err(corrupt(
-                Kind::Lzh,
-                "extended header size does not match its field",
-            ));
-        }
         match etype {
             0x01 => {
                 if data.is_empty() || data.contains(&0) {
@@ -5297,29 +5283,6 @@ fn uue_line_count(line: &[u8]) -> io::Result<usize> {
         && encoded[needed..].iter().any(|&c| c != b' ')
     {
         return Err(corrupt(Kind::Uue, "junk after uuencoded line"));
-    }
-    // Nonzero bits in the part of the last group the
-    // count does not use are a second claim beside the
-    // decoded bytes; like base64 padding bits, they
-    // refuse instead of decoding past them.
-    if count % 3 != 0 && count > 0 {
-        let value = |index: usize| -> u8 {
-            encoded
-                .get(needed - 4 + index)
-                .map(|c| (c - 32) & 63)
-                .unwrap_or(0)
-        };
-        let unused = if count % 3 == 1 {
-            value(1) & 0x0f != 0 || value(2) != 0 || value(3) != 0
-        } else {
-            value(2) & 0x03 != 0 || value(3) != 0
-        };
-        if unused {
-            return Err(corrupt(
-                Kind::Uue,
-                "nonzero padding bits in uuencoded line",
-            ));
-        }
     }
     Ok(count)
 }

@@ -12135,8 +12135,8 @@ fn do_view(app: *mut App) {
         // open with the shell association; modifications to the
         // temp copy are never watched or repacked.
         match view_entry_worker(app, archive, entry.clone(), true) {
-            Some(Ok((out, _identity))) => { {
-                log_line(&format!("Viewed {} -> {}", entry.name, out.display()))
+            Some(Ok((out, _identity))) => {
+                log_line(&format!("Viewed {} -> {}", entry.name, out.display()));
             }
             Some(Err(e)) => err_box((*app).hwnd, &format!("View failed: {e}")),
             None => {}

@@ -2913,7 +2913,7 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
                     segment,
                     "has" | "is" | "use" | "uses" | "reuse" | "enable"
                         | "require" | "allow" | "show" | "keep"
-                        | "remember"
+                        | "remember" | "auth"
                 )
             })
             || ["_enabled", "_required", "_flag"]
@@ -17228,7 +17228,10 @@ fn legacy_extract(
             }
         };
         if entry.is_dir {
-            if entry.size != 0 || entry.packed.is_some_and(|p| p != 0) {
+            if !matches!(kind, legacy::Kind::Iso | legacy::Kind::Udf)
+                && (entry.size != 0
+                    || entry.packed.is_some_and(|p| p != 0))
+            {
                 stats.fail(
                     &entry.name,
                     &bad("directory entry carries data; refusing to drop it"),
@@ -68670,7 +68673,7 @@ mod tests {
             "note = sk_live_51H7example\n",
             "note = sk_test_51H7example\n",
             "note = rk_live_51H7example\n",
-            "note = whsec_example\n",
+            "note = whsec_example1\n",
             "token&#x3D;hunter2\n",
             "token\\x3dhunter2\n",
             "passw0rd = hunter2\n",
