@@ -607,12 +607,45 @@ internal static class ShellInvokeTest
         }
     }
 
+    // The classic menu is opt-in (LegacyContextMenus
+    // defaults off; the Windows 11 cascade is the default
+    // surface), so the classic-menu check enables it the
+    // way Settings would and restores the prior value.
+    private static object EnableLegacyContextMenus()
+    {
+        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(
+            @"Software\RustRAR\Shell"))
+        {
+            object previous = key.GetValue("LegacyContextMenus", null,
+                RegistryValueOptions.DoNotExpandEnvironmentNames);
+            key.SetValue("LegacyContextMenus", 1, RegistryValueKind.DWord);
+            return previous;
+        }
+    }
+
+    private static void RestoreLegacyContextMenus(object previous)
+    {
+        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(
+            @"Software\RustRAR\Shell"))
+        {
+            if (previous == null)
+                key.DeleteValue("LegacyContextMenus", false);
+            else if (previous is int)
+                key.SetValue("LegacyContextMenus", previous,
+                    RegistryValueKind.DWord);
+            else
+                key.SetValue("LegacyContextMenus", previous);
+        }
+    }
+
     [STAThread]
     private static int Main()
     {
         int hr = CoInitializeEx(IntPtr.Zero, COINIT_APARTMENTTHREADED);
         string dir = Path.Combine(Path.GetTempPath(),
             "rustrar-shell-invoke-" + Guid.NewGuid().ToString("N"));
+        object previousLegacy = null;
+        bool legacyEnabled = false;
         try
         {
             Directory.CreateDirectory(dir);
@@ -626,7 +659,11 @@ internal static class ShellInvokeTest
             Console.WriteLine("test dir: " + dir);
 
             CheckRegistry();
+            previousLegacy = EnableLegacyContextMenus();
+            legacyEnabled = true;
             CheckContextMenu(dir, files);
+            RestoreLegacyContextMenus(previousLegacy);
+            legacyEnabled = false;
             CheckExplorerCommand(files);
 
             Console.WriteLine("PASS: shell invoke checks");
@@ -640,6 +677,11 @@ internal static class ShellInvokeTest
         }
         finally
         {
+            if (legacyEnabled)
+            {
+                try { RestoreLegacyContextMenus(previousLegacy); }
+                catch { /* best effort restore */ }
+            }
             try { Directory.Delete(dir, true); }
             catch { /* spawned rustrar may still hold files */ }
             if (hr == S_OK) CoUninitialize();
