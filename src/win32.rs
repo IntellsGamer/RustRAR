@@ -2709,8 +2709,8 @@ fn write_shell_registry_values() -> Result<(), String> {
     // only picks submenu vs flat items inside it. Delete any
     // flat-verb keys older builds wrote per-user so they
     // cannot duplicate the handler menu.
-    const EXTS: [&str; 24] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
-        "iso","udf","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","tbz","txz","tzst"];
+    const EXTS: [&str; 26] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
+        "iso","udf","cab","arj","lzh","lha","jar","zipx","z","uue","uu","lz","001","tbz2","tbz","txz","tzst"];
     let mut stale: Vec<String> = Vec::new();
     for ext in EXTS {
         for verb in ["RustRAR","RustRAR.Open","RustRAR.ExtractHere","RustRAR.ExtractTo",

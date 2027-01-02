@@ -585,7 +585,7 @@ mod imp {
         // since recovery volumes are not archive-menu targets.
         [
             ".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".iso", ".cab",
-            ".arj", ".lzh", ".jar", ".zipx", ".z", ".uue", ".lz", ".001", ".tbz2", ".txz", ".tzst",
+            ".arj", ".lzh", ".lha", ".jar", ".zipx", ".z", ".uue", ".uu", ".lz", ".001", ".tbz2", ".tbz", ".txz", ".tzst", ".udf",
         ]
         .iter()
         .any(|ext| name.ends_with(ext))
@@ -2841,9 +2841,9 @@ mod imp {
             .unwrap_or_else(|| OsString::from("RustRARExt.dll"))
     }
 
-    const EXTS: [&str; 22] = [
+    const EXTS: [&str; 26] = [
         "zip", "7z", "rar", "tar", "tgz", "gz", "bz2", "xz", "zst", "iso", "cab", "arj", "lzh",
-        "jar", "zipx", "z", "uue", "lz", "001", "tbz2", "txz", "tzst",
+        "jar", "zipx", "z", "uue", "uu", "lz", "001", "tbz2", "tbz", "txz", "tzst", "udf", "lha",
     ];
     /// Handler keys written by register(): (key, is DropHandler
     /// style where the key itself is the handler).

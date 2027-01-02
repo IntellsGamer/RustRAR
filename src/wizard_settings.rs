@@ -205,9 +205,9 @@ pub fn ext_list_matches(name: &str, list: &str) -> bool {
 
 /// Built-in archive extensions (the ones double-click opens as an
 /// archive without asking the shell).
-pub const ARCHIVE_EXTS: [&str; 18] = [
+pub const ARCHIVE_EXTS: [&str; 22] = [
     "rar", "zip", "7z", "tar", "gz", "bz2", "xz", "zst", "jar", "iso", "udf", "cab", "arj",
-    "lzh", "tgz", "zipx", "uue", "001",
+    "lzh", "lha", "tgz", "tbz", "zipx", "uue", "uu", "001",
 ];
 
 /// "File types to open as archives first" plus the built-ins.

@@ -441,6 +441,10 @@ Section "RustRAR" SecMain
   !insertmacro RegisterExt "tbz2" "RustRAR"
   !insertmacro RegisterExt "txz" "RustRAR"
   !insertmacro RegisterExt "tzst" "RustRAR"
+  !insertmacro RegisterExt "udf" "RustRAR"
+  !insertmacro RegisterExt "tbz" "RustRAR"
+  !insertmacro RegisterExt "uu" "RustRAR"
+  !insertmacro RegisterExt "lha" "RustRAR"
   skip_assoc:
   SectionGetFlags ${SecShell} $0
   IntOp $0 $0 & 1
@@ -561,6 +565,10 @@ Section "Uninstall"
   !insertmacro UnregisterExt "tbz2" "RustRAR"
   !insertmacro UnregisterExt "txz" "RustRAR"
   !insertmacro UnregisterExt "tzst" "RustRAR"
+  !insertmacro UnregisterExt "udf" "RustRAR"
+  !insertmacro UnregisterExt "tbz" "RustRAR"
+  !insertmacro UnregisterExt "uu" "RustRAR"
+  !insertmacro UnregisterExt "lha" "RustRAR"
 
   ; Handler keys (exact inverse), plus stale old verb keys, per-user
   ; hide keys and the superseded Directory handler.
