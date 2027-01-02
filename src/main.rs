@@ -15056,6 +15056,11 @@ fn sevenz_password() -> sevenz_rust::Password {
 /// and entry access.
 const SEVENZ_PAD_RUN: usize = 180;
 
+#[cfg(test)]
+fn sevenz_pad_name(i: usize, suffix: &str) -> String {
+    format!(".rustrar-hp-pad-{i:04}-{}-{suffix}", "a".repeat(SEVENZ_PAD_RUN))
+}
+
 fn is_sevenz_pad(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(".rustrar-hp-pad-") else { return false };
     let Some((num, rest)) = rest.split_once('-') else { return false };
