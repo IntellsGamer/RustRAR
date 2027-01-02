@@ -13836,8 +13836,16 @@ fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
 fn create_private_file(path: &Path) -> io::Result<File> {
     // Share read/write/delete: the DACL still limits access to
     // the owner, and same-process readback of a staging file
-    // must not fail with a sharing violation.
-    create_file_sddl(path, "D:P(A;;FA;;;OW)", 0x7)
+    // must not fail with a sharing violation. The owner is
+    // named explicitly: an elevated process otherwise
+    // creates files owned by the Administrators group, and
+    // an owner-rights DACL under a group owner grants every
+    // member instead of this user alone.
+    #[cfg(windows)]
+    let sddl = format!("O:{}D:P(A;;FA;;;OW)", current_user_sid_string()?);
+    #[cfg(not(windows))]
+    let sddl = "D:P(A;;FA;;;OW)".to_string();
+    create_file_sddl(path, &sddl, 0x7)
 }
 
 fn create_file_sddl(path: &Path, sddl_text: &str, share: u32) -> io::Result<File> {
@@ -14544,9 +14552,13 @@ pub(crate) fn repair_private_file(path: &Path) -> io::Result<()> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_FLAG_OPEN_REPARSE_POINT, with the DACL
-        // rights restricting through the handle needs.
+        // and owner rights restricting through the
+        // handle needs (WRITE_DAC, READ_CONTROL,
+        // WRITE_OWNER).
         options.custom_flags(0x0020_0000);
-        options.access_mode(0x8000_0000 | 0x0004_0000 | 0x0002_0000);
+        options.access_mode(
+            0x8000_0000 | 0x0004_0000 | 0x0002_0000 | 0x0008_0000,
+        );
         options.share_mode(0x7);
     }
     let file = options.open(path)?;
@@ -47362,12 +47374,112 @@ fn reset_dacl_inherit(to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The current process token's user SID, copied out.
+/// Private files name this user as owner explicitly: an
+/// elevated process otherwise creates files owned by the
+/// Administrators group, and an owner-rights DACL under a
+/// group owner grants every member.
+#[cfg(windows)]
+fn current_user_sid() -> io::Result<Vec<u8>> {
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn OpenProcessToken(
+            process: isize,
+            access: u32,
+            token: *mut isize,
+        ) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            class: u32,
+            info: *mut u8,
+            len: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn GetLengthSid(sid: *mut u8) -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    unsafe {
+        let mut token: isize = 0;
+        // TOKEN_QUERY.
+        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // TokenUser = 1: a SID_AND_ATTRIBUTES whose first
+        // field points at the user SID inside the buffer.
+        let mut needed: u32 = 0;
+        GetTokenInformation(
+            token,
+            1,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        if needed == 0 {
+            let e = io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(e);
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            1,
+            buffer.as_mut_ptr(),
+            needed,
+            &mut needed,
+        );
+        if ok == 0 {
+            let e = io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(e);
+        }
+        let sid =
+            std::ptr::read_unaligned(buffer.as_ptr() as *const *mut u8);
+        let sid_len = GetLengthSid(sid) as usize;
+        let bytes = std::slice::from_raw_parts(sid, sid_len).to_vec();
+        CloseHandle(token);
+        Ok(bytes)
+    }
+}
+
+/// `current_user_sid` in SDDL string form.
+#[cfg(windows)]
+fn current_user_sid_string() -> io::Result<String> {
+    extern "system" {
+        fn ConvertSidToStringSidW(
+            sid: *const u8,
+            text: *mut *mut u16,
+        ) -> i32;
+        fn LocalFree(mem: *mut u16) -> *mut u16;
+    }
+    let sid = current_user_sid()?;
+    unsafe {
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(sid.as_ptr(), &mut text) == 0
+            || text.is_null()
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut len = 0usize;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let value =
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text);
+        Ok(value)
+    }
+}
+
 /// Set a protected owner-only DACL on an open file, the
 /// same descriptor the staging file is created with, so
 /// a private file created by an ordinary open (a vault
 /// lock) does not keep an inherited DACL that grants
-/// other local users access. Fails closed when the
-/// descriptor cannot be built or applied.
+/// other local users access. The owner is set to the
+/// current user alongside: a file an elevated process
+/// created can carry the Administrators group as owner,
+/// which an owner-rights DACL would grant as a group.
+/// Fails closed when the descriptor cannot be built or
+/// applied.
 #[cfg(windows)]
 fn set_owner_only_dacl_handle(file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
@@ -47424,15 +47536,23 @@ fn set_owner_only_dacl_handle(file: &File) -> io::Result<()> {
             LocalFree(descriptor);
             return Err(e);
         }
-        // SE_FILE_OBJECT = 1; DACL_SECURITY_INFORMATION
-        // (4) with PROTECTED_DACL_SECURITY_INFORMATION
+        // SE_FILE_OBJECT = 1; OWNER_SECURITY_INFORMATION
+        // (1) with DACL_SECURITY_INFORMATION (4) and
+        // PROTECTED_DACL_SECURITY_INFORMATION
         // (0x80000000), so inherited entries cannot widen
         // the owner-only DACL afterwards.
+        let mut owner = match current_user_sid() {
+            Ok(sid) => sid,
+            Err(e) => {
+                LocalFree(descriptor);
+                return Err(e);
+            }
+        };
         let rc = SetSecurityInfo(
             file.as_raw_handle() as isize,
             1,
-            4 | 0x8000_0000,
-            std::ptr::null_mut(),
+            1 | 4 | 0x8000_0000,
+            owner.as_mut_ptr(),
             std::ptr::null_mut(),
             dacl,
             std::ptr::null_mut(),
