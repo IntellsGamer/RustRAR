@@ -250,19 +250,209 @@ fn parse_script(comment: &str) -> Script {
     s
 }
 
-/// Fold fullwidth ASCII and drop zero-width marks, so an
-/// encoded spelling of a name judges as the name it spells.
+/// Fold encoded and lookalike spellings to the plain
+/// spelling they present as, and drop invisible marks:
+/// fullwidth, mathematical, circled, and small-capital
+/// letters, Cyrillic and Greek homoglyphs, accented and
+/// ligature forms, combining marks, and zero-width,
+/// bidi, variation-selector, and tag characters. A name
+/// or key spelled with any of them judges as the name
+/// it spells, in both stubs alike.
 fn fold_secret_spelling(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| match c {
-            '\u{200b}'..='\u{200d}' | '\u{feff}' => None,
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let n = c as u32;
+        match c {
+            // Invisible and combining marks carry no
+            // spelling of their own.
+            '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' => {}
             '\u{ff01}'..='\u{ff5e}' => {
-                char::from_u32(c as u32 - 0xfee0)
+                if let Some(folded) = char::from_u32(n - 0xfee0) {
+                    out.push(folded);
+                }
             }
-            '\u{3000}' => Some(' '),
-            _ => Some(c),
-        })
+            '\u{3000}' => out.push(' '),
+            // Mathematical alphanumeric blocks: thirteen
+            // alphabets of capitals then small letters.
+            '\u{1d400}'..='\u{1d6a3}' => {
+                let offset = (n - 0x1d400) % 52;
+                out.push(if offset < 26 {
+                    (b'A' + offset as u8) as char
+                } else {
+                    (b'a' + (offset - 26) as u8) as char
+                });
+            }
+            '\u{1d7ce}'..='\u{1d7ff}' => {
+                out.push((b'0' + ((n - 0x1d7ce) % 10) as u8) as char);
+            }
+            '\u{24b6}'..='\u{24cf}' => {
+                out.push((b'A' + (n - 0x24b6) as u8) as char);
+            }
+            '\u{24d0}'..='\u{24e9}' => {
+                out.push((b'a' + (n - 0x24d0) as u8) as char);
+            }
+            '\u{249c}'..='\u{24b5}' => {
+                out.push((b'a' + (n - 0x249c) as u8) as char);
+            }
+            // Accented Latin folds to its base letter;
+            // ligatures and sharp s expand.
+            'À'..='Å' => out.push('A'),
+            'È'..='Ë' => out.push('E'),
+            'Ì'..='Ï' => out.push('I'),
+            'Ò'..='Ö' | 'Ø' => out.push('O'),
+            'Ù'..='Ü' => out.push('U'),
+            'Ý' | 'Ÿ' => out.push('Y'),
+            'Ñ' => out.push('N'),
+            'Ç' => out.push('C'),
+            'à'..='å' => out.push('a'),
+            'è'..='ë' => out.push('e'),
+            'ì'..='ï' => out.push('i'),
+            'ò'..='ö' | 'ø' => out.push('o'),
+            'ù'..='ü' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            'ñ' => out.push('n'),
+            'ç' => out.push('c'),
+            'Æ' => out.push_str("AE"),
+            'æ' => out.push_str("ae"),
+            'Œ' => out.push_str("OE"),
+            'œ' => out.push_str("oe"),
+            'ß' => out.push_str("ss"),
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            // Cyrillic and Greek homoglyphs, and Latin
+            // lookalike letters.
+            'А' | 'Α' => out.push('A'),
+            'В' | 'Β' => out.push('B'),
+            'Е' | 'Ε' => out.push('E'),
+            'Н' | 'Η' => out.push('H'),
+            'К' | 'Κ' => out.push('K'),
+            'М' | 'Μ' => out.push('M'),
+            'О' | 'Ο' => out.push('O'),
+            'Р' | 'Ρ' => out.push('P'),
+            'С' => out.push('C'),
+            'Т' | 'Τ' => out.push('T'),
+            'Х' | 'Χ' => out.push('X'),
+            'Ѕ' => out.push('S'),
+            'І' | 'Ι' => out.push('I'),
+            'Ј' => out.push('J'),
+            'Һ' => out.push('H'),
+            'Ζ' => out.push('Z'),
+            'Ν' => out.push('N'),
+            'а' | 'α' | 'ɑ' => out.push('a'),
+            'е' | 'ε' => out.push('e'),
+            'о' | 'ο' | 'օ' => out.push('o'),
+            'р' | 'ρ' => out.push('p'),
+            'с' => out.push('c'),
+            'у' | 'γ' => out.push('y'),
+            'х' | 'χ' => out.push('x'),
+            'і' | 'ι' | 'ɩ' => out.push('i'),
+            'ј' => out.push('j'),
+            'ѕ' | 'ſ' => out.push('s'),
+            'һ' => out.push('h'),
+            'к' | 'κ' => out.push('k'),
+            'м' => out.push('m'),
+            'н' => out.push('n'),
+            'т' | 'τ' => out.push('t'),
+            'в' => out.push('b'),
+            'ν' | 'ʋ' => out.push('v'),
+            'υ' | 'μ' => out.push('u'),
+            'ω' => out.push('w'),
+            'ɡ' => out.push('g'),
+            'ƒ' => out.push('f'),
+            // Small capitals.
+            'ᴀ' => out.push('A'),
+            'ʙ' => out.push('B'),
+            'ᴄ' => out.push('C'),
+            'ᴅ' => out.push('D'),
+            'ᴇ' => out.push('E'),
+            'ꜰ' => out.push('F'),
+            'ɢ' => out.push('G'),
+            'ʜ' => out.push('H'),
+            'ɪ' => out.push('I'),
+            'ᴊ' => out.push('J'),
+            'ᴋ' => out.push('K'),
+            'ʟ' => out.push('L'),
+            'ᴍ' => out.push('M'),
+            'ɴ' => out.push('N'),
+            'ᴏ' => out.push('O'),
+            'ᴘ' => out.push('P'),
+            'ʀ' => out.push('R'),
+            'ꜱ' => out.push('S'),
+            'ᴛ' => out.push('T'),
+            'ᴜ' => out.push('U'),
+            'ᴠ' => out.push('V'),
+            'ᴡ' => out.push('W'),
+            'ʏ' => out.push('Y'),
+            'ᴢ' => out.push('Z'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A carrier name in the form carrier checks judge:
+/// folded, separators removed, upper-case. Any spelling
+/// of a carrier name names the same carrier, so no path
+/// may read, carry, or scrub one spelling while leaving
+/// another in place.
+fn normalized_carrier_name(name: &str) -> String {
+    fold_secret_spelling(name)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
         .collect()
+}
+
+/// Every present spelling of one carrier, canonical
+/// first and alias spellings in name order.
+fn carrier_env_entries(
+    canonical: &str,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let wanted = normalized_carrier_name(canonical);
+    let mut entries: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        env::vars_os()
+            .filter(|(key, _)| {
+                normalized_carrier_name(&key.to_string_lossy())
+                    == wanted
+            })
+            .collect();
+    entries.sort_by(|a, b| {
+        let rank = |key: &std::ffi::OsString| {
+            usize::from(key.to_string_lossy() != canonical)
+        };
+        rank(&a.0)
+            .cmp(&rank(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    entries
 }
 
 /// The one secret-name judgment, shared by the script
@@ -391,10 +581,13 @@ fn var_is_secret(name: &str) -> bool {
 /// to config text and ambient values.
 /// Text with encoded spellings read back: percent
 /// encoding (repeated, so a doubly encoded separator or
-/// key letter still assigns), HTML entities, unicode
-/// escapes, bundle backslash escapes (`pass\word`,
-/// `master\_password`), and fullwidth forms. An encoded
-/// credential assignment is the assignment it encodes.
+/// key letter still assigns, and percent-encoded UTF-8
+/// reads as the characters it encodes), XML and HTML
+/// entities in numeric, hexadecimal, and named forms,
+/// unicode and hex escapes, bundle backslash escapes
+/// (`pass\word`, `master\_password`), and folded
+/// lookalike forms. An encoded credential assignment
+/// is the assignment it encodes.
 fn decoded_secret_text(text: &str) -> String {
     let mut decoded = fold_secret_spelling(text);
     for _ in 0..3 {
@@ -402,37 +595,139 @@ fn decoded_secret_text(text: &str) -> String {
         let bytes = decoded.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
+            // A run of percent-encoded bytes, read as
+            // the UTF-8 text it encodes.
             if bytes[i] == b'%'
                 && i + 2 < bytes.len()
                 && bytes[i + 1].is_ascii_hexdigit()
                 && bytes[i + 2].is_ascii_hexdigit()
             {
-                let value = u8::from_str_radix(
-                    &decoded[i + 1..i + 3],
-                    16,
-                )
-                .unwrap_or(0);
-                if value < 0x80 {
-                    out.push(value as char);
+                let mut raw = Vec::new();
+                while i + 2 < bytes.len()
+                    && bytes[i] == b'%'
+                    && bytes[i + 1].is_ascii_hexdigit()
+                    && bytes[i + 2].is_ascii_hexdigit()
+                {
+                    raw.push(
+                        u8::from_str_radix(&decoded[i + 1..i + 3], 16)
+                            .unwrap_or(0),
+                    );
                     i += 3;
+                }
+                match String::from_utf8(raw.clone()) {
+                    Ok(text) => out.push_str(&text),
+                    Err(_) => {
+                        for byte in raw {
+                            out.push(byte as char);
+                        }
+                    }
+                }
+                continue;
+            }
+            // An XML or HTML entity: numeric, hexadecimal
+            // in either case, or a named separator form.
+            if bytes[i] == b'&' {
+                let rest = &decoded[i + 1..];
+                let entity = rest
+                    .split_once(';')
+                    .filter(|(body, _)| {
+                        !body.is_empty()
+                            && body.len() <= 10
+                            && body
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '#')
+                    })
+                    .map(|(body, _)| (body, body.len() + 2));
+                let numeric = rest.strip_prefix('#').and_then(|digits| {
+                    let (radix, digits) =
+                        match digits.strip_prefix(['x', 'X']) {
+                            Some(hex) => (16, hex),
+                            None => (10, digits),
+                        };
+                    let take = digits
+                        .chars()
+                        .take_while(|c| c.is_digit(radix))
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    (take > 0).then(|| {
+                        (
+                            u32::from_str_radix(&digits[..take], radix)
+                                .ok()
+                                .and_then(char::from_u32),
+                            take + 2 + usize::from(radix == 16),
+                        )
+                    })
+                });
+                if let Some((Some(c), used)) = numeric {
+                    out.push(c);
+                    i += used
+                        + usize::from(
+                            decoded[i + used..].starts_with(';'),
+                        );
                     continue;
                 }
+                if let Some((body, used)) = entity {
+                    let named = match body.to_ascii_lowercase().as_str() {
+                        "equals" => Some('='),
+                        "colon" => Some(':'),
+                        "amp" => Some('&'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "tab" => Some('\t'),
+                        "newline" => Some('\n'),
+                        _ => None,
+                    };
+                    if let Some(c) = named {
+                        out.push(c);
+                        i += used;
+                        continue;
+                    }
+                }
             }
-            if decoded[i..].starts_with("\\u")
+            // Unicode escape, braced or fixed-width, and
+            // the two-digit hex escape.
+            if decoded[i..].starts_with("\\u{") {
+                if let Some(end) = decoded[i + 3..].find('}') {
+                    let hex = &decoded[i + 3..i + 3 + end];
+                    if !hex.is_empty()
+                        && hex.len() <= 6
+                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        if let Some(c) =
+                            u32::from_str_radix(hex, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        {
+                            out.push(c);
+                            i += 3 + end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (decoded[i..].starts_with("\\u")
                 && i + 5 < bytes.len()
                 && bytes[i + 2..i + 6]
                     .iter()
-                    .all(|b| b.is_ascii_hexdigit())
+                    .all(|b| b.is_ascii_hexdigit()))
+                || (decoded[i..].starts_with("\\x")
+                    && i + 3 < bytes.len()
+                    && bytes[i + 2..i + 4]
+                        .iter()
+                        .all(|b| b.is_ascii_hexdigit()))
             {
+                let width = if bytes[i + 1] == b'u' { 4 } else { 2 };
                 if let Some(c) = u32::from_str_radix(
-                    &decoded[i + 2..i + 6],
+                    &decoded[i + 2..i + 2 + width],
                     16,
                 )
                 .ok()
                 .and_then(char::from_u32)
                 {
                     out.push(c);
-                    i += 6;
+                    i += 2 + width;
                     continue;
                 }
             }
@@ -455,16 +750,9 @@ fn decoded_secret_text(text: &str) -> String {
             out.push(c);
             i += c.len_utf8();
         }
-        let out = out
-            .replace("&#61;", "=")
-            .replace("&#x3d;", "=")
-            .replace("&#X3D;", "=")
-            .replace("&equals;", "=")
-            .replace("&#58;", ":")
-            .replace("&#x3a;", ":")
-            .replace("&#X3A;", ":")
-            .replace("&colon;", ":")
-            .replace("&amp;", "&");
+        // A decoded entity or escape can itself spell a
+        // lookalike or invisible form.
+        let out = fold_secret_spelling(&out);
         if out == decoded {
             break;
         }
@@ -473,8 +761,152 @@ fn decoded_secret_text(text: &str) -> String {
     decoded
 }
 
+/// True when XML-shaped text assigns a credential: a
+/// secret-bearing element with text or an attribute
+/// value, a secret-bearing attribute, or a key/value
+/// element pair naming a secret key beside its value.
+/// Namespaces, CDATA, and quoted or unquoted attribute
+/// values are the same assignment in other spellings.
+/// A boolean or empty value is a flag, not a credential.
+fn xml_carries_secret(text: &str) -> bool {
+    let secret_value = |value: &str| {
+        let value = value
+            .trim()
+            .strip_prefix("<![CDATA[")
+            .and_then(|rest| rest.strip_suffix("]]>"))
+            .unwrap_or(value.trim())
+            .trim()
+            .trim_matches(['"', '\'']);
+        !value.is_empty()
+            && !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "false" | "1" | "0" | "yes" | "no" | "on"
+                    | "off" | "none" | "null" | "default"
+            )
+    };
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else { break };
+        let tag = &after[..close];
+        let tail = &after[close + 1..];
+        rest = tail;
+        let tag = tag.trim();
+        if tag.starts_with(['/', '!', '?']) {
+            continue;
+        }
+        let self_closing = tag.ends_with('/');
+        let tag = tag.trim_end_matches('/').trim();
+        let (name, attrs_text) = match tag.find(char::is_whitespace) {
+            Some(at) => (&tag[..at], &tag[at..]),
+            None => (tag, ""),
+        };
+        let name = name.rsplit(':').next().unwrap_or(name);
+        // Attributes as name/value pairs; a value may be
+        // quoted or run to the next space.
+        let mut attrs: Vec<(&str, &str)> = Vec::new();
+        let mut scan = attrs_text;
+        loop {
+            scan = scan.trim_start();
+            if scan.is_empty() {
+                break;
+            }
+            let name_end = scan
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '=' | '/')
+                })
+                .unwrap_or(scan.len());
+            if name_end == 0 {
+                break;
+            }
+            let attr = &scan[..name_end];
+            scan = scan[name_end..].trim_start();
+            let Some(value) = scan.strip_prefix('=') else {
+                attrs.push((attr, ""));
+                continue;
+            };
+            let remainder = value.trim_start();
+            let (value, used) = match remainder.chars().next() {
+                Some(quote @ ('"' | '\'')) => {
+                    match remainder[1..].find(quote) {
+                        Some(end) => {
+                            (&remainder[1..1 + end], end + 2)
+                        }
+                        None => (&remainder[1..], remainder.len()),
+                    }
+                }
+                _ => {
+                    let end = remainder
+                        .find(char::is_whitespace)
+                        .unwrap_or(remainder.len());
+                    (&remainder[..end], end)
+                }
+            };
+            attrs.push((attr.rsplit(':').next().unwrap_or(attr), value));
+            scan = &remainder[used.min(remainder.len())..];
+        }
+        let element_text = if self_closing {
+            ""
+        } else if let Some(cdata) =
+            tail.trim_start().strip_prefix("<![CDATA[")
+        {
+            cdata.split("]]>").next().unwrap_or("")
+        } else {
+            tail.split('<').next().unwrap_or("")
+        };
+        if secret_bearing_key(name)
+            && (secret_value(element_text)
+                || attrs
+                    .iter()
+                    .any(|(_, value)| secret_value(value)))
+        {
+            return true;
+        }
+        if attrs.iter().any(|(attr, value)| {
+            secret_bearing_key(attr) && secret_value(value)
+        }) {
+            return true;
+        }
+        // A key/value pair: one attribute names a secret
+        // key, another carries its value, or the element
+        // text does.
+        let names_secret = attrs.iter().any(|(_, value)| {
+            secret_bearing_key(value.trim())
+        });
+        if names_secret
+            && (secret_value(element_text)
+                || attrs.iter().any(|(attr, value)| {
+                    matches!(
+                        normalized_secret_key(attr).as_str(),
+                        "value" | "content" | "text" | "data"
+                    ) && secret_value(value)
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn value_carries_secret(value: &str) -> bool {
+    // Judge both spellings, as the full stub does:
+    // decoding reads encoded forms back, but it also
+    // rewrites plain text that merely looks encoded,
+    // and the rewrite must not hide a secret the plain
+    // spelling carries.
     let decoded = decoded_secret_text(value);
+    if secret_form_carries_secret(&decoded) {
+        return true;
+    }
+    let folded = fold_secret_spelling(value);
+    folded != decoded && secret_form_carries_secret(&folded)
+}
+
+fn secret_form_carries_secret(text: &str) -> bool {
+    if xml_carries_secret(text) {
+        return true;
+    }
+    let decoded = text.to_string();
     let lower = decoded.to_ascii_lowercase();
     // A PEM private-key block is a credential with no
     // assignment around it, and well-known token prefixes
@@ -487,8 +919,11 @@ fn value_carries_secret(value: &str) -> bool {
     for prefix in [
         "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
         "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
-        "xapp-", "sk-ant-", "sk-proj-", "dop_v1_", "pypi-",
-        "npm_", "hf_", "r8_", "ya29.",
+        "xoxe-", "xapp-", "sk-ant-", "sk-proj-", "dop_v1_",
+        "pypi-", "npm_", "hf_", "r8_", "ya29.", "sk_live_",
+        "sk_test_", "rk_live_", "rk_test_", "whsec_", "sg.",
+        "shpat_", "shpca_", "shppa_", "shpss_", "sq0atp-",
+        "sq0csp-", "gsk_", "pplx-", "1//0",
     ] {
         for (at, _) in lower.match_indices(prefix) {
             let rest = &lower[at + prefix.len()..];
@@ -503,7 +938,47 @@ fn value_carries_secret(value: &str) -> bool {
             }
         }
     }
-    for marker in ["AKIA", "ASIA"] {
+    // A bare provider secret key (`sk-` plus a long
+    // body) and a JSON web token are credentials with
+    // no assignment around them.
+    for (at, _) in lower.match_indices("sk-") {
+        let rest = &lower[at + 3..];
+        if rest
+            .chars()
+            .take(20)
+            .filter(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+            })
+            .count()
+            >= 20
+        {
+            return true;
+        }
+    }
+    for (at, _) in decoded.match_indices("eyJ") {
+        let mut parts = decoded[at..].splitn(3, '.');
+        let shaped = parts.next().is_some_and(|p| p.len() >= 10)
+            && parts.next().is_some_and(|p| {
+                p.len() >= 10
+                    && p.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '-' | '_')
+                    })
+            })
+            && parts.next().is_some_and(|p| {
+                p.chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '-' | '_')
+                    })
+                    .count()
+                    >= 10
+            });
+        if shaped {
+            return true;
+        }
+    }
+    for marker in ["AKIA", "ASIA", "ABIA", "ACCA"] {
         for (at, _) in decoded.match_indices(marker) {
             let rest = &decoded[at + 4..];
             if rest.len() >= 16
@@ -521,6 +996,21 @@ fn value_carries_secret(value: &str) -> bool {
             && rest.as_bytes()[..31].iter().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
             })
+        {
+            return true;
+        }
+    }
+    // A Twilio API key sid: SK plus thirty-two hex
+    // digits, standing as its own word.
+    for (at, _) in decoded.match_indices("SK") {
+        let rest = &decoded[at + 2..];
+        let boundary = at == 0
+            || !decoded.as_bytes()[at - 1].is_ascii_alphanumeric();
+        if boundary
+            && rest.len() >= 32
+            && rest.as_bytes()[..32]
+                .iter()
+                .all(|b| b.is_ascii_hexdigit())
         {
             return true;
         }
@@ -745,7 +1235,29 @@ fn normalized_secret_key(key: &str) -> String {
                 out.push('_');
             }
         }
-        out.push(c.to_ascii_lowercase());
+        // A digit standing in for a letter inside a word
+        // (`passw0rd`, `t0ken`) spells that letter; a
+        // trailing digit is a numbering suffix and stays.
+        let leet = if c.is_ascii_digit()
+            && i > 0
+            && chars[i - 1].is_ascii_alphabetic()
+            && chars
+                .get(i + 1)
+                .is_some_and(|n| n.is_ascii_alphabetic())
+        {
+            match c {
+                '0' => Some('o'),
+                '1' => Some('i'),
+                '3' => Some('e'),
+                '4' => Some('a'),
+                '5' => Some('s'),
+                '7' => Some('t'),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        out.push(leet.unwrap_or_else(|| c.to_ascii_lowercase()));
     }
     out
 }
@@ -864,6 +1376,79 @@ fn held_in_text(value: &str, held: &str) -> bool {
     })
 }
 
+/// Credential carriers this stub takes out of the
+/// environment at startup, under every spelling: the
+/// archive, master, saved, and new master passwords,
+/// and the ini switch string that may embed one.
+const CARRIER_ENV_VARS: &[&str] = &[
+    "RUSTAR_PASSWORD",
+    "RUSTAR_MASTER_PASSWORD",
+    "RUSTAR_NEW_MASTER_PASSWORD",
+    "RUSTAR_SAVED_PASSWORD",
+    "RARINISWITCHES",
+];
+
+/// Carrier values taken into memory by
+/// `take_carrier_env`, so alias checks keep judging
+/// against them after they leave the environment.
+static HELD_CARRIER_VALUES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Move every credential carrier, under any spelling,
+/// out of the environment into memory. A carrier left
+/// in place would sit in plain form through extraction,
+/// an elevation prompt, and every child launch that
+/// inherits the environment implicitly; held in memory
+/// it still judges alias variables and script
+/// expansions, and reaches no child at all.
+fn take_carrier_env() {
+    let mut captured: Vec<String> = Vec::new();
+    for canonical in CARRIER_ENV_VARS {
+        for (key, value) in carrier_env_entries(canonical) {
+            let value = value.to_string_lossy().into_owned();
+            if *canonical == "RARINISWITCHES" {
+                captured.extend(ini_password_values(&value));
+            }
+            if !value.is_empty() {
+                captured.push(value);
+            }
+            env::remove_var(key);
+        }
+    }
+    if let Ok(mut held) = HELD_CARRIER_VALUES.lock() {
+        held.extend(captured);
+    }
+}
+
+/// Password values inside an ini switch string, in
+/// attached or spaced form.
+fn ini_password_values(ini: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let tokens: Vec<&str> = ini.split_whitespace().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        let attached = token
+            .strip_prefix("-hp")
+            .map(|pw| pw.strip_prefix('=').unwrap_or(pw))
+            .filter(|pw| !pw.is_empty())
+            .or_else(|| {
+                (!token.starts_with("-pm"))
+                    .then(|| token.strip_prefix("-p"))
+                    .flatten()
+                    .map(|pw| pw.strip_prefix('=').unwrap_or(pw))
+                    .filter(|pw| !pw.is_empty())
+            });
+        let spaced = matches!(*token, "-p" | "-hp")
+            .then(|| tokens.get(index + 1))
+            .flatten()
+            .filter(|next| !next.starts_with('-'))
+            .copied();
+        if let Some(secret) = attached.or(spaced) {
+            values.push(secret.to_string());
+        }
+    }
+    values
+}
+
 fn value_is_credential(value: &str) -> bool {
     if value.is_empty() {
         return false;
@@ -871,17 +1456,17 @@ fn value_is_credential(value: &str) -> bool {
     if value_carries_secret(value) {
         return true;
     }
-    // Held credentials, under any spelling of a carrier
-    // name, plus any password switch inside the ini
-    // switch string in attached or spaced form.
-    let mut held_values: Vec<String> = Vec::new();
+    // Held credentials: the values taken into memory at
+    // startup, plus any carrier still in the environment
+    // under any spelling, and any password switch inside
+    // the ini switch string in attached or spaced form.
+    let mut held_values: Vec<String> = HELD_CARRIER_VALUES
+        .lock()
+        .map(|held| held.clone())
+        .unwrap_or_default();
     for (key, held) in env::vars_os() {
-        let normalized: String =
-            fold_secret_spelling(&key.to_string_lossy())
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .map(|c| c.to_ascii_uppercase())
-                .collect();
+        let normalized =
+            normalized_carrier_name(&key.to_string_lossy());
         if ![
             "RUSTARPASSWORD",
             "RUSTARMASTERPASSWORD",
@@ -895,30 +1480,7 @@ fn value_is_credential(value: &str) -> bool {
         }
         let held = held.to_string_lossy().into_owned();
         if normalized == "RARINISWITCHES" {
-            let tokens: Vec<&str> = held.split_whitespace().collect();
-            for (index, token) in tokens.iter().enumerate() {
-                let attached = token
-                    .strip_prefix("-hp")
-                    .map(|pw| pw.strip_prefix('=').unwrap_or(pw))
-                    .filter(|pw| !pw.is_empty())
-                    .or_else(|| {
-                        (!token.starts_with("-pm"))
-                            .then(|| token.strip_prefix("-p"))
-                            .flatten()
-                            .map(|pw| {
-                                pw.strip_prefix('=').unwrap_or(pw)
-                            })
-                            .filter(|pw| !pw.is_empty())
-                    });
-                let spaced = matches!(*token, "-p" | "-hp")
-                    .then(|| tokens.get(index + 1))
-                    .flatten()
-                    .filter(|next| !next.starts_with('-'))
-                    .copied();
-                if let Some(secret) = attached.or(spaced) {
-                    held_values.push(secret.to_string());
-                }
-            }
+            held_values.extend(ini_password_values(&held));
         }
         if !held.is_empty() {
             held_values.push(held);
@@ -2879,6 +3441,28 @@ fn setup_drive_refusal(
     Ok(())
 }
 
+/// The carried elevation arguments, resolved and
+/// checked: a destination or override carrying a held
+/// credential or a secret-shaped value would put it in
+/// the elevated command line in plain form, so the
+/// relaunch refuses instead of exposing it there.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn elevation_params_checked(
+    carry: &[String],
+    dest_override: Option<&str>,
+    resolve: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<Vec<String>, String> {
+    let params =
+        rewrite_elevation_carry(carry, dest_override, resolve)?;
+    if params.iter().any(|arg| value_is_credential(arg)) {
+        return Err(
+            "the SFX destination carries a secret, so it cannot be carried into an elevated relaunch without exposing it in the elevated command line; re-run elevated"
+                .to_string(),
+        );
+    }
+    Ok(params)
+}
+
 fn elevate_once(
     exe: &Path,
     guard: &str,
@@ -2926,7 +3510,7 @@ fn elevate_once(
                 }
                 None => None,
             };
-            let carry = rewrite_elevation_carry(
+            let carry = elevation_params_checked(
                 carry,
                 dest_text.as_deref(),
                 &resolve_drive_path,
@@ -2965,6 +3549,11 @@ fn elevate_once(
 }
 
 fn run() -> io::Result<()> {
+    // Credential carriers leave the environment before
+    // anything can inherit or expand them, under every
+    // spelling; their values stay held in memory for
+    // alias checks.
+    take_carrier_env();
     // args_os: a non-UTF-8 argument must not panic the
     // stub (env::args does); it simply matches no guard.
     let args: Vec<String> = env::args_os()
@@ -3380,6 +3969,74 @@ mod tests {
             assert!(resolve_setup_program("linked.exe", &dest).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_carrier_and_detector_forms_match_main() {
+        // Confusable, invisible, mathematical, XML, entity,
+        // and provider-shaped credential forms judge as
+        // the credentials they spell, as in the full stub.
+        for text in [
+            "p\u{430}ssword = hunter2",
+            "pass\u{2060}word = hunter2",
+            "pass\u{00ad}word = hunter2",
+            "pass\u{202e}word = hunter2",
+            "\u{1d429}\u{1d41a}ssword = hunter2",
+            "<password>hunter2</password>",
+            "<x:apiKey>hunter2</x:apiKey>",
+            "<password value=\"hunter2\" />",
+            "<add key=\"api_key\" value=\"hunter2\" />",
+            "<password><![CDATA[hunter2]]></password>",
+            "note = sk_live_51H7example",
+            "note = sk_test_51H7example",
+            "note = rk_live_51H7example",
+            "note = whsec_example",
+            "token&#x3D;hunter2",
+            "token\\x3dhunter2",
+            "passw0rd = hunter2",
+            "note = \u{455}k_live_51H7example",
+            "<password>&#104;unter2</password>",
+        ] {
+            assert!(value_carries_secret(text), "{text}");
+        }
+        for text in [
+            "<has_password>true</has_password>",
+            "<token_count>5</token_count>",
+            "<password_hint>visible</password_hint>",
+            "note = sk_live_short",
+        ] {
+            assert!(!value_carries_secret(text), "{text}");
+        }
+        assert!(secret_env_name("P\u{430}SSWORD"));
+        assert!(secret_env_name("pass\u{2060}word"));
+        // An alias spelling of a credential carrier leaves
+        // the environment at startup, while its value stays
+        // held for alias checks and never travels in an
+        // elevation destination.
+        env::set_var("RUSTAR-PASSWORD", "stub-alias-secret");
+        env::set_var("EXAMPLE_ALIAS_X", "stub-alias-secret");
+        take_carrier_env();
+        assert!(env::var_os("RUSTAR-PASSWORD").is_none());
+        assert_eq!(
+            expand_vars("%EXAMPLE_ALIAS_X%"),
+            "%EXAMPLE_ALIAS_X%"
+        );
+        let identity = |arg: &str| -> Result<String, String> {
+            Ok(arg.to_string())
+        };
+        assert!(elevation_params_checked(
+            &["-s".into()],
+            Some("C:\\stub-alias-secret"),
+            &identity,
+        )
+        .is_err());
+        assert!(elevation_params_checked(
+            &["-s".into()],
+            Some("C:\\app"),
+            &identity,
+        )
+        .is_ok());
+        env::remove_var("EXAMPLE_ALIAS_X");
     }
 
     #[test]
