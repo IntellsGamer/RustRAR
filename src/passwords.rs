@@ -54,10 +54,13 @@ pub fn scrub_credential_env() {
         if let Some(raw) = std::env::var_os(key) {
             let value = crate::decode_raw_name(&crate::os_bytes(&raw));
             if !value.is_empty() {
+                // The latest supplied value wins: keeping
+                // an earlier one would run the operation
+                // with a credential nobody just gave it,
+                // while removing the new one from the
+                // environment as if it had been taken.
                 if let Ok(mut store) = CREDENTIAL_STORE.lock() {
-                    if store[slot].is_none() {
-                        store[slot] = Some(value);
-                    }
+                    store[slot] = Some(value);
                 }
             }
             std::env::remove_var(key);
@@ -70,6 +73,26 @@ pub fn scrub_credential_env() {
 /// Presence only; the value stays in the store.
 pub fn credential_present(key: &str) -> bool {
     credential_env(key).is_some()
+}
+
+/// Credential values held in memory, for spotting an alias
+/// variable or script expansion carrying the same secret
+/// under an innocuous name. The master, saved, and new
+/// master passwords live here once startup has removed
+/// them from the environment, so judging aliases by the
+/// environment alone would miss exactly these values.
+pub fn held_credential_values() -> Vec<String> {
+    scrub_credential_env();
+    CREDENTIAL_STORE
+        .lock()
+        .map(|store| {
+            store
+                .iter()
+                .filter_map(|value| value.clone())
+                .filter(|value| !value.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn credential_env(key: &str) -> Option<String> {
@@ -100,6 +123,68 @@ pub fn vault_path() -> PathBuf {
 
 pub fn vault_exists() -> bool {
     vault_path().is_file()
+}
+
+/// Serializes vault updates. An update is load, modify,
+/// store: without a lock spanning all three, two updates
+/// that overlap each store the state they loaded plus
+/// their own change, and the later store silently drops
+/// the earlier one (or restores a master password a
+/// concurrent change had replaced). The in-process mutex
+/// covers threads; the lock file beside the vault covers
+/// other processes. The lock is held across the key
+/// derivations an update performs, so waiting is bounded
+/// and a vault that stays busy refuses instead of
+/// freezing the caller.
+static VAULT_UPDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct VaultUpdateGuard {
+    _process: std::sync::MutexGuard<'static, ()>,
+    _file: fs::File,
+}
+
+fn vault_update_lock() -> io::Result<VaultUpdateGuard> {
+    let process = VAULT_UPDATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = vault_path();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let lock_path = path.with_extension("vault.lock");
+    // A planted link at the lock name would lock some
+    // other file while updates race on the vault itself.
+    if crate::is_reparse_point(&lock_path) {
+        return Err(bad("password vault lock is a link; refusing to update"));
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                return Ok(VaultUpdateGuard {
+                    _process: process,
+                    _file: file,
+                });
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(bad(
+                        "password vault is busy in another process; try again",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
 }
 
 fn bad(msg: &str) -> io::Error {
@@ -400,6 +485,7 @@ pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<()> {
     if password.is_empty() || password.len() > MAX_SAVED_PASSWORD_BYTES {
         return Err(bad("saved password must be 1 byte to 1 MiB"));
     }
+    let _lock = vault_update_lock()?;
     let mut entries = if vault_exists() { load(master)? } else { Vec::new() };
     entries.retain(|(n, _)| n != name);
     entries.push((name.to_string(), password.to_string()));
@@ -409,6 +495,7 @@ pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<()> {
 
 pub fn vault_delete(master: &str, name: &str) -> io::Result<()> {
     valid_name(name)?;
+    let _lock = vault_update_lock()?;
     let mut entries = load(master)?;
     let before = entries.len();
     entries.retain(|(n, _)| n != name);
@@ -422,6 +509,7 @@ pub fn vault_change_master(old: &str, new: &str) -> io::Result<()> {
     if new.is_empty() {
         return Err(bad("master password must not be empty"));
     }
+    let _lock = vault_update_lock()?;
     let entries = load(old)?;
     store(new, &entries)
 }
@@ -622,6 +710,26 @@ mod tests {
                 args.into_iter().map(str::to_string).collect();
             assert!(passwords_cmd(&args).is_err(), "{args:?}");
         }
+        // Overlapping updates serialize instead of each
+        // storing the state it loaded: every concurrent
+        // addition survives.
+        let _ = fs::remove_file(&vault);
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    vault_add("master", &format!("entry{i}"), "saved")
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let mut names = vault_list("master").unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            ["entry0", "entry1", "entry2", "entry3"]
+        );
         std::env::remove_var("RUSTAR_VAULT");
         let _ = fs::remove_dir_all(&dir);
     }
