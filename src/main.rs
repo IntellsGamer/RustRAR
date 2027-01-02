@@ -9973,24 +9973,7 @@ pub fn save_settings_bundle_to(
     path: &Path,
     sections: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 ) -> io::Result<()> {
-    // The export target must not be one of the live
-    // settings files, under any spelling of its path:
-    // writing the bundle over the extra or favorites file
-    // corrupts the file the next load reads as plain
-    // key=value or one-path-per-line, and writing it over
-    // the config replaces the live settings with the
-    // export instead of a copy of them.
-    let live = [
-        config_path(),
-        config_dir().join("win32-extra.txt"),
-        config_dir().join("gui-extra.txt"),
-        config_dir().join("favorites.txt"),
-    ];
-    if live.iter().any(|file| paths_alias(path, file)) {
-        return Err(bad(
-            "export target is a live settings file; choose a different file",
-        ));
-    }
+    check_settings_export_target(path)?;
     // An export is a settings snapshot other copies read:
     // a secret in the core values, a bundle section, or a
     // line preserved from the target must not be copied
@@ -10008,6 +9991,86 @@ pub fn save_settings_bundle_to(
         ));
     }
     save_settings_to_inner(s, path, Some(&bundle))
+}
+
+/// True for a path spelling Windows resolves to a
+/// different file than the spelling suggests, or to a
+/// device: a reserved device name in any component, a
+/// trailing dot or space a Windows filesystem strips, an
+/// alternate-stream colon, a drive-relative spelling, a
+/// device-namespace prefix, or a character Windows
+/// forbids in names. An export target with such a
+/// spelling could land on a live settings file (or a
+/// device) while comparing unequal to every live path,
+/// so exports refuse it on every platform; the bundle
+/// file itself is portable between machines.
+fn win32_alias_spelling(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("\\\\.\\") || lower.starts_with("\\\\?\\globalroot") {
+        return true;
+    }
+    // A verbatim or UNC prefix is framing; the components
+    // after it still resolve under the same name rules
+    // once the file is opened by an ordinary spelling.
+    let rest = lower
+        .strip_prefix("\\\\?\\unc\\")
+        .or_else(|| lower.strip_prefix("\\\\?\\"))
+        .unwrap_or(&lower);
+    for (index, component) in rest.split(['/', '\\']).enumerate() {
+        if component.is_empty() || component == "." || component == ".." {
+            continue;
+        }
+        // A leading drive component is the one colon a
+        // Windows path may carry; `c:name` is relative to
+        // that drive's current directory, not to here.
+        if index == 0
+            && component.len() == 2
+            && component.ends_with(':')
+            && component.as_bytes()[0].is_ascii_alphabetic()
+        {
+            continue;
+        }
+        if component.contains(':')
+            || component
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+            || component.ends_with(['.', ' '])
+            || is_reserved_device_name(component)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// An export target must not be one of the live settings
+/// files, under any spelling of its path: writing the
+/// export over the extra or favorites file corrupts the
+/// file the next load reads as plain key=value or
+/// one-path-per-line, and writing it over the config
+/// replaces the live settings with the export instead of
+/// a copy of them. Reserved and alias spellings refuse
+/// before the alias comparison, which cannot see a
+/// device name or a stream spelling of a live file.
+pub fn check_settings_export_target(path: &Path) -> io::Result<()> {
+    if win32_alias_spelling(path) {
+        return Err(bad(
+            "export target is a reserved or alias name on Windows; choose a different file",
+        ));
+    }
+    let live = [
+        config_path(),
+        config_dir().join("win32-extra.txt"),
+        config_dir().join("gui-extra.txt"),
+        config_dir().join("favorites.txt"),
+    ];
+    if live.iter().any(|file| paths_alias(path, file)) {
+        return Err(bad(
+            "export target is a live settings file; choose a different file",
+        ));
+    }
+    Ok(())
 }
 
 /// Settings file text for `s` merged over the existing
@@ -13338,6 +13401,163 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(e);
     }
     rename_preserving_mode(&tmp, path)
+}
+
+/// Like `atomic_write`, but the installed file keeps the
+/// staging file's owner-only mode/DACL instead of
+/// inheriting a new file's default or preserving a
+/// predecessor's: a secret-bearing file must never sit
+/// at its final name readable by other local users, not
+/// even between the rename and a later chmod. The
+/// restrictive state is verified on the staging file
+/// before the rename and on the installed file after.
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (tmp, mut f) = sibling_temp_file(path)?;
+    let result = f
+        .write_all(bytes)
+        .and_then(|()| f.flush())
+        .and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = verify_private_file(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    rename_preserving_mode_inner(&tmp, path, true, RenameMeta::Private)?;
+    verify_private_file(path)
+}
+
+/// Refuse unless `path` is readable by its owner alone:
+/// no group/other mode bits on Unix, and on Windows a
+/// protected DACL whose allow entries name only the
+/// owner (or the owner-rights placeholder the staging
+/// file is created with).
+fn verify_private_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(bad(&format!(
+                "{} is readable beyond its owner; refusing to install it",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let security = read_security(path)?;
+        if !dacl_is_owner_only(
+            &security.owner,
+            security.dacl.as_deref(),
+            security.protected,
+        ) {
+            return Err(bad(&format!(
+                "{} does not carry an owner-only DACL; refusing to install it",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Restrict an already-open private file (a vault lock)
+/// to its owner, through the handle so a path swapped
+/// after the open cannot redirect the change. A file
+/// already restricted is left as it is.
+pub(crate) fn restrict_private_handle(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        let _ = path;
+    }
+    #[cfg(windows)]
+    {
+        let security = read_security(path)?;
+        if !dacl_is_owner_only(
+            &security.owner,
+            security.dacl.as_deref(),
+            security.protected,
+        ) {
+            set_owner_only_dacl_handle(file)?;
+            verify_private_file(path)?;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, path);
+    }
+    Ok(())
+}
+
+/// True when a DACL grants access to the owner alone:
+/// protected against inherited entries, present (a null
+/// DACL grants everyone), and every entry an allow for
+/// the owner SID or the owner-rights SID (S-1-3-4) the
+/// staging file is created with. Any other entry type,
+/// trustee, or inherited flag refuses.
+fn dacl_is_owner_only(owner: &[u8], dacl: Option<&[u8]>, protected: bool) -> bool {
+    // S-1-3-4, the owner-rights placeholder.
+    const OWNER_RIGHTS: [u8; 12] =
+        [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
+    if !protected {
+        return false;
+    }
+    let Some(dacl) = dacl else {
+        return false;
+    };
+    // ACL header: revision, padding, size, entry count,
+    // padding. Entries follow the 8-byte header.
+    if dacl.len() < 8 {
+        return false;
+    }
+    let acl_size = u16::from_le_bytes([dacl[2], dacl[3]]) as usize;
+    let count = u16::from_le_bytes([dacl[4], dacl[5]]) as usize;
+    if acl_size < 8 || acl_size > dacl.len() || count == 0 {
+        return false;
+    }
+    let mut offset = 8usize;
+    for _ in 0..count {
+        // Entry: type, flags, size, access mask, SID.
+        if offset + 8 > acl_size {
+            return false;
+        }
+        let entry = &dacl[offset..acl_size];
+        let kind = entry[0];
+        let flags = entry[1];
+        let size = u16::from_le_bytes([entry[2], entry[3]]) as usize;
+        let mask = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+        if kind != 0 || flags & 0x10 != 0 || mask == 0 || size < 8 + 8 {
+            return false;
+        }
+        if offset + size > acl_size {
+            return false;
+        }
+        // SID: revision, sub-authority count, authority,
+        // then one u32 per sub-authority.
+        let sid = &entry[8..size];
+        let sid_len = 8 + 4 * sid[1] as usize;
+        if sid_len > sid.len() {
+            return false;
+        }
+        let sid = &sid[..sid_len];
+        if sid != owner && sid != OWNER_RIGHTS {
+            return false;
+        }
+        offset += size;
+    }
+    offset <= acl_size
 }
 
 fn set_mtime(path: &Path, unix_secs: i64) {
@@ -42102,11 +42322,15 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
                 flags: u32,
             ) -> i32;
         }
-        // MOVEFILE_COPY_ALLOWED lets a cross-volume move copy
-        // and delete; without MOVEFILE_REPLACE_EXISTING an
-        // existing destination is an error, checked by the
-        // filesystem rather than by a prior stat.
-        const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
+        // No MOVEFILE_REPLACE_EXISTING: an existing
+        // destination is an error, checked by the
+        // filesystem rather than by a prior stat. No
+        // MOVEFILE_COPY_ALLOWED either: a cross-volume
+        // copy-and-delete is not atomic, exposes a partial
+        // destination while it copies, and lands a new
+        // file identity under the name, so it must surface
+        // as ERROR_NOT_SAME_DEVICE for the staged-copy
+        // install beside the destination instead.
         let from_w: Vec<u16> = long_path(from)
             .as_os_str()
             .encode_wide()
@@ -42118,7 +42342,7 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
             .chain([0])
             .collect();
         let rc = unsafe {
-            MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_COPY_ALLOWED)
+            MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0)
         };
         if rc != 0 {
             return Ok(());
@@ -42240,6 +42464,92 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(long_path(from), long_path(to))
 }
 
+/// Atomically exchange two names where the platform
+/// offers it (Linux renameat2 RENAME_EXCHANGE, macOS
+/// renamex_np RENAME_SWAP): the staged file and the
+/// target trade places in one operation, so the target
+/// is never missing and a file that appeared there is
+/// preserved at the staging name for identity checking
+/// instead of being overwritten. Returns false where no
+/// exchange exists or the filesystem refuses it, leaving
+/// the caller to rename; a cross-device pair is an
+/// error, for the staged-copy fallback.
+fn rename_exchange(from: &Path, to: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn renameat2(
+                olddirfd: i32,
+                oldpath: *const u8,
+                newdirfd: i32,
+                newpath: *const u8,
+                flags: u32,
+            ) -> i32;
+        }
+        let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains a NUL byte"))?;
+        let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains a NUL byte"))?;
+        // AT_FDCWD, RENAME_EXCHANGE.
+        let rc = unsafe {
+            renameat2(
+                -100,
+                from_c.as_ptr() as *const u8,
+                -100,
+                to_c.as_ptr() as *const u8,
+                2,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let e = io::Error::last_os_error();
+        // ENOSYS/EINVAL/ENOTSUP: no exchange on this
+        // kernel or filesystem. EXDEV stays an error.
+        if matches!(e.raw_os_error(), Some(38) | Some(22) | Some(95)) {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn renamex_np(
+                from: *const u8,
+                to: *const u8,
+                flags: u32,
+            ) -> i32;
+        }
+        let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains a NUL byte"))?;
+        let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| bad("path contains a NUL byte"))?;
+        // RENAME_SWAP.
+        let rc = unsafe {
+            renamex_np(
+                from_c.as_ptr() as *const u8,
+                to_c.as_ptr() as *const u8,
+                0x0000_0002,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let e = io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(45) | Some(22)) {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (from, to);
+        Ok(false)
+    }
+}
+
 /// Remove only the exact file the staged install owns. A
 /// different file that appeared at the path is never
 /// deleted: the file is first renamed to a unique sibling
@@ -42359,10 +42669,52 @@ fn alias_location_key(path: &Path, case_insensitive: bool) -> String {
         // also normalization-insensitive: a precomposed and
         // a decomposed spelling are one location there even
         // when neither path exists yet.
+        let location = if cfg!(windows) {
+            win32_alias_key(&location)
+        } else {
+            location
+        };
         case_fold(&decompose_fold(&location))
     } else {
         location
     }
+}
+
+/// Location key under Windows name resolution: trailing
+/// dots and spaces are stripped from each component, an
+/// alternate-stream suffix names the file before it, and
+/// a reserved device name is the device with or without
+/// an extension. Two spellings Windows opens as one file
+/// share a key even when the file does not exist yet and
+/// canonicalization cannot resolve the alias.
+fn win32_alias_key(location: &str) -> String {
+    location
+        .split(['/', '\\'])
+        .map(|component| {
+            if component.is_empty() || component == "." || component == ".." {
+                return component.to_string();
+            }
+            // A drive component keeps its colon; any other
+            // colon starts a stream name on the component
+            // before it.
+            let base = if component.len() == 2 && component.ends_with(':') {
+                component
+            } else {
+                component.split(':').next().unwrap_or(component)
+            };
+            let base = base.trim_end_matches(['.', ' ']);
+            if is_reserved_device_name(base) {
+                base.split('.')
+                    .next()
+                    .unwrap_or(base)
+                    .trim_end_matches(['.', ' '])
+                    .to_uppercase()
+            } else {
+                base.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// True when two paths alias one file or one location:
@@ -43708,10 +44060,14 @@ pub fn rename_preserving_mode_keep(tmp: &Path, target: &Path) -> io::Result<()> 
 /// target would widen a restrictive original to the default,
 /// so the backup carries the metadata, and a genuinely new
 /// target keeps the staged file's own restrictive metadata.
+/// `Private` keeps the staged file's owner-only metadata
+/// whether or not a target exists, for secret-bearing
+/// files whose predecessor may have been world-readable.
 #[derive(Clone, Copy)]
 enum RenameMeta<'a> {
     Target,
     Staged(Option<&'a Path>),
+    Private,
 }
 
 /// Returns the installed file's identity, for rollback.
@@ -43841,6 +44197,35 @@ fn rename_preserving_mode_inner(
             };
             (source, TargetState::Absent)
         }
+        RenameMeta::Private => match fs::symlink_metadata(target) {
+            Ok(m) if m.file_type().is_symlink() || m.is_file() => {
+                if m.is_file() && hard_link_count(target) > 1 {
+                    return Err(fail(bad(&format!(
+                        "{} is hard-linked; refusing to replace it and split the link",
+                        target.display()
+                    ))));
+                }
+                (
+                    MetaSource::KeepStaged,
+                    TargetState::Present(stable_file_identity(target)),
+                )
+            }
+            Ok(_) => {
+                return Err(fail(bad(&format!(
+                    "{} is not a regular file; refusing to replace it",
+                    target.display()
+                ))));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                (MetaSource::KeepStaged, TargetState::Absent)
+            }
+            Err(e) => {
+                return Err(fail(bad(&format!(
+                    "cannot inspect {}: {e}; refusing to replace it",
+                    target.display()
+                ))));
+            }
+        },
     };
     let recheck_target = |target_state: TargetState| -> io::Result<()> {
         match (target_state, fs::symlink_metadata(target)) {
@@ -43908,22 +44293,126 @@ fn rename_preserving_mode_inner(
     if let Err(e) = recheck_target(target_state) {
         return Err(fail(e));
     }
-    let rename_into_place = |from: &Path| -> io::Result<()> {
+    // Install `from` at the target and report the
+    // installed identity. An absent target takes the
+    // atomic no-replace rename. A present target is
+    // exchanged with the staged file where the platform
+    // offers an atomic swap, so there is no window in
+    // which a file that appeared at the target can be
+    // overwritten unseen: the exchanged-out file is
+    // identity-checked at the staging name, and a
+    // mismatch swaps it back instead of deleting it.
+    // Where no swap exists the replacing rename is
+    // followed by an identity check of what landed.
+    let install = |from: &Path,
+                   from_id: Option<(u64, u64)>|
+     -> io::Result<Option<(u64, u64)>> {
+        let landed = |from_id: Option<(u64, u64)>| -> io::Result<Option<(u64, u64)>> {
+            let got = stable_file_identity(target);
+            if from_id.is_some() && got.is_some() && got != from_id {
+                return Err(bad(&format!(
+                    "{} changed during the staged install; the file now there is not the staged file",
+                    target.display()
+                )));
+            }
+            Ok(from_id.or(got))
+        };
         match target_state {
-            TargetState::Absent => rename_no_replace(from, target),
-            TargetState::Present(_) => fs::rename(long_path(from), long_path(target)),
+            TargetState::Absent => {
+                rename_no_replace(from, target)?;
+                landed(from_id)
+            }
+            TargetState::Present(want) => {
+                if want.is_some() && from_id.is_some() {
+                    match rename_exchange(from, target)? {
+                        true => {
+                            let old_id = stable_file_identity(from);
+                            let new_id = stable_file_identity(target);
+                            if old_id != want || new_id != from_id {
+                                // The target was not the
+                                // validated file. Put it
+                                // back while the staged
+                                // file is still the one at
+                                // the target; if even that
+                                // changed, say where the
+                                // exchanged file is kept.
+                                if new_id == from_id
+                                    && rename_exchange(from, target)
+                                        .is_ok_and(|swapped| swapped)
+                                {
+                                    return Err(bad(&format!(
+                                        "{} changed during the staged install; refusing to replace it",
+                                        target.display()
+                                    )));
+                                }
+                                return Err(bad(&format!(
+                                    "{} changed during the staged install; the file that appeared there is kept at {}",
+                                    target.display(),
+                                    from.display()
+                                )));
+                            }
+                            // The validated original now
+                            // sits at the staging name;
+                            // remove exactly that file.
+                            if let Err(e) =
+                                remove_staged_file_id(from, want)
+                            {
+                                if fs::symlink_metadata(from).is_ok() {
+                                    eprintln!(
+                                        "warning: installed {}, but the replaced file is kept at {} ({e})",
+                                        target.display(),
+                                        from.display()
+                                    );
+                                }
+                            }
+                            return Ok(from_id);
+                        }
+                        false => {}
+                    }
+                }
+                fs::rename(long_path(from), long_path(target))?;
+                landed(from_id)
+            }
         }
     };
-    let renamed: io::Result<Option<(u64, u64)>> = match rename_into_place(tmp) {
-        Ok(()) => Ok(tmp_id.or_else(|| stable_file_identity(target))),
+    let renamed: io::Result<Option<(u64, u64)>> = match install(tmp, tmp_id) {
+        Ok(installed_id) => Ok(installed_id),
         Err(e) if cross_device(&e) => {
             // EXDEV / ERROR_NOT_SAME_DEVICE: stage beside target.
             let (stage, mut stage_file) =
                 sibling_temp_file(target).map_err(&fail)?;
             let stage_id = stable_file_identity(&stage);
-            let copied = File::open(tmp)
-                .and_then(|mut f| copy_cancel(&mut f, &mut stage_file))
-                .and_then(|_| stage_file.sync_all());
+            // The copy is bound to the staged bytes by
+            // digest: hashing while copying, then proving
+            // the source still holds those bytes and the
+            // sibling copy landed them exactly, so a staged
+            // file swapped or edited during the copy cannot
+            // install torn or foreign contents under the
+            // validated identity.
+            let copied = (|| -> io::Result<[u8; 32]> {
+                if tmp_id.is_some()
+                    && stable_file_identity(tmp) != tmp_id
+                {
+                    return Err(bad(&format!(
+                        "staged file {} changed during the staged install; refusing to install it",
+                        tmp.display()
+                    )));
+                }
+                let mut source = File::open(tmp)?;
+                let mut hasher = Sha256::new();
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    check_cancel()?;
+                    let n = source.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    stage_file.write_all(&buf[..n])?;
+                }
+                stage_file.sync_all()?;
+                Ok(hasher.finalize())
+            })();
             drop(stage_file);
             let stage_fail = |err: io::Error| -> io::Error {
                 match remove_staged_file_id(&stage, stage_id) {
@@ -43937,8 +44426,19 @@ fn rename_preserving_mode_inner(
                     Err(_) => fail(err),
                 }
             };
-            if let Err(err) = copied {
-                return Err(stage_fail(err));
+            let digest = match copied {
+                Ok(digest) => digest,
+                Err(err) => return Err(stage_fail(err)),
+            };
+            if (tmp_id.is_some()
+                && stable_file_identity(tmp) != tmp_id)
+                || file_digest(tmp).ok() != Some(digest)
+                || file_digest(&stage).ok() != Some(digest)
+            {
+                return Err(stage_fail(bad(&format!(
+                    "staged file {} changed during the staged install; refusing to install it",
+                    tmp.display()
+                ))));
             }
             // The sibling copy carries the staged file's
             // already-preserved metadata exactly.
@@ -43954,8 +44454,8 @@ fn rename_preserving_mode_inner(
             if let Err(err) = recheck_target(target_state) {
                 return Err(stage_fail(err));
             }
-            match rename_into_place(&stage) {
-                Ok(()) => {
+            match install(&stage, stage_id) {
+                Ok(installed_id) => {
                     if let Err(cleanup_err) = remove_staged_file_id(tmp, tmp_id) {
                         if fs::symlink_metadata(tmp).is_ok() {
                             eprintln!(
@@ -43965,7 +44465,7 @@ fn rename_preserving_mode_inner(
                             );
                         }
                     }
-                    Ok(stage_id.or_else(|| stable_file_identity(target)))
+                    Ok(installed_id)
                 }
                 Err(err) => Err(stage_fail(err)),
             }
@@ -44661,6 +45161,89 @@ fn reset_dacl_inherit(to: &Path) -> io::Result<()> {
             "inherited DACL did not land on {}; refusing to install it",
             to.display()
         )));
+    }
+    Ok(())
+}
+
+/// Set a protected owner-only DACL on an open file, the
+/// same descriptor the staging file is created with, so
+/// a private file created by an ordinary open (a vault
+/// lock) does not keep an inherited DACL that grants
+/// other local users access. Fails closed when the
+/// descriptor cannot be built or applied.
+#[cfg(windows)]
+fn set_owner_only_dacl_handle(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut u8,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *mut u8,
+            present: *mut i32,
+            dacl: *mut *mut u8,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn SetSecurityInfo(
+            handle: isize,
+            object_type: u32,
+            info: u32,
+            owner: *mut u8,
+            group: *mut u8,
+            dacl: *mut u8,
+            sacl: *mut u8,
+        ) -> u32;
+        fn LocalFree(mem: *mut u8) -> *mut u8;
+    }
+    let sddl: Vec<u16> = "D:P(A;;FA;;;OW)"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        let mut descriptor: *mut u8 = std::ptr::null_mut();
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        );
+        if ok == 0 || descriptor.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut present: i32 = 0;
+        let mut dacl: *mut u8 = std::ptr::null_mut();
+        let mut defaulted: i32 = 0;
+        let ok = GetSecurityDescriptorDacl(
+            descriptor,
+            &mut present,
+            &mut dacl,
+            &mut defaulted,
+        );
+        if ok == 0 || present == 0 || dacl.is_null() {
+            let e = io::Error::last_os_error();
+            LocalFree(descriptor);
+            return Err(e);
+        }
+        // SE_FILE_OBJECT = 1; DACL_SECURITY_INFORMATION
+        // (4) with PROTECTED_DACL_SECURITY_INFORMATION
+        // (0x80000000), so inherited entries cannot widen
+        // the owner-only DACL afterwards.
+        let rc = SetSecurityInfo(
+            file.as_raw_handle() as isize,
+            1,
+            4 | 0x8000_0000,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        );
+        LocalFree(descriptor);
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
     }
     Ok(())
 }
@@ -53829,6 +54412,145 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn bundle_export_refuses_win32_alias_names() {
+        let dir = unique_temp_dir("rustrar-bundle-alias").unwrap();
+        let s = Settings::default();
+        let sections = std::collections::BTreeMap::new();
+        // Reserved device names, trailing dot/space
+        // spellings, and alternate-stream spellings name a
+        // different file (or a device) on Windows than the
+        // spelling suggests, including alias spellings of
+        // a live settings file.
+        for name in [
+            "CON",
+            "nul.txt",
+            "COM1",
+            "export.txt.",
+            "export.txt ",
+            "export.txt:stream",
+            "export.txt::$DATA",
+            "CON/export.txt",
+            "C:export.txt",
+        ] {
+            let target = dir.join(name);
+            assert!(
+                save_settings_bundle_to(&s, &target, &sections).is_err(),
+                "{name} was accepted as a bundle export target"
+            );
+            assert!(
+                fs::symlink_metadata(&target).is_err(),
+                "{name} was created by a refused export"
+            );
+        }
+        let ok = dir.join("export.txt");
+        save_settings_bundle_to(&s, &ok, &sections).unwrap();
+        assert!(ok.is_file());
+        // Alias spellings of one location share a key
+        // under Windows name resolution.
+        assert_eq!(
+            win32_alias_key("C:\\dir\\config.txt."),
+            win32_alias_key("C:\\dir\\config.txt")
+        );
+        assert_eq!(
+            win32_alias_key("C:\\dir\\config.txt:stream"),
+            win32_alias_key("C:\\dir\\config.txt")
+        );
+        assert_eq!(
+            win32_alias_key("C:\\dir\\CON.txt"),
+            win32_alias_key("C:\\dir\\con")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dacl_owner_only_verification() {
+        // Owner S-1-5-21-1-2-3-1001 and an ACL builder
+        // for one allow entry naming a given trustee.
+        let owner: Vec<u8> = [
+            1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3,
+            0, 0, 0, 0xe9, 0x03, 0, 0,
+        ]
+        .to_vec();
+        let acl = |kind: u8, flags: u8, sid: &[u8]| -> Vec<u8> {
+            let entry_size = 8 + sid.len();
+            let acl_size = 8 + entry_size;
+            let mut out = vec![2, 0];
+            out.extend_from_slice(&(acl_size as u16).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.push(kind);
+            out.push(flags);
+            out.extend_from_slice(&(entry_size as u16).to_le_bytes());
+            out.extend_from_slice(&0x001f_01ffu32.to_le_bytes());
+            out.extend_from_slice(sid);
+            out
+        };
+        let owner_rights: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
+        // Everyone, S-1-1-0.
+        let everyone: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert!(dacl_is_owner_only(
+            &owner,
+            Some(&acl(0, 0, &owner)),
+            true
+        ));
+        assert!(dacl_is_owner_only(
+            &owner,
+            Some(&acl(0, 0, &owner_rights)),
+            true
+        ));
+        // Unprotected, null, foreign trustee, inherited
+        // entry, and a deny entry all refuse.
+        assert!(!dacl_is_owner_only(
+            &owner,
+            Some(&acl(0, 0, &owner)),
+            false
+        ));
+        assert!(!dacl_is_owner_only(&owner, None, true));
+        assert!(!dacl_is_owner_only(
+            &owner,
+            Some(&acl(0, 0, &everyone)),
+            true
+        ));
+        assert!(!dacl_is_owner_only(
+            &owner,
+            Some(&acl(0, 0x10, &owner)),
+            true
+        ));
+        assert!(!dacl_is_owner_only(
+            &owner,
+            Some(&acl(1, 0, &owner)),
+            true
+        ));
+        assert!(!dacl_is_owner_only(&owner, Some(&[]), true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_private_installs_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("rustrar-private-write").unwrap();
+        let target = dir.join("secret.bin");
+        // A brand-new file is owner-only, and replacing a
+        // world-readable predecessor does not preserve its
+        // mode.
+        atomic_write_private(&target, b"one").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"one");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+            .unwrap();
+        atomic_write_private(&target, b"two").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"two");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn rename_replacing_symlink_uses_default_mode() {
@@ -53847,9 +54569,16 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
         let tmp2 = dir.join("stage2.tmp");
         fs::write(&tmp2, b"data2").unwrap();
+        let staged_id = stable_file_identity(&tmp2);
         rename_preserving_mode(&tmp2, &target).unwrap();
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
+        // The staged file itself lands at the target (an
+        // atomic exchange where available), and the
+        // replaced file does not linger at the staging
+        // name.
+        assert_eq!(stable_file_identity(&target), staged_id);
+        assert!(fs::symlink_metadata(&tmp2).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

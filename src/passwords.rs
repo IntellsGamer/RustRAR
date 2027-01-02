@@ -281,6 +281,11 @@ fn vault_lock() -> io::Result<VaultLock> {
     if reparse || !opened.is_file() {
         return Err(bad("password vault lock path is not a regular file"));
     }
+    // The lock file is created by an ordinary open, so it
+    // would keep an inherited DACL/mode from a shared
+    // folder and let other local users hold or remove it;
+    // restrict the opened file to its owner.
+    crate::restrict_private_handle(&file, &lock_path)?;
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -593,19 +598,13 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    crate::atomic_write(&path, &raw)?;
     // The vault is encrypted, but its ciphertext is still
-    // an offline verifier: a mode preserved from a
-    // world-readable predecessor must not keep it readable
-    // by every local user.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            &path,
-            fs::Permissions::from_mode(0o600),
-        )?;
-    }
+    // an offline verifier: it is installed owner-only
+    // from creation (0600, or a protected owner-only DACL
+    // on Windows) and verified as such, never inheriting
+    // a shared folder's ACL and never keeping a
+    // world-readable predecessor's mode or DACL.
+    crate::atomic_write_private(&path, &raw)?;
     Ok(())
 }
 
