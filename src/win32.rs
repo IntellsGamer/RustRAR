@@ -1649,7 +1649,7 @@ fn log_line(text: &str) {
                     (&f).take(budget as u64 + 1)
                         .read_to_end(&mut raw)?;
                     Ok(crate::decode_config_text(&raw))
-                },
+                }
             )();
             if let Ok(current) = tail_text {
                 let tail =
