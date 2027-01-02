@@ -1938,8 +1938,21 @@ fn decoded_secret_text(text: &str) -> String {
 }
 
 fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
+    // Judge both spellings: decoding reads encoded forms
+    // back, but it also rewrites plain text that merely
+    // looks encoded (a Windows path's `\t` is a folder
+    // name, not a tab escape), and the rewrite must not
+    // hide a switch the plain spelling carries.
     let decoded = decoded_secret_text(text);
-    let text = decoded.as_str();
+    if secret_form_carries_secret(&decoded, strict_switches) {
+        return true;
+    }
+    let folded = fold_secret_spelling(text);
+    folded != decoded
+        && secret_form_carries_secret(&folded, strict_switches)
+}
+
+fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
     if strict_switches {
         let tokens: Vec<String> = text
             .split(|c: char| {
@@ -6108,17 +6121,25 @@ pub fn charge_kdf_operation(work: u64) -> bool {
     if KDF_OPERATION_DEPTH.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         return true;
     }
-    KDF_OPERATION_WORK
-        .fetch_update(
+    let mut total =
+        KDF_OPERATION_WORK.load(std::sync::atomic::Ordering::SeqCst);
+    loop {
+        let Some(next) = total
+            .checked_add(work)
+            .filter(|next| *next <= KDF_OPERATION_LIMIT)
+        else {
+            return false;
+        };
+        match KDF_OPERATION_WORK.compare_exchange_weak(
+            total,
+            next,
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
-            |total| {
-                total
-                    .checked_add(work)
-                    .filter(|next| *next <= KDF_OPERATION_LIMIT)
-            },
-        )
-        .is_ok()
+        ) {
+            Ok(_) => return true,
+            Err(current) => total = current,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -57436,7 +57457,7 @@ mod tests {
 
     #[test]
     fn volume_uptodate_resize_all_variants() {
-        // Batch of the stale-tail class: every format and
+        // The stale-tail class: every format and
         // entry point must apply an explicit -v resize (and a
         // smaller same-mtime entry) instead of rc0 up-to-date
         // leaving .001-.011 behind.
@@ -58778,7 +58799,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_gap_batch_salvage_convert_and_secrets() {
+    fn salvage_convert_and_secret_forms_refuse() {
         // Ambient/config secret forms: Basic credentials and
         // common credential key names refuse, plain settings
         // and flags about credentials stay carryable.
@@ -61722,7 +61743,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_variants_concat_shortcut_ini_af() {
+    fn concat_shortcut_ini_af_variants_refuse() {
         // Shortcut grammar is strict: a word dest, a seventh
         // field, an unterminated quote and a quote inside a
         // plain field all refuse instead of shifting fields.

@@ -278,7 +278,7 @@ same right-click cascade, same CLI switches your scripts use — except:
 | **Familiar UI** | Same menus, toolbar, dialogs, mnemonics and accelerators — native Win32, light + dark |
 | **Explorer integration** | Cascaded right-click submenu: Open, Add to archive / RAR, compress-and-email, Extract files… / here / each / to folder (Test, Convert and Add to ZIP are opt-in in Settings) |
 | **Compression** | Store → Best, solid archives, `-md` dictionary 64k–64g (declared window 128 KiB–64 GiB; benchmarked to 64 MiB), multithreaded create and extract (`-mt`), profiles |
-| **Parallel extraction** | Non-solid archives extract across cores (8 by default, memory-capped by dictionary); solid stays sequential, as it must |
+| **Parallel extraction** | Non-solid archives extract across cores by default (CPU cores, up to 8, memory-capped by dictionary; `-mt1` for sequential); solid stays sequential, as it must |
 | **Volumes** | Native multi-volume RAR (`part1.rar`, `part2.rar`, …) plus `.rev` recovery volumes |
 | **Recovery** | Recovery record, repair, authenticity verification |
 | **Encryption** | Password-protected archives (ZIP AES-256, 7z AES-256, RAR AES), encrypted password manager |
@@ -296,8 +296,34 @@ rustrar x archive.rar               extract with paths
 rustrar a -s -m5 -mt4 solid.rar dir solid, best, 4 threads
 ```
 
-Exit codes follow the classic convention (`0` success, `6` missing archive,
-`7` unknown command, …), so existing scripts keep working.
+Exit codes follow the classic convention, so existing scripts keep
+working:
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Finished with warnings (non-fatal) |
+| `2` | Fatal error |
+| `3` | Checksum error (CRC or hash mismatch) |
+| `4` | Archive is locked |
+| `5` | Write error |
+| `6` | Cannot open the archive (including missing) |
+| `7` | Usage error (unknown command or switch, bad value) |
+| `8` | Out of memory |
+| `9` | Cannot create the file or archive |
+| `10` | No matching files or entries |
+| `11` | Wrong or missing password |
+| `12` | Read error |
+| `13` | Bad or damaged archive |
+| `14` | Delete error |
+| `15` | A user limit was exceeded |
+| `255` | Stopped by the user |
+
+Environment variables for an operation use the `RUSTAR_` prefix
+(for example `RUSTAR_CONFIG`, `RUSTAR_VAULT`,
+`RUSTAR_MASTER_PASSWORD`, `RUSTAR_MAX_TOTAL_BYTES`); the
+front-end theme choice uses `RUSTRAR_THEME`. The two spellings
+are deliberate and are not interchangeable.
 
 ## Join us ⭐
 

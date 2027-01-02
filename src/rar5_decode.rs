@@ -46,7 +46,7 @@ mod lz_tests {
         dir
     }
 
-    // ---- Batch 2: LZ decompression ----
+    // ---- LZ decompression ----
 
     fn compressible(n: usize) -> Vec<u8> {
         let words: &[&[u8]] = &[
@@ -5160,7 +5160,7 @@ mod vol_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---- Batch 7: BLAKE2sp, redirection, SFX ----
+    // ---- BLAKE2sp, redirection, SFX ----
 
     fn extra_record(rec_type: u64, fields: &[u8]) -> Vec<u8> {
         let mut record = Vec::new();

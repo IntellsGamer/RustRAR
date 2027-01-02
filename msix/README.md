@@ -33,10 +33,14 @@ With a signing certificate, the packaging steps are:
    certificate subject (currently the placeholder `CN=RustRAR`).
 2. Keep `Identity Version` in step with the release version
    (CI checks this).
-3. In CI, sign the packed package:
-   `signtool sign /fd SHA256 /a /f cert.pfx /p <password> RustRAR.msix`
-   (or the Trusted Signing action), with the certificate held as
-   a CI secret, never in the repo.
+3. In CI, sign the packed package with the certificate
+   imported into the runner's certificate store, selected
+   by thumbprint (from a CI secret or variable), never by
+   a password on the command line, where other processes
+   could read it:
+   `signtool sign /fd SHA256 /sha1 $env:SIGNING_CERT_THUMBPRINT RustRAR.msix`
+   (or the Trusted Signing action). The certificate itself
+   is held as a CI secret, never in the repo.
 4. Ship `RustRAR.msix` beside the installer; the installer (or a
    first-run step) registers it against the install folder:
    `Add-AppxPackage -Path RustRAR.msix -ExternalLocation "$INSTDIR"`.
@@ -49,7 +53,9 @@ With a signing certificate, the packaging steps are:
 New-Item -ItemType Directory -Force msix\Assets | Out-Null
 Copy-Item assets\rustrar-logo.png msix\Assets\logo.png
 makeappx pack /d msix /p RustRAR.msix /nv /o
-signtool sign /fd SHA256 /a /f cert.pfx /p <password> RustRAR.msix
+# Certificate imported into your certificate store first,
+# selected by thumbprint; no password on the command line.
+signtool sign /fd SHA256 /sha1 $env:SIGNING_CERT_THUMBPRINT RustRAR.msix
 Add-AppxPackage -Path RustRAR.msix -ExternalLocation "$env:ProgramFiles\RustRAR"
 ```
 

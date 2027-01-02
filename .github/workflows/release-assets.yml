@@ -61,29 +61,20 @@ jobs:
           if [ "$dots" -ne 2 ]; then
             echo "tag is not a release version: $TAG" >&2; exit 1
           fi
+          # The release must already exist: fail here with
+          # a clear message instead of after the artifact
+          # download, deep in the upload step.
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --json tagName --jq '.tagName' >/dev/null 2>&1; then
+            echo "release $TAG does not exist; create the release first, then re-run" >&2
+            exit 1
+          fi
           sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
             --jq 'select(.name == "build" and .path == ".github/workflows/build.yml" and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success") | .head_sha')
           if [ -z "$sha" ]; then
             echo "source run is not a successful build run" >&2; exit 1
           fi
           echo "source run commit: $sha"
-          # Bind the tag to the built commit. A lightweight
-          # tag names the commit directly; an annotated tag
-          # names a tag object that must be dereferenced.
-          tag_type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
-            --jq '.object.type')
-          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
-            --jq '.object.sha')
-          if [ "$tag_type" = "tag" ]; then
-            tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" \
-              --jq '.object.sha')
-          elif [ "$tag_type" != "commit" ]; then
-            echo "tag $TAG does not name a commit" >&2; exit 1
-          fi
-          if [ -z "$tag_sha" ] || [ "$tag_sha" != "$sha" ]; then
-            echo "tag $TAG points at $tag_sha, not the built commit $sha" >&2
-            exit 1
-          fi
           cargo_toml=$(gh api -H "Accept: application/vnd.github.raw" \
             "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$sha")
           # The package version, from the [package] section
@@ -159,6 +150,13 @@ jobs:
             echo "artifact is expired or from another commit: $state" >&2
             exit 1
           fi
+      # The verified commit itself, for the Source asset:
+      # it is archived from this checkout below, so the
+      # published source is the tagged tree, not whatever
+      # a branch happens to point at when the job runs.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.verify.outputs.sha }}
       # Only the build workflow's own artifact: downloading
       # every artifact in the run would let another job's
       # output compete for the asset names checked below.
@@ -212,22 +210,69 @@ jobs:
             || [ "$pe_sig" != "50450000" ]; then
             echo "setup asset has no PE header" >&2; exit 1
           fi
+          # The COFF machine field right after the PE
+          # signature must be x86-64 (0x8664, little-endian
+          # bytes 64 86): a 32-bit or foreign-architecture
+          # installer under this name would not be the
+          # shipped build.
+          pe_machine=$(dd if="$setup" bs=1 skip=$((pe_off + 4)) count=2 2>/dev/null \
+            | od -An -tx1 | tr -d ' \n')
+          if [ "$pe_machine" != "6486" ]; then
+            echo "setup asset is not an x86-64 PE executable" >&2; exit 1
+          fi
           zip_magic=$(head -c 4 "$portable" | od -An -tx1 | tr -d ' \n')
           case "$zip_magic" in
             504b0304|504b0506) ;;
             *) echo "portable asset is not a ZIP archive" >&2; exit 1 ;;
           esac
+          # The Source asset is the verified commit's tree,
+          # archived here so it always matches the tag and
+          # the binaries: the checkout above is that exact
+          # commit, and git archive carries tracked files
+          # only, never build output or repository state.
+          git archive --format=zip -o "RustRAR-$ver-Source.zip" "$SHA"
+          test -s "RustRAR-$ver-Source.zip"
           # The assets' contents are bound to the version
           # too, not only their container shapes: the
           # Portable carries exactly the shipped file set
-          # with this version's README, and the Setup
-          # carries this version in its version resource.
-          # An older build's assets renamed to a newer
-          # version fail here even if every outer check
-          # passed.
-          VER="$ver" SETUP="$setup" PORTABLE="$portable" python3 - <<'PY'
-          import os, sys, zipfile
+          # with this version's README, the Source carries
+          # this version's manifest and README, and the
+          # Setup carries this version in its version
+          # resource. An older build's assets renamed to a
+          # newer version fail here even if every outer
+          # check passed. Both ZIPs must also end with a
+          # well-formed end-of-central-directory record
+          # whose bounds account for the whole file: a
+          # truncated or appended-to archive is not the
+          # asset its name claims.
+          VER="$ver" SETUP="$setup" PORTABLE="$portable" \
+            SOURCE="RustRAR-$ver-Source.zip" python3 - <<'PY'
+          import os, struct, sys, zipfile
           ver = os.environ["VER"]
+
+          def check_eocd(path):
+              data = open(path, "rb").read()
+              if len(data) < 22:
+                  sys.exit(f"{path} is too short to be a ZIP archive")
+              tail = data[-min(len(data), 22 + 65535):]
+              pos = tail.rfind(b"PK\x05\x06")
+              if pos < 0 or pos + 22 > len(tail):
+                  sys.exit(f"{path} has no end-of-central-directory record")
+              eocd = len(data) - len(tail) + pos
+              (_sig, disk, cd_disk, here, total, cd_size,
+               cd_off, comment) = struct.unpack_from("<IHHHHIIH", data, eocd)
+              if eocd + 22 + comment != len(data):
+                  sys.exit(f"{path} has bytes past its end record")
+              if disk or cd_disk or here != total:
+                  sys.exit(f"{path} is a multi-disk ZIP archive")
+              if cd_off + cd_size != eocd:
+                  sys.exit(f"{path} central directory bounds do not meet its end record")
+              with zipfile.ZipFile(path) as z:
+                  if len(z.namelist()) != total:
+                      sys.exit(f"{path} entry count does not match its end record")
+
+          check_eocd(os.environ["PORTABLE"])
+          check_eocd(os.environ["SOURCE"])
           expected = {
               "rustrar.exe", "rustrar-sfx.exe", "RustRARExt.dll",
               "RustRARExt32.dll", "README.md", "LICENSE",
@@ -243,6 +288,20 @@ jobs:
               exe = z.read("rustrar.exe")
               if exe[:2] != b"MZ":
                   sys.exit("portable rustrar.exe is not a PE executable")
+          with zipfile.ZipFile(os.environ["SOURCE"]) as z:
+              names = z.namelist()
+              for needed in ("Cargo.toml", "README.md", "LICENSE", "src/main.rs"):
+                  if needed not in names:
+                      sys.exit(f"source archive is missing {needed}")
+              if any(n.startswith((".git/", "target/")) or "/target/" in n
+                     for n in names):
+                  sys.exit("source archive carries repository or build state")
+              manifest = z.read("Cargo.toml").decode("utf-8", "replace")
+              if f'version = "{ver}"' not in manifest:
+                  sys.exit("source manifest is not this version")
+              readme = z.read("README.md").decode("utf-8", "replace")
+              if f"Version {ver}." not in readme:
+                  sys.exit("source README is not this version")
           setup = open(os.environ["SETUP"], "rb").read()
           if f"{ver}.0".encode("utf-16-le") not in setup:
               sys.exit("setup version resource is not this version")
@@ -251,8 +310,11 @@ jobs:
           cp "$portable" "RustRAR-$ver-Portable.zip"
           # Re-running must not silently replace published
           # assets with different bytes: an existing asset
-          # of the same name may only be overwritten by
-          # identical content, proven by digest.
+          # of the same name is kept only when its digest
+          # proves it is already identical, and then it is
+          # skipped rather than overwritten. Nothing here
+          # clobbers: the check and the upload cannot race
+          # a replacement into the release.
           # The release the upload targets must be the
           # release for this tag, judged by its own tag
           # name rather than the lookup that found it.
@@ -262,7 +324,9 @@ jobs:
             echo "release tag is $release_tag, not $TAG" >&2
             exit 1
           fi
-          for asset in "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip"; do
+          upload=()
+          for asset in "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip" \
+              "RustRAR-$ver-Source.zip"; do
             existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
               --json assets \
               --jq ".assets[] | select(.name == \"$asset\") | .name + \" \" + (.digest // \"\")")
@@ -276,6 +340,9 @@ jobs:
                 echo "release already carries a different $asset; refusing to replace it" >&2
                 exit 1
               fi
+              echo "$asset already published with identical digest; skipping"
+            else
+              upload+=("$asset")
             fi
           done
           # The tag binding is re-proven at the moment of
@@ -299,4 +366,8 @@ jobs:
             echo "tag $TAG moved to $tag_sha during upload; refusing" >&2
             exit 1
           fi
-          gh release upload "$TAG" "RustRAR-$ver-Setup.exe" "RustRAR-$ver-Portable.zip" --clobber --repo "$GITHUB_REPOSITORY"
+          if [ "${#upload[@]}" -eq 0 ]; then
+            echo "all assets already published with identical digests"
+          else
+            gh release upload "$TAG" "${upload[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
