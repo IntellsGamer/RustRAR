@@ -903,31 +903,93 @@ pub fn sniff(path: &Path, head: &[u8]) -> Option<Kind> {
     }
 }
 
-fn is_udf(path: &Path) -> bool {
-    let mut f = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
+/// Volume recognition descriptors in the sector 16 area:
+/// the identifiers present, in sector order. The sequence
+/// area is scanned whole rather than stopping at the
+/// first descriptor that does not fit one expected order:
+/// a hybrid image interleaves ISO 9660 descriptors with
+/// the UDF recognition sequence, and the sequence may sit
+/// behind a longer ISO descriptor run or a terminator.
+/// Stopping early would miss the UDF tree of such an
+/// image and let a whole-image operation drop it.
+fn recognition_ids(path: &Path) -> Vec<[u8; 5]> {
+    let mut ids = Vec::new();
+    let Ok(mut f) = File::open(path) else {
+        return ids;
     };
-    // The volume recognition sequence is BEA01, then an
-    // NSR descriptor, then TEA01. An NSR identifier alone,
-    // or one at a forged descriptor version, is not a UDF
-    // image: accepting it would route an ISO (or a crafted
-    // file) to the UDF reader and hide its real tree.
-    let mut begun = false;
-    for sector in 16..24u64 {
+    for sector in 16..64u64 {
         let mut buf = [0u8; 7];
         if read_at(&mut f, sector * 2048, &mut buf).is_err() {
-            return false;
+            break;
         }
         if buf[6] != 1 {
-            return false;
+            continue;
         }
-        match &buf[1..6] {
-            b"BEA01" => begun = true,
-            b"NSR02" | b"NSR03" => return begun,
-            b"BOOT2" | b"CD001" | b"CDW02" => {}
-            b"TEA01" => return false,
-            _ => return false,
+        if matches!(
+            &buf[1..6],
+            b"BEA01" | b"NSR02" | b"NSR03" | b"TEA01" | b"BOOT2" | b"CD001"
+                | b"CDW02"
+        ) {
+            ids.push(buf[1..6].try_into().unwrap());
+        }
+    }
+    ids
+}
+
+fn is_udf(path: &Path) -> bool {
+    // A UDF recognition sequence: BEA01 opens it, an NSR
+    // descriptor names the format, TEA01 closes it. The
+    // three must appear in that order somewhere in the
+    // recognition area; other descriptors (ISO 9660,
+    // boot) may interleave. An NSR identifier alone, or
+    // one at a forged descriptor version, is not a UDF
+    // image: accepting it would route an ISO (or a
+    // crafted file) to the UDF reader and hide its tree.
+    let ids = recognition_ids(path);
+    let mut stage = 0;
+    for id in &ids {
+        match (stage, id) {
+            (0, b"BEA01") => stage = 1,
+            (1, b"NSR02") | (1, b"NSR03") => stage = 2,
+            (2, b"TEA01") => return true,
+            _ => {}
+        }
+    }
+    // A sequence whose closing descriptor was truncated
+    // or overwritten still began as UDF; the parser
+    // judges the rest of the image.
+    stage == 2
+}
+
+/// True when any UDF recognition claim is present, even
+/// a partial one: an NSR descriptor without its BEA01
+/// opener, a BEA01/TEA01 pair with the NSR descriptor
+/// damaged, or an anchor volume descriptor pointer at
+/// sector 256. Used to detect an alternate tree, where
+/// a partial claim must count: rebuilding over the
+/// image would drop whatever tree the claim describes.
+fn udf_claim(path: &Path) -> bool {
+    let ids = recognition_ids(path);
+    if ids
+        .iter()
+        .any(|id| matches!(id, b"NSR02" | b"NSR03"))
+    {
+        return true;
+    }
+    if ids.iter().any(|id| id == b"BEA01")
+        && ids.iter().any(|id| id == b"TEA01")
+    {
+        return true;
+    }
+    // Anchor volume descriptor pointer: tag 2 with a
+    // valid tag checksum at sector 256.
+    if let Ok(mut f) = File::open(path) {
+        let mut desc = vec![0u8; 2048];
+        if read_at(&mut f, 256 * 2048, &mut desc).is_ok()
+            && udf_tag(&desc) == 2
+            && udf_tag_checksum_ok(&desc)
+        {
+            return true;
         }
     }
     false
@@ -1056,7 +1118,7 @@ pub fn archive_end(path: &Path, kind: Kind) -> Option<u64> {
             (one.declared_size >= 36).then_some(one.declared_size)
         }
         Kind::Arj => arj_parse_one(path).ok().map(|one| one.end),
-        Kind::Lzh => lzh_parse_with_end(path).ok().map(|(_, end)| end),
+        Kind::Lzh => lzh_parse_with_end(path).ok().map(|(_, end, _)| end),
         Kind::Uue => uue_parse_with_end(path).ok().map(|(_, end, _)| end),
         Kind::Z => None,
         Kind::Iso => iso_archive_end(path),
@@ -1082,13 +1144,17 @@ pub fn plain_archive(path: &Path, kind: Kind) -> bool {
     match kind {
         Kind::Cab => {
             parse(path, kind).is_ok()
-                && cab_parse_one(path)
-                    .is_ok_and(|one| one.prev.is_none() && one.next.is_none())
+                && cab_parse_one(path).is_ok_and(|one| {
+                    one.prev.is_none()
+                        && one.next.is_none()
+                        && cab_tiles(path, &one)
+                })
         }
         Kind::Arj => {
             parse(path, kind).is_ok()
                 && arj_parse_one(path).is_ok_and(|one| {
                     one.offset == 0
+                        && one.end_marker
                         && !one.main_volume
                         && one
                             .entries
@@ -1096,7 +1162,10 @@ pub fn plain_archive(path: &Path, kind: Kind) -> bool {
                             .all(|(_, flags)| flags & 0x0c == 0)
                 })
         }
-        Kind::Lzh => lzh_parse(path).is_ok(),
+        Kind::Lzh => {
+            lzh_parse_with_end(path)
+                .is_ok_and(|(_, end, tiled)| tiled && end == file_len)
+        }
         Kind::Uue => uue_parse_with_end(path)
             .is_ok_and(|(_, end, tiled)| tiled && end == file_len),
         Kind::Z => false,
@@ -1104,6 +1173,85 @@ pub fn plain_archive(path: &Path, kind: Kind) -> bool {
             parse(path, kind).is_ok() && alternate_tree(path, kind).is_none()
         }
     }
+}
+
+/// True when a cabinet's structures tile the file with
+/// no unaccounted range: header fields in their only
+/// legal form, the file table immediately after the
+/// folder table, folder data immediately after the file
+/// table, folders and their data blocks back to back,
+/// ending exactly at the declared cabinet size, and
+/// every entry inside its folder's uncompressed span.
+/// A gap between structures is bytes no entry accounts
+/// for; a rebuild would drop them, so such a cabinet
+/// is not plain however cleanly it lists.
+fn cab_tiles(path: &Path, one: &CabOne) -> bool {
+    if !one.header_form_ok
+        || one.coff_files != one.header_end
+        || one.declared_size < one.file_table_end
+    {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut pos = one.file_table_end;
+    let mut total_blocks: u64 = 0;
+    let mut folder_spans: Vec<u64> = Vec::new();
+    for folder in &one.folders {
+        if folder.data_offset != pos {
+            return false;
+        }
+        // Compression type and its window field in a
+        // form the decoder accepts.
+        let window = ((folder.compression >> 8) & 0x1f) as u32;
+        let form_ok = match folder.compression & 0x000f {
+            0 | 1 => folder.compression >> 4 == 0,
+            2 => (10..=21).contains(&window),
+            3 => (15..=21).contains(&window),
+            _ => false,
+        };
+        if !form_ok {
+            return false;
+        }
+        total_blocks += folder.blocks as u64;
+        if total_blocks > 1_000_000 {
+            return false;
+        }
+        let mut span: u64 = 0;
+        for _ in 0..folder.blocks {
+            let mut dh = [0u8; 8];
+            if read_at(&mut file, pos, &mut dh).is_err() {
+                return false;
+            }
+            let cb_data = u16le(&dh[4..6]) as u64;
+            let cb_uncomp = u16le(&dh[6..8]) as u64;
+            if cb_uncomp > 32768 {
+                return false;
+            }
+            span += cb_uncomp;
+            pos += 8 + one.data_reserve as u64 + cb_data;
+            if pos > one.declared_size {
+                return false;
+            }
+        }
+        folder_spans.push(span);
+    }
+    if pos != one.declared_size {
+        return false;
+    }
+    one.entries.iter().all(|entry| {
+        !entry.info.name.is_empty()
+            && match entry.i_folder {
+                0xFFFD | 0xFFFE | 0xFFFF => false,
+                i => folder_spans
+                    .get(i as usize)
+                    .is_some_and(|span| {
+                        entry.offset.checked_add(entry.info.size)
+                            .is_some_and(|end| end <= *span)
+                    }),
+            }
+    })
 }
 
 /// ISO volume space: the primary (or Joliet) descriptor
@@ -1334,6 +1482,39 @@ pub fn z_stream_decodes(path: &Path, start: u64, end: u64) -> bool {
     }
 }
 
+/// Output a .Z candidate produces before it fails or
+/// the range ends, capped. A small stream (a few bytes
+/// of output) followed by other data fails the run
+/// threshold above; at a position where no literal
+/// excuse applies, any output at all is the claim.
+pub fn z_stream_partial(path: &Path, start: u64, end: u64) -> u64 {
+    if end <= start + 3 {
+        return 0;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return 0;
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return 0;
+    }
+    let Ok(mut decoder) = ZDecoder::new(file.take(end - start)) else {
+        return 0;
+    };
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) | Err(_) => return total,
+            Ok(n) => {
+                total += n as u64;
+                if total > 64 * 1024 * 1024 {
+                    return total;
+                }
+            }
+        }
+    }
+}
+
 /// Name of an alternate directory tree an image carries
 /// beside the tree the reader lists, when one is present.
 /// Listing uses one tree only: a hybrid ISO/UDF image lists
@@ -1344,7 +1525,7 @@ pub fn z_stream_decodes(path: &Path, start: u64, end: u64) -> bool {
 pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Iso => {
-            if is_udf(path) {
+            if udf_claim(path) {
                 return Some("UDF");
             }
             let mut file = File::open(path).ok()?;
@@ -1355,7 +1536,13 @@ pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
             // tree in another character set (not only a
             // Joliet one), a boot record, or a partition
             // descriptor, exactly as a Joliet tree omits
-            // the primary.
+            // the primary. The scan covers the whole
+            // descriptor area: a second descriptor run
+            // behind the terminator, or behind a sector
+            // that is not a CD001 descriptor, is still a
+            // tree the listing does not show. A duplicate
+            // primary or Joliet descriptor is a second
+            // tree of the same kind.
             let mut other: Option<&'static str> = None;
             for sector in 16..64u64 {
                 let mut desc = [0u8; 2048];
@@ -1363,24 +1550,32 @@ pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
                     break;
                 }
                 if &desc[1..6] != b"CD001" || desc[6] != 1 {
-                    break;
+                    continue;
                 }
                 match desc[0] {
                     0 => other = other.or(Some("boot")),
-                    1 => primary = true,
+                    1 => {
+                        if primary {
+                            other = other.or(Some("second primary"));
+                        }
+                        primary = true;
+                    }
                     2 => {
                         let esc = &desc[88..120];
                         if esc
                             .windows(3)
                             .any(|w| w == b"%/@" || w == b"%/C" || w == b"%/E")
                         {
+                            if joliet {
+                                other = other.or(Some("second Joliet"));
+                            }
                             joliet = true;
                         } else {
                             other = other.or(Some("supplementary"));
                         }
                     }
                     3 => other = other.or(Some("partition")),
-                    255 => break,
+                    255 => {}
                     _ => other = other.or(Some("volume descriptor")),
                 }
             }
@@ -1391,14 +1586,81 @@ pub fn alternate_tree(path: &Path, kind: Kind) -> Option<&'static str> {
             }
         }
         Kind::Udf => {
-            if is_iso(path) {
-                Some("ISO 9660")
-            } else {
-                None
+            // An ISO 9660 descriptor anywhere in the
+            // recognition area, not only at sector 16,
+            // is a tree beside the UDF one. A second
+            // file set or a duplicate partition or
+            // logical volume descriptor in the volume
+            // descriptor sequence likewise describes
+            // content the single listed tree omits.
+            if recognition_ids(path)
+                .iter()
+                .any(|id| id == b"CD001")
+            {
+                return Some("ISO 9660");
             }
+            udf_alternate_sequence(path)
         }
         _ => None,
     }
+}
+
+/// Alternate content in a UDF volume descriptor
+/// sequence: a duplicate partition number or logical
+/// volume descriptor in the main sequence, or a reserve
+/// sequence describing different partitions or a
+/// different logical volume than the main sequence.
+/// The reader lists the tree the main sequence
+/// describes; the rest is content a rebuild omits.
+fn udf_alternate_sequence(path: &Path) -> Option<&'static str> {
+    let mut file = File::open(path).ok()?;
+    let mut anchor = vec![0u8; 2048];
+    read_at(&mut file, 256 * 2048, &mut anchor).ok()?;
+    if udf_tag(&anchor) != 2 || !udf_tag_checksum_ok(&anchor) {
+        return None;
+    }
+    // (tag, identity bytes) for partition and logical
+    // volume descriptors in one sequence.
+    let sequence = |file: &mut File, len: u32, loc: u32| -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        if len == 0 || loc == 0 {
+            return out;
+        }
+        for i in 0..(len as u64).div_ceil(2048).min(1024) {
+            let mut desc = vec![0u8; 2048];
+            if read_at(file, (loc as u64 + i) * 2048, &mut desc).is_err() {
+                break;
+            }
+            match udf_tag(&desc) {
+                5 => out.push((5, desc[22..24].to_vec())),
+                6 => out.push((6, desc[84..212].to_vec())),
+                8 => break,
+                _ => {}
+            }
+        }
+        out
+    };
+    let main = sequence(
+        &mut file,
+        u32le(&anchor[16..20]),
+        u32le(&anchor[20..24]),
+    );
+    let mut seen: Vec<&(u16, Vec<u8>)> = Vec::new();
+    for item in &main {
+        if seen.contains(&item) || (item.0 == 6 && seen.iter().any(|s| s.0 == 6)) {
+            return Some("second volume descriptor sequence");
+        }
+        seen.push(item);
+    }
+    let reserve = sequence(
+        &mut file,
+        u32le(&anchor[24..28]),
+        u32le(&anchor[28..32]),
+    );
+    if !reserve.is_empty() && reserve != main {
+        return Some("reserve volume descriptor sequence");
+    }
+    None
 }
 
 // ---- dispatch ----
@@ -1793,6 +2055,15 @@ struct CabOne {
     /// Declared cabinet size (cbCabinet): the archive end
     /// inside this file, whatever follows it.
     declared_size: u64,
+    /// Offset of the file table and the end of the
+    /// header/folder-table area it must tile against,
+    /// the end of the file table, and whether the
+    /// fixed header fields are in their legal form
+    /// (reserved fields zero, version 1.3, known flags).
+    coff_files: u64,
+    header_end: u64,
+    file_table_end: u64,
+    header_form_ok: bool,
 }
 
 fn cab_checksum(data: &[u8], mut seed: u32) -> u32 {
@@ -1905,6 +2176,15 @@ fn cab_parse_one(path: &Path) -> io::Result<CabOne> {
         entries.push(CabRawEntry { info, i_folder, offset: folder_offset });
     }
     let _ = file_len;
+    // Fixed header form: reserved fields zero, version
+    // minor 3 / major 1, and only the three defined
+    // flag bits (prev, next, reserve present).
+    let header_form_ok = header[4..8] == [0; 4]
+        && header[12..16] == [0; 4]
+        && header[20..24] == [0; 4]
+        && header[24] == 3
+        && header[25] == 1
+        && flags & !0x0007 == 0;
     Ok(CabOne {
         path: path.to_path_buf(),
         folders,
@@ -1913,6 +2193,10 @@ fn cab_parse_one(path: &Path) -> io::Result<CabOne> {
         prev,
         next,
         declared_size: u32le(&header[8..12]) as u64,
+        coff_files,
+        header_end: pos,
+        file_table_end: fpos,
+        header_form_ok,
     })
 }
 
@@ -2832,6 +3116,10 @@ struct ArjOne {
     /// the file end when the marker is missing.
     offset: u64,
     end: u64,
+    /// True when the end marker was present; a walk
+    /// that merely ran out of file is truncated, not
+    /// a complete archive.
+    end_marker: bool,
 }
 
 fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
@@ -2844,6 +3132,7 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
     let mut first = true;
     let mut main_volume = false;
     let mut end = file_len;
+    let mut end_marker = false;
     loop {
         let mut magic = [0u8; 4];
         if read_at(&mut file, pos, &mut magic).is_err() {
@@ -2859,6 +3148,7 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
         let basic_size = u16le(&magic[2..4]) as usize;
         if basic_size == 0 {
             end = pos + 4;
+            end_marker = true;
             break; // end marker
         }
         if basic_size < 30 || pos + 4 + basic_size as u64 + 4 > file_len {
@@ -2872,7 +3162,11 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
             return Err(corrupt(Kind::Arj, "header CRC mismatch"));
         }
         let mut data_pos = pos + 4 + basic_size as u64 + 4;
-        // Extended headers: size, data, CRC; zero size ends.
+        // Extended headers: size, data, CRC; zero size
+        // ends. Each extended header carries its own
+        // CRC; skipping it unchecked would let damaged
+        // or forged extension bytes pass as structure.
+        let mut ext_count = 0u32;
         loop {
             let mut ext = [0u8; 2];
             read_at(&mut file, data_pos, &mut ext)
@@ -2882,10 +3176,18 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
             if ext_size == 0 {
                 break;
             }
-            data_pos += ext_size + 4;
-            if data_pos > file_len {
+            ext_count += 1;
+            if ext_count > 4096 || data_pos + ext_size + 4 > file_len {
                 return Err(corrupt(Kind::Arj, "extended header past end of file"));
             }
+            let mut ext_data = vec![0u8; ext_size as usize];
+            read_at(&mut file, data_pos, &mut ext_data)?;
+            let mut ext_crc = [0u8; 4];
+            read_at(&mut file, data_pos + ext_size, &mut ext_crc)?;
+            if crc32(&ext_data) != u32le(&ext_crc) {
+                return Err(corrupt(Kind::Arj, "extended header CRC mismatch"));
+            }
+            data_pos += ext_size + 4;
         }
         let first_hdr_size = basic[0] as usize;
         let host_os = basic[3];
@@ -2897,18 +3199,42 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
         let orig_size = u32le(&basic[16..20]) as u64;
         let file_crc = u32le(&basic[20..24]);
         let access_mode = u16le(&basic[26..28]);
-        if first {
-            first = false; // main header: archive name/comment only
+        // The main header is the first header only when
+        // its type says so (2). An archive whose first
+        // header is a file entry (a later volume part,
+        // or a main header that was never written) lists
+        // that entry like any other; assuming the first
+        // header is always the main header silently
+        // omitted it from every listing and conversion.
+        let is_main = first && file_type == 2;
+        first = false;
+        if file_type > 5 {
+            return Err(corrupt(
+                Kind::Arj,
+                &format!("unknown file type {file_type}"),
+            ));
+        }
+        if first_hdr_size < 30 || first_hdr_size > basic_size {
+            return Err(corrupt(Kind::Arj, "invalid first header size"));
+        }
+        if is_main {
             main_volume = flags & 0x04 != 0;
         } else if file_type == 4 || file_type == 5 {
             // volume / chapter label: not a file entry
         } else if file_type == 2 {
             // comment header: not a file entry
         } else {
-            let name_start = first_hdr_size.min(basic_size);
-            let name_bytes = &basic[name_start..];
-            let name_end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+            if entries.len() >= 1_000_000 {
+                return Err(corrupt(Kind::Arj, "too many entries"));
+            }
+            let name_bytes = &basic[first_hdr_size..];
+            let Some(name_end) = name_bytes.iter().position(|&b| b == 0) else {
+                return Err(corrupt(Kind::Arj, "entry name is not terminated"));
+            };
             let name = decode_name(&name_bytes[..name_end]).replace('\\', "/");
+            if name.is_empty() {
+                return Err(corrupt(Kind::Arj, "entry with an empty name"));
+            }
             let is_dir = file_type == 3 || name.ends_with('/');
             let mut info = LegacyEntry::file(name, orig_size);
             info.packed = Some(comp_size);
@@ -2946,7 +3272,7 @@ fn arj_parse_one(path: &Path) -> io::Result<ArjOne> {
         }
         pos = data_pos + comp_size;
     }
-    Ok(ArjOne { entries, main_volume, offset, end })
+    Ok(ArjOne { entries, main_volume, offset, end, end_marker })
 }
 
 /// Volume file name for index `n` of a set whose first volume
@@ -3305,16 +3631,20 @@ fn lzh_parse(path: &Path) -> io::Result<Vec<Parsed>> {
     Ok(lzh_parse_with_end(path)?.0)
 }
 
-/// Entries plus the archive end: just past the zero
+/// Entries, the archive end (just past the zero
 /// terminator when one is present, else the end of the
-/// last entry. Bytes after that are not part of the
-/// archive, however the entry walk tolerated them.
-fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64)> {
+/// last entry), and whether the structures tile the
+/// archive exactly: terminator present, no unaccounted
+/// bytes inside a header. Bytes after the end are not
+/// part of the archive, however the walk tolerated them.
+fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut pos = 0u64;
     let mut entries = Vec::new();
     let mut end = file_len;
+    let mut terminated = false;
+    let mut internal_ok = true;
     loop {
         if pos >= file_len {
             end = pos;
@@ -3324,7 +3654,11 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64)> {
         read_at(&mut file, pos, &mut first)?;
         if first[0] == 0 {
             end = pos + 1;
+            terminated = true;
             break; // archive terminator
+        }
+        if entries.len() >= 1_000_000 {
+            return Err(corrupt(Kind::Lzh, "too many entries"));
         }
         if pos + 24 > file_len {
             return Err(corrupt(Kind::Lzh, "truncated header"));
@@ -3398,7 +3732,14 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64)> {
                     ext_total = 0;
                     header_total = basic_total;
                 }
-                let _ = rest;
+                // Bytes past name and CRC inside the
+                // basic header: level 1 carries one OS
+                // byte there, level 0 carries none. Any
+                // more is unaccounted header content.
+                let allowance = if level == 1 { 1 } else { 0 };
+                if basic.len() - rest > allowance {
+                    internal_ok = false;
+                }
             }
             2 => {
                 let total = u16le(&head[0..2]) as u64;
@@ -3429,6 +3770,13 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64)> {
                 if name.is_empty() {
                     return Err(corrupt(Kind::Lzh, "level-2 header without filename"));
                 }
+                // The extended chain must fill the
+                // header exactly; bytes between its
+                // terminator and the header end are
+                // unaccounted content.
+                if ext_total != total - 24 {
+                    internal_ok = false;
+                }
                 header_total = total;
             }
             other => {
@@ -3446,6 +3794,16 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64)> {
             return Err(corrupt(Kind::Lzh, "entry data past end of file"));
         }
         let name = name.replace(['\\', '\u{ff}'], "/");
+        if name.is_empty() {
+            return Err(corrupt(Kind::Lzh, "entry with an empty name"));
+        }
+        // A stored entry's compressed size is its
+        // original size; a mismatch is a header no
+        // encoder wrote, and decoding either way would
+        // silently pick one of the two claims.
+        if matches!(&method, b"-lh0-" | b"-lz4-") && data_size != orig_size {
+            return Err(corrupt(Kind::Lzh, "stored entry size mismatch"));
+        }
         let is_dir = &method == b"-lhd-" || name.ends_with('/');
         let mut info = LegacyEntry::file(name, orig_size);
         info.packed = Some(data_size);
@@ -3464,7 +3822,7 @@ fn lzh_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64)> {
     if entries.is_empty() {
         return Err(corrupt(Kind::Lzh, "no entries found"));
     }
-    Ok((entries, end))
+    Ok((entries, end, terminated && internal_ok))
 }
 
 /// Parse an extended-header chain. Returns (total bytes consumed
@@ -3479,7 +3837,12 @@ fn lzh_ext_headers(
 ) -> io::Result<(u64, Option<String>, Option<String>, Option<u16>, Option<i64>, Option<u32>)> {
     let mut pos = start;
     let (mut name, mut dir, mut crc, mut mtime, mut mode) = (None, None, None, None, None);
+    let mut count = 0u32;
     loop {
+        count += 1;
+        if count > 4096 {
+            return Err(corrupt(Kind::Lzh, "too many extended headers"));
+        }
         if pos + 2 > limit {
             return Err(corrupt(Kind::Lzh, "truncated extended header"));
         }
@@ -4499,6 +4862,11 @@ fn uue_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
                     zero_line = true;
                 }
                 size += count as u64;
+            } else {
+                // A blank line inside the data is not
+                // part of any entry; the file does not
+                // tile, however the entry decodes.
+                tiled = false;
             }
         }
         let data_end =
@@ -4779,8 +5147,20 @@ fn iso_walk(
     while pos < data.len() {
         let record_len = data[pos] as usize;
         if record_len == 0 {
-            // Padding to the next logical block boundary.
-            pos = (pos / block_size as usize + 1) * block_size as usize;
+            // Padding to the next logical block boundary
+            // is zero bytes; nonzero bytes there are
+            // content no record accounts for.
+            let next = (pos / block_size as usize + 1) * block_size as usize;
+            if data[pos..next.min(data.len())]
+                .iter()
+                .any(|b| *b != 0)
+            {
+                return Err(corrupt(
+                    Kind::Iso,
+                    "nonzero padding in directory record area",
+                ));
+            }
+            pos = next;
             continue;
         }
         if record_len < 34 || pos + record_len > data.len() {
@@ -4790,7 +5170,27 @@ fn iso_walk(
         pos += record_len;
         let extent = u32le(&rec[2..6]) as u64;
         let size = u32le(&rec[10..14]) as u64;
+        // Both-endian fields must agree: a record whose
+        // big-endian halves name a different extent or
+        // size describes a different tree to a reader
+        // that uses them.
+        if u32::from_be_bytes(rec[6..10].try_into().unwrap()) as u64 != extent
+            || u32::from_be_bytes(rec[14..18].try_into().unwrap()) as u64 != size
+            || u16::from_be_bytes(rec[30..32].try_into().unwrap())
+                != u16le(&rec[28..30])
+        {
+            return Err(corrupt(
+                Kind::Iso,
+                "directory record endian halves disagree",
+            ));
+        }
         let flags = rec[25];
+        if flags & 0x60 != 0 {
+            return Err(corrupt(
+                Kind::Iso,
+                "directory record reserved flag bits set",
+            ));
+        }
         let is_dir = flags & 2 != 0;
         let multi = flags & 128 != 0;
         // Interleaved file: data in units of rec[26] logical
@@ -8216,5 +8616,206 @@ mod tests {
             );
             assert!(!plain_archive(&path, Kind::Iso), "{label}");
         }
+    }
+
+    #[test]
+    fn legacy_first_entry_tiling_and_hybrid_variants() {
+        // ARJ with no main header: the first header is a
+        // file entry and must list and decode.
+        let data = b"first entry payload";
+        let mut arj = arj_header(
+            "first.txt",
+            0,
+            0,
+            0,
+            data.len() as u32,
+            data.len() as u32,
+            crc32(data),
+        );
+        arj.extend_from_slice(data);
+        let data2 = b"second";
+        arj.extend_from_slice(&arj_header(
+            "second.txt",
+            0,
+            0,
+            0,
+            data2.len() as u32,
+            data2.len() as u32,
+            crc32(data2),
+        ));
+        arj.extend_from_slice(data2);
+        arj.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let path = temp_file("no-main.arj", &arj);
+        let names: Vec<String> = list(&path, Kind::Arj)
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, ["first.txt", "second.txt"]);
+        assert_eq!(copy_bytes(&path, Kind::Arj, 0).unwrap(), data);
+        assert!(plain_archive(&path, Kind::Arj));
+        // The same archive without its end marker is
+        // truncated, not plain.
+        let path = temp_file("no-end.arj", &arj[..arj.len() - 4]);
+        assert!(!plain_archive(&path, Kind::Arj));
+        // A damaged extended-header CRC refuses.
+        let mut bad_ext = arj_header_full(
+            "x.txt",
+            0,
+            0,
+            0,
+            1,
+            1,
+            crc32(b"x"),
+            0,
+            0,
+            b"extension",
+        );
+        let ext_crc_at = bad_ext.len() - 6;
+        bad_ext[ext_crc_at] ^= 0xff;
+        bad_ext.extend_from_slice(b"x");
+        bad_ext.extend_from_slice(&[0x60, 0xea, 0, 0]);
+        let path = temp_file("bad-ext.arj", &bad_ext);
+        assert!(list(&path, Kind::Arj).is_err());
+
+        // CAB with a junk gap between the file table and
+        // the folder data lists, but is not plain: a
+        // rebuild would drop the gap bytes. The gap is
+        // inserted and every offset that names it is
+        // shifted, so only the tiling is broken.
+        let cab = build_cab(
+            &[(0, vec![cab_block(b"cab payload", 11)])],
+            &[("a.txt", 11, 0, 0)],
+        );
+        let path = temp_file("tile.cab", &cab);
+        assert!(plain_archive(&path, Kind::Cab));
+        let data_at = cab.len() - (8 + 11);
+        let mut gapped = cab[..data_at].to_vec();
+        gapped.extend_from_slice(b"JUNKJUNK");
+        gapped.extend_from_slice(&cab[data_at..]);
+        let declared = gapped.len() as u32;
+        gapped[8..12].copy_from_slice(&declared.to_le_bytes());
+        // Folder data offset is the first folder entry,
+        // right after the 36-byte header.
+        let folder_off = u32le(&gapped[36..40]) + 8;
+        gapped[36..40].copy_from_slice(&folder_off.to_le_bytes());
+        let path = temp_file("gapped.cab", &gapped);
+        assert_eq!(list(&path, Kind::Cab).unwrap().len(), 1);
+        assert!(!plain_archive(&path, Kind::Cab));
+        // A cabinet whose entry runs past its folder
+        // span is not plain either.
+        let mut overrun = cab.clone();
+        overrun[44..48].copy_from_slice(&999u32.to_le_bytes());
+        let path = temp_file("overrun.cab", &overrun);
+        assert!(!plain_archive(&path, Kind::Cab));
+
+        // Hybrid ISO/UDF: the recognition sequence
+        // behind the ISO terminator, and a partial
+        // sequence with no BEA01 opener, are both an
+        // alternate tree.
+        let root = dir_sector(&[
+            iso_record(&[0], 30, 2048, 2, &[]),
+            iso_record(&[1], 30, 2048, 2, &[]),
+            iso_record(b"A.TXT;1", 31, 5, 0, &[]),
+        ]);
+        let recognition = |id: &[u8; 5]| {
+            let mut sector = vec![0u8; 2048];
+            sector[1..6].copy_from_slice(id);
+            sector[6] = 1;
+            sector
+        };
+        let mut desc = iso_descriptor(1, 30, false);
+        desc[80..84].copy_from_slice(&32u32.to_le_bytes());
+        desc[84..88].copy_from_slice(&32u32.to_be_bytes());
+        for (label, sectors) in [
+            (
+                "sequence behind terminator",
+                vec![
+                    (16, desc.clone()),
+                    (17, iso_descriptor(255, 0, false)),
+                    (18, recognition(b"BEA01")),
+                    (19, recognition(b"NSR03")),
+                    (20, recognition(b"TEA01")),
+                ],
+            ),
+            (
+                "partial sequence",
+                vec![(16, desc.clone()), (17, recognition(b"NSR02"))],
+            ),
+            (
+                "second descriptor run",
+                vec![
+                    (16, desc.clone()),
+                    (17, iso_descriptor(255, 0, false)),
+                    (18, iso_descriptor(1, 30, false)),
+                ],
+            ),
+        ] {
+            let mut sectors = sectors;
+            sectors.push((30, root.clone()));
+            sectors.push((31, b"hello".to_vec()));
+            let image = iso_image(&sectors);
+            let path = temp_file("hybrid.iso", &image);
+            assert!(
+                alternate_tree(&path, Kind::Iso).is_some(),
+                "{label}"
+            );
+            assert!(!plain_archive(&path, Kind::Iso), "{label}");
+        }
+
+        // LZH without its terminator, and with junk
+        // inside the basic header, is not plain; a
+        // stored size mismatch refuses.
+        let payload = b"lzh payload";
+        let crc = crc16_lha_update(0, payload);
+        let mut lzh = lzh_level0(
+            b"-lh0-",
+            "a.txt",
+            payload,
+            payload.len() as u32,
+            crc,
+        );
+        let path = temp_file("no-term.lzh", &lzh);
+        assert_eq!(list(&path, Kind::Lzh).unwrap().len(), 1);
+        assert!(!plain_archive(&path, Kind::Lzh));
+        lzh.push(0);
+        let path = temp_file("plain.lzh", &lzh);
+        assert!(plain_archive(&path, Kind::Lzh));
+        let bad_size = lzh_level0(b"-lh0-", "a.txt", payload, 999, crc);
+        let path = temp_file("bad-size.lzh", &bad_size);
+        assert!(list(&path, Kind::Lzh).is_err());
+
+        // UUE with a blank line inside the data decodes
+        // but does not tile.
+        let text = format!(
+            "begin 644 a.txt\n{}\n{}\nend\n",
+            uuencode(b"hello").trim_end(),
+            uuencode(b"world").trim_end()
+        );
+        let path = temp_file("blank.uue", text.as_bytes());
+        assert!(plain_archive(&path, Kind::Uue));
+        let blanked = text.replacen("\n", "\n\n", 1);
+        let path = temp_file("blanked.uue", blanked.as_bytes());
+        assert_eq!(list(&path, Kind::Uue).unwrap().len(), 1);
+        assert!(!plain_archive(&path, Kind::Uue));
+
+        // ISO directory record whose endian halves
+        // disagree, and nonzero directory padding,
+        // refuse instead of listing one reader's tree.
+        let mut bad_rec = iso_record(b"A.TXT;1", 21, 5, 0, &[]);
+        bad_rec[6] ^= 0xff;
+        let root = dir_sector(&[
+            iso_record(&[0], 20, 2048, 2, &[]),
+            iso_record(&[1], 20, 2048, 2, &[]),
+            bad_rec,
+        ]);
+        let image = iso_image(&[
+            (16, iso_descriptor(1, 20, false)),
+            (17, iso_descriptor(255, 0, false)),
+            (20, root),
+            (21, b"hello".to_vec()),
+        ]);
+        let path = temp_file("endian.iso", &image);
+        assert!(list(&path, Kind::Iso).is_err());
     }
 }
