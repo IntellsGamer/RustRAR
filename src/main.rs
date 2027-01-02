@@ -17448,6 +17448,23 @@ fn tar_reader(path: &Path, f: Format) -> io::Result<Box<dyn Read>> {
 /// and refuses the same way rather than decoding a
 /// padding flood without bound.
 fn tar_stream_complete(path: &Path, f: Format) -> io::Result<()> {
+    tar_stream_walk(path, f, false)
+}
+
+/// True when the tar stream tiles as one plain archive:
+/// every entry's block padding is zero and the two
+/// end-of-archive zero blocks are present, with only
+/// zero padding after them. Nonzero padding is data no
+/// entry accounts for, and a stream that ends at a
+/// block boundary without its end blocks is truncated;
+/// either lists its entries, but a rebuild would drop
+/// the padding bytes or bless the truncation, so
+/// neither is plain.
+fn tar_stream_plain(path: &Path, f: Format) -> bool {
+    tar_stream_walk(path, f, true).is_ok()
+}
+
+fn tar_stream_walk(path: &Path, f: Format, plain: bool) -> io::Result<()> {
     let mut reader = tar_reader(path, f)?;
     let mut entries: u64 = 0;
     loop {
@@ -17460,11 +17477,23 @@ fn tar_stream_complete(path: &Path, f: Format) -> io::Result<()> {
             }
         }
         if got == 0 {
-            // EOF exactly on a block boundary.
+            // EOF exactly on a block boundary. Without
+            // the end blocks the stream is truncated,
+            // however cleanly the entries walked.
+            if plain {
+                return Err(bad(
+                    "tar stream ends without its end blocks; refusing a partial archive",
+                ));
+            }
             return Ok(());
         }
         if got < 512 {
             if head[..got].iter().all(|b| *b == 0) {
+                if plain {
+                    return Err(bad(
+                        "tar stream ends without its end blocks; refusing a partial archive",
+                    ));
+                }
                 return Ok(());
             }
             return Err(bad(
@@ -17473,11 +17502,19 @@ fn tar_stream_complete(path: &Path, f: Format) -> io::Result<()> {
         }
         if head.iter().all(|b| *b == 0) {
             // End blocks: only zero padding may follow.
-            let mut scanned: u64 = 0;
+            // A plain archive carries both end blocks;
+            // one zero block, or one and a partial
+            // second, is a truncated end.
+            let mut scanned: u64 = 512;
             let mut buf = vec![0u8; 256 * 1024];
             loop {
                 let n = reader.read(&mut buf)?;
                 if n == 0 {
+                    if plain && scanned < 1024 {
+                        return Err(bad(
+                            "tar stream ends without its end blocks; refusing a partial archive",
+                        ));
+                    }
                     return Ok(());
                 }
                 if buf[..n].iter().any(|b| *b != 0) {
@@ -17537,8 +17574,11 @@ fn tar_stream_complete(path: &Path, f: Format) -> io::Result<()> {
         if entries > 4_000_000 {
             return Err(bad("too many tar entries"));
         }
-        // Skip the entry data, rounded to a block.
-        let mut remaining = size.div_ceil(512) * 512;
+        // Skip the entry data, then its block padding.
+        // The padding is zero in a plain archive;
+        // nonzero bytes there are data no entry
+        // accounts for, whatever entry kind carries it.
+        let mut remaining = size;
         let mut buf = vec![0u8; 256 * 1024];
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
@@ -17547,6 +17587,20 @@ fn tar_stream_complete(path: &Path, f: Format) -> io::Result<()> {
                 return Err(bad("truncated tar entry data"));
             }
             remaining -= n as u64;
+        }
+        let mut padding = (512 - size % 512) % 512;
+        while padding > 0 {
+            let want = padding.min(buf.len() as u64) as usize;
+            let n = reader.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(bad("truncated tar entry data"));
+            }
+            if plain && buf[..n].iter().any(|b| *b != 0) {
+                return Err(bad(
+                    "nonzero bytes in tar entry padding; refusing to drop them",
+                ));
+            }
+            padding -= n as u64;
         }
     }
 }
@@ -20789,7 +20843,18 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             Ok(Format::Zip) => !is_zip,
             Ok(Format::Rar) => !is_rar,
             Ok(Format::SevenZ) => !is_7z,
-            Ok(f) if is_tar(f) => !tar_name,
+            // Plain tar is detected by name alone, so a
+            // garbage placeholder in a .tar name detects
+            // as tar with no tar claim behind it; that is
+            // the stale-placeholder mismatch, and add
+            // creates fresh over it. A claimed or plain
+            // (empty) tar updates in place.
+            Ok(f) if is_tar(f) => {
+                !tar_name
+                    || (f == Format::Tar
+                        && !tar_header_claim(archive)
+                        && !plain_archive_contents(archive, Format::Tar))
+            }
             Ok(_) => true,
             Err(_) => true,
         };
@@ -35941,7 +36006,13 @@ fn tar_trailing_len(path: &Path, file_len: u64) -> Option<u64> {
         }
         if pos + 512 > file_len {
             // A partial final block: appended bytes unless
-            // they are zero padding.
+            // they are zero padding. A partial first block
+            // measures nothing: it is a garbage placeholder
+            // or a truncated header, and the claim checks
+            // decide which.
+            if !seen_entry && pos == 0 {
+                return None;
+            }
             let mut rest = vec![0u8; (file_len - pos) as usize];
             read_exact_at(&mut file, pos, &mut rest).ok()?;
             return Some(if rest.iter().all(|b| *b == 0) {
@@ -36388,11 +36459,71 @@ fn sevenz_internal_gap_len(path: &Path) -> Option<u64> {
     Some(gap)
 }
 
+/// Nonzero bytes in a plain tar file's entry block
+/// padding: data no entry accounts for, inside the
+/// stream where the trailing measure cannot see it.
+/// None when the headers do not walk cleanly; another
+/// check owns that verdict.
+fn tar_internal_gap_len(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut pos: u64 = 0;
+    let mut gap: u64 = 0;
+    let mut entries: u64 = 0;
+    loop {
+        if pos == file_len {
+            return Some(gap);
+        }
+        if pos + 512 > file_len {
+            return None;
+        }
+        let mut head = [0u8; 512];
+        read_exact_at(&mut file, pos, &mut head).ok()?;
+        if head.iter().all(|b| *b == 0) {
+            return Some(gap);
+        }
+        if !tar_header_checksum_ok(&head) {
+            return None;
+        }
+        let size = if head[124] & 0x80 != 0 {
+            let mut v: u64 = (head[124] & 0x7f) as u64;
+            for b in &head[125..136] {
+                v = v.checked_shl(8)?.checked_add(*b as u64)?;
+            }
+            v
+        } else {
+            std::str::from_utf8(&head[124..136])
+                .ok()
+                .and_then(|s| {
+                    u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok()
+                })?
+        };
+        entries += 1;
+        if entries > 4_000_000 {
+            return None;
+        }
+        let padding = (512 - size % 512) % 512;
+        if padding > 0 {
+            let start = pos.checked_add(512)?.checked_add(size)?;
+            let mut bytes = vec![0u8; padding as usize];
+            read_exact_at(&mut file, start, &mut bytes).ok()?;
+            gap += bytes.iter().filter(|b| **b != 0).count() as u64;
+        }
+        pos = pos
+            .checked_add(512)?
+            .checked_add(size.div_ceil(512).checked_mul(512)?)?;
+        if pos > file_len {
+            return None;
+        }
+    }
+}
+
 /// Unaccounted bytes inside the archive, by format.
 fn internal_gap_len(path: &Path) -> Option<u64> {
     match detect(path).ok()? {
         Format::Zip => zip_internal_gap_len(path),
         Format::SevenZ => sevenz_internal_gap_len(path),
+        Format::Tar => tar_internal_gap_len(path),
         _ => None,
     }
 }
@@ -36642,11 +36773,18 @@ fn archive_end_unprovable_with(path: &Path, trailing: Option<Option<u64>>) -> bo
                 | Format::Zst
                 | Format::TarZst),
             ) => !plain_archive_contents(path, format),
+            // A tar claim that is not plain (nonzero
+            // entry padding, a missing end, a damaged
+            // later header) measures no trailing bytes,
+            // because the walk stops inside the stream;
+            // the trailing verdict alone would pass a
+            // rebuild over the unaccounted bytes. A
+            // garbage or small zero placeholder carries
+            // no tar claim and keeps its fresh-create
+            // behaviour.
             Ok(Format::Tar) => {
-                trailing
-                    .unwrap_or_else(|| trailing_data_len(path))
-                    .is_none()
-                    && plain_archive_contents(path, Format::Tar)
+                tar_header_claim(path)
+                    && !plain_archive_contents(path, Format::Tar)
             }
             // A legacy file is proven only as a plain
             // archive whole: a wrapper or stub in front
@@ -37301,13 +37439,36 @@ fn tar_header_checksum_ok(head: &[u8]) -> bool {
     stored.is_some_and(|s| s == sum(false) || s == sum(true))
 }
 
+/// True when the file claims to be a tar archive: a
+/// first header whose checksum verifies, a first block
+/// with a tar header's numeric field layout whose
+/// checksum no longer verifies (a damaged header is
+/// still a header, and the entry behind it is data a
+/// fresh create would destroy), or a zero first block
+/// in a file larger than an empty tar record. Garbage
+/// and small zero placeholders claim nothing.
+fn tar_header_claim(path: &Path) -> bool {
+    let mut head = [0u8; 512];
+    let read = File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    if read < 512 {
+        return tar_header_candidate(&head[..read]);
+    }
+    tar_header_checksum_ok(&head)
+        || tar_header_candidate(&head)
+        || (head.iter().all(|b| *b == 0)
+            && fs::metadata(path).is_ok_and(|m| m.len() > 10240))
+}
+
 /// True when a bare compression stream either carries
 /// no tar at all, or carries one complete tar archive.
 /// The first decompressed block decides: a header
-/// checksum that verifies (or the zero end blocks of
-/// an empty tar) claims the stream as a compressed
-/// tar, and then the whole tar must tile the stream
-/// with nothing after its end blocks.
+/// checksum that verifies, a damaged header with a
+/// tar field layout, or the zero end blocks of an
+/// empty tar claims the stream as a compressed tar,
+/// and then the whole tar must tile the stream with
+/// nothing after its end blocks.
 fn stream_tar_complete_if_tar(path: &Path, format: Format) -> bool {
     let tar_format = match format {
         Format::Gz => Format::TarGz,
@@ -37329,12 +37490,15 @@ fn stream_tar_complete_if_tar(path: &Path, format: Format) -> bool {
         }
     }
     if got < 512 {
+        return !tar_header_candidate(&head[..got]);
+    }
+    if !tar_header_checksum_ok(&head)
+        && head.iter().any(|b| *b != 0)
+        && !tar_header_candidate(&head)
+    {
         return true;
     }
-    if !tar_header_checksum_ok(&head) && head.iter().any(|b| *b != 0) {
-        return true;
-    }
-    tar_stream_complete(path, tar_format).is_ok()
+    tar_stream_plain(path, tar_format)
 }
 
 /// True when the file is a plain, parseable archive of
@@ -37377,8 +37541,7 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
         | Format::TarBz2
         | Format::TarXz
         | Format::TarZst) => {
-            plain_detected_archive(path, f)
-                && tar_stream_complete(path, f).is_ok()
+            plain_detected_archive(path, f) && tar_stream_plain(path, f)
         }
         Format::Tar => {
             let mut head = [0u8; 512];
@@ -37389,10 +37552,17 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
                 return false;
             }
             if head.iter().all(|b| *b == 0) {
-                return fs::metadata(path).is_ok_and(|m| m.len() <= 10240);
+                // An empty tar is its two end blocks,
+                // optionally padded to a record; a
+                // larger zero file is an image, and junk
+                // behind the zero blocks is appended
+                // data, not padding.
+                return fs::metadata(path)
+                    .is_ok_and(|m| m.len() <= 10240)
+                    && tar_stream_plain(path, Format::Tar);
             }
             tar_header_checksum_ok(&head)
-                && tar_stream_complete(path, Format::Tar).is_ok()
+                && tar_stream_plain(path, Format::Tar)
         }
         // A legacy container is plain only when it parses
         // whole with a proven end at the file end and no
@@ -37411,8 +37581,11 @@ fn plain_archive_contents(path: &Path, format: Format) -> bool {
 /// time fields. The magic area is not part of the
 /// gate: a variant magic still heads a tar layer, and
 /// the checksum validation behind the gate decides.
+/// A truncated header prefix carrying those fields is
+/// a candidate too: it claims the file even though no
+/// complete header survives to verify.
 fn tar_header_candidate(head: &[u8]) -> bool {
-    if head.len() < 512 || head[0] == 0 {
+    if head.len() < 156 || head[0] == 0 {
         return false;
     }
     let numeric = |field: &[u8]| {
@@ -38366,10 +38539,14 @@ fn embedded_archive_signature(path: &Path) -> Option<&'static str> {
                 if *header_validations > 4096 {
                     return Some("tar");
                 }
-                if tar_header_plausible(&rest[..512]) {
+                if rest.len() < 512
+                    || tar_header_plausible(&rest[..512])
+                {
                     // Ustar and pre-ustar alike: the header
                     // structure is the signature, so a tar
-                    // layer with no magic still counts.
+                    // layer with no magic still counts. A
+                    // truncated header prefix at the end of
+                    // the file claims the same way.
                     return Some("tar");
                 }
             }
@@ -38559,10 +38736,11 @@ fn ensure_no_foreign_magic_named(
                 .and_then(|mut f| f.read(&mut head))
                 .unwrap_or(0);
             let head = &head[..read];
-            if tar_header_plausible(head) {
+            if tar_header_plausible(head) || tar_header_candidate(head) {
                 // Ustar and pre-ustar alike: the header
                 // structure claims the file even with no
-                // magic to name it.
+                // magic to name it, and a damaged header
+                // checksum does not unclaim it.
                 Some(Format::Tar)
             } else if head.starts_with(&[0x1f, 0x8b]) {
                 Some(Format::Gz)
@@ -48572,7 +48750,7 @@ fn prefix_archive_layer(path: &Path, offset: u64) -> Option<&'static str> {
                 if header_validations > 4096 {
                     return Some("tar");
                 }
-                if tar_header_plausible(&rest[..512]) {
+                if rest.len() >= 512 && tar_header_plausible(&rest[..512]) {
                     return Some("tar");
                 }
             }
@@ -59110,6 +59288,314 @@ mod tests {
             Some(14)
         );
         assert_eq!(trailing_data_len(&path), Some(14));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_padding_junk_and_missing_end_are_not_plain() {
+        let _lock = env_lock();
+        let dir = unique_temp_dir("rustrar-tar-plain").unwrap();
+        let new_in = dir.join("new.txt");
+        fs::write(&new_in, b"new marker").unwrap();
+        let new_inputs = vec![new_in.to_string_lossy().into_owned()];
+        for key in ["RUSTAR_AF", "RUSTAR_CLI_ADD", "RUSTAR_VOLUME"] {
+            env::remove_var(key);
+        }
+        set_password(None);
+
+        // One entry block: header, data, and the zero
+        // padding to a block boundary, optionally with
+        // junk in the padding instead.
+        let tar_entry = |name: &str,
+                         data: &[u8],
+                         typeflag: u8,
+                         padding_junk: bool|
+         -> Vec<u8> {
+            let mut head = vec![0u8; 512];
+            head[..name.len()].copy_from_slice(name.as_bytes());
+            head[100..108].copy_from_slice(b"0000644\0");
+            head[124..136]
+                .copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            head[136..148].copy_from_slice(b"00000000000\0");
+            head[156] = typeflag;
+            head[257..263].copy_from_slice(b"ustar\0");
+            for b in &mut head[148..156] {
+                *b = b' ';
+            }
+            let sum: u32 = head.iter().map(|b| *b as u32).sum();
+            head[148..156]
+                .copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            let mut out = head;
+            out.extend_from_slice(data);
+            while out.len() % 512 != 0 {
+                out.push(if padding_junk { b'J' } else { 0 });
+            }
+            out
+        };
+        let clean_entry = tar_entry("one.txt", b"first marker", b'0', false);
+        let mut clean = clean_entry.clone();
+        clean.extend_from_slice(&[0u8; 1024]);
+
+        // Clean streams stay plain and update in place,
+        // entries preserved: exact-block data, record
+        // padding, and the empty archive forms.
+        let mut exact = tar_entry("exact.bin", &[b'x'; 512], b'0', false);
+        exact.extend_from_slice(&[0u8; 1024]);
+        let mut record = clean.clone();
+        record.resize(10240, 0);
+        for (label, bytes) in [
+            ("clean", clean.clone()),
+            ("exact block", exact),
+            ("record padding", record),
+            ("empty end blocks", vec![0u8; 1024]),
+            ("empty record", vec![0u8; 10240]),
+        ] {
+            let path = dir.join("clean.tar");
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                plain_archive_contents(&path, Format::Tar),
+                "{label}"
+            );
+            ensure_no_trailing_data(&path, "update").unwrap();
+        }
+        let path = dir.join("update.tar");
+        fs::write(&path, &clean).unwrap();
+        update_archive(&path, &new_inputs, false).unwrap();
+        assert_eq!(list_entry_infos(&path).unwrap().len(), 2);
+
+        // Nonzero entry padding and a missing end are
+        // not plain, however cleanly they list: add, update,
+        // and in-place convert refuse byte-identical
+        // instead of rebuilding over the unaccounted
+        // bytes or blessing the truncation.
+        let mut pax = tar_entry("pax", b"12 mtime=1\n", b'x', true);
+        pax.extend_from_slice(&clean);
+        let mut dir_data = tar_entry("sub/", b"abc", b'5', true);
+        dir_data.extend_from_slice(&clean);
+        let mut second_junk = clean_entry.clone();
+        second_junk
+            .extend_from_slice(&tar_entry("two.txt", b"second", b'0', true));
+        second_junk.extend_from_slice(&[0u8; 1024]);
+        let mut one_end = clean_entry.clone();
+        one_end.extend_from_slice(&[0u8; 512]);
+        let mut partial_end = one_end.clone();
+        partial_end.extend_from_slice(&[0u8; 100]);
+        let mut partial_zero = clean_entry.clone();
+        partial_zero.extend_from_slice(&[0u8; 100]);
+        for (label, bytes) in [
+            (
+                "padding junk",
+                [
+                    tar_entry("one.txt", b"first marker", b'0', true),
+                    vec![0u8; 1024],
+                ]
+                .concat(),
+            ),
+            ("pax padding junk", pax),
+            ("directory padding junk", dir_data),
+            ("second entry padding junk", second_junk),
+            ("missing end", clean_entry.clone()),
+            ("one end block", one_end),
+            ("partial second end block", partial_end),
+            ("partial zero tail", partial_zero),
+        ] {
+            let path = dir.join("victim.tar");
+            fs::write(&path, &bytes).unwrap();
+            // A partial final block is a truncation the
+            // entry reader itself refuses; every other
+            // form lists its entries.
+            if label != "partial zero tail" {
+                assert!(
+                    !list_entry_infos(&path).unwrap().is_empty(),
+                    "{label} lists"
+                );
+            }
+            assert!(
+                !plain_archive_contents(&path, Format::Tar),
+                "{label} plain"
+            );
+            assert!(
+                ensure_no_trailing_data(&path, "update").is_err(),
+                "{label} guard"
+            );
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused = create_archive_inner(&path, &new_inputs);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(refused.is_err(), "{label} add");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label} add");
+            assert!(
+                update_archive(&path, &new_inputs, false).is_err(),
+                "{label} update"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label} update");
+            assert!(convert(&path, &path).is_err(), "{label} convert");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label} convert");
+        }
+        let path = dir.join("gap.tar");
+        let mut junked =
+            tar_entry("one.txt", b"first marker", b'0', true);
+        junked.extend_from_slice(&[0u8; 1024]);
+        fs::write(&path, &junked).unwrap();
+        assert!(
+            internal_gap_len(&path).is_some_and(|n| n > 0),
+            "padding junk is an internal gap"
+        );
+
+        // The same stream inside a compression wrapper,
+        // under its tar name and under a foreign name
+        // with an explicit product format, refuses the
+        // same way; a clean wrapped tar stays plain.
+        let wrap_gz = |data: &[u8]| -> Vec<u8> {
+            let mut enc = flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            );
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let path = dir.join("clean.tar.gz");
+        fs::write(&path, wrap_gz(&clean)).unwrap();
+        assert!(plain_archive_contents(&path, Format::TarGz));
+        ensure_no_trailing_data(&path, "update").unwrap();
+        for (label, stream) in [
+            ("wrapped padding junk", junked.clone()),
+            ("wrapped missing end", clean_entry.clone()),
+        ] {
+            let bytes = wrap_gz(&stream);
+            let path = dir.join("victim.tar.gz");
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                !plain_archive_contents(&path, Format::TarGz),
+                "{label} plain"
+            );
+            assert!(
+                ensure_no_trailing_data(&path, "update").is_err(),
+                "{label} guard"
+            );
+            assert!(
+                update_archive(&path, &new_inputs, false).is_err(),
+                "{label} update"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label} update");
+            let foreign = dir.join("victim.zip");
+            fs::write(&foreign, &bytes).unwrap();
+            env::set_var("RUSTAR_AF", "zip");
+            env::set_var("RUSTAR_CLI_ADD", "1");
+            let refused = create_archive_inner(&foreign, &new_inputs);
+            env::remove_var("RUSTAR_CLI_ADD");
+            assert!(refused.is_err(), "{label} foreign add");
+            assert_eq!(
+                fs::read(&foreign).unwrap(),
+                bytes,
+                "{label} foreign add"
+            );
+            let refused = update_cmd(&foreign, &new_inputs, false);
+            env::remove_var("RUSTAR_AF");
+            assert!(refused.is_err(), "{label} foreign update");
+            assert_eq!(
+                fs::read(&foreign).unwrap(),
+                bytes,
+                "{label} foreign update"
+            );
+        }
+
+        // A base-256 entry size walks the same padding:
+        // junk there is an internal gap and not plain.
+        let mut base256 = junked.clone();
+        base256[124] = 0x80;
+        base256[125..136].fill(0);
+        base256[135] = 12;
+        for b in &mut base256[148..156] {
+            *b = b' ';
+        }
+        let sum: u32 = base256[..512].iter().map(|b| *b as u32).sum();
+        base256[148..156]
+            .copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let path = dir.join("base256.tar");
+        fs::write(&path, &base256).unwrap();
+        assert!(!plain_archive_contents(&path, Format::Tar));
+        assert!(internal_gap_len(&path).is_some_and(|n| n > 0));
+        assert!(ensure_no_trailing_data(&path, "update").is_err());
+
+        // A damaged first header checksum is still a tar
+        // claim, not a garbage placeholder: the single
+        // entry behind it refuses add, update, and
+        // convert byte-identical, under its tar name,
+        // under a foreign name, and inside a bare stream
+        // name. A lone zero end block inside a wrapper
+        // is a truncated empty tar the same way.
+        let mut damaged = clean.clone();
+        damaged[0] = b'X';
+        let path = dir.join("damaged.tar");
+        fs::write(&path, &damaged).unwrap();
+        assert!(!plain_archive_contents(&path, Format::Tar));
+        assert!(ensure_no_trailing_data(&path, "update").is_err());
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&path, &new_inputs);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "damaged add");
+        assert_eq!(fs::read(&path).unwrap(), damaged, "damaged add");
+        assert!(update_archive(&path, &new_inputs, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged, "damaged update");
+        assert!(convert(&path, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged, "damaged convert");
+        let foreign = dir.join("damaged.zip");
+        fs::write(&foreign, &damaged).unwrap();
+        env::set_var("RUSTAR_AF", "zip");
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&foreign, &new_inputs);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "damaged foreign add");
+        assert_eq!(fs::read(&foreign).unwrap(), damaged);
+        let refused = update_cmd(&foreign, &new_inputs, false);
+        env::remove_var("RUSTAR_AF");
+        assert!(refused.is_err(), "damaged foreign update");
+        assert_eq!(fs::read(&foreign).unwrap(), damaged);
+        for (label, stream) in [
+            ("bare damaged tar", damaged.clone()),
+            ("bare padding junk", junked.clone()),
+            ("bare one end block", vec![0u8; 512]),
+        ] {
+            let bytes = wrap_gz(&stream);
+            let path = dir.join("bare.gz");
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                !plain_archive_contents(&path, Format::Gz),
+                "{label} plain"
+            );
+            assert!(
+                ensure_no_trailing_data(&path, "update").is_err(),
+                "{label} guard"
+            );
+            assert!(
+                update_archive(&path, &new_inputs, false).is_err(),
+                "{label} update"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label} update");
+        }
+
+        // A truncated header prefix still claims the
+        // file: no complete header survives to verify,
+        // but the field layout is a tar header's.
+        let truncated = clean[..300].to_vec();
+        let path = dir.join("truncated.tar");
+        fs::write(&path, &truncated).unwrap();
+        assert!(ensure_no_trailing_data(&path, "update").is_err());
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let refused = create_archive_inner(&path, &new_inputs);
+        env::remove_var("RUSTAR_CLI_ADD");
+        assert!(refused.is_err(), "truncated add");
+        assert_eq!(fs::read(&path).unwrap(), truncated);
+
+        // A garbage placeholder under a tar name carries
+        // no tar claim and still creates fresh.
+        let placeholder = dir.join("placeholder.tar");
+        fs::write(&placeholder, b"stale junk").unwrap();
+        env::set_var("RUSTAR_CLI_ADD", "1");
+        let created = create_archive_inner(&placeholder, &new_inputs);
+        env::remove_var("RUSTAR_CLI_ADD");
+        created.unwrap();
+        assert_eq!(list_entry_infos(&placeholder).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
