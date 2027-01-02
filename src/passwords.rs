@@ -267,7 +267,11 @@ fn vault_lock() -> io::Result<VaultLock> {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_FLAG_OPEN_REPARSE_POINT: open the link
         // itself so the check below can refuse it.
+        // WRITE_DAC | READ_CONTROL alongside the write
+        // access: restricting the lock file to its owner
+        // through this handle needs both.
         options.custom_flags(0x0020_0000);
+        options.access_mode(0x4000_0000 | 0x0004_0000 | 0x0002_0000);
     }
     let file = options.open(&lock_path)?;
     let opened = file.metadata()?;

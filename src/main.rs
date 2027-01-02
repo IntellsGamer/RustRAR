@@ -67209,19 +67209,29 @@ mod tests {
         let applied = profile_apply("work", true).unwrap();
         assert_eq!(applied.level, 9);
         assert!(profile_save_args("WORK", &[]).is_err());
+        // On a case-insensitive filesystem WORK.toml is
+        // Work.toml itself, so existence proves nothing.
+        #[cfg(not(windows))]
         assert!(!profiles.join("WORK.toml").exists());
         profile_set_default("wOrK").unwrap();
         assert_eq!(load_settings().default_profile, "Work");
         profile_rename("Work", "work").unwrap();
         assert!(profiles.join("work.toml").is_file());
+        #[cfg(not(windows))]
         assert!(!profiles.join("Work.toml").exists());
         assert_eq!(load_settings().default_profile, "work");
-        fs::write(profiles.join("Twin.toml"), "level = 1\n").unwrap();
-        fs::write(profiles.join("twin.toml"), "level = 2\n").unwrap();
-        assert!(profile_apply("Twin", true).is_err());
-        assert!(profile_delete("twin").is_err());
-        assert!(profiles.join("Twin.toml").is_file());
-        assert!(profiles.join("twin.toml").is_file());
+        // Two fold-equal files cannot coexist on a
+        // case-insensitive filesystem; the ambiguity
+        // refusal is exercised where they can.
+        #[cfg(not(windows))]
+        {
+            fs::write(profiles.join("Twin.toml"), "level = 1\n").unwrap();
+            fs::write(profiles.join("twin.toml"), "level = 2\n").unwrap();
+            assert!(profile_apply("Twin", true).is_err());
+            assert!(profile_delete("twin").is_err());
+            assert!(profiles.join("Twin.toml").is_file());
+            assert!(profiles.join("twin.toml").is_file());
+        }
         profile_delete("WORK").unwrap();
         assert!(!profiles.join("work.toml").exists());
         assert_eq!(load_settings().default_profile, "");
