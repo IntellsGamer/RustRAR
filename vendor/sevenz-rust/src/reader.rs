@@ -369,10 +369,10 @@ impl Archive {
             // it was encrypted before the folder list is
             // replaced by the data folders inside it.
             let header_encrypted = archive.folders.iter().any(|folder| {
-                folder.coders.iter().any(|coder| {
-                    coder.decompression_method_id()
-                        == SevenZMethod::ID_AES256SHA256
-                })
+                folder
+                    .coders
+                    .iter()
+                    .any(|coder| coder.decompression_method_id() == SevenZMethod::ID_AES256SHA256)
             });
             buf.clear();
             buf.resize(buf_size, 0);
@@ -409,9 +409,7 @@ impl Archive {
         // shape is required instead of silently using the
         // first folder and ignoring the rest.
         if archive.folders.len() != 1 || archive.pack_sizes.len() != 1 {
-            return Err(Error::other(
-                "encoded header must carry exactly one folder",
-            ));
+            return Err(Error::other("encoded header must carry exactly one folder"));
         }
         let folder = archive
             .folders

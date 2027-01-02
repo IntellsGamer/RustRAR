@@ -416,11 +416,27 @@ fn deserialize(data: &[u8]) -> io::Result<Vec<(String, String)>> {
     Ok(entries)
 }
 
+/// A planted link at the vault path would redirect the
+/// master-password vault to another file: loading would
+/// read whatever it points at and storing would replace
+/// the link target's directory entry. Refuse links and
+/// non-regular files at the vault name itself.
+fn refuse_vault_link(path: &std::path::Path) -> io::Result<()> {
+    if crate::is_reparse_point(path)
+        || fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+    {
+        return Err(bad("password vault path is not a regular file"));
+    }
+    Ok(())
+}
+
 fn load(master: &str) -> io::Result<Vec<(String, String)>> {
     if master.is_empty() {
         return Err(bad("master password must not be empty"));
     }
     let path = vault_path();
+    refuse_vault_link(&path)?;
     let raw = match crate::read_capped_path(&path, MAX_VAULT_BYTES) {
         Ok(raw) if raw.len() > MAX_VAULT_BYTES => {
             return Err(bad("password vault is too large to read"));
@@ -483,8 +499,12 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
         return Err(bad("too many saved passwords in the vault"));
     }
     let mut total = 4usize;
+    let mut seen_names = std::collections::HashSet::new();
     for (name, password) in entries {
         valid_name(name)?;
+        if !seen_names.insert(name.as_str()) {
+            return Err(bad("duplicate saved password name in the vault"));
+        }
         if password.is_empty() || password.len() > MAX_SAVED_PASSWORD_BYTES {
             return Err(bad(
                 "saved password must be 1 byte to 1 MiB",
@@ -516,6 +536,7 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
     raw.extend_from_slice(&ct);
     raw.extend_from_slice(&tag);
     let path = vault_path();
+    refuse_vault_link(&path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -811,6 +832,32 @@ mod tests {
             assert_eq!(vault_get("master", "delta").unwrap(), "pw");
             vault_delete("master", "delta").unwrap();
         }
+        // A symlink at the vault path itself refuses both
+        // load and store instead of following it to the
+        // target, and the target stays byte-identical.
+        #[cfg(unix)]
+        {
+            let target = dir.join("vault-target");
+            fs::rename(&vault, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &vault).unwrap();
+            let before = fs::read(&target).unwrap();
+            assert!(vault_list("master").is_err());
+            assert!(vault_add("master", "delta", "pw").is_err());
+            assert_eq!(fs::read(&target).unwrap(), before);
+            fs::remove_file(&vault).unwrap();
+            fs::rename(&target, &vault).unwrap();
+            assert_eq!(vault_get("master", "work").unwrap(), "saved");
+        }
+        // Duplicate names refuse on store, before writing
+        // a vault the loader would reject.
+        assert!(store(
+            "master",
+            &[
+                ("a".to_string(), "one".to_string()),
+                ("a".to_string(), "two".to_string()),
+            ]
+        )
+        .is_err());
         // A swapped-in oversize file refuses by size, and
         // the refusal leaves it byte-identical.
         let huge = vec![0u8; MAX_VAULT_BYTES + 1];

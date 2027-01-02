@@ -60,10 +60,10 @@ impl Archive {
     pub fn is_encrypted(&self) -> bool {
         self.header_encrypted
             || self.folders.iter().any(|folder| {
-                folder.coders.iter().any(|coder| {
-                    coder.decompression_method_id()
-                        == SevenZMethod::ID_AES256SHA256
-                })
+                folder
+                    .coders
+                    .iter()
+                    .any(|coder| coder.decompression_method_id() == SevenZMethod::ID_AES256SHA256)
             })
     }
 }

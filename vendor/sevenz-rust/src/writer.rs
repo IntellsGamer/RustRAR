@@ -376,8 +376,7 @@ impl<W: Write + Seek> SevenZWriter<W> {
                 let mut conf = conf.clone();
                 #[cfg(feature = "aes256")]
                 if let Some(MethodOptions::Aes(options)) = &conf.options {
-                    conf.options =
-                        Some(MethodOptions::Aes(options.refreshed()));
+                    conf.options = Some(MethodOptions::Aes(options.refreshed()));
                 }
                 conf
             })
@@ -735,10 +734,7 @@ mod tests {
             .folders
             .iter()
             .flat_map(|folder| folder.coders.iter())
-            .filter(|coder| {
-                coder.decompression_method_id()
-                    == SevenZMethod::ID_AES256SHA256
-            })
+            .filter(|coder| coder.decompression_method_id() == SevenZMethod::ID_AES256SHA256)
             .map(|coder| coder.properties.clone())
             .collect()
     }
@@ -755,9 +751,7 @@ mod tests {
             false,
         );
         let len = bytes.len() as u64;
-        let reader =
-            SevenZReader::new(Cursor::new(bytes), len, Password::from("pw"))
-                .unwrap();
+        let reader = SevenZReader::new(Cursor::new(bytes), len, Password::from("pw")).unwrap();
         let props = aes_properties(reader.archive());
         assert_eq!(props.len(), 3);
         let unique: HashSet<&Vec<u8>> = props.iter().collect();
@@ -814,7 +808,9 @@ mod tests {
         let mut entry = SevenZArchiveEntry::new();
         entry.name = "a.txt".to_string();
         entry.has_stream = true;
-        writer.push_archive_entry(entry, Some(&b"data"[..])).unwrap();
+        writer
+            .push_archive_entry(entry, Some(&b"data"[..]))
+            .unwrap();
         assert!(writer.finish().is_err());
     }
 

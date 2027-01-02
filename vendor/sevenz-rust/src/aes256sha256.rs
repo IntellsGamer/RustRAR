@@ -121,10 +121,12 @@ impl<R: Read + Seek> Seek for Aes256Sha256Decoder<R> {
 /// password, a forged cycle count, or many folders each
 /// carrying their own AES coder all multiply the same
 /// way, and a per-folder cap alone lets a small archive
-/// demand unbounded hashing. 2 GiB of hashing is far
-/// past any real archive (the usual cycle count with an
-/// ordinary password is tens of MiB) and still bounds a
-/// forged one to seconds. Identical coder properties
+/// demand unbounded hashing. The budget allows hundreds
+/// of folders at the standard cycle count (each folder
+/// carries its own salt, so a many-file non-solid
+/// archive legitimately derives per folder) while still
+/// bounding a forged archive to a small number of
+/// maximum-count derivations. Identical coder properties
 /// under the same password derive once and reuse the
 /// key, so duplicated folders cost nothing extra. The
 /// budget spans every archive an operation opens; it
@@ -134,7 +136,7 @@ impl<R: Read + Seek> Seek for Aes256Sha256Decoder<R> {
 /// writing are not charged: their cycle count and
 /// folder count come from the caller, not from an
 /// untrusted archive.
-const KDF_WORK_BUDGET: u64 = 1 << 31;
+const KDF_WORK_BUDGET: u64 = 1 << 34;
 const KDF_CACHE_ENTRIES: usize = 64;
 
 struct KdfState {
@@ -215,9 +217,7 @@ fn get_aes_key_charged(
         ));
     }
     if salt_size == 0 || iv_size == 0 {
-        return Err(crate::Error::other(
-            "AES256 salt and IV must not be empty",
-        ));
+        return Err(crate::Error::other("AES256 salt and IV must not be empty"));
     }
     let mut salt = vec![0u8; salt_size];
     salt.copy_from_slice(&properties[2..(2 + salt_size)]);
@@ -271,9 +271,7 @@ fn get_aes_key_charged(
             let work = (salt_size as u64 + password.len() as u64 + 8)
                 .max(64)
                 .checked_mul(1u64 << num_cycles_power)
-                .ok_or_else(|| {
-                    crate::Error::other("AES256 key derivation work limit exceeded")
-                })?;
+                .ok_or_else(|| crate::Error::other("AES256 key derivation work limit exceeded"))?;
             KDF_STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.work = state
@@ -281,9 +279,7 @@ fn get_aes_key_charged(
                     .checked_add(work)
                     .filter(|total| *total <= KDF_WORK_BUDGET)
                     .ok_or_else(|| {
-                        crate::Error::other(
-                            "AES256 key derivation work limit exceeded",
-                        )
+                        crate::Error::other("AES256 key derivation work limit exceeded")
                     })?;
                 Ok::<(), crate::Error>(())
             })?;
@@ -304,14 +300,14 @@ fn get_aes_key_charged(
         let aes_key: [u8; 32] = sha.finalize().into();
         if charge_budget {
             KDF_STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            if state.cache.len() >= KDF_CACHE_ENTRIES {
-                let (_, _, mut evicted, _) = state.cache.remove(0);
-                for byte in evicted.iter_mut() {
-                    // SAFETY: see reset_kdf_budget.
-                    unsafe { std::ptr::write_volatile(byte, 0) };
+                let mut state = state.borrow_mut();
+                if state.cache.len() >= KDF_CACHE_ENTRIES {
+                    let (_, _, mut evicted, _) = state.cache.remove(0);
+                    for byte in evicted.iter_mut() {
+                        // SAFETY: see reset_kdf_budget.
+                        unsafe { std::ptr::write_volatile(byte, 0) };
+                    }
                 }
-            }
                 state
                     .cache
                     .push((password_hash, properties.to_vec(), aes_key, iv));
@@ -436,8 +432,7 @@ mod enc {
         /// value is never written.
         pub fn refreshed(&self) -> Self {
             let mut next = Self::new(self.password.clone());
-            next.num_cycles_power =
-                self.num_cycles_power.max(AES_NUM_CYCLES_POWER);
+            next.num_cycles_power = self.num_cycles_power.max(AES_NUM_CYCLES_POWER);
             next
         }
 
@@ -558,8 +553,7 @@ mod tests {
         // salt-size high nibble.
         for cycles in [25u8, 31, 32, 62] {
             assert!(
-                get_aes_key(&[cycles | 0x40, 0x10, 1, 2], b"password")
-                    .is_err(),
+                get_aes_key(&[cycles | 0x40, 0x10, 1, 2], b"password").is_err(),
                 "cycles power {cycles} must refuse before derivation"
             );
         }

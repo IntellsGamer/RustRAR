@@ -5151,6 +5151,12 @@ fn stdin_switch(args: &[String]) -> bool {
 }
 
 fn main() -> ExitCode {
+    // One operation per process: the aggregate key
+    // derivation budgets start fresh here and span every
+    // archive, entry, volume, and validation candidate
+    // the operation touches.
+    reset_rar5_kdf_budget();
+    sevenz_rust::reset_kdf_budget();
     // GUI subsystem: no console window on double-click. CLI use from a
     // terminal reattaches to the parent console so output still shows.
     #[cfg(windows)]
@@ -15039,25 +15045,16 @@ fn sevenz_password() -> sevenz_rust::Password {
     }
 }
 
-/// Header-encryption padding for tiny 7z archives. sevenz-rust writes
-/// the header in plain text when the encoded (LZMA+AES) header would
-/// not be at least 20 bytes smaller than the raw header, silently
-/// leaking names for -hp. Appending pad entries with long, highly
-/// compressible names inflates the raw header (~13 KiB) while the
-/// encoded header stays tiny, so the encrypted form always wins.
-/// Pads are marked anti-item but written as streamed empty files
-/// (the vendored writer's anti-item bitset is fixed; streamed pads
-/// stay the conservative shape every reader already handled).
-/// RustRAR recognizes pads by their exact name shape and hides them
-/// from listing, extraction, test, hash and entry access; other tools
-/// may show them as empty files. They are always appended after the
-/// real entries, so real entry indices are stable.
-const SEVENZ_PAD_COUNT: usize = 32;
+/// Header-encryption padding entries in archives written
+/// by earlier versions: pad entries with long compressible
+/// names were appended so the encoded header always beat
+/// the writer's plain-header fallback for tiny archives.
+/// The writer now writes the encoded header under header
+/// encryption unconditionally, so no new pads are created;
+/// existing ones are still recognized by their exact name
+/// shape and hidden from listing, extraction, test, hash
+/// and entry access.
 const SEVENZ_PAD_RUN: usize = 180;
-
-fn sevenz_pad_name(i: usize, suffix: &str) -> String {
-    format!(".rustrar-hp-pad-{i:04}-{}-{suffix}", "a".repeat(SEVENZ_PAD_RUN))
-}
 
 fn is_sevenz_pad(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(".rustrar-hp-pad-") else { return false };
@@ -20969,18 +20966,18 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     let mut writer = sevenz_rust::SevenZWriter::create(archive).map_err(io::Error::other)?;
     // Header encryption only when it was asked for (-hp,
     // RUSTAR_HP=1), as for RAR: a password alone encrypts
-    // the data and leaves names visible. The writer's own
-    // default is header encryption on, so the choice is
-    // always set explicitly; leaving it unset would hide
-    // names no caller asked to hide.
+    // the data and leaves names visible. The choice is
+    // always set explicitly, with or without a password,
+    // so no writer default can hide names no caller
+    // asked to hide or leak names a caller asked to hide.
     let encrypt_header = password().is_some() && header_encrypt();
     if let Some(pw) = password() {
         writer.set_content_methods(vec![
             sevenz_rust::AesEncoderOptions::new(sevenz_rust::Password::from(pw.as_str())).into(),
             sevenz_rust::SevenZMethod::LZMA2.into(),
         ]);
-        writer.set_encrypt_header(encrypt_header);
     }
+    writer.set_encrypt_header(encrypt_header);
     let make_entry = |entry: &CollectEntry| {
         let mut e = sevenz_rust::SevenZArchiveEntry::from_path(&entry.disk, entry.name.clone());
         e.is_directory = entry.is_dir;
@@ -21094,33 +21091,13 @@ fn create_7z(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
             }
         }
     }
-    if encrypt_header {
-        // Anti-item padding (see sevenz_pad_name): inflates the raw
-        // header with compressible names so sevenz-rust's encoded
-        // header always beats its plain-header fallback, even for a
-        // one-tiny-file archive. Appended last; hidden on read.
-        let suffix = unique_suffix();
-        for i in 0..SEVENZ_PAD_COUNT {
-            let mut pad = sevenz_rust::SevenZArchiveEntry::new();
-            pad.name = sevenz_pad_name(i, &suffix);
-            pad.is_anti_item = true;
-            pad.is_directory = false;
-            // Streamed (empty) rather than empty-stream anti-item:
-            // the shape every reader already handled for pads.
-            pad.has_stream = true;
-            pad.has_windows_attributes = true;
-            pad.windows_attributes = 0;
-            writer
-                .push_archive_entry(pad, Some(&[][..]))
-                .map_err(io::Error::other)?;
-        }
-    }
     check_cancel()?;
     writer.finish().map_err(io::Error::other)?;
     if header_encrypt() {
-        // With padding above the encrypted header must always win;
-        // verify anyway and refuse rather than ship a false -hp
-        // guarantee if the writer ever changes its fallback.
+        // The writer writes the encoded header under
+        // header encryption unconditionally; verify anyway
+        // and refuse rather than ship a false -hp
+        // guarantee if that ever changes.
         // Authoritative check: an encrypted header must not open with
         // an empty password. (A substring scan of the file bytes is
         // not used: it false-positives on names appearing in content
@@ -28368,12 +28345,11 @@ fn salvage_rar_encryption_at(
 fn salvage_sevenz_encryption(path: &Path) -> SalvageEncryption {
     use SalvageEncryption::{Encrypted, Plain, Unknown};
     if let Ok(reader) = sevenz_open(path) {
-        return if reader.archive().folders.iter().any(|folder| {
-            folder.coders.iter().any(|coder| {
-                coder.decompression_method_id()
-                    == sevenz_rust::SevenZMethod::ID_AES256SHA256
-            })
-        }) {
+        // Header encryption counts: the header folder is
+        // consumed while opening, so checking only the
+        // data folders would call a header-only-encrypted
+        // archive plain and rebuild it without encryption.
+        return if reader.archive().is_encrypted() {
             Encrypted
         } else {
             Plain
@@ -28477,15 +28453,7 @@ fn salvage_sevenz_encryption(path: &Path) -> SalvageEncryption {
                             drop(tmp_file);
                             let reader = sevenz_open(&tmp).ok()?;
                             Some(
-                                if reader.archive().folders.iter().any(
-                                    |folder| {
-                                        folder.coders.iter().any(|coder| {
-                                            coder
-                                                .decompression_method_id()
-                                                == sevenz_rust::SevenZMethod::ID_AES256SHA256
-                                        })
-                                    },
-                                ) {
+                                if reader.archive().is_encrypted() {
                                     Encrypted
                                 } else {
                                     Plain
@@ -28698,6 +28666,16 @@ fn repair_salvage(path: &Path, out_path: &Path) -> io::Result<()> {
     if inputs.iter().any(|p| same_path(p, out_path)) {
         return Err(bad(
             "repair output must differ from the input archive; choose another output name",
+        ));
+    }
+    // A hybrid file carries two archive layers in
+    // sequence. Salvage reads the detected layer only, so
+    // rebuilding it would silently drop the other layer
+    // (which may be the encrypted one) and report a
+    // complete repair. Refuse with the input untouched.
+    if hybrid_sfx_layers(path) {
+        return Err(bad(
+            "cannot salvage a file carrying two archive layers; extract each layer separately first",
         ));
     }
     // Partial listing: a truncated later header must not lose
@@ -29277,6 +29255,16 @@ pub fn repair(path: &Path, out: Option<&Path>) -> io::Result<()> {
     {
         return Err(bad(
             "archive headers are encrypted and no usable recovery record was found; repair needs the password (-p<password>)",
+        ));
+    }
+    // Salvage (either route below) reads one layer only:
+    // a hybrid file's other layer would be dropped
+    // silently, so refuse with the input untouched.
+    // Exact reconstruction above is exempt: it preserves
+    // the whole file byte for byte.
+    if hybrid_sfx_layers(path) {
+        return Err(bad(
+            "cannot salvage a file carrying two archive layers; extract each layer separately first",
         ));
     }
     // Non-ZIP archives have no local headers to scan: salvage the
@@ -30350,15 +30338,8 @@ pub fn convert(input: &Path, output: &Path) -> io::Result<()> {
     // plaintext.
     let input_header_encrypted = match detect(&input_abs) {
         Ok(Format::Rar) => header_encrypted_any(&input_abs),
-        Ok(Format::SevenZ) => {
-            password().is_some()
-                && sevenz_rust::SevenZReader::open(
-                    &input_abs,
-                    sevenz_rust::Password::empty(),
-                )
-                .is_err()
-                && sevenz_open(&input_abs).is_ok()
-        }
+        Ok(Format::SevenZ) => sevenz_open(&input_abs)
+            .is_ok_and(|reader| reader.archive().header_encrypted),
         _ => false,
     };
     let tar_output = matches!(
@@ -32979,7 +32960,10 @@ fn hp_rar5_payload_proof(
     if bp != body.len() {
         return None;
     }
-    let (key, _hash_key, check) = rar5_keys(pw, &salt, kdf);
+    // Charged to the aggregate budget: a scan that
+    // validates candidate after candidate must not get
+    // a fresh derivation allowance for each one.
+    let (key, _hash_key, check) = rar5_keys_charged(pw, &salt, kdf)?;
     if let Some(stored) = stored {
         if !password_check_matches(&check, &stored) {
             return None;
@@ -42911,7 +42895,10 @@ fn decrypt_rar5_headers(path: &Path, out_file: File) -> io::Result<bool> {
     if bp != body.len() {
         return Err(bad("corrupt RAR5 encryption header"));
     }
-    let (key, _hash_key, check) = rar5_keys(&pw, &salt, kdf);
+    let (key, _hash_key, check) = rar5_keys_charged(&pw, &salt, kdf)
+        .ok_or_else(|| {
+            bad("encryption key derivation work limit exceeded")
+        })?;
     if let Some(stored) = stored {
         if !password_check_matches(&check, &stored) {
             return Err(bad_password("wrong password for header-encrypted archive"));
@@ -45392,6 +45379,120 @@ pub(crate) fn rar5_encryption_header_well_formed(header: &[u8]) -> bool {
         hp += 12;
     }
     hp == header.len()
+}
+
+/// Aggregate RAR5 key-derivation budget for one
+/// operation, in PBKDF2 iterations. A per-archive budget
+/// resets every time an operation reopens the archive
+/// (per entry, per volume probe, per validation
+/// candidate), so a forged archive with a fresh salt at
+/// a high count on every header could demand unbounded
+/// hashing across those reopens. Derivations from
+/// untrusted headers are therefore charged here, once
+/// per distinct (password, salt, count), and identical
+/// derivations reuse the cached keys instead of paying
+/// again. Writing uses the encoder's own count and is
+/// not charged. The budget resets at the operation
+/// boundary in `main`, never per archive.
+const RAR5_KDF_WORK_BUDGET: u64 = 1 << 26;
+const RAR5_KDF_CACHE_ENTRIES: usize = 64;
+
+struct Rar5KdfState {
+    work: u64,
+    // (SHA-256 of the password, salt, count, keys). The
+    // password itself is never retained.
+    cache: Vec<([u8; 32], [u8; 16], u8, ([u8; 32], [u8; 32], [u8; 12]))>,
+}
+
+thread_local! {
+    static RAR5_KDF_STATE: std::cell::RefCell<Rar5KdfState> =
+        const {
+            std::cell::RefCell::new(Rar5KdfState {
+                work: 0,
+                cache: Vec::new(),
+            })
+        };
+}
+
+/// Start a fresh aggregate derivation budget for a new
+/// operation, wiping cached keys.
+pub(crate) fn reset_rar5_kdf_budget() {
+    RAR5_KDF_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.work = 0;
+        for (_, _, _, (key, hash_key, _)) in state.cache.iter_mut() {
+            wipe_bytes(key);
+            wipe_bytes(hash_key);
+        }
+        state.cache.clear();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn exhaust_rar5_kdf_budget_for_test() {
+    RAR5_KDF_STATE.with(|state| {
+        state.borrow_mut().work = RAR5_KDF_WORK_BUDGET;
+    });
+}
+
+/// Derive RAR5 keys for an untrusted header, charged to
+/// the aggregate budget. None when the count is out of
+/// range or the budget is spent: the caller refuses
+/// before any derivation work happens.
+pub(crate) fn rar5_keys_charged(
+    password: &str,
+    salt: &[u8; 16],
+    kdf: u8,
+) -> Option<([u8; 32], [u8; 32], [u8; 12])> {
+    use sha2::{Digest, Sha256};
+    if !rar5_kdf_in_range(kdf) {
+        return None;
+    }
+    let password_hash: [u8; 32] =
+        Sha256::digest(password.as_bytes()).into();
+    let cached = RAR5_KDF_STATE.with(|state| {
+        state
+            .borrow()
+            .cache
+            .iter()
+            .find(|(hash, s, k, _)| {
+                *hash == password_hash && s == salt && *k == kdf
+            })
+            .map(|(_, _, _, keys)| *keys)
+    });
+    if let Some(keys) = cached {
+        return Some(keys);
+    }
+    let work = 1u64 << kdf;
+    let charged = RAR5_KDF_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        match state
+            .work
+            .checked_add(work)
+            .filter(|total| *total <= RAR5_KDF_WORK_BUDGET)
+        {
+            Some(total) => {
+                state.work = total;
+                true
+            }
+            None => false,
+        }
+    });
+    if !charged {
+        return None;
+    }
+    let keys = rar5_keys(password, salt, kdf);
+    RAR5_KDF_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.cache.len() >= RAR5_KDF_CACHE_ENTRIES {
+            let (_, _, _, (mut key, mut hash_key, _)) =
+                state.cache.remove(0);
+            wipe_bytes(&mut key);
+            wipe_bytes(&mut hash_key);
+        }
+        state.cache.push((password_hash, *salt, kdf, keys));
+    });
+    Some(keys)
 }
 
 /// Constant-time password-check comparison: the stored
@@ -48444,6 +48545,14 @@ pub fn archive_meta(path: &Path) -> ArchiveMeta {
                 meta.version_to_extract = Some(format!("{}.{}", head[6], head[7]));
             }
             meta.sfx_size = 0;
+            // Header-only encryption counts, and a damaged
+            // archive that cannot be proven plain reports
+            // unknown rather than unencrypted.
+            meta.encryption = match salvage_sevenz_encryption(path) {
+                SalvageEncryption::Encrypted => Some(true),
+                SalvageEncryption::Plain => Some(false),
+                SalvageEncryption::Unknown => None,
+            };
         }
         _ => {}
     }
@@ -56414,6 +56523,168 @@ mod tests {
         let mut zip = zip::ZipArchive::new(File::open(&out).unwrap()).unwrap();
         assert!(zip.by_index(0).is_err());
         set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_of_header_only_encrypted_7z_stays_encrypted() {
+        // A 7z whose header folder is AES-encrypted while
+        // its data folders are plain: opening consumes the
+        // header folder, so a folders-only check reads the
+        // archive as plain and salvage rebuilds plaintext.
+        fn varint(mut value: u64) -> Vec<u8> {
+            let mut first = 0u8;
+            let mut mask = 0x80u8;
+            let mut i = 0;
+            while i < 8 {
+                if value < (1u64 << (7 * (i + 1))) {
+                    first |= (value >> (8 * i)) as u8;
+                    break;
+                }
+                first |= mask;
+                mask >>= 1;
+                i += 1;
+            }
+            let mut out = vec![first];
+            while i > 0 {
+                out.push((value & 0xff) as u8);
+                value >>= 8;
+                i -= 1;
+            }
+            out
+        }
+        let dir = unique_temp_dir("rustrar-salvage-7z-hp-test").unwrap();
+        let src = dir.join("secret.txt");
+        fs::write(&src, b"header only secret").unwrap();
+        let plain = dir.join("plain.7z");
+        set_password(None);
+        env::remove_var("RUSTAR_HP");
+        create_archive(&plain, &[src.to_string_lossy().into_owned()]).unwrap();
+        let bytes = fs::read(&plain).unwrap();
+        let next_off =
+            u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+        let next_size =
+            u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
+        let packed = &bytes[32..32 + next_off];
+        let raw_header = &bytes[32 + next_off..32 + next_off + next_size];
+        assert_eq!(raw_header[0], 0x01, "tiny archive keeps a raw header");
+        // Encrypt the raw header as a one-coder AES folder.
+        let mut options = sevenz_rust::AesEncoderOptions::new(
+            sevenz_rust::Password::from("hp7zpw"),
+        );
+        options.num_cycles_power = 8;
+        let mut enc_header = Vec::new();
+        {
+            let counting =
+                sevenz_rust::lzma::CountingWriter::new(&mut enc_header);
+            let mut enc =
+                sevenz_rust::Aes256Sha256Encoder::new(counting, &options)
+                    .unwrap();
+            enc.write_all(raw_header).unwrap();
+            enc.write(&[]).unwrap();
+        }
+        let mut descriptor = vec![0x17u8, 0x06];
+        descriptor.extend(varint(packed.len() as u64));
+        descriptor.extend(varint(1));
+        descriptor.push(0x09);
+        descriptor.extend(varint(enc_header.len() as u64));
+        descriptor.push(0x00);
+        descriptor.extend([0x07, 0x0b]);
+        descriptor.extend(varint(1));
+        descriptor.push(0x00);
+        descriptor.extend(varint(1));
+        descriptor.push(0x24);
+        descriptor.extend([0x06, 0xf1, 0x07, 0x01]);
+        descriptor.push(34);
+        descriptor.extend(options.properties());
+        descriptor.push(0x0c);
+        descriptor.extend(varint(raw_header.len() as u64));
+        descriptor.push(0x0a);
+        descriptor.push(0x01);
+        descriptor.extend(crc32(raw_header).to_le_bytes());
+        descriptor.extend([0x00, 0x08, 0x00, 0x00]);
+        let mut crafted = Vec::new();
+        crafted.extend(b"7z\xbc\xaf\x27\x1c\x00\x02");
+        crafted.extend([0u8; 4]);
+        crafted.extend(
+            ((packed.len() + enc_header.len()) as u64).to_le_bytes(),
+        );
+        crafted.extend((descriptor.len() as u64).to_le_bytes());
+        crafted.extend(crc32(&descriptor).to_le_bytes());
+        let start_crc = crc32(&crafted[12..32]);
+        crafted[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        crafted.extend(packed);
+        crafted.extend(&enc_header);
+        crafted.extend(&descriptor);
+        let arc = dir.join("header-only.7z");
+        fs::write(&arc, &crafted).unwrap();
+
+        set_password(Some("hp7zpw".to_string()));
+        let reader = sevenz_open(&arc).unwrap();
+        assert!(reader.archive().header_encrypted);
+        assert!(
+            reader.archive().folders.iter().all(|folder| folder
+                .coders
+                .iter()
+                .all(|coder| coder.decompression_method_id()
+                    != sevenz_rust::SevenZMethod::ID_AES256SHA256)),
+            "data folders are plain in this fixture"
+        );
+        assert_eq!(
+            salvage_input_encryption(&arc),
+            SalvageEncryption::Encrypted
+        );
+        assert_eq!(archive_meta(&arc).encryption, Some(true));
+        let out = dir.join("rebuilt.zip");
+        repair_salvage(&arc, &out).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&out).unwrap()).unwrap();
+        assert_eq!(zip.len(), 1);
+        let mut entry = zip.by_index_decrypt(0, b"hp7zpw").unwrap();
+        assert!(entry.encrypted());
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "header only secret");
+        drop(entry);
+        // Without the password, salvage refuses and writes
+        // nothing instead of rebuilding plaintext.
+        set_password(None);
+        assert_eq!(
+            salvage_input_encryption(&arc),
+            SalvageEncryption::Encrypted
+        );
+        let refused = dir.join("refused.zip");
+        assert!(repair_salvage(&arc, &refused).is_err());
+        assert!(!refused.exists());
+        assert_eq!(fs::read(&arc).unwrap(), crafted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_of_hybrid_layers_refuses_byte_identical() {
+        // Two archive layers in sequence: salvage reads
+        // one layer only, so it must refuse instead of
+        // rebuilding half the file and reporting success.
+        let dir = unique_temp_dir("rustrar-salvage-hybrid-test").unwrap();
+        let src = dir.join("a.txt");
+        fs::write(&src, b"layer data").unwrap();
+        let rar_path = dir.join("layer.rar");
+        let zip_path = dir.join("layer.zip");
+        set_password(None);
+        create_archive(&rar_path, &[src.to_string_lossy().into_owned()])
+            .unwrap();
+        create_archive(&zip_path, &[src.to_string_lossy().into_owned()])
+            .unwrap();
+        let mut hybrid = b"MZ".to_vec();
+        hybrid.extend(vec![0u8; 62]);
+        hybrid.extend(fs::read(&rar_path).unwrap());
+        hybrid.extend(fs::read(&zip_path).unwrap());
+        let hybrid_path = dir.join("hybrid.exe");
+        fs::write(&hybrid_path, &hybrid).unwrap();
+        assert!(hybrid_sfx_layers(&hybrid_path));
+        let out = dir.join("rebuilt.zip");
+        assert!(repair(&hybrid_path, Some(&out)).is_err());
+        assert!(!out.exists());
+        assert_eq!(fs::read(&hybrid_path).unwrap(), hybrid);
         let _ = fs::remove_dir_all(&dir);
     }
 
