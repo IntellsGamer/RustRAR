@@ -45,6 +45,27 @@ pub struct Archive {
     pub sub_streams_info: Option<SubStreamsInfo>,
     pub files: Vec<SevenZArchiveEntry>,
     pub stream_map: StreamMap,
+    /// The header itself was stored in an encoded header
+    /// folder carrying the AES coder. The header folder is
+    /// consumed while opening and is not part of `folders`
+    /// (those describe the file data), so without this flag
+    /// a header-only-encrypted archive is indistinguishable
+    /// from a plain one once opened.
+    pub header_encrypted: bool,
+}
+
+impl Archive {
+    /// True when any part of the archive is encrypted: the
+    /// header, or any data folder.
+    pub fn is_encrypted(&self) -> bool {
+        self.header_encrypted
+            || self.folders.iter().any(|folder| {
+                folder.coders.iter().any(|coder| {
+                    coder.decompression_method_id()
+                        == SevenZMethod::ID_AES256SHA256
+                })
+            })
+    }
 }
 
 #[derive(Debug, Default, Clone)]

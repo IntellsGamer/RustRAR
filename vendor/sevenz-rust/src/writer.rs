@@ -2,7 +2,10 @@ mod pack_info;
 mod seq_reader;
 mod unpack_info;
 
-use crate::{archive::*, encoders, lzma::*, reader::CRC32, Error, SevenZArchiveEntry};
+use crate::{
+    archive::*, encoders, lzma::*, method_options::MethodOptions, reader::CRC32, Error,
+    SevenZArchiveEntry,
+};
 use bit_set::BitSet;
 use byteorder::*;
 use std::{
@@ -85,8 +88,10 @@ impl SevenZWriter<File> {
 impl<W: Write + Seek> SevenZWriter<W> {
     /// Prepares writer to write a 7z archive to
     pub fn new(mut writer: W) -> Result<Self> {
-        #[cfg(feature = "aes256")]
-        crate::reset_kdf_budget();
+        // Writing does not reset the derivation budget:
+        // it is an operation-scoped bound on untrusted
+        // input (see `reset_kdf_budget`), and write-side
+        // derivations are not charged to it.
         writer
             .seek(std::io::SeekFrom::Start(
                 crate::archive::SIGNATURE_HEADER_SIZE,
@@ -99,7 +104,14 @@ impl<W: Write + Seek> SevenZWriter<W> {
             content_methods: Arc::new(vec![SevenZMethodConfiguration::new(SevenZMethod::LZMA2)]),
             pack_info: Default::default(),
             unpack_info: Default::default(),
-            encrypt_header: true,
+            // Header encryption is opt-in: a default of
+            // true with no AES method configured cannot be
+            // honoured, and silently writing a plain header
+            // under an encrypt request is a downgrade.
+            // Callers that want it set it explicitly, and
+            // `finish` then refuses if no AES method is
+            // configured instead of leaking the header.
+            encrypt_header: false,
         })
     }
 
@@ -118,8 +130,10 @@ impl<W: Write + Seek> SevenZWriter<W> {
         self
     }
 
-    /// Whether to enable encrypt-header
-    /// Default's true
+    /// Whether to enable encrypt-header. Default is
+    /// false; enabling it without an AES content method
+    /// makes `finish` fail rather than write a plain
+    /// header.
     pub fn set_encrypt_header(&mut self, enabled: bool) {
         self.encrypt_header = enabled;
     }
@@ -174,17 +188,22 @@ impl<W: Write + Seek> SevenZWriter<W> {
             if let Some(mut r) = reader {
                 let mut compressed_len = 0;
                 let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
-                let content_methods = if entry.content_methods.is_empty() {
+                let configured_methods = if entry.content_methods.is_empty() {
                     &self.content_methods
                 } else {
                     &entry.content_methods
                 };
+                // Each folder gets its own AES salt/IV: the
+                // configured options are a template, and
+                // reusing them verbatim would give every
+                // folder the same key and CBC chain.
+                let content_methods = Self::fresh_methods(configured_methods);
                 let mut more_sizes: Vec<Rc<Cell<usize>>> =
                     Vec::with_capacity(content_methods.len() - 1);
 
                 let (crc, size) = {
                     let mut w =
-                        Self::create_writer(content_methods, &mut compressed, &mut more_sizes)?;
+                        Self::create_writer(&content_methods, &mut compressed, &mut more_sizes)?;
                     let mut write_len = 0;
                     let mut w = CompressWrapWriter::new(&mut w, &mut write_len);
                     let mut buf = [0u8; 4096];
@@ -254,11 +273,13 @@ impl<W: Write + Seek> SevenZWriter<W> {
         assert_eq!(r.reader_len(), entries.len());
         let mut compressed_len = 0;
         let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
-        let content_methods = &self.content_methods;
+        // One solid block is one folder, with its own
+        // AES salt/IV like any other folder.
+        let content_methods = Self::fresh_methods(&self.content_methods);
         let mut more_sizes: Vec<Rc<Cell<usize>>> = Vec::with_capacity(content_methods.len() - 1);
 
         let (crc, size) = {
-            let mut w = Self::create_writer(content_methods, &mut compressed, &mut more_sizes)?;
+            let mut w = Self::create_writer(&content_methods, &mut compressed, &mut more_sizes)?;
             let mut write_len = 0;
             let mut w = CompressWrapWriter::new(&mut w, &mut write_len);
             let mut buf = [0u8; 4096];
@@ -339,6 +360,29 @@ impl<W: Write + Seek> SevenZWriter<W> {
 
         self.files.extend(entries);
         Ok(self)
+    }
+
+    /// A copy of the configured methods with fresh AES
+    /// salt/IV for one folder. The encoder and the
+    /// folder descriptor in the header must describe the
+    /// same options, so the refreshed copy is what both
+    /// the encoding and the unpack info use.
+    fn fresh_methods(
+        methods: &Arc<Vec<SevenZMethodConfiguration>>,
+    ) -> Arc<Vec<SevenZMethodConfiguration>> {
+        let refreshed: Vec<SevenZMethodConfiguration> = methods
+            .iter()
+            .map(|conf| {
+                let mut conf = conf.clone();
+                #[cfg(feature = "aes256")]
+                if let Some(MethodOptions::Aes(options)) = &conf.options {
+                    conf.options =
+                        Some(MethodOptions::Aes(options.refreshed()));
+                }
+                conf
+            })
+            .collect();
+        Arc::new(refreshed)
     }
 
     fn create_writer<'a, O: Write + 'a>(
@@ -423,10 +467,21 @@ impl<W: Write + Seek> SevenZWriter<W> {
                     break;
                 }
             }
+            if methods.is_empty() {
+                // Header encryption was requested but no
+                // AES method is configured: refuse instead
+                // of writing the header in plain form.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "header encryption requested without an AES method",
+                ));
+            }
         }
         methods.push(SevenZMethodConfiguration::new(SevenZMethod::LZMA));
 
-        let methods = Arc::new(methods);
+        // The header folder is a folder like any other:
+        // its AES salt/IV must not repeat a data folder's.
+        let methods = Self::fresh_methods(&Arc::new(methods));
 
         let mut encoded_data = Vec::with_capacity(size as usize / 2);
 
@@ -441,8 +496,12 @@ impl<W: Write + Seek> SevenZWriter<W> {
 
         let compress_crc = compressed.crc_value();
         let compress_size = *compressed.bytes_written;
-        if compress_size as u64 + 20 >= size {
-            // compression made it worse. Write raw data
+        if !self.encrypt_header && compress_size as u64 + 20 >= size {
+            // Compression made it worse and nothing needs
+            // hiding: write the raw header. Under header
+            // encryption this fallback would leak every
+            // entry name, so the encoded header is written
+            // however small the archive is.
             header.write_all(&raw_header)?;
             return Ok(());
         }
@@ -646,6 +705,145 @@ fn write_bit_set<W: Write>(mut write: W, bs: &BitSet) -> std::io::Result<()> {
         write.write_u8(cache)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "aes256"))]
+mod tests {
+    use super::*;
+    use crate::{aes256sha256::AesEncoderOptions, Password, SevenZReader};
+    use std::collections::HashSet;
+    use std::io::Cursor;
+
+    fn build(entries: &[(&str, &[u8])], encrypt_header: bool) -> Vec<u8> {
+        let mut writer = SevenZWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_content_methods(vec![
+            AesEncoderOptions::new(Password::from("pw")).into(),
+            SevenZMethod::LZMA2.into(),
+        ]);
+        writer.set_encrypt_header(encrypt_header);
+        for (name, body) in entries {
+            let mut entry = SevenZArchiveEntry::new();
+            entry.name = name.to_string();
+            entry.has_stream = true;
+            writer.push_archive_entry(entry, Some(*body)).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn aes_properties(archive: &Archive) -> Vec<Vec<u8>> {
+        archive
+            .folders
+            .iter()
+            .flat_map(|folder| folder.coders.iter())
+            .filter(|coder| {
+                coder.decompression_method_id()
+                    == SevenZMethod::ID_AES256SHA256
+            })
+            .map(|coder| coder.properties.clone())
+            .collect()
+    }
+
+    #[test]
+    fn each_folder_gets_fresh_salt_and_iv_at_standard_cycles() {
+        crate::reset_kdf_budget();
+        let bytes = build(
+            &[
+                ("a.txt", b"identical plaintext"),
+                ("b.txt", b"identical plaintext"),
+                ("c.txt", b"identical plaintext"),
+            ],
+            false,
+        );
+        let len = bytes.len() as u64;
+        let reader =
+            SevenZReader::new(Cursor::new(bytes), len, Password::from("pw"))
+                .unwrap();
+        let props = aes_properties(reader.archive());
+        assert_eq!(props.len(), 3);
+        let unique: HashSet<&Vec<u8>> = props.iter().collect();
+        assert_eq!(unique.len(), 3, "salt/IV must not repeat across folders");
+        for prop in &props {
+            assert_eq!(prop[0] & 0x3f, 19, "standard cycle count");
+            assert_eq!(prop.len(), 34);
+        }
+        assert!(!reader.archive().header_encrypted);
+        assert!(reader.archive().is_encrypted());
+    }
+
+    #[test]
+    fn small_archive_header_encryption_does_not_leak_names() {
+        crate::reset_kdf_budget();
+        // One tiny entry: the encoded header is larger
+        // than the raw header, which used to trigger a
+        // plain-header fallback under header encryption.
+        let bytes = build(&[("secret-name.txt", b"x")], true);
+        let name_utf16: Vec<u8> = "secret-name.txt"
+            .encode_utf16()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        assert!(
+            !bytes
+                .windows(name_utf16.len())
+                .any(|w| w == name_utf16.as_slice()),
+            "entry name must not appear in plain form"
+        );
+        assert!(
+            SevenZReader::new(
+                Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+                Password::empty()
+            )
+            .is_err(),
+            "header-encrypted archive must not open without the password"
+        );
+        let reader = SevenZReader::new(
+            Cursor::new(bytes.clone()),
+            bytes.len() as u64,
+            Password::from("pw"),
+        )
+        .unwrap();
+        assert!(reader.archive().header_encrypted);
+        assert!(reader.archive().is_encrypted());
+        assert_eq!(reader.archive().files[0].name(), "secret-name.txt");
+    }
+
+    #[test]
+    fn encrypt_header_without_aes_method_refuses() {
+        let mut writer = SevenZWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_encrypt_header(true);
+        let mut entry = SevenZArchiveEntry::new();
+        entry.name = "a.txt".to_string();
+        entry.has_stream = true;
+        writer.push_archive_entry(entry, Some(&b"data"[..])).unwrap();
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn opening_archives_does_not_reset_kdf_budget() {
+        crate::reset_kdf_budget();
+        let bytes = build(&[("a.txt", b"data")], true);
+        // Spend the whole budget on unrelated derivations,
+        // then open: the header derivation must be charged
+        // against the same aggregate, not a fresh one.
+        crate::aes256sha256::exhaust_kdf_budget_for_test();
+        assert!(
+            SevenZReader::new(
+                Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+                Password::from("pw")
+            )
+            .is_err(),
+            "aggregate budget must span opens within an operation"
+        );
+        crate::reset_kdf_budget();
+        assert!(SevenZReader::new(
+            Cursor::new(bytes.clone()),
+            bytes.len() as u64,
+            Password::from("pw")
+        )
+        .is_ok());
+        crate::reset_kdf_budget();
+    }
 }
 
 struct CompressWrapWriter<'a, W> {

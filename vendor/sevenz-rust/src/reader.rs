@@ -188,11 +188,14 @@ impl Archive {
         reader_len: u64,
         password: &[u8],
     ) -> Result<Archive, Error> {
-        // One aggregate key-derivation budget per archive:
-        // the header folder and every data folder opened
-        // from this archive share it.
-        #[cfg(feature = "aes256")]
-        crate::reset_kdf_budget();
+        // Key derivation is charged to the aggregate
+        // budget (see `reset_kdf_budget`), which the caller
+        // resets at an operation boundary. Opening an
+        // archive must not reset it: an operation that
+        // reopens an archive per entry, or validates many
+        // candidate archives in sequence, would otherwise
+        // get a fresh budget for every open and the total
+        // derivation work would be unbounded.
         let mut signature = [0; 6];
         reader.read_exact(&mut signature).map_err(Error::io)?;
         if signature != SEVEN_Z_SIGNATURE {
@@ -361,12 +364,23 @@ impl Archive {
         let mut header = if nid == K_ENCODED_HEADER {
             let (mut out_reader, buf_size) =
                 Self::read_encoded_header(&mut buf_reader, reader, &mut archive, password)?;
+            // The encoded header's folder describes the
+            // header stream, not file data; record whether
+            // it was encrypted before the folder list is
+            // replaced by the data folders inside it.
+            let header_encrypted = archive.folders.iter().any(|folder| {
+                folder.coders.iter().any(|coder| {
+                    coder.decompression_method_id()
+                        == SevenZMethod::ID_AES256SHA256
+                })
+            });
             buf.clear();
             buf.resize(buf_size, 0);
             out_reader
                 .read_exact(&mut buf)
                 .map_err(|e| Error::bad_password(e, !password.is_empty()))?;
             archive = Archive::default();
+            archive.header_encrypted = header_encrypted;
             buf_reader = buf.as_slice();
             nid = read_u8(&mut buf_reader)?;
             buf_reader
@@ -389,6 +403,16 @@ impl Archive {
         password: &[u8],
     ) -> Result<(Box<dyn Read + 'r>, usize), Error> {
         Self::read_streams_info(header, archive)?;
+        // The encoded header is one packed stream decoded
+        // by one folder. Extra folders would describe
+        // packed bytes nothing accounts for, so the exact
+        // shape is required instead of silently using the
+        // first folder and ignoring the rest.
+        if archive.folders.len() != 1 || archive.pack_sizes.len() != 1 {
+            return Err(Error::other(
+                "encoded header must carry exactly one folder",
+            ));
+        }
         let folder = archive
             .folders
             .first()
