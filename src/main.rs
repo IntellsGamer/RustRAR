@@ -382,11 +382,23 @@ macro_rules! println {
             stdout_line("")
         }
     };
-    ($($arg:tt)*) => {
-        if quiet_level() == 0 {
-            stdout_line(&format!($($arg)*))
+    ($($arg:tt)*) => {{
+        let msg = format!($($arg)*);
+        // A warning is a warning on either stream: several
+        // salvage/repair paths report through println!, and
+        // a successful run that warned exits 1. Product
+        // output of a data command is not a message, so a
+        // listing line that merely starts with the word
+        // does not count.
+        if msg.starts_with("warning:")
+            && DATA_STDOUT_DEPTH.with(|d| d.get()) == 0
+        {
+            WARNING_EMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-    };
+        if quiet_level() == 0 {
+            stdout_line(&msg)
+        }
+    }};
 }
 
 macro_rules! eprintln {
@@ -509,7 +521,7 @@ fn exit_code_for(e: &io::Error) -> u8 {
     else if has(&["wrong password", "bad password", "password required", "password is incorrect", "password incorrect", "incorrect password", "provided password", "authentication failed", "encrypted entry", "headers are encrypted", "header encryption requested without", "decrypt"]) { 11 }
     else if has(&["locked archive", "archive is locked", "is locked"]) { 4 }
     else if has(&["crc", "checksum", "hash mismatch"]) { 3 }
-    else if has(&["header corrupt", "bad archive", "corrupt", "not an archive", "invalid archive", "truncated", "unexpected end", "unknown archive format", "damaged archive", "archive is damaged"]) { 13 }
+    else if has(&["header corrupt", "bad archive", "corrupt", "not an archive", "invalid archive", "truncated", "unexpected end", "unknown archive format", "damaged archive", "archive is damaged", "unsupported zip method", "unknown cab compression"]) { 13 }
     else if has(&["no files", "no matching", "no entries match", "no file entries match", "no entries could", "not found in archive", "no such entry", "nothing to", "entries match the selection"]) { 10 }
     else if m.starts_with("entry ") && m.contains(" not found") { 10 }
     else if has(&["limit exceeded", "user limit", "-lim"]) { 15 }
@@ -9140,47 +9152,97 @@ fn version_name(name: &str, k: u32) -> String {
     format!("{name};{k}")
 }
 
+/// `target; k` as a path, preserving non-UTF8 name bytes:
+/// building the name through a lossy string would rotate a
+/// different file than the one being overwritten.
+fn version_path(target: &Path, k: u32) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(";{k}"));
+    PathBuf::from(name)
+}
+
+/// Version number of a sibling name `base;k`, compared in
+/// native name units so non-UTF8 bases match exactly.
+fn sibling_version(base: &std::ffi::OsStr, name: &std::ffi::OsStr) -> Option<u32> {
+    // Native name units widened to a common form, so the
+    // suffix check below is the same code on every platform:
+    // bytes on Unix, UTF-16 units on Windows.
+    #[cfg(unix)]
+    let (base, name) = {
+        use std::os::unix::ffi::OsStrExt;
+        (
+            base.as_bytes().iter().map(|&b| b as u32).collect::<Vec<u32>>(),
+            name.as_bytes().iter().map(|&b| b as u32).collect::<Vec<u32>>(),
+        )
+    };
+    #[cfg(windows)]
+    let (base, name) = {
+        use std::os::windows::ffi::OsStrExt;
+        (
+            base.encode_wide().map(|c| c as u32).collect::<Vec<u32>>(),
+            name.encode_wide().map(|c| c as u32).collect::<Vec<u32>>(),
+        )
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (base, name) = (
+        base.to_string_lossy().bytes().map(|b| b as u32).collect::<Vec<u32>>(),
+        name.to_string_lossy().bytes().map(|b| b as u32).collect::<Vec<u32>>(),
+    );
+    let rest = name.strip_prefix(base.as_slice())?;
+    if rest.first() != Some(&(';' as u32)) || rest.len() < 2 {
+        return None;
+    }
+    let mut k: u32 = 0;
+    for &unit in &rest[1..] {
+        let digit = unit.checked_sub('0' as u32)?;
+        if digit > 9 {
+            return None;
+        }
+        k = k.checked_mul(10)?.checked_add(digit)?;
+    }
+    (k > 0).then_some(k)
+}
+
 /// Rotate an existing extracted file into the version chain before
 /// it is overwritten: `name` -> `name;1`, old `name;1` -> `name;2`,
 /// ... Versions past the cap are deleted. A version slot occupied
-/// by a directory is an error before anything is touched.
+/// by a directory is an error before anything is touched. The
+/// chain may be sparse (a lone `name;100`, or `;1` beside
+/// `;200`): the parent directory is scanned once instead of
+/// probing names up to a gap, so no version is missed.
 fn rotate_disk_versions(target: &Path, cap: Option<u32>) -> io::Result<()> {
-    let mut existing: Vec<u32> = Vec::new();
-    for k in 1..=9999u32 {
-        let cand = PathBuf::from(version_name(&target.to_string_lossy(), k));
-        match fs::symlink_metadata(&cand) {
-            Ok(m) if m.is_dir() => {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let base = target.file_name().unwrap_or_default();
+    let mut existing: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if let Some(k) = sibling_version(base, &entry.file_name()) {
+            let cand = entry.path();
+            if fs::symlink_metadata(&cand).is_ok_and(|m| m.is_dir()) {
                 return Err(bad(&format!(
                     "cannot keep previous version: {} is a directory",
                     cand.display()
                 )));
             }
-            Ok(_) => existing.push(k),
-            Err(_) => {
-                // Stop scanning after a long gap past the last hit,
-                // so an ordinary overwrite does not stat 9999 names.
-                if existing.last().is_none_or(|&last| k > last + 64) && k > 64 {
-                    break;
-                }
-            }
+            existing.push((k, cand));
         }
     }
+    existing.sort_by_key(|(k, _)| *k);
     // Highest first, so a shift never clobbers a version not yet moved.
-    for &k in existing.iter().rev() {
-        let from = PathBuf::from(version_name(&target.to_string_lossy(), k));
-        if cap.is_some_and(|n| k >= n) {
-            fs::remove_file(&from)?;
+    for (k, from) in existing.iter().rev() {
+        if cap.is_some_and(|n| *k >= n) || k.checked_add(1).is_none() {
+            fs::remove_file(from)?;
         } else {
-            let to = PathBuf::from(version_name(&target.to_string_lossy(), k + 1));
-            if fs::symlink_metadata(&to).is_ok() {
-                fs::remove_file(&to)?;
-            }
+            let to = version_path(target, k + 1);
             // A version file that appeared after the scan is
             // an error, never overwritten by the shift.
-            rename_no_replace(&from, &to)?;
+            rename_no_replace(from, &to)?;
         }
     }
-    let first = PathBuf::from(version_name(&target.to_string_lossy(), 1));
+    let first = version_path(target, 1);
     rename_no_replace(target, &first)?;
     println!("kept previous version {}", first.display());
     Ok(())
@@ -14128,7 +14190,8 @@ fn unique_temp_file(prefix: &str, suffix: &str) -> io::Result<(PathBuf, File)> {
 
 /// Open an archive output for writing without following a symlink:
 /// a symlink target is unlinked and replaced, a regular file is
-/// truncated, a missing file is created with create_new.
+/// truncated, a missing file is created with create_new, and a
+/// special file (FIFO, device, socket) is refused.
 fn prepare_output_file(path: &Path) -> io::Result<File> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -14136,8 +14199,103 @@ fn prepare_output_file(path: &Path) -> io::Result<File> {
             create_new_file(path)
         }
         Ok(m) if m.is_dir() => Err(bad(&format!("{} is a directory", path.display()))),
-        Ok(_) => OpenOptions::new().write(true).truncate(true).open(path),
-        Err(_) => create_new_file(path),
+        Ok(m) if m.is_file() => {
+            // Open without truncating, prove the handle is a
+            // regular file, then truncate: a special file
+            // swapped in after the metadata check (a FIFO
+            // would block the open, a device would swallow
+            // or misdirect the archive) is refused instead
+            // of written through. O_NONBLOCK keeps a FIFO
+            // open from blocking before the proof.
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(0o4000); // O_NONBLOCK
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(0x0004); // O_NONBLOCK
+            }
+            let file = opts.open(long_path(path))?;
+            if !file.metadata()?.is_file() {
+                return Err(bad(&format!(
+                    "{} is not a regular file; refusing to write an archive through it",
+                    path.display()
+                )));
+            }
+            file.set_len(0)?;
+            Ok(file)
+        }
+        Ok(_) => Err(bad(&format!(
+            "{} is not a regular file; refusing to write an archive through it",
+            path.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_new_file(path),
+        Err(e) => Err(e),
+    }
+}
+
+thread_local! {
+    /// Final archive name while a staged build writes to a
+    /// sibling temp, so "created" messages name the
+    /// archive the user asked for, not the staging file.
+    static STAGED_OUTPUT_NAME: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn created_display(archive: &Path) -> String {
+    STAGED_OUTPUT_NAME
+        .with(|n| n.borrow().clone())
+        .unwrap_or_else(|| archive.display().to_string())
+}
+
+/// Build an archive beside its target and swap it in only
+/// on success. A failed recreate (unreadable input, full
+/// disk, cancel) leaves the previous archive byte-identical
+/// instead of truncated or half-written, and a failed
+/// fresh create leaves no partial archive behind.
+fn build_staged_archive(
+    archive: &Path,
+    build: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // The swap replaces a regular file or a symlink (the
+    // link itself, never its target); a directory or a
+    // special file at the archive name is refused rather
+    // than renamed over.
+    if let Ok(m) = fs::symlink_metadata(archive) {
+        if !m.is_file() && !m.file_type().is_symlink() {
+            return Err(bad(&format!(
+                "{} is not a regular file; refusing to write an archive through it",
+                archive.display()
+            )));
+        }
+    }
+    if let Some(parent) = archive.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(bad(&format!(
+                "destination directory does not exist: {}",
+                parent.display()
+            )));
+        }
+    }
+    let (tmp, placeholder) = sibling_temp_file(archive)?;
+    drop(placeholder);
+    let tmp_id = stable_file_identity(&tmp);
+    let prev_name = STAGED_OUTPUT_NAME.with(|n| {
+        n.borrow_mut()
+            .replace(archive.display().to_string())
+    });
+    let built = build(&tmp);
+    STAGED_OUTPUT_NAME.with(|n| *n.borrow_mut() = prev_name);
+    match built {
+        Ok(()) => rename_preserving_mode(&tmp, archive),
+        Err(e) => {
+            let _ = remove_staged_file_id(&tmp, tmp_id);
+            Err(e)
+        }
     }
 }
 
@@ -19026,7 +19184,7 @@ fn copy_zip_raw_entry<W: Write>(path: &Path, rec: &ZipCdRecord, out: W) -> io::R
             let mut d = zstd::Decoder::new(limited)?;
             copy_cancel_limited(&mut d, &mut crc_out, rec.uncomp, &format!("corrupt ZIP entry {}", rec.name))?
         }
-        _ => return Err(bad(&format!("unsupported ZIP method {}", method))),
+        _ => return Err(bad_archive(format!("unsupported ZIP method {method}"))),
         })
     })();
     if let Some(tmp) = &aes_tmp {
@@ -19989,19 +20147,76 @@ fn ep4_strip(name: &str, prefix: &str) -> String {
     }
 }
 
+/// Identity of the file a path resolves to, following
+/// links: device+inode on Unix, volume+index on Windows.
+/// A hard link, a symlink and a bind mount all name the
+/// same identity as their target while their paths differ,
+/// which path comparison alone cannot see.
+fn followed_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        // stable_file_identity opens the reparse point
+        // itself; resolving first makes a junction or
+        // symlink name its target's identity.
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        stable_file_identity(&resolved)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Product format for creation, from -af when given and
+/// from the archive name otherwise: (rar, zip, 7z, tar).
+/// Every create-side decision (symlink preservation,
+/// -oh/-oi/-ow support, post steps) keys off this, never
+/// off the filename alone, so -afrar under a .zip name
+/// behaves as RAR throughout.
+fn create_format_flags(name: &str) -> (bool, bool, bool, bool) {
+    let af = env::var("RUSTAR_AF").unwrap_or_default();
+    (
+        af == "rar" || (af.is_empty() && ends_with_ci(name, ".rar")),
+        af == "zip" || (af.is_empty() && is_zip_name(name)),
+        af == "7z" || (af.is_empty() && ends_with_ci(name, ".7z")),
+        af.is_empty() && is_tar_name(name),
+    )
+}
+
 /// Validate inputs and collect the full entry list BEFORE creating any
 /// output file, so failures never leave an empty archive behind.
 fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectEntry>> {
+    collect_entries_preserve(archive, inputs, None)
+}
+
+/// collect_entries with the symlink-preservation decision
+/// made by the caller when it already knows the product
+/// format (a ZIP writer under a .rar name follows links,
+/// a RAR writer under a .zip name preserves them).
+fn collect_entries_preserve(
+    archive: &Path,
+    inputs: &[String],
+    preserve_override: Option<bool>,
+) -> io::Result<Vec<CollectEntry>> {
     let archive_abs = canonical_or_abs(archive);
+    let archive_id = followed_identity(archive);
     let archive_file_name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // RAR5 and TAR store symlinks as links; ZIP/7z follow them.
     // -ol/-ola store links as links in every format; -ol- skips
-    // links entirely instead of following them.
+    // links entirely instead of following them. The product
+    // format decides, not the filename: -afrar under a .zip
+    // name preserves links, -afzip under a .rar name follows.
     let skip_links = ol_mode().as_deref() == Some("skip");
+    let (fmt_rar, _, _, fmt_tar) = create_format_flags(&archive_file_name);
     let preserve_links = !skip_links
         && (matches!(ol_mode().as_deref(), Some("link") | Some("abs"))
-            || ends_with_ci(&archive_file_name, ".rar")
-            || is_tar_name(&archive_file_name));
+            || preserve_override.unwrap_or(fmt_rar || fmt_tar));
     let mut out: Vec<CollectEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -20009,6 +20224,7 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         out: &mut Vec<CollectEntry>,
         seen: &mut HashSet<String>,
         archive_abs: &Path,
+        archive_id: Option<(u64, u64)>,
         disk: PathBuf,
         name: String,
         is_dir: bool,
@@ -20095,15 +20311,38 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                 return;
             }
         }
-        if !is_dir
-            && link_target.is_none()
-            && disk.file_name() == archive_abs.file_name()
-            && canonical_or_abs(&disk) == archive_abs
-        {
-            eprintln!("warning: excluding the output archive itself: {}", disk.display());
-            return;
+        // Self-inclusion by identity, not by name: a hard
+        // link to the archive, a symlink resolving to it
+        // (preserved or followed), and the archive path
+        // itself are all the output file, and archiving it
+        // would read the file being written. A link whose
+        // target is the not-yet-created archive path is
+        // excluded by resolving the link text as well.
+        if !is_dir {
+            let same_identity = archive_id.is_some()
+                && followed_identity(&disk) == archive_id;
+            let same_path = canonical_or_abs(&disk) == archive_abs;
+            let link_to_archive = link_target.is_some()
+                && fs::read_link(&disk).is_ok_and(|target| {
+                    let resolved = if target.is_absolute() {
+                        target
+                    } else {
+                        disk.parent()
+                            .map(|p| p.join(&target))
+                            .unwrap_or(target)
+                    };
+                    canonical_or_abs(&resolved) == archive_abs
+                });
+            if same_identity || same_path || link_to_archive {
+                eprintln!("warning: excluding the output archive itself: {}", disk.display());
+                return;
+            }
         }
-        if !seen.insert(name.to_lowercase()) {
+        // Duplicates fold fully (ß/ss, precomposed vs
+        // decomposed é, final sigma): lowercasing alone
+        // lets two inputs that are one name on a folding
+        // filesystem both into the archive.
+        if !seen.insert(fold_key(&name)) {
             eprintln!("warning: duplicate input skipped: {name}");
             return;
         }
@@ -20155,16 +20394,25 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
     // Iterative walker (deep trees cannot overflow the stack). Loop
     // detection is per-branch (ancestor chain), so the same directory
     // reached via two sibling paths is archived under both names.
+    // Ancestors are directory identities, not paths: a bind
+    // mount of a directory inside itself has a different
+    // canonical path at every level but the same identity,
+    // and path comparison would descend forever.
     fn walk(
         out: &mut Vec<CollectEntry>,
         seen: &mut HashSet<String>,
         archive_abs: &Path,
+        archive_id: Option<(u64, u64)>,
         preserve_links: bool,
         disk: &Path,
         name: &str,
     ) -> io::Result<()> {
-        let mut stack: Vec<(PathBuf, String, Vec<PathBuf>)> =
-            vec![(disk.to_path_buf(), name.to_string(), vec![canonical_or_abs(disk)])];
+        type Ancestors = Vec<(Option<(u64, u64)>, PathBuf)>;
+        let mut stack: Vec<(PathBuf, String, Ancestors)> = vec![(
+            disk.to_path_buf(),
+            name.to_string(),
+            vec![(followed_identity(disk), canonical_or_abs(disk))],
+        )];
         while let Some((dir, dir_name, ancestors)) = stack.pop() {
             // Long paths: canonicalize yields the \\?\ verbatim
             // form children inherit (interop spaces-long-path).
@@ -20176,7 +20424,14 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             if !env::var("RUSTAR_DS").is_ok_and(|v| v == "1") {
                 children.sort();
             }
-            let mut subdirs: Vec<(PathBuf, String, Vec<PathBuf>)> = Vec::new();
+            let mut subdirs: Vec<(PathBuf, String, Ancestors)> = Vec::new();
+            let is_ancestor = |ancestors: &Ancestors, child: &Path| -> bool {
+                let id = followed_identity(child);
+                let canon = canonical_or_abs(child);
+                ancestors.iter().any(|(aid, acanon)| {
+                    (id.is_some() && *aid == id) || *acanon == canon
+                })
+            };
             for child in children {
                 let fname = child
                     .file_name()
@@ -20197,7 +20452,7 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                         let target = fs::read_link(&child)
                             .map(|t| t.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        push(out, seen, archive_abs, child, child_name, false, Some(target));
+                        push(out, seen, archive_abs, archive_id, child, child_name, false, Some(target));
                         continue;
                     }
                     match fs::metadata(&child) {
@@ -20205,20 +20460,19 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                             if !recurse() {
                                 continue;
                             }
-                            let canon = canonical_or_abs(&child);
-                            if ancestors.contains(&canon) {
+                            if is_ancestor(&ancestors, &child) {
                                 eprintln!("warning: directory loop skipped: {}", child.display());
                                 continue;
                             }
                             eprintln!("warning: following symlink to directory: {}", child.display());
-                            push(out, seen, archive_abs, child.clone(), child_name.clone(), true, None);
+                            push(out, seen, archive_abs, archive_id, child.clone(), child_name.clone(), true, None);
                             let mut anc = ancestors.clone();
-                            anc.push(canon);
+                            anc.push((followed_identity(&child), canonical_or_abs(&child)));
                             subdirs.push((child, child_name, anc));
                         }
                         Ok(_) => {
                             eprintln!("warning: following symlink: {}", child.display());
-                            push(out, seen, archive_abs, child, child_name, false, None);
+                            push(out, seen, archive_abs, archive_id, child, child_name, false, None);
                         }
                         Err(e) => {
                             eprintln!("warning: skipping broken symlink {}: {e}", child.display());
@@ -20228,17 +20482,16 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
                     if !recurse() {
                         continue;
                     }
-                    let canon = canonical_or_abs(&child);
-                    if ancestors.contains(&canon) {
+                    if is_ancestor(&ancestors, &child) {
                         eprintln!("warning: directory loop skipped: {}", child.display());
                         continue;
                     }
-                    push(out, seen, archive_abs, child.clone(), child_name.clone(), true, None);
+                    push(out, seen, archive_abs, archive_id, child.clone(), child_name.clone(), true, None);
                     let mut anc = ancestors.clone();
-                    anc.push(canon);
+                    anc.push((followed_identity(&child), canonical_or_abs(&child)));
                     subdirs.push((child, child_name, anc));
                 } else if meta.is_file() {
-                    push(out, seen, archive_abs, child, child_name, false, None);
+                    push(out, seen, archive_abs, archive_id, child, child_name, false, None);
                 } else {
                     eprintln!("warning: skipping special file: {}", child.display());
                 }
@@ -20269,35 +20522,35 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
             } else {
                 name
             };
-            push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name, false, Some(target));
+            push(&mut out, &mut seen, &archive_abs, archive_id, p.to_path_buf(), name, false, Some(target));
         } else if meta.file_type().is_symlink() {
             let m = fs::metadata(p)
                 .map_err(|e| bad(&format!("broken symlink {input}: {e}")))?;
             eprintln!("warning: following symlink: {input}");
             if m.is_dir() {
-                push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name.clone(), true, None);
-                walk(&mut out, &mut seen, &archive_abs, preserve_links, p, &name)?;
+                push(&mut out, &mut seen, &archive_abs, archive_id, p.to_path_buf(), name.clone(), true, None);
+                walk(&mut out, &mut seen, &archive_abs, archive_id, preserve_links, p, &name)?;
             } else {
                 let name = if name.is_empty() {
                     p.file_name().map(|n| decode_raw_name(&os_bytes(n))).unwrap_or_default()
                 } else {
                     name
                 };
-                push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name, false, None);
+                push(&mut out, &mut seen, &archive_abs, archive_id, p.to_path_buf(), name, false, None);
             }
         } else if meta.is_dir() {
             // "." or "/" -> archive children at top level, no prefix entry
             if !name.is_empty() {
-                push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name.clone(), true, None);
+                push(&mut out, &mut seen, &archive_abs, archive_id, p.to_path_buf(), name.clone(), true, None);
             }
-            walk(&mut out, &mut seen, &archive_abs, preserve_links, p, &name)?;
+            walk(&mut out, &mut seen, &archive_abs, archive_id, preserve_links, p, &name)?;
         } else if meta.is_file() {
             let name = if name.is_empty() {
                 p.file_name().map(|n| decode_raw_name(&os_bytes(n))).unwrap_or_default()
             } else {
                 name
             };
-            push(&mut out, &mut seen, &archive_abs, p.to_path_buf(), name, false, None);
+            push(&mut out, &mut seen, &archive_abs, archive_id, p.to_path_buf(), name, false, None);
         } else {
             return Err(bad(&format!("not a regular file: {input}")));
         }
@@ -20405,7 +20658,7 @@ fn collect_entries(archive: &Path, inputs: &[String]) -> io::Result<Vec<CollectE
         for base in bases {
             for (stream, disk) in ntfs_streams(&base.disk) {
                 let name = format!("{}:{stream}", base.name);
-                if !seen.insert(name.to_lowercase()) {
+                if !seen.insert(fold_key(&name)) {
                     eprintln!("warning: duplicate stream skipped: {name}");
                     continue;
                 }
@@ -20700,9 +20953,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
     if !af.is_empty() && !matches!(af.as_str(), "zip" | "rar" | "7z") {
         return Err(bad(&format!("unknown -af format {af} (zip|rar|7z)")));
     }
-    let is_rar = af == "rar" || (af.is_empty() && ends_with_ci(&name, ".rar"));
-    let is_zip = af == "zip" || (af.is_empty() && is_zip_name(&name));
-    let is_7z = af == "7z" || (af.is_empty() && ends_with_ci(&name, ".7z"));
+    let (is_rar, is_zip, is_7z, is_tar) = create_format_flags(&name);
     // -s solid is honored by the 7z and RAR writers; never silently
     // ignore an explicit -s for ZIP/TAR. (A saved solid setting only
     // applies where supported, as before.)
@@ -20890,14 +21141,14 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
             return Err(bad("-en cannot be combined with -qo (the quick-open service header is placed before the end block)"));
         }
     }
-    if oh_active() && !is_rar && !is_tar_name(&name) {
+    if oh_active() && !is_rar && !is_tar {
         // ZIP/7z have no hard-link entry type; storing copies would
         // silently ignore -oh, so refuse instead.
         return Err(bad(
             "-oh hard links are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
         ));
     }
-    if oi_active().is_some() && !is_rar && !is_tar_name(&name) {
+    if oi_active().is_some() && !is_rar && !is_tar {
         // References are hard-link entries; ZIP/7z have no
         // such entry type, so refuse instead of storing
         // copies and silently ignoring -oi.
@@ -20917,7 +21168,7 @@ fn validate_create_switches(archive: &Path) -> io::Result<()> {
         #[cfg(not(unix))]
         return Err(bad("-ow saves the Unix owner/group (uid/gid) and is not available on this platform"));
         #[cfg(unix)]
-        if !is_zip && !is_tar_name(&name) && !is_rar {
+        if !is_zip && !is_tar && !is_rar {
             return Err(bad("-ow owner/group is only supported for ZIP, TAR and RAR archives (7z has no uid/gid field in this writer)"));
         }
     }
@@ -21149,12 +21400,17 @@ fn post_create(archive: &Path) -> io::Result<()> {
         .map(|v| v.parse::<u32>().unwrap_or(5))
         .filter(|&p| p > 0)
         .or(if rr_env.is_none() { preserve_rr } else { None });
-    let is_rar_name = archive
+    // The product format, not the filename: -afzip under a
+    // .rar name must not get a RAR service rebuild, and a
+    // RAR payload under another name still does.
+    let archive_name = archive
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
-        .to_lowercase()
-        .ends_with(".rar");
+        .into_owned();
+    let is_rar_name = create_format_flags(&archive_name).0
+        || (env::var("RUSTAR_AF").map_or(true, |v| v.is_empty())
+            && matches!(detect(archive), Ok(Format::Rar)));
     let encrypt_after =
         env::var("RUSTAR_HENC_ENCRYPT_AFTER_POST").is_ok_and(|v| v == "1");
     if !volume_set
@@ -21352,7 +21608,8 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             ensure_recreate_target_set(archive, "add/update")?;
         }
         ensure_no_trailing_data_set(archive, "add/update")?;
-        if !af.is_empty()
+        if (!af.is_empty()
+            || env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1"))
             && volume_size().is_none()
             && env::var("RUSTAR_VOLUME_ACTIVE").is_err()
         {
@@ -21430,23 +21687,13 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
             }
         }
     }
-    // Freshen-add (`a -f`) replaces the whole archive: with
-    // volumes create_volumes(force) removes the old set, but
-    // a plain archive would otherwise go through the append
-    // path and keep its old entries beside the new input.
-    if env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1")
-        && volume_size().is_none()
-        && env::var("RUSTAR_VOLUME_ACTIVE").is_err()
-    {
-        for p in existing_volume_files(archive) {
-            let id = stable_file_identity(&p);
-            let _ = remove_staged_file_id(&p, id);
-        }
-        if archive.is_file() {
-            let id = stable_file_identity(archive);
-            remove_staged_file_id(archive, id)?;
-        }
-    }
+    // Freshen-add (`a -f`) replaces the whole archive. The
+    // previous archive and set stay in place until the new
+    // archive is built and swapped in below: deleting them
+    // first destroyed the only copy when the build then
+    // failed. The recreate routing further down treats
+    // freshen-add as a deliberate fresh build, and the
+    // captured set parts are removed after the swap.
     // Volume splitting: build the whole archive to a temp sibling,
     // then write native partN volumes for RAR, byte-split
     // archive.001, archive.002, ... for other formats.
@@ -21532,22 +21779,23 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     }
     // A symlink at the archive name is never followed, updated
     // through, or silently replaced: without --force creation is
-    // refused (the victim stays intact); with --force only the
-    // link itself is unlinked and a fresh archive takes its place
-    // (victim still intact). This must run before the update and
-    // stale-format paths below, which otherwise bypass
-    // check_create_target and replace the link with rc0.
-    if let Ok(m) = fs::symlink_metadata(archive) {
-        if m.file_type().is_symlink() {
-            if !force() {
-                return Err(bad(&format!(
-                    "{} already exists (use --force to overwrite)",
-                    archive.display()
-                )));
-            }
-            fs::remove_file(archive)?;
-        }
+    // refused (the victim stays intact); with --force the
+    // staged build below renames over the link itself at
+    // commit time (victim still intact), and a failed build
+    // leaves the link untouched. This must run before the
+    // update and stale-format paths below, which otherwise
+    // bypass check_create_target and replace the link with rc0.
+    let symlink_target = fs::symlink_metadata(archive)
+        .is_ok_and(|m| m.file_type().is_symlink());
+    if symlink_target && !force() {
+        return Err(bad(&format!(
+            "{} already exists (use --force to overwrite)",
+            archive.display()
+        )));
     }
+    let freshen_add = env::var("RUSTAR_FRESHEN_ADD").is_ok_and(|v| v == "1")
+        && volume_size().is_none()
+        && env::var("RUSTAR_VOLUME_ACTIVE").is_err();
     // Existing regular file whose actual format differs from the
     // name (ZIP/tar/stream bytes in a .rar name, or a stale
     // garbage / empty placeholder that detects as nothing):
@@ -21597,12 +21845,14 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // the existing format and entries (a solid RAR repack
     // under `-afzip`, a byte-split resplit under `-afrar`)
     // and the requested product never happened.
-    let format_mismatch = existing_regular
-        && ((!update_mode
-            && (direct_create
-                || (cli_add && (!af.is_empty() || detect_mismatch))
-                || (!af.is_empty() && detect_mismatch)))
-            || (!af.is_empty() && update_mode));
+    let format_mismatch = symlink_target
+        || (existing_regular
+            && (freshen_add
+                || ((!update_mode
+                    && (direct_create
+                        || (cli_add && (!af.is_empty() || detect_mismatch))
+                        || (!af.is_empty() && detect_mismatch)))
+                    || (!af.is_empty() && update_mode))));
     // Add/update onto an SFX archive would rebuild the
     // payload at offset 0 and silently strip the stub, for
     // RAR as much as ZIP. That holds when the file was
@@ -21612,7 +21862,11 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // existing entry instead of adding to them. Only a
     // direct create, which is a deliberate recreate, may
     // replace an SFX archive.
-    if archive.is_file() && (update_mode || cli_add || as_active()) {
+    if archive.is_file()
+        && !symlink_target
+        && !freshen_add
+        && (update_mode || cli_add || as_active())
+    {
         ensure_not_sfx(archive, "update")?;
     }
     // Appending to a header-encrypted archive without the
@@ -21620,6 +21874,8 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     // a plain entry bolted onto encrypted headers would leak
     // and break the header chain.
     if archive.is_file()
+        && !symlink_target
+        && !freshen_add
         && is_rar
         && password().is_none()
         && rar5_service::service_info(archive).header_encrypted
@@ -21660,17 +21916,22 @@ fn create_archive_inner(archive: &Path, inputs: &[String]) -> io::Result<()> {
     if !format_mismatch {
         check_create_target(archive)?;
     }
-    let entries = collect_entries(archive, inputs)?;
+    let entries = collect_entries_preserve(archive, inputs, Some(is_rar || tar_name))?;
     progress_begin_create(&entries);
-    let result = if is_rar {
-        create_rar5(archive, &entries)
-    } else if is_7z {
-        create_7z(archive, &entries, false)
-    } else if tar_name {
-        create_tar(archive, &entries, &name.to_lowercase())
-    } else {
-        create_zip_entries(archive, &entries)
-    };
+    // Stage-then-swap: the writers truncate their output
+    // before building, so building directly onto an
+    // existing archive destroyed it when the build failed.
+    let result = build_staged_archive(archive, |staged| {
+        if is_rar {
+            create_rar5(staged, &entries)
+        } else if is_7z {
+            create_7z(staged, &entries, false)
+        } else if tar_name {
+            create_tar(staged, &entries, &name.to_lowercase())
+        } else {
+            create_zip_entries(staged, &entries)
+        }
+    });
     if result.is_ok() {
         progress_finish_create(archive);
         // The recreate replaced the set whole: remove its
@@ -23013,9 +23274,11 @@ pub fn create_zip(archive: &Path, inputs: &[String]) -> io::Result<()> {
         return create_archive(archive, inputs);
     }
     check_create_target(archive)?;
-    let entries = collect_entries(archive, inputs)?;
+    let entries = collect_entries_preserve(archive, inputs, Some(false))?;
     progress_begin_create(&entries);
-    let result = create_zip_entries(archive, &entries);
+    let result = build_staged_archive(archive, |staged| {
+        create_zip_entries(staged, &entries)
+    });
     if result.is_ok() {
         progress_finish_create(archive);
     }
@@ -23057,7 +23320,12 @@ fn zip_base_options() -> io::Result<zip::write::FullFileOptions<'static>> {
 }
 
 /// Unix seconds -> DOS (time, date), clamped to the DOS range.
+/// The input is clamped before the civil conversion, so an
+/// extreme timestamp cannot overflow the day arithmetic or
+/// wrap the seven-bit year field.
 fn dos_datetime_unix(unix: i64) -> (u16, u16) {
+    // 1980-01-01 00:00:00 through 2107-12-31 23:59:58 UTC.
+    let unix = unix.clamp(315_532_800, 4_354_819_198);
     let days = unix.div_euclid(86400);
     let secs = unix.rem_euclid(86400);
     let z = days + 719468;
@@ -23245,28 +23513,11 @@ fn create_zip_parallel(
         extra: Vec<u8>, // -tsc/-tsa extended-timestamp field
     }
 
-    fn dos_datetime(unix: i64) -> (u16, u16) {
-        // Civil-from-days (Howard Hinnant's algorithm), clamped to 1980+.
-        let days = unix.div_euclid(86400);
-        let secs = unix.rem_euclid(86400);
-        let z = days + 719468;
-        let era = z.div_euclid(146097);
-        let doe = z.rem_euclid(146097);
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
-        let (y, m, d) = if y < 1980 { (1980, 1, 1) } else { (y, m, d) };
-        let time = ((secs / 3600) << 11) | (((secs % 3600) / 60) << 5) | ((secs % 60) / 2);
-        let date = ((y - 1980) << 9) | (m << 5) | d;
-        (time as u16, date as u16)
-    }
-
     let prepare = |entry: &CollectEntry| -> io::Result<Prepared> {
-        let (dos_time, dos_date) = if ts_config().m { dos_datetime(entry.mtime) } else { (0, (1 << 5) | 1) };
+        check_cancel()?;
+        // Shared DOS conversion: clamped at both ends of
+        // the 1980-2107 range, never wrapping the year.
+        let (dos_time, dos_date) = entry_dos_time(entry);
         if entry.is_dir {
             return Ok(Prepared {
                 name: format!("{}/", entry.name.trim_end_matches('/')),
@@ -23327,11 +23578,35 @@ fn create_zip_parallel(
         Ok(())
     })?;
 
+    // ZIP64 territory check on the prepared sizes, before
+    // the output is touched: many long-name entries can
+    // push offsets past 4 GiB even under the data cap, and
+    // the u32/u16 fields below must never truncate. The
+    // sequential writer handles those sets.
+    {
+        let mut local_total: u64 = 0;
+        let mut cd_total: u64 = 0;
+        for p in &prepared {
+            if p.name.len() > 65535
+                || p.extra.len() > 65535
+                || p.raw_size >= 0xFFFF_FFFF
+                || p.data.len() as u64 >= 0xFFFF_FFFF
+            {
+                return Ok(false);
+            }
+            local_total += 30 + p.name.len() as u64 + p.extra.len() as u64 + p.data.len() as u64;
+            cd_total += 46 + p.name.len() as u64 + p.extra.len() as u64;
+            if local_total >= 0xFFFF_FFFF || cd_total >= 0xFFFF_FFFF {
+                return Ok(false);
+            }
+        }
+    }
     let method_id: u16 = if store { 0 } else { 8 };
     let mut out = io::BufWriter::new(prepare_output_file(archive)?);
     let mut central: Vec<(u64, &Prepared)> = Vec::with_capacity(prepared.len());
     let mut offset: u64 = 0;
     for p in &prepared {
+        check_cancel()?;
         central.push((offset, p));
         let name = p.name.as_bytes();
         let mut hdr = Vec::with_capacity(30);
@@ -23342,10 +23617,10 @@ fn create_zip_parallel(
         hdr.extend_from_slice(&p.dos_time.to_le_bytes());
         hdr.extend_from_slice(&p.dos_date.to_le_bytes());
         hdr.extend_from_slice(&p.crc.to_le_bytes());
-        hdr.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
-        hdr.extend_from_slice(&(p.raw_size as u32).to_le_bytes());
-        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        hdr.extend_from_slice(&(p.extra.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&u32::try_from(p.data.len()).unwrap_or(0xFFFF_FFFF).to_le_bytes());
+        hdr.extend_from_slice(&u32::try_from(p.raw_size).unwrap_or(0xFFFF_FFFF).to_le_bytes());
+        hdr.extend_from_slice(&u16::try_from(name.len()).unwrap_or(0xFFFF).to_le_bytes());
+        hdr.extend_from_slice(&u16::try_from(p.extra.len()).unwrap_or(0xFFFF).to_le_bytes());
         out.write_all(&hdr)?;
         out.write_all(name)?;
         out.write_all(&p.extra)?;
@@ -23354,6 +23629,7 @@ fn create_zip_parallel(
     }
     let cd_start = offset;
     for (local_offset, p) in &central {
+        check_cancel()?;
         let name = p.name.as_bytes();
         let ext_attrs: u32 = (p.mode << 16) | if p.is_dir { 0x10 } else { 0 };
         let mut hdr = Vec::with_capacity(46);
@@ -23365,15 +23641,15 @@ fn create_zip_parallel(
         hdr.extend_from_slice(&p.dos_time.to_le_bytes());
         hdr.extend_from_slice(&p.dos_date.to_le_bytes());
         hdr.extend_from_slice(&p.crc.to_le_bytes());
-        hdr.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
-        hdr.extend_from_slice(&(p.raw_size as u32).to_le_bytes());
-        hdr.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        hdr.extend_from_slice(&(p.extra.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&u32::try_from(p.data.len()).unwrap_or(0xFFFF_FFFF).to_le_bytes());
+        hdr.extend_from_slice(&u32::try_from(p.raw_size).unwrap_or(0xFFFF_FFFF).to_le_bytes());
+        hdr.extend_from_slice(&u16::try_from(name.len()).unwrap_or(0xFFFF).to_le_bytes());
+        hdr.extend_from_slice(&u16::try_from(p.extra.len()).unwrap_or(0xFFFF).to_le_bytes());
         hdr.extend_from_slice(&0u16.to_le_bytes()); // comment
         hdr.extend_from_slice(&0u16.to_le_bytes()); // disk
         hdr.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
         hdr.extend_from_slice(&ext_attrs.to_le_bytes());
-        hdr.extend_from_slice(&(*local_offset as u32).to_le_bytes());
+        hdr.extend_from_slice(&u32::try_from(*local_offset).unwrap_or(0xFFFF_FFFF).to_le_bytes());
         out.write_all(&hdr)?;
         out.write_all(name)?;
         out.write_all(&p.extra)?;
@@ -23383,14 +23659,14 @@ fn create_zip_parallel(
     eocd.extend_from_slice(b"PK\x05\x06");
     eocd.extend_from_slice(&0u16.to_le_bytes());
     eocd.extend_from_slice(&0u16.to_le_bytes());
-    eocd.extend_from_slice(&(prepared.len() as u16).to_le_bytes());
-    eocd.extend_from_slice(&(prepared.len() as u16).to_le_bytes());
-    eocd.extend_from_slice(&((offset - cd_start) as u32).to_le_bytes());
-    eocd.extend_from_slice(&(cd_start as u32).to_le_bytes());
+    eocd.extend_from_slice(&u16::try_from(prepared.len()).unwrap_or(0xFFFF).to_le_bytes());
+    eocd.extend_from_slice(&u16::try_from(prepared.len()).unwrap_or(0xFFFF).to_le_bytes());
+    eocd.extend_from_slice(&u32::try_from(offset - cd_start).unwrap_or(0xFFFF_FFFF).to_le_bytes());
+    eocd.extend_from_slice(&u32::try_from(cd_start).unwrap_or(0xFFFF_FFFF).to_le_bytes());
     eocd.extend_from_slice(&0u16.to_le_bytes());
     out.write_all(&eocd)?;
     out.flush()?;
-    println!("created {} ({workers} threads)", archive.display());
+    println!("created {} ({workers} threads)", created_display(archive));
     Ok(true)
 }
 
@@ -23873,7 +24149,7 @@ fn create_zip_lzma(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
     eocd.extend_from_slice(&0u16.to_le_bytes());
     out.write_all(&eocd)?;
     out.flush()?;
-    println!("created {}", archive.display());
+    println!("created {}", created_display(archive));
     Ok(())
 }
 
@@ -23967,7 +24243,7 @@ fn create_zip_entries(archive: &Path, entries: &[CollectEntry]) -> io::Result<()
     }
     drop(zip.finish().map_err(io::Error::other)?);
     patch_zip_link_modes(archive, &entries.iter().collect::<Vec<_>>())?;
-    println!("created {}", archive.display());
+    println!("created {}", created_display(archive));
     Ok(())
 }
 
@@ -24167,10 +24443,59 @@ fn create_7z(
     }
     println!(
         "created {}{}",
-        archive.display(),
+        created_display(archive),
         if solid() { " (solid)" } else { "" }
     );
     Ok(())
+}
+
+/// TAR outer-compression writer. Finishing is explicit:
+/// flush alone does not write an encoder's trailer, and
+/// dropping an encoder ignores trailer write errors, so a
+/// full disk at the last block reported success on a
+/// truncated archive.
+enum TarWriter {
+    Plain(File),
+    Gz(flate2::write::GzEncoder<File>),
+    Bz(bzip2::write::BzEncoder<File>),
+    Xz(xz2::write::XzEncoder<File>),
+    Zstd(zstd::Encoder<'static, File>),
+}
+
+impl Write for TarWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            TarWriter::Plain(w) => w.write(buf),
+            TarWriter::Gz(w) => w.write(buf),
+            TarWriter::Bz(w) => w.write(buf),
+            TarWriter::Xz(w) => w.write(buf),
+            TarWriter::Zstd(w) => w.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            TarWriter::Plain(w) => w.flush(),
+            TarWriter::Gz(w) => w.flush(),
+            TarWriter::Bz(w) => w.flush(),
+            TarWriter::Xz(w) => w.flush(),
+            TarWriter::Zstd(w) => w.flush(),
+        }
+    }
+}
+
+impl TarWriter {
+    fn finish(self) -> io::Result<File> {
+        match self {
+            TarWriter::Plain(mut w) => {
+                w.flush()?;
+                Ok(w)
+            }
+            TarWriter::Gz(w) => w.finish(),
+            TarWriter::Bz(w) => w.finish(),
+            TarWriter::Xz(w) => w.finish(),
+            TarWriter::Zstd(w) => w.finish(),
+        }
+    }
 }
 
 fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Result<()> {
@@ -24204,16 +24529,16 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
         }
     }
     let file = prepare_output_file(archive)?;
-    let writer: Box<dyn Write> = match chosen.as_deref() {
-        None | Some("store") => Box::new(file),
-        Some("deflate") => Box::new(flate2::write::GzEncoder::new(
+    let writer = match chosen.as_deref() {
+        None | Some("store") => TarWriter::Plain(file),
+        Some("deflate") => TarWriter::Gz(flate2::write::GzEncoder::new(
             file, flate2::Compression::new(compression_level().clamp(0, 9) as u32))),
-        Some("bzip2") => Box::new(bzip2::write::BzEncoder::new(
+        Some("bzip2") => TarWriter::Bz(bzip2::write::BzEncoder::new(
             file, bzip2::Compression::new(compression_level().clamp(1, 9) as u32))),
-        Some("xz") => Box::new(xz2::write::XzEncoder::new(
+        Some("xz") => TarWriter::Xz(xz2::write::XzEncoder::new(
             file, compression_level().clamp(0, 9) as u32)),
-        Some("zstd") => Box::new(zstd::Encoder::new(
-            file, (compression_level() * 2).clamp(1, 19) as i32)?.auto_finish()),
+        Some("zstd") => TarWriter::Zstd(zstd::Encoder::new(
+            file, (compression_level() * 2).clamp(1, 19) as i32)?),
         Some(other) => {
             return Err(bad(&format!(
                 "method {other} is not supported for TAR (store|deflate|bzip2|xz|zstd)"
@@ -24268,8 +24593,9 @@ fn create_tar(archive: &Path, entries: &[CollectEntry], name: &str) -> io::Resul
             builder.append_data(&mut header, &entry.name, &mut f)?;
         }
     }
-    builder.into_inner()?.flush()?;
-    println!("created {}", archive.display());
+    // Encoder trailer errors are create failures.
+    builder.into_inner()?.finish()?.flush()?;
+    println!("created {}", created_display(archive));
     Ok(())
 }
 
@@ -29327,7 +29653,7 @@ fn sfx(out: &Path, inputs: &[String]) -> io::Result<()> {
     let rar_payload = format == Format::Rar;
     // Script preflight before packing anything.
     sfx_script_preflight(format == Format::Zip, None, None, false)?;
-    let entries = collect_entries(out, inputs)?;
+    let entries = collect_entries_preserve(out, inputs, Some(rar_payload))?;
     let (tmp, tmp_file) =
         unique_temp_file("rustrar-sfx-payload", if rar_payload { ".rar" } else { ".zip" })?;
     drop(tmp_file);
@@ -35846,7 +36172,7 @@ fn append_rar_repack_gated(
     // appends all route here).
     ensure_not_sfx(archive, "update")?;
     ensure_no_trailing_data(archive, "update")?;
-    let mut entries = collect_entries(archive, inputs)?;
+    let mut entries = collect_entries_preserve(archive, inputs, Some(true))?;
     let mut stale: Vec<String> = Vec::new();
     if let Some(freshen_only) = gate {
         let existing = list_entry_infos(archive)?;
@@ -37106,7 +37432,7 @@ fn trailing_data_len(path: &Path) -> Option<u64> {
             let next_off = u64::from_le_bytes(head[12..20].try_into().ok()?);
             let next_size = u64::from_le_bytes(head[20..28].try_into().ok()?);
             let end = 32u64.checked_add(next_off)?.checked_add(next_size)?;
-            (end <= effective).then_some(effective - end)
+            effective.checked_sub(end)
         }
         Format::Tar => tar_trailing_len(path, effective),
         // Inside a compression wrapper the appended
@@ -37130,7 +37456,7 @@ fn trailing_data_len(path: &Path) -> Option<u64> {
             // terminator, a UUE terminator line, or an ISO
             // volume space are appended data, not archive.
             let end = legacy::archive_end(path, kind)?;
-            (end <= effective).then_some(effective - end)
+            effective.checked_sub(end)
         }
         _ => None,
     }
@@ -40563,7 +40889,7 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
     }
     ensure_unlocked(path)?;
     ensure_no_trailing_data(path, "update")?;
-    let entries = collect_entries(path, inputs)?;
+    let entries = collect_entries_preserve(path, inputs, Some(false))?;
     // Existing names/mtimes from the CD (legacy decoding, duplicates).
     let records = zip_cd_records(path)?;
     let mut existing: HashMap<String, (i64, u64)> = HashMap::new();
@@ -40684,7 +41010,11 @@ pub fn update_zip(path: &Path, inputs: &[String], freshen_only: bool) -> io::Res
                         if let Some((base, k)) = parse_version_suffix(key) {
                             if replaced_files.contains(base) {
                                 let shift = dup_count.get(base).copied().unwrap_or(1);
-                                let new_k = k + shift;
+                                // A crafted suffix near u32::MAX
+                                // drops instead of wrapping.
+                                let Some(new_k) = k.checked_add(shift) else {
+                                    return ZipKeep::Drop;
+                                };
                                 if cap.is_some_and(|n| new_k > n)
                                     || !seen_versions.insert(version_name(base, new_k))
                                 {
@@ -41145,7 +41475,7 @@ pub struct Estimate {
 
 pub fn estimate_size(inputs: &[String]) -> io::Result<Estimate> {
     // Dummy archive name only used for self-exclusion in collect.
-    let entries = collect_entries(Path::new(".rustrar-estimate.zip"), inputs)?;
+    let entries = collect_entries_preserve(Path::new(".rustrar-estimate.zip"), inputs, Some(false))?;
     let level = compression_level();
     let mut raw: u64 = 0;
     let mut estimated: u64 = 22; // EOCD
@@ -41997,12 +42327,178 @@ fn settings_pre_extract(archive: &Path, filters: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn motw_mode() -> usize {
+    env::var("RUSTAR_MOTW_MODE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// One entry a post-extraction step (-ow owner, -oc NTFS
+/// compression, MOTW stamp, mode restore under -ow) may
+/// touch. The plan is captured before extraction: the
+/// target is resolved with the same rules extraction uses
+/// (path mode, traversal and symlink-escape refusal), the
+/// entry must pass the same selection, and the target's
+/// pre-extraction state is recorded so a file extraction
+/// skipped (already present, freshen gate, rename mode,
+/// duplicate) is never touched afterwards. Joining the
+/// raw entry name onto the destination after the fact
+/// would let a traversal, absolute, symlink or unselected
+/// entry redirect the step outside the destination.
+struct PostExtractEntry {
+    name: String,
+    target: PathBuf,
+    is_dir: bool,
+    mode: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    pre: Option<PostPreState>,
+}
+
+#[derive(Clone, PartialEq)]
+struct PostPreState {
+    identity: Option<(u64, u64)>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    ctime: Option<(i64, i64)>,
+}
+
+fn post_pre_state(path: &Path) -> Option<PostPreState> {
+    let m = fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let ctime = {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.ctime(), m.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let ctime = None;
+    Some(PostPreState {
+        identity: stable_file_identity(path),
+        len: m.len(),
+        modified: m.modified().ok(),
+        ctime,
+    })
+}
+
+fn post_extract_plan(
+    archive: &Path,
+    dest: &Path,
+    keep_paths: bool,
+    filters: &[String],
+) -> Vec<PostExtractEntry> {
+    if !ow_active() && !oc_active() && motw_mode() == 0 {
+        return Vec::new();
+    }
+    let Ok(infos) = list_entry_infos(archive) else {
+        return Vec::new();
+    };
+    let overwrite = env::var("RUSTAR_OVERWRITE").is_ok_and(|v| v == "overwrite");
+    let mut plan: Vec<PostExtractEntry> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for e in &infos {
+        if !filters.is_empty() && !filters.iter().any(|f| filter_matches(f, &e.name)) {
+            continue;
+        }
+        if !entry_selection_accepts(&e.name, e.is_dir, e.size, e.mtime) {
+            continue;
+        }
+        // Symlink entries are not post-processed: following
+        // or stamping through the link would touch whatever
+        // it points at, which extraction never wrote.
+        if e.mode & 0o170000 == 0o120000 {
+            continue;
+        }
+        // NTFS stream entries name an alternate stream, not
+        // a file of their own; post steps address files.
+        if e.name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|base| base.contains(':'))
+        {
+            continue;
+        }
+        let Ok(target) = target_for(dest, &e.name, keep_paths, e.is_dir) else {
+            continue;
+        };
+        // A directory entry that maps onto the destination
+        // itself (flat extraction, the stripped base folder)
+        // created nothing there to post-process.
+        if e.is_dir && target == dest {
+            continue;
+        }
+        let entry = PostExtractEntry {
+            name: e.name.clone(),
+            pre: post_pre_state(&target),
+            target,
+            is_dir: e.is_dir,
+            mode: e.mode,
+            uid: e.uid,
+            gid: e.gid,
+        };
+        // Duplicate targets: extraction keeps the first
+        // unless overwrite is explicit, when the last wins;
+        // the plan follows the same entry.
+        let key = fold_key(&entry.target.to_string_lossy());
+        match seen.get(&key) {
+            Some(&at) if overwrite => plan[at] = entry,
+            Some(_) => {}
+            None => {
+                seen.insert(key, plan.len());
+                plan.push(entry);
+            }
+        }
+    }
+    plan
+}
+
+/// True when a planned target is the file extraction
+/// actually wrote: present, the right kind, no symlink
+/// component between the destination and the target, and
+/// (for files) changed from its pre-extraction state, so
+/// a skipped pre-existing file is left alone. Directory
+/// entries merge into a pre-existing directory by design,
+/// so their owner restore still applies there.
+fn post_extract_ready(entry: &PostExtractEntry, dest: &Path) -> bool {
+    let Ok(m) = fs::symlink_metadata(&entry.target) else {
+        return false;
+    };
+    if m.file_type().is_symlink() {
+        return false;
+    }
+    if entry.is_dir {
+        if !m.is_dir() {
+            return false;
+        }
+    } else if !m.is_file() {
+        return false;
+    }
+    if let Ok(rel) = entry.target.strip_prefix(dest) {
+        let mut cur = dest.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            if fs::symlink_metadata(&cur)
+                .is_ok_and(|cm| cm.file_type().is_symlink())
+            {
+                return false;
+            }
+        }
+    }
+    if entry.is_dir {
+        return true;
+    }
+    match &entry.pre {
+        None => true,
+        Some(pre) => post_pre_state(&entry.target).is_some_and(|now| now != *pre),
+    }
+}
+
 /// Mark-of-the-Web consumer: after user extraction, stamp
 /// Zone.Identifier on extracted files matching the configured
 /// types (Windows NTFS ADS; a no-op elsewhere).
-fn settings_post_extract(archive: &Path, dest: &Path, keep_paths: bool, filters: &[String]) {
-    let mode: usize = env::var("RUSTAR_MOTW_MODE").ok()
-        .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+fn settings_post_extract(archive: &Path, dest: &Path, plan: &[PostExtractEntry]) {
+    let mode = motw_mode();
     if mode == 0 {
         return;
     }
@@ -42011,29 +42507,20 @@ fn settings_post_extract(archive: &Path, dest: &Path, keep_paths: bool, filters:
     // otherwise record the archive as the referrer too.
     let zone_only = env::var("RUSTAR_MOTW_ZONE_ONLY").is_ok_and(|v| v == "1");
     let content = wizard_settings::motw_content(zone_only, &archive.to_string_lossy());
-    let Ok(infos) = list_entry_infos(archive) else { return };
-    for e in infos.iter().filter(|e| !e.is_dir) {
-        if !filters.is_empty() && !filters.iter().any(|f| filter_matches(f, &e.name)) {
-            continue;
-        }
+    for e in plan.iter().filter(|e| !e.is_dir) {
         if !batch2::motw_applies(&e.name, mode, &types) {
             continue;
         }
-        let rel = if keep_paths {
-            e.name.clone()
-        } else {
-            e.name.rsplit('/').next().unwrap_or(&e.name).to_string()
-        };
-        let p = dest.join(rel);
-        if p.is_file() {
-            #[cfg(windows)]
-            {
-                let ads = format!("{}:Zone.Identifier", p.display());
-                let _ = fs::write(ads, &content);
-            }
-            #[cfg(not(windows))]
-            let _ = &p;
+        if !post_extract_ready(e, dest) {
+            continue;
         }
+        #[cfg(windows)]
+        {
+            let ads = format!("{}:Zone.Identifier", e.target.display());
+            let _ = fs::write(ads, &content);
+        }
+        #[cfg(not(windows))]
+        let _ = &content;
     }
 }
 
@@ -42042,8 +42529,9 @@ fn settings_post_extract(archive: &Path, dest: &Path, keep_paths: bool, filters:
 /// directly and is not blocked by user security settings).
 pub fn extract_user(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
     settings_pre_extract(path, &[])?;
+    let plan = post_extract_plan(path, &dest, keep_paths, &[]);
     extract(path, dest.clone(), keep_paths)?;
-    settings_post_extract(path, &dest, keep_paths, &[]);
+    settings_post_extract(path, &dest, &plan);
     Ok(())
 }
 
@@ -42061,57 +42549,40 @@ fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[St
     if ow_active() {
         return Err(bad("-ow restores the Unix owner/group (uid/gid) and is not available on this platform"));
     }
-    // -ow: stored owner/group per entry, applied after extraction
-    // (like -oi modes). Entries without stored ids are left alone;
-    // a chown failure (usually missing privilege) is reported.
-    let ow_infos: Vec<(String, Option<u32>, Option<u32>)> = if ow_active() {
-        list_entry_infos(archive)
-            .map(|infos| {
-                infos
-                    .iter()
-                    .filter(|e| e.uid.is_some() || e.gid.is_some())
-                    .filter(|e| filters.is_empty() || filters.iter().any(|f| filter_matches(f, &e.name)))
-                    .map(|e| (e.name.clone(), e.uid, e.gid))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let oi_infos: Vec<(String, u32)> = if ow_active() {
-        list_entry_infos(archive).map(|infos| infos.iter().filter(|e| !e.is_dir && e.mode != 0).map(|e| (e.name.clone(), e.mode)).collect()).unwrap_or_default()
-    } else { Vec::new() };
-    let names: Vec<String> = if oc_active() {
-        list_entry_infos(archive).map(|infos| infos.iter().filter(|e| !e.is_dir).map(|e| e.name.clone()).collect()).unwrap_or_default()
-    } else { Vec::new() };
+    // -ow/-oc/MOTW post steps run from a plan captured
+    // before extraction (see post_extract_plan): only
+    // selected entries extraction actually wrote, at the
+    // target extraction resolved, never a raw name joined
+    // onto the destination afterwards.
+    let plan = post_extract_plan(archive, &dest, keep_paths, filters);
     extract_filtered(archive, dest.clone(), keep_paths, filters)?;
-    #[cfg(unix)]
-    for (name, mode) in &oi_infos {
-        use std::os::unix::fs::PermissionsExt;
-        let rel = if keep_paths { name.clone() } else { name.rsplit('/').next().unwrap_or(name).to_string() };
-        let p = dest.join(rel);
-        if p.is_file() {
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode & 0o7777));
+    if ow_active() {
+        // Mode restore beside owner restore, through
+        // apply_mode so -ai is honored and setuid/setgid/
+        // sticky bits are never restored.
+        for e in plan.iter().filter(|e| !e.is_dir && e.mode != 0) {
+            if post_extract_ready(e, &dest) {
+                apply_mode(&e.target, e.mode);
+            }
         }
     }
     if oc_active() {
-        for name in names {
-            let rel = if keep_paths { name.clone() } else { name.rsplit('/').next().unwrap_or(&name).to_string() };
-            let p = dest.join(rel);
-            if p.is_file() { set_ntfs_compressed(&p); }
+        for e in plan.iter().filter(|e| !e.is_dir) {
+            if post_extract_ready(e, &dest) {
+                set_ntfs_compressed(&e.target);
+            }
         }
     }
     let mut ow_failures: Vec<String> = Vec::new();
-    for (name, uid, gid) in &ow_infos {
-        let rel = if keep_paths {
-            name.trim_end_matches('/').to_string()
-        } else {
-            name.trim_end_matches('/').rsplit('/').next().unwrap_or(name).to_string()
-        };
-        let p = dest.join(rel);
-        if p.exists() {
-            if let Err(e) = apply_owner(&p, *uid, *gid) {
-                ow_failures.push(format!("{name}: {e}"));
+    if ow_active() {
+        for e in plan
+            .iter()
+            .filter(|e| e.uid.is_some() || e.gid.is_some())
+        {
+            if post_extract_ready(e, &dest) {
+                if let Err(err) = apply_owner(&e.target, e.uid, e.gid) {
+                    ow_failures.push(format!("{}: {err}", e.name));
+                }
             }
         }
     }
@@ -42123,7 +42594,7 @@ fn finish_extract(archive: &Path, dest: PathBuf, keep_paths: bool, filters: &[St
             ow_failures.join("; ")
         )));
     }
-    settings_post_extract(archive, &dest, keep_paths, filters);
+    settings_post_extract(archive, &dest, &plan);
     Ok(())
 }
 
@@ -42288,13 +42759,11 @@ fn extract_filtered(path: &Path, dest: PathBuf, keep_paths: bool, filters: &[Str
                 let _ = fs::remove_file(&target);
                 return Err(e);
             }
-            #[cfg(unix)]
+            // Through apply_mode like every other extract
+            // path: -ai suppresses the restore and the
+            // setuid/setgid/sticky bits are never applied.
             if entry.mode != 0 {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(
-                    &target,
-                    fs::Permissions::from_mode(entry.mode & 0o7777),
-                );
+                apply_mode(&target, entry.mode);
             }
             apply_entry_times(&target, entry.mtime, entry.ctime, entry.atime);
             println!("{}", target.display());
@@ -42972,17 +43441,28 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
         return Err(bad("cannot update a volume set in place; reassemble it first"));
     }
     let name = archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    if oh_active() && !ends_with_ci(&name, ".rar") && !is_tar_name(&name) {
+    // The existing archive's actual format wins over its name:
+    // ZIP bytes in a .rar name update as ZIP and keep their stale
+    // entries, never silently convert to RAR5 (or vice versa).
+    // Switch support follows that format too, not the name.
+    let detected = detect(archive).ok();
+    let is_rar = detected == Some(Format::Rar)
+        || (detected.is_none() && ends_with_ci(&name, ".rar"));
+    let is_7z = detected == Some(Format::SevenZ)
+        || (detected.is_none() && ends_with_ci(&name, ".7z"));
+    let is_tar_name = detected.is_some_and(is_tar)
+        || (detected.is_none() && is_tar_name(&name));
+    if oh_active() && !is_rar && !is_tar_name {
         return Err(bad(
             "-oh hard links are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
         ));
     }
-    if oi_active().is_some() && !ends_with_ci(&name, ".rar") && !is_tar_name(&name) {
+    if oi_active().is_some() && !is_rar && !is_tar_name {
         return Err(bad(
             "-oi identical-file references are only supported for TAR and RAR archives (ZIP/7z have no hard-link entries)",
         ));
     }
-    if en_active() && !ends_with_ci(&name, ".rar") {
+    if en_active() && !is_rar {
         return Err(bad("-en (no end of archive block) is only supported for RAR archives"));
     }
     if en_active()
@@ -42990,19 +43470,9 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
     {
         return Err(bad("-en cannot be combined with -rr or -z"));
     }
-    // The existing archive's actual format wins over its name:
-    // ZIP bytes in a .rar name update as ZIP and keep their stale
-    // entries, never silently convert to RAR5 (or vice versa).
-    let detected = detect(archive).ok();
     if detected == Some(Format::Zip) || (detected.is_none() && is_zip_name(&name)) {
         return update_zip(archive, inputs, freshen_only);
     }
-    let is_rar = detected == Some(Format::Rar)
-        || (detected.is_none() && ends_with_ci(&name, ".rar"));
-    let is_7z = detected == Some(Format::SevenZ)
-        || (detected.is_none() && ends_with_ci(&name, ".7z"));
-    let is_tar_name = detected.is_some_and(is_tar)
-        || (detected.is_none() && is_tar_name(&name));
     if !is_rar && !is_7z && !is_tar_name {
         return Err(bad("update/freshen supports ZIP, RAR, 7z and TAR archives"));
     }
@@ -43029,7 +43499,7 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
         );
     }
     let existing = list_entry_infos(archive)?;
-    let collected = collect_entries(archive, inputs)?;
+    let collected = collect_entries_preserve(archive, inputs, Some(is_rar || is_tar_name))?;
     // Plain `a`/`m` always replaces; `u`/`f` are mtime-gated.
     let force_add = env::var("RUSTAR_FORCE_ADD").is_ok_and(|v| v == "1");
     let mut incoming: Vec<&CollectEntry> = Vec::new();
@@ -43131,7 +43601,11 @@ fn update_archive(archive: &Path, inputs: &[String], freshen_only: bool) -> io::
                 if let Some((base, k)) = parse_version_suffix(key) {
                     if replaced_files.contains(base) {
                         let shift = dup_count.get(base).copied().unwrap_or(1);
-                        let new_k = k + shift;
+                        // A crafted suffix near u32::MAX
+                        // drops instead of wrapping.
+                        let Some(new_k) = k.checked_add(shift) else {
+                            continue;
+                        };
                         if cap.is_some_and(|n| new_k > n) {
                             continue;
                         }
@@ -51938,7 +52412,7 @@ fn create_rar5(archive: &Path, entries: &[CollectEntry]) -> io::Result<()> {
         return Err(e);
     }
     replace_file(&tmp, archive)?;
-    println!("created {} (RAR5, method -m{}{})", archive.display(), rar_method(), if solid_rar { ", solid" } else { "" });
+    println!("created {} (RAR5, method -m{}{})", created_display(archive), rar_method(), if solid_rar { ", solid" } else { "" });
     Ok(())
 }
 
@@ -52250,7 +52724,7 @@ fn parse_rev_file_strict(path: &Path) -> Result<RevInfo, String> {
             || name == "."
             || name == ".."
             || check_component(name).is_err()
-            || !seen.insert(name.to_lowercase())
+            || !seen.insert(fold_key(name))
         {
             return Err(garbage(&format!("unsafe or duplicate volume name {name:?}")));
         }
@@ -71194,7 +71668,522 @@ mod tests {
         assert!(refused.to_string().contains("custom SFX module"));
         assert!(!refused.to_string().contains("custom-module-7"));
         env::remove_var("RUSTAR_SFX_MODULE");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn post_extract_traversal_unselected_setuid_and_ai() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for key in [
+            "RUSTAR_EP", "RUSTAR_XCL", "RUSTAR_INCL", "RUSTAR_SL",
+            "RUSTAR_SM", "RUSTAR_TA", "RUSTAR_TB", "RUSTAR_OC",
+            "RUSTAR_MOTW_MODE", "RUSTAR_AI", "RUSTAR_OL",
+        ] {
+            env::remove_var(key);
+        }
+        let dir = unique_temp_dir("rustrar-post-extract").unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let (uid, gid) = {
+            let m = fs::metadata(&dir).unwrap();
+            (m.uid(), m.gid())
+        };
+        // A TAR holding a selected setuid file beside an
+        // unselected file, traversal and absolute names, and
+        // a symlink entry.
+        let archive = dir.join("post.tar");
+        {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut add = |name: &str,
+                           mode: u32,
+                           kind: tar::EntryType,
+                           link: Option<&str>,
+                           data: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(mode);
+                header.set_uid(uid as u64);
+                header.set_gid(gid as u64);
+                header.set_entry_type(kind);
+                if let Some(link) = link {
+                    header.set_link_name(link).unwrap();
+                }
+                let raw = name.as_bytes();
+                header.as_old_mut().name[..raw.len()].copy_from_slice(raw);
+                header.set_cksum();
+                builder.append(&header, data).unwrap();
+            };
+            add("good.txt", 0o4755, tar::EntryType::Regular, None, b"good");
+            add("other.txt", 0o777, tar::EntryType::Regular, None, b"other");
+            add("../evil.txt", 0o777, tar::EntryType::Regular, None, b"evil");
+            add("/abs.txt", 0o777, tar::EntryType::Regular, None, b"abs");
+            add("link.txt", 0o777, tar::EntryType::Symlink, Some("good.txt"), b"");
+            fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+        }
+        env::set_var("RUSTAR_OW", "1");
+        // The plan holds only entries extraction may write:
+        // traversal, absolute and symlink entries never enter
+        // it, and a filter narrows it to the selected entry.
+        let plan = post_extract_plan(&archive, &dest, true, &[]);
+        let planned: Vec<&str> = plan.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(planned, ["good.txt", "other.txt"]);
+        assert!(plan.iter().all(|e| e.target.starts_with(&dest)));
+        let plan = post_extract_plan(
+            &archive,
+            &dest,
+            true,
+            &["good.txt".to_string()],
+        );
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].name, "good.txt");
+
+        // Pre-existing files extraction does not write keep
+        // their content and mode: the unselected file inside
+        // the destination, the traversal target outside it,
+        // and a selected file the overwrite mode skips.
+        for (path, body) in [
+            (dest.join("other.txt"), &b"keep-other"[..]),
+            (dir.join("evil.txt"), &b"keep-evil"[..]),
+            (dest.join("good.txt"), &b"keep-good"[..]),
+        ] {
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        env::set_var("RUSTAR_OVERWRITE", "skip");
+        finish_extract(
+            &archive,
+            dest.clone(),
+            true,
+            &["good.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("good.txt")).unwrap(), b"keep-good");
+        assert_eq!(
+            fs::metadata(dest.join("good.txt")).unwrap().mode() & 0o7777,
+            0o600
+        );
+
+        // Overwriting extraction restores the mode without
+        // the setuid bit; the unselected and outside files
+        // stay untouched.
+        env::set_var("RUSTAR_OVERWRITE", "overwrite");
+        finish_extract(
+            &archive,
+            dest.clone(),
+            true,
+            &["good.txt".to_string()],
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("good.txt")).unwrap(), b"good");
+        assert_eq!(
+            fs::metadata(dest.join("good.txt")).unwrap().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(fs::read(dest.join("other.txt")).unwrap(), b"keep-other");
+        assert_eq!(
+            fs::metadata(dest.join("other.txt")).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(fs::read(dir.join("evil.txt")).unwrap(), b"keep-evil");
+        assert_eq!(
+            fs::metadata(dir.join("evil.txt")).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert!(!dest.join("link.txt").exists());
+
+        // Mode restore itself: special bits are never
+        // applied, and -ai suppresses the restore entirely.
+        let probe = dir.join("probe.txt");
+        fs::write(&probe, b"probe").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o600))
+            .unwrap();
+        apply_mode(&probe, 0o7777);
+        assert_eq!(fs::metadata(&probe).unwrap().mode() & 0o7777, 0o777);
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o600))
+            .unwrap();
+        env::set_var("RUSTAR_AI", "1");
+        apply_mode(&probe, 0o777);
+        assert_eq!(fs::metadata(&probe).unwrap().mode() & 0o7777, 0o600);
+        env::remove_var("RUSTAR_AI");
+        env::remove_var("RUSTAR_OW");
+        env::remove_var("RUSTAR_OVERWRITE");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_self_hardlink_fold_dup_and_af_preserve() {
+        for key in [
+            "RUSTAR_AF", "RUSTAR_OL", "RUSTAR_XCL", "RUSTAR_INCL",
+            "RUSTAR_SL", "RUSTAR_SM", "RUSTAR_TA", "RUSTAR_TB",
+            "RUSTAR_DS", "RUSTAR_AS",
+        ] {
+            env::remove_var(key);
+        }
+        let dir = unique_temp_dir("rustrar-collect-self").unwrap();
+        let archive = dir.join("archive.zip");
+        fs::write(&archive, b"archive-bytes").unwrap();
+        let alias = dir.join("alias.txt");
+        fs::hard_link(&archive, &alias).unwrap();
+        let slink = dir.join("slink.txt");
+        std::os::unix::fs::symlink(&archive, &slink).unwrap();
+        let real = dir.join("real.txt");
+        fs::write(&real, b"real").unwrap();
+        // The output archive is excluded by identity: its
+        // hard link and a symlink resolving to it are the
+        // same file under other names.
+        let collected = collect_entries(
+            &archive,
+            &[
+                alias.to_string_lossy().into_owned(),
+                slink.to_string_lossy().into_owned(),
+                real.to_string_lossy().into_owned(),
+                archive.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        let names: Vec<&str> =
+            collected.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["real.txt"]);
+
+        // A preserved link to a not-yet-created archive is
+        // excluded by its target text as well.
+        let fresh = dir.join("fresh.rar");
+        let self_link = dir.join("self-link");
+        std::os::unix::fs::symlink("fresh.rar", &self_link).unwrap();
+        let collected = collect_entries(
+            &fresh,
+            &[
+                self_link.to_string_lossy().into_owned(),
+                real.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+        let names: Vec<&str> =
+            collected.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["real.txt"]);
+
+        // Duplicate inputs fold fully: sharp-s against ss
+        // and precomposed against decomposed accents are
+        // one name each, so only the first of a pair enters.
+        let fold_dir = dir.join("fold");
+        fs::create_dir_all(&fold_dir).unwrap();
+        let mut inputs = Vec::new();
+        for name in [
+            "straße.txt",
+            "STRASSE.txt",
+            "caf\u{00e9}.txt",
+            "cafe\u{0301}.txt",
+            "\u{03c2}.txt",
+            "\u{03c3}.txt",
+        ] {
+            let path = fold_dir.join(name);
+            fs::write(&path, b"x").unwrap();
+            inputs.push(path.to_string_lossy().into_owned());
+        }
+        let collected =
+            collect_entries(&dir.join("fold.zip"), &inputs).unwrap();
+        assert_eq!(collected.len(), 3, "{:?}",
+            collected.iter().map(|e| &e.name).collect::<Vec<_>>());
+
+        // The product format decides symlink preservation,
+        // not the archive name: -afrar under a .zip name
+        // preserves the link, -afzip under a .rar name
+        // follows it.
+        let target = dir.join("target.txt");
+        fs::write(&target, b"target").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let input = [link.to_string_lossy().into_owned()];
+        env::set_var("RUSTAR_AF", "rar");
+        assert_eq!(create_format_flags("out.zip"), (true, false, false, false));
+        let collected =
+            collect_entries(&dir.join("out.zip"), &input).unwrap();
+        assert_eq!(collected.len(), 1);
+        assert!(collected[0].link_target.is_some());
+        env::set_var("RUSTAR_AF", "zip");
+        assert_eq!(create_format_flags("out.rar"), (false, true, false, false));
+        let collected =
+            collect_entries(&dir.join("out.rar"), &input).unwrap();
+        assert_eq!(collected.len(), 1);
+        assert!(collected[0].link_target.is_none());
+        env::remove_var("RUSTAR_AF");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_recreate_failure_fifo_and_sparse_versions() {
+        let dir = unique_temp_dir("rustrar-staged").unwrap();
+        // A failed staged build leaves the previous archive
+        // byte-identical and no staging file behind; a
+        // successful one swaps the new archive in.
+        let archive = dir.join("keep.zip");
+        fs::write(&archive, b"previous-archive").unwrap();
+        let failed = build_staged_archive(&archive, |staged| {
+            fs::write(staged, b"partial")?;
+            Err(bad("simulated build failure"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&archive).unwrap(), b"previous-archive");
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("rustrar-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        build_staged_archive(&archive, |staged| {
+            fs::write(staged, b"new-archive")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), b"new-archive");
+        // A failed fresh create leaves no partial archive.
+        let fresh = dir.join("fresh.zip");
+        assert!(build_staged_archive(&fresh, |staged| {
+            fs::write(staged, b"partial")?;
+            Err(bad("simulated build failure"))
+        })
+        .is_err());
+        assert!(!fresh.exists());
+
+        // A special file is refused as an archive output
+        // instead of being written through or blocking.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let fifo = dir.join("out.zip");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success());
+            if made {
+                let err = prepare_output_file(&fifo).unwrap_err();
+                assert!(
+                    err.to_string().contains("not a regular file"),
+                    "{err}"
+                );
+                // The staged swap refuses it too instead of
+                // renaming over the special file.
+                assert!(build_staged_archive(&fifo, |staged| {
+                    fs::write(staged, b"archive")
+                })
+                .is_err());
+                assert!(fs::symlink_metadata(&fifo)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo());
+            }
+        }
+
+        // Sparse version chains rotate whole: a lone high
+        // version shifts instead of being missed past a gap,
+        // and versions past the cap are removed.
+        let target = dir.join("file.txt");
+        fs::write(&target, b"current").unwrap();
+        fs::write(dir.join("file.txt;100"), b"old-100").unwrap();
+        rotate_disk_versions(&target, None).unwrap();
+        assert!(!target.exists());
+        assert_eq!(fs::read(dir.join("file.txt;1")).unwrap(), b"current");
+        assert_eq!(fs::read(dir.join("file.txt;101")).unwrap(), b"old-100");
+        assert!(!dir.join("file.txt;100").exists());
+
+        fs::write(&target, b"current-2").unwrap();
+        fs::write(dir.join("file.txt;200"), b"old-200").unwrap();
+        rotate_disk_versions(&target, Some(2)).unwrap();
+        assert_eq!(fs::read(dir.join("file.txt;1")).unwrap(), b"current-2");
+        assert_eq!(fs::read(dir.join("file.txt;2")).unwrap(), b"current");
+        assert!(!dir.join("file.txt;101").exists());
+        assert!(!dir.join("file.txt;200").exists());
+
+        // Sibling parsing is exact: only `base;` plus a
+        // positive decimal suffix counts.
+        let base = std::ffi::OsStr::new("file.txt");
+        for (name, want) in [
+            ("file.txt;1", Some(1)),
+            ("file.txt;200", Some(200)),
+            ("file.txt;0", None),
+            ("file.txt;", None),
+            ("file.txt;1x", None),
+            ("file.txt2;1", None),
+            ("other.txt;1", None),
+            ("file.txt;4294967296", None),
+        ] {
+            assert_eq!(
+                sibling_version(base, std::ffi::OsStr::new(name)),
+                want,
+                "{name}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let base = std::ffi::OsStr::from_bytes(b"bad-\xff.txt");
+            let name = std::ffi::OsStr::from_bytes(b"bad-\xff.txt;7");
+            assert_eq!(sibling_version(base, name), Some(7));
+            let other = std::ffi::OsStr::from_bytes(b"bad-\xfe.txt;7");
+            assert_eq!(sibling_version(base, other), None);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dos_clamp_and_cab_blocks() {
+        // DOS times clamp at both ends of the 1980-2107
+        // range and never wrap, even for extreme inputs.
+        let decode = |(time, date): (u16, u16)| {
+            (
+                (date >> 9) + 1980,
+                (date >> 5) & 0x0f,
+                date & 0x1f,
+                time >> 11,
+                (time >> 5) & 0x3f,
+                (time & 0x1f) * 2,
+            )
+        };
+        assert_eq!(
+            decode(dos_datetime_unix(315_532_800)),
+            (1980, 1, 1, 0, 0, 0)
+        );
+        assert_eq!(
+            decode(dos_datetime_unix(4_354_819_198)),
+            (2107, 12, 31, 23, 59, 58)
+        );
+        assert_eq!(
+            decode(dos_datetime_unix(298_296_000)),
+            (1980, 1, 1, 0, 0, 0)
+        );
+        assert_eq!(
+            decode(dos_datetime_unix(4_369_204_800)),
+            (2107, 12, 31, 23, 59, 58)
+        );
+        assert_eq!(decode(dos_datetime_unix(i64::MIN)), (1980, 1, 1, 0, 0, 0));
+        assert_eq!(
+            decode(dos_datetime_unix(i64::MAX)),
+            (2107, 12, 31, 23, 59, 58)
+        );
+
+        // Cabinets: a stored folder split across blocks, a
+        // second file sliced across the block boundary, an
+        // MSZIP folder, and an unknown compression type
+        // reported as a bad archive.
+        let dir = unique_temp_dir("rustrar-cab").unwrap();
+        let build_cab = |compression: u16,
+                         blocks: &[(Vec<u8>, u16)],
+                         files: &[(&str, u32, u32)]|
+         -> Vec<u8> {
+            let coff_files = 36 + 8;
+            let mut file_table = Vec::new();
+            for (name, size, offset) in files {
+                file_table.extend_from_slice(&size.to_le_bytes());
+                file_table.extend_from_slice(&offset.to_le_bytes());
+                file_table.extend_from_slice(&0u16.to_le_bytes());
+                // 2024-01-02, 03:04:06 in DOS fields.
+                let dos_date: u16 = ((2024 - 1980) << 9) | (1 << 5) | 2;
+                let dos_time: u16 = (3 << 11) | (4 << 5) | 3;
+                file_table.extend_from_slice(&dos_date.to_le_bytes());
+                file_table.extend_from_slice(&dos_time.to_le_bytes());
+                file_table.extend_from_slice(&0u16.to_le_bytes());
+                file_table.extend_from_slice(name.as_bytes());
+                file_table.push(0);
+            }
+            let data_offset = coff_files + file_table.len();
+            let mut cab = Vec::new();
+            cab.extend_from_slice(b"MSCF");
+            cab.extend_from_slice(&0u32.to_le_bytes());
+            let total: usize = data_offset
+                + blocks.iter().map(|(p, _)| 8 + p.len()).sum::<usize>();
+            cab.extend_from_slice(&(total as u32).to_le_bytes());
+            cab.extend_from_slice(&0u32.to_le_bytes());
+            cab.extend_from_slice(&(coff_files as u32).to_le_bytes());
+            cab.extend_from_slice(&0u32.to_le_bytes());
+            cab.push(3);
+            cab.push(1);
+            cab.extend_from_slice(&1u16.to_le_bytes());
+            cab.extend_from_slice(&(files.len() as u16).to_le_bytes());
+            cab.extend_from_slice(&0u16.to_le_bytes());
+            cab.extend_from_slice(&0u16.to_le_bytes());
+            cab.extend_from_slice(&0u16.to_le_bytes());
+            assert_eq!(cab.len(), 36);
+            cab.extend_from_slice(&(data_offset as u32).to_le_bytes());
+            cab.extend_from_slice(&(blocks.len() as u16).to_le_bytes());
+            cab.extend_from_slice(&compression.to_le_bytes());
+            cab.extend_from_slice(&file_table);
+            for (payload, uncomp) in blocks {
+                cab.extend_from_slice(&0u32.to_le_bytes());
+                cab.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                cab.extend_from_slice(&uncomp.to_le_bytes());
+                cab.extend_from_slice(payload);
+            }
+            cab
+        };
+        let stored = build_cab(
+            0,
+            &[(b"hello ".to_vec(), 6), (b"cabinet world".to_vec(), 13)],
+            &[("first.txt", 11, 0), ("second.txt", 8, 11)],
+        );
+        let cab_path = dir.join("stored.cab");
+        fs::write(&cab_path, &stored).unwrap();
+        let infos = list_entry_infos(&cab_path).unwrap();
+        let names: Vec<&str> =
+            infos.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["first.txt", "second.txt"]);
+        let out = dir.join("stored-out");
+        fs::create_dir_all(&out).unwrap();
+        extract(&cab_path, out.clone(), true).unwrap();
+        assert_eq!(fs::read(out.join("first.txt")).unwrap(), b"hello cabin");
+        assert_eq!(fs::read(out.join("second.txt")).unwrap(), b"et world");
+
+        // MSZIP blocks carry the CK signature plus raw
+        // deflate; the folder decodes as one stream.
+        let deflate = |data: &[u8]| -> Vec<u8> {
+            use std::io::Write as _;
+            let mut enc = flate2::write::DeflateEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            );
+            enc.write_all(data).unwrap();
+            let mut payload = b"CK".to_vec();
+            payload.extend_from_slice(&enc.finish().unwrap());
+            payload
+        };
+        let mszip = build_cab(
+            1,
+            &[
+                (deflate(b"mszip first "), 12),
+                (deflate(b"second"), 6),
+            ],
+            &[("mszip.txt", 18, 0)],
+        );
+        let mszip_path = dir.join("mszip.cab");
+        fs::write(&mszip_path, &mszip).unwrap();
+        let out = dir.join("mszip-out");
+        fs::create_dir_all(&out).unwrap();
+        extract(&mszip_path, out.clone(), true).unwrap();
+        assert_eq!(
+            fs::read(out.join("mszip.txt")).unwrap(),
+            b"mszip first second"
+        );
+
+        // Unknown compression and a truncated block are bad
+        // archives (exit class 13), never partial output
+        // reported as success.
+        let unknown = build_cab(9, &[(b"payload".to_vec(), 7)], &[("x.txt", 7, 0)]);
+        let unknown_path = dir.join("unknown.cab");
+        fs::write(&unknown_path, &unknown).unwrap();
+        let out = dir.join("unknown-out");
+        fs::create_dir_all(&out).unwrap();
+        let err = extract(&unknown_path, out.clone(), true).unwrap_err();
+        assert_eq!(exit_code_for(&err), 13, "{err}");
+        assert!(!out.join("x.txt").exists());
+
+        let truncated = &stored[..stored.len() - 4];
+        let truncated_path = dir.join("truncated.cab");
+        fs::write(&truncated_path, truncated).unwrap();
+        let out = dir.join("truncated-out");
+        fs::create_dir_all(&out).unwrap();
+        assert!(extract(&truncated_path, out, true).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
