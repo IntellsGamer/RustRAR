@@ -58,6 +58,9 @@ fn bundle_escape_name(name: &str) -> String {
     // '=', '[', ']', '#', ';', or edge spaces round-trips
     // instead of splitting, commenting out, or trimming.
     let mut out = String::with_capacity(name.len());
+    // Counted once: recounting per space makes a name
+    // carrying many spaces quadratic to escape.
+    let char_count = name.chars().count();
     for (i, c) in name.chars().enumerate() {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -68,7 +71,7 @@ fn bundle_escape_name(name: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            ' ' if i == 0 || i + 1 == name.chars().count() => {
+            ' ' if i == 0 || i + 1 == char_count => {
                 out.push_str("\\s");
             }
             _ => out.push(c),
@@ -144,6 +147,13 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut seen_sections: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    // Case-insensitive key index per bundle section, so
+    // the duplicate check stays linear in the number of
+    // keys instead of rescanning the section per key.
+    let mut key_index: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, (String, String)>,
+    > = std::collections::HashMap::new();
     let mut sec = "core".to_string();
     // A byte order mark is framing, not part of the first
     // line: a bundle saved by an editor that writes one
@@ -220,9 +230,9 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
         // the same way. Core keys keep settings grammar,
         // where the later value wins.
         if sec != "core" {
-            if let Some((existing_key, existing)) = section
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            let index = key_index.entry(sec.clone()).or_default();
+            if let Some((existing_key, existing)) =
+                index.get(&key.to_ascii_lowercase())
             {
                 if *existing != value {
                     return Err(format!(
@@ -232,6 +242,10 @@ pub fn bundle_decode(text: &str) -> Result<BTreeMap<String, BTreeMap<String, Str
                 }
                 continue;
             }
+            index.insert(
+                key.to_ascii_lowercase(),
+                (key.clone(), value.clone()),
+            );
         }
         section.insert(key, value);
     }
@@ -735,6 +749,15 @@ mod tests {
         assert!(bundle_sections("level=1\n\u{feff}[extra]\nk=v\nk=w\n").is_err());
         assert!(bundle_sections("level=1\n[\\extra]\nk=v\nk=w\n").is_err());
         assert!(bundle_sections("level=1\n[notes]\nk=v\nk=w\n").unwrap().is_none());
+        // Many keys decode through the key index, and a
+        // case-variant duplicate among them still refuses.
+        let mut many = String::from("[extra]\n");
+        for i in 0..5000 {
+            many.push_str(&format!("key{i}=value{i}\n"));
+        }
+        assert_eq!(bundle_decode(&many).unwrap()["extra"].len(), 5000);
+        many.push_str("KEY4999=other\n");
+        assert!(bundle_decode(&many).is_err());
     }
     #[test] fn security_consumers() {
         assert!(prohibited_blocked("x.EXE", true, "*.exe;*.bat"));

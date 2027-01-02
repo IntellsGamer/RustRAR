@@ -272,7 +272,8 @@ fn var_is_secret(name: &str) -> bool {
         || [
             "PASSWORD", "PASSWD", "PASSPHRASE", "PASSCODE",
             "SECRET", "TOKEN", "APIKEY", "MASTERKEY",
-            "ENCRYPTIONKEY", "KEYSTORE", "KEYFILE", "KEYPAIR",
+            "ENCRYPTIONKEY", "SIGNINGKEY", "SESSIONKEY",
+            "KEYSTORE", "KEYFILE", "KEYPAIR",
             "PRIVATEKEY", "CREDENTIAL", "AUTHKEY", "ACCESSKEY",
             "SESSION", "COOKIE", "BEARER", "CERTIFICATE",
             "CONNECTIONSTRING", "DATABASEURL", "REDISURL",
@@ -280,7 +281,8 @@ fn var_is_secret(name: &str) -> bool {
             "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
             "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
             "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
-            "BANKACCOUNT", "ROUTINGNUMBER",
+            "BANKACCOUNT", "ROUTINGNUMBER", "AUTHORIZATION",
+            "SESSIONID", "NETRC",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
@@ -317,6 +319,8 @@ fn var_is_secret(name: &str) -> bool {
                 | "JWT" | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN"
                 | "DSN" | "SALT" | "VAULT" | "OAUTH" | "PGP"
                 | "GPG" | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
+                | "PAT" | "HMAC" | "KUBECONFIG" | "NETRC" | "MASTER"
+                | "SEED" | "SIGNING" | "ENCRYPTION"
         )
     })
 }
@@ -380,7 +384,8 @@ fn env_name_is_secret(name: &str) -> bool {
         "SEEDPHRASE", "MNEMONIC", "RECOVERYCODE",
         "BACKUPCODE", "VERIFICATIONCODE", "SECURITYCODE",
         "ACTIVATIONCODE", "CREDITCARD", "CARDNUMBER",
-        "BANKACCOUNT", "ROUTINGNUMBER",
+        "BANKACCOUNT", "ROUTINGNUMBER", "AUTHORIZATION",
+        "SESSIONID", "KUBECONFIG", "NETRC", "CERTIFICATE",
     ]
     .iter()
     .any(|marker| normalized.contains(marker))
@@ -407,6 +412,15 @@ fn env_name_is_secret(name: &str) -> bool {
     if !token.is_empty() {
         tokens.push(token);
     }
+    // A session identifier is a credential; a session-bus
+    // address is not, so the pair decides, not SESSION
+    // alone.
+    if tokens
+        .windows(2)
+        .any(|pair| pair[0] == "SESSION" && pair[1] == "ID")
+    {
+        return true;
+    }
     tokens.iter().any(|token| {
         let word = token.trim_end_matches(|c: char| c.is_ascii_digit());
         matches!(
@@ -414,7 +428,9 @@ fn env_name_is_secret(name: &str) -> bool {
             "PASS" | "PWD" | "KEY" | "AUTH" | "PRIVATE" | "JWT"
                 | "OTP" | "TOTP" | "HOTP" | "MFA" | "PIN" | "DSN"
                 | "SALT" | "VAULT" | "OAUTH" | "PGP" | "GPG"
-                | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN"
+                | "PEM" | "CVV" | "CVC" | "SSN" | "IBAN" | "PAT"
+                | "HMAC" | "MASTER" | "CERT" | "SEED" | "SIGNING"
+                | "ENCRYPTION" | "KUBECONFIG" | "NETRC"
         )
     })
 }
@@ -2771,6 +2787,15 @@ mod tests {
         assert!(env_name_is_secret("AWS_SECRET_ACCESS_KEY"));
         assert!(env_name_is_secret("SSH_AUTH_SOCK"));
         assert!(env_name_is_secret("myPassword"));
+        assert!(env_name_is_secret("GITHUB_PAT"));
+        assert!(env_name_is_secret("HTTP_AUTHORIZATION"));
+        assert!(env_name_is_secret("SESSION_ID"));
+        assert!(env_name_is_secret("KUBECONFIG_PATH"));
+        assert!(var_is_secret("GITHUB_PAT"));
+        assert!(var_is_secret("SESSION_ID"));
+        assert!(var_is_secret("SEED_VALUE"));
+        assert!(var_is_secret("SIGNING_VALUE"));
+        assert!(env_name_is_secret("ENCRYPTION_VALUE"));
         assert!(!env_name_is_secret("DBUS_SESSION_BUS_ADDRESS"));
         assert!(!env_name_is_secret("KEYBOARD_LAYOUT"));
         // Expansion cannot inject Setup arguments: the
