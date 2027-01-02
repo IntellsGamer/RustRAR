@@ -55444,11 +55444,21 @@ mod tests {
             ]
         );
         // Duplicate spellings of one part are ambiguous,
-        // never first-wins.
-        fs::write(dir.join("fold.zip.002"), b"dupe").unwrap();
-        assert!(
-            resolve_volume_candidate(&[dir.join("fold.zip.002")]).is_err()
-        );
+        // never first-wins. The sharp-s/ss pair can
+        // coexist on a case-insensitive filesystem too,
+        // where the case pair below is one file.
+        fs::write(dir.join("stra\u{00df}.zip.002"), b"dupe").unwrap();
+        fs::write(dir.join("strass.zip.002"), b"dupe").unwrap();
+        assert!(resolve_volume_candidate(&[dir
+            .join("stra\u{00df}.zip.002")])
+        .is_err());
+        #[cfg(unix)]
+        {
+            fs::write(dir.join("fold.zip.002"), b"dupe").unwrap();
+            assert!(resolve_volume_candidate(&[dir
+                .join("fold.zip.002")])
+            .is_err());
+        }
         // Old naming resolves fold variants the same way.
         fs::write(dir.join("oldset.rar"), b"one").unwrap();
         fs::write(dir.join("OLDSET.R00"), b"two").unwrap();
