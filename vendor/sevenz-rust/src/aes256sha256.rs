@@ -133,20 +133,129 @@ impl<R: Read + Seek> Seek for Aes256Sha256Decoder<R> {
 /// resets only when the caller starts a new operation
 /// (see `reset_kdf_budget`), never per archive, per
 /// entry, or per validation candidate. The work total
-/// is process-wide, not per thread: parallel workers
-/// each opening the archive charge the same aggregate,
-/// so spawning more threads cannot multiply the total
-/// derivation work an archive can demand. Derivations
+/// belongs to one operation context, not to a thread:
+/// parallel workers carrying that context charge the
+/// same aggregate, so spawning more threads cannot
+/// multiply the total derivation work an archive can
+/// demand, while a separate concurrent operation has
+/// its own total and neither resets nor spends the
+/// other's. Work outside any context charges a shared
+/// fallback total. Derivations
 /// for writing are not charged: their cycle count and
 /// folder count come from the caller, not from an
 /// untrusted archive.
 const KDF_WORK_BUDGET: u64 = 1 << 34;
 const KDF_CACHE_ENTRIES: usize = 64;
 
-/// Aggregate derivation work charged in the current
-/// operation, across every thread.
+/// Aggregate derivation work charged outside an
+/// operation context.
 static KDF_WORK: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// One operation's derivation-work total, shared by
+/// every worker thread the operation carries it into.
+#[derive(Clone)]
+pub struct KdfOperationContext {
+    work: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl KdfOperationContext {
+    fn new() -> Self {
+        Self {
+            work: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+}
+
+thread_local! {
+    static KDF_CONTEXT: std::cell::RefCell<Option<KdfOperationContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The current thread's operation context, for carrying
+/// into a worker thread with `with_kdf_operation_context`.
+pub fn kdf_operation_context() -> Option<KdfOperationContext> {
+    KDF_CONTEXT.with(|context| context.borrow().clone())
+}
+
+/// Run `work` under an operation context carried from
+/// another thread, restoring the previous context after.
+pub fn with_kdf_operation_context<T>(
+    context: Option<KdfOperationContext>,
+    work: impl FnOnce() -> T,
+) -> T {
+    let previous = KDF_CONTEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let previous = slot.clone();
+        *slot = context;
+        previous
+    });
+    // A carried context may name a different operation
+    // than this thread's cached keys came from.
+    clear_kdf_cache();
+    let result = work();
+    KDF_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
+    clear_kdf_cache();
+    result
+}
+
+/// Installs a carried operation context on this thread
+/// until dropped, for worker closures that cannot be
+/// wrapped in `with_kdf_operation_context`.
+pub struct KdfContextGuard {
+    previous: Option<KdfOperationContext>,
+}
+
+pub fn install_kdf_operation_context(
+    context: Option<KdfOperationContext>,
+) -> KdfContextGuard {
+    let previous = KDF_CONTEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let previous = slot.clone();
+        *slot = context;
+        previous
+    });
+    clear_kdf_cache();
+    KdfContextGuard { previous }
+}
+
+impl Drop for KdfContextGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        KDF_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
+        clear_kdf_cache();
+    }
+}
+
+/// Marks one operation for the derivation budget. A
+/// nested guard shares the operation already running on
+/// this thread; a guard on another thread starts its
+/// own operation instead of resetting or spending a
+/// concurrent operation's total.
+pub struct KdfOperationGuard {
+    previous: Option<KdfOperationContext>,
+}
+
+impl KdfOperationGuard {
+    pub fn begin() -> Self {
+        let previous = kdf_operation_context();
+        if previous.is_none() {
+            KDF_CONTEXT.with(|slot| {
+                *slot.borrow_mut() = Some(KdfOperationContext::new());
+            });
+            clear_kdf_cache();
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for KdfOperationGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        KDF_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
+        clear_kdf_cache();
+    }
+}
 
 struct KdfState {
     // (SHA-256 of the password, coder properties, key, IV).
@@ -165,7 +274,12 @@ thread_local! {
 /// so concurrent workers cannot each spend up to the
 /// budget on their own.
 fn charge_kdf_work(work: u64) -> Result<(), crate::Error> {
-    let mut total = KDF_WORK.load(std::sync::atomic::Ordering::SeqCst);
+    let context = kdf_operation_context();
+    let counter = context
+        .as_ref()
+        .map(|context| &*context.work)
+        .unwrap_or(&KDF_WORK);
+    let mut total = counter.load(std::sync::atomic::Ordering::SeqCst);
     loop {
         let next = total
             .checked_add(work)
@@ -173,7 +287,7 @@ fn charge_kdf_work(work: u64) -> Result<(), crate::Error> {
             .ok_or_else(|| {
                 crate::Error::other("AES256 key derivation work limit exceeded")
             })?;
-        match KDF_WORK.compare_exchange_weak(
+        match counter.compare_exchange_weak(
             total,
             next,
             std::sync::atomic::Ordering::SeqCst,
@@ -192,7 +306,12 @@ fn charge_kdf_work(work: u64) -> Result<(), crate::Error> {
 /// reopening per entry or validating candidate after
 /// candidate cannot multiply the total derivation work.
 pub fn reset_kdf_budget() {
-    KDF_WORK.store(0, std::sync::atomic::Ordering::SeqCst);
+    match kdf_operation_context() {
+        Some(context) => {
+            context.work.store(0, std::sync::atomic::Ordering::SeqCst)
+        }
+        None => KDF_WORK.store(0, std::sync::atomic::Ordering::SeqCst),
+    }
     KDF_STATE.with(|state| {
         wipe_kdf_cache(&mut state.borrow_mut());
     });
@@ -593,6 +712,33 @@ mod enc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kdf_operation_contexts_are_independent() {
+        let _lock = kdf_budget_test_lock();
+        // One operation exhausts its own total; a second
+        // operation on another thread still derives, and
+        // a worker carrying the first context is charged
+        // to the first operation.
+        let exhausted = std::thread::spawn(|| {
+            let _guard = KdfOperationGuard::begin();
+            let context = kdf_operation_context().unwrap();
+            let charged = charge_kdf_work(KDF_WORK_BUDGET).is_ok();
+            let worker = std::thread::spawn(move || {
+                let _installed =
+                    install_kdf_operation_context(Some(context));
+                charge_kdf_work(1).is_ok()
+            });
+            charged && charge_kdf_work(1).is_err() && !worker.join().unwrap()
+        });
+        let fresh = std::thread::spawn(|| {
+            let _guard = KdfOperationGuard::begin();
+            get_aes_key(&[8 | 0x40, 0x10, 1, 2], b"password").is_ok()
+        });
+        assert!(exhausted.join().unwrap());
+        assert!(fresh.join().unwrap());
+        reset_kdf_budget();
+    }
 
     #[test]
     fn aes_key_cycles_are_bounded() {

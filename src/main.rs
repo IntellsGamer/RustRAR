@@ -17,8 +17,8 @@ mod rev_rar5;
 mod unicode_fold;
 mod wizard_settings;
 pub use passwords::{
-    master_from_env_or_stdin, passwords_cmd, vault_add, vault_change_master, vault_delete,
-    vault_exists, vault_get, vault_list, vault_path,
+    master_from_env_or_stdin, passwords_cmd, vault_add, vault_add_confirmed,
+    vault_change_master, vault_delete, vault_exists, vault_get, vault_list, vault_path,
 };
 
 #[cfg(not(windows))]
@@ -7065,47 +7065,139 @@ pub fn cancel_requested() -> bool {
 /// multi-archive commands would each restart the count, so a
 /// flood archive could demand the per-archive maximum many
 /// times over in a single operation. While an operation guard
-/// is alive, every derivation charges this shared total in
-/// addition to its per-archive budget; worker threads spawned
-/// inside the operation charge the same total. The outermost
-/// guard resets the total, nested guards share it. Work done
-/// outside any guard keeps only the per-archive budget, so a
-/// long-lived GUI process does not accumulate work across
-/// separate operations.
-static KDF_OPERATION_WORK: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static KDF_OPERATION_DEPTH: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// is alive, every derivation charges that operation's total
+/// in addition to its per-archive budget; worker threads the
+/// operation carries its context into charge the same total.
+/// Nested guards on one thread share the operation, while a
+/// separate concurrent operation (a GUI job beside a GUI
+/// open, say) has its own total: neither resets nor spends
+/// the other's. Work done outside any guard keeps only the
+/// per-archive budget, so a long-lived GUI process does not
+/// accumulate work across separate operations.
+#[derive(Clone)]
+pub struct KdfOperationContext {
+    work: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    rar5_work: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sevenz: Option<sevenz_rust::KdfOperationContext>,
+}
+
+thread_local! {
+    static KDF_OPERATION_CONTEXT: std::cell::RefCell<
+        Option<KdfOperationContext>,
+    > = const { std::cell::RefCell::new(None) };
+}
 
 /// Iteration-equivalent cap for one operation. RAR5 charges
-/// its PBKDF2 iteration count; RAR4 charges a quarter of its
-/// SHA-1 round count, matching the relative cost of one
-/// HMAC-SHA256 iteration. The cap allows thousands of
-/// derivations at encoder counts and only a few at the
-/// forged maximum.
+/// its PBKDF2 iteration count, every output block included;
+/// the other derivations charge their block and round counts
+/// on the same scale. The cap allows thousands of derivations
+/// at encoder counts and only a few at the forged maximum.
 pub const KDF_OPERATION_LIMIT: u64 = 1 << 26;
 
-pub struct KdfOperationGuard;
+/// The current thread's operation context, for carrying
+/// into a worker thread with `with_kdf_operation_context`.
+pub fn kdf_operation_context() -> Option<KdfOperationContext> {
+    KDF_OPERATION_CONTEXT.with(|context| context.borrow().clone())
+}
+
+/// Run `work` under an operation context carried from
+/// another thread, restoring the previous context after.
+/// Workers that derive keys must run under the context of
+/// the operation that spawned them, or their derivations
+/// would restart the budget on a fresh thread.
+pub fn with_kdf_operation_context<T>(
+    context: Option<KdfOperationContext>,
+    work: impl FnOnce() -> T,
+) -> T {
+    let sevenz = context
+        .as_ref()
+        .and_then(|context| context.sevenz.clone());
+    let previous = KDF_OPERATION_CONTEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let previous = slot.clone();
+        *slot = context;
+        previous
+    });
+    // Cached RAR5 keys belong to the operation that
+    // derived them; a carried context is another one.
+    reset_rar5_kdf_cache();
+    let result = sevenz_rust::with_kdf_operation_context(sevenz, work);
+    KDF_OPERATION_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
+    reset_rar5_kdf_cache();
+    result
+}
+
+/// Installs a carried operation context on this thread
+/// until dropped, for worker closures that cannot be
+/// wrapped in `with_kdf_operation_context`.
+pub struct KdfContextGuard {
+    previous: Option<KdfOperationContext>,
+    _sevenz: sevenz_rust::KdfContextGuard,
+}
+
+pub fn install_kdf_operation_context(
+    context: Option<KdfOperationContext>,
+) -> KdfContextGuard {
+    let sevenz = context
+        .as_ref()
+        .and_then(|context| context.sevenz.clone());
+    let previous = KDF_OPERATION_CONTEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let previous = slot.clone();
+        *slot = context;
+        previous
+    });
+    reset_rar5_kdf_cache();
+    KdfContextGuard {
+        previous,
+        _sevenz: sevenz_rust::install_kdf_operation_context(sevenz),
+    }
+}
+
+impl Drop for KdfContextGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        KDF_OPERATION_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
+        reset_rar5_kdf_cache();
+    }
+}
+
+pub struct KdfOperationGuard {
+    previous: Option<KdfOperationContext>,
+    _sevenz: sevenz_rust::KdfOperationGuard,
+}
 
 impl KdfOperationGuard {
     pub fn begin() -> Self {
-        if KDF_OPERATION_DEPTH
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            == 0
-        {
-            KDF_OPERATION_WORK
-                .store(0, std::sync::atomic::Ordering::SeqCst);
-            reset_rar5_kdf_budget();
-            sevenz_rust::reset_kdf_budget();
+        let sevenz = sevenz_rust::KdfOperationGuard::begin();
+        let previous = kdf_operation_context();
+        if previous.is_none() {
+            let context = KdfOperationContext {
+                work: std::sync::Arc::new(
+                    std::sync::atomic::AtomicU64::new(0),
+                ),
+                rar5_work: std::sync::Arc::new(
+                    std::sync::atomic::AtomicU64::new(0),
+                ),
+                sevenz: sevenz_rust::kdf_operation_context(),
+            };
+            KDF_OPERATION_CONTEXT.with(|slot| {
+                *slot.borrow_mut() = Some(context);
+            });
+            reset_rar5_kdf_cache();
         }
-        KdfOperationGuard
+        Self {
+            previous,
+            _sevenz: sevenz,
+        }
     }
 }
 
 impl Drop for KdfOperationGuard {
     fn drop(&mut self) {
-        KDF_OPERATION_DEPTH
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let previous = self.previous.take();
+        KDF_OPERATION_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
+        reset_rar5_kdf_cache();
     }
 }
 
@@ -7115,11 +7207,10 @@ impl Drop for KdfOperationGuard {
 /// operation this always succeeds and only the caller's
 /// per-archive budget applies.
 pub fn charge_kdf_operation(work: u64) -> bool {
-    if KDF_OPERATION_DEPTH.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+    let Some(context) = kdf_operation_context() else {
         return true;
-    }
-    let mut total =
-        KDF_OPERATION_WORK.load(std::sync::atomic::Ordering::SeqCst);
+    };
+    let mut total = context.work.load(std::sync::atomic::Ordering::SeqCst);
     loop {
         let Some(next) = total
             .checked_add(work)
@@ -7127,7 +7218,7 @@ pub fn charge_kdf_operation(work: u64) -> bool {
         else {
             return false;
         };
-        match KDF_OPERATION_WORK.compare_exchange_weak(
+        match context.work.compare_exchange_weak(
             total,
             next,
             std::sync::atomic::Ordering::SeqCst,
@@ -12249,6 +12340,15 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         // value would splice an arbitrary file's bytes into
         // the next created RAR archive's comment.
         "RUSTAR_COMMENT_BYTES_FILE",
+        // Header encryption comes from -hp (argv or ini)
+        // only: an ambient RUSTAR_HP would encrypt headers
+        // nobody asked to encrypt, and an ambient plain-tmp
+        // marker would silently downgrade a real -hp to
+        // readable names. Both are set by the switch parser
+        // and the volume build after this scrub.
+        "RUSTAR_HP",
+        "RUSTAR_HENC_PLAIN_TMP",
+        "RUSTAR_HENC_ENCRYPT_AFTER_POST",
     ] {
         env::remove_var(key);
     }
@@ -14143,7 +14243,7 @@ pub(crate) fn atomic_write_private_expected(
 /// protected DACL whose allow entries name only the
 /// owner (or the owner-rights placeholder the staging
 /// file is created with).
-fn verify_private_file(path: &Path) -> io::Result<()> {
+pub(crate) fn verify_private_file(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -14192,14 +14292,27 @@ pub(crate) fn restrict_private_handle(file: &File, path: &Path) -> io::Result<()
     }
     #[cfg(windows)]
     {
-        let security = read_security(path)?;
+        // Judged and verified through the handle, like
+        // the change itself: reading by path would judge
+        // whatever a swap put at the name after the open.
+        let _ = path;
+        let security = read_security_handle(file)?;
         if !dacl_is_owner_only(
             &security.owner,
             security.dacl.as_deref(),
             security.protected,
         ) {
             set_owner_only_dacl_handle(file)?;
-            verify_private_file(path)?;
+            let security = read_security_handle(file)?;
+            if !dacl_is_owner_only(
+                &security.owner,
+                security.dacl.as_deref(),
+                security.protected,
+            ) {
+                return Err(bad(
+                    "open private file does not carry an owner-only DACL",
+                ));
+            }
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -14207,6 +14320,63 @@ pub(crate) fn restrict_private_handle(file: &File, path: &Path) -> io::Result<()
         let _ = (file, path);
     }
     Ok(())
+}
+
+/// Restrict an existing private file to its owner and
+/// verify the result, for a secret-bearing file found
+/// readable beyond its owner (a vault written before
+/// owner-only installs, or widened afterwards): reads
+/// alone must not leave it exposed, and refusing to
+/// read it would also refuse the update that repairs
+/// it. The file is opened without following a link at
+/// its name, and the change lands through the handle.
+pub(crate) fn repair_private_file(path: &Path) -> io::Result<()> {
+    if verify_private_file(path).is_ok() {
+        return Ok(());
+    }
+    if is_reparse_point(path) {
+        return Err(bad(&format!(
+            "{} is a link; refusing to restrict its target",
+            path.display()
+        )));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW on Linux; other Unix variants keep
+        // the reparse check above and the handle check
+        // below.
+        #[cfg(target_os = "linux")]
+        options.custom_flags(0o400_000);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT, with the DACL
+        // rights restricting through the handle needs.
+        options.custom_flags(0x0020_0000);
+        options.access_mode(0x8000_0000 | 0x0004_0000 | 0x0002_0000);
+        options.share_mode(0x7);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        opened.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if reparse || !opened.is_file() {
+        return Err(bad(&format!(
+            "{} is not a regular file; refusing to restrict it",
+            path.display()
+        )));
+    }
+    restrict_private_handle(&file, path)?;
+    verify_private_file(path)
 }
 
 /// True when a DACL grants access to the owner alone:
@@ -14219,7 +14389,23 @@ fn dacl_is_owner_only(owner: &[u8], dacl: Option<&[u8]>, protected: bool) -> boo
     // S-1-3-4, the owner-rights placeholder.
     const OWNER_RIGHTS: [u8; 12] =
         [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
-    if !protected {
+    // An owner that is itself a broad group makes an
+    // owner-only DACL a group grant: a file created
+    // elevated can carry Administrators as owner, and
+    // the owner-rights entry then grants every member.
+    // Everyone, Authenticated Users, Users,
+    // Administrators, SYSTEM, and the creator/owner
+    // placeholders are not a single owner.
+    const BROAD_OWNERS: [&[u8]; 7] = [
+        &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], // S-1-1-0
+        &[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0], // S-1-5-11
+        &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0], // S-1-5-18
+        &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0], // S-1-5-32-544
+        &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0], // S-1-5-32-545
+        &[1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0], // S-1-3-0
+        &OWNER_RIGHTS,
+    ];
+    if !protected || BROAD_OWNERS.contains(&owner) {
         return false;
     }
     let Some(dacl) = dacl else {
@@ -14246,17 +14432,23 @@ fn dacl_is_owner_only(owner: &[u8], dacl: Option<&[u8]>, protected: bool) -> boo
         let flags = entry[1];
         let size = u16::from_le_bytes([entry[2], entry[3]]) as usize;
         let mask = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-        if kind != 0 || flags & 0x10 != 0 || mask == 0 || size < 8 + 8 {
+        // No flags at all: an inherited entry, or one
+        // marked to inherit, is not the plain owner grant
+        // the staging file is created with.
+        if kind != 0 || flags != 0 || mask == 0 || size < 8 + 8 {
             return false;
         }
         if offset + size > acl_size {
             return false;
         }
         // SID: revision, sub-authority count, authority,
-        // then one u32 per sub-authority.
+        // then one u32 per sub-authority. The entry size
+        // is exactly the header plus the SID, rounded up
+        // to a DWORD: trailing bytes inside an entry are
+        // unaccounted grant shape.
         let sid = &entry[8..size];
         let sid_len = 8 + 4 * sid[1] as usize;
-        if sid_len > sid.len() {
+        if sid_len > sid.len() || size != (8 + sid_len).div_ceil(4) * 4 {
             return false;
         }
         let sid = &sid[..sid_len];
@@ -14265,7 +14457,9 @@ fn dacl_is_owner_only(owner: &[u8], dacl: Option<&[u8]>, protected: bool) -> boo
         }
         offset += size;
     }
-    offset <= acl_size
+    // The entries account for the whole ACL: bytes past
+    // the last entry are grant shape nobody judged.
+    offset == acl_size
 }
 
 fn set_mtime(path: &Path, unix_secs: i64) {
@@ -15343,9 +15537,12 @@ fn sevenz_open(path: &Path) -> io::Result<sevenz_rust::SevenZReader<SevenZPatche
 /// genuinely garbled header still fails to parse).
 fn sevenz_archive_files(
     path: &Path,
-) -> io::Result<Vec<sevenz_rust::SevenZArchiveEntry>> {
+) -> io::Result<(Vec<sevenz_rust::SevenZArchiveEntry>, bool)> {
     match sevenz_rust::SevenZReader::open(path, sevenz_password()) {
-        Ok(reader) => Ok(reader.archive().files.clone()),
+        Ok(reader) => Ok((
+            reader.archive().files.clone(),
+            reader.archive().header_encrypted,
+        )),
         Err(e) => {
             let _check = check_7z_header(path);
             let mut src = File::open(path)?;
@@ -15363,14 +15560,20 @@ fn sevenz_archive_files(
             let start_crc = crc32(&head[12..32]);
             head[8..12].copy_from_slice(&start_crc.to_le_bytes());
             let (tmp_path, mut tmp) = unique_temp_file("rustrar-7z-repair", ".7z")?;
-            let result = (|| -> io::Result<Vec<sevenz_rust::SevenZArchiveEntry>> {
+            let result = (|| -> io::Result<(
+                Vec<sevenz_rust::SevenZArchiveEntry>,
+                bool,
+            )> {
                 tmp.write_all(&head)?;
                 src.seek(SeekFrom::Start(32))?;
                 copy_cancel(&mut src, &mut tmp)?;
                 drop(tmp);
                 let reader = sevenz_rust::SevenZReader::open(&tmp_path, sevenz_password())
                     .map_err(sevenz_err)?;
-                Ok(reader.archive().files.clone())
+                Ok((
+                    reader.archive().files.clone(),
+                    reader.archive().header_encrypted,
+                ))
             })();
             let _ = fs::remove_file(&tmp_path);
             result
@@ -17627,7 +17830,11 @@ fn sevenz_password() -> sevenz_rust::Password {
 /// encryption unconditionally, so no new pads are created;
 /// existing ones are still recognized by their exact name
 /// shape and hidden from listing, extraction, test, hash
-/// and entry access.
+/// and entry access. Only in a header-encrypted archive:
+/// the pads were appended under header encryption, so a
+/// pad-shaped empty file in a plain archive is a real
+/// entry, and hiding it would let an archive smuggle an
+/// entry past every listing and extraction.
 const SEVENZ_PAD_RUN: usize = 180;
 
 #[cfg(test)]
@@ -17635,11 +17842,18 @@ fn sevenz_pad_name(i: usize, suffix: &str) -> String {
     format!(".rustrar-hp-pad-{i:04}-{}-{suffix}", "a".repeat(SEVENZ_PAD_RUN))
 }
 
-fn is_sevenz_pad_entry(name: &str, size: u64, is_dir: bool) -> bool {
+fn is_sevenz_pad_entry(
+    name: &str,
+    size: u64,
+    is_dir: bool,
+    header_encrypted: bool,
+) -> bool {
     // A real file that happens to carry a pad-shaped
     // name is an entry like any other: only the empty
-    // file shape the old writer appended is padding.
-    if size != 0 || is_dir {
+    // file shape the old writer appended, in the
+    // header-encrypted archives it appended it to, is
+    // padding.
+    if !header_encrypted || size != 0 || is_dir {
         return false;
     }
     is_sevenz_pad_name(name)
@@ -17836,8 +18050,11 @@ fn list(path: &Path) -> io::Result<()> {
             // junk stays a warning; a packed-data CRC flip fails
             // with its own error.
             let check = check_7z_header(path).unwrap_or(SevenZCheck { corrupt: true, warnings: Vec::new(), trailing: true });
-            let files = match sevenz_open(path) {
-                Ok(reader) => reader.archive().files.clone(),
+            let (files, header_encrypted) = match sevenz_open(path) {
+                Ok(reader) => (
+                    reader.archive().files.clone(),
+                    reader.archive().header_encrypted,
+                ),
                 Err(_) => match sevenz_archive_files(path) {
                     Ok(f) => f,
                     Err(_) => {
@@ -17871,7 +18088,12 @@ fn list(path: &Path) -> io::Result<()> {
             };
             let mut count = 0;
             for entry in &files {
-                if is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
+                if is_sevenz_pad_entry(
+                    entry.name(),
+                    entry.size(),
+                    entry.is_directory(),
+                    header_encrypted,
+                ) {
                     continue;
                 }
                 println!("{:>12}  {}", entry.size(), sanitize_display(entry.name()));
@@ -18991,8 +19213,14 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
             let stats_ref = &mut stats;
             let dir_modes_ref = &mut dir_modes;
             let seen_ref = &mut seen_targets;
+            let header_encrypted = reader.archive().header_encrypted;
             let overall = reader.for_each_entries(|entry, r| {
-                if is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
+                if is_sevenz_pad_entry(
+                    entry.name(),
+                    entry.size(),
+                    entry.is_directory(),
+                    header_encrypted,
+                ) {
                     copy_cancel(r, &mut io::sink())?;
                     return Ok(true); // -hp padding: not extracted, not counted
                 }
@@ -23081,11 +23309,15 @@ fn create_zip_parallel(
     let workers = workers.min(entries.len());
     let chunk = entries.len().div_ceil(workers);
     let mut prepared: Vec<Prepared> = Vec::with_capacity(entries.len());
+    let kdf_context = kdf_operation_context();
     std::thread::scope(|scope| -> io::Result<()> {
         let mut handles = Vec::new();
         for part in entries.chunks(chunk) {
+            let kdf_context = kdf_context.clone();
             handles.push(scope.spawn(move || {
-                part.iter().map(&prepare).collect::<io::Result<Vec<_>>>()
+                with_kdf_operation_context(kdf_context, || {
+                    part.iter().map(&prepare).collect::<io::Result<Vec<_>>>()
+                })
             }));
         }
         for h in handles {
@@ -23173,8 +23405,11 @@ fn winzip_aes_derive(password: &str, salt: &[u8], key_len: usize) -> io::Result<
     use sha1::{Digest, Sha1};
     // Charged like every other derivation in the
     // operation: a forged archive naming thousands of
-    // AES entries must not derive without bound.
-    if !charge_kdf_operation(1000) {
+    // AES entries must not derive without bound. The
+    // charge counts every PBKDF2 output block (1000
+    // iterations each), not one block per derivation.
+    let blocks = (2 * key_len + 2).div_ceil(20) as u64;
+    if !charge_kdf_operation(1000 * blocks) {
         return Err(bad(
             "key derivation budget for this operation is exhausted",
         ));
@@ -24115,9 +24350,10 @@ pub fn test(path: &Path) -> io::Result<()> {
             let mut reader = sevenz_open(path)?;
             let mut files = 0;
             let mut sink = io::sink();
+            let header_encrypted = reader.archive().header_encrypted;
             reader
                 .for_each_entries(|entry, r| {
-                    if !entry.is_directory() && !is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) { files += 1; }
+                    if !entry.is_directory() && !is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory(), header_encrypted) { files += 1; }
                     copy_cancel(r, &mut sink)?;
                     Ok(true)
                 })
@@ -24501,14 +24737,17 @@ fn list_entry_infos_inner(
             if check.corrupt && strict {
                 return Err(bad("corrupt 7z archive (Header corrupt)"));
             }
-            let files = match sevenz_open(path) {
+            let (files, header_encrypted) = match sevenz_open(path) {
                 Ok(reader) => {
                     if let Err(e) = validate_7z_packed(path, reader.archive()) {
                         if strict {
                             return Err(e);
                         }
                     }
-                    reader.archive().files.clone()
+                    (
+                        reader.archive().files.clone(),
+                        reader.archive().header_encrypted,
+                    )
                 }
                 Err(e) => {
                     if strict {
@@ -24518,7 +24757,12 @@ fn list_entry_infos_inner(
                 }
             };
             for (index, entry) in files.iter().enumerate() {
-                if is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
+                if is_sevenz_pad_entry(
+                    entry.name(),
+                    entry.size(),
+                    entry.is_directory(),
+                    header_encrypted,
+                ) {
                     continue; // -hp header padding, not a real entry
                 }
                 let filetime_unix = |raw: u64| {
@@ -24721,12 +24965,20 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
             for w in &check.warnings {
                 eprintln!("warning: {w}");
             }
-            let files = match sevenz_open(path) {
-                Ok(reader) => reader.archive().files.clone(),
+            let (files, header_encrypted) = match sevenz_open(path) {
+                Ok(reader) => (
+                    reader.archive().files.clone(),
+                    reader.archive().header_encrypted,
+                ),
                 Err(_) => sevenz_archive_files(path)?,
             };
             for entry in &files {
-                if is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
+                if is_sevenz_pad_entry(
+                    entry.name(),
+                    entry.size(),
+                    entry.is_directory(),
+                    header_encrypted,
+                ) {
                     continue;
                 }
                 out.push(format!("{:>12}  {}", entry.size(), sanitize_display(entry.name())));
@@ -25753,9 +26005,18 @@ where
         let next = std::sync::atomic::AtomicUsize::new(0);
         let done: std::sync::Mutex<Vec<(usize, NativeOutcome)>> = std::sync::Mutex::new(Vec::new());
         let jobs_ref = &jobs;
+        let next_ref = &next;
+        let done_ref = &done;
+        let kdf_context = kdf_operation_context();
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| {
+                let kdf_context = kdf_context.clone();
+                scope.spawn(move || {
+                    // Derivations in this worker charge the
+                    // operation that spawned it, not a fresh
+                    // per-thread budget.
+                    let _kdf_context =
+                        install_kdf_operation_context(kdf_context);
                     // A worker that cannot open its own archive
                     // handle just exits; surviving workers steal
                     // its share. If every worker fails, the
@@ -25768,7 +26029,7 @@ where
                         if cancel_requested() {
                             break;
                         }
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if i >= jobs_ref.len() {
                             break;
                         }
@@ -25801,7 +26062,7 @@ where
                             Ok(target) => NativeOutcome::File(target),
                             Err(err) => NativeOutcome::Failed(job.name.clone(), err),
                         };
-                        done.lock().unwrap().push((job.index, outcome));
+                        done_ref.lock().unwrap().push((job.index, outcome));
                     }
                 });
             }
@@ -30355,6 +30616,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 /// Incremental SHA-256 so hashing/signing never loads whole entries
 /// or archives into RAM.
+#[derive(Clone)]
 struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
@@ -30563,11 +30825,12 @@ pub fn hash_archive(path: &Path) -> io::Result<()> {
             validate_7z_header(path)?;
             let mut reader = sevenz_open(path)?;
             let mut collected: Vec<(String, [u8; 32])> = Vec::new();
+            let header_encrypted = reader.archive().header_encrypted;
             reader
                 .for_each_entries(|entry, r| {
                     let mut hasher = Sha256::new();
                     copy_cancel(r, &mut hasher)?;
-                    if !entry.is_directory() && !is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
+                    if !entry.is_directory() && !is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory(), header_encrypted) {
                         collected.push((entry.name().to_string(), hasher.finalize()));
                     }
                     Ok(true)
@@ -36517,6 +36780,15 @@ fn hp_rar4_payload_proof(
             match key_cache.iter().find(|(s, _, _)| *s == salt) {
                 Some((_, key, iv)) => (*key, *iv),
                 None => {
+                    // Charged like the decoder's derivations:
+                    // a proof walk over fresh-salt headers
+                    // must not derive without bound, and a
+                    // spent budget is no proof.
+                    if !charge_kdf_operation(
+                        rar4_decode::rar4_kdf_work(pw),
+                    ) {
+                        return None;
+                    }
                     let (key, iv) = rar4_decode::rar4_keys(pw, &salt);
                     if key_cache.len() >= 64 {
                         key_cache.remove(0);
@@ -40570,13 +40842,23 @@ pub fn cat_entry(path: &Path, entry_name: &str) -> io::Result<()> {
 /// an unsalted derivation is identical for every
 /// archive signed with the same password, so one
 /// precomputation serves against all of them.
-fn derive_sign_key(password: &str) -> [u8; 32] {
+fn derive_sign_key(password: &str) -> io::Result<[u8; 32]> {
+    // Charged like the salted form: verifying legacy
+    // trailers in one operation must not derive without
+    // bound. The first hash also feeds the whole
+    // password, so its blocks charge too.
+    let work = 100_000 + (password.len() as u64 + 16).div_ceil(64);
+    if !charge_kdf_operation(work) {
+        return Err(bad(
+            "key derivation budget for this operation is exhausted",
+        ));
+    }
     // Iterated SHA-256 KDF (100k rounds) with domain separation.
     let mut key = sha256_bytes(format!("rustrar-sign-v1\0{password}").as_bytes());
     for _ in 0..100_000 {
         key = sha256_bytes(&key);
     }
-    key
+    Ok(key)
 }
 
 /// PBKDF2-HMAC-SHA256 iterations for the salted form.
@@ -40613,19 +40895,54 @@ fn derive_sign_key_salted(
     password: &str,
     salt: &[u8; SIGN_SALT_LEN],
 ) -> io::Result<[u8; 32]> {
-    if !charge_kdf_operation(SIGN_KDF_ITERATIONS as u64) {
+    let work = SIGN_KDF_ITERATIONS as u64
+        + (password.len() as u64).div_ceil(64);
+    if !charge_kdf_operation(work) {
         return Err(bad(
             "key derivation budget for this operation is exhausted",
         ));
     }
+    // The HMAC key pads are hashed once and the digest
+    // states cloned per round: rebuilding an HMAC from
+    // the password every round re-hashes a long password
+    // 600000 times, so derivation time grew with
+    // password length instead of only with the round
+    // count the budget charges.
+    let mut block = [0u8; 64];
+    if password.len() > 64 {
+        block[..32].copy_from_slice(&sha256_bytes(password.as_bytes()));
+    } else {
+        block[..password.len()].copy_from_slice(password.as_bytes());
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block[i];
+        opad[i] ^= block[i];
+    }
+    wipe_bytes(&mut block);
+    let mut inner0 = Sha256::new();
+    inner0.update(&ipad);
+    let mut outer0 = Sha256::new();
+    outer0.update(&opad);
+    wipe_bytes(&mut ipad);
+    wipe_bytes(&mut opad);
+    let hmac = |message: &[u8]| -> [u8; 32] {
+        let mut inner = inner0.clone();
+        inner.update(message);
+        let inner_hash = inner.finalize();
+        let mut outer = outer0.clone();
+        outer.update(&inner_hash);
+        outer.finalize()
+    };
     let mut first = Vec::with_capacity(16 + SIGN_SALT_LEN + 4);
     first.extend_from_slice(b"rustrar-sign-v2\0");
     first.extend_from_slice(salt);
     first.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256_bytes(password.as_bytes(), &first);
+    let mut u = hmac(&first);
     let mut key = u;
     for _ in 1..SIGN_KDF_ITERATIONS {
-        u = hmac_sha256_bytes(password.as_bytes(), &u);
+        u = hmac(&u);
         for i in 0..32 {
             key[i] ^= u[i];
         }
@@ -40772,7 +41089,7 @@ fn check_signature(path: &Path, pw: &str) -> io::Result<(u64, usize)> {
         .ok_or_else(|| bad("no RustRAR signature trailer found (not signed, or truncated)"))?;
     let key = match &salt {
         Some(salt) => derive_sign_key_salted(pw, salt)?,
-        None => derive_sign_key(pw),
+        None => derive_sign_key(pw)?,
     };
     let actual = hmac_sha256_file(&key, path, orig_len)?;
     // constant-time compare
@@ -40998,11 +41315,19 @@ pub fn copy_entry_by_index(
             // order (streamed entries come first), so resolve the
             // index to (name, occurrence) in listing order and pick
             // that occurrence during iteration. Duplicate-safe.
+            let header_encrypted = reader.archive().header_encrypted;
             let files = &reader.archive().files;
             let target = files
                 .get(index)
                 .ok_or_else(|| bad(&format!("entry index {index} out of range")))?;
-            if target.is_directory() || is_sevenz_pad_entry(target.name(), target.size(), target.is_directory()) {
+            if target.is_directory()
+                || is_sevenz_pad_entry(
+                    target.name(),
+                    target.size(),
+                    target.is_directory(),
+                    header_encrypted,
+                )
+            {
                 return Err(bad(&format!(
                     "entry index {index} out of range or a directory"
                 )));
@@ -41018,7 +41343,12 @@ pub fn copy_entry_by_index(
             let result = reader.for_each_entries(|entry, r| {
                 let mine = entry.name() == target_name
                     && !entry.is_directory()
-                    && !is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory())
+                    && !is_sevenz_pad_entry(
+                        entry.name(),
+                        entry.size(),
+                        entry.is_directory(),
+                        header_encrypted,
+                    )
                     && {
                         let hit = seen == occurrence;
                         seen += 1;
@@ -46392,6 +46722,80 @@ fn read_security(path: &Path) -> io::Result<SecuritySnapshot> {
     }
 }
 
+/// The same snapshot read through an open handle, so
+/// judging a file already opened (a vault lock) cannot
+/// be redirected to a different file swapped in at its
+/// path between the open and the check.
+#[cfg(windows)]
+fn read_security_handle(file: &File) -> io::Result<SecuritySnapshot> {
+    use std::os::windows::io::AsRawHandle;
+    extern "system" {
+        fn GetSecurityInfo(
+            handle: isize,
+            object_type: u32,
+            info: u32,
+            owner: *mut *mut u8,
+            group: *mut *mut u8,
+            dacl: *mut *mut u8,
+            sacl: *mut *mut u8,
+            descriptor: *mut *mut u8,
+        ) -> u32;
+        fn GetSecurityDescriptorControl(
+            descriptor: *mut u8,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
+        fn GetLengthSid(sid: *mut u8) -> u32;
+        fn LocalFree(mem: *mut u8) -> *mut u8;
+    }
+    unsafe {
+        let mut owner: *mut u8 = std::ptr::null_mut();
+        let mut dacl: *mut u8 = std::ptr::null_mut();
+        let mut descriptor: *mut u8 = std::ptr::null_mut();
+        // SE_FILE_OBJECT = 1; OWNER (1) | DACL (4).
+        let rc = GetSecurityInfo(
+            file.as_raw_handle() as isize,
+            1,
+            1 | 4,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+        if rc != 0 || descriptor.is_null() || owner.is_null() {
+            if !descriptor.is_null() {
+                LocalFree(descriptor);
+            }
+            return Err(bad(&format!(
+                "cannot read owner/DACL of open file: {}",
+                io::Error::from_raw_os_error(rc as i32)
+            )));
+        }
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0 {
+            let e = io::Error::last_os_error();
+            LocalFree(descriptor);
+            return Err(bad(&format!("cannot read DACL control of open file: {e}")));
+        }
+        let owner_len = GetLengthSid(owner) as usize;
+        let owner_bytes = std::slice::from_raw_parts(owner, owner_len).to_vec();
+        let dacl_bytes = if dacl.is_null() {
+            None
+        } else {
+            let acl_size = u16::from_le_bytes([*dacl.add(2), *dacl.add(3)]) as usize;
+            Some(std::slice::from_raw_parts(dacl, acl_size).to_vec())
+        };
+        LocalFree(descriptor);
+        Ok(SecuritySnapshot {
+            owner: owner_bytes,
+            dacl: dacl_bytes,
+            protected: control & 0x1000 != 0,
+        })
+    }
+}
+
 #[cfg(windows)]
 fn set_security(path: &Path, info: u32, owner: *mut u8, dacl: *mut u8) -> io::Result<()> {
     extern "system" {
@@ -50515,6 +50919,15 @@ pub(crate) fn rar5_encryption_header_well_formed(header: &[u8]) -> bool {
 const RAR5_KDF_WORK_BUDGET: u64 = 1 << 26;
 const RAR5_KDF_CACHE_ENTRIES: usize = 64;
 
+/// Rounds one RAR5 derivation actually runs at this
+/// count byte: 2^kdf key rounds plus the hash-key and
+/// password-check rounds past them. Every budget that
+/// charges a RAR5 derivation charges this, so no count
+/// is charged for fewer rounds than it runs.
+pub(crate) fn rar5_kdf_work(kdf: u8) -> u64 {
+    (1u64 << kdf.min(24)) + 32
+}
+
 struct Rar5KdfState {
     work: u64,
     // (SHA-256 of the password, salt, count, keys). The
@@ -50532,12 +50945,12 @@ thread_local! {
         };
 }
 
-/// Start a fresh aggregate derivation budget for a new
-/// operation, wiping cached keys.
-pub(crate) fn reset_rar5_kdf_budget() {
+/// Drop cached keys, wiping them. The work total is
+/// not touched: it belongs to the operation context
+/// (or the fallback below), not to this thread's cache.
+pub(crate) fn reset_rar5_kdf_cache() {
     RAR5_KDF_STATE.with(|state| {
         let mut state = state.borrow_mut();
-        state.work = 0;
         for (_, _, _, (key, hash_key, _)) in state.cache.iter_mut() {
             wipe_bytes(key);
             wipe_bytes(hash_key);
@@ -50546,11 +50959,30 @@ pub(crate) fn reset_rar5_kdf_budget() {
     });
 }
 
+/// Start a fresh aggregate derivation budget for a new
+/// operation, wiping cached keys.
+pub(crate) fn reset_rar5_kdf_budget() {
+    match kdf_operation_context() {
+        Some(context) => context
+            .rar5_work
+            .store(0, std::sync::atomic::Ordering::SeqCst),
+        None => RAR5_KDF_STATE.with(|state| {
+            state.borrow_mut().work = 0;
+        }),
+    }
+    reset_rar5_kdf_cache();
+}
+
 #[cfg(test)]
 pub(crate) fn exhaust_rar5_kdf_budget_for_test() {
-    RAR5_KDF_STATE.with(|state| {
-        state.borrow_mut().work = RAR5_KDF_WORK_BUDGET;
-    });
+    match kdf_operation_context() {
+        Some(context) => context
+            .rar5_work
+            .store(RAR5_KDF_WORK_BUDGET, std::sync::atomic::Ordering::SeqCst),
+        None => RAR5_KDF_STATE.with(|state| {
+            state.borrow_mut().work = RAR5_KDF_WORK_BUDGET;
+        }),
+    }
 }
 
 /// Whether this exact derivation is already cached, so
@@ -50601,21 +51033,44 @@ pub(crate) fn rar5_keys_charged(
     if let Some(keys) = cached {
         return Some(keys);
     }
-    let work = 1u64 << kdf;
-    let charged = RAR5_KDF_STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        match state
-            .work
-            .checked_add(work)
-            .filter(|total| *total <= RAR5_KDF_WORK_BUDGET)
-        {
-            Some(total) => {
-                state.work = total;
-                true
+    let work = rar5_kdf_work(kdf);
+    let charged = match kdf_operation_context() {
+        Some(context) => {
+            let mut total =
+                context.rar5_work.load(std::sync::atomic::Ordering::SeqCst);
+            loop {
+                let Some(next) = total
+                    .checked_add(work)
+                    .filter(|next| *next <= RAR5_KDF_WORK_BUDGET)
+                else {
+                    break false;
+                };
+                match context.rar5_work.compare_exchange_weak(
+                    total,
+                    next,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                ) {
+                    Ok(_) => break true,
+                    Err(current) => total = current,
+                }
             }
-            None => false,
         }
-    });
+        None => RAR5_KDF_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            match state
+                .work
+                .checked_add(work)
+                .filter(|total| *total <= RAR5_KDF_WORK_BUDGET)
+            {
+                Some(total) => {
+                    state.work = total;
+                    true
+                }
+                None => false,
+            }
+        }),
+    };
     if !charged {
         return None;
     }
@@ -54047,6 +54502,139 @@ pub fn find_search(
 mod tests {
     use super::*;
 
+    #[test]
+    fn kdf_operation_contexts_are_per_operation() {
+        // Nested guards on one thread share one total.
+        {
+            let _outer = KdfOperationGuard::begin();
+            assert!(charge_kdf_operation(KDF_OPERATION_LIMIT));
+            {
+                let _nested = KdfOperationGuard::begin();
+                assert!(!charge_kdf_operation(1));
+            }
+            assert!(!charge_kdf_operation(1));
+        }
+        // Concurrent operations on other threads carry
+        // their own totals: exhausting one neither spends
+        // nor resets another's budget.
+        let exhausted = std::thread::spawn(|| {
+            let _guard = KdfOperationGuard::begin();
+            charge_kdf_operation(KDF_OPERATION_LIMIT)
+                && !charge_kdf_operation(1)
+        });
+        let fresh = std::thread::spawn(|| {
+            let _guard = KdfOperationGuard::begin();
+            charge_kdf_operation(KDF_OPERATION_LIMIT)
+        });
+        assert!(exhausted.join().unwrap());
+        assert!(fresh.join().unwrap());
+        // A worker carrying the context charges the
+        // operation that spawned it.
+        {
+            let _guard = KdfOperationGuard::begin();
+            let context = kdf_operation_context().unwrap();
+            let worker = std::thread::spawn(move || {
+                let _installed = install_kdf_operation_context(Some(context));
+                charge_kdf_operation(KDF_OPERATION_LIMIT)
+            });
+            assert!(worker.join().unwrap());
+            assert!(!charge_kdf_operation(1));
+        }
+        // Derivation counts charge the rounds actually run.
+        assert_eq!(rar5_kdf_work(0), 33);
+        assert_eq!(rar5_kdf_work(15), (1 << 15) + 32);
+        assert_eq!(crate::rar4_decode::rar4_kdf_work("pw"), 1 << 12);
+        assert!(
+            crate::rar4_decode::rar4_kdf_work(&"x".repeat(200)) > (1 << 12) * 4
+        );
+    }
+
+    #[test]
+    fn dacl_owner_only_refuses_broad_owners_and_malformed_aces() {
+        // Owner SID S-1-5-21-1-2-3-1001, one allow ACE
+        // for owner rights, protected DACL.
+        let owner: Vec<u8> = [
+            1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+            3, 0, 0, 0, 0xE9, 3, 0, 0,
+        ]
+        .to_vec();
+        let owner_rights: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
+        let mut dacl = vec![2, 0];
+        dacl.extend_from_slice(&28u16.to_le_bytes());
+        dacl.extend_from_slice(&1u16.to_le_bytes());
+        dacl.extend_from_slice(&0u16.to_le_bytes());
+        dacl.push(0); // ACCESS_ALLOWED_ACE_TYPE
+        dacl.push(0); // flags
+        dacl.extend_from_slice(&20u16.to_le_bytes());
+        dacl.extend_from_slice(&0x001F_01FFu32.to_le_bytes());
+        dacl.extend_from_slice(&owner_rights);
+        assert_eq!(dacl.len(), 28);
+        assert!(dacl_is_owner_only(&owner, Some(&dacl), true));
+        assert!(!dacl_is_owner_only(&owner, Some(&dacl), false));
+        // A broad group as owner turns the owner-rights
+        // grant into a group grant.
+        let admins: [u8; 16] =
+            [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        assert!(!dacl_is_owner_only(&admins, Some(&dacl), true));
+        let everyone: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert!(!dacl_is_owner_only(&everyone, Some(&dacl), true));
+        // Nonzero ACE flags, trailing bytes past the one
+        // entry, and an ACE size that does not match its
+        // SID all refuse.
+        let mut flagged = dacl.clone();
+        flagged[9] = 0x10;
+        assert!(!dacl_is_owner_only(&owner, Some(&flagged), true));
+        let mut trailing = dacl.clone();
+        trailing.extend_from_slice(&[0, 0, 0, 0]);
+        trailing[2..4].copy_from_slice(&32u16.to_le_bytes());
+        assert!(!dacl_is_owner_only(&owner, Some(&trailing), true));
+        let mut oversized = dacl.clone();
+        oversized[10..12].copy_from_slice(&24u16.to_le_bytes());
+        assert!(!dacl_is_owner_only(&owner, Some(&oversized), true));
+    }
+
+    #[test]
+    fn ambient_hp_markers_do_not_decide_header_encryption() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustrar-ambient-hp-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("visible-name.txt");
+        fs::write(&file, b"payload").unwrap();
+        let args = |archive: &Path, switches: &[&str]| {
+            let mut out = vec!["a".to_string()];
+            out.extend(switches.iter().map(|s| s.to_string()));
+            out.push(archive.to_string_lossy().into_owned());
+            out.push(file.to_string_lossy().into_owned());
+            out
+        };
+        // Ambient RUSTAR_HP alone does not encrypt headers:
+        // the entry name stays readable in the archive.
+        let plain = dir.join("plain.rar");
+        env::set_var("RUSTAR_HP", "1");
+        let result = run(&args(&plain, &["-ppw"]));
+        env::remove_var("RUSTAR_HP");
+        result.unwrap();
+        assert!(fs::read(&plain)
+            .unwrap()
+            .windows(b"visible-name.txt".len())
+            .any(|w| w == b"visible-name.txt"));
+        // Ambient plain-tmp marker does not downgrade an
+        // explicit -hp: the entry name is not readable.
+        let encrypted = dir.join("encrypted.rar");
+        env::set_var("RUSTAR_HENC_PLAIN_TMP", "1");
+        let result = run(&args(&encrypted, &["-hppw"]));
+        env::remove_var("RUSTAR_HENC_PLAIN_TMP");
+        result.unwrap();
+        assert!(!fs::read(&encrypted)
+            .unwrap()
+            .windows(b"visible-name.txt".len())
+            .any(|w| w == b"visible-name.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // One sequential test: cancel flag, password store and env scrub
     // are process-global, so parallel tests would race each other.
     #[test]
@@ -54381,11 +54969,14 @@ mod tests {
         assert_eq!(password(), None);
 
         // 7z -hp pad names round-trip the recognizer; real names don't.
-        assert!(is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 0, false));
-        assert!(!is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 5, false));
-        assert!(!is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 0, true));
-        assert!(!is_sevenz_pad_entry("hello.txt", 0, false));
-        assert!(!is_sevenz_pad_entry(".rustrar-hp-pad-0003-short", 0, false));
+        assert!(is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 0, false, true));
+        assert!(!is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 5, false, true));
+        assert!(!is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 0, true, true));
+        assert!(!is_sevenz_pad_entry("hello.txt", 0, false, true));
+        assert!(!is_sevenz_pad_entry(".rustrar-hp-pad-0003-short", 0, false, true));
+        // A pad-shaped empty file in a plain archive is a
+        // real entry: pads only ever rode header encryption.
+        assert!(!is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 0, false, false));
 
         // Duplicate entries are independently addressable by index.
         let dir = unique_temp_dir("rustrar-test-dup").unwrap();
@@ -64283,7 +64874,7 @@ mod tests {
         fs::copy(&two, &legacy).unwrap();
         truncate_file_to(&legacy, plain_len).unwrap();
         let mac = hmac_sha256_file(
-            &derive_sign_key("sign-salt-pw"),
+            &derive_sign_key("sign-salt-pw").unwrap(),
             &legacy,
             plain_len,
         )
