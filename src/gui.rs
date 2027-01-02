@@ -407,7 +407,7 @@ pub struct App {
     favorites: Vec<String>,
     recent: Vec<String>,
     browse_dir: Option<PathBuf>,
-    view_temps: Vec<PathBuf>,
+    view_temps: Vec<(PathBuf, Option<(u64, u64)>)>,
     last_view_file: Option<PathBuf>,
     password_bound: Option<PathBuf>,
     // Dialog/window state for menu actions.
@@ -765,10 +765,19 @@ fn unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
+    // Create inside the canonical base and prove it is
+    // still that folder afterwards, so a swapped base
+    // cannot place staged plaintext elsewhere.
+    let base = std::fs::canonicalize(&base).unwrap_or(base);
+    let base_identity = crate::stable_file_identity(&base);
     for _ in 0..100 {
         let dir = base.join(format!("rustrar-{prefix}-{}", unique_suffix()));
         match std::fs::create_dir(&dir) {
             Ok(()) => {
+                if base_identity.is_some() && crate::stable_file_identity(&base) != base_identity {
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err("the temp folder changed while creating a temporary folder".into());
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -996,13 +1005,14 @@ fn extract_selected(
 }
 
 /// Stream one entry by index to a temp file for viewing/printing.
-/// Returns (temp dir to track for cleanup, file path).
+/// Returns (temp dir to track for cleanup, file path, and
+/// the file identity the caller verifies before opening).
 fn view_entry_by_index(
     archive: &Path,
     entry: &EntryInfo,
     reuse_file: Option<&Path>,
     open: bool,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf, Option<(u64, u64)>), String> {
     let base = entry
         .name
         .replace('\\', "/")
@@ -1023,25 +1033,32 @@ fn view_entry_by_index(
             ));
         }
     }
-    let (dir, out) = match reuse_file {
-        Some(prev) if prev.parent().map(|p| p.is_dir()).unwrap_or(false) => {
+    let (dir, out) = match reuse_file .and_then(|prev| crate::reuse_view_dir(prev, &base)){
+        Some(dir) => {
             // Reuse viewer: same temp file path, replaced atomically,
             // so the already-open viewer reloads the new content.
-            let dir = prev.parent().unwrap().to_path_buf();
+            // A folder holding extra files refuses reuse.
             let out = dir.join(&base);
             (dir, out)
         }
-        _ => {
+        None => {
             let dir = unique_temp_dir("view")?;
             let out = dir.join(&base);
             (dir, out)
         }
     };
     stream_entry_to(archive, entry.index, &dir, &out, false)?;
+    let identity = crate::stable_file_identity(&out);
     if open {
+        if !crate::file_identity_matches(&out, identity) {
+            return Err(format!(
+                "the viewed file changed before it could be opened: {}",
+                out.display()
+            ));
+        }
         crate::open_with_system(&out).map_err(|e| e.to_string())?;
     }
-    Ok((dir, out))
+    Ok((dir, out, identity))
 }
 
 fn set_archive_mtime_latest(out: &Path, files: &[PathBuf]) -> Result<(), String> {
@@ -1520,8 +1537,8 @@ impl App {
         }
     }
     fn cleanup_view_temps(&mut self) {
-        for dir in self.view_temps.drain(..) {
-            remove_temp_tree(&dir, self.wipe_temp);
+        for ( dir, identity) in self.view_temps.drain(..) {
+            crate::remove_temp_tree_id(&dir, identity, self.wipe_temp);
         }
         self.last_view_file = None;
     }
@@ -1850,8 +1867,9 @@ impl App {
                         }
                     }
                     Ok(JobOutcome::View(dir, file, msg)) => {
-                        if !self.view_temps.contains(&dir) {
-                            self.view_temps.push(dir);
+                        if !self.view_temps.iter().any(|(d, _)| d ==&dir) {
+                            let identity = crate::stable_file_identity(&dir);
+                            self.view_temps.push((dir, identity));
                         }
                         self.last_view_file = Some(file);
                         log_line(&msg);
@@ -1859,7 +1877,8 @@ impl App {
                     }
                     Ok(JobOutcome::Clipboard(dir, paths, msg)) => {
                         ctx.copy_text(paths.join("\n"));
-                        self.view_temps.push(dir);
+                        let identity = crate::stable_file_identity(&dir);
+                        self.view_temps.push((dir, identity));
                         log_line(&msg);
                         self.status = msg;
                     }
@@ -2229,8 +2248,14 @@ impl App {
         let viewer = self.viewer_program.clone();
         let snapshot = self.env_snapshot(&[]);
         self.spawn_job(if print { "Printing" } else { "Viewing" }, snapshot, move || {
-            let (dir, out) = view_entry_by_index(&p, &entry, reuse.as_deref(), false)
+            let (dir, out, identity) = view_entry_by_index(&p, &entry, reuse.as_deref(), false)
                 .map_err(|e| format!("View failed: {e}"))?;
+            if (print || open) && !crate::file_identity_matches(&out, identity) {
+                return Err(format!(
+                    "View failed: the viewed file changed before it could be opened: {}",
+                    out.display()
+                ));
+            }
             if print {
                 // Real print via lpr, waited on. No opener fallback:
                 // opening a viewer is not printing, and claiming
@@ -2852,7 +2877,7 @@ impl App {
                 return;
             }
         };
-        if let Err(e) = crate::save_settings(&settings) {
+        if let Err(e) = crate::persist_imported_settings(&settings) {
             self.status = format!("Cannot import settings: {e}");
             return;
         }
@@ -3028,6 +3053,10 @@ impl App {
             self.wipe_temp as u8,
             self.priority
         );
+        if crate::config_text_carries_secret_or_held(&text) {
+            self.status = "Cannot create RustRAR.ini: the settings carry a secret".into();
+            return;
+        }
         match crate::atomic_write(&out, text.as_bytes()) {
             Ok(()) => self.status = format!("Created {}", out.display()),
             Err(e) => self.status = format!("Cannot create RustRAR.ini: {e}"),
@@ -3052,7 +3081,7 @@ impl App {
             .parent()
             .map(|d| d.join("rustrar.log"))
             .unwrap_or_else(|| PathBuf::from("rustrar.log"));
-        match std::fs::write(&path, "") {
+        match crate::atomic_write(&path, b"") {
             Ok(()) => self.status = "Log cleared".into(),
             Err(e) => self.status = format!("Cannot clear log: {e}"),
         }
@@ -5035,11 +5064,34 @@ impl App {
                             .desired_width(180.0),
                     );
                     if ui.button("Save profile").clicked() {
+                        let name =
+                        self.profile_name.trim().to_string();
+                        // Judge the fields the flush would
+                        // persist before flushing: a secret
+                        // must not reach the settings files
+                        // on the way to a refused profile.
+                        let secret_field = [
+                            &name,
+                            & self.scan_cmd,
+                            &self.viewer_program,
+                            &self.temp_folder,
+                            &self.method,
+                            &self.overwrite_mode,
+                            &self.encoding,
+                            &self.default_extract_folder,
+                            &self.add_threads,
+                            &self.add_name_mask,
+                        ]
+                        .iter().any(|value| {
+                            crate::value_carries_secret_or_held(value)
+                        });
+                        if secret_field {
+                            self.status = "Save profile failed: the settings carry a secret; remove it before saving a profile".into();
+                        } else {
                         // profile_save reads the settings file: flush the
                         // debounce first or it saves stale settings.
                         self.save_settings();
                         self.flush_settings();
-                        let name = self.profile_name.trim().to_string();
                         self.status = match crate::profile_save(&name) {
                             Ok(()) => {
                                 self.profile = name.clone();
@@ -5047,6 +5099,7 @@ impl App {
                             }
                             Err(e) => format!("Save profile failed: {e}"),
                         };
+                    }
                     }
                     if ui.button("Rename").clicked() && !self.profile.is_empty() {
                         let old = self.profile.clone();

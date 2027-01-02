@@ -2110,6 +2110,26 @@ fn value_carries_secret(text: &str) -> bool {
     secret_text_carries_secret(text, false)
 }
 
+/// True when config text carries a secret in either form:
+/// secret-shaped, or a credential this process currently
+/// holds under an innocuous spelling. A profile, import,
+/// or export that persists the text would persist the
+/// held credential with it, so those paths judge both.
+pub(crate) fn config_text_carries_secret_or_held(text: &str) -> bool {
+    config_text_carries_secret(text) || held_in_bytes(text.as_bytes(), &held_credential_values())
+}
+
+fn config_bytes_carry_secret_or_held(bytes: &[u8]) -> bool {
+    config_text_carries_secret(&decode_config_text(bytes))
+        || held_in_bytes(bytes, &held_credential_values())
+}
+
+/// Value form of the same judgment, for a single field a
+/// front end is about to persist through a profile path.
+pub(crate) fn value_carries_secret_or_held(text: &str) -> bool {
+    value_carries_secret(text) || held_in_bytes(text.as_bytes(), &held_credential_values())
+}
+
 /// Text with encoded spellings read back: percent
 /// encoding (repeated, so a doubly encoded separator or
 /// key letter still assigns, and percent-encoded UTF-8
@@ -4510,12 +4530,36 @@ fn profile_snapshot_arg(
     name: &str,
     named_by_operation: bool,
 ) -> Result<Option<String>, String> {
-    let path = match profile_path(name) {
+    if value_carries_secret_or_held(name) {
+        return Err(
+            "the profile name carries a secret, so it cannot be carried into an elevated relaunch; re-run elevated"
+                .to_string(),
+        );
+    }
+    // The snapshot binds the file the name resolves to
+    // by identity, not the spelling the operation used:
+    // the elevated copy resolves the same identity, so
+    // the proof must name that file.
+    let path = match resolve_profile(name) {
+        Ok(Some((_, path))) => path,
+        Ok(None) => match profile_path(name) {
         Ok(path) => path,
         Err(e) => {
             return if named_by_operation {
                 Err(format!(
-                    "profile {name:?} cannot be carried into an elevated relaunch ({e}); re-run elevated"
+                    "profile {:?} cannot be carried into an elevated relaunch ({e}); re-run elevated",
+                        mask_secret_text(name)
+                    ))
+                } else {
+                    Ok(None)
+                };
+            }
+        },
+        Err(e) => {
+            return if named_by_operation {
+                Err(format!(
+                    "profile {:?} cannot be carried into an elevated relaunch ({e}); re-run elevated",
+                    mask_secret_text(name)
                 ))
             } else {
                 Ok(None)
@@ -9779,7 +9823,7 @@ pub(crate) fn read_settings_import(
     // copied into plain settings storage. The same
     // refusal profile saving applies covers import, and
     // it runs before anything is applied.
-    if config_text_carries_secret(&text) {
+    if config_bytes_carry_secret_or_held(&raw) {
         return Err(bad(
             "that settings file carries a secret (a password or credential); remove it before importing",
         ));
@@ -9871,6 +9915,54 @@ pub fn save_settings_to(s: &Settings, path: &Path) -> io::Result<()> {
     save_settings_to_inner(s, path, None)
 }
 
+/// Persist imported core settings over the captured
+/// config bytes: preserved lines come from that capture,
+/// never a reread a swap could replace, and a secret in
+/// the merged text (imported or preserved, held
+/// credentials included) refuses before any write.
+pub fn persist_imported_settings(s: &Settings) -> io::Result<()> {
+    let path = config_path();
+    let existing = match read_capped_path(&path, 16 * 1024 * 1024) {
+        Ok(raw) if raw.len() <= 16 * 1024 * 1024 => Some(raw),
+        Ok(_) => {
+            return Err(bad("settings file is too large to save over (>16 MiB)"));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let text = settings_text(s, existing.as_deref(), None);
+    if text.len() > 16 * 1024 * 1024 {
+        return Err(bad(
+            "settings file is too large to save (>16 MiB); refusing to write a file no reader will load",
+        ));
+    }
+    if config_text_carries_secret_or_held(&text) {
+        return Err(bad(
+            "the settings carry a secret (a password or credential); remove it before importing",
+        ));
+    }
+    let current = match read_capped_path(&path, 16 * 1024 * 1024) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if current != existing {
+        return Err(bad(
+            "config file changed while importing; refusing to overwrite the change, import again",
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    atomic_write(&path, text.as_bytes())?;
+    if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+        *cache = None;
+    }
+    Ok(())
+}
+
 /// Export core settings plus bundle sections ([extra],
 /// [favorites]) as one file, atomically. The sections
 /// replace any bundle already in the target wholesale:
@@ -9899,7 +9991,23 @@ pub fn save_settings_bundle_to(
             "export target is a live settings file; choose a different file",
         ));
     }
-    save_settings_to_inner(s, path, Some(&batch2::bundle_encode(sections)))
+    // An export is a settings snapshot other copies read:
+    // a secret in the core values, a bundle section, or a
+    // line preserved from the target must not be copied
+    // into it, held credentials included.
+    let bundle = batch2::bundle_encode(sections);
+    let existing = match read_capped_path(path, 16 * 1024 * 1024) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let text = settings_text(s, existing.as_deref(), Some(&bundle));
+    if config_text_carries_secret_or_held(&text) {
+        return Err(bad(
+            "the settings carry a secret (a password or credential); remove it before exporting",
+        ));
+    }
+    save_settings_to_inner(s, path, Some(&bundle))
 }
 
 /// Settings file text for `s` merged over the existing
@@ -10044,27 +10152,16 @@ fn profile_path(name: &str) -> io::Result<PathBuf> {
     Ok(profiles_dir().join(format!("{name}.toml")))
 }
 
-fn profile_order_path() -> PathBuf {
-    profiles_dir().join("order.txt")
-}
+/// Profile names on disk, as spelled by their files.
 
-fn save_profile_order(names: &[String]) -> io::Result<()> {
-    fs::create_dir_all(profiles_dir())?;
-    atomic_write(&profile_order_path(), names.join("\n").as_bytes())
-}
-
-pub fn list_profiles() -> Vec<String> {
+fn profile_file_names() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if let Ok(rd) = fs::read_dir(profiles_dir()) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "toml") {
                 if let Some(stem) = p.file_stem() {
-                    // Only names a profile command can
-                    // actually address are listed: a file
-                    // whose stem is not a valid profile
-                    // name would list as a profile that
-                    // every use then refuses.
+                    
                     let name = stem.to_string_lossy().into_owned();
                     if profile_name_valid(&name)
                         && names.len() < 10_000
@@ -10077,6 +10174,63 @@ pub fn list_profiles() -> Vec<String> {
         }
     }
     names.sort();
+    names
+}
+
+/// The one profile a name identifies. Profile identity
+/// folds case and normalization, as the filesystems the
+/// profile folder travels between do: a single fold-equal
+/// file is the profile under any spelling, and two
+/// fold-equal files are an ambiguity that refuses instead
+/// of letting the filesystem spelling pick one.
+fn resolve_profile(name: &str) -> io::Result<Option<(String, PathBuf)>> {
+    profile_path(name)?;
+    let key = fold_key(name);
+    let matches: Vec<String> = profile_file_names()
+        .into_iter()
+        .filter(|candidate| fold_key(candidate) == key)
+        .collect();
+    match matches.len() {
+        0 => Ok(None),
+        1 => {
+            let actual = matches.into_iter().next().unwrap();
+            let path = profiles_dir().join(format!("{actual}.toml"));
+            Ok(Some((actual, path)))
+        }
+        _ => Err(bad(&format!(
+            "profile {:?} is ambiguous: more than one profile file folds to that name",
+            mask_secret_text(name)
+        ))),
+    }
+}
+
+/// A profile name is persisted as a file name and in the
+/// default-profile setting, so a name carrying a secret
+/// refuses before either is written.
+fn refuse_secret_profile_name(name: &str) -> io::Result<()> {
+    if value_carries_secret_or_held(name) {
+        return Err(bad(
+            "the profile name carries a secret; choose a different name",
+        ));
+    }
+    Ok(())
+}
+
+fn profile_order_path() -> PathBuf {
+    profiles_dir().join("order.txt")
+}
+
+fn save_profile_order(names: &[String]) -> io::Result<()> {
+    fs::create_dir_all(profiles_dir())?;
+    atomic_write(&profile_order_path(), names.join("\n").as_bytes())
+}
+
+pub fn list_profiles() -> Vec<String> {
+    // Only names a profile command can actually address
+    // are listed: a file whose stem is not a valid
+    // profile name would list as a profile that every
+    // use then refuses.
+    let names = profile_file_names();
     // Organized order (profile move / GUI Organize) wins; profiles
     // not in the order file append alphabetically. The
     // order file is read bounded: it names profiles, so
@@ -10093,10 +10247,17 @@ pub fn list_profiles() -> Vec<String> {
         let text = decode_config_text(&raw);
         let mut ordered: Vec<String> = Vec::new();
         for line in text.lines() {
-            let n = line.trim().to_string();
-            if names.contains(&n) && !ordered.contains(&n) {
-                ordered.push(n);
+            let n = line.trim();
+            // An order entry names a profile by identity:
+            // the file spelling it folds to is the entry,
+            // once, however the order file spelled it.
+            if let Some(actual) = names.iter()
+                .find(|candidate| fold_key(candidate) == fold_key(n) )
+            {
+                if !ordered.contains(actual) {
+                ordered.push(actual.clone());
             }
+        }
         }
         for n in names {
             if !ordered.contains(&n) {
@@ -10110,9 +10271,16 @@ pub fn list_profiles() -> Vec<String> {
 
 /// Move a profile in the organized order. delta -1 = up, +1 = down.
 pub fn profile_move(name: &str, delta: i32) -> io::Result<()> {
+    let Some((actual, _)) = resolve_profile(name)? else {
+        return Err(bad(&format!(
+            "no such profile {:?}",
+            mask_secret_text(name)
+        )));
+    };
     let mut names = list_profiles();
-    let Some(i) = names.iter().position(|n| n == name) else {
-        return Err(bad(&format!("no such profile {name:?}")));
+    let Some(i) = names.iter().position(|n| n == &actual) else {
+        return Err(bad(&format!("no such profile {:?}",
+            mask_secret_text(name))));
     };
     let j = i as i32 + delta;
     if j < 0 || j as usize >= names.len() {
@@ -10123,42 +10291,78 @@ pub fn profile_move(name: &str, delta: i32) -> io::Result<()> {
 }
 
 pub fn profile_rename(old: &str, new: &str) -> io::Result<()> {
-    let src = profile_path(old)?;
+    refuse_secret_profile_name(new)?;
     let dst = profile_path(new)?;
-    if !src.is_file() {
-        return Err(bad(&format!("no such profile {old:?}")));
+    let Some((actual, src)) = resolve_profile(old)? else {
+        return Err(bad(&format!("no such profile {:?}", mask_secret_text(old))));
+    };
+    if actual == new {
+        return Err(bad(&format !("profile {new:?} already exists")));
     }
+    // A fold-equal twin at the new name is the same
+    // identity on a folding filesystem: renaming onto it
+    // would merge two profiles into one spelling.
+    if profile_file_names()
+        .iter()
+        .any(|candidate| candidate != &actual && fold_key(candidate) == fold_key(new))
+    {
+        return Err(bad(&format!("profile {new:?} already exists")));
+    }
+    if fold_key(&actual) == fold_key(new) {
+        // Spelling-only rename: the destination is the
+        // same file on a folding filesystem, so the move
+        // goes through an intermediate name no profile
+        // command can address, and rolls back on failure.
+        let tmp = profiles_dir().join(format!(".rustrar-profile-rename-{}.toml", unique_suffix()));
+        rename_no_replace(&src, &tmp).map_err(|e| bad(&format!("profile {new:?} cannot be created: {e}")))?;
+        if let Err(e) = rename_no_replace(&tmp, &dst) {
+            let _ = rename_no_replace(&tmp, &src);
+        return Err(bad(&format!("profile {new:?} already exists or cannot be created: {e}")));
+    }
+    } else {
     if fs::symlink_metadata(&dst).is_ok() {
         return Err(bad(&format!("profile {new:?} already exists")));
     }
-    // Atomic no-replace: a profile created at the new name
-    // after the check above is an error, not overwritten.
+    // Atomic no-replace: a profile created at the new
+        // name after the check above is an error, not
+        // overwritten.
     rename_no_replace(&src, &dst).map_err(|e| {
         bad(&format!("profile {new:?} already exists or cannot be created: {e}"))
     })?;
+    }
     let names: Vec<String> = list_profiles()
         .into_iter()
-        .map(|n| if n == old { new.to_string() } else { n })
+        .map(|n| if n == actual { new.to_string() } else { n })
         .collect();
     save_profile_order(&names)?;
     let mut s = load_settings();
-    if s.default_profile == old {
+    if fold_key(& s.default_profile) == fold_key(&actual) {
         s.default_profile = new.to_string();
         save_settings(&s)?;
     }
-    println!("profile {old:?} renamed to {new:?}");
+    println!("profile {actual:?} renamed to {new:?}");
     Ok(())
 }
 
 /// Mark (or clear, with "") the default profile applied in Add.
 pub fn profile_set_default(name: &str) -> io::Result<()> {
-    if !name.is_empty() && !profile_path(name)?.is_file() {
-        return Err(bad(&format!("no such profile {name:?}")));
+    let actual =
+    if name.is_empty() {
+        String::new()
+    } else {
+        refuse_secret_profile_name(name)?;
+        match resolve_profile(name)? {
+            Some((actual, _)) => actual,
+            None => {
+        return Err(bad(&format!("no such profile {:?}",
+                    mask_secret_text(name))));
     }
+        }
+    };
     let mut s = load_settings();
-    s.default_profile = name.to_string();
+    s.default_profile = actual.clone();
     save_settings(&s)?;
-    println!("default profile: {}", if name.is_empty() { "(none)" } else { name });
+    println!("default profile: {}", if actual.is_empty() { "(none)" } else { &actual });
     Ok(())
 }
 
@@ -10271,7 +10475,19 @@ pub fn profile_save(name: &str) -> io::Result<()> {
 }
 
 pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
+    refuse_secret_profile_name(name)?;
     let path = profile_path(name)?;
+    // Saving a fold twin would create two files for one
+    // profile identity; the existing spelling is the
+    // profile, and saving over it uses that spelling.
+    if profile_file_names()
+        .iter()
+        .any(|candidate| candidate != name && fold_key(candidate) == fold_key(name))
+    {
+        return Err(bad(&format!(
+            "profile {name:?} folds to an existing profile name; save over that spelling instead"
+        )));
+    }
     let read_input = |path: &Path| -> io::Result<Option<Vec<u8>>> {
         match read_capped_path(path, 16 * 1024 * 1024) {
             Ok(raw) if raw.len() > 16 * 1024 * 1024 => Err(bad(
@@ -10287,10 +10503,19 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
     // recheck them before writing, so the snapshot is
     // never a mixture of two configuration versions.
     let config_raw = read_input(&config_path())?;
-    if let Ok(mut cache) = SETTINGS_CACHE.lock() {
-        *cache = None;
+    // Parse the captured bytes themselves: rereading the
+    // config by path would let a version swapped in for
+    // the load and back before the recheck below pair
+    // its values with the captured version's proof.
+    let mut snapshot = if env::var("RUSTAR_CFG_OFF").is_ok_and(|v| v == "1") {
+        Settings::default()
     }
-    let mut snapshot = load_settings();
+    else {
+        match &config_raw {
+            Some(raw) => load_settings_text(&decode_config_text(raw)),
+            None => Settings::default(),
+        }
+    };
     overlay_env_switches(&mut snapshot);
     profile_save_switches(&mut snapshot, switches)?;
     // A profile is a settings snapshot other copies read
@@ -10300,7 +10525,7 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
     // snapshot, and not from a dialog extra file. The
     // check runs before any write, so a refused save
     // leaves the previous profile untouched.
-    if config_text_carries_secret(&snapshot.scan_cmd) {
+    if config_text_carries_secret_or_held(&snapshot.scan_cmd) {
         return Err(bad(
             "the scan command carries a secret; remove it before saving a profile",
         ));
@@ -10320,7 +10545,7 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
         ))
     })?;
     if let Some(raw) = &existing_raw {
-        if config_text_carries_secret(&decode_config_text(raw)) {
+        if config_bytes_carry_secret_or_held(raw) {
             return Err(bad(&format!(
                 "profile {name:?} carries a secret; remove it before saving the profile again"
             )));
@@ -10334,7 +10559,7 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
             ))
         })?;
         if let Some(raw) = &raw {
-            if config_text_carries_secret(&decode_config_text(raw)) {
+            if config_bytes_carry_secret_or_held(raw) {
                 return Err(bad(&format!(
                     "{file} carries a secret; remove it before saving a profile"
                 )));
@@ -10357,18 +10582,40 @@ pub fn profile_save_args(name: &str, switches: &[String]) -> io::Result<()> {
         })
         .map(|line| format!("{line}\n"))
         .collect();
-    for (prefix, _, raw) in &extras {
+    for (prefix, file, raw) in &extras {
         let Some(raw) = raw else { continue };
         for line in decode_config_text(raw).lines() {
-            if let Some((k, v)) = line.split_once('=') {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            // A line the snapshot cannot carry refuses
+            // whole instead of saving a profile that
+            // silently drops part of the dialog settings.
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(bad(&format!(
+                    "{file} carries a line that cannot be snapshotted into a profile"
+                )));
+            };
                 let k = k.trim();
-                if !k.is_empty()
-                    && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+                if k.is_empty()
+                    || ! k.chars().all(|c| c.is_alphanumeric() || c == '_')
                 {
+                return Err(bad(&format!(
+                    "{file} carries a key that cannot be snapshotted into a profile"
+                )));
+            }
                     text.push_str(&format!("{prefix}.{k} = {}\n", v.trim()));
                 }
             }
-        }
+        // The merged text is the persisted artifact: judge
+    // it whole, so a secret in any field or preserved
+    // line refuses even when no single input check named
+    // that field.
+    if config_text_carries_secret_or_held(&text) {
+        return Err(bad(
+            "the settings carry a secret; remove it before saving a profile",
+        ));
     }
     // The merged snapshot must stay inside the bound its
     // readers enforce; each input fitting alone does not
@@ -10430,7 +10677,13 @@ pub fn profile_use(name: &str) -> io::Result<Settings> {
 /// and GUI extras back; persist=false (-cp<name>) only sets env for
 /// this operation and leaves the saved configuration untouched.
 pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
-    let path = profile_path(name)?;
+    refuse_secret_profile_name(name)?;
+    let Some((actual, path)) = resolve_profile(name)? else {
+        return Err(bad(&format!(
+            "no such profile {:?} (see: profile list)",
+            mask_secret_text(name)
+        )));
+    };
     // One bounded read is the whole snapshot: core
     // settings and dialog extras parse from the same
     // bytes, and an unreadable or oversized profile
@@ -10439,27 +10692,54 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
     let raw = match read_capped_path(&path, 16 * 1024 * 1024) {
         Ok(raw) if raw.len() > 16 * 1024 * 1024 => {
             return Err(bad(&format!(
-                "profile {name:?} is too large to apply"
+                "profile {actual:?} is too large to apply"
             )));
         }
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(bad(&format!(
-                "no such profile {name:?} (see: profile list)"
+                "no such profile {actual:?} (see: profile list)"
             )));
         }
         Err(e) => {
             return Err(bad(&format!(
-                "cannot read profile {name:?}: {e}"
+                "cannot read profile {actual:?}: {e}"
             )));
         }
     };
+    // The whole profile is judged, not only the lines
+    // one consumer restores: a secret in the core values
+    // or an unknown line would otherwise be persisted by
+    // the apply, or carried in the returned settings to
+    // a later save.
+    if config_bytes_carry_secret_or_held(&raw) {
+        return Err(bad(&format!(
+            "profile {actual:?} carries a secret; refusing to apply it"
+        )));
+    }
     let text = decode_config_text(&raw);
     let mut s = load_settings_text(&text);
-    // Keep the current default-profile choice unless the snapshot
-    // itself names one.
-    if s.default_profile.is_empty() {
-        s.default_profile = load_settings().default_profile;
+    // Keep the current default-profile choice unless the
+    // snapshot itself names one. The current choice is
+    // read from the captured config bytes the persist
+    // step below merges over, never reread by path: a
+    // version swapped in for a reread and back would
+    // otherwise name the default this apply persists.
+    let config_raw = match read_capped_path(&config_path(), 16 * 1024 * 1024) {
+        Ok(raw) if raw.len() <= 16 * 1024 * 1024 => Some(raw),
+        Ok(_) => {
+            return Err(bad(&format!(
+                "{} is too large to apply a profile over",
+                config_path().display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if s.default_profile.is_empty() && !env::var("RUSTAR_CFG_OFF").is_ok_and(|v| v == "1") {
+        if let Some(raw) = &config_raw {
+        s.default_profile = load_settings_text(&decode_config_text(raw)).default_profile;
+    }
     }
     if persist {
         // Validate the dialog extras before anything is
@@ -10467,6 +10747,22 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
         // restored, and a secret-bearing extra line
         // refuses instead of being written back into a
         // dialog file.
+        // An extra line for a dialog file this snapshot
+        // does not know, or with a key shape no save
+        // writes, refuses whole instead of applying a
+        // profile with part of it silently dropped.
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("extra_")
+                && !PROFILE_EXTRAS
+                    .iter()
+                    .any(|(prefix, _)| trimmed.starts_with(&format!("{prefix}.")))
+            {
+                return Err(bad(&format!(
+                    "profile {actual:?} carries dialog settings that cannot be applied; refusing to apply it"
+                )));
+            }
+        }
         let mut restore: Vec<(&str, Vec<String>)> = Vec::new();
         for (prefix, file) in PROFILE_EXTRAS {
             let mut lines: Vec<String> = Vec::new();
@@ -10474,23 +10770,26 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
                 if let Some(rest) =
                     line.trim().strip_prefix(&format!("{prefix}."))
                 {
-                    if config_text_carries_secret(rest) {
+                    let Some((k, v)) =rest.split_once('=') else {
                         return Err(bad(&format!(
-                            "profile {name:?} carries a secret in its dialog settings; refusing to apply it"
+                            "profile {actual:?} carries dialog settings that cannot be applied; refusing to apply it"
                         )));
                     }
-                    if let Some((k, v)) = rest.split_once('=') {
+                    ;
                         let k = k.trim();
-                        if !k.is_empty()
-                            && k.chars().all(|c| {
+                        if k.is_empty()
+                            || ! k.chars().all(|c| {
                                 c.is_alphanumeric() || c == '_'
                             })
                         {
+                        return Err(bad(&format!(
+                            "profile {actual:?} carries dialog settings that cannot be applied; refusing to apply it"
+                        )));
+                    }
                             lines.push(format!("{k}={}", v.trim()));
                         }
                     }
-                }
-            }
+                
             if !lines.is_empty() {
                 restore.push((file, lines));
             }
@@ -10503,8 +10802,13 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
         targets.extend(
             restore.iter().map(|(file, _)| config_dir().join(file)),
         );
-        let mut originals: Vec<Option<Vec<u8>>> = Vec::new();
-        for target in &targets {
+        // The config original is the capture the default
+        // choice and preserved lines came from; the extra
+        // targets are captured here. Intended bytes are
+        // built from those captures, never reread by path
+        // at write time.
+        let mut originals: Vec<Option<Vec<u8>>> = vec![config_raw.clone()];
+        for target in &targets[1..] {
             match read_capped_path(target, 16 * 1024 * 1024) {
                 Ok(raw) if raw.len() <= 16 * 1024 * 1024 => {
                     originals.push(Some(raw));
@@ -10521,53 +10825,95 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
                 Err(e) => return Err(e),
             }
         }
+        let config_text = settings_text (&s, config_raw.as_deref(), None);
+        if config_text.len() > 16 * 1024 * 1024 {
+            return Err(bad(
+                "settings file is too large to save (>16 MiB); refusing to write a file no reader will load",
+            ));
+        }
+        // Preserved lines from the current config ride
+        // along in the persisted text: a secret among
+        // them refuses the apply instead of being written
+        // again by it.
+        if config_text_carries_secret_or_held(&config_text) {
+            return Err(bad(
+                "the current settings carry a secret; remove it before applying a profile",
+            ));
+        }
+            let mut intended: Vec<Vec<u8>> = vec![config_text.into_bytes()];
+        intended.extend(
+            restore
+                .iter()
+                .map(|(_, lines)| lines.join("\n").into_bytes()),
+        );
+        let read_current = |target: &Path| -> io::Result<Option<Vec<u8>>> { match read_capped_path(target, 16 * 1024 * 1024) {
+                Ok(raw) => Ok( Some(raw)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok( None),
+                Err(e) =>  Err(e),
+            }
+        };
         // A target that changed since capture is a
         // concurrent update: persisting over it (or
         // rolling back over it) would clobber that
-        // update with this snapshot.
-        for (target, original) in targets.iter().zip(&originals) {
-            let current = match read_capped_path(target, 16 * 1024 * 1024) {
-                Ok(raw) => Some(raw),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            };
-            if &current != original {
+        // update with this snapshot. Each target is
+        // rechecked immediately before its write, and
+        // the written bytes are verified afterwards.
+        let persisted = (|| -> io::Result<()> {
+            for ((target, original), bytes) in targets.iter().zip(&originals).zip(&intended) {
+            if &read_current(target)? != original {
                 return Err(bad(&format!(
                     "{} changed while applying the profile; refusing to overwrite the change, apply again",
                     target.display()
                 )));
             }
-        }
-        let persisted = (|| -> io::Result<()> {
-            save_settings(&s)?;
-            for (file, lines) in &restore {
-                atomic_write(
-                    &config_dir().join(file),
-                    lines.join("\n").as_bytes(),
-                )?;
+        if
+        let Some(parent) = target.parent () {
+                    if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+                    }
+                }
+                atomic_write(target, bytes)?;
+            }
+            for (target, bytes) in targets.iter().zip(
+                    &intended) {
+                if read_current(target)?.as_deref()!= Some(bytes.as_slice()) {
+                    return Err(bad(&format!(
+                        "{} changed while applying the profile; refusing to overwrite the change, apply again",
+                        target.display(),
+                )));
+            }
             }
             Ok(())
         })();
         if let Err(e) = persisted {
-            for (target, original) in targets.iter().zip(&originals) {
+            // Roll back only a target still holding the
+            // bytes this apply wrote: a target swapped
+            // since is a concurrent update, not ours to
+            // overwrite with the original.
+            for ((target, original), bytes) in targets.iter().zip(&originals).zip(&intended) {
+                if read_current(target).ok().flatten().as_deref() == Some(bytes.as_slice()) {
                 match original {
-                    Some(bytes) => {
-                        let _ = atomic_write(target, bytes);
+                    Some(original) => {
+                        let _ = atomic_write(target, original);
                     }
                     None => {
                         let _ = fs::remove_file(target);
                     }
                 }
             }
+            }
             if let Ok(mut cache) = SETTINGS_CACHE.lock() {
                 *cache = None;
             }
             return Err(e);
         }
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
     }
     apply_profile_env(&s);
     println!(
-        "profile {name:?} active: level={} method={} solid={} overwrite_mode={} format={} update_mode={}",
+        "profile {actual:?} active: level={} method={} solid={} overwrite_mode={} format={} update_mode={}",
         s.level,
         if s.method.is_empty() { "default" } else { &s.method },
         s.solid,
@@ -10579,19 +10925,28 @@ pub fn profile_apply(name: &str, persist: bool) -> io::Result<Settings> {
 }
 
 pub fn profile_delete(name: &str) -> io::Result<()> {
-    let path = profile_path(name)?;
-    if !path.is_file() {
-        return Err(bad(&format!("no such profile {name:?}")));
+    let Some((actual, path)) = resolve_profile(name)?else {
+        return Err(bad(&format!("no such profile {:?}",
+            mask_secret_text(name))));
     }
-    fs::remove_file(&path)?;
-    let names: Vec<String> = list_profiles().into_iter().filter(|n| n != name).collect();
+    ;
+    // Identity-bound removal: the file removed is the
+    // file resolved, proven by its stable identity at
+    // removal time, not whatever a swap put at the path.
+    let identity = stable_file_identity(&path);
+    remove_staged_file_id(&path, identity).map_err(|e| {
+        bad(&format!(
+            "profile {actual:?} cannot be deleted ({e}); delete again"
+        ))
+    })?;
+    let names: Vec<String> = list_profiles().into_iter().filter(|n| fold_key( n) != fold_key(&actual)).collect();
     let _ = save_profile_order(&names);
     let mut s = load_settings();
-    if s.default_profile == name {
+    if fold_key(& s.default_profile) == fold_key(&actual) {
         s.default_profile.clear();
         let _ = save_settings(&s);
     }
-    println!("profile {name:?} deleted");
+    println!("profile {actual:?} deleted");
     Ok(())
 }
 
@@ -10619,7 +10974,23 @@ fn profile_cmd(args: &[String]) -> io::Result<()> {
                 println!("no profiles (create one: profile save <name>)");
             }
             for n in &names {
-                let s = load_settings_from(&profiles_dir().join(format!("{n}.toml")));
+                // One bounded read per listed profile: the
+                // values shown come from one version, and a
+                // name carrying a secret is masked like a
+                // value outside its known set.
+                let s = match read_capped_path(&profiles_dir().join(format!("{n}.toml")),
+                    16 * 1024 * 1024,
+                ) {
+                    Ok(raw) if raw.len() <= 16 * 1024 * 1024 => {
+                        load_settings_text(&decode_config_text(&raw))
+                    }
+                    _ => Settings::default(),
+                };
+                let shown_name = if value_carries_secret_or_held(n) {
+                    "***"
+                } else {
+                    n.as_str()
+                };
                 // A profile file is user-editable text: a
                 // value outside the known set is shown
                 // masked, never echoed into a listing or a
@@ -10644,7 +11015,7 @@ fn profile_cmd(args: &[String]) -> io::Result<()> {
                     "***"
                 };
                 println!(
-                    "{n}  level={} method={} solid={} overwrite_mode={}",
+                    "{shown_name}  level={} method={} solid={} overwrite_mode={}",
                     s.level, method, s.solid, overwrite_mode
                 );
             }
@@ -12769,8 +13140,7 @@ pub(crate) fn wipe_and_remove_temp(path: &Path, wipe: bool) {
                         let zeros = vec![0u8; 64 * 1024];
                         let mut left = md.len();
                         while left > 0 {
-                            let want =
-                                left.min(zeros.len() as u64) as usize;
+                            let want = left.min(zeros.len() as u64) as usize;
                             if file.write_all(&zeros[..want]).is_err() {
                                 break;
                             }
@@ -12788,9 +13158,7 @@ pub(crate) fn wipe_and_remove_temp(path: &Path, wipe: bool) {
     if wipe {
         if let Ok(md) = fs::metadata(path) {
             if md.is_file() && !is_reparse_point(path) {
-                if let Ok(mut file) =
-                    OpenOptions::new().write(true).open(path)
-                {
+                if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
                     let zeros = vec![0u8; 64 * 1024];
                     let mut left = md.len();
                     while left > 0 {
@@ -12814,6 +13182,50 @@ pub(crate) fn wipe_and_remove_temp(path: &Path, wipe: bool) {
 /// cleanup running without limit. Directories are removed
 /// after their contents; a directory left behind by a
 /// delete-pending file is empty once the viewer closes.
+/// The folder a reused viewer file may be replaced in,
+/// when it still holds only that file (and the incoming
+/// name): a folder swapped for a link, or holding extra
+/// files the viewer would resolve beside the entry,
+/// refuses reuse and the caller extracts to a fresh
+/// folder instead.
+pub(crate) fn reuse_view_dir(prev: &Path, base: &str) -> Option<PathBuf> {
+    let dir = prev.parent()?;
+    if is_reparse_point(dir) || !dir.is_dir() {
+        return None;
+    }
+    let prev_name = prev.file_name()?;
+    let mut entries = fs::read_dir(dir).ok()?;
+    for entry in entries.by_ref() {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name != prev_name && name.to_string_lossy() != base {
+            return None;
+        }
+        let meta = fs::symlink_metadata(entry.path()).ok()?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    Some(dir.to_path_buf())
+}
+
+/// True when `path` is still the regular file an
+/// identity was captured from, not a link or a swapped
+/// replacement.
+pub(crate) fn file_identity_matches(path: &Path, expected: Option<(u64, u64)>) -> bool {
+    expected.is_some() && !is_reparse_point(path) && stable_file_identity(path) == expected
+}
+
+/// Remove a temp tree only while it is still the folder
+/// an identity was captured from: a folder swapped in at
+/// the path is left alone, extra files and all.
+pub(crate) fn remove_temp_tree_id(dir: &Path, identity: Option<(u64, u64)>, wipe: bool) {
+    if identity.is_some() && stable_file_identity(dir) != identity {
+        return;
+    }
+    remove_temp_tree(dir, wipe);
+}
+
 pub(crate) fn remove_temp_tree(dir: &Path, wipe: bool) {
     if is_reparse_point(dir) || !dir.is_dir() {
         wipe_and_remove_temp(dir, wipe);
@@ -12856,10 +13268,22 @@ pub(crate) fn remove_temp_tree(dir: &Path, wipe: bool) {
 /// Unique temp directory, created (not create_dir_all) so a planted
 /// symlink at the path is never followed.
 fn unique_temp_dir(prefix: &str) -> io::Result<PathBuf> {
+    // Create inside the canonical work folder and prove
+    // it is still that folder afterwards, so a swapped
+    // base cannot place staged plaintext elsewhere.
+    let base = work_dir();
+    let base = fs::canonicalize(&base).unwrap_or(base);
+    let base_identity = stable_file_identity(&base);
     for _ in 0..100 {
-        let cand = work_dir().join(format!("{prefix}-{}", unique_suffix()));
+        let cand = base.join(format!("{prefix}-{}", unique_suffix()));
         match fs::create_dir(&cand) {
             Ok(()) => {
+                if base_identity.is_some() && stable_file_identity(&base) != base_identity {
+                    let _ = fs::remove_dir(&cand);
+                    return Err(bad(
+                        "the temporary folder changed while creating a temporary directory",
+                    ));
+                }
                 // Owner-only: staged plaintext (view/convert/RAR entry
                 // temps) must not be readable by other local users.
                 #[cfg(unix)]
@@ -22816,6 +23240,35 @@ pub fn list_entry_infos_verified(path: &Path) -> io::Result<Vec<EntryInfo>> {
     Ok(infos)
 }
 
+/// Refuse when the set beside `path` is no longer the
+/// single file a snapshot copy was taken from: an extra
+/// volume or legacy neighbour that appeared since is a
+/// file extraction would chain, so a single-file
+/// identity no longer describes the archive.
+pub fn snapshot_set_recheck(path: &Path, expected: usize) -> io::Result<()> {
+    if volume_parts(path).is_some() || snapshot_set_paths(path)?.len() != expected {
+        return Err(bad(&format!(
+            "{} gained or lost a neighbouring part while it was being read; refusing to show a mixed snapshot",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Remove a snapshot copy and its private folder.
+pub fn remove_snapshot_copy(copy: &Path) {
+    if let Some(parent) = copy.parent() {
+        let private = parent
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("rustrar-snapshot-"));
+        if private {
+            remove_temp_tree(parent, false);
+            return;
+        }
+    }
+    let _ = fs::remove_file(copy);
+}
+
 /// A private copy of one archive file whose digest is
 /// proven to be the digest of the file at `path` when
 /// the copy finished, with that identity. Reading the
@@ -22825,10 +23278,13 @@ pub fn list_entry_infos_verified(path: &Path) -> io::Result<Vec<EntryInfo>> {
 /// because a replacement swapped in for the reads and
 /// swapped back before the second check pairs one
 /// version's values with another version's identity.
-/// None when extraction reads neighbour files (a volume
-/// or legacy chain set), where one copy is not the set;
-/// those callers bracket with the set snapshot instead.
-/// The caller removes the copy.
+/// The copy lives in a private temp folder, not beside
+/// the archive, so a neighbour swap cannot replace the
+/// copy being read either. None when extraction reads
+/// neighbour files (a volume or legacy chain set),
+/// where one copy is not the set; those callers bracket
+/// with the set snapshot instead. The caller removes
+/// the copy with `remove_snapshot_copy`.
 pub fn archive_snapshot_copy(
     path: &Path,
 ) -> io::Result<Option<(PathBuf, ArchiveIdentity)>> {
@@ -22839,9 +23295,35 @@ pub fn archive_snapshot_copy(
     if set.len() != 1 {
         return Ok(None);
     }
-    let (copy, copy_file) = staged_edit_file(path)?;
+    let dir = unique_temp_dir ("rustrar-snapshot")?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "archive.bin".into());
+    let copy = dir.join(file_name);
     let result = (|| -> io::Result<ArchiveIdentity> {
+        let copy_file = create_private_file(&copy)?;
+        let link_meta = fs::symlink_metadata(path)?;
+        let stable = stable_file_identity(path);
         let mut src = File::open(path)?;
+        let handle_meta = src.metadata()?;
+        if !handle_meta.is_file() {
+            return Err(bad(&format!(
+                "{} is not a regular file; refusing to snapshot it",
+                path.display()
+            )));
+        }
+        if !link_meta.file_type().is_symlink() {
+            if let (Some(handle), Some(named)) = (handle_file_identity(&src), stable) {
+                if handle != named {
+                    return Err(bad(&format!(
+                        "{} changed while it was being read; refusing to show a mixed snapshot",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let (modified, changed) = archive_identity_stamps(&handle_meta);
         let mut out = io::BufWriter::new(copy_file);
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 256 * 1024];
@@ -22856,19 +23338,28 @@ pub fn archive_snapshot_copy(
         }
         out.flush()?;
         drop(out);
-        let identity = archive_identity(path)?;
-        if identity.digest != Some(hasher.finalize()) {
+        let after_meta = src.metadata()?;
+        if after_meta.len() != handle_meta.len()
+            || archive_identity_stamps(&after_meta) != (modified, changed)
+            || stable_file_identity(path) != stable {
             return Err(bad(&format!(
                 "{} changed while it was being read; refusing to show a mixed snapshot",
                 path.display()
             )));
         }
-        Ok(identity)
+        snapshot_set_recheck(path, 1)?;
+        Ok(ArchiveIdentity {
+            stable,
+            size: handle_meta.len(),
+            modified,
+            changed,
+            digest: Some(hasher.finalize()),
+        })
     })();
     match result {
         Ok(identity) => Ok(Some((copy, identity))),
         Err(e) => {
-            let _ = fs::remove_file(&copy);
+            remove_temp_tree(&dir, false);
             Err(e)
         }
     }
@@ -22892,8 +23383,20 @@ pub fn list_entry_infos_snapshot(
     let _kdf_operation = KdfOperationGuard::begin();
     if let Some((copy, identity)) = archive_snapshot_copy(path)? {
         let infos = list_entry_infos_verified(&copy);
-        let _ = fs::remove_file(&copy);
-        return Ok((infos?, identity));
+        remove_snapshot_copy(&copy);
+        let infos = infos?;
+        // The archive itself must still be the version
+        // listed, with no extra neighbour beside it: a
+        // change during the listing refuses instead of
+        // caching entries under a stale identity.
+        snapshot_set_recheck(path, 1)?;
+        if archive_identity(path)? != identity {
+            return Err(bad(&format!(
+                "{} changed while it was being opened; refusing to cache a mixed listing",
+                path.display()
+            )));
+        }
+        return Ok((infos, identity));
     }
     let before = archive_identity(path)?;
     let snapshot = convert_snapshot(path)?;
@@ -31435,6 +31938,7 @@ fn file_digest(path: &Path) -> io::Result<[u8; 32]> {
 /// One file in a convert snapshot: the path, its stable
 /// identity, and the digest of its contents when the
 /// snapshot was taken.
+pub(crate)
 struct ConvertSnapshotFile {
     path: PathBuf,
     identity: Option<(u64, u64)>,
@@ -31504,12 +32008,28 @@ fn convert_snapshot(input: &Path) -> io::Result<Vec<ConvertSnapshotFile>> {
     let paths = snapshot_set_paths(input)?;
     let mut snapshot = Vec::new();
     for path in paths {
+        // Identity and digest from one opened file: two
+        // path lookups could pair one part's identity
+        // with a version swapped in for the digest.
+        let
+            identity= archive_identity(&path)?;
+        let
+            digest= identity.digest.ok_or_else(|| {
+            bad(&format!(
+                "{} is not a regular file; refusing to snapshot it",path.display()
+            ))
+        })?;
         snapshot.push(ConvertSnapshotFile {
-            identity: stable_file_identity(&path),
-            digest: file_digest(&path)?,
+            identity: identity.stable,
+            digest,
             path,
         });
     }
+    // The set is rechecked after the digests: a part
+    // that appeared while they were read is an extra
+    // file extraction would chain, not part of this
+    // snapshot.
+    convert_snapshot_verify(&snapshot, "convert")?;
     Ok(snapshot)
 }
 
@@ -31570,8 +32090,8 @@ fn convert_snapshot_verify(
         }
     }
     for file in snapshot {
-        if stable_file_identity(&file.path) != file.identity
-            || file_digest(&file.path).ok() != Some(file.digest)
+        let current = archive_identity(&file.path) .ok();
+        if current.map(|identity| (identity.stable, identity.digest)) != Some((file.identity, Some(file.digest)))
         {
             return Err(bad(&format!(
                 "{} changed during convert; refusing to install a result built from a mixed {what} snapshot",
@@ -31580,6 +32100,21 @@ fn convert_snapshot_verify(
         }
     }
     Ok(())
+}
+
+/// Set snapshot for a dialog that reads a volume or
+/// legacy set by path: every part's identity and digest,
+/// verified after the reads so an extra or swapped
+/// neighbour refuses instead of pairing its values with
+/// the first file's identity.
+pub(crate) fn convert_snapshot_for_dialog(input: &Path) -> io::Result<Vec<ConvertSnapshotFile>> {
+    convert_snapshot(input)
+}
+
+pub(crate) fn convert_snapshot_verify_for_dialog(
+    snapshot: &[ConvertSnapshotFile],
+) -> io::Result<()> {
+    convert_snapshot_verify(snapshot, "dialog")
 }
 
 /// The state of the convert output when the operation
@@ -31613,22 +32148,32 @@ fn convert_output_state(path: &Path) -> io::Result<ConvertOutputState> {
         }
         Err(e) => Err(e),
         Ok(meta) => {
+            // Identity and digest come from one opened
+            // file, so a swap between lookups cannot pair
+            // one output's identity with another's digest.
             // A regular file whose bytes cannot be read
             // cannot be proven unchanged later, so the
             // state refuses instead of recording no digest
             // and matching a forged replacement.
-            let digest = if fs::metadata(path).is_ok_and(|m| m.is_file()) {
-                Some(file_digest(path)?)
-            } else {
-                None
-            };
-            Ok(ConvertOutputState::Present {
-            identity: stable_file_identity(path),
-            archive: if meta.is_file() || meta.file_type().is_symlink() {
+            let archive = if meta.is_file() {
+                Some(archive_identity(path)?)
+            } else if meta.file_type().is_symlink() && fs::metadata(path) .is_ok() {
                 archive_identity(path).ok()
             } else {
                 None
-            },
+            };
+            let digest = archive.and_then(|
+            identity| identity.digest); if meta.is_file() && digest.is_none() {
+                return Err(bad(&format!(
+                    "{} cannot be proven unchanged; refusing to convert over it",
+                    path.display()
+                )));
+            }
+            Ok(ConvertOutputState::Present {
+                identity: archive
+                    .and_then(|identity| identity.stable).or_else(|| stable_file_identity(path))
+            ,
+                archive,
             link_target: if meta.file_type().is_symlink() {
                 fs::read_link(path).ok()
             } else {
@@ -41345,6 +41890,65 @@ pub fn stable_file_identity(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// Stable identity of an already-open file, so a digest
+/// read from the handle can be proven to belong to the
+/// file a path still names without rereading the path.
+pub(crate) fn handle_file_identity(file: &File) -> Option<(u64, u64)> {
+#[cfg(unix)]
+ {
+    use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+ {
+        use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileTime { lo: u32, hi: u32 }
+    #[repr(C)]
+    struct ByHandleInfo {
+        attrs: u32,
+        created: FileTime,
+        accessed: FileTime,
+        written: FileTime,
+        volume: u32,
+        size_hi: u32,
+        size_lo: u32,
+        links: u32,
+        index_hi: u32,
+        index_lo: u32,
+    }
+    extern "system" {
+        fn  GetFileInformationByHandle(handle: isize, info: *mut ByHandleInfo) -> i32;
+        }
+        let mut info = ByHandleInfo {
+            attrs: 0,
+            created: FileTime { lo: 0, hi: 0 },
+            accessed: FileTime { lo: 0, hi: 0 },
+            written: FileTime { lo: 0, hi: 0 },
+            volume: 0,
+            size_hi: 0,
+            size_lo: 0,
+            links: 0,
+            index_hi: 0,
+            index_lo: 0,
+        };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as isize, &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        Some((
+            info.volume as u64,
+            ((info.index_hi as u64) << 32) | info.index_lo as u64,
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
 /// By-handle file information opened for attributes only.
 /// A plain read open fails on a file whose DACL denies data
 /// read (and on a reparse point it follows the link), which
@@ -41364,7 +41968,10 @@ struct WindowsFileInfo {
 #[cfg(windows)]
 fn windows_file_info(path: &Path) -> Option<WindowsFileInfo> {
     #[repr(C)]
-    struct FileTime { lo: u32, hi: u32 }
+    struct FileTime {
+        lo: u32,
+        hi: u32,
+    }
     #[repr(C)]
     struct ByHandleInfo {
         attrs: u32,
@@ -41804,18 +42411,17 @@ pub fn archive_digest(path: &Path) -> io::Result<[u8; 32]> {
     file_digest(path)
 }
 
-pub fn archive_identity(path: &Path) -> io::Result<ArchiveIdentity> {
-    let meta = fs::metadata(path)?;
+ fn archive_identity_stamps(meta: &fs::Metadata) -> (Option<(i64, u32)> , Option<(i64, u32)>) {
     #[cfg(unix)]
-    let (modified, changed) = {
+     {
         use std::os::unix::fs::MetadataExt;
         (
             Some((meta.mtime(), meta.mtime_nsec() as u32)),
             Some((meta.ctime(), meta.ctime_nsec() as u32)),
         )
-    };
+    }
     #[cfg(windows)]
-    let (modified, changed) = {
+     {
         let stamp = |t: io::Result<std::time::SystemTime>| {
             t.ok().map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
                 Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
@@ -41826,23 +42432,84 @@ pub fn archive_identity(path: &Path) -> io::Result<ArchiveIdentity> {
             })
         };
         (stamp(meta.modified()), stamp(meta.created()))
-    };
+    }
     #[cfg(not(any(unix, windows)))]
-    let (modified, changed) = (None, None);
-    // Only a regular file is digested: opening a fifo or
-    // device to hash it would block or stream, and such
-    // a path is never the archive a dialog confirmed.
-    let digest = if meta.is_file() {
-        Some(file_digest(path)?)
-    } else {
-        None
+    {
+    let _ = meta; (None, None)
+    }
+}
+
+pub fn archive_identity(path: &Path) -> io::Result<ArchiveIdentity> {
+    let changed_during = || {
+        bad (&format!(
+            "{} changed while its identity was being read; refusing a mixed identity", path.display()
+        ))
     };
+    // Every field comes from one opened file, bracketed
+    // by the path identity: metadata, digest, and stable
+    // identity read by separate path lookups could pair
+    // one version's size and times with a version swapped
+    // in for the digest and back before the last lookup.
+    let link_meta = fs::symlink_metadata(path)?;
+    
+    let stable = stable_file_identity(path);
+    let meta = fs::metadata(path)?; if ! meta.is_file() {
+        // Only a regular file is digested: opening a fifo
+        // or device to hash it would block or stream, and
+        // such a path is never the archive a dialog
+        // confirmed.
+        if stable_file_identity(path)!= stable {
+        return Err(changed_during());
+    }
+        let (modified, changed) = archive_identity_stamps(&meta);
+        return
     Ok(ArchiveIdentity {
-        stable: stable_file_identity(path),
-        size: meta.len(),
+        stable,
+            size: meta.len(),
+            modified,
+            changed,
+            digest: None,
+        });
+    }
+    let mut file = File::open(path)?;
+    let handle_meta = file.metadata()?;
+    if !handle_meta.is_file() {
+        return Err(changed_during());
+    }
+    // A plain file's handle identity is the path
+    // identity; a link's handle names its target, so the
+    // link identity is bracketed instead.
+    if !link_meta.file_type().is_symlink() {
+        if let (Some(handle), Some(named)) = (handle_file_identity(&file), stable) {
+            if handle != named {
+                return Err(changed_during());
+            }
+        }
+    }
+    let (modified, changed) = archive_identity_stamps(&handle_meta);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        check_cancel()?;
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let after_meta = file.metadata()?;
+    if after_meta.len() != handle_meta.len()
+        || archive_identity_stamps(&after_meta) != (modified, changed)
+        || stable_file_identity(path) != stable
+    {
+        return Err(changed_during());
+    }
+    Ok(ArchiveIdentity {
+        stable,
+        size: handle_meta.len(),
         modified,
         changed,
-        digest,
+        digest: Some(hasher.finalize()),
     })
 }
 
@@ -55514,7 +56181,7 @@ mod tests {
             .expect("single archive snapshot copy");
         assert_eq!(identity.digest, Some(archive_digest(&arc).unwrap()));
         assert_eq!(list_entry_infos(&copy).unwrap().len(), 1);
-        let _ = fs::remove_file(&copy);
+        remove_snapshot_copy(&copy);
 
         // Dialog actions bind to the confirmed digest and
         // roll back a partial application byte-identical.
@@ -65231,6 +65898,147 @@ mod tests {
         if let Ok(mut cache) = SETTINGS_CACHE.lock() {
             *cache = None;
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_profile_identity_and_held_secret_guards() {
+        let _lock = env_lock();
+        let dir = unique_temp_dir("rustrar-profile-held-test").unwrap();
+        let prev_config = env::var_os("RUSTAR_CONFIG");
+        let config = dir.join("config.toml");
+        fs::write(&config, "level = 3\n").unwrap();
+        env::set_var("RUSTAR_CONFIG", &config);
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
+        let profiles = dir.join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        let held = "held-profile-secret-42";
+        set_password(Some(held.to_string()));
+        let config_before = fs::read(&config).unwrap();
+
+        // A held credential under an innocuous spelling is
+        // still a secret: applying, importing, saving, or
+        // exporting it through a profile path refuses and
+        // leaves every target byte-identical.
+        for (name, text) in [
+            (
+                "scan",
+                format!("level = 9\nscan_cmd = \"scanner {held}\"\n"),
+            ),
+            (
+                "viewer",
+                format!("level = 9\nextra_win32.viewer_program = {held}\n"),
+            ),
+            (
+                "setup",
+                format!("level = 9\nextra_win32.sfx_setup = {held}\n"),
+            ),
+            ("note", format!("level = 9\nnote = {held}\n")),
+            ("named", format!("level = 9\ndefault_profile = {held}\n")),
+        ] {
+            fs::write(profiles.join(format!("{name}.toml")), text).unwrap();
+            assert!(profile_apply(name, true).is_err(), "{name}");
+            assert!(profile_apply(name, false).is_err(), "{name}");
+            assert_eq!(fs::read(&config).unwrap(), config_before, "{name}");
+            assert!(!dir.join("win32-extra.txt").exists(), "{name}");
+        }
+        let import = dir.join("import.toml");
+        fs::write(&import, format!("level = 9\n[extra]\nlog_file = {held}\n")).unwrap();
+        assert!(read_settings_import(&import).is_err());
+        fs::write(&import, format!("[favorites]\nfav0 = /tmp/{held}\n")).unwrap();
+        assert!(read_settings_import(&import).is_err());
+
+        fs::write(
+            &config,
+            format!("level = 3\nscan_cmd = \"scanner {held}\"\n"),
+        )
+        .unwrap();
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
+        assert!(profile_save_args("fresh", &[]).is_err());
+        assert!(!profiles.join("fresh.toml").exists());
+        fs::write(&config, "level = 3\n").unwrap();
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
+        fs::write(dir.join("gui-extra.txt"), format!("temp_folder = {held}\n")).unwrap();
+        assert!(profile_save_args("fresh", &[]).is_err());
+        assert!(!profiles.join("fresh.toml").exists());
+        fs::remove_file(dir.join("gui-extra.txt")).unwrap();
+        assert!(profile_save_args(held, &[]).is_err());
+        assert!(!profiles.join(format!("{held}.toml")).exists());
+
+        let export = dir.join("export.toml");
+        let mut sections = std::collections::BTreeMap::new();
+        sections.insert(
+            "extra".to_string(),
+            [("viewer_program".to_string(), held.to_string())]
+                .into_iter()
+                .collect(),
+        );
+        assert!(save_settings_bundle_to(&Settings::default(), &export, &sections).is_err());
+        assert!(!export.exists());
+
+        // Profile identity folds case and normalization:
+        // one fold-equal file is the profile under any
+        // spelling, a second fold-equal file is ambiguity
+        // that refuses, and saving a fold twin refuses
+        // instead of creating the ambiguity.
+        set_password(None);
+        fs::write(profiles.join("Work.toml"), "level = 9\n").unwrap();
+        let applied = profile_apply("work", true).unwrap();
+        assert_eq!(applied.level, 9);
+        assert!(profile_save_args("WORK", &[]).is_err());
+        assert!(!profiles.join("WORK.toml").exists());
+        profile_set_default("wOrK").unwrap();
+        assert_eq!(load_settings().default_profile, "Work");
+        profile_rename("Work", "work").unwrap();
+        assert!(profiles.join("work.toml").is_file());
+        assert!(!profiles.join("Work.toml").exists());
+        assert_eq!(load_settings().default_profile, "work");
+        fs::write(profiles.join("Twin.toml"), "level = 1\n").unwrap();
+        fs::write(profiles.join("twin.toml"), "level = 2\n").unwrap();
+        assert!(profile_apply("Twin", true).is_err());
+        assert!(profile_delete("twin").is_err());
+        assert!(profiles.join("Twin.toml").is_file());
+        assert!(profiles.join("twin.toml").is_file());
+        profile_delete("WORK").unwrap();
+        assert!(!profiles.join("work.toml").exists());
+        assert_eq!(load_settings().default_profile, "");
+
+        // The snapshot copy lives outside the archive
+        // folder, so a neighbour swap cannot replace the
+        // copy being read, and an extra set member that
+        // appears beside the archive refuses the snapshot
+        // instead of pairing a single-file identity with a
+        // set extraction would chain.
+        let input = dir.join("snap.txt");
+        fs::write(&input, b"payload").unwrap();
+        let archive = dir.join("snap.zip");
+        create_archive(&archive, &[input.to_string_lossy().into_owned()]).unwrap();
+        let (copy, identity) = archive_snapshot_copy(&archive)
+            .unwrap()
+            .expect("single archive snapshot copy");
+        assert_ne!(copy.parent(), Some(dir.as_path()));
+        assert_eq!(identity.digest, Some(archive_digest(&archive).unwrap()));
+        assert!(snapshot_set_recheck(&archive, 1).is_ok());
+        fs::write(dir.join("snap.zip.001"), b"extra").unwrap();
+        assert!(snapshot_set_recheck(&archive, 1).is_err());
+        fs::remove_file(dir.join("snap.zip.001")).unwrap();
+        remove_snapshot_copy(&copy);
+        assert!(!copy.exists());
+
+        match prev_config {
+            Some(value) => env::set_var("RUSTAR_CONFIG", value),
+            None => env::remove_var("RUSTAR_CONFIG"),
+        }
+        if let Ok(mut cache) = SETTINGS_CACHE.lock() {
+            *cache = None;
+        }
+        set_password(None);
         let _ = fs::remove_dir_all(&dir);
     }
 
