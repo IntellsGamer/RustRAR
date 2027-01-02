@@ -9,7 +9,7 @@
 **No trial. No nag screens. No license fee. Ever.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-10.8.46-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
+[![Version](https://img.shields.io/badge/version-10.8.47-orange.svg)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Latest release](https://img.shields.io/github/v/release/IntellsGamer/RustRAR?color=orange)](https://github.com/IntellsGamer/RustRAR/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/IntellsGamer/RustRAR/total?color=brightgreen)](https://github.com/IntellsGamer/RustRAR/releases)
 [![CI](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml/badge.svg)](https://github.com/IntellsGamer/RustRAR/actions/workflows/build.yml)
@@ -55,7 +55,7 @@ loses.
 
 ## Download
 
-> ⚠️ **Warning: versions older than 10.8.46 are unstable — do not use
+> ⚠️ **Warning: versions older than 10.8.47 are unstable — do not use
 > them.** They contain known bugs that are fixed in current releases.
 > Only the latest release is supported; always download that one.
 
@@ -63,9 +63,9 @@ loses.
 
 | | |
 |---|---|
-| **Installer** (recommended) | [RustRAR-10.8.46-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.46/RustRAR-10.8.46-Setup.exe) |
-| **Portable** (no install) | [RustRAR-10.8.46-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.46/RustRAR-10.8.46-Portable.zip) |
-| **Source** | [RustRAR-10.8.46-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.46/RustRAR-10.8.46-Source.zip) |
+| **Installer** (recommended) | [RustRAR-10.8.47-Setup.exe](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.47/RustRAR-10.8.47-Setup.exe) |
+| **Portable** (no install) | [RustRAR-10.8.47-Portable.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.47/RustRAR-10.8.47-Portable.zip) |
+| **Source** | [RustRAR-10.8.47-Source.zip](https://github.com/IntellsGamer/RustRAR/releases/download/v10.8.47/RustRAR-10.8.47-Source.zip) |
 | **All releases** | [github.com/IntellsGamer/RustRAR/releases](https://github.com/IntellsGamer/RustRAR/releases) |
 
 </div>
@@ -79,6 +79,43 @@ machine-wide defaults for them outright. It also adds the Explorer
 context-menu cascade. Windows 11 may still show its one-time
 "How do you want to open this file?" picker the first time — pick
 **RustRAR → Always** once and double-clicking archives just works from then on.
+
+## What's new in 10.8.47
+
+- **Volume, legacy and prefix recreates proven.**
+  Header-encrypted volume sets, legacy containers with
+  appended or prefixed data, and truncated prefixes
+  refuse unverified recreates byte-identical; salvage
+  of encrypted archives stays encrypted, and convert
+  keeps header encryption and alternate directory trees
+  from being dropped silently.
+- **Convert, rename and dialogs bound to validated
+  bytes.** Convert output, rename identity, settings
+  snapshots and dialog state are digest-bound to the
+  version that was validated, so a swap mid-operation
+  refuses instead of applying a decision to different
+  bytes; nested symlink entries, partial bundles and
+  shortcut fields refuse whole.
+- **Secrets and the vault confined further.** Secret
+  detection covers camelCase, cookie, token and URL
+  credential forms in settings, ambient variables and
+  both SFX stubs; master-password aliases in the
+  environment and arguments are scrubbed, elevated
+  stub launches refuse mapped-environment paths, and
+  vault updates are serialized under a lock that a
+  planted link cannot redirect.
+- **Validation and key derivation budgeted.**
+  Validation work, 7z and RAR5 key derivation, and
+  long passwords run under aggregate budgets; forged
+  ISO/UDF images (including under a `.udf` name),
+  hybrid service locators and partial settings imports
+  refuse instead of reading as clean.
+- **Release assets bound to the tagged commit.**
+  Published assets must come from a successful build
+  of the commit the release tag points at, with the
+  built version matching the tag, and re-running a
+  release cannot replace published assets with
+  different bytes.
 
 ## What's new in 10.8.46
 
@@ -124,48 +161,6 @@ context-menu cascade. Windows 11 may still show its one-time
   list charsets honor explicit selection, UUE names
   and terminators parse strictly, and every workflow
   is manual-dispatch only.
-
-## What's new in 10.8.45
-
-- **Convert and scan refuse lossy round trips.** In-place
-  convert refuses SFX prefixes, appended data, internal
-  gaps and layered archives with the input byte-identical;
-  convert and scan refuse duplicate, colliding, link and
-  special entries instead of reporting them clean or
-  dropping them. Hidden prefix layers (UUE, PDF, VHDX,
-  VDI, VHD, DMG, yEnc, PGP, age, BinHex, filesystem
-  images and more) and unaccounted stream bytes refuse,
-  ZIP64 sentinel counts must match the directory,
-  extensible sectors count as unaccounted bytes, gzip
-  header CRCs are verified, and executable image ends
-  must tile exactly.
-- **Explicit format and byte-split sets stay honest.**
-  An explicit format no longer waives executable, SFX or
-  damaged-signature refusals, a reassembled byte-split
-  set must prove itself a plain archive before
-  replacement, stale sets no longer shadow a recreated
-  archive, and update routes produce the requested
-  format. Secret alias checks cover the held password
-  and credentials in carrier strings, Setup expansion
-  cannot inject arguments, and children inherit no
-  variable under the program's own prefixes.
-- **Profiles, lists and snapshots bounded.** Profiles
-  travel with the elevation snapshot set so a swap
-  during the consent prompt cannot change the elevated
-  operation; oversized or secret-bearing profiles refuse
-  instead of resetting settings. List expansion runs
-  under shared entry, byte and processed budgets, mask
-  lists share them, and rewrite paths close held handles
-  before removing or renaming what they held.
-- **Header encryption bounded, salvage stays encrypted.**
-  Header-encryption work and key caches are bounded,
-  hybrid encryption records refuse, cumulative service
-  data is capped, and repair salvage of a
-  header-encrypted archive stays encrypted; recovered
-  plaintext spools are wiped, not just unlinked.
-- **Docs and help match behavior.** Help and docs state
-  the layered-archive convert refusal and the other
-  behaviors above as they actually work.
 
 ## Screenshots
 
@@ -736,4 +731,4 @@ unar 1.10.1 fails one compressed-RAR corpus file that the other
 readers extract byte-identical, which the script reports as an
 unar decoder limit rather than a failure.
 
-Version 10.8.46.
+Version 10.8.47.
