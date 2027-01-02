@@ -441,11 +441,13 @@ pub struct App {
     show_themes: bool,
     show_passwords: bool,
     vault_master: String,
+    vault_master_confirm: String,
     vault_names: Vec<String>,
     vault_unlocked: bool,
     vault_new_name: String,
     vault_new_password: String,
     vault_new_master: String,
+    vault_new_master_confirm: String,
     add_tab: usize,
     add_estimate: String,
     add_estimate_shown: bool,
@@ -1431,11 +1433,13 @@ impl Default for App {
             show_themes: false,
             show_passwords: false,
             vault_master: String::new(),
+            vault_master_confirm: String::new(),
             vault_names: Vec::new(),
             vault_unlocked: false,
             vault_new_name: String::new(),
             vault_new_password: String::new(),
             vault_new_master: String::new(),
+            vault_new_master_confirm: String::new(),
             add_tab: 0,
             add_estimate: String::new(),
             add_estimate_shown: false,
@@ -3879,8 +3883,17 @@ impl eframe::App for App {
             // other core call: leaked filter/limit switches must
             // not decide whether a dropped file is an archive.
             let snapshot = self.env_snapshot(&[]);
+            // The probe is its own operation for the
+            // derivation budget, like the open it may lead
+            // to: a dropped flood archive must not derive
+            // outside any operation total.
             let is_archive = dropped.len() == 1
-                && with_env(&snapshot, || crate::list_entry_infos(&dropped[0])).is_ok();
+                && with_env(&snapshot, || {
+                    let _kdf_operation =
+                        crate::KdfOperationGuard::begin();
+                    crate::list_entry_infos(&dropped[0])
+                })
+                .is_ok();
             if is_archive {
                 self.open(dropped[0].clone());
             } else {
@@ -5466,7 +5479,7 @@ impl App {
             .default_width(420.0)
             .show(ctx, |ui| {
                 if !crate::vault_exists() && !self.vault_unlocked {
-                    ui.label("No vault yet. Enter a master password and add your first saved password to create it.");
+                    ui.label("No vault yet. Enter a master password, confirm it, and add your first saved password to create it.");
                 }
                 ui.horizontal(|ui| {
                     ui.label("Master password:");
@@ -5489,8 +5502,17 @@ impl App {
                         self.vault_unlocked = false;
                         self.vault_names.clear();
                         self.vault_master.clear();
+                        self.vault_master_confirm.clear();
+                        self.vault_new_master.clear();
+                        self.vault_new_master_confirm.clear();
                     }
                 });
+                if !crate::vault_exists() && !self.vault_unlocked {
+                    ui.horizontal(|ui| {
+                        ui.label("Confirm master:");
+                        ui.add(egui::TextEdit::singleline(&mut self.vault_master_confirm).password(true));
+                    });
+                }
                 if self.vault_unlocked {
                     ui.separator();
                     if self.vault_names.is_empty() {
@@ -5539,23 +5561,39 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.vault_new_password).password(true));
                 });
                 if ui.button("Save password").clicked() {
-                    match crate::vault_add(
-                        &self.vault_master,
-                        self.vault_new_name.trim(),
-                        &self.vault_new_password,
-                    ) {
+                    // Creating the vault sets its master: a
+                    // typo would lock the vault it just
+                    // created, so creation needs the
+                    // confirmation to match. The locked add
+                    // re-judges creation, so a vault deleted
+                    // since this check cannot be recreated
+                    // unconfirmed.
+                    let creation_confirmed = !self.vault_master.is_empty()
+                        && self.vault_master == self.vault_master_confirm;
+                    if !crate::vault_exists() && !creation_confirmed {
+                        self.status =
+                            "Master passwords do not match; vault not created".into();
+                    } else {
+                        match crate::vault_add_confirmed(
+                            &self.vault_master,
+                            self.vault_new_name.trim(),
+                            &self.vault_new_password,
+                            creation_confirmed,
+                        ) {
                         Ok(replaced) => {
                             self.vault_unlocked = true;
                             self.vault_names =
                                 crate::vault_list(&self.vault_master).unwrap_or_default();
                             self.vault_new_password.clear();
+                            self.vault_master_confirm.clear();
                             self.status = if replaced {
                                 "Replaced the saved password in the vault".into()
                             } else {
                                 "Saved password stored in vault".into()
                             };
                         }
-                        Err(e) => self.status = format!("{e}"),
+                            Err(e) => self.status = format!("{e}"),
+                        }
                     }
                 }
                 if self.vault_unlocked {
@@ -5563,16 +5601,28 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("New master:");
                         ui.add(egui::TextEdit::singleline(&mut self.vault_new_master).password(true));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Confirm new:");
+                        ui.add(egui::TextEdit::singleline(&mut self.vault_new_master_confirm).password(true));
                         if ui.button("Change master").clicked() {
-                            match crate::vault_change_master(
-                                &self.vault_master,
-                                &self.vault_new_master,
-                            ) {
-                                Ok(()) => {
-                                    self.vault_master = std::mem::take(&mut self.vault_new_master);
-                                    self.status = "Master password changed".into();
+                            if self.vault_new_master.is_empty()
+                                || self.vault_new_master
+                                    != self.vault_new_master_confirm
+                            {
+                                self.status = "New master passwords do not match; master password not changed".into();
+                            } else {
+                                match crate::vault_change_master(
+                                    &self.vault_master,
+                                    &self.vault_new_master,
+                                ) {
+                                    Ok(()) => {
+                                        self.vault_master = std::mem::take(&mut self.vault_new_master);
+                                        self.vault_new_master_confirm.clear();
+                                        self.status = "Master password changed".into();
+                                    }
+                                    Err(e) => self.status = format!("{e}"),
                                 }
-                                Err(e) => self.status = format!("{e}"),
                             }
                         }
                     });

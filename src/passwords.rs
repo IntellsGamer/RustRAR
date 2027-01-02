@@ -339,8 +339,9 @@ fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
 fn derive(master: &str, salt: &[u8]) -> io::Result<[u8; 64]> {
     // Charged against the operation budget like every
     // other derivation: repeated vault opens in one
-    // operation must not derive without bound.
-    if !crate::charge_kdf_operation(ROUNDS as u64) {
+    // operation must not derive without bound. Both
+    // PBKDF2 output blocks charge their rounds.
+    if !crate::charge_kdf_operation(2 * ROUNDS as u64) {
         return Err(bad(
             "key derivation budget for this operation is exhausted",
         ));
@@ -496,18 +497,33 @@ fn refuse_vault_link(path: &std::path::Path) -> io::Result<()> {
     {
         return Err(bad("password vault path is not a regular file"));
     }
-    // A link at the parent folder redirects the vault
-    // the same way one at the vault name does.
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty()
-            && (crate::is_reparse_point(parent)
-                || fs::symlink_metadata(parent)
+    // A link at any ancestor folder redirects the vault
+    // the same way one at the vault name does: checking
+    // only the parent would follow a link planted one
+    // level up, with a real folder beneath it. Every
+    // ancestor as written is judged, so a relative
+    // spelling or a `..` component cannot hide the link
+    // it traverses. The operating system's own top-level
+    // aliases are not planted links.
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let system_alias = matches!(
+            dir.to_str(),
+            Some("/tmp" | "/var" | "/etc" | "/home" | "/Users")
+        );
+        if !system_alias
+            && (crate::is_reparse_point(dir)
+                || fs::symlink_metadata(dir)
                     .is_ok_and(|m| m.file_type().is_symlink()))
         {
             return Err(bad(
                 "password vault folder is a link; refusing to follow it",
             ));
         }
+        ancestor = dir.parent();
     }
     Ok(())
 }
@@ -535,6 +551,12 @@ fn load(master: &str) -> io::Result<Vec<(String, String)>> {
             )));
         }
     };
+    // The ciphertext is an offline verifier: a vault
+    // found readable beyond its owner is restricted
+    // before any key is derived from it, and one that
+    // cannot be restricted refuses instead of being
+    // used while exposed.
+    crate::repair_private_file(&path)?;
     if raw.len() < 8 + 16 + 16 + 16 + 32 || &raw[..8] != MAGIC {
         return Err(bad("password vault is corrupt or not a RustRAR vault"));
     }
@@ -623,6 +645,10 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
+    // Judged again after creating the folder: a link
+    // swapped in for an ancestor while it was created
+    // must not receive the vault.
+    refuse_vault_link(&path)?;
     // The vault is encrypted, but its ciphertext is still
     // an offline verifier: it is installed owner-only
     // from creation (0600, or a protected owner-only DACL
@@ -665,12 +691,38 @@ pub fn vault_get(master: &str, name: &str) -> io::Result<String> {
 /// replaced, so callers announce the replacement
 /// instead of reporting a plain save.
 pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<bool> {
+    vault_add_confirmed(master, name, password, true)
+}
+
+/// `vault_add` with the creation confirmation judged
+/// under the update lock: when no vault exists at that
+/// moment, the master being set must have been
+/// confirmed by the caller, or the add refuses instead
+/// of creating a vault under an unconfirmed master.
+/// Judging existence before the lock would let a vault
+/// deleted (or not yet created) between the caller's
+/// check and the add turn an ordinary add into an
+/// unconfirmed creation.
+pub fn vault_add_confirmed(
+    master: &str,
+    name: &str,
+    password: &str,
+    creation_confirmed: bool,
+) -> io::Result<bool> {
     valid_name(name)?;
     if password.is_empty() || password.len() > MAX_SAVED_PASSWORD_BYTES {
         return Err(bad("saved password must be 1 byte to 1 MiB"));
     }
     let _lock = vault_lock()?;
-    let mut entries = if vault_exists() { load(master)? } else { Vec::new() };
+    let mut entries = if vault_exists() {
+        load(master)?
+    } else if creation_confirmed {
+        Vec::new()
+    } else {
+        return Err(bad(
+            "no password vault yet; confirm the master password to create it",
+        ));
+    };
     let replaced = entries.iter().any(|(n, _)| n == name);
     entries.retain(|(n, _)| n != name);
     entries.push((name.to_string(), password.to_string()));
@@ -804,7 +856,13 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
                     "Password to save for {name:?}: "
                 ))?,
             };
-            if vault_add(&master, name, &saved)? {
+            // An environment master is the caller's own
+            // confirmed value; a typed master counts as
+            // confirmed only when the prompt above ran.
+            // Either way the locked add re-judges whether
+            // this is a creation.
+            let creation_confirmed = master_from_env || creating;
+            if vault_add_confirmed(&master, name, &saved, creation_confirmed)? {
                 println!("replaced saved password {name:?}");
             } else {
                 println!("saved password {name:?}");
@@ -1069,6 +1127,48 @@ mod tests {
             std::env::set_var("RUSTAR_VAULT", &vault);
             assert_eq!(fs::read(&vault).unwrap(), before);
         }
+        // A symlinked ancestor above a real subfolder
+        // refuses too: the vault and its parent are
+        // regular, but the path reaches them through a
+        // link, and the target stays byte-identical.
+        #[cfg(unix)]
+        {
+            let sub = dir.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let nested = sub.join("passwords.vault");
+            fs::copy(&vault, &nested).unwrap();
+            let link = dir.join("ancestor-link");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            let through = link.join("sub").join("passwords.vault");
+            let before = fs::read(&nested).unwrap();
+            std::env::set_var("RUSTAR_VAULT", &through);
+            assert!(vault_list("master").is_err());
+            assert!(vault_add("master", "linked", "pw").is_err());
+            assert_eq!(fs::read(&nested).unwrap(), before);
+            std::env::set_var("RUSTAR_VAULT", &vault);
+        }
+        // A world-readable vault is restricted by a plain
+        // read, not only by the next update.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&vault, fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert!(!vault_list("master").unwrap().is_empty());
+            let mode = fs::metadata(&vault).unwrap().permissions().mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Creation without a confirmed master refuses
+        // under the lock and leaves no vault; confirmed
+        // creation works, and an unconfirmed add to the
+        // now-existing vault is an ordinary add.
+        let _ = fs::remove_file(&vault);
+        assert!(vault_add_confirmed("master", "work", "saved", false).is_err());
+        assert!(!vault.exists());
+        vault_add_confirmed("master", "work", "saved", true).unwrap();
+        vault_add_confirmed("master", "home", "saved", false).unwrap();
+        assert_eq!(vault_list("master").unwrap(), ["home", "work"]);
         std::env::remove_var("RUSTAR_VAULT");
         let _ = fs::remove_dir_all(&dir);
     }

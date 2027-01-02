@@ -1333,7 +1333,7 @@ impl Archive {
         // already-cached derivation costs no work, so it
         // charges neither budget again.
         if !crate::rar5_kdf_cached(password, salt, kdf) {
-            let work = 1u64 << kdf;
+            let work = crate::rar5_kdf_work(kdf);
             self.kdf_work = self
                 .kdf_work
                 .checked_add(work)

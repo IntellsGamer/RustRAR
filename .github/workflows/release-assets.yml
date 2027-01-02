@@ -439,6 +439,47 @@ jobs:
                       sys.exit(f"{label} version {key} is "
                                f"{strings.get(key)!r}, want {value!r}")
 
+          def check_no_overlay(data, label):
+              # A portable binary must be exactly the PE its
+              # headers describe: appended bytes are an
+              # unbound payload riding a checked identity.
+              # The certificate table, when present, is the
+              # one accounted trailer; zero alignment padding
+              # under one file-alignment unit is inert. The
+              # Setup asset is exempt: its payload is the
+              # installer data, bound by the build run's
+              # installed-payload comparison instead.
+              def fail(why):
+                  sys.exit(f"{label}: {why}")
+              pe_off = struct.unpack_from("<I", data, 60)[0]
+              sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+              opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt)[0]
+              dirs = opt + (96 if magic == 0x10B else 112)
+              size_of_headers = struct.unpack_from("<I", data, opt + 60)[0]
+              accounted = size_of_headers
+              for i in range(sections):
+                  at = opt + opt_size + i * 40
+                  raw_size, raw_ptr = struct.unpack_from("<II", data, at + 16)
+                  if raw_size:
+                      accounted = max(accounted, raw_ptr + raw_size)
+              if accounted > len(data):
+                  fail("sections run past the end of the file")
+              cert_off, cert_size = (0, 0)
+              if dirs + 40 <= opt + opt_size:
+                  cert_off, cert_size = struct.unpack_from(
+                      "<II", data, dirs + 32)
+              if cert_size:
+                  if cert_off < accounted or cert_off + cert_size != len(data):
+                      fail("certificate table does not close the file")
+                  if any(data[accounted:cert_off]):
+                      fail("unaccounted bytes before the certificate table")
+              else:
+                  tail = data[accounted:]
+                  if len(tail) >= 512 or any(tail):
+                      fail("unaccounted appended bytes past the PE image")
+
           def check_eocd(path):
               data = open(path, "rb").read()
               if len(data) < 22:
@@ -478,16 +519,33 @@ jobs:
               # executable: each carries its own architecture
               # (the 32-bit shell extension is the one x86
               # file in the set) and its own version
-              # resource bound to this version.
-              check_pe(z.read("rustrar.exe"), "portable rustrar.exe",
+              # resource bound to this version, and none
+              # carries appended bytes past its PE image.
+              portable_files = {name: z.read(name) for name in expected}
+              main_exe = portable_files["rustrar.exe"]
+              sfx_exe = portable_files["rustrar-sfx.exe"]
+              check_pe(main_exe, "portable rustrar.exe",
                        0x8664, "rustrar.exe", "RustRAR archive manager")
-              check_pe(z.read("rustrar-sfx.exe"), "portable rustrar-sfx.exe",
-                       0x8664)
-              check_pe(z.read("RustRARExt.dll"), "portable RustRARExt.dll",
+              # The SFX stub shares the main executable's
+              # version resource, so its identity is that
+              # resource plus its shape: the dedicated stub
+              # is a fraction of the full executable, never
+              # a copy of it under the stub's name.
+              check_pe(sfx_exe, "portable rustrar-sfx.exe",
+                       0x8664, "rustrar.exe", "RustRAR archive manager")
+              if sfx_exe == main_exe or len(sfx_exe) * 2 >= len(main_exe):
+                  sys.exit("portable rustrar-sfx.exe is not the "
+                           "dedicated SFX stub")
+              check_pe(portable_files["RustRARExt.dll"],
+                       "portable RustRARExt.dll",
                        0x8664, "RustRARExt.dll", "RustRAR Explorer extension")
-              check_pe(z.read("RustRARExt32.dll"),
+              check_pe(portable_files["RustRARExt32.dll"],
                        "portable RustRARExt32.dll", 0x014C,
                        "RustRARExt.dll", "RustRAR Explorer extension")
+              for name in ("rustrar.exe", "rustrar-sfx.exe",
+                           "RustRARExt.dll", "RustRARExt32.dll"):
+                  check_no_overlay(portable_files[name],
+                                   f"portable {name}")
           with zipfile.ZipFile(os.environ["SOURCE"]) as z:
               names = z.namelist()
               for needed in ("Cargo.toml", "README.md", "LICENSE", "src/main.rs"):
@@ -513,6 +571,19 @@ jobs:
               readme = z.read("README.md").decode("utf-8", "replace")
               if f"Version {ver}." not in readme.splitlines():
                   sys.exit("source README is not this version")
+              # The portable set's non-binary files are the
+              # tagged source's own bytes, not lookalikes
+              # packaged beside the checked binaries.
+              for portable_name, source_name in (
+                      ("README.md", "README.md"),
+                      ("LICENSE", "LICENSE"),
+                      ("rarnew.dat", "assets/rarnew.dat"),
+                      ("zipnew.dat", "assets/zipnew.dat")):
+                  if source_name not in names:
+                      sys.exit(f"source archive is missing {source_name}")
+                  if z.read(source_name) != portable_files[portable_name]:
+                      sys.exit(f"portable {portable_name} differs from "
+                               f"source {source_name}")
           setup = open(os.environ["SETUP"], "rb").read()
           check_pe(setup, "setup asset", 0x014C, "RustRAR-Setup.exe",
                    "RustRAR Setup")
@@ -626,6 +697,22 @@ jobs:
           # bytes: anything else in the hand-off, or a
           # substituted file, refuses here.
           ls -R staged
+          # Exactly the three expected names as regular
+          # files: a link, a directory, or a fourth entry
+          # of any kind in the hand-off refuses, even when
+          # the three digests below would match.
+          entries=$(find staged -mindepth 1 | wc -l)
+          if [ "$entries" -ne 3 ]; then
+            echo "want exactly three staged entries, got $entries" >&2
+            exit 1
+          fi
+          for asset in "RustRAR-$ver-Setup.exe" \
+              "RustRAR-$ver-Portable.zip" "RustRAR-$ver-Source.zip"; do
+            if [ ! -f "staged/$asset" ] || [ -L "staged/$asset" ]; then
+              echo "staged $asset is not a regular file" >&2
+              exit 1
+            fi
+          done
           count=$(find staged -type f | wc -l)
           if [ "$count" -ne 3 ]; then
             echo "want exactly three staged assets, got $count" >&2
@@ -704,4 +791,42 @@ jobs:
             echo "all assets already published with identical digests"
           else
             gh release upload "$TAG" "${upload[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
+          # Re-proven after the upload: the release now
+          # carries each asset exactly once with the
+          # checked digest, and the tag still names the
+          # prepared commit. Anything else fails loudly
+          # instead of reporting a publish that did not
+          # land as checked.
+          for asset in "RustRAR-$ver-Setup.exe" \
+              "RustRAR-$ver-Portable.zip" "RustRAR-$ver-Source.zip"; do
+            published=$(gh release view "$TAG" \
+              --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq ".assets[] | select(.name == \"$asset\") | .name + \" \" + (.digest // \"\")")
+            if [ "$(printf '%s' "$published" | grep -c .)" -ne 1 ]; then
+              echo "release does not carry exactly one $asset after upload" >&2
+              exit 1
+            fi
+            local_digest="sha256:$(sha256sum "staged/$asset" | cut -d' ' -f1)"
+            if [ "${published##* }" != "$local_digest" ]; then
+              echo "published $asset digest differs from the checked bytes" >&2
+              exit 1
+            fi
+          done
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
+            --jq '.object.sha + " " + .object.type') || {
+            echo "tag $TAG does not exist after upload" >&2; exit 1; }
+          tag_sha="${ref%% *}"
+          tag_type="${ref##* }"
+          peels=0
+          while [ "$tag_type" = "tag" ] && [ "$peels" -lt 8 ]; do
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" \
+              --jq '.object.sha + " " + .object.type')
+            tag_sha="${ref%% *}"
+            tag_type="${ref##* }"
+            peels=$((peels + 1))
+          done
+          if [ "$tag_type" != "commit" ] || [ "$tag_sha" != "$SHA" ]; then
+            echo "tag $TAG moved to $tag_sha during upload" >&2
+            exit 1
           fi

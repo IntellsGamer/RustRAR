@@ -12791,32 +12791,36 @@ fn passwords_dialog(app: *mut App) {
                 "",
             )
         };
-        let mut spec = DlgSpec::new("Password manager", 360, 250);
+        let mut spec = DlgSpec::new("Password manager", 360, 286);
         spec.controls = vec![
             label(ALWAYS, 8, 8, 90, "Master password:"),
             pw_edit(101, 100, 6, 160),
             button(102, ALWAYS, 266, 5, 60, "Unlock"),
-            label(ALWAYS, 8, 26, 324, "Saved passwords (names only):"),
-            ctl(103, ALWAYS, CtlKind::ListBox { multi: false }, 8, 38, 324, 70, ""),
-            button(104, ALWAYS, 8, 112, 70, "Use"),
-            button(105, ALWAYS, 82, 112, 70, "Delete"),
-            label(ALWAYS, 8, 136, 90, "New name:"),
-            edit(106, ALWAYS, 100, 134, 160),
-            label(ALWAYS, 8, 154, 90, "Password:"),
-            pw_edit(107, 100, 152, 160),
-            button(108, ALWAYS, 266, 143, 66, "Save"),
-            label(ALWAYS, 8, 176, 90, "New master:"),
-            pw_edit(109, 100, 174, 160),
-            button(110, ALWAYS, 266, 173, 86, "Change master"),
+            label(ALWAYS, 8, 26, 90, "Confirm master:"),
+            pw_edit(111, 100, 24, 160),
+            label(ALWAYS, 8, 44, 324, "Saved passwords (names only):"),
+            ctl(103, ALWAYS, CtlKind::ListBox { multi: false }, 8, 56, 324, 70, ""),
+            button(104, ALWAYS, 8, 130, 70, "Use"),
+            button(105, ALWAYS, 82, 130, 70, "Delete"),
+            label(ALWAYS, 8, 154, 90, "New name:"),
+            edit(106, ALWAYS, 100, 152, 160),
+            label(ALWAYS, 8, 172, 90, "Password:"),
+            pw_edit(107, 100, 170, 160),
+            button(108, ALWAYS, 266, 161, 66, "Save"),
+            label(ALWAYS, 8, 194, 90, "New master:"),
+            pw_edit(109, 100, 192, 160),
+            label(ALWAYS, 8, 212, 90, "Confirm new:"),
+            pw_edit(112, 100, 210, 160),
+            button(110, ALWAYS, 266, 201, 86, "Change master"),
             label(
                 ALWAYS,
                 8,
-                198,
+                234,
                 324,
                 if crate::vault_exists() {
                     "Unlock with the master password. Use sets the saved password for this archive."
                 } else {
-                    "No vault yet: enter a master password, a name and a password, then Save to create it."
+                    "No vault yet: enter and confirm a master password, a name and a password, then Save to create it."
                 },
             ),
         ];
@@ -12873,9 +12877,27 @@ fn passwords_dialog(app: *mut App) {
                 }
                 108 => {
                     let name = ctx.get(106);
-                    match crate::vault_add(&master, name.trim(), &ctx.get(107)) {
+                    // Creating the vault sets its master, so
+                    // creation needs the confirmation to
+                    // match; the locked add re-judges
+                    // creation under the update lock.
+                    let creation_confirmed = !master.is_empty()
+                        && master == ctx.get(111);
+                    if !crate::vault_exists() && !creation_confirmed {
+                        err_box(
+                            owner,
+                            "Master passwords do not match; vault not created.",
+                        );
+                    } else {
+                        match crate::vault_add_confirmed(
+                            &master,
+                            name.trim(),
+                            &ctx.get(107),
+                            creation_confirmed,
+                        ) {
                         Ok(replaced) => {
                             ctx.set(107, "");
+                            ctx.set(111, "");
                             let list = crate::vault_list(&master).unwrap_or_default();
                             ctx.list_items(103, &list);
                             *names_cb.borrow_mut() = list;
@@ -12888,17 +12910,28 @@ fn passwords_dialog(app: *mut App) {
                                 },
                             );
                         }
-                        Err(e) => err_box(owner, &format!("{e}")),
+                            Err(e) => err_box(owner, &format!("{e}")),
+                        }
                     }
                 }
-                110 => match crate::vault_change_master(&master, &ctx.get(109)) {
-                    Ok(()) => {
-                        ctx.set(101, &ctx.get(109));
-                        ctx.set(109, "");
-                        info_box(owner, "Master password changed.");
+                110 => {
+                    if ctx.get(109).is_empty() || ctx.get(109) != ctx.get(112) {
+                        err_box(
+                            owner,
+                            "New master passwords do not match; master password not changed.",
+                        );
+                    } else {
+                        match crate::vault_change_master(&master, &ctx.get(109)) {
+                            Ok(()) => {
+                                ctx.set(101, &ctx.get(109));
+                                ctx.set(109, "");
+                                ctx.set(112, "");
+                                info_box(owner, "Master password changed.");
+                            }
+                            Err(e) => err_box(owner, &format!("{e}")),
+                        }
                     }
-                    Err(e) => err_box(owner, &format!("{e}")),
-                },
+                }
                 _ => {}
             }
             DlgAction::Stay

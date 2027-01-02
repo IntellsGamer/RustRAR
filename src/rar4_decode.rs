@@ -418,6 +418,22 @@ fn parse_ext_time(d: &[u8], ftime_dos: u32) -> io::Result<(Option<u32>, usize)> 
 /// Verified against original-created enc/henc fixtures
 /// (all 208 henc blocks decrypt, file
 /// plaintext identical across both fixtures).
+/// Operation-budget units one RAR4 derivation charges.
+/// The 262144 rounds each feed the whole UTF-16LE
+/// password plus salt and counter into SHA-1, so the
+/// work grows with password length: a short password
+/// charges the base unit (the shared cap then allows
+/// 16384 fresh-salt derivations, as a large archive
+/// with encrypted headers derives once per header),
+/// and each further 64-byte block fed per round
+/// charges the base again. Charging the base alone
+/// would let a long password multiply the hashing a
+/// flood archive can demand by its length.
+pub(crate) fn rar4_kdf_work(password: &str) -> u64 {
+    let fed = password.encode_utf16().count() as u64 * 2 + 8 + 3;
+    (1u64 << 12) * fed.div_ceil(64).max(1)
+}
+
 pub(crate) fn rar4_keys(password: &str, salt: &[u8; 8]) -> ([u8; 16], [u8; 16]) {
     use sha1::{Digest, Sha1};
     let mut raw: Vec<u8> = Vec::with_capacity(password.len() * 2 + 8);
@@ -3627,24 +3643,21 @@ impl Archive {
             return Ok((*key, *iv));
         }
         let password = self.password.as_deref().ok_or_else(password_required)?;
-        // Aggregate budget, per archive and per operation:
-        // one derivation is 262144 SHA-1 rounds, charged as
-        // 4096 operation units, so the shared cap allows
-        // 16384 fresh-salt derivations (a large archive
-        // with encrypted headers derives once per header)
-        // and refuses a flood past that instead of hashing
-        // without bound. Reopening the archive, parallel
-        // workers and retries charge the same operation
-        // total and cannot restart the count.
-        const WORK_PER_DERIVATION: u64 = 1 << 12;
+        // Aggregate budget, per archive and per operation
+        // (see `rar4_kdf_work` for the charge): a flood
+        // past the cap refuses instead of hashing without
+        // bound. Reopening the archive, parallel workers
+        // and retries charge the same operation total and
+        // cannot restart the count.
+        let work = rar4_kdf_work(password);
         self.kdf_work = self
             .kdf_work
-            .checked_add(WORK_PER_DERIVATION)
+            .checked_add(work)
             .filter(|total| *total <= crate::KDF_OPERATION_LIMIT)
             .ok_or_else(|| {
                 corrupt("encryption key derivation work limit exceeded")
             })?;
-        if !crate::charge_kdf_operation(WORK_PER_DERIVATION) {
+        if !crate::charge_kdf_operation(work) {
             return Err(corrupt(
                 "encryption key derivation work limit exceeded",
             ));

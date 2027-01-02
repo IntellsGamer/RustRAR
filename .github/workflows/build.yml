@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.0
       - name: Install independent readers
         run: |
           sudo apt-get update -q
@@ -80,7 +80,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.0
       # Cargo.toml is the single version source: shell/Cargo.toml,
       # Cargo.lock (both workspace packages), the README badge,
       # download links and closing version line, the installer
@@ -310,7 +310,9 @@ jobs:
         run: choco install nsis -y --no-progress
       - name: Build installer
         shell: pwsh
-        run: '& "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$env:VERSION" installer.nsi'
+        run: |
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /VERSION
+          & "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$env:VERSION" installer.nsi
       # Sparse MSIX for the Windows 11 first-level context menu:
       # pack unsigned on every build so manifest/packaging
       # breakage is caught early. Signing needs a certificate
@@ -441,6 +443,25 @@ jobs:
           foreach ($f in 'rustrar.exe', 'rustrar-sfx.exe', 'RustRARExt.dll', 'Uninstall.exe') {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "installed $f missing in $dir" }
           }
+          # Payload binding: the bytes Setup installed must
+          # be the bytes packaged as Portable in this same
+          # run, file for file, with nothing extra riding
+          # along. A Setup whose payload was swapped after
+          # the portable checks fails here, and the release
+          # flow only publishes artifacts from a successful
+          # run of this workflow.
+          $payload = 'rustrar.exe', 'rustrar-sfx.exe', 'RustRARExt.dll', 'RustRARExt32.dll', 'README.md', 'LICENSE', 'rarnew.dat', 'zipnew.dat'
+          foreach ($f in $payload) {
+            $installed = (Get-FileHash (Join-Path $dir $f) -Algorithm SHA256).Hash
+            $packaged = (Get-FileHash (Join-Path 'portable' $f) -Algorithm SHA256).Hash
+            if ($installed -ne $packaged) { throw "installed $f differs from the portable payload" }
+          }
+          $installedNames = @(Get-ChildItem $dir -File | ForEach-Object Name | Sort-Object)
+          $expectedNames = @(($payload + 'Uninstall.exe') | Sort-Object)
+          if (($installedNames -join ',') -ne ($expectedNames -join ',')) {
+            throw "installed file set differs: $($installedNames -join ',')"
+          }
+          if (Get-ChildItem $dir -Directory) { throw 'installed payload carries a subdirectory' }
           # Registration shape: one CLSID handler, no shell verbs.
           $clsid = '{B7E1C4A2-5D3F-4A9B-8E6C-1F2D3A4B5C6D}'
           foreach ($base in '*', 'Folder', 'lnkfile') {
