@@ -2337,7 +2337,7 @@ fn secret_text_carries_secret(text: &str, strict_switches: bool) -> bool {
 /// values are the same assignment in other spellings.
 /// A boolean or empty value is a flag, not a credential.
 fn xml_carries_secret(text: &str) -> bool {
-    let secret_value = |value: &str| {
+    let secret_value = |value: &str, key: &str| {
         let value = value
             .trim()
             .strip_prefix("<![CDATA[")
@@ -2345,12 +2345,20 @@ fn xml_carries_secret(text: &str) -> bool {
             .unwrap_or(value.trim())
             .trim()
             .trim_matches(['"', '\'']);
+        // A boolean is a flag only under a flag-shaped
+        // name; under the credential's own name it is
+        // the credential.
+        let normalized = normalized_secret_key(key);
+        let flag_key = ["has_", "is_", "use_", "enable_", "require_"]
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix));
         !value.is_empty()
-            && !matches!(
-                value.to_ascii_lowercase().as_str(),
-                "true" | "false" | "1" | "0" | "yes" | "no" | "on"
-                    | "off" | "none" | "null" | "default"
-            )
+            && !(flag_key
+                && matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "true" | "false" | "1" | "0" | "yes" | "no"
+                        | "on" | "off" | "none" | "null" | "default"
+                ))
     };
     let mut rest = text;
     while let Some(open) = rest.find('<') {
@@ -2423,15 +2431,15 @@ fn xml_carries_secret(text: &str) -> bool {
             tail.split('<').next().unwrap_or("")
         };
         if secret_bearing_key(name)
-            && (secret_value(element_text)
+            && (secret_value(element_text, name)
                 || attrs
                     .iter()
-                    .any(|(_, value)| secret_value(value)))
+                    .any(|(_, value)| secret_value(value, name)))
         {
             return true;
         }
         if attrs.iter().any(|(attr, value)| {
-            secret_bearing_key(attr) && secret_value(value)
+            secret_bearing_key(attr) && secret_value(value, attr)
         }) {
             return true;
         }
@@ -2442,12 +2450,12 @@ fn xml_carries_secret(text: &str) -> bool {
             secret_bearing_key(value.trim())
         });
         if names_secret
-            && (secret_value(element_text)
+            && (secret_value(element_text, name)
                 || attrs.iter().any(|(attr, value)| {
                     matches!(
                         normalized_secret_key(attr).as_str(),
                         "value" | "content" | "text" | "data"
-                    ) && secret_value(value)
+                    ) && secret_value(value, attr)
                 }))
         {
             return true;
@@ -2549,8 +2557,26 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
     // A PEM private-key block is a credential with no
     // assignment around it, and well-known token prefixes
     // are credentials wherever they sit in the text.
-    if lower.contains("-----begin ") && lower.contains("private key-----") {
+    if lower.contains("-----begin ")
+        && (lower.contains("private key-----")
+            || lower.contains("private key block-----")
+            || lower.contains("pgp private key"))
+    {
         return true;
+    }
+    // An age secret key is a credential with no
+    // assignment around it; the public age1 form is not.
+    for (at, _) in lower.match_indices("age-secret-key-1") {
+        let rest = &lower[at + 16..];
+        if rest
+            .chars()
+            .take(20)
+            .filter(|c| c.is_ascii_alphanumeric())
+            .count()
+            >= 20
+        {
+            return true;
+        }
     }
     for prefix in [
         "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
@@ -2591,16 +2617,26 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
             return true;
         }
     }
-    for (at, _) in text.match_indices("eyJ") {
+    // A JWT header is base64url JSON, so it starts with
+    // the ey prefix of a brace in either key order, not
+    // only the eyJ spelling of one order. Three
+    // base64url segments of credential length are the
+    // token, whatever the header order.
+    for (at, _) in text.match_indices("ey") {
+        let boundary = at == 0
+            || !text.as_bytes()[at - 1].is_ascii_alphanumeric();
+        if !boundary {
+            continue;
+        }
         let mut parts = text[at..].splitn(3, '.');
-        let shaped = parts.next().is_some_and(|p| p.len() >= 10)
-            && parts.next().is_some_and(|p| {
-                p.len() >= 10
-                    && p.chars().all(|c| {
-                        c.is_ascii_alphanumeric()
-                            || matches!(c, '-' | '_')
-                    })
-            })
+        let segment = |p: &str| {
+            p.len() >= 8
+                && p.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+                })
+        };
+        let shaped = parts.next().is_some_and(segment)
+            && parts.next().is_some_and(segment)
             && parts.next().is_some_and(|p| {
                 p.chars()
                     .take_while(|c| {
@@ -2608,7 +2644,7 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
                             || matches!(c, '-' | '_')
                     })
                     .count()
-                    >= 10
+                    >= 8
             });
         if shaped {
             return true;
@@ -2775,18 +2811,57 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
         // APIKey) names the same credential as its
         // snake_case spelling.
         let key = &text[start..i];
-        if !secret_bearing_key(key) {
-            continue;
+        // A spaced key (`api key`, `access token`,
+        // `pass word`) names the same credential as its
+        // joined spelling: judge the pair when the first
+        // word alone does not.
+        let mut key_end = i;
+        {
+            // Even a secret-bearing first word (`pass`)
+            // may be half of a spaced key (`pass word`):
+            // the pair is judged first, the single word
+            // only when no pair forms.
+            let mut k = i;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            let word_start = k;
+            while k < bytes.len()
+                && (bytes[k].is_ascii_alphanumeric()
+                    || matches!(bytes[k], b'_' | b'-'))
+            {
+                k += 1;
+            }
+            let joined = format!(
+                "{}_{}",
+                normalized_secret_key(key),
+                normalized_secret_key(&text[word_start..k])
+            );
+            let fused = format!(
+                "{}{}",
+                normalized_secret_key(key),
+                normalized_secret_key(&text[word_start..k])
+            );
+            if k != word_start
+                && (secret_bearing_key(&joined)
+                    || secret_bearing_key(&fused))
+            {
+                key_end = k;
+            } else if !secret_bearing_key(key) {
+                continue;
+            }
         }
         let long_option = start >= 2 && &text[start - 2..start] == "--";
-        let mut j = i;
+        let mut j = key_end;
         // A quoted or bracketed key (`"accessToken": value`,
         // `[token]=value`, `token[]=value`) closes before
-        // the separator.
+        // the separator. A newline before the separator
+        // is the same assignment wrapped.
         while j < bytes.len()
             && matches!(
                 bytes[j],
-                b' ' | b'\t' | b'"' | b'\'' | b']' | b'}' | b'['
+                b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b']'
+                    | b'}' | b'['
             )
         {
             j += 1;
@@ -2804,8 +2879,14 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
         if !assigned {
             continue;
         }
+        // The value may sit on the next line (`password
+        // =\nvalue`, a YAML block): wrapping the
+        // assignment does not unassign it.
         while j < bytes.len()
-            && matches!(bytes[j], b' ' | b'\t' | b'"' | b'\'')
+            && matches!(
+                bytes[j],
+                b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\''
+            )
         {
             j += 1;
         }
@@ -2820,12 +2901,31 @@ fn secret_form_carries_secret(text: &str, strict_switches: bool) -> bool {
             j += 1;
         }
         let value = &lower[value_start..j];
+        // A boolean value is a flag only under a
+        // flag-shaped key (`has_password = true`): under
+        // the credential's own name it is the credential,
+        // however short.
+        let normalized = normalized_secret_key(key);
+        let flag_key = normalized
+            .split('_')
+            .any(|segment| {
+                matches!(
+                    segment,
+                    "has" | "is" | "use" | "uses" | "reuse" | "enable"
+                        | "require" | "allow" | "show" | "keep"
+                        | "remember"
+                )
+            })
+            || ["_enabled", "_required", "_flag"]
+                .iter()
+                .any(|suffix| normalized.ends_with(suffix));
         if !value.is_empty()
-            && !matches!(
-                value,
-                "true" | "false" | "1" | "0" | "yes" | "no" | "on"
-                    | "off" | "none" | "null" | "default"
-            )
+            && !(flag_key
+                && matches!(
+                    value,
+                    "true" | "false" | "1" | "0" | "yes" | "no"
+                        | "on" | "off" | "none" | "null" | "default"
+                ))
         {
             return true;
         }
@@ -4360,6 +4460,34 @@ fn elevation_credential_refusal(
     if switch_list_carries_secret(&ini.switches) {
         return Some(
             "a password switch from the ini defaults cannot be carried into an elevated relaunch without exposing it or a verifier for it in the elevated command line; re-run elevated"
+                .to_string(),
+        );
+    }
+    // A comment, icon, or image switch names a file the
+    // elevated copy reads by reference: a swap while the
+    // prompt is up would run contents the prompt never
+    // saw, and no snapshot proof travels for these
+    // files. Refuse the relaunch instead.
+    let file_switch = switches.iter().any(|switch| {
+        switch.starts_with("-z")
+            || switch.starts_with("-iicon")
+            || switch.starts_with("-iimg")
+            || switch.starts_with("--sfx-icon=")
+    });
+    let file_ambient = carried.ambient.iter().any(|(key, value)| {
+        !value.is_empty()
+            && matches!(
+                key.as_str(),
+                "RUSTAR_COMMENT_FILE"
+                    | "RUSTAR_COMMENT_STDIN"
+                    | "RUSTAR_SFX_ICON"
+                    | "RUSTAR_IICON"
+                    | "RUSTAR_IIMG"
+            )
+    });
+    if file_switch || file_ambient {
+        return Some(
+            "a comment, icon, or image file switch cannot be carried into an elevated relaunch without the file changing under the prompt; re-run elevated"
                 .to_string(),
         );
     }
@@ -7029,6 +7157,21 @@ pub fn set_password(pw: Option<String>) {
         }
         *store = pw;
     }
+}
+
+/// Bare -p/-hp with a password already held (the
+/// environment carrier above all): keep that password
+/// and its provenance. Re-setting the same value would
+/// clear the environment-supplied mark, and an elevated
+/// relaunch would then carry the bare switch without
+/// the password it names. Only a missing password
+/// prompts.
+fn ensure_prompted_password() -> io::Result<()> {
+    if password().is_some() {
+        return Ok(());
+    }
+    set_password(Some(prompt_password()?));
+    Ok(())
 }
 
 /// Bare -p/-hp: prompt on stderr, read one line from stdin.
@@ -10054,6 +10197,17 @@ fn win32_alias_spelling(path: &Path) -> bool {
 /// before the alias comparison, which cannot see a
 /// device name or a stream spelling of a live file.
 pub fn check_settings_export_target(path: &Path) -> io::Result<()> {
+    check_export_target(path, false)
+}
+
+/// The create-ini form: the ini names themselves are
+/// the intended target there, every other live file
+/// still refuses.
+pub fn check_ini_export_target(path: &Path) -> io::Result<()> {
+    check_export_target(path, true)
+}
+
+fn check_export_target(path: &Path, allow_ini: bool) -> io::Result<()> {
     if win32_alias_spelling(path) {
         return Err(bad(
             "export target is a reserved or alias name on Windows; choose a different file",
@@ -10064,11 +10218,45 @@ pub fn check_settings_export_target(path: &Path) -> io::Result<()> {
         config_dir().join("win32-extra.txt"),
         config_dir().join("gui-extra.txt"),
         config_dir().join("favorites.txt"),
+        // The vault, the profile order, the histories,
+        // the log, and the ini defaults are live files
+        // the same way: an export over any of them
+        // destroys state no export can restore, the
+        // vault above all.
+        vault_path(),
+        profile_order_path(),
+        config_dir().join("history.txt"),
+        config_dir().join("address-history.txt"),
+        config_dir().join("rustrar.log"),
+        config_dir().join("rar.ini"),
+        config_dir().join("rustrar.ini"),
+        config_dir().join("RustRAR.ini"),
     ];
-    if live.iter().any(|file| paths_alias(path, file)) {
+    let ini_names = [
+        config_dir().join("rar.ini"),
+        config_dir().join("rustrar.ini"),
+        config_dir().join("RustRAR.ini"),
+    ];
+    if live.iter().any(|file| {
+        paths_alias(path, file)
+            && !(allow_ini
+                && ini_names.iter().any(|ini| paths_alias(file, ini)))
+    }) {
         return Err(bad(
             "export target is a live settings file; choose a different file",
         ));
+    }
+    // A target inside the profiles folder overwrites a
+    // profile (or plants one the next list reads), under
+    // whatever name it chooses there.
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty()
+            && paths_alias(parent, &profiles_dir())
+        {
+            return Err(bad(
+                "export target is inside the profiles folder; choose a different file",
+            ));
+        }
     }
     Ok(())
 }
@@ -10171,6 +10359,16 @@ fn save_settings_to_inner(s: &Settings, path: &Path, bundle: Option<&str>) -> io
     if text.len() > 16 * 1024 * 1024 {
         return Err(bad(
             "settings file is too large to save (>16 MiB); refusing to write a file no reader will load",
+        ));
+    }
+    // The merged text is what persists, whichever path
+    // built it (a profile apply, a dialog flush, a config
+    // set): a secret in a field such as the scan command,
+    // or in a preserved line, refuses here instead of
+    // being written by the one path that forgot to judge.
+    if config_text_carries_secret_or_held(&text) {
+        return Err(bad(
+            "the settings carry a secret (a password or credential); remove it before saving",
         ));
     }
     // The preserved lines came from the file as read
@@ -11665,6 +11863,11 @@ fn run(raw_args: &[String]) -> io::Result<()> {
     // so a switch list naming saved passwords over and
     // over is budgeted instead of deriving per naming.
     let mut saved_password_lookups = 0usize;
+    // Header encryption asked for anywhere in the switch
+    // list is sticky: a later password switch (-p, -pm)
+    // changes which password, never silently downgrades
+    // -hp to data-only encryption.
+    let mut hp_requested = false;
     while let Some(a) = it.next() {
         if (a == "--" || a == "-") && !switches_done {
             // '-' / '--' stop switch scanning: everything after is literal,
@@ -11700,8 +11903,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         }
         if a == "-p" {
             // Bare -p prompts / reads stdin, never consumes archive.
-            env::set_var("RUSTAR_HP", "0");
-            set_password(Some(prompt_password()?));
+            if !hp_requested {
+                env::set_var("RUSTAR_HP", "0");
+            }
+            ensure_prompted_password()?;
         } else if a == "-f" {
             // -f is freshen (existing files only, archive copy must
             // be newer), not force: it was aliased to --force, so
@@ -11876,9 +12081,10 @@ fn run(raw_args: &[String]) -> io::Result<()> {
         } else if let Some(pw) = a.strip_prefix("-hp") {
             // Bare -hp must NOT consume the next operand (the archive);
             // the password then comes from RUSTAR_PASSWORD.
+            hp_requested = true;
             env::set_var("RUSTAR_HP", "1");
             if pw.is_empty() {
-                set_password(Some(prompt_password()?));
+                ensure_prompted_password()?;
             } else {
                 set_password(Some(pw.to_string()));
             }
@@ -12307,13 +12513,17 @@ fn run(raw_args: &[String]) -> io::Result<()> {
             }
             let master = master_from_env_or_stdin()?;
             let saved = vault_get(&master, name)?;
-            env::set_var("RUSTAR_HP", "0");
+            if !hp_requested {
+                env::set_var("RUSTAR_HP", "0");
+            }
             set_password(Some(saved));
         } else if let Some(pw) = a.strip_prefix("-p") {
             if pw.is_empty() {
                 return Err(bad("-p needs a password, e.g. -p<password>"));
             }
-            env::set_var("RUSTAR_HP", "0");
+            if !hp_requested {
+                env::set_var("RUSTAR_HP", "0");
+            }
             set_password(Some(pw.to_string()));
         } else if a.len() == 2 && a.starts_with('-') && a[1..].chars().all(|c| c.is_ascii_digit()) {
             env::set_var("RUSTAR_LEVEL", &a[1..]);
@@ -16927,7 +17137,17 @@ fn sevenz_pad_name(i: usize, suffix: &str) -> String {
     format!(".rustrar-hp-pad-{i:04}-{}-{suffix}", "a".repeat(SEVENZ_PAD_RUN))
 }
 
-fn is_sevenz_pad(name: &str) -> bool {
+fn is_sevenz_pad_entry(name: &str, size: u64, is_dir: bool) -> bool {
+    // A real file that happens to carry a pad-shaped
+    // name is an entry like any other: only the empty
+    // file shape the old writer appended is padding.
+    if size != 0 || is_dir {
+        return false;
+    }
+    is_sevenz_pad_name(name)
+}
+
+fn is_sevenz_pad_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(".rustrar-hp-pad-") else { return false };
     let Some((num, rest)) = rest.split_once('-') else { return false };
     if num.len() != 4 || !num.chars().all(|c| c.is_ascii_digit()) {
@@ -17008,6 +17228,13 @@ fn legacy_extract(
             }
         };
         if entry.is_dir {
+            if entry.size != 0 || entry.packed.is_some_and(|p| p != 0) {
+                stats.fail(
+                    &entry.name,
+                    &bad("directory entry carries data; refusing to drop it"),
+                );
+                continue;
+            }
             if let Err(e) = create_dir_all_long(&target) {
                 stats.fail(&entry.name, &e);
                 continue;
@@ -17143,7 +17370,7 @@ fn list(path: &Path) -> io::Result<()> {
             };
             let mut count = 0;
             for entry in &files {
-                if is_sevenz_pad(entry.name()) {
+                if is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
                     continue;
                 }
                 println!("{:>12}  {}", entry.size(), sanitize_display(entry.name()));
@@ -18210,7 +18437,7 @@ pub fn extract(path: &Path, dest: PathBuf, keep_paths: bool) -> io::Result<()> {
             let dir_modes_ref = &mut dir_modes;
             let seen_ref = &mut seen_targets;
             let overall = reader.for_each_entries(|entry, r| {
-                if is_sevenz_pad(entry.name()) {
+                if is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
                     copy_cancel(r, &mut io::sink())?;
                     return Ok(true); // -hp padding: not extracted, not counted
                 }
@@ -22378,6 +22605,14 @@ fn create_zip_parallel(
 /// encryption key, MAC key, 2-byte password verifier.
 fn winzip_aes_derive(password: &str, salt: &[u8], key_len: usize) -> io::Result<Vec<u8>> {
     use sha1::{Digest, Sha1};
+    // Charged like every other derivation in the
+    // operation: a forged archive naming thousands of
+    // AES entries must not derive without bound.
+    if !charge_kdf_operation(1000) {
+        return Err(bad(
+            "key derivation budget for this operation is exhausted",
+        ));
+    }
     // The HMAC key pads are hashed once and the digest
     // states cloned per round: rebuilding an HMAC from
     // the password every round re-hashes a long password
@@ -22964,6 +23199,19 @@ fn create_7z(
             )))
         }
     }
+    // An empty file with a header-padding-shaped name
+    // would be hidden by every reader that recognises
+    // the old padding; refuse to create it under that
+    // name instead of losing it silently.
+    if entries.iter().any(|entry| {
+        is_sevenz_pad_name(
+            entry.name.rsplit('/').next().unwrap_or(&entry.name),
+        )
+    }) {
+        return Err(bad(
+            "a header-padding-shaped name is reserved in a 7z archive; rename it first",
+        ));
+    }
     // Reserve/replace the output without following a symlink; the
     // writer then truncates this regular placeholder file.
     drop(prepare_output_file(archive)?);
@@ -23303,7 +23551,7 @@ pub fn test(path: &Path) -> io::Result<()> {
             let mut sink = io::sink();
             reader
                 .for_each_entries(|entry, r| {
-                    if !entry.is_directory() && !is_sevenz_pad(entry.name()) { files += 1; }
+                    if !entry.is_directory() && !is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) { files += 1; }
                     copy_cancel(r, &mut sink)?;
                     Ok(true)
                 })
@@ -23704,7 +23952,7 @@ fn list_entry_infos_inner(
                 }
             };
             for (index, entry) in files.iter().enumerate() {
-                if is_sevenz_pad(entry.name()) {
+                if is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
                     continue; // -hp header padding, not a real entry
                 }
                 let filetime_unix = |raw: u64| {
@@ -23912,7 +24160,7 @@ pub fn list_entries(path: &Path) -> io::Result<Vec<String>> {
                 Err(_) => sevenz_archive_files(path)?,
             };
             for entry in &files {
-                if is_sevenz_pad(entry.name()) {
+                if is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
                     continue;
                 }
                 out.push(format!("{:>12}  {}", entry.size(), sanitize_display(entry.name())));
@@ -29669,7 +29917,7 @@ pub fn hash_archive(path: &Path) -> io::Result<()> {
                 .for_each_entries(|entry, r| {
                     let mut hasher = Sha256::new();
                     copy_cancel(r, &mut hasher)?;
-                    if !entry.is_directory() && !is_sevenz_pad(entry.name()) {
+                    if !entry.is_directory() && !is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory()) {
                         collected.push((entry.name().to_string(), hasher.finalize()));
                     }
                     Ok(true)
@@ -35720,17 +35968,12 @@ fn tar_trailing_len(path: &Path, file_len: u64) -> Option<u64> {
             }
             return Some(0);
         }
-        // Header checksum: byte sum with the checksum field
-        // counted as spaces.
-        let stored = std::str::from_utf8(&head[148..156])
-            .ok()
-            .and_then(|s| u64::from_str_radix(s.trim_matches([' ', '\0']), 8).ok());
-        let sum: u64 = head
-            .iter()
-            .enumerate()
-            .map(|(i, b)| if (148..156).contains(&i) { b' ' as u64 } else { *b as u64 })
-            .sum();
-        if stored != Some(sum) {
+        // Header checksum, signed or unsigned byte sum:
+        // a signed-checksum header is still a tar header,
+        // and judging only the unsigned form left the
+        // whole stream unmeasured, so appended data after
+        // such a tar dropped silently on a rewrite.
+        if !tar_header_checksum_ok(&head) {
             return None;
         }
         // Entry size: octal, or base-256 with the high bit
@@ -37660,6 +37903,33 @@ fn container_signature(rest: &[u8]) -> Option<&'static str> {
     if rest.starts_with(b"(This file must be converted with BinHex") {
         return Some("BinHex");
     }
+    // Data containers: a database or columnar file is
+    // content a rebuild would destroy, judged by the
+    // structure around the magic like the images above.
+    if rest.len() >= 100 && rest.starts_with(b"SQLite format 3\0") {
+        let page_size =
+            u16::from_be_bytes([rest[16], rest[17]]) as u32;
+        let page_size = if page_size == 1 { 65536 } else { page_size };
+        if page_size.is_power_of_two()
+            && (512..=65536).contains(&page_size)
+            && matches!(rest[18], 1 | 2)
+            && matches!(rest[19], 1 | 2)
+            && rest[21] == 64
+            && rest[22] == 32
+            && rest[23] == 32
+        {
+            return Some("SQLite database");
+        }
+    }
+    if rest.len() >= 12 && rest.starts_with(b"PAR1") {
+        return Some("Parquet file");
+    }
+    if rest.len() >= 16 && rest.starts_with(b"ORC") {
+        return Some("ORC file");
+    }
+    if rest.len() >= 16 && rest.starts_with(b"Obj\x01") {
+        return Some("Avro file");
+    }
     None
 }
 
@@ -37743,6 +38013,38 @@ fn disk_image_signature(path: &Path) -> Option<&'static str> {
             && head[16] > 0
         {
             return Some("FAT image");
+        }
+        // A master boot record: the signature plus a
+        // partition table whose entries are in their
+        // only legal form, at least one naming a real
+        // partition. Boot code alone is not the claim;
+        // the table is.
+        let mut partitions = 0;
+        let mut table_ok = true;
+        for entry in 0..4 {
+            let at = 446 + entry * 16;
+            let boot = head[at];
+            let kind = head[at + 4];
+            let lba = u32le(head, at + 8);
+            let sectors = u32le(head, at + 12);
+            if !matches!(boot, 0x00 | 0x80) {
+                table_ok = false;
+                break;
+            }
+            if kind == 0 {
+                if lba != 0 || sectors != 0 {
+                    table_ok = false;
+                    break;
+                }
+            } else if lba == 0 || sectors == 0 {
+                table_ok = false;
+                break;
+            } else {
+                partitions += 1;
+            }
+        }
+        if table_ok && partitions > 0 {
+            return Some("MBR disk image");
         }
     }
     // Filesystem superblocks at the start of the image.
@@ -38615,13 +38917,23 @@ fn validate_rename_namespace(
     zip: bool,
     display: &Path,
 ) -> io::Result<()> {
+    // Indexed lookups throughout: a namespace with a
+    // hundred thousand entries must not validate in
+    // quadratic time.
+    let mut present: std::collections::HashSet<&str> =
+        std::collections::HashSet::new();
+    for (name, _) in entries {
+        present.insert(name.trim_end_matches('/'));
+        // Every ancestor directory of an entry is a
+        // renameable source even without its own entry.
+        let mut rest = name.trim_end_matches('/');
+        while let Some(at) = rest.rfind('/') {
+            rest = &rest[..at];
+            present.insert(rest);
+        }
+    }
     for (old, _) in renames {
-        let old_prefix = format!("{old}/");
-        let found = entries.iter().any(|(name, _)| {
-            name.trim_end_matches('/') == old
-                || name.starts_with(&old_prefix)
-        });
-        if !found {
+        if !present.contains(old.as_str()) {
             return Err(bad(&format!(
                 "entry {old} not found in {}",
                 display.display()
@@ -38629,9 +38941,46 @@ fn validate_rename_namespace(
         }
     }
     // (final name, is_dir, source pair when renamed)
+    let rename_index: std::collections::HashMap<&str, (usize, &str)> =
+        renames
+            .iter()
+            .enumerate()
+            .map(|(idx, (old, new))| (old.as_str(), (idx, new.as_str())))
+            .collect();
+    let map_name = |name: &str| -> Option<(usize, String)> {
+        let base = name.trim_end_matches('/');
+        if let Some((idx, new)) = rename_index.get(base) {
+            let slash = if name.ends_with('/') { "/" } else { "" };
+            return Some((*idx, format!("{new}{slash}")));
+        }
+        // The longest renamed ancestor wins, as the
+        // first matching pair did when pairs could nest;
+        // walk ancestors from longest to shortest and
+        // keep the earliest pair among equal lengths.
+        let mut rest = base;
+        let mut best: Option<(usize, String, usize)> = None;
+        while let Some(at) = rest.rfind('/') {
+            rest = &rest[..at];
+            if let Some((idx, new)) = rename_index.get(rest) {
+                let candidate = (
+                    *idx,
+                    format!("{new}/{}", &name[at + 1..]),
+                    rest.len(),
+                );
+                match &best {
+                    Some((best_idx, _, best_len))
+                        if *best_len > candidate.2
+                            || (*best_len == candidate.2
+                                && *best_idx <= candidate.0) => {}
+                    _ => best = Some(candidate),
+                }
+            }
+        }
+        best.map(|(idx, final_name, _)| (idx, final_name))
+    };
     let finals: Vec<(String, bool, Option<usize>)> = entries
         .iter()
-        .map(|(name, is_dir)| match rename_map_name(renames, name) {
+        .map(|(name, is_dir)| match map_name(name) {
             Some((idx, final_name)) => (final_name, *is_dir, Some(idx)),
             None => (name.clone(), *is_dir, None),
         })
@@ -38652,28 +39001,78 @@ fn validate_rename_namespace(
         .iter()
         .map(|(name, _, _)| rename_fold_key(name, allow_incompatible))
         .collect();
+    // Fold-key index: exact buckets plus a sorted key
+    // list for descendant ranges, so collision checks
+    // stay near-linear in the namespace size.
+    let mut by_key: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, key) in fold_keys.iter().enumerate() {
+        by_key.entry(key.as_str()).or_default().push(index);
+    }
+    let mut sorted_keys: Vec<(&str, usize)> = fold_keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.as_str(), index))
+        .collect();
+    sorted_keys.sort_unstable();
+    let descendants = |prefix: &str| -> Vec<usize> {
+        let with_slash = format!("{prefix}/");
+        let start = sorted_keys
+            .partition_point(|(key, _)| *key < with_slash.as_str());
+        let mut out = Vec::new();
+        for (key, index) in &sorted_keys[start..] {
+            if !key.starts_with(&with_slash) {
+                break;
+            }
+            out.push(*index);
+        }
+        out
+    };
     // A target directory that already holds unchanged
     // entries is a collision even when the archive stores
     // no explicit directory entry for it.
     for (_, new) in renames {
         let target = rename_fold_key(new, allow_incompatible);
-        if finals.iter().zip(fold_keys.iter()).any(|((_, _, pair), key)| {
-            pair.is_none()
-                && (key == &target
-                    || key.starts_with(&format!("{target}/")))
-        }) {
+        let unchanged_at = by_key
+            .get(target.as_str())
+            .is_some_and(|indices| {
+                indices
+                    .iter()
+                    .any(|&j| finals[j].2.is_none())
+            });
+        let unchanged_under = descendants(&target)
+            .iter()
+            .any(|&j| finals[j].2.is_none());
+        if unchanged_at || unchanged_under {
             return Err(bad(&format!("entry {new} already exists")));
         }
     }
     for (i, (final_name, is_dir, pair)) in finals.iter().enumerate() {
         let Some(pair) = pair else { continue };
-        for (j, (_, other_is_dir, other_pair)) in
-            finals.iter().enumerate()
-        {
-            if i == j || *other_pair == Some(*pair) {
+        let mine = &fold_keys[i];
+        let mut candidates: Vec<usize> = Vec::new();
+        if let Some(indices) = by_key.get(mine.as_str()) {
+            candidates.extend(indices.iter().copied());
+        }
+        // Ancestors of mine: a file standing where a
+        // parent directory must go.
+        let mut rest = mine.as_str();
+        while let Some(at) = rest.rfind('/') {
+            rest = &rest[..at];
+            if let Some(indices) = by_key.get(rest) {
+                candidates.extend(indices.iter().copied());
+            }
+        }
+        candidates.extend(descendants(mine));
+        for j in candidates {
+            if i == j {
                 continue;
             }
-            let (mine, theirs) = (&fold_keys[i], &fold_keys[j]);
+            let (_, other_is_dir, other_pair) = &finals[j];
+            if *other_pair == Some(*pair) {
+                continue;
+            }
+            let theirs = &fold_keys[j];
             let collision = mine == theirs
                 || (other_pair.is_none()
                     && theirs.starts_with(&format!("{mine}/")))
@@ -39352,7 +39751,15 @@ fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.finalize()
 }
 
-fn derive_sign_key_salted(password: &str, salt: &[u8; SIGN_SALT_LEN]) -> [u8; 32] {
+fn derive_sign_key_salted(
+    password: &str,
+    salt: &[u8; SIGN_SALT_LEN],
+) -> io::Result<[u8; 32]> {
+    if !charge_kdf_operation(SIGN_KDF_ITERATIONS as u64) {
+        return Err(bad(
+            "key derivation budget for this operation is exhausted",
+        ));
+    }
     let mut first = Vec::with_capacity(16 + SIGN_SALT_LEN + 4);
     first.extend_from_slice(b"rustrar-sign-v2\0");
     first.extend_from_slice(salt);
@@ -39365,7 +39772,7 @@ fn derive_sign_key_salted(password: &str, salt: &[u8; SIGN_SALT_LEN]) -> [u8; 32
             key[i] ^= u[i];
         }
     }
-    key
+    Ok(key)
 }
 
 
@@ -39448,7 +39855,7 @@ pub fn sign_archive(path: &Path) -> io::Result<()> {
     let mut salt = [0u8; SIGN_SALT_LEN];
     getrandom::fill(&mut salt).map_err(io::Error::other)?;
     let mac =
-        hmac_sha256_file(&derive_sign_key_salted(&pw, &salt), path, orig_len)?;
+        hmac_sha256_file(&derive_sign_key_salted(&pw, &salt)?, path, orig_len)?;
     let (tmp, tmp_file) = sibling_temp_file(path)?;
     let result = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(tmp_file);
@@ -39506,7 +39913,7 @@ fn check_signature(path: &Path, pw: &str) -> io::Result<(u64, usize)> {
     let (orig_len, salt, expected, index) = sign_layer(path)?
         .ok_or_else(|| bad("no RustRAR signature trailer found (not signed, or truncated)"))?;
     let key = match &salt {
-        Some(salt) => derive_sign_key_salted(pw, salt),
+        Some(salt) => derive_sign_key_salted(pw, salt)?,
         None => derive_sign_key(pw),
     };
     let actual = hmac_sha256_file(&key, path, orig_len)?;
@@ -39737,7 +40144,7 @@ pub fn copy_entry_by_index(
             let target = files
                 .get(index)
                 .ok_or_else(|| bad(&format!("entry index {index} out of range")))?;
-            if target.is_directory() || is_sevenz_pad(target.name()) {
+            if target.is_directory() || is_sevenz_pad_entry(target.name(), target.size(), target.is_directory()) {
                 return Err(bad(&format!(
                     "entry index {index} out of range or a directory"
                 )));
@@ -39753,7 +40160,7 @@ pub fn copy_entry_by_index(
             let result = reader.for_each_entries(|entry, r| {
                 let mine = entry.name() == target_name
                     && !entry.is_directory()
-                    && !is_sevenz_pad(entry.name())
+                    && !is_sevenz_pad_entry(entry.name(), entry.size(), entry.is_directory())
                     && {
                         let hit = seen == occurrence;
                         seen += 1;
@@ -47653,6 +48060,10 @@ fn partial_magic_layer(rest: &[u8], whole_prefix: bool) -> Option<&'static str> 
         (b"-----BEGIN PGP MESSAGE-----", "PGP message"),
         (b"-----BEGIN PGP SIGNED MESSAGE-----", "PGP message"),
         (b"age-encryption.org/v1", "age file"),
+        (b"SQLite format 3\0", "SQLite database"),
+        (b"PAR1", "Parquet file"),
+        (b"ORC", "ORC file"),
+        (b"Obj\x01", "Avro file"),
         (b"(This file must be converted with BinHex", "BinHex"),
         (b"begin-base64", "UUE"),
         (b"begin", "UUE"),
@@ -53078,9 +53489,11 @@ mod tests {
         assert_eq!(password(), None);
 
         // 7z -hp pad names round-trip the recognizer; real names don't.
-        assert!(is_sevenz_pad(&sevenz_pad_name(3, "123-456-7")));
-        assert!(!is_sevenz_pad("hello.txt"));
-        assert!(!is_sevenz_pad(".rustrar-hp-pad-0003-short"));
+        assert!(is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 0, false));
+        assert!(!is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 5, false));
+        assert!(!is_sevenz_pad_entry(&sevenz_pad_name(3, "123-456-7"), 0, true));
+        assert!(!is_sevenz_pad_entry("hello.txt", 0, false));
+        assert!(!is_sevenz_pad_entry(".rustrar-hp-pad-0003-short", 0, false));
 
         // Duplicate entries are independently addressable by index.
         let dir = unique_temp_dir("rustrar-test-dup").unwrap();
@@ -58658,6 +59071,78 @@ mod tests {
     }
 
     #[test]
+    fn signed_checksum_tar_appended_data_is_measured() {
+        let dir = unique_temp_dir("rustrar-signed-tar").unwrap();
+        // A header whose name carries high bytes, checksummed
+        // with the signed byte sum old writers used: the
+        // unsigned sum differs, so an unsigned-only walk
+        // left the stream unmeasured.
+        let mut tar = vec![0u8; 512];
+        tar[..8].copy_from_slice(b"\xff\xfe\x80a.txt");
+        tar[124..136].copy_from_slice(format!("{:011o}\0", 3).as_bytes());
+        tar[156] = b'0';
+        tar[257..263].copy_from_slice(b"ustar\0");
+        for b in &mut tar[148..156] {
+            *b = b' ';
+        }
+        let signed: i64 = tar.iter().map(|b| *b as i8 as i64).sum();
+        let unsigned: u64 = tar.iter().map(|b| *b as u64).sum();
+        assert_ne!(signed as u64, unsigned);
+        tar[148..156]
+            .copy_from_slice(format!("{:06o}\0 ", signed).as_bytes());
+        tar.extend_from_slice(b"abc");
+        while tar.len() % 512 != 0 {
+            tar.push(0);
+        }
+        tar.extend_from_slice(&[0u8; 1024]);
+        let clean = dir.join("signed.tar");
+        fs::write(&clean, &tar).unwrap();
+        assert_eq!(tar_trailing_len(&clean, tar.len() as u64), Some(0));
+        let mut appended = tar.clone();
+        appended.extend_from_slice(b"appended layer");
+        let path = dir.join("signed-appended.tar");
+        fs::write(&path, &appended).unwrap();
+        assert_eq!(
+            tar_trailing_len(&path, appended.len() as u64),
+            Some(14)
+        );
+        assert_eq!(trailing_data_len(&path), Some(14));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hp_sticky_across_later_password_switches() {
+        let _lock = env_lock();
+        let dir = unique_temp_dir("rustrar-hp-sticky").unwrap();
+        let src = dir.join("secret-name.txt");
+        fs::write(&src, b"payload").unwrap();
+        // -hp then -p: the later switch changes the
+        // password, not the header encryption.
+        let arc = dir.join("sticky.rar");
+        run(&[
+            "a".into(),
+            "-hpfirst".into(),
+            "-psecond".into(),
+            arc.to_string_lossy().into_owned(),
+            src.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(rar5_service::service_info(&arc).header_encrypted);
+        env::remove_var("RUSTAR_HP");
+        set_password(None);
+        // Bare -hp with the environment password keeps its
+        // provenance mark for elevation judgement.
+        env::set_var("RUSTAR_PASSWORD", "envpw");
+        scrub_env_password();
+        assert!(env_password_supplied());
+        ensure_prompted_password().unwrap();
+        assert!(env_password_supplied());
+        assert_eq!(password().as_deref(), Some("envpw"));
+        set_password(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prefix_truncated_layers_and_concatenated_tar() {
         let dir = unique_temp_dir("rustrar-prefix-trunc").unwrap();
         // A real ZIP payload to sit behind each prefix.
@@ -62520,8 +63005,8 @@ mod tests {
         );
         // Different salts derive different keys.
         assert_ne!(
-            derive_sign_key_salted("pw", &[1u8; SIGN_SALT_LEN]),
-            derive_sign_key_salted("pw", &[2u8; SIGN_SALT_LEN])
+            derive_sign_key_salted("pw", &[1u8; SIGN_SALT_LEN]).unwrap(),
+            derive_sign_key_salted("pw", &[2u8; SIGN_SALT_LEN]).unwrap()
         );
         let _lock = env_lock();
         let dir = unique_temp_dir("rustrar-sign-salt").unwrap();
@@ -68171,6 +68656,17 @@ mod tests {
             "<password value=\"hunter2\" />\n",
             "<add key=\"api_key\" value=\"hunter2\" />\n",
             "<password><![CDATA[hunter2]]></password>\n",
+            "password\n= hunter2\n",
+            "password =\nhunter2\n",
+            "password:\n  hunter2\n",
+            "api key = hunter2\n",
+            "access token = hunter2\n",
+            "pass word = hunter2\n",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n",
+            "note = AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n",
+            "note = eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart\n",
+            "password = true\n",
+            "<password>true</password>\n",
             "note = sk_live_51H7example\n",
             "note = sk_test_51H7example\n",
             "note = rk_live_51H7example\n",

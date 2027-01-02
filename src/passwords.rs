@@ -332,7 +332,15 @@ fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
 /// password every round re-hashes a long master password
 /// 1.2 million times, so derivation time grew with master
 /// length instead of only with the round count.
-fn derive(master: &str, salt: &[u8]) -> [u8; 64] {
+fn derive(master: &str, salt: &[u8]) -> io::Result<[u8; 64]> {
+    // Charged against the operation budget like every
+    // other derivation: repeated vault opens in one
+    // operation must not derive without bound.
+    if !crate::charge_kdf_operation(ROUNDS as u64) {
+        return Err(bad(
+            "key derivation budget for this operation is exhausted",
+        ));
+    }
     use sha2::{Digest, Sha256};
     let mut key_block = [0u8; 64];
     if master.len() > 64 {
@@ -376,7 +384,7 @@ fn derive(master: &str, salt: &[u8]) -> [u8; 64] {
         }
         out[(block as usize - 1) * 32..block as usize * 32].copy_from_slice(&t);
     }
-    out
+    Ok(out)
 }
 
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
@@ -484,6 +492,19 @@ fn refuse_vault_link(path: &std::path::Path) -> io::Result<()> {
     {
         return Err(bad("password vault path is not a regular file"));
     }
+    // A link at the parent folder redirects the vault
+    // the same way one at the vault name does.
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty()
+            && (crate::is_reparse_point(parent)
+                || fs::symlink_metadata(parent)
+                    .is_ok_and(|m| m.file_type().is_symlink()))
+        {
+            return Err(bad(
+                "password vault folder is a link; refusing to follow it",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -518,7 +539,7 @@ fn load(master: &str) -> io::Result<Vec<(String, String)>> {
     if ct.is_empty() || ct.len() % 16 != 0 {
         return Err(bad("password vault is corrupt"));
     }
-    let mut keys = derive(master, salt);
+    let mut keys = derive(master, salt)?;
     let expect = hmac_sha256(&keys[32..], &[MAGIC, salt, iv, ct]);
     // Constant-time tag compare; wrong master password fails here.
     let mut diff = 0u8;
@@ -580,7 +601,7 @@ fn store(master: &str, entries: &[(String, String)]) -> io::Result<()> {
     let mut plain = serialize(entries);
     let pad = 16 - (plain.len() % 16);
     plain.extend(std::iter::repeat(pad as u8).take(pad));
-    let mut keys = derive(master, &salt);
+    let mut keys = derive(master, &salt)?;
     let ct = cbc_crypt(&keys[..32], &iv, &plain, true)?;
     wipe(&mut plain);
     let tag = hmac_sha256(&keys[32..], &[MAGIC, &salt, &iv, &ct]);
@@ -636,17 +657,22 @@ pub fn vault_get(master: &str, name: &str) -> io::Result<String> {
 
 /// Add or replace a saved password. Creates the vault on first use
 /// (the master password given then becomes the vault's master).
-pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<()> {
+/// Returns true when an existing saved password was
+/// replaced, so callers announce the replacement
+/// instead of reporting a plain save.
+pub fn vault_add(master: &str, name: &str, password: &str) -> io::Result<bool> {
     valid_name(name)?;
     if password.is_empty() || password.len() > MAX_SAVED_PASSWORD_BYTES {
         return Err(bad("saved password must be 1 byte to 1 MiB"));
     }
     let _lock = vault_lock()?;
     let mut entries = if vault_exists() { load(master)? } else { Vec::new() };
+    let replaced = entries.iter().any(|(n, _)| n == name);
     entries.retain(|(n, _)| n != name);
     entries.push((name.to_string(), password.to_string()));
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    store(master, &entries)
+    store(master, &entries)?;
+    Ok(replaced)
 }
 
 pub fn vault_delete(master: &str, name: &str) -> io::Result<()> {
@@ -751,15 +777,34 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
                 return Err(bad("passwords add takes only a name; the password comes from RUSTAR_SAVED_PASSWORD or stdin, never argv"));
             }
             valid_name(name)?;
+            let creating = !vault_exists();
+            let master_from_env =
+                credential_env("RUSTAR_MASTER_PASSWORD").is_some();
             let master = master_from_env_or_stdin()?;
+            if creating && !master_from_env {
+                // The master typed here becomes the
+                // vault's master: a typo would lock the
+                // vault it just created, so it is
+                // confirmed before anything is written.
+                let again =
+                    read_secret_line("Confirm master password: ")?;
+                if again != master {
+                    return Err(bad(
+                        "master passwords do not match; vault not created",
+                    ));
+                }
+            }
             let saved = match credential_env("RUSTAR_SAVED_PASSWORD") {
                 Some(pw) => pw,
                 None => read_secret_line(&format!(
                     "Password to save for {name:?}: "
                 ))?,
             };
-            vault_add(&master, name, &saved)?;
-            println!("saved password {name:?}");
+            if vault_add(&master, name, &saved)? {
+                println!("replaced saved password {name:?}");
+            } else {
+                println!("saved password {name:?}");
+            }
             Ok(())
         }
         "delete" | "remove" => {
@@ -782,10 +827,21 @@ pub fn passwords_cmd(args: &[String]) -> io::Result<()> {
                 ));
             }
             let old = master_from_env_or_stdin()?;
+            let new_from_env =
+                credential_env("RUSTAR_NEW_MASTER_PASSWORD").is_some();
             let new = match credential_env("RUSTAR_NEW_MASTER_PASSWORD") {
                 Some(pw) => pw,
                 None => read_secret_line("New master password: ")?,
             };
+            if !new_from_env {
+                let again =
+                    read_secret_line("Confirm new master password: ")?;
+                if again != new {
+                    return Err(bad(
+                        "new master passwords do not match; master password not changed",
+                    ));
+                }
+            }
             vault_change_master(&old, &new)?;
             println!("master password changed");
             Ok(())
@@ -808,13 +864,13 @@ mod tests {
     fn derive_matches_pbkdf2_vector() {
         let salt: Vec<u8> = (0u8..16).collect();
         assert_eq!(
-            hex(&derive("master", &salt)),
+            hex(&derive("master", &salt).unwrap()),
             "9391f1dd435af16c2648e49db9ad8a7ce16f97b86f62c5f9f72e6656c53fd2c617c1aa600c37c9fef5eb1794e3f58cb47ba14f7f552623b8f327c499399b532b"
         );
         // A master past the HMAC block size takes the
         // hashed-key path and still round-trips.
         let long = "m".repeat(5000);
-        assert_ne!(derive(&long, &salt), derive("master", &salt));
+        assert_ne!(derive(&long, &salt).unwrap(), derive("master", &salt).unwrap());
     }
 
     #[test]

@@ -2682,8 +2682,8 @@ fn write_shell_registry_values() -> Result<(), String> {
     // only picks submenu vs flat items inside it. Delete any
     // flat-verb keys older builds wrote per-user so they
     // cannot duplicate the handler menu.
-    const EXTS: [&str; 23] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
-        "iso","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","tbz","txz","tzst"];
+    const EXTS: [&str; 24] = ["zip","7z","rar","tar","tgz","gz","bz2","xz","zst",
+        "iso","udf","cab","arj","lzh","jar","zipx","z","uue","lz","001","tbz2","tbz","txz","tzst"];
     let mut stale: Vec<String> = Vec::new();
     for ext in EXTS {
         for verb in ["RustRAR","RustRAR.Open","RustRAR.ExtractHere","RustRAR.ExtractTo",
@@ -12874,12 +12874,19 @@ fn passwords_dialog(app: *mut App) {
                 108 => {
                     let name = ctx.get(106);
                     match crate::vault_add(&master, name.trim(), &ctx.get(107)) {
-                        Ok(()) => {
+                        Ok(replaced) => {
                             ctx.set(107, "");
                             let list = crate::vault_list(&master).unwrap_or_default();
                             ctx.list_items(103, &list);
                             *names_cb.borrow_mut() = list;
-                            info_box(owner, "Saved password stored in vault.");
+                            info_box(
+                                owner,
+                                if replaced {
+                                    "Replaced the saved password in the vault."
+                                } else {
+                                    "Saved password stored in vault."
+                                },
+                            );
                         }
                         Err(e) => err_box(owner, &format!("{e}")),
                     }
@@ -13112,7 +13119,7 @@ fn export_settings(app: *mut App, ini: bool) {
                 // live-file and alias-spelling refusal: a
                 // config redirected onto this path must not
                 // be replaced by the export subset.
-                match crate::check_settings_export_target(&path)
+                match crate::check_ini_export_target(&path)
                     .and_then(|()| crate::atomic_write(&path, text.as_bytes()))
                 {
                     Ok(()) => info_box(

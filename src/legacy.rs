@@ -1286,6 +1286,7 @@ pub fn plain_archive(path: &Path, kind: Kind) -> bool {
                 && cab_parse_one(path).is_ok_and(|one| {
                     one.prev.is_none()
                         && one.next.is_none()
+                        && one.i_cabinet == 0
                         && cab_tiles(path, &one)
                 })
         }
@@ -1513,10 +1514,14 @@ fn cab_tiles(path: &Path, one: &CabOne) -> bool {
         intervals.sort_unstable();
         let mut covered = 0u64;
         for (start, end) in intervals {
-            if start > covered {
+            // Exact tiling: a hole is folder data no entry
+            // accounts for, and an overlap is one range
+            // claimed by two entries, which a rebuild
+            // writes back as two copies or one.
+            if start != covered {
                 return false;
             }
-            covered = covered.max(end);
+            covered = end;
         }
         if covered != *span {
             return false;
@@ -1636,9 +1641,16 @@ fn udf_archive_end(path: &Path) -> Option<u64> {
         described_end =
             described_end.max(reserve_loc + reserve_len.div_ceil(2048));
     }
+    if vds_blocks > 1_048_576 {
+        return None;
+    }
     let mut block_size = 2048u64;
     let mut partitions: Vec<(u64, u64)> = Vec::new();
-    for i in 0..vds_blocks.min(1024) {
+    // The whole declared sequence is judged, however
+    // long: stopping at a scan bound would miss a
+    // partition described past it and bound the image
+    // by the partitions that happened to fit.
+    for i in 0..vds_blocks {
         let mut desc = vec![0u8; 2048];
         if read_at(&mut file, (vds_loc + i) * 2048, &mut desc).is_err() {
             break;
@@ -1972,6 +1984,15 @@ pub fn copy_entry_pw(
         .get(index)
         .ok_or_else(|| bad(format!("entry index {index} out of range")))?;
     if entry.info.is_dir {
+        if entry.info.size != 0 || entry.info.packed.is_some_and(|p| p != 0) {
+            return Err(corrupt(
+                kind,
+                &format!(
+                    "directory entry {} carries data; refusing to drop it",
+                    entry.info.name
+                ),
+            ));
+        }
         return Err(bad(format!("entry {} is a directory", entry.info.name)));
     }
     copy_parsed(path, kind, entry, out, password)
@@ -1988,6 +2009,19 @@ pub fn test_all_pw(path: &Path, kind: Kind, password: Option<&str>) -> io::Resul
     let mut files = 0;
     for entry in &entries {
         if entry.info.is_dir {
+            // A directory carrying data is not a tested
+            // directory: the payload would drop silently.
+            if entry.info.size != 0
+                || entry.info.packed.is_some_and(|p| p != 0)
+            {
+                return Err(corrupt(
+                    kind,
+                    &format!(
+                        "directory entry {} carries data",
+                        entry.info.name
+                    ),
+                ));
+            }
             continue;
         }
         files += 1;
@@ -2354,6 +2388,12 @@ struct CabOne {
     header_reserve: u64,
     folder_reserve: usize,
     folder_table_start: u64,
+    /// Set identity and this cabinet's index in its set:
+    /// a cabinet past the first, or a chain whose set or
+    /// sequence disagrees, is one piece of a larger
+    /// archive, never a plain single file.
+    set_id: u16,
+    i_cabinet: u16,
 }
 
 fn cab_checksum(data: &[u8], mut seed: u32) -> u32 {
@@ -2492,6 +2532,8 @@ fn cab_parse_one(path: &Path) -> io::Result<CabOne> {
         header_reserve,
         folder_reserve,
         folder_table_start,
+        set_id: u16le(&header[32..34]),
+        i_cabinet: u16le(&header[34..36]),
     })
 }
 
@@ -2539,6 +2581,22 @@ fn cab_parse(path: &Path) -> io::Result<Vec<Parsed>> {
                 cabinets.push(cab_parse_one(&next_path)?);
             }
             _ => break,
+        }
+    }
+
+    // The cabinets found must be one set in sequence:
+    // a different set identity or a skipped index means
+    // the chain spliced cabinets from different sets,
+    // and decoding across the splice would fabricate a
+    // folder neither set holds.
+    for pair in cabinets.windows(2) {
+        if pair[0].set_id != pair[1].set_id
+            || pair[1].i_cabinet != pair[0].i_cabinet.wrapping_add(1)
+        {
+            return Err(corrupt(
+                Kind::Cab,
+                "cabinet chain set or sequence disagrees",
+            ));
         }
     }
 
@@ -4246,10 +4304,35 @@ fn lzh_ext_headers(
         read_at(file, pos, &mut ext)?;
         pos += size - 2;
         let (etype, data) = (ext[0], &ext[1..]);
+        // A duplicate known header is two claims for one
+        // field; readers pick different winners, so the
+        // entry refuses instead of silently taking the
+        // last. An unknown duplicate stays unaccounted.
+        if seen.contains(&etype)
+            && matches!(etype, 0x00 | 0x01 | 0x02 | 0x50 | 0x54)
+        {
+            return Err(corrupt(
+                Kind::Lzh,
+                "duplicate extended header",
+            ));
+        }
         if seen.contains(&etype) {
             accounted = false;
         }
         seen.push(etype);
+        // A known fixed-size field at any other size is
+        // a claim no reader parses the same way.
+        let fixed_len = match etype {
+            0x00 | 0x50 => Some(2),
+            0x54 => Some(4),
+            _ => None,
+        };
+        if fixed_len.is_some_and(|len| data.len() != len) {
+            return Err(corrupt(
+                Kind::Lzh,
+                "extended header size does not match its field",
+            ));
+        }
         match etype {
             0x01 => {
                 if data.is_empty() || data.contains(&0) {
@@ -5067,7 +5150,7 @@ fn read_lh3_tree<R: Read>(
 /// still an entry, and format detection already accepts
 /// the line on its mode and name bytes alone, so refusing
 /// it here would list a detected archive as empty.
-fn uue_parse_begin(line: &[u8]) -> Option<(u32, String, bool)> {
+fn uue_parse_begin(line: &[u8]) -> Option<(u32, String, bool, bool)> {
     let line = match line.iter().rposition(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
         Some(end) => &line[..=end],
         None => return None,
@@ -5107,7 +5190,28 @@ fn uue_parse_begin(line: &[u8]) -> Option<(u32, String, bool)> {
     if name.is_empty() || name.chars().any(|c| c.is_control()) {
         return None;
     }
-    Some((mode, name, base64))
+    // The canonical encoder form tiles; a tab separator,
+    // a quoted or padded name, trailing blanks, or a
+    // mode spelling an encoder does not write decodes
+    // the same entry but carries bytes a rewrite would
+    // normalize away, so it is not plain.
+    let canonical = line
+        == format!(
+            "{} {:o} {}",
+            if base64 { "begin-base64" } else { "begin" },
+            mode,
+            name
+        )
+        .as_bytes()
+        || line
+            == format!(
+                "{} 0{:o} {}",
+                if base64 { "begin-base64" } else { "begin" },
+                mode,
+                name
+            )
+            .as_bytes();
+    Some((mode, name, base64, canonical))
 }
 
 fn uue_begin_offset(path: &Path, scan_limit: u64) -> Option<u64> {
@@ -5194,6 +5298,29 @@ fn uue_line_count(line: &[u8]) -> io::Result<usize> {
     {
         return Err(corrupt(Kind::Uue, "junk after uuencoded line"));
     }
+    // Nonzero bits in the part of the last group the
+    // count does not use are a second claim beside the
+    // decoded bytes; like base64 padding bits, they
+    // refuse instead of decoding past them.
+    if count % 3 != 0 && count > 0 {
+        let value = |index: usize| -> u8 {
+            encoded
+                .get(needed - 4 + index)
+                .map(|c| (c - 32) & 63)
+                .unwrap_or(0)
+        };
+        let unused = if count % 3 == 1 {
+            value(1) & 0x0f != 0 || value(2) != 0 || value(3) != 0
+        } else {
+            value(2) & 0x03 != 0 || value(3) != 0
+        };
+        if unused {
+            return Err(corrupt(
+                Kind::Uue,
+                "nonzero padding bits in uuencoded line",
+            ));
+        }
+    }
     Ok(count)
 }
 
@@ -5222,11 +5349,16 @@ fn uue_parse_with_end(path: &Path) -> io::Result<(Vec<Parsed>, u64, bool)> {
         let line_start = pos;
         pos += line_len;
         let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
-        let Some((mode, name, base64)) = uue_parse_begin(line) else {
+        let Some((mode, name, base64, canonical)) =
+            uue_parse_begin(line)
+        else {
             // Any line outside an entry is wrapper text.
             tiled = false;
             continue;
         };
+        if !canonical {
+            tiled = false;
+        }
         if line_start != archive_end {
             tiled = false;
         }
@@ -6512,7 +6644,18 @@ fn udf_parse_accounted(path: &Path) -> io::Result<ImageParse> {
     let mut physical: Vec<(u16, u64, u64)> = Vec::new(); // number, start block, blocks
     let mut block_size = 2048u64;
     let mut partition_maps: Vec<Vec<u8>> = Vec::new();
-    let vds_blocks = (vds_len as u64).div_ceil(2048).min(1024);
+    // The whole declared sequence parses, however long:
+    // a partition or logical volume past a scan bound
+    // is still described content, and listing only the
+    // part that fit would drop it silently. Past a
+    // generous bound the sequence refuses whole.
+    let vds_blocks = (vds_len as u64).div_ceil(2048);
+    if vds_blocks > 1_048_576 {
+        return Err(corrupt(
+            Kind::Udf,
+            "volume descriptor sequence too large",
+        ));
+    }
     for i in 0..vds_blocks {
         let mut desc = vec![0u8; 2048];
         if read_at(&mut file, (vds_loc as u64 + i) * 2048, &mut desc).is_err() {
@@ -8819,7 +8962,7 @@ mod tests {
             None,
             Some("set2.cab"),
         );
-        let cab2 = build_cab_linked(
+        let mut cab2 = build_cab_linked(
             &[
                 (0, vec![cab_block(&part2_data, part2_data.len() as u16)]),
                 (0, vec![cab_block(&whole, whole.len() as u16)]),
@@ -8831,6 +8974,7 @@ mod tests {
             Some("set1.cab"),
             None,
         );
+        cab2[34..36].copy_from_slice(&1u16.to_le_bytes()); // iCabinet
         std::fs::write(dir.join("set1.cab"), &cab1).unwrap();
         std::fs::write(dir.join("set2.cab"), &cab2).unwrap();
         let mut expected = part1_data.clone();
@@ -8850,6 +8994,45 @@ mod tests {
         assert_eq!(list(&path, Kind::Cab).unwrap().len(), 1);
         let err = copy_bytes(&path, Kind::Cab, 0).unwrap_err().to_string();
         assert!(err.contains("set2.cab"), "{err}");
+        // A spliced set identity refuses the chain whole.
+        let mut spliced = cab2.clone();
+        spliced[32..34].copy_from_slice(&0x9999u16.to_le_bytes());
+        std::fs::write(dir.join("set2.cab"), &spliced).unwrap();
+        assert!(list(&path, Kind::Cab).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cab_overlap_and_later_cabinet_are_not_plain() {
+        let dir = temp_dir("cabplain");
+        let data = b"0123456789".to_vec();
+        // Two entries claiming overlapping folder ranges.
+        let overlap = build_cab(
+            &[(0, vec![cab_block(&data, data.len() as u16)])],
+            &[("a.txt", 6, 0, 0), ("b.txt", 6, 0, 4)],
+        );
+        let path = dir.join("overlap.cab");
+        std::fs::write(&path, &overlap).unwrap();
+        assert!(!plain_archive(&path, Kind::Cab));
+        // A hole between entries is not plain either.
+        let hole = build_cab(
+            &[(0, vec![cab_block(&data, data.len() as u16)])],
+            &[("a.txt", 4, 0, 0), ("b.txt", 4, 0, 6)],
+        );
+        std::fs::write(&path, &hole).unwrap();
+        assert!(!plain_archive(&path, Kind::Cab));
+        // Exact tiling is plain; the same file claiming to
+        // be a later cabinet of a set is not.
+        let exact = build_cab(
+            &[(0, vec![cab_block(&data, data.len() as u16)])],
+            &[("a.txt", 4, 0, 0), ("b.txt", 6, 0, 4)],
+        );
+        std::fs::write(&path, &exact).unwrap();
+        assert!(plain_archive(&path, Kind::Cab));
+        let mut later = exact.clone();
+        later[34..36].copy_from_slice(&1u16.to_le_bytes());
+        std::fs::write(&path, &later).unwrap();
+        assert!(!plain_archive(&path, Kind::Cab));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

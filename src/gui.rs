@@ -2007,7 +2007,7 @@ impl App {
             "Archives",
             &[
                 "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "cab", "arj", "lzh", "lha",
-                "lz", "uue", "uu", "z", "iso",
+                "lz", "uue", "uu", "z", "iso", "udf",
             ],
         );
         if let Some(dir) = &self.browse_dir {
@@ -3062,7 +3062,7 @@ impl App {
         // ini written over a live settings file, or under
         // a spelling Windows resolves onto one, corrupts
         // the file the next load reads.
-        match crate::check_settings_export_target(&out)
+        match crate::check_ini_export_target(&out)
             .and_then(|()| crate::atomic_write(&out, text.as_bytes()))
         {
             Ok(()) => self.status = format!("Created {}", out.display()),
@@ -5544,12 +5544,16 @@ impl App {
                         self.vault_new_name.trim(),
                         &self.vault_new_password,
                     ) {
-                        Ok(()) => {
+                        Ok(replaced) => {
                             self.vault_unlocked = true;
                             self.vault_names =
                                 crate::vault_list(&self.vault_master).unwrap_or_default();
                             self.vault_new_password.clear();
-                            self.status = "Saved password stored in vault".into();
+                            self.status = if replaced {
+                                "Replaced the saved password in the vault".into()
+                            } else {
+                                "Saved password stored in vault".into()
+                            };
                         }
                         Err(e) => self.status = format!("{e}"),
                     }
